@@ -587,7 +587,7 @@ actor Transcriber {
     /// R&D: the transcript `finishStreaming` would return if the take ended now (+silence),
     /// without disturbing the live stream.
     func speculate(generation: UInt64) -> String? {
-        guard activeStreamingGeneration == generation, let lab else { return nil }
+        guard !Task.isCancelled, activeStreamingGeneration == generation, let lab else { return nil }
         return (try? lab.speculativeFinish())?.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
@@ -761,6 +761,7 @@ actor Transcriber {
     /// Transcribes 16 kHz mono audio. With a vocabulary plan, words that look like a misheard
     /// term are checked against the audio and replaced when it agrees.
     func transcribe(_ samples: [Float], plan: VocabularyPlan?) async throws -> Transcript {
+        try Task.checkCancellation()
         var samples = samples
         if samples.count < Transcriber.minimumSamples {
             samples.append(contentsOf: [Float](repeating: 0, count: Transcriber.minimumSamples - samples.count))
@@ -770,6 +771,7 @@ actor Transcriber {
         if let tdt {
             var state = TdtDecoderState.make(decoderLayers: await tdt.decoderLayerCount)
             let result = try await tdt.transcribe(samples, decoderState: &state)
+            try Task.checkCancellation()
             lastInferenceAt = Date()
             transcript.text = result.text
 

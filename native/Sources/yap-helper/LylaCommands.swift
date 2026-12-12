@@ -1,0 +1,107 @@
+import Foundation
+
+/// 16 kHz microphone only. Level is evidence of a nearby voice, never identity or intent.
+struct LylaUtterance {
+    private var lead = [Float]()
+    private var samples = [Float]()
+    private var quiet = 0
+    private var near = 0
+    private var overflow = false
+    private var floor: Float = 0.002
+    var active: Bool { !samples.isEmpty || overflow }
+
+    mutating func feed(_ chunk: [Float], speech: Bool) -> [Float]? {
+        guard !chunk.isEmpty else { return nil }
+        let rms = sqrt(chunk.reduce(Float(0)) { $0 + $1 * $1 } / Float(chunk.count))
+        guard rms.isFinite else { self = Self(); return nil }
+        if !speech && !active {
+            floor = 0.9 * floor + 0.1 * rms
+            lead = chunk
+            return nil
+        }
+        if !active { samples = lead; lead = [] }
+        quiet = speech ? 0 : quiet + chunk.count
+        if speech && rms >= max(0.012, 4 * floor) { near += chunk.count }
+        if !overflow { samples.append(contentsOf: chunk) }
+        if samples.count > 16_000 * 15 { overflow = true; samples.removeAll() }
+        guard quiet >= 8_000 else { return nil }
+        defer {
+            samples = []
+            quiet = 0
+            near = 0
+            overflow = false
+        }
+        return !overflow && near >= 8000 ? samples : nil
+    }
+}
+
+enum LylaIntent: Equatable {
+    case dictate(String), requestSend, confirmSend, cancel, stop, read
+
+    static func admitted(_ transcript: String?, duringPlayback: Bool) -> Self? {
+        guard let intent = transcript.flatMap(Self.init) else { return nil }
+        return !duringPlayback || intent == .stop || intent == .cancel ? intent : nil
+    }
+
+    init?(_ transcript: String) {
+        let utterance = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
+        // Fluid Speech Pro rendered the spoken name as "Lila" on all seven
+        // synthetic wake commands. Accept only the two exact spellings here.
+        guard let wake = utterance.range(of: #"^hey[ ,]+l[yi]la[ ,.!?:]+"#,
+                                         options: [.regularExpression, .caseInsensitive]) else { return nil }
+        let rest = String(utterance[wake.upperBound...])
+        if let prefix = rest.range(of: #"^dictate[ ,:]+"#, options: [.regularExpression, .caseInsensitive]) {
+            let body = String(rest[prefix.upperBound...])
+            guard !body.isEmpty, body.count <= 1000, !body.contains(where: { $0.isNewline }) else { return nil }
+            self = .dictate(body)
+            return
+        }
+        switch rest.lowercased().replacingOccurrences(of: "’", with: "'")
+            .trimmingCharacters(in: CharacterSet(charactersIn: ".?! ")) {
+        case "send message": self = .requestSend
+        case "confirm send": self = .confirmSend
+        case "cancel": self = .cancel
+        case "stop": self = .stop
+        case "what's going on", "what is going on", "read this": self = .read
+        default: return nil
+        }
+    }
+}
+
+/// A draft belongs to exactly one window and field. A confirmation never supplies its own target.
+struct LylaCommands<Target: Equatable> {
+    enum Effect: Equatable {
+        case insert(String), ask, submit(String), stop, read, cancelled, none
+    }
+    private var draft: (target: Target, body: String, expires: TimeInterval, armed: Bool)?
+    var pending: Bool { draft != nil }
+    var expiresAt: TimeInterval? { draft?.expires }
+
+    mutating func invalidate(unless target: Target?, now: TimeInterval) {
+        if let draft, draft.target != target || now >= draft.expires { self.draft = nil }
+    }
+
+    mutating func receive(_ intent: LylaIntent?, target: Target?, value: String?,
+                          now: TimeInterval, allowSend: Bool) -> Effect {
+        let prior = draft
+        draft = nil
+        guard let target, let intent else { return .none }
+        switch intent {
+        case .cancel: return .cancelled
+        case .stop: return .stop
+        case .read: return .read
+        case .dictate(let body):
+            guard value == "" else { return .none }
+            if allowSend { draft = (target, body, now + 30, false) }
+            return .insert(body)
+        case .requestSend, .confirmSend:
+            guard allowSend, let prior, prior.target == target, now < prior.expires,
+                  let value, value.utf8.elementsEqual(prior.body.utf8) else { return .none }
+            if intent == .requestSend && !prior.armed {
+                draft = (target, prior.body, now + 8, true)
+                return .ask
+            }
+            return intent == .confirmSend && prior.armed ? .submit(prior.body) : .none
+        }
+    }
+}

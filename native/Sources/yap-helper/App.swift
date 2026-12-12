@@ -56,6 +56,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     private let speaker = Speaker()
     private let meetingController = MeetingController()
     private let ambientController = AmbientRecordingController()
+    private var lylaAssistant: LylaAssistant?
     private var meetingIPCServer: MeetingIPCServer?
     private var meetingStartedExternally = false
     private var meetingHUDMinimized = false
@@ -203,6 +204,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     private var quickVoiceCheckLevelTimer: Timer?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        Speaker.configureLylaLogging(environment: ProcessInfo.processInfo.environment, enabled: config.lylaEnabled)
         Log.info("Yap starting (pid \(state.pid))")
         ResourceUsageMonitor.shared.start()
         installMainMenu()
@@ -409,6 +411,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         speaker.onStateChange = { [weak self] speaking in
             guard let self else { return }
             self.syncTTSSpan()
+            self.lylaAssistant?.playbackChanged()
             self.syncAmbientDictationFlag()
             if speaking {
                 if self.readAloudActivityToken == nil {
@@ -495,6 +498,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             }
             DispatchQueue.main.async { [weak self] in
                 MainActor.assumeIsolated {
+                    self?.lylaAssistant?.reset()
                     self?.liveTyper.handleAppSwitch(toPID: newPID)
                 }
             }
@@ -505,6 +509,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             forName: NSWorkspace.willSleepNotification, object: nil, queue: .main
         ) { [weak self] _ in
             guard let self else { return }
+            self.lylaAssistant?.reset()
             self.ambientController.handleSystemSleep()
             if self.meetingController.isRecording {
                 if self.meetingController.isInCollabRoom {
@@ -563,6 +568,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         learnedPersistence.flush()
         collab.shutdown()
         meetingIPCServer?.stop()
+        lylaAssistant?.reset()
         ambientController.stop()
         meetingController.stopForShutdown(
             pendingExcludedSpanStart: dictationSpanStartUptime ?? ttsSpanStartUptime)
@@ -1230,6 +1236,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         var normalized = next
         normalized.hotkeys = normalized.hotkeys
         config = normalized
+        if previous.paused != normalized.paused || previous.ambientEnabled != normalized.ambientEnabled
+            || previous.screenContext != normalized.screenContext || previous.ambientExcludedApps != normalized.ambientExcludedApps {
+            lylaAssistant?.reset()
+        }
+        if previous.lylaEnabled != normalized.lylaEnabled || previous.lylaAllowSend != normalized.lylaAllowSend {
+            configureLyla()
+        }
         if persist { config.save() }
         if previous.hooksEnabled != normalized.hooksEnabled || previous.history != normalized.history {
             hookEngine.updateSettings(hooksEnabled: normalized.hooksEnabled, historyEnabled: normalized.history)
@@ -1665,6 +1678,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         Config.persist("paused", paused)
         state.paused = paused
         if paused {
+            lylaAssistant?.reset()
             take += 1
             pendingHandsFreeStop = false
             editObserver.cancel()
@@ -4124,11 +4138,47 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     /// Main thread: pushes dictation / TTS state into the ambient controller (thread-safe flag +
     /// `SIGSTOP`/`SIGCONT` of its finalizer worker) instead of letting it read `phase` off-main.
     private func syncAmbientDictationFlag() {
+        if !phase.isIdle { lylaAssistant?.reset() }
         ambientController.setDictationOrTTSActive(!phase.isIdle || speaker.isSpeaking)
+    }
+
+    private func configureLyla() {
+        lylaAssistant?.reset()
+        lylaAssistant = nil
+        guard config.lylaEnabled else {
+            ambientController.setAssistantCallbacks(mic: nil, reset: nil)
+            return
+        }
+        Speaker.configureLylaLogging(environment: ProcessInfo.processInfo.environment, enabled: true)
+        let assistant = LylaAssistant(
+            speaker: speaker, allowSend: config.lylaAllowSend,
+            focus: { [weak self] in
+                guard let self, self.config.lylaEnabled, self.config.ambientEnabled, !self.config.paused, self.phase.isIdle,
+                      self.ambientController.snapshot.isActivelyListening,
+                      self.ambientController.activeMutedPeers.isEmpty,
+                      AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else { return nil }
+                return LylaFocus.capture(excluded: self.config.ambientExcludedApps)
+            },
+            transcribe: { [weak self] pcm in
+                guard let self, self.state.modelReady else { return nil }
+                return try await self.transcriber?.transcribe(pcm)
+            },
+            canRead: { [weak self] in self?.config.screenContext == true },
+            notify: { [weak self] message in self?.hud.flash(symbol: "mic", message, for: 3) }
+        )
+        lylaAssistant = assistant
+        ambientController.setAssistantCallbacks(mic: { [weak assistant] samples, speech, blocked, suppressed, captured in
+            DispatchQueue.main.async {
+                assistant?.ingest(samples, speech: speech, blocked: blocked, suppressed: suppressed, captured: captured)
+            }
+        }, reset: { [weak assistant] in
+            DispatchQueue.main.async { assistant?.reset() }
+        })
     }
 
     private func setupAmbientController() {
         syncAmbientDictationFlag()
+        configureLyla()
         ambientController.onSnapshotChange = { [weak self] snapshot in
             DispatchQueue.main.async {
                 guard let self else { return }

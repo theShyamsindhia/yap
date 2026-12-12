@@ -1950,3 +1950,23 @@ extension WindowPreviewTests {
         }
     }
 }
+
+extension WindowPreviewTests {
+    @MainActor
+    func testLylaSettingsOnAndOff() throws {
+        let store = Self.sampleStore()
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("yap-window-previews")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        for enabled in [false, true] {
+            store.config.ambientEnabled = enabled
+            store.config.lylaEnabled = enabled
+            store.state.accessibility = true
+            store.state.modelReady = true
+            store.ambientSnapshot = .init(isEnabled: enabled, phase: enabled ? .idleListening : .off)
+            let view = Form { LylaSettingsSection(store: store) }.formStyle(.grouped)
+            let rep = try renderView(view, size: CGSize(width: 520, height: 440), appearance: enabled ? .darkAqua : .aqua)
+            try XCTUnwrap(rep.representation(using: .png, properties: [:]))
+                .write(to: directory.appendingPathComponent("lyla-\(enabled).png"))
+        }
+    }
+}

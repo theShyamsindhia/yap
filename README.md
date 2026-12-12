@@ -38,6 +38,7 @@
 - **Sub-millisecond key-up to paste — even with local AI polish.** Persistent KV/SSM prefix caching + exact greedy prompt-lookup speculative decoding (`yap-mlx`) + decoupled pre-key-up speculation push full AI-LLM-formatted dictation to **`0.2 ms` median** on Qwen 3.5 0.8B and **`~16 ms`** on Gemma 4 E2B at key-up (enabled by default, zero quality loss).
 - **Built-in MLX local intelligence.** Ships with an isolated `yap-mlx` engine (no Homebrew setup) that auto-picks **Qwen 3.5 0.8B** on 8 GB Macs or **Gemma 4 E2B** on 16 GB+ Macs (with optional **LFM 2.5 8B-A1B MoE**) for dictation polish, titles, open-loop context, Read Aloud rewording, and Voice DNA personas — releasing RAM when idle.
 - **Bot-free meeting notes & Nearby rooms.** Record Zoom, Google Meet, and Teams directly from your Mac (dual-channel mic + system audio, LocalVQE voice isolation, CAM++ speaker stitching, SenseVoice mood/sound cues, and playable speaker voice samples). Pair nearby Macs over local Wi-Fi with **Yap Chime** and automatic meeting-scoped Voice ID sync.
+- **LYLA assistant (Beta).** Opt into hands-free dictation and screen reading in Settings → Ambient. Voice-confirmed sending has its own switch.
 - **Ambient timeline & contextual Open Loops.** Opt-in passive conversation capture that keeps AirPods in full-quality audio, splits long episodes into clean chapters, tracks promises with surrounding turn context, and includes one-click Privacy Mute and Forget.
 - **Voice Vibes & Voice DNA.** Speaking pace (WPM), turn length, talk share, peak hours, signature phrases, an on-device LLM persona, and a print-grade share card.
 - **Built for developers & agents.** CLI (`yap`, `yap loops`), Auto-Send for Claude Code / Cursor / Slack, 13 local lifecycle hooks with Keychain HMAC approval & sealed response actions, dynamic per-meeting agent UI panels, and local Read Aloud (`yap speak`).
@@ -111,6 +112,14 @@ Identifiers are matched by their letters and digits: with `RE-727` or `python3` 
 Everyday words are only replaced when the audio strongly suggests it: "refactor" stays "refactor" even with React on screen, while "change lock" becomes changelog. Reading the screen happens while you talk, so dictations with nothing to correct are exactly as fast as before; a dictation that does get a correction takes about 150 ms longer. The screen text stays in memory and is never stored or logged.
 
 Words you always want recognised, whatever is on screen: `yap config set vocabulary '["xrehpicx", "Pooja"]'`. Turn screen reading off with **Use Screen Context** in the menu bar or `yap config set screenContext false`. The first time it is used, Yap downloads the small model it needs (106 MB).
+
+## LYLA assistant (Beta)
+
+Enable Ambient recording and “Listen for Hey Lyla” in Settings → Ambient. Allow microphone and Accessibility access. The assistant uses the existing Ambient microphone and local dictation model. Ambient can retain what you say, including commands and drafts. Other people and recordings can trigger it. Use it in private and keep sending off in shared spaces.
+
+- Focus an empty editable field and say “Hey Lyla, dictate I’ll arrive in ten minutes.”
+- Say “Hey Lyla, what’s going on?” to hear the latest accessible reply or visible text in the focused window. Say “Hey Lyla, stop” to interrupt. This requires macOS 15+, “Use what’s on screen” in Dictation, and the local Phonon voice. Some apps expose only part of a conversation.
+- If you separately enable voice-confirmed sending, check the recipient and draft. Say “Hey Lyla, send message” within 30 seconds, then “Hey Lyla, confirm send” within 8 seconds of the prompt. “Hey Lyla, cancel” leaves the draft in place. Only apps with an identifiable Send button beside the same field are supported.
 
 ## Meeting notes, Ambient & Voice Vibes
 

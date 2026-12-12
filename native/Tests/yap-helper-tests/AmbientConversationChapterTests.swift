@@ -213,6 +213,36 @@ final class AmbientVoiceSampleTests: XCTestCase {
         XCTAssertEqual(samples[1].audioEnd - samples[1].audioStart, 8, accuracy: 0.001)
     }
 
+    func testAmbientPrefersSpeechWithinThePlayablePrefix() {
+        var d = doc(ambient: true)
+        let sparse = MeetingSegment(
+            id: "sparse", speakerId: "S1", start: 0, end: 12, text: "One. Two.",
+            words: [MeetingWord(text: "One.", start: 0, end: 9),
+                    MeetingWord(text: "Two.", start: 9, end: 12)])
+        let dense = MeetingSegment(
+            id: "dense", speakerId: "S1", start: 13, end: 15, text: "One two three four",
+            words: (0..<4).map { i in
+                let start = 13 + Double(i) * 0.5
+                return MeetingWord(text: "word", start: start, end: start + 0.4)
+            })
+        d.segments = [sparse, dense]
+        XCTAssertEqual(AmbientVoiceSamples.speechScore(sparse), 0.6, accuracy: 0.001)
+        XCTAssertEqual(AmbientVoiceSamples.pick(speakerId: "S1", in: d, limit: 1).first?.id, "dense")
+        XCTAssertEqual(AmbientVoiceSamples.speechScore(dense), 2, accuracy: 0.001)
+        XCTAssertEqual(AmbientVoiceSamples.pick(speakerId: "S1", in: d).first?.audioEnd, 8)
+        d.isAmbient = false
+        XCTAssertEqual(AmbientVoiceSamples.pick(speakerId: "S1", in: d, limit: 1).first?.id, "sparse")
+    }
+
+    func testSpeechTimingFallsBackOnMissingOrUnorderedWordsAndSkipsRedactions() {
+        var seg = MeetingSegment(speakerId: "A", start: 1, end: 4, text: "test")
+        XCTAssertEqual(AmbientVoiceSamples.speechScore(seg), 3)
+        seg.words = [MeetingWord(text: "a", start: 2, end: 3), MeetingWord(text: "b", start: 1, end: 2)]
+        XCTAssertEqual(AmbientVoiceSamples.speechScore(seg), 3)
+        seg.isPeerMutedRedaction = true
+        XCTAssertEqual(AmbientVoiceSamples.speechScore(seg), 0)
+    }
+
     func testSkipsTurnsWhoseAudioWasNotKept() {
         let samples = AmbientVoiceSamples.pick(speakerId: "S1", in: doc(ambient: true, audioOffset: 40))
         XCTAssertEqual(samples.map(\.id), ["e", "f"])

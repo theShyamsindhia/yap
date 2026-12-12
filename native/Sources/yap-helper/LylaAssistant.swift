@@ -1,0 +1,201 @@
+import Foundation
+
+/// Only these scoped operations can be requested by hands-free commands.
+/// The coordinator never chooses a new target for an existing draft.
+protocol LylaTarget: Equatable, Sendable {
+    associatedtype Button: Equatable
+    func editorValue() -> String?
+    func insert(_ body: String) -> Bool
+    func sendButton() -> Button?
+    func press(_ button: Button) -> Bool
+    func visibleNarration() async -> String?
+}
+
+protocol LylaPlayback: AnyObject {
+    var playbackID: UInt64? { get }
+    func readPrivately(_ text: String)
+    func stopReading()
+}
+
+typealias LylaAssistant = LylaCoordinator<LylaFocus>
+
+/// Called on the main thread. Async recognition and AX scans must revalidate their
+/// original target and generation after suspension, even if cancellation was ignored.
+final class LylaCoordinator<Target: LylaTarget>: @unchecked Sendable {
+    private let speaker: LylaPlayback
+    private let focus: () -> Target?
+    private let transcribe: @MainActor ([Float]) async throws -> String?
+    private let canRead: () -> Bool
+    private let notify: (String) -> Void
+    private let allowSend: Bool
+    private let clock: () -> TimeInterval
+    private var gate = LylaUtterance()
+    private var origin: Target?
+    private var commands = LylaCommands<Target>()
+    private var button: Target.Button?
+    private var epoch = 0
+    private var reading: UInt64?
+    private var listenFrom: TimeInterval = 0
+    private var lastChunk: TimeInterval?
+    private var monitor: Timer?
+    private(set) var operation: Task<Void, Never>?
+
+    init(speaker: LylaPlayback, allowSend: Bool, focus: @escaping () -> Target?,
+         transcribe: @escaping @MainActor ([Float]) async throws -> String?, canRead: @escaping () -> Bool,
+         notify: @escaping (String) -> Void, clock: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }) {
+        self.speaker = speaker
+        self.focus = focus
+        self.transcribe = transcribe
+        self.canRead = canRead
+        self.allowSend = allowSend
+        self.notify = notify
+        self.clock = clock
+    }
+
+    func reset() {
+        epoch &+= 1
+        operation?.cancel()
+        operation = nil
+        gate = LylaUtterance()
+        origin = nil
+        lastChunk = nil
+        commands = LylaCommands()
+        button = nil
+        monitor?.invalidate()
+        monitor = nil
+        if let reading, reading == speaker.playbackID { speaker.stopReading() }
+        reading = nil
+        listenFrom = clock() + 1
+    }
+
+    func playbackChanged() {
+        // Pause and rate changes preserve ownership. A replacement belongs to the user.
+        if let reading, reading == speaker.playbackID { return }
+        reset()
+    }
+
+    private func watch(_ target: Target) {
+        origin = target
+        monitor?.invalidate()
+        let timer = Timer(timeInterval: 0.35, repeats: true) { [weak self] timer in
+            guard let self else { timer.invalidate(); return }
+            self.revalidate()
+        }
+        monitor = timer
+        RunLoop.main.add(timer, forMode: .common)
+    }
+
+    func revalidate() {
+        guard let origin, origin == focus(), reading == speaker.playbackID,
+              reading == nil || canRead() else { reset(); return }
+        commands.invalidate(unless: origin, now: clock())
+        if !commands.pending && reading == nil && operation == nil && !gate.active {
+            button = nil
+            self.origin = nil
+            monitor?.invalidate()
+            monitor = nil
+        }
+    }
+
+    func ingest(_ samples: [Float], speech: Bool, blocked: Bool, suppressed: Bool, captured: TimeInterval) {
+        let now = clock()
+        guard !blocked, reading == speaker.playbackID, !suppressed || reading != nil else {
+            reset()
+            return
+        }
+        // HAL can deliver pre-roll in a batch. A stale quiet lead must never cancel
+        // the next fresh wake phrase. A gap during a command discards the entire take.
+        guard captured <= now, now - captured < 0.75 else {
+            if gate.active || commands.pending || operation != nil { reset() }
+            else { gate = LylaUtterance() }
+            return
+        }
+        // The timestamp marks the end of the chunk. A follow-up cannot use any
+        // speech queued before the insertion or the confirmation prompt finished.
+        guard captured >= listenFrom + Double(samples.count) / 16000 else {
+            if gate.active || (speech && commands.pending) { reset() }
+            else { gate = LylaUtterance() }
+            return
+        }
+        if operation != nil {
+            if speech && reading == nil { reset() }
+            return
+        }
+        if gate.active, let lastChunk, captured <= lastChunk || captured - lastChunk > 0.75 {
+            reset()
+            return
+        }
+        lastChunk = captured
+        if speech && !gate.active {
+            guard let target = focus(), origin == nil || target == origin else { reset(); return }
+            commands.invalidate(unless: target, now: now)
+            watch(target)
+        }
+        guard let pcm = gate.feed(samples, speech: speech) else { return }
+        guard let target = origin, target == focus() else { reset(); return }
+        let ticket = epoch
+        let playback = reading
+        operation = Task { @MainActor [weak self, transcribe] in
+            guard !Task.isCancelled else { return }
+            let transcript = try? await transcribe(pcm)
+            guard let self, ticket == self.epoch, !Task.isCancelled else { return }
+            defer { if ticket == self.epoch { self.operation = nil } }
+            guard self.clock() - captured < 4, target == self.focus(), playback == self.speaker.playbackID else {
+                self.reset()
+                return
+            }
+            let intent = LylaIntent.admitted(transcript, duringPlayback: playback != nil)
+            if playback != nil {
+                if intent == .stop || intent == .cancel { self.reset() }
+                return
+            }
+            await self.perform(intent, target: target, ticket: ticket)
+        }
+    }
+
+    @MainActor private func perform(_ intent: LylaIntent?, target: Target, ticket: Int) async {
+        let value: String?
+        switch intent {
+        case .dictate: value = target.editorValue()
+        case .requestSend, .confirmSend:
+            commands.invalidate(unless: target, now: clock())
+            guard allowSend, commands.pending, button != nil else { reset(); return }
+            value = target.editorValue()
+        default: value = nil
+        }
+        let priorExpiry = commands.expiresAt
+        let effect = commands.receive(intent, target: target, value: value, now: clock(), allowSend: allowSend)
+        let armedButton = button
+        button = nil
+        switch effect {
+        case .insert(let body):
+            guard target.editorValue() == "", target == focus(), target.insert(body),
+                  target == focus(), target.editorValue()?.utf8.elementsEqual(body.utf8) == true
+            else { reset(); return }
+            if allowSend { button = target.sendButton() }
+            notify("Draft inserted")
+            listenFrom = clock()
+        case .ask:
+            guard let armedButton, let priorExpiry, armedButton == target.sendButton(),
+                  target == focus(), clock() < priorExpiry else { reset(); return }
+            button = armedButton
+            notify("Say “Hey Lyla, confirm send” within 8 seconds")
+            listenFrom = clock()
+        case .submit(let body):
+            // AX round trips can outlast the remaining confirmation window.
+            guard let armedButton, let priorExpiry, armedButton == target.sendButton(),
+                  target.editorValue()?.utf8.elementsEqual(body.utf8) == true, target == focus(), clock() < priorExpiry
+            else { reset(); return }
+            if !target.press(armedButton) { notify("Couldn’t press Send") }
+        case .read:
+            guard canRead() else { return }
+            let text = await target.visibleNarration()
+            guard ticket == epoch, !Task.isCancelled, canRead(), target == focus(), speaker.playbackID == nil else { return }
+            guard let text else { notify("No readable text in this window"); return }
+            speaker.readPrivately(text)
+            reading = speaker.playbackID
+        case .stop, .cancelled: reset()
+        case .none: break
+        }
+    }
+}

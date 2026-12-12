@@ -298,7 +298,7 @@ final class Speaker: @unchecked Sendable {
     /// Begins reading `text` aloud. Stops any currently playing speech first.
     /// `voice` selects a non-default engine (Kokoro-ANE, NeuTTS-2E, Supertonic-3, Chatterbox Nano/Multilingual)
     /// or a specific Phonon voice (e.g. `en_us_Everly`, `characters_Morwenna of the Deep`).
-    func speak(_ text: String, mode: Mode = .smart, voice: SpeakOptions? = nil) {
+    func speak(_ text: String, mode: Mode = .smart, voice: SpeakOptions? = nil, privateReading: Bool = false) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
             DispatchQueue.main.async {
@@ -322,7 +322,7 @@ final class Speaker: @unchecked Sendable {
         let phononVoice = voice?.resolvedSpeaker ?? TTSEngineID.phonon.defaultSpeaker ?? "en_us_Everly"
 
         lock.lock()
-        _lastSpokenText = trimmed
+        _lastSpokenText = privateReading ? nil : trimmed
         _lastSpokenMode = mode
         _lastSpokenVoice = voice
         lock.unlock()
@@ -333,7 +333,37 @@ final class Speaker: @unchecked Sendable {
 
         activeTask = Task.detached(priority: .userInitiated) { [weak self] in
             guard let self else { return }
-            await self.runSpeakPipeline(text: trimmed, mode: mode, voiceName: phononVoice, generation: myGen)
+            let preferLyla = mode == .verbatim && ProcessInfo.processInfo.environment["YAP_LYLA_VOICE"] == "1"
+            if preferLyla, let lyla = LylaVoice() {
+                let result = await lyla.play(trimmed, rate: { self.playbackRate }) { samples, first in
+                    guard self.isCurrent(myGen) else { throw CancellationError() }
+                    if first {
+                        try self.prepareAudioEngine(sampleRate: 48000)
+                        self.markFirstAudioStarted(generation: myGen)
+                    }
+                    self.schedulePCM(samples, generation: myGen)
+                }
+                guard self.isCurrent(myGen), !Task.isCancelled else { return }
+                switch result {
+                case .complete:
+                    self.markStreamFinished(generation: myGen)
+                    return
+                case .cancelled: return
+                case .interrupted:
+                    DispatchQueue.main.async {
+                        guard self.isCurrent(myGen) else { return }
+                        self.stop()
+                        self.onStatusMessage?("exclamationmark.triangle", "LYLA playback interrupted", nil)
+                    }
+                    return
+                case .fallback:
+                    Log.info("speak: local LYLA unavailable, using installed Phonon")
+                }
+            }
+            guard self.isCurrent(myGen), !Task.isCancelled else { return }
+            await self.runSpeakPipeline(text: trimmed, mode: mode, voiceName: phononVoice,
+                                        generation: myGen, privateReading: privateReading,
+                                        offlineOnly: privateReading || preferLyla)
         }
     }
 
@@ -546,6 +576,7 @@ final class Speaker: @unchecked Sendable {
     /// Stops playback and terminates the local rewriter subprocess on app quit.
     func shutdown() {
         stop(notify: false)
+        LylaVoice.releaseIdleWorker()
         audioQueue.sync {
             idleStopWorkItem?.cancel()
             idleStopWorkItem = nil
@@ -568,10 +599,11 @@ final class Speaker: @unchecked Sendable {
     // MARK: - Core pipeline
 
     @available(macOS 15.0, *)
-    private func runSpeakPipeline(text: String, mode: Mode, voiceName: String, generation myGen: UInt64) async {
+    private func runSpeakPipeline(text: String, mode: Mode, voiceName: String, generation myGen: UInt64,
+                                  privateReading: Bool, offlineOnly: Bool) async {
         let started = Date()
         do {
-            let manager = try await ensurePhononReady(voiceName: voiceName, generation: myGen)
+            let manager = try await ensurePhononReady(voiceName: voiceName, generation: myGen, offlineOnly: offlineOnly)
             guard isCurrent(myGen) else { return }
 
             let useFastPath = (mode == .verbatim) || SpeechFormatter.shouldFastPath(text)
@@ -615,7 +647,7 @@ final class Speaker: @unchecked Sendable {
                         let ttfaMs = Int((Date().timeIntervalSince(tSpeechStart) * 1000).rounded())
                         let path = rewriterReady ? "LFM2.5+Phonon" : "fast-rules+Phonon"
                         Log.info("speak: \(path) first audio in \(ttfaMs) ms (\(text.count) chars)")
-                        self.maybeStartNarrationMusic(for: text, generation: myGen)
+                        if !privateReading { self.maybeStartNarrationMusic(for: text, generation: myGen) }
                     }
                     self.schedulePCM(frame.samples, generation: myGen)
                 }
@@ -666,7 +698,7 @@ final class Speaker: @unchecked Sendable {
                     }
                 }
             } else {
-                let cleaned = SpeechFormatter.clean(text)
+                let cleaned = privateReading ? text : SpeechFormatter.clean(text)
                 for chunk in SpeechFormatter.chunkForTTS(cleaned) {
                     session.enqueue(chunk)
                 }
@@ -679,12 +711,13 @@ final class Speaker: @unchecked Sendable {
         } catch is CancellationError {
             return
         } catch {
-            Log.info("speak failed: \(error.localizedDescription)")
+            if !privateReading { Log.info("speak failed: \(error.localizedDescription)") }
             guard isCurrent(myGen) else { return }
             _ = setStopped()
             DispatchQueue.main.async {
                 self.onStateChange?(false)
-                self.onStatusMessage?("exclamationmark.triangle", "Could not speak text", nil)
+                let message = offlineOnly ? "Couldn’t speak with an installed voice" : "Could not speak text"
+                self.onStatusMessage?("exclamationmark.triangle", message, nil)
             }
         }
     }
@@ -773,7 +806,16 @@ final class Speaker: @unchecked Sendable {
     }
 
     @available(macOS 15.0, *)
-    private func ensurePhononReady(voiceName: String, generation myGen: UInt64) async throws -> PocketTtsSmallManager {
+    static func loadLocalPhonon(_ manager: PocketTtsSmallManager, roots: ModelStorageRoots) async throws {
+        let pack = roots.ttsModelsRoot.appendingPathComponent(Repo.pocketTts.folderName)
+            .appendingPathComponent(PocketTtsSmallModel.phonon31m.repoSubdirectory)
+        // initialize() installs a missing pack. A hands-free request must never trigger that.
+        try await manager.load(from: pack)
+    }
+
+    @available(macOS 15.0, *)
+    private func ensurePhononReady(voiceName: String, generation myGen: UInt64,
+                                   offlineOnly: Bool) async throws -> PocketTtsSmallManager {
         let defaultVoice = TTSEngineID.phonon.defaultSpeaker ?? "en_us_Everly"
         if let existing = phononStorage as? PocketTtsSmallManager, phononReady {
             if warmedPhononVoice != voiceName {
@@ -790,7 +832,11 @@ final class Speaker: @unchecked Sendable {
         let manager = (phononStorage as? PocketTtsSmallManager)
             ?? PocketTtsSmallManager(model: .phonon31m, defaultVoice: defaultVoice)
         phononStorage = manager
-        try await manager.initialize()
+        if offlineOnly {
+            try await Self.loadLocalPhonon(manager, roots: .live)
+        } else {
+            try await manager.initialize()
+        }
         if warmedPhononVoice != voiceName {
             // Prefill the selected voice KV snapshot once so every utterance starts in ~10 ms.
             _ = try await manager.synthesizeSamples(text: "Hi.", voice: voiceName, seed: 42)
@@ -1558,4 +1604,20 @@ struct NarrationInterruptionTracker: Equatable {
     mutating func reset() {
         priorState = .none
     }
+}
+
+extension Speaker: LylaPlayback {
+    /// FluidAudio 0.18.4 logs normalized TTS chunks at info level. Its logging
+    /// threshold is process-wide. Set it before any opt-in ASR or TTS can start.
+    static func configureLylaLogging(environment: [String: String], enabled: Bool = false) {
+        guard enabled || environment["YAP_LYLA_HANDSFREE"] == "1" || environment["YAP_LYLA_VOICE"] == "1" else { return }
+        AppLogger.minimumLevel = max(AppLogger.minimumLevel, .warning)
+    }
+
+    var playbackID: UInt64? {
+        lock.withLock { _isSpeaking ? generation : nil }
+    }
+
+    func readPrivately(_ text: String) { speak(text, mode: .verbatim, privateReading: true) }
+    func stopReading() { stop() }
 }

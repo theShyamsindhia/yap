@@ -1,0 +1,85 @@
+import FluidAudio
+import SwiftUI
+
+struct LylaSettingsSection: View {
+    @ObservedObject var store: AppStore
+
+    private var guidance: String {
+        if !store.config.ambientEnabled { return "Turn on Ambient recording below to use voice commands." }
+        if !store.state.accessibility { return "Allow Yap in System Settings → Privacy & Security → Accessibility." }
+        if !store.state.modelReady { return "Waiting for the local dictation model." }
+        if !store.ambientSnapshot.isActivelyListening || !store.ambientSnapshot.activeMutedPeers.isEmpty {
+            return "Voice commands are paused until Ambient can listen again."
+        }
+        return "Focus an empty text field and say “Hey Lyla, dictate I’ll arrive in ten minutes.”"
+    }
+
+    var body: some View {
+        Section {
+            Toggle(isOn: Binding(get: { store.config.lylaEnabled }, set: { enabled in
+                store.updateConfig { $0.lylaEnabled = enabled }
+            })) {
+                Text("Listen for “Hey Lyla”")
+                Text(store.config.lylaEnabled ? guidance : "Dictate hands-free or ask Yap to read the focused window. Requires Ambient recording and Accessibility.")
+            }
+            if store.config.lylaEnabled {
+                if #available(macOS 15, *) {
+                    if store.config.screenContext {
+                        LylaReadingRow()
+                    } else {
+                        Text("To read the focused window, enable “Use what’s on screen” in Dictation.")
+                            .foregroundStyle(.secondary)
+                    }
+                } else {
+                    Text("Reading the screen aloud requires macOS 15 or later.").foregroundStyle(.secondary)
+                }
+                Toggle(isOn: Binding(get: { store.config.lylaAllowSend }, set: { enabled in
+                    store.updateConfig { $0.lylaAllowSend = enabled }
+                })) {
+                    Text("Allow voice-confirmed sending")
+                    Text("In supported apps, say “Hey Lyla, send message” within 30 seconds of dictating. Check the recipient, then say “Hey Lyla, confirm send” within 8 seconds. “Hey Lyla, cancel” leaves the draft in place.")
+                }
+            }
+        } header: {
+            Text("LYLA assistant · Beta")
+        } footer: {
+            Text("Commands run on this Mac. Ambient can save commands and drafts with the recording. Other voices or recordings can trigger LYLA.")
+                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        }
+    }
+}
+
+@available(macOS 15, *)
+private struct LylaReadingRow: View {
+    @State private var downloading = false
+    @State private var ready: Bool?
+    @State private var failed = false
+
+    var body: some View {
+        LabeledContent {
+            if downloading {
+                ProgressView().controlSize(.small)
+            } else if ready == false {
+                Button(failed ? "Retry download" : "Download voice (193 MB)") {
+                    downloading = true
+                    Task {
+                        do {
+                            _ = try await PocketTtsSmallDownloader.ensurePack(.phonon31m)
+                            ready = true
+                            ModelStorageManager.shared.refresh()
+                        } catch { failed = true }
+                        downloading = false
+                    }
+                }
+            }
+        } label: {
+            Text("Read the screen aloud")
+            Text(ready == false ? "Install the local Phonon voice to read text aloud." : "Say “Hey Lyla, what’s going on?” to hear the latest reply or visible text. Say “Hey Lyla, stop” to interrupt.")
+        }
+        .task {
+            ready = await Task.detached(priority: .utility) {
+                ModelStorageInspector.isComponentInstalled(.phononTTS, roots: .live, llmChoice: .auto)
+            }.value
+        }
+    }
+}

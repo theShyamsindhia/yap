@@ -338,6 +338,11 @@ struct Config: Codable, Equatable {
     var collabRequireSameRoom = true
     /// Opt-in Always-On Ambient recording (VAD-gated episodes, AirPods HFP protected, local-only).
     var ambientEnabled = false
+    // Independent opt-ins. Disabling the assistant revokes send permission.
+    var lylaEnabled = false {
+        didSet { if !lylaEnabled { lylaAllowSend = false } }
+    }
+    var lylaAllowSend = false
     /// Defer background ambient finalization when on battery below 30% or macOS thermal state >= serious.
     var ambientDeferOnBatteryThermal = true
     /// Headphones-On Awareness: spot door knocks, alarms, phone rings, and someone calling your name while Ambient is on.
@@ -462,6 +467,8 @@ struct Config: Codable, Equatable {
         collabAutoSyncRoomSpeakers = decode(Bool.self, forKey: .collabAutoSyncRoomSpeakers, default: collabAutoSyncRoomSpeakers)
         collabRequireSameRoom = decode(Bool.self, forKey: .collabRequireSameRoom, default: collabRequireSameRoom)
         ambientEnabled = decode(Bool.self, forKey: .ambientEnabled, default: ambientEnabled)
+        lylaEnabled = decode(Bool.self, forKey: .lylaEnabled, default: false)
+        lylaAllowSend = lylaEnabled && decode(Bool.self, forKey: .lylaAllowSend, default: false)
         ambientDeferOnBatteryThermal = decode(
             Bool.self, forKey: .ambientDeferOnBatteryThermal, default: ambientDeferOnBatteryThermal)
         ambientRoomAlerts = decode(Bool.self, forKey: .ambientRoomAlerts, default: ambientRoomAlerts)

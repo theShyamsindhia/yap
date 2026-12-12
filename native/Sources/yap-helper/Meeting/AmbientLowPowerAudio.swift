@@ -534,6 +534,8 @@ final class AmbientHALCapture: @unchecked Sendable {
     private let lifecycleQueue = DispatchQueue(label: "yap.ambient.hal.lifecycle", qos: .utility)
     private let gateLock = NSLock()
     let preGate = AmbientRawPreGate()
+    // Sample arrival time travels with the drain so delayed callbacks cannot look fresh.
+    private var lastInputHostTime: UInt64 = 0
 
     private let arbiterToken = UUID()
     private let desiredBufferFrames: UInt32
@@ -644,14 +646,15 @@ final class AmbientHALCapture: @unchecked Sendable {
     /// gate was closed, so the episode sample clock stays 1:1 with wall clock.
     func drainUnreadWithSkipped(
         into destination: inout [Float]
-    ) -> (count: Int, sampleRate: Double, gateOpen: Bool, skippedSamples: UInt64) {
+    ) -> (count: Int, sampleRate: Double, gateOpen: Bool, skippedSamples: UInt64, endHostTime: UInt64) {
         gateLock.lock()
         let n = preGate.drainUnread(into: &destination)
         let skipped = preGate.takeSkippedSamples()
         let sr = preGate.sampleRate
         let open = preGate.isGateOpen
+        let endHostTime = lastInputHostTime
         gateLock.unlock()
-        return (n, sr, open, skipped)
+        return (n, sr, open, skipped, endHostTime)
     }
 
     /// Quiet seconds elapsed since the last drained sample (read safely during housekeeping ticks).
@@ -664,6 +667,7 @@ final class AmbientHALCapture: @unchecked Sendable {
 
     func resetGate() {
         gateLock.lock()
+        lastInputHostTime = 0
         preGate.reset(sampleRate: sampleRate)
         gateLock.unlock()
     }
@@ -760,6 +764,7 @@ final class AmbientHALCapture: @unchecked Sendable {
         sampleRate = hwFmt.mSampleRate
         channelCount = min(max(1, hwFmt.mChannelsPerFrame), 8)
         gateLock.lock()
+        lastInputHostTime = 0
         preGate.reset(sampleRate: sampleRate)
         gateLock.unlock()
 
@@ -903,6 +908,7 @@ final class AmbientHALCapture: @unchecked Sendable {
 
         // Run zero-alloc SIMD raw-rate pre-gate directly!
         gateLock.lock()
+        lastInputHostTime = mach_absolute_time()
         let eval = preGate.ingest(pointer: monoPtr, count: frames, sampleRate: sampleRate)
         gateLock.unlock()
 

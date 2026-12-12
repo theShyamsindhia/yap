@@ -740,7 +740,7 @@ enum ScreenContext {
     // MARK: - Accessibility helpers
 
     /// Several attributes in one round trip to the other app. Missing ones are nil.
-    private static func attributes(_ element: AXUIElement, _ names: [String]) -> [Any?] {
+    static func attributes(_ element: AXUIElement, _ names: [String]) -> [Any?] {
         var values: CFArray?
         guard
             AXUIElementCopyMultipleAttributeValues(element, names as CFArray, AXCopyMultipleAttributeOptions(), &values)
@@ -756,25 +756,25 @@ enum ScreenContext {
         }
     }
 
-    private static func attribute(_ element: AXUIElement, _ name: String) -> Any? {
+    static func attribute(_ element: AXUIElement, _ name: String) -> Any? {
         var value: CFTypeRef?
         guard AXUIElementCopyAttributeValue(element, name as CFString, &value) == .success else { return nil }
         return value
     }
 
-    private static func element(_ element: AXUIElement, _ name: String) -> AXUIElement? {
+    static func element(_ element: AXUIElement, _ name: String) -> AXUIElement? {
         guard let value = attribute(element, name), CFGetTypeID(value as CFTypeRef) == AXUIElementGetTypeID() else {
             return nil
         }
         return (value as! AXUIElement)
     }
 
-    private static func string(_ element: AXUIElement, _ name: String) -> String? {
+    static func string(_ element: AXUIElement, _ name: String) -> String? {
         attribute(element, name) as? String
     }
 
     /// Screen rectangle from AX position and size values.
-    private static func frame(position: Any?, size: Any?) -> CGRect? {
+    static func frame(position: Any?, size: Any?) -> CGRect? {
         guard let position, let size, CFGetTypeID(position as CFTypeRef) == AXValueGetTypeID(),
             CFGetTypeID(size as CFTypeRef) == AXValueGetTypeID()
         else { return nil }

@@ -1918,6 +1918,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
 
     // MARK: - Dictation
 
+    private var dictationNames = IsolatedName(vocabulary: [], commands: [])
+
     private func beginRecording(click: Bool = true) {
         // The previous paste's watch ends here: one last read, then learn from whatever was fixed.
         editObserver.flush(reason: .nextTake)
@@ -1932,6 +1934,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         }
         // Install live streaming chunk tap before starting the microphone so the very first
         // audio buffer is never dropped before the stream is attached.
+        dictationNames = IsolatedName(vocabulary: config.vocabulary,
+            commands: config.lylaEnabled ? store?.lylaCommands.activeLylaCommands ?? [] : [])
         startLiveStreamingIfSupported()
         let started = Date()
         do {
@@ -2133,6 +2137,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         let polisher = self.polisher
         let screenBox = self.screenVocabBox
         let speculation = self.speculation
+        let names = dictationNames
 
         // Chain strictly onto `previousTask` so any prior take's cancel/feed finishes before
         // `beginStreaming(generation:)` resets the engine — eliminating cancel/begin races.
@@ -2210,7 +2215,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                     }
                     let samples16k = Recorder.resample(snap.segments)
                     guard !samples16k.isEmpty,
-                        let transcript = try? await transcriber.transcribe(samples16k, plan: screenSnap.vocab?.plan)
+                        let transcript = try? await transcriber.transcribe(samples16k, plan: screenSnap.vocab?.plan, names: names)
                     else {
                         speculation.fail(take: takeID)
                         continue
@@ -2554,7 +2559,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                             }
                             try await loadTask?.value
                             started = Date()
-                            transcript = try await fallbackTranscriber.transcribe(samples, plan: screen?.plan)
+                            transcript = try await fallbackTranscriber.transcribe(samples, plan: screen?.plan, names: self.dictationNames)
                             asrMs = max(0, Date().timeIntervalSince(started) * 1000.0)
                         }
                         // Abort delivery if the user paused Yap or started a newer take while transcribing.

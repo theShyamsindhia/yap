@@ -760,8 +760,9 @@ actor Transcriber {
 
     /// Transcribes 16 kHz mono audio. With a vocabulary plan, words that look like a misheard
     /// term are checked against the audio and replaced when it agrees.
-    func transcribe(_ samples: [Float], plan: VocabularyPlan?) async throws -> Transcript {
+    func transcribe(_ samples: [Float], plan: VocabularyPlan?, names: IsolatedName? = nil) async throws -> Transcript {
         try Task.checkCancellation()
+        let originalCount = samples.count
         var samples = samples
         if samples.count < Transcriber.minimumSamples {
             samples.append(contentsOf: [Float](repeating: 0, count: Transcriber.minimumSamples - samples.count))
@@ -774,6 +775,21 @@ actor Transcriber {
             try Task.checkCancellation()
             lastInferenceAt = Date()
             transcript.text = result.text
+
+            if model == .fluidPro, originalCount <= 32_000, let names,
+               let candidate = names.candidate(for: result.text),
+               let audio = IsolatedName.retryAudio(Array(samples.prefix(originalCount))) {
+                var retryState = TdtDecoderState.make(decoderLayers: await tdt.decoderLayerCount)
+                let padded = audio + [Float](repeating: 0, count: max(0, Self.minimumSamples - audio.count))
+                let retry = try? await tdt.transcribe(padded, decoderState: &retryState)
+                try Task.checkCancellation()
+                if let retry, let resolved = names.confirmed(candidate, original: result.text, retry: retry.text) {
+                    transcript.text = resolved
+                    transcript.fixes = 1
+                    transcript.checkedVocabulary = true
+                    return transcript
+                }
+            }
 
             // Run CTC 110M keyword spotting lazily ONLY when the transcript actually contains a
             // near-miss to a screen/vocabulary term, avoiding wasted ANE inference on ~95% of takes.

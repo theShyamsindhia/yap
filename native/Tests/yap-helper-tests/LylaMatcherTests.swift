@@ -3,8 +3,9 @@ import XCTest
 
 final class LylaMatcherTests: XCTestCase {
     private func rule(_ phrase: String = "open the calendar", _ id: String = "a",
-                      semantic: Bool = true, threshold: Double = LylaMatcher.defaultThreshold) -> LylaMatchRule {
-        LylaMatchRule(id: id, phrase: phrase, semantic: semantic, threshold: threshold)
+                      semantic: Bool = true, threshold: Double = LylaMatcher.defaultThreshold,
+                      requiresWake: Bool = false) -> LylaMatchRule {
+        LylaMatchRule(id: id, phrase: phrase, semantic: semantic, threshold: threshold, requiresWake: requiresWake)
     }
 
     func testBareTriggerAndBuiltInReservation() {
@@ -20,7 +21,7 @@ final class LylaMatcherTests: XCTestCase {
     }
 
     func testRequiresWholeWakeAndWholeCommand() {
-        let rules = [rule()]
+        let rules = [rule(requiresWake: true)]
         for text in ["Hey, Lila. Open the Calendar.", "HEY LYLA: OPEN THE CALENDAR!", "hey Lyla open the calendar"] {
             XCTAssertEqual(LylaMatcher.match(text, rules: rules)?.score, 1, text)
         }
@@ -31,6 +32,34 @@ final class LylaMatcherTests: XCTestCase {
         for suffix in [" now", ". Stop.", ", close mail", " then launch mail", " and open notes",
                        " if you can", " tomorrow", " please don't", "\nlaunch mail", ".!", "…"] {
             XCTAssertNil(LylaMatcher.match("Hey Lyla open the calendar" + suffix, rules: rules), suffix)
+        }
+    }
+
+    func testBareByDefaultAndWakeIsPerRule() {
+        let plain = LylaMatchRule(id: "a", phrase: "open Calendar", semantic: true, threshold: 0.90)
+        let guarded = rule("launch Safari", "b", requiresWake: true)
+        let rules = [plain, guarded]
+        XCTAssertFalse(plain.requiresWake)
+        XCTAssertEqual(LylaMatcher.match("Open calendar.", rules: rules)?.score, 1)
+        XCTAssertEqual(LylaMatcher.match("please launch calendar", rules: rules)?.id, "a")
+        XCTAssertEqual(LylaMatcher.match("Hey Lila, open Calendar", rules: rules)?.id, "a")
+        XCTAssertEqual(LylaMatcher.match("Hey Lyla, open Safari", rules: rules)?.id, "b")
+        for text in ["launch Safari", "open Safari", "Hey Lily open Calendar", "Lyla open Calendar",
+                     "I said Hey Lila open Calendar", "Hey Lyla Hey Lyla open Calendar", "“Open Calendar”",
+                     "open calendar. open Safari", "open calendar and stop", "don't open calendar",
+                     "read this", "send message", "dictate open calendar", "cancel", "stop"] {
+            XCTAssertNil(LylaMatcher.match(text, rules: rules), text)
+        }
+    }
+
+    func testWakeRequiredCompetitorCannotRedirectBareRequest() {
+        let guarded = rule("launch calendar", "b", requiresWake: true)
+        for rules in [[rule(), guarded], [guarded, rule()]] {
+            XCTAssertNil(LylaMatcher.match("launch calendar", rules: rules))
+            XCTAssertNil(LylaMatcher.match("please launch calendar", rules: rules))
+            XCTAssertEqual(LylaMatcher.match("open the calendar", rules: rules)?.id, "a")
+            XCTAssertEqual(LylaMatcher.match("Hey Lila launch calendar", rules: rules)?.id, "b")
+            XCTAssertNil(LylaMatcher.match("Hey Lyla pull up calendar", rules: rules))
         }
     }
 

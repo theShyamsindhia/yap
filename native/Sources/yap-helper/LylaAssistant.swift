@@ -16,12 +16,15 @@ final class LylaRunPermit: Sendable {
 /// The coordinator never chooses a new target for an existing draft.
 protocol LylaTarget: Equatable, Sendable {
     associatedtype Button: Equatable
+    var appLaunchOnly: Bool { get }
     func editorValue() -> String?
     func insert(_ body: String) -> Bool
     func sendButton() -> Button?
     func press(_ button: Button) -> Bool
     func visibleNarration() async -> String?
 }
+
+extension LylaTarget { var appLaunchOnly: Bool { false } }
 
 protocol LylaPlayback: AnyObject {
     var playbackID: UInt64? { get }
@@ -148,8 +151,14 @@ final class LylaCoordinator<Target: LylaTarget>: @unchecked Sendable {
             commands.invalidate(unless: target, now: now)
             watch(target)
         }
-        guard let pcm = gate.feed(samples, speech: speech) else { return }
+        guard let pcm = gate.feed(samples, speech: speech, allowQuietAppLaunch: reading == nil && !commands.pending)
+        else { return }
         guard let target = origin, target == focus() else { reset(); return }
+        let appOnly = gate.appLaunchOnly || target.appLaunchOnly
+        if appOnly {
+            guard reading == nil, !commands.pending, customCommands().contains(where: { $0.lyla?.action == .app })
+            else { return }
+        }
         let ticket = epoch
         let playback = reading
         operation = Task { @MainActor [weak self, transcribe] in
@@ -177,7 +186,8 @@ final class LylaCoordinator<Target: LylaTarget>: @unchecked Sendable {
                     guard ticket == self.epoch, !Task.isCancelled, self.clock() - captured < 4,
                           self.speaker.playbackID == nil, target == self.focus(),
                           self.customCommands() == commands else { return }
-                    if let match, let selected = commands.first(where: { $0.id == match.id }) {
+                    if let match, let selected = commands.first(where: { $0.id == match.id }),
+                       !appOnly || (selected.lyla?.action == .app && match.score == 1) {
                         self.reset()
                         let permit = LylaRunPermit()
                         self.permit = permit
@@ -186,7 +196,7 @@ final class LylaCoordinator<Target: LylaTarget>: @unchecked Sendable {
                     }
                 }
             }
-            await self.perform(intent, target: target, ticket: ticket)
+            if !appOnly { await self.perform(intent, target: target, ticket: ticket) }
         }
     }
 

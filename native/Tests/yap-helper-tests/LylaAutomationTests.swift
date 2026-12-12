@@ -149,3 +149,36 @@ final class LylaAutomationTests: XCTestCase {
         XCTAssertThrowsError(try cli("list"))
     }
 }
+
+extension LylaAutomationTests {
+    func testAppSpellingsAreWholeRequestsAndVetoCollisions() throws {
+        let app = LylaTrigger(phrase: "T3", action: .app, value: "T3 Code (Nightly)")
+        let cal = LylaTrigger(phrase: "open my calendar", action: .app, value: "Calendar")
+        let rules = [app.rule(id: "app"), cal.rule(id: "cal")]
+        for spoken in ["T three.", "T 3", "T3", "Hey Lyla, T three"] {
+            XCTAssertEqual(LylaMatcher.match(spoken, rules: rules)?.id, "app")
+        }
+        XCTAssertEqual(LylaMatcher.match("Open my calendars.", rules: rules)?.id, "cal")
+        for spoken in ["open calendars", "open my calendars today", "T four", "T three and run", "T three. T three."] {
+            XCTAssertNil(LylaMatcher.match(spoken, rules: rules))
+        }
+        let other = LylaTrigger(phrase: "T three", action: .shortcut, value: "Other")
+        XCTAssertNil(LylaMatcher.match("T three", rules: rules + [other.rule(id: "other")]))
+        var wake = app
+        wake.requiresWake = true
+        XCTAssertNil(LylaMatcher.match("T three", rules: [wake.rule(id: "wake")]))
+        for action in [LylaTrigger.Action.shortcut, .shell, .url] {
+            var restricted = cal
+            restricted.action = action
+            XCTAssertNil(LylaMatcher.match("Open my calendars", rules: [restricted.rule(id: "other")]))
+        }
+    }
+
+    @MainActor func testUnknownAppNameCannotBeApprovedInEditor() {
+        let session = LylaCommandSheet.Session(commands: store)
+        session.editor.draft = LylaTrigger(phrase: "open test", action: .app, value: UUID().uuidString)
+        session.save(reload: nil)
+        XCTAssertTrue(session.error?.contains("App not found") == true)
+        XCTAssertTrue(store.load().document.hooks.isEmpty)
+    }
+}

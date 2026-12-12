@@ -6,13 +6,15 @@ struct LylaMatchRule: Sendable {
     let semantic: Bool
     let threshold: Double
     let requiresWake: Bool
+    let appName: String?
 
-    init(id: String, phrase: String, semantic: Bool, threshold: Double, requiresWake: Bool = false) {
+    init(id: String, phrase: String, semantic: Bool, threshold: Double, requiresWake: Bool = false, appName: String? = nil) {
         self.id = id
         self.phrase = phrase
         self.semantic = semantic
         self.threshold = threshold
         self.requiresWake = requiresWake
+        self.appName = appName
     }
 }
 
@@ -37,7 +39,7 @@ enum LylaMatcher {
         for rule in rules {
             guard !rule.id.isEmpty, rule.id.utf8.count <= 256, ids.insert(rule.id).inserted,
                   (0...1).contains(rule.threshold), let phrase = Phrase(rule.phrase) else { return nil }
-            if phrase.literal == request.literal {
+            if phrase.literal == request.literal || appSpelling(request.literal, matches: phrase.literal, app: rule.appName) {
                 guard exact == nil, wake != nil || !rule.requiresWake else { return nil }
                 exact = rule.id
             } else if let score = request.similarity(to: phrase) {
@@ -51,6 +53,20 @@ enum LylaMatcher {
         }
         if let exact { return (exact, 1) }
         return equivalents == 1 ? candidate : nil
+    }
+
+    /// Common speech-to-text spellings of a complete app launcher. Do not
+    /// normalize arbitrary arguments, allow substrings or override collisions.
+    private static func appSpelling(_ spoken: String, matches phrase: String, app: String?) -> Bool {
+        guard let app else { return false }
+        if app.lowercased() == "calendar", ["open calendar", "open my calendar"].contains(phrase) {
+            return spoken == phrase + "s"
+        }
+        guard phrase.utf8.count == 2, let letter = phrase.utf8.first, (97...122).contains(letter),
+              let digit = phrase.utf8.last, (48...57).contains(digit) else { return false }
+        let digits = ["zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine"]
+        let prefix = String(phrase.prefix(1)) + " "
+        return spoken == prefix + digits[Int(digit - 48)] || spoken == prefix + String(phrase.suffix(1))
     }
 
     static func normalizedPhrase(_ phrase: String) -> String? {

@@ -239,9 +239,17 @@ struct LylaFocus: Equatable, @unchecked Sendable {
 
     static func capture(excluded: [String]) -> Self? {
         guard unlocked, let app = NSWorkspace.shared.frontmostApplication,
-              app.processIdentifier != getpid(), let bundle = app.bundleIdentifier,
+              let bundle = app.bundleIdentifier,
               eligible(bundle: bundle, excluded: excluded) else { return nil }
         let root = AXUIElementCreateApplication(app.processIdentifier)
+        // The user can try an app launcher while looking at its settings.
+        // Never read or edit Yap itself, or run a command from a field being edited.
+        if app.processIdentifier == getpid() {
+            guard let window = NSApp.keyWindow, !window.isMiniaturized,
+                  !(window.firstResponder is NSTextView) else { return nil }
+            return Self(pid: getpid(), window: root, field: root,
+                        title: String(window.windowNumber), role: "Yap")
+        }
         AXUIElementSetMessagingTimeout(root, 0.04)
         guard let window = ScreenContext.element(root, kAXFocusedWindowAttribute),
               let field = ScreenContext.element(root, kAXFocusedUIElementAttribute),
@@ -252,6 +260,8 @@ struct LylaFocus: Equatable, @unchecked Sendable {
         return Self(pid: app.processIdentifier, window: window, field: field,
                     title: ScreenContext.string(window, kAXTitleAttribute), role: control.role)
     }
+
+    var appLaunchOnly: Bool { pid == getpid() }
 
     func editorValue() -> String? {
         var writable = DarwinBoolean(false)

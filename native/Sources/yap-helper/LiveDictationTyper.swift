@@ -461,7 +461,8 @@ struct StablePrefixConsensus: Sendable {
         }
         guard tailMatches else { return }
         emittedWords.replaceSubrange(start..<emittedWords.count, with: newTokens)
-        consumedNormalized = emittedWords.map(Self.normalizeToken)
+        // The next cumulative decode still contains the original speech.
+        // Keep its cursor independent of the repaired words shown in the editor.
         pendingReplacement = nil
     }
 
@@ -1266,6 +1267,17 @@ struct KeyUpPatch: Equatable, Sendable {
     let preservedEarlyParagraph: Bool
 
     var isNoOp: Bool { backspaceCount == 0 && textToInsert.isEmpty }
+
+    /// A refused rewrite and an exact match can both produce an empty patch.
+    func needsRecovery(before: String, after: String, final: String) -> Bool {
+        guard !final.isEmpty else { return false }
+        if isNoOp {
+            guard before != final else { return false }
+            return KeyUpSuffixDiff.wordSpans(in: before).map(\.normalized)
+                != KeyUpSuffixDiff.wordSpans(in: final).map(\.normalized)
+        }
+        return after != String(before.dropLast(backspaceCount)) + textToInsert
+    }
 }
 
 /// Computes the minimal trailing edit required on key-up to reconcile `alreadyTyped` with the
@@ -1781,6 +1793,17 @@ enum KeyUpSuffixDiff {
                         return patch
                     }
                 }
+            }
+        }
+
+        // Speech after a pause can revise several provisional words. Require
+        // agreement from the start and keep the usual deletion and paragraph caps.
+        if fSpans.count > aSpans.count {
+            let shared = zip(aSpans, fSpans).prefix { $0.normalized == $1.normalized }.count
+            if shared >= 4, shared < aSpans.count,
+               !alreadyTyped[aSpans[shared - 1].endIndex...].contains("\n"),
+               let patch = evaluateMatch(anchorEndIdx: shared, fStart: shared - 4, anchorLen: 4) {
+                return patch
             }
         }
 
@@ -2915,8 +2938,19 @@ final class LiveDictationTyper: @unchecked Sendable {
             return .fallthroughToInserter
 
         case .finalizeLive(let allowPostActions):
+            let before = alreadyTypedText
             if !patch.isNoOp {
                 await applyFinalPatch(patch, finalText: effectiveFinalPasteText, shimmer: shimmer && shimmerEnabled)
+            }
+            if patch.needsRecovery(before: before, after: alreadyTypedText, final: effectiveFinalPasteText) {
+                // Never auto-submit a partial draft or paste over an unverified field.
+                let payload = SmartClipboardPayload(text: finalText, kind: .fullText,
+                    toastTitle: "Full dictation copied", toastDetail: "Replace the unfinished text with ⌘V")
+                Inserter.copyPlainText(payload.text, transient: false)
+                Log.info("live typing: incomplete final edit, copied full dictation")
+                finishVisualsAndLocator(immediately: false)
+                resetState()
+                return .detachedCopied(payload: payload)
             }
             finishVisualsAndLocator(immediately: false)
             resetState()

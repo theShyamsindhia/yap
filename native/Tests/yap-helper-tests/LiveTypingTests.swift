@@ -1693,3 +1693,41 @@ extension LiveTypingTests {
         XCTAssertNil(box.livePartial(take: 7, timeline: timeline(2.15, loud: 2.12), screenVersion: 8))
     }
 }
+
+extension LiveTypingTests {
+    func testPauseCleanupKeepsCumulativeSpeechCursor() {
+        var consensus = StablePrefixConsensus()
+        _ = consensus.preview(hypothesis: "Please open the editor actually", trailingSilenceSeconds: 0.6,
+                              now: 1, canRevise: false)
+        consensus.syncAfterOpenSpanRepair(oldOpenSpan: "Please open the editor actually ",
+                                          newOpenSpan: "Please open the editor ")
+        let resumed = consensus.preview(hypothesis: "Please open the editor actually and show the logs",
+                                        trailingSilenceSeconds: 0, now: 2, canRevise: false)
+        XCTAssertEqual(resumed.appendWords, ["and", "show", "the", "logs"])
+        XCTAssertEqual(consensus.emittedWords.joined(separator: " "), "Please open the editor and show the logs")
+    }
+
+    func testResumedSentenceRepairsProvisionalWordsAfterPause() {
+        let typed = "I want to say helium But when I just say helium, the words are a "
+        let final = "I want to say \"helium\", but when I just say \"helium\", the word on its own appears in another language. Check the last few dictations for me."
+        let patch = KeyUpSuffixDiff.compute(alreadyTyped: typed, finalText: final)
+        let result = String(typed.dropLast(patch.backspaceCount)) + patch.textToInsert
+        XCTAssertTrue(result.hasSuffix("the word on its own appears in another language. Check the last few dictations for me."))
+        XCTAssertLessThanOrEqual(patch.backspaceCount, 16)
+        XCTAssertFalse(patch.needsRecovery(before: typed, after: result, final: final))
+        XCTAssertTrue(patch.needsRecovery(before: typed, after: typed, final: final))
+        let touched = KeyUpSuffixDiff.compute(alreadyTyped: typed, finalText: final, allowBackspaces: false)
+        XCTAssertEqual(touched.backspaceCount, 0)
+        XCTAssertTrue(touched.needsRecovery(before: typed, after: typed, final: final))
+    }
+
+    func testUnresolvedTailIsNotACompletedEdit() {
+        let typed = String(repeating: "first paragraph ", count: 6)
+        let final = "Different words that could not safely be inserted."
+        let refused = KeyUpSuffixDiff.compute(alreadyTyped: typed, finalText: final)
+        XCTAssertTrue(refused.isNoOp)
+        XCTAssertTrue(refused.needsRecovery(before: typed, after: typed, final: final))
+        XCTAssertFalse(refused.needsRecovery(before: typed, after: typed, final: typed))
+        XCTAssertFalse(refused.needsRecovery(before: "Hello there ", after: "Hello there ", final: "hello there."))
+    }
+}

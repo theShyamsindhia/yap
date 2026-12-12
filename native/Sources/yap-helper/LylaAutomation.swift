@@ -81,7 +81,8 @@ struct LylaTrigger: Codable, Equatable, Sendable {
     }
 
     func rule(id: String) -> LylaMatchRule {
-        LylaMatchRule(id: id, phrase: phrase, semantic: mode == .semantic, threshold: threshold, requiresWake: requiresWake)
+        LylaMatchRule(id: id, phrase: phrase, semantic: mode == .semantic, threshold: threshold, requiresWake: requiresWake,
+                      appName: action == .app ? value : nil)
     }
 
     static func rules(_ hooks: [EventHook]) -> [LylaMatchRule] {

@@ -4,6 +4,7 @@ import XCTest
 private final class FixtureField: LylaTarget, @unchecked Sendable {
     static func == (lhs: FixtureField, rhs: FixtureField) -> Bool { lhs === rhs }
     var value: String? = ""
+    var appLaunchOnly = false
     var button: Int? = 1
     var valueReads = 0
     var inserted = [String]()
@@ -382,6 +383,33 @@ extension LylaAssistantTests {
             }
             if scenario == "dictation" { XCTAssertEqual(f.field.inserted, ["launch calendar."]) }
             XCTAssertTrue(f.field.presses.isEmpty)
+        }
+    }
+}
+
+extension LylaAssistantTests {
+    @MainActor func testQuietTakesAndYapWindowCanOnlyOpenAnExactApp() async throws {
+        let app = try LylaTrigger(phrase: "T3", action: .app, value: "T3 Code (Nightly)").hook(id: "editor")
+        let shell = try LylaTrigger(phrase: "test script", action: .shell, value: "true").hook(id: "shell")
+        let cal = try LylaTrigger(phrase: "open Calendar", mode: .semantic, action: .app, value: "Calendar").hook(id: "cal")
+        for inYap in [true, false] {
+            for words in ["T three.", "test script", "Hey Lyla dictate hello", "Launch calendar"] {
+                let f = AssistantFixture()
+                f.field.appLaunchOnly = inYap
+                f.assistant.customCommands = { [app, shell, cal] }
+                var actions = [String]()
+                f.assistant.runCommand = { hook, _, _ in actions.append(hook.id) }
+                f.transcript = words
+                for _ in 0..<8 { f.chunk(false) }
+                for _ in 0..<2 { f.chunk(true, level: inYap ? 0.04 : 0.007) }
+                f.chunk(false)
+                f.chunk(false)
+                await f.assistant.operation?.value
+                XCTAssertEqual(actions, words == "T three." ? ["editor"] : [])
+                XCTAssertTrue(f.field.inserted.isEmpty)
+                XCTAssertTrue(f.field.presses.isEmpty)
+                f.assistant.reset()
+            }
         }
     }
 }

@@ -52,6 +52,11 @@ struct LylaCommandSheet: View {
 
         @MainActor func save(reload: (() -> Void)?) {
             let item = editor
+            if item.draft.action == .app,
+               NSWorkspace.shared.fullPath(forApplication: item.draft.value) == nil {
+                error = "App not found. Enter the full name shown in Applications, including any edition in parentheses."
+                return
+            }
             write(reload: reload) { commands in
                 try commands.saveLyla(item.draft, id: item.id, replacing: item.prior, approve: true)
             }
@@ -367,7 +372,9 @@ struct LylaCommandSheet: View {
                             }.labelsHidden().fixedSize().help("Minimum score. 1.00 requires an exact match.")
                         }
                     } else {
-                        Text("Matches the entire phrase, ignoring capitalization and final punctuation.")
+                        Text(trigger.action == .app
+                             ? "Matches the whole phrase. App names like T3 also match “T three”."
+                             : "Matches the entire phrase, ignoring capitalization and final punctuation.")
                             .foregroundStyle(.secondary).font(.callout)
                     }
                 }

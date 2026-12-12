@@ -413,3 +413,44 @@ extension LylaAssistantTests {
         }
     }
 }
+
+extension LylaAssistantTests {
+    @MainActor func testSingleSyllableOnlyRunsAnExactOneWordAppLauncher() async throws {
+        let launch = try LylaTrigger(phrase: "code", action: .app, value: "Editor").hook(id: "editor")
+        let shortcut = try LylaTrigger(phrase: "work", action: .shortcut, value: "Work").hook(id: "shortcut")
+        let shell = try LylaTrigger(phrase: "deploy", action: .shell, value: "true").hook(id: "shell")
+        let wake = try LylaTrigger(phrase: "browse", requiresWake: true, action: .app, value: "Safari").hook(id: "wake")
+        let calendar = try LylaTrigger(phrase: "open calendar", mode: .semantic, action: .app, value: "Calendar")
+            .hook(id: "calendar")
+        for words in ["Code.", "work", "deploy", "Hey Lyla browse", "Hey Lyla dictate hello",
+                      "launch calendar", "open calendar", "Hey Lyla code", "code review"] {
+            let f = AssistantFixture()
+            f.assistant.customCommands = { [launch, shortcut, shell, wake, calendar] }
+            var actions = [String]()
+            f.assistant.runCommand = { hook, _, _ in actions.append(hook.id) }
+            f.transcript = words
+            f.chunk(false)
+            f.chunk(true)
+            f.chunk(false)
+            f.chunk(false)
+            await f.assistant.operation?.value
+            XCTAssertEqual(f.recognized.count, 1)
+            XCTAssertEqual(actions, words == "Code." ? ["editor"] : [], words)
+            XCTAssertTrue(f.field.inserted.isEmpty)
+            XCTAssertTrue(f.field.presses.isEmpty)
+            f.assistant.reset()
+        }
+    }
+
+    @MainActor func testShortSpeechSkipsDecodingWithoutEligibleAppLauncher() async throws {
+        let f = AssistantFixture()
+        let other = try LylaTrigger(phrase: "work", action: .shortcut, value: "Work").hook(id: "shortcut")
+        f.assistant.customCommands = { [other] }
+        f.chunk(true)
+        f.chunk(false)
+        f.chunk(false)
+        XCTAssertNil(f.assistant.operation)
+        XCTAssertTrue(f.recognized.isEmpty)
+        f.assistant.reset()
+    }
+}

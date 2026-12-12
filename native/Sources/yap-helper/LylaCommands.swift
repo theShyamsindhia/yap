@@ -7,6 +7,8 @@ struct LylaUtterance {
     private var quiet = 0
     private var near = 0
     private var clear = 0
+    private var strongSyllable = false
+    private(set) var singleWordOnly = false
     private(set) var appLaunchOnly = false
     private var overflow = false
     private var floor: Float = 0.002
@@ -14,6 +16,7 @@ struct LylaUtterance {
 
     mutating func feed(_ chunk: [Float], speech: Bool, allowQuietAppLaunch: Bool = false) -> [Float]? {
         appLaunchOnly = false
+        singleWordOnly = false
         guard !chunk.isEmpty else { return nil }
         let rms = sqrt(chunk.reduce(Float(0)) { $0 + $1 * $1 } / Float(chunk.count))
         guard rms.isFinite else { self = Self(); return nil }
@@ -28,6 +31,7 @@ struct LylaUtterance {
         // Short app names may be clear against the local floor but below the
         // normal near-speech cutoff. Never use these takes for other actions.
         if speech && rms >= max(0.0045, 4 * floor) { clear += chunk.count }
+        if speech && rms >= max(0.014, 3 * floor) { strongSyllable = true }
         if !overflow { samples.append(contentsOf: chunk) }
         if samples.count > 16_000 * 15 { overflow = true; samples.removeAll() }
         guard quiet >= 8_000 else { return nil }
@@ -36,11 +40,27 @@ struct LylaUtterance {
             quiet = 0
             near = 0
             clear = 0
+            strongSyllable = false
             overflow = false
         }
         guard !overflow else { return nil }
         if near >= 8000 { return samples }
-        guard allowQuietAppLaunch, clear >= 8000, samples.count <= 16_000 * 4 else { return nil }
+        guard allowQuietAppLaunch, samples.count <= 16_000 * 4 else { return nil }
+        if clear < 8000 {
+            guard strongSyllable, samples.count <= 5 * TwoStageSpeechGate.chunkSamples else { return nil }
+            // Check the whole short take, including pre-roll. A single syllable
+            // can straddle two chunks with only one classified as speech.
+            let frame = 160 // 10 ms at 16 kHz
+            let threshold = max(0.012, 3 * floor)
+            var consecutive = 0
+            for i in stride(from: 0, to: samples.count - frame + 1, by: frame) {
+                let energy = samples[i..<(i + frame)].reduce(Float(0)) { $0 + $1 * $1 }
+                consecutive = energy >= threshold * threshold * Float(frame) ? consecutive + 1 : 0
+                if consecutive >= 10 { break }
+            }
+            guard consecutive >= 10 else { return nil } // 100 ms, rejects clicks
+            singleWordOnly = true
+        }
         appLaunchOnly = true
         return samples
     }

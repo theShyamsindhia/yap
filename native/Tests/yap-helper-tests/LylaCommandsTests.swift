@@ -124,3 +124,26 @@ final class LylaCommandsTests: XCTestCase {
         XCTAssertFalse(LylaFocus.allowed(session: session, trusted: true, secureInput: false))
     }
 }
+
+extension LylaCommandsTests {
+    func testOneSyllableNeedsSustainedSpeechAndCanStraddleChunks() {
+        let silent = [Float](repeating: 0, count: 4096)
+        func classify(_ lead: [Float], _ speech: [Float]) -> Bool {
+            var gate = LylaUtterance()
+            _ = gate.feed(lead, speech: false, allowQuietAppLaunch: true)
+            _ = gate.feed(speech, speech: true, allowQuietAppLaunch: true)
+            _ = gate.feed(silent, speech: false, allowQuietAppLaunch: true)
+            let pcm = gate.feed(silent, speech: false, allowQuietAppLaunch: true)
+            return pcm != nil && gate.singleWordOnly && gate.appLaunchOnly
+        }
+        var a = silent, b = silent
+        for i in 0..<1200 { a[4095 - i] = 0.04; b[i] = 0.04 }
+        XCTAssertTrue(classify(a, b))
+        XCTAssertFalse(classify(silent, b))
+        var click = silent
+        for i in 500..<560 { click[i] = 0.4 }
+        XCTAssertFalse(classify(silent, click))
+        XCTAssertFalse(classify(silent, Array(repeating: 0.008, count: 4096)))
+        XCTAssertFalse(classify(Array(repeating: 0.08, count: 4096), b))
+    }
+}

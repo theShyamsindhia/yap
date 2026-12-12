@@ -1,0 +1,151 @@
+import XCTest
+@testable import yap_helper
+
+final class LylaAutomationTests: XCTestCase {
+    private var root: URL!
+    private var store: HookStore!
+    private let calendar = LylaTrigger(phrase: "open Calendar", mode: .semantic, threshold: 0.94,
+                                       action: .app, value: "Calendar")
+
+    override func setUpWithError() throws {
+        root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        store = HookStore(url: root.appendingPathComponent("commands.json"), keyProvider: InMemoryHookKeyProvider())
+    }
+
+    override func tearDownWithError() throws {
+        try FileManager.default.removeItem(at: root)
+    }
+
+    @discardableResult
+    private func cli(_ args: String...) throws -> [String: Any] {
+        try LylaCLI.perform(args, store: store)
+    }
+
+    func testAgentProposalAndDryRunNeverLaunchTheAction() throws {
+        let marker = root.appendingPathComponent("marker")
+        let proposed = try cli("add", "--phrase", "open Calendar", "--id", "cal", "--cmd",
+                               "/usr/bin/touch '\(marker.path)'", "--match", "semantic", "--threshold", "0.94")
+        XCTAssertEqual(proposed["approval"] as? String, "pending")
+        let listed = try XCTUnwrap(try cli("list")["commands"] as? [[String: Any]])
+        XCTAssertEqual(listed.count, 1)
+        XCTAssertEqual(listed[0]["match"] as? String, "semantic")
+        XCTAssertEqual(listed[0]["requiresWake"] as? Bool, false)
+        let result = try cli("test", "launch Calendar")
+        XCTAssertEqual(result["id"] as? String, "cal")
+        XCTAssertEqual(result["dryRun"] as? Bool, true)
+        XCTAssertEqual(result["approval"] as? String, "pending")
+        XCTAssertEqual(result["score"] as? Double, 0.94)
+        for sentence in ["I said launch Calendar", "launch the calendar", "don't open Calendar"] {
+            XCTAssertEqual(try cli("test", sentence)["matched"] as? Bool, false)
+        }
+        try cli("disable", "cal")
+        XCTAssertEqual(try cli("test", "Hey Lyla open calendar")["matched"] as? Bool, false)
+        try cli("enable", "cal")
+        let original = try XCTUnwrap(store.load().document.hooks.first)
+        XCTAssertEqual(store.approvalStatus(for: original), .pending)
+        try store.saveLyla(XCTUnwrap(original.lyla), id: "cal", replacing: original, approve: true)
+        XCTAssertEqual(try cli("test", "Hey Lyla open calendar")["approval"] as? String, "approved")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: marker.path))
+        try cli("add", "--id", "cal", "--phrase", "open Calendar", "--app", "Calendar", "--replace", "--require-wake")
+        XCTAssertEqual(try cli("test", "open Calendar")["matched"] as? Bool, false)
+        XCTAssertEqual(try cli("test", "Hey Lyla open Calendar")["approval"] as? String, "pending")
+        XCTAssertEqual(try cli("test", "Hey Lyla launch Calendar")["matched"] as? Bool, false)
+        try cli("remove", "cal")
+        XCTAssertTrue(store.load().document.hooks.isEmpty)
+    }
+
+    func testRejectsAmbiguousAndUnsafeInputs() throws {
+        let prefix = ["add", "--id", "cal", "--phrase", "open Calendar"]
+        for flags in [["--app", "Calendar", "--url", "https://example.com"], ["--shortcut", "-x"],
+                      ["--cmd", "a\nb"], ["--url", "file:///tmp/x"], ["--url", "https://user:pw@example.com"],
+                      ["--app", "a", "--app", "b"], ["--app", "a", "--threshold", "0.94"],
+                      ["--app", "a", "--approve"], ["--app", "a", "--match", "similar"]] {
+            XCTAssertThrowsError(try LylaCLI.perform(prefix + flags, store: store))
+        }
+        for number in ["nan", "0.1", "1.1", "0.949"] {
+            XCTAssertThrowsError(try LylaCLI.perform(prefix + ["--app", "a", "--match", "semantic",
+                                                               "--threshold", number], store: store))
+        }
+        XCTAssertThrowsError(try cli("approve", "cal"))
+        XCTAssertThrowsError(try cli("add", "--id", "cal", "--phrase", "read this", "--app", "Calendar"))
+        XCTAssertThrowsError(try cli("add", "--id", "x", "--phrase", "blue sky", "--app", "x", "--match", "semantic"))
+        try store.saveLyla(calendar, id: "cal", replacing: nil, approve: false)
+        XCTAssertThrowsError(try cli("add", "--id", "two", "--phrase", "OPEN  CALENDAR.", "--app", "Notes"))
+        XCTAssertThrowsError(try cli("add", "--id", "cal", "--phrase", "open Notes", "--app", "Notes"))
+    }
+
+    func testReviewPinsTriggerAndActionIncludingStaleEdits() throws {
+        try store.saveLyla(calendar, id: "cal", replacing: nil, approve: true)
+        let approved = try XCTUnwrap(store.load().document.hooks.first)
+        XCTAssertEqual(store.approvalStatus(for: approved), .approved)
+        for key in ["phrase", "threshold", "mode", "wake", "target", "command", "removed"] {
+            var tampered = approved
+            switch key {
+            case "phrase": tampered.lyla?.phrase = "open Notes"
+            case "threshold": tampered.lyla?.threshold = 0.90
+            case "mode": tampered.lyla?.mode = .exact
+            case "wake": tampered.lyla?.requiresWake = true
+            case "target": tampered.lyla?.value = "Notes"
+            case "command": tampered.command = "true"
+            default: tampered.lyla = nil
+            }
+            XCTAssertEqual(store.approvalStatus(for: tampered), .invalidSeal, key)
+        }
+        try cli("add", "--id", "cal", "--phrase", "open Notes", "--app", "Notes", "--replace")
+        XCTAssertThrowsError(try store.saveLyla(calendar, id: "cal", replacing: approved, approve: true))
+        let current = try XCTUnwrap(store.load().document.hooks.first)
+        XCTAssertEqual(current.lyla?.value, "Notes")
+        XCTAssertEqual(store.approvalStatus(for: current), .pending)
+    }
+
+    func testActionNamesAreOneQuotedArgument() throws {
+        var t = calendar
+        t.value = "Sam's $(echo hello)"
+        XCTAssertEqual(try t.hook(id: "a").command, #"/usr/bin/open -a 'Sam'\''s $(echo hello)'"#)
+        t.action = .shortcut
+        XCTAssertEqual(try t.hook(id: "a").command, #"/usr/bin/shortcuts run 'Sam'\''s $(echo hello)' </dev/null"#)
+        t.action = .url
+        t.value = "https://example.com/?a=1&b=2"
+        XCTAssertEqual(try t.hook(id: "a").command, "/usr/bin/open 'https://example.com/?a=1&b=2'")
+    }
+
+    func testDispatchOnlySelectedApprovedRuleOnceAndRedactsOutput() throws {
+        let history = HookRunHistory(url: root.appendingPathComponent("history"))
+        let engine = HookEngine(store: store, history: history, watchFilesystem: false)
+        defer { engine.stop() }
+        let marker = root.appendingPathComponent("runs")
+        for id in ["one", "two", "pending"] {
+            let rule = LylaTrigger(phrase: "open project " + id, action: .shell,
+                                   value: "echo \(id) >> '\(marker.path)' && echo out && echo err >&2")
+            try store.saveLyla(rule, id: id, replacing: nil, approve: id != "pending")
+        }
+        engine.start(hooksEnabled: true, historyEnabled: false)
+        let snapshot = engine.currentSnapshot
+        let commands = snapshot.activeLylaCommands
+        XCTAssertEqual(commands.map(\.id), ["one", "two"])
+        let pending = try XCTUnwrap(snapshot.pendingHooks.first)
+        let invalid = LylaRunPermit()
+        invalid.cancel()
+        engine.emitLyla(pending, matching: commands + [pending], permit: .init())
+        engine.emitLyla(commands[0], matching: commands, permit: invalid)
+        engine.emitLyla(commands[0], matching: [commands[0]], permit: .init())
+        engine.emit(HookEvent(type: .voiceCommand, data: [:]))
+        engine.emitLyla(commands[1], matching: commands, permit: .init())
+        XCTAssertTrue(engine.waitUntilIdle(timeout: 5))
+        engine.emitLyla(commands[1], matching: commands, permit: .init())
+        try cli("disable", "one")
+        engine.emitLyla(commands[0], matching: commands, permit: .init())
+        XCTAssertTrue(engine.waitUntilIdle(timeout: 5))
+        XCTAssertEqual(try String(contentsOf: marker, encoding: .utf8), "two\n")
+        let runs = history.recent(limit: 5)
+        XCTAssertEqual(runs.count, 1)
+        XCTAssertEqual(runs.first?.status, .succeeded)
+        XCTAssertNil(runs.first?.stdoutSnippet)
+        XCTAssertNil(runs.first?.stderrSnippet)
+        try Data("{".utf8).write(to: store.url)
+        engine.reload()
+        XCTAssertTrue(engine.currentSnapshot.activeLylaCommands.isEmpty)
+        XCTAssertThrowsError(try cli("list"))
+    }
+}

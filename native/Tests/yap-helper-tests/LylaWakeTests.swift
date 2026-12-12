@@ -75,5 +75,29 @@ final class LylaWakeTests: XCTestCase {
                 XCTAssertEqual(LylaIntent.admitted(transcript, duringPlayback: true), interruption, text)
             }
         }
+        let rules = ["open Calendar", "launch Safari", "start recording", "enable focus mode", "take a screenshot"]
+            .map { LylaMatchRule(id: $0, phrase: $0, semantic: true, threshold: 0.90) }
+        let custom: [(String, String?)] = [
+            ("Open Calendar.", "open Calendar"),
+            ("Launch the calendar.", "open Calendar"),
+            ("Hey Lyla, open Safari.", "launch Safari"),
+            ("Begin recording.", "start recording"),
+            ("Turn on focus mode.", "enable focus mode"),
+            ("Take a screenshot.", "take a screenshot"),
+            ("Turn off focus mode.", nil),
+            ("Don't open Calendar.", nil),
+            ("Open Safari and start recording.", nil),
+            ("Please begin recording.", "start recording"),
+            ("Somebody said open Safari.", nil)
+        ]
+        for (text, expected) in custom {
+            let audio = try await voice.synthesizeSamples(text: text, voice: "en_us_Everly", seed: 42)
+            var hits = [String]()
+            for pcm in detectedTakes(audio) {
+                let sentence = try await recognizer.transcribe(pcm)
+                if let hit = LylaMatcher.match(sentence, rules: rules) { hits.append(hit.id) }
+            }
+            XCTAssertEqual(hits, expected.map { [$0] } ?? [], text)
+        }
     }
 }

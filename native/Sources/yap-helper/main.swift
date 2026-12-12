@@ -1031,6 +1031,9 @@ case "skill":
         fail("usage: skill <status|install|uninstall> [--agent <id>] [--force]")
     }
 
+case "lyla":
+    LylaCLI.run(Array(arguments.dropFirst()))
+
 case "hook", "hooks":
     HookCLI.run(Array(arguments.dropFirst()))
 

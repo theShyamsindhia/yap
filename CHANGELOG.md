@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.56 · Dec 12, 2026
+
+- Create hands-free commands in Settings → Ambient → LYLA assistant → Manage Commands. Run an Apple Shortcut, open an app or website, or run a fixed shell command.
+- Say the whole command on its own or require “Hey Lyla” per command. Choose Exact or adjust how closely an English paraphrase must match. Test a whole phrase without running the action.
+- Let an agent propose commands with `yap lyla add`. Review and approve new or changed actions in Yap before they can run.
+
 ## 0.1.55 · Dec 12, 2026
 
 - Try LYLA in Settings → Ambient. Say “Hey Lyla, dictate…” in an empty field or “Hey Lyla, what’s going on?” to hear the focused window. Voice commands and voice-confirmed sending are separate opt-ins.

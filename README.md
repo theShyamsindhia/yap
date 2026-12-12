@@ -115,11 +115,27 @@ Words you always want recognised, whatever is on screen: `yap config set vocabul
 
 ## LYLA assistant (Beta)
 
-Enable Ambient recording and “Listen for Hey Lyla” in Settings → Ambient. Allow microphone and Accessibility access. The assistant uses the existing Ambient microphone and local dictation model. Ambient can retain what you say, including commands and drafts. Other people and recordings can trigger it. Use it in private and keep sending off in shared spaces.
+Enable Ambient recording and “Listen for voice commands” in Settings → Ambient. Allow microphone and Accessibility access. The assistant uses the existing Ambient microphone and local dictation model. Ambient can retain what you say, including commands and drafts. Other people and recordings can trigger it. Use it in private and keep sending off in shared spaces.
 
 - Focus an empty editable field and say “Hey Lyla, dictate I’ll arrive in ten minutes.”
 - Say “Hey Lyla, what’s going on?” to hear the latest accessible reply or visible text in the focused window. Say “Hey Lyla, stop” to interrupt. This requires macOS 15+, “Use what’s on screen” in Dictation, and the local Phonon voice. Some apps expose only part of a conversation.
 - If you separately enable voice-confirmed sending, check the recipient and draft. Say “Hey Lyla, send message” within 30 seconds, then “Hey Lyla, confirm send” within 8 seconds of the prompt. “Hey Lyla, cancel” leaves the draft in place. Only apps with an identifiable Send button beside the same field are supported.
+
+### Custom commands
+
+Open **Settings → Ambient → LYLA assistant → Manage Commands**. Enter a phrase like “open Calendar”, choose an app, website, Apple Shortcut or shell command, then try the phrase in **Test without running**. After approval, switch to another app and say “open Calendar.” The phrase works on its own. Turn on **Require “Hey Lyla” first** for any command that needs it, or add `--require-wake` in the CLI. Built-in dictation, reading and send commands still start with “Hey Lyla”. Keep Event Hooks enabled in Settings → Agents.
+
+**Exact** uses the whole phrase. **Semantic** recognizes a limited set of English paraphrases on this Mac. The minimum score is a rule setting. At 0.98 you can add “please”, at 0.94 “launch Calendar” works, and at 0.90 you can also reorder “turn on the lights” to “turn the lights on”. A score of 1.00 requires the same words. Numbers and named targets must match. Exact matches win and ambiguous paraphrases do nothing.
+
+Agents can propose and preview a command from the CLI. Replace `yap` with `/Applications/Yap.app/Contents/MacOS/Yap` on a DMG-only install.
+
+```sh
+yap lyla add --id calendar --phrase "open Calendar" --app Calendar --match semantic --threshold 0.94
+yap lyla test "launch Calendar"
+yap lyla help
+```
+
+New and edited proposals need approval in Yap. The test includes enabled proposals and never runs actions. Approved actions run immediately when triggered. Anyone nearby or a recording can trigger them. Shell commands run as you with a 30-second timeout. Spoken text is never inserted into the action. Keep sensitive operations behind a separate confirmation in your Shortcut or script.
 
 ## Meeting notes, Ambient & Voice Vibes
 

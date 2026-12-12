@@ -749,6 +749,8 @@ final class AppStore: ObservableObject {
     }
 
     // Event hooks (Settings → Agents).
+    @Published var lylaCommands = HookEngineSnapshot()
+    var reloadLylaCommands: (() -> Void)?
     @Published var hooksSnapshot = HookEngineSnapshot()
     @Published var hookTestResults: [String: HookRunRecord] = [:]
     @Published var testingHookIds: Set<String> = []
@@ -5511,7 +5513,7 @@ private struct SettingsView: View {
         SearchEntry(id: "vocab-words", sectionID: "vocabulary", title: "Custom vocabulary", keywords: "vocabulary words names terms spelling jargon", category: .vocabulary),
         SearchEntry(id: "vocab-replace", sectionID: "replacements", title: "Text replacements", keywords: "replacements substitute phrase rewrite alias", category: .vocabulary),
         SearchEntry(id: "meetings-settings", sectionID: "meetings", title: "Meetings & diarization", keywords: "meeting capture online call room mic language hinglish multilingual exclude dictation diarization nemotron wespeaker mood emotion heatmap sensevoice noise denoise localvqe echo reverb cam++ campplus speaker matching embedder auto-identification sensitivity strict balanced relaxed voice id confidence unsure", category: .meetings),
-        SearchEntry(id: "lyla", sectionID: "lyla", title: "LYLA assistant (Beta)", keywords: "ambient hey lyla hands-free hands free dictate wake word send message read screen narration", category: .ambient),
+        SearchEntry(id: "lyla", sectionID: "lyla", title: "LYLA assistant (Beta)", keywords: "ambient hey lyla hands-free hands free dictate wake word send message read screen narration custom commands semantic exact phrase trigger threshold script shortcut shell", category: .ambient),
         SearchEntry(id: "ambient-recording", sectionID: "ambient", title: "Always-On Ambient Recording", keywords: "ambient always on listening background capture conversations timeline airpods", category: .ambient),
         SearchEntry(id: "ambient-privacy", sectionID: "ambient", title: "Ambient privacy controls", keywords: "privacy mute snooze forget erase delete pause last 15 minutes hour episode", category: .ambient),
         SearchEntry(id: "ambient-defer", sectionID: "ambient", title: "Defer processing on low battery or high heat", keywords: "battery thermal heat low power defer postpone transcription energy", category: .ambient),

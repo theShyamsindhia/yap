@@ -68,6 +68,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     private let collab = CollabService()
     /// Local event hooks (`~/.config/yap/hooks.json`). Only this daemon emits hook events.
     private let hookEngine = HookEngine()
+    private let lylaEngine = HookEngine(
+        store: .lylaCommands,
+        history: HookRunHistory(url: Paths.support.appendingPathComponent("lyla-runs.jsonl")))
     /// Watches the open meeting's `agent_panels.json` while the window shows it.
     private var panelWatcher: MeetingPanelWatcher?
     private var panelWatchCancellable: AnyCancellable?
@@ -1237,6 +1240,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         normalized.hotkeys = normalized.hotkeys
         config = normalized
         if previous.paused != normalized.paused || previous.ambientEnabled != normalized.ambientEnabled
+            || previous.hooksEnabled != normalized.hooksEnabled
             || previous.screenContext != normalized.screenContext || previous.ambientExcludedApps != normalized.ambientExcludedApps {
             lylaAssistant?.reset()
         }
@@ -1246,6 +1250,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         if persist { config.save() }
         if previous.hooksEnabled != normalized.hooksEnabled || previous.history != normalized.history {
             hookEngine.updateSettings(hooksEnabled: normalized.hooksEnabled, historyEnabled: normalized.history)
+            lylaEngine.updateSettings(hooksEnabled: normalized.hooksEnabled, historyEnabled: normalized.history)
+            lylaEngine.reload()
         }
 
         if previous.collabEnabled != normalized.collabEnabled
@@ -1661,6 +1667,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             let next = Config.load()
             self.applyConfig(next, persist: false)
             self.hookEngine.reload()
+            self.lylaEngine.reload()
             Log.info("config reloaded from disk (SIGHUP)")
         }
         reload.resume()
@@ -4166,6 +4173,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             canRead: { [weak self] in self?.config.screenContext == true },
             notify: { [weak self] message in self?.hud.flash(symbol: "mic", message, for: 3) }
         )
+        assistant.customCommands = { [weak self] in self?.store?.lylaCommands.activeLylaCommands ?? [] }
+        assistant.runCommand = { [weak self] hook, commands, permit in
+            self?.lylaEngine.emitLyla(hook, matching: commands, permit: permit)
+        }
         lylaAssistant = assistant
         ambientController.setAssistantCallbacks(mic: { [weak assistant] samples, speech, blocked, suppressed, captured in
             DispatchQueue.main.async {
@@ -5101,6 +5112,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
 
     private func setupHooksAndPanels() {
         guard let store else { return }
+        lylaEngine.onSnapshot = { [weak store] snapshot in
+            if store?.lylaCommands != snapshot { store?.lylaCommands = snapshot }
+        }
+        store.reloadLylaCommands = { [weak self] in self?.lylaEngine.reload() }
+        lylaEngine.start(hooksEnabled: config.hooksEnabled, historyEnabled: config.history)
         hookEngine.onSnapshot = { [weak self] snapshot in
             guard let store = self?.store, store.hooksSnapshot != snapshot else { return }
             store.hooksSnapshot = snapshot

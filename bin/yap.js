@@ -112,6 +112,7 @@ Usage: yap <command>
                            --lang, --output <file.wav>, --no-play, --json; --engines lists them)
   meeting <subcommand>     Record, list, show, rename, recover, or diarize long meetings
                            (start | stop | status | list | show <id> | transcribe <file> | rename | recover | panel)
+  lyla <subcommand>        Manage hands-free commands and dry-run a spoken sentence (yap lyla help)
   hook <subcommand>        Run local commands when meetings and dictations happen (approved in Yap)
                            (list | add | remove | enable | disable | on | off | test | logs)
   loops [list|complete|reopen|dismiss <id>]
@@ -1128,6 +1129,12 @@ switch (command) {
     }
     const result = helperJSON(['ambient', sub, ...rest], { quiet: false })
     console.log(result.message ?? result.status ?? 'Done.')
+    break
+  }
+  case 'lyla': {
+    requireHelper()
+    const result = spawnSync(helper, ['lyla', ...args], { stdio: 'inherit' })
+    process.exit(result.status ?? 1)
     break
   }
   case 'hook':

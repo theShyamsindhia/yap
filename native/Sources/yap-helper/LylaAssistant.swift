@@ -1,4 +1,16 @@
 import Foundation
+import os
+
+/// Invalidated synchronously by a privacy, focus or playback reset while
+/// the hook queue rechecks its on-disk approval.
+final class LylaRunPermit: Sendable {
+    private let valid = OSAllocatedUnfairLock(initialState: true)
+    func cancel() { valid.withLock { $0 = false } }
+    func consume() -> Bool { valid.withLock { state in
+        defer { state = false }
+        return state
+    } }
+}
 
 /// Only these scoped operations can be requested by hands-free commands.
 /// The coordinator never chooses a new target for an existing draft.
@@ -28,6 +40,9 @@ final class LylaCoordinator<Target: LylaTarget>: @unchecked Sendable {
     private let canRead: () -> Bool
     private let notify: (String) -> Void
     private let allowSend: Bool
+    var customCommands: () -> [EventHook] = { [] }
+    var runCommand: (EventHook, [EventHook], LylaRunPermit) -> Void = { _, _, _ in }
+    private var permit: LylaRunPermit?
     private let clock: () -> TimeInterval
     private var gate = LylaUtterance()
     private var origin: Target?
@@ -53,6 +68,8 @@ final class LylaCoordinator<Target: LylaTarget>: @unchecked Sendable {
     }
 
     func reset() {
+        permit?.cancel()
+        permit = nil
         epoch &+= 1
         operation?.cancel()
         operation = nil
@@ -148,6 +165,26 @@ final class LylaCoordinator<Target: LylaTarget>: @unchecked Sendable {
             if playback != nil {
                 if intent == .stop || intent == .cancel { self.reset() }
                 return
+            }
+            // Built-in commands (especially dictate and confirm send) always win.
+            // Never interpret a pending send response as a custom action.
+            if intent == nil, !self.commands.pending, let transcript, !transcript.isEmpty {
+                let commands = self.customCommands()
+                if !commands.isEmpty {
+                    let match = await Task.detached(priority: .userInitiated) {
+                        LylaMatcher.match(transcript, rules: LylaTrigger.rules(commands))
+                    }.value
+                    guard ticket == self.epoch, !Task.isCancelled, self.clock() - captured < 4,
+                          self.speaker.playbackID == nil, target == self.focus(),
+                          self.customCommands() == commands else { return }
+                    if let match, let selected = commands.first(where: { $0.id == match.id }) {
+                        self.reset()
+                        let permit = LylaRunPermit()
+                        self.permit = permit
+                        self.runCommand(selected, commands, permit)
+                        return
+                    }
+                }
             }
             await self.perform(intent, target: target, ticket: ticket)
         }

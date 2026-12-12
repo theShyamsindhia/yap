@@ -1,0 +1,88 @@
+import Foundation
+
+enum LylaCLI {
+    static let usage = """
+    yap lyla list
+    yap lyla add --id ID --phrase "open calendar" --app Calendar [--match exact|semantic] [--threshold 0.90] [--require-wake] [--replace]
+        Choose one fixed action: --app NAME, --shortcut NAME, --url HTTPS_URL or --cmd "shell command".
+    yap lyla test "launch calendar"    (match only, includes pending proposals)
+    yap lyla enable|disable|remove ID
+    Say the whole phrase alone. Add --require-wake to require “Hey Lyla” for this command.
+    Approve new or changed commands in Settings → Ambient → LYLA → Manage Commands.
+    """
+
+    static func run(_ args: [String]) {
+        if ["help", "-h", "--help"].contains(args.first ?? "") { print(usage); return }
+        do { printJSON(try perform(args, store: .lylaCommands)) }
+        catch { fail(error.localizedDescription) }
+    }
+
+    static func perform(_ args: [String], store: HookStore) throws -> [String: Any] {
+        let sub = args.first ?? "list"
+        let rest = Array(args.dropFirst())
+        let badUsage = HookStoreError(message: usage)
+        let current = store.load()
+        guard !current.failedClosed, current.invalidEntryCount == 0 else {
+            throw HookStoreError(message: current.error ?? "Fix invalid LYLA commands before continuing.")
+        }
+        let hooks = current.document.hooks
+        switch sub {
+        case "list":
+            guard rest.isEmpty else { throw badUsage }
+            return ["commands": hooks.compactMap { hook -> [String: Any]? in
+                guard let t = hook.lyla else { return nil }
+                return ["id": hook.id, "phrase": t.phrase, "match": t.mode.rawValue, "threshold": t.threshold,
+                        "requiresWake": t.requiresWake, "action": t.action.rawValue, "value": t.value,
+                        "enabled": hook.enabled && hook.autoDisabledReason == nil,
+                        "approval": store.approvalStatus(for: hook).rawValue]
+            }]
+        case "test":
+            guard rest.count == 1 else { throw badUsage }
+            guard let match = LylaMatcher.match(rest[0], rules: LylaTrigger.rules(hooks)),
+                  let selected = hooks.first(where: { $0.id == match.id }) else {
+                return ["dryRun": true, "matched": false]
+            }
+            return ["dryRun": true, "matched": true, "id": match.id, "score": match.score,
+                    "approval": store.approvalStatus(for: selected).rawValue]
+        case "add":
+            var options: [String: String] = [:]
+            var iter = rest.makeIterator()
+            let flags: [String: LylaTrigger.Action] = ["--app": .app, "--shortcut": .shortcut, "--url": .url, "--cmd": .shell]
+            while let flag = iter.next() {
+                guard options[flag] == nil else { throw badUsage }
+                if flag == "--replace" || flag == "--require-wake" { options[flag] = "yes"; continue }
+                guard flags[flag] != nil || ["--id", "--phrase", "--match", "--threshold"].contains(flag),
+                      let value = iter.next() else { throw badUsage }
+                options[flag] = value
+            }
+            let actions = flags.compactMap { key, kind in options[key].map { (kind, $0) } }
+            guard actions.count == 1, let action = actions.first,
+                  let id = options["--id"], let phrase = options["--phrase"],
+                  let mode = LylaTrigger.Mode(rawValue: options["--match"] ?? "exact"),
+                  let threshold = Double(options["--threshold"] ?? String(LylaMatcher.defaultThreshold)),
+                  mode == .semantic || options["--threshold"] == nil else { throw badUsage }
+            let prior = hooks.first { $0.id == id }
+            guard prior == nil || options["--replace"] != nil else {
+                throw HookStoreError(message: "ID already exists. Use --replace to propose an edit.")
+            }
+            let trigger = LylaTrigger(phrase: phrase, mode: mode, threshold: threshold,
+                                      requiresWake: options["--require-wake"] != nil, action: action.0, value: action.1)
+            try store.saveLyla(trigger, id: id, replacing: prior, approve: false)
+            return ["id": id, "approval": "pending", "review": "Settings → Ambient → LYLA → Manage Commands"]
+        case "enable", "disable", "remove":
+            guard rest.count == 1, let id = rest.first else { throw badUsage }
+            try store.mutate { doc in
+                guard let index = doc.hooks.firstIndex(where: { $0.id == id }) else {
+                    throw HookStoreError(message: "Unknown LYLA command.")
+                }
+                if sub == "remove" { doc.hooks.remove(at: index) }
+                else {
+                    doc.hooks[index].enabled = sub == "enable"
+                    if sub == "enable" { doc.hooks[index].autoDisabledReason = nil }
+                }
+            }
+            return ["id": id, "operation": sub]
+        default: throw badUsage
+        }
+    }
+}

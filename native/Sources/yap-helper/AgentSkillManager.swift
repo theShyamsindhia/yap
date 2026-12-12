@@ -169,7 +169,7 @@ struct AgentSkillConfig: Codable, Equatable {
 
 /// Manages coding-agent detection and global `SKILL.md` installation.
 struct AgentSkillManager {
-    static let skillVersion = "1.2.0"
+    static let skillVersion = "1.3.0"
     static let versionMarkerPrefix = "<!-- yap-skill-version: "
     static let versionMarkerSuffix = " -->"
 
@@ -1137,6 +1137,22 @@ struct AgentSkillManager {
         - The user's check-offs live in `agent_panel_state.json` and survive your rewrites. If you change an item's `checked` value yourself, your value wins.
         - `[MM:SS]` or `[H:MM:SS]` in text, and `timestampSeconds` on items, become clickable chips that play the meeting from that moment.
         - Links open only for `https`, `http`, and `mailto` (plus schemes the user lists in `allowedAgentURLSchemes` in `config.json`); anything else is shown as plain text.
+
+        ## LYLA hands-free commands (Beta)
+
+        Propose fixed actions when the user asks for voice automation. The user approves each new or changed command in **Settings → Ambient → LYLA assistant → Manage Commands**. Never enable listening or approve a proposal on someone’s behalf. Other voices and recordings can trigger approved commands. Avoid secrets in arguments and use a script with its own confirmation for sensitive effects.
+
+        ```bash
+        yap lyla add --id calendar --phrase "open Calendar" --app Calendar --match semantic --threshold 0.94
+        yap lyla test "launch Calendar"
+        yap lyla list
+        yap lyla disable calendar
+        ```
+
+        - Use one fixed action per ID, choosing `--app NAME`, `--shortcut NAME`, `--url HTTPS_URL` or `--cmd '/absolute/path/to/script'`. Shell actions run as the user under `/bin/sh` with a 30-second limit. No speech is inserted into the action.
+        - Set the phrase without “Hey Lyla”. `--match exact` is the default. `--match semantic` supports a limited set of English paraphrases of the entire command. The score is a rule tier. Use `--threshold` from 0.90 (default) to 1.00 (exact words). Targets and numbers must match. Use Exact for unsupported phrases.
+        - `test` is a dry run including enabled proposals. Supply the entire spoken phrase. It works on its own by default. Add `--require-wake` when creating a command to require “Hey Lyla” for that command. It never executes actions. `add --replace` resets approval. Use `enable ID`, `disable ID` or `remove ID` to manage existing commands.
+        - Listening requires Ambient, Accessibility, “Listen for voice commands” and Event Hooks for custom actions. Use the bundled helper in place of `yap` if needed.
 
         ## Event Hooks (Run Agents When Things Happen)
 

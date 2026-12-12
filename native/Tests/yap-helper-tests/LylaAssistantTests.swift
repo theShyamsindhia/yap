@@ -337,3 +337,51 @@ final class LylaAmbientTests: XCTestCase {
         XCTAssertEqual(resets, 2)
     }
 }
+
+extension LylaAssistantTests {
+    @MainActor func testCustomCommandRevalidatesAndRespectsSendAndPlayback() async throws {
+        let calendar = try LylaTrigger(phrase: "open calendar", mode: .semantic,
+                                       action: .app, value: "Calendar").hook(id: "cal")
+        for scenario in ["normal", "reset", "pending", "playing", "blocked", "changed", "focus", "stale",
+                         "dictation", "prefixed", "embedded"] {
+            let f = AssistantFixture()
+            var runs = [String]()
+            var permit: LylaRunPermit?
+            var reads = 0
+            f.assistant.customCommands = {
+                reads += 1
+                return scenario == "changed" && reads > 1 ? [] : [calendar]
+            }
+            f.assistant.runCommand = { hook, rules, token in
+                XCTAssertEqual(rules, [calendar])
+                runs.append(hook.id)
+                permit = token
+            }
+            var spoken = "Launch calendar."
+            switch scenario {
+            case "pending": await f.arm()
+            case "playing":
+                f.field.narration = { "A short reply" }
+                await f.say("Hey Lyla read this")
+            case "blocked": f.chunk(true, blocked: true)
+            case "focus": f.recognition = { [unowned f] in f.focus = FixtureField(); return f.transcript }
+            case "stale": f.recognition = { [unowned f] in f.now += 5; return f.transcript }
+            case "dictation": spoken = "Hey Lyla dictate launch calendar."
+            case "prefixed": spoken = "Hey Lila, launch calendar."
+            case "embedded": spoken = "Launch calendar and close mail."
+            default: break
+            }
+            await f.say(spoken)
+            if scenario == "reset" { f.assistant.reset() }
+            if ["normal", "reset", "prefixed"].contains(scenario) {
+                XCTAssertEqual(runs, ["cal"], scenario)
+                XCTAssertEqual(permit?.consume(), scenario != "reset", scenario)
+                XCTAssertEqual(permit?.consume(), false)
+            } else {
+                XCTAssertTrue(runs.isEmpty, scenario)
+            }
+            if scenario == "dictation" { XCTAssertEqual(f.field.inserted, ["launch calendar."]) }
+            XCTAssertTrue(f.field.presses.isEmpty)
+        }
+    }
+}

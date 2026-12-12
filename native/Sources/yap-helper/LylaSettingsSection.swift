@@ -3,6 +3,7 @@ import SwiftUI
 
 struct LylaSettingsSection: View {
     @ObservedObject var store: AppStore
+    @State private var showCommands = false
 
     private var guidance: String {
         if !store.config.ambientEnabled { return "Turn on Ambient recording below to use voice commands." }
@@ -19,8 +20,16 @@ struct LylaSettingsSection: View {
             Toggle(isOn: Binding(get: { store.config.lylaEnabled }, set: { enabled in
                 store.updateConfig { $0.lylaEnabled = enabled }
             })) {
-                Text("Listen for “Hey Lyla”")
-                Text(store.config.lylaEnabled ? guidance : "Dictate hands-free or ask Yap to read the focused window. Requires Ambient recording and Accessibility.")
+                Text("Listen for voice commands")
+                Text(store.config.lylaEnabled ? guidance : "Say a custom phrase directly, or use “Hey Lyla” to dictate or read aloud. Requires Ambient recording and Accessibility.")
+            }
+            LabeledContent {
+                Button("Manage Commands…") { showCommands = true }
+                    .sheet(isPresented: $showCommands) { LylaCommandSheet(store: store) }
+            } label: {
+                Text("Custom commands")
+                let pending = store.lylaCommands.pendingHooks.count
+                Text(pending > 0 ? "\(pending) awaiting approval" : "Say a whole phrase like “open Calendar”. No wake words needed.")
             }
             if store.config.lylaEnabled {
                 if #available(macOS 15, *) {

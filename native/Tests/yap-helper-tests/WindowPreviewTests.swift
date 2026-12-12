@@ -1970,3 +1970,29 @@ extension WindowPreviewTests {
         }
     }
 }
+
+extension WindowPreviewTests {
+    @MainActor
+    func testLylaCommandSheet() throws {
+        let store = Self.sampleStore()
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("yap-window-previews")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let calendar = try LylaTrigger(phrase: "open Calendar", mode: .semantic, threshold: 0.94,
+                                       action: .app, value: "Calendar").hook(id: "calendar")
+        let script = try LylaTrigger(phrase: "begin recording", requiresWake: true, action: .shell,
+                                     value: "/usr/local/bin/start-recording").hook(id: "record")
+        store.config.ambientEnabled = true
+        store.config.lylaEnabled = true
+        for (name, editor) in [("empty", nil), ("list", nil), ("semantic", calendar), ("script", script)] {
+            if name == "list" {
+                store.lylaCommands.document.hooks = [calendar, script]
+                store.lylaCommands.approvals = ["calendar": .approved, "record": .pending]
+            }
+            let view = LylaCommandSheet(store: store, editor: editor.map { .init($0) })
+            let rep = try renderView(view, size: CGSize(width: 520, height: 530),
+                                     appearance: editor == nil ? .aqua : .darkAqua)
+            try XCTUnwrap(rep.representation(using: .png, properties: [:]))
+                .write(to: directory.appendingPathComponent("lyla-commands-\(name).png"))
+        }
+    }
+}

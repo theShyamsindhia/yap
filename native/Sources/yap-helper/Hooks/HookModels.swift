@@ -171,6 +171,7 @@ struct EventHook: Codable, Equatable, Identifiable, Sendable {
     var events: [HookEventType]
     /// Executed via `/bin/sh -c <command>`.
     var command: String
+    var lyla: LylaTrigger?
     /// Defaults to `~` (Paths.home).
     var workingDirectory: String?
     /// Static env (includes the caller's PATH captured on `yap hook add`).
@@ -234,7 +235,7 @@ struct EventHook: Codable, Equatable, Identifiable, Sendable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, name, enabled, events, command, workingDirectory, env, timeoutSeconds, filter
+        case id, name, enabled, events, command, lyla, workingDirectory, env, timeoutSeconds, filter
         case allowWhenHistoryOff, actions, allowAmbientText, cooldownSeconds
         case createdBy, createdAt, approvalSeal, autoDisabledReason
     }
@@ -256,6 +257,7 @@ struct EventHook: Codable, Equatable, Identifiable, Sendable {
             throw DecodingError.dataCorruptedError(forKey: .events, in: c, debugDescription: "hook has no events")
         }
         command = try c.decode(String.self, forKey: .command)
+        lyla = try c.decodeIfPresent(LylaTrigger.self, forKey: .lyla)
         guard !command.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw DecodingError.dataCorruptedError(forKey: .command, in: c, debugDescription: "hook command is empty")
         }
@@ -285,6 +287,7 @@ struct EventHook: Codable, Equatable, Identifiable, Sendable {
         try c.encode(enabled, forKey: .enabled)
         try c.encode(events, forKey: .events)
         try c.encode(command, forKey: .command)
+        try c.encodeIfPresent(lyla, forKey: .lyla)
         try c.encodeIfPresent(workingDirectory, forKey: .workingDirectory)
         try c.encodeIfPresent(env, forKey: .env)
         try c.encodeIfPresent(timeoutSeconds, forKey: .timeoutSeconds)
@@ -330,6 +333,7 @@ struct EventHook: Codable, Equatable, Identifiable, Sendable {
         var actions: [String]?
         var allowAmbientText: Bool?
         var cooldownSeconds: Double?
+        var lyla: LylaTrigger?
     }
 
     var securityFields: SecurityFields {
@@ -337,7 +341,7 @@ struct EventHook: Codable, Equatable, Identifiable, Sendable {
             id: id, events: events.map(\.rawValue), command: command, workingDirectory: workingDirectory,
             env: env, filter: filter, allowWhenHistoryOff: allowWhenHistoryOff,
             actions: actions.map { $0.map(\.rawValue) }, allowAmbientText: allowAmbientText ? true : nil,
-            cooldownSeconds: cooldownSeconds)
+            cooldownSeconds: cooldownSeconds, lyla: lyla)
     }
 }
 

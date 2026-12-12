@@ -53,9 +53,10 @@ enum LylaMatcher {
     private static let forbidden: Set<String> = [
         "hey", "dictate", "and", "then", "or", "but", "also", "instead", "except", "unless",
         "if", "when", "while", "before", "after", "because", "otherwise", "whether", "until",
-        "not", "no", "never", "nothing", "neither", "nor", "without", "dont", "cannot", "cant",
-        "wont", "wouldnt", "shouldnt", "isnt", "wasnt", "didnt", "do", "avoid", "skip",
-        "quote", "unquote", "quoted", "say", "said", "repeat", "ignore", "maybe"
+        "no", "never", "nothing", "neither", "nor", "without", "dont", "cannot", "cant",
+        "wont", "wouldnt", "shouldnt", "isnt", "wasnt", "didnt", "doesnt", "avoid", "skip",
+        "quote", "unquote", "quoted", "say", "said", "repeat", "ignore", "maybe",
+        "plus", "followed", "however", "finally"
     ]
     private static let reserved: Set<String> = [
         "send message", "confirm send", "cancel", "stop", "whats going on", "what is going on", "read this"
@@ -70,6 +71,8 @@ enum LylaMatcher {
             guard raw.utf8.count <= 256 else { return nil }
             var text = raw.trimmingCharacters(in: .whitespaces).lowercased()
             if let last = text.last, ".!?".contains(last) { text.removeLast() }
+            if text.hasSuffix(", please") { text.removeLast(8); text += " please" }
+            if text.hasPrefix("please, ") { text.removeFirst(8); text = "please " + text }
             // Never strip punctuation through a sentence, quotation, contraction
             // or number. In particular "don't" cannot become "do" or "dont".
             guard text.unicodeScalars.allSatisfy({ $0 == " " || CharacterSet.alphanumerics.contains($0) })
@@ -85,9 +88,15 @@ enum LylaMatcher {
             }
             if words.last == "please" { words.removeLast() }
             guard !words.isEmpty, !words.contains("please"),
+                  !words.dropFirst().contains(where: Command.actionStarts.contains),
                   !reserved.contains(words.joined(separator: " ")) else { return nil }
             core = words
             command = Command(words)
+            // Treat the proper name as a target only for an unambiguous toggle.
+            if words.contains("not") {
+                guard let command, ["enable", "disable"].contains(command.intent),
+                      command.target == "do not disturb" else { return nil }
+            }
         }
 
         // Ordered similarity tiers, not probabilities. Only literal matches score 1.
@@ -110,8 +119,9 @@ enum LylaMatcher {
             "focus mode", "dark mode", "airplane mode", "screen", "terminal", "settings"
         ]
         static let intents: [String: String] = [
-            "open": "open", "launch": "open", "close": "close", "quit": "quit",
-            "start": "start", "begin": "start", "stop": "stop", "end": "end",
+            "open": "open", "launch": "open", "pull up": "open", "bring up": "open",
+            "close": "close", "quit": "quit", "take": "screenshot", "capture": "screenshot",
+            "start": "start", "begin": "start", "stop": "stop", "end": "end", "cancel": "cancel",
             "enable": "enable", "turn on": "enable", "switch on": "enable",
             "disable": "disable", "turn off": "disable", "switch off": "disable",
             "increase": "increase", "raise": "increase", "lower": "lower", "decrease": "lower",
@@ -121,6 +131,7 @@ enum LylaMatcher {
             "set": "set", "mute": "mute", "unmute": "unmute", "lock": "lock", "unlock": "unlock",
             "hide": "hide", "send": "send", "read": "read", "save": "save", "check": "check"
         ]
+        static let actionStarts = Set(intents.keys.compactMap { $0.split(separator: " ").first.map(String.init) })
         let verb: String
         let intent: String
         let target: String
@@ -135,13 +146,20 @@ enum LylaMatcher {
             if postposed {
                 guard object.first != "on", object.first != "off" else { return nil }
                 verb = first + " " + object.removeLast()
-            } else if toggle || first == "search" || first == "look" {
+            } else if toggle || ["search", "look", "pull", "bring"].contains(first) {
                 verb = first + " " + object.removeFirst()
             } else {
                 verb = first
             }
             guard let intent = Self.intents[verb], !object.isEmpty else { return nil }
             self.intent = intent
+            if intent == "screenshot" {
+                article = object.first == "a"
+                if article { object = object.dropFirst() }
+                guard object.elementsEqual(["screenshot"]) || object.elementsEqual(["screen", "shot"]) else { return nil }
+                target = "screenshot"
+                return
+            }
             article = object.first == "the" && Self.commonTargets.contains(object.dropFirst().joined(separator: " "))
             if article { object = object.dropFirst() }
             target = object.joined(separator: " ")

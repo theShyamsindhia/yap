@@ -5,6 +5,15 @@ struct LylaMatchRule: Sendable {
     let phrase: String
     let semantic: Bool
     let threshold: Double
+    let requiresWake: Bool
+
+    init(id: String, phrase: String, semantic: Bool, threshold: Double, requiresWake: Bool = false) {
+        self.id = id
+        self.phrase = phrase
+        self.semantic = semantic
+        self.threshold = threshold
+        self.requiresWake = requiresWake
+    }
 }
 
 /// A bounded English command grammar. Sentence similarity alone ranks changed
@@ -17,9 +26,9 @@ enum LylaMatcher {
     static func match(_ transcript: String, rules: [LylaMatchRule]) -> (id: String, score: Double)? {
         guard !rules.isEmpty, rules.count <= 256, transcript.utf8.count <= 512 else { return nil }
         let text = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let wake = text.range(of: #"^hey[ ,]+l[yi]la[ ,.!?:]+"#,
-                                    options: [.regularExpression, .caseInsensitive]),
-              let request = Phrase(String(text[wake.upperBound...])) else { return nil }
+        let wake = text.range(of: #"^hey[ ,]+l[yi]la[ ,.!?:]+"#,
+                              options: [.regularExpression, .caseInsensitive])
+        guard let request = Phrase(wake.map { String(text[$0.upperBound...]) } ?? text) else { return nil }
 
         var ids = Set<String>()
         var exact: String?
@@ -29,13 +38,15 @@ enum LylaMatcher {
             guard !rule.id.isEmpty, rule.id.utf8.count <= 256, ids.insert(rule.id).inserted,
                   (0...1).contains(rule.threshold), let phrase = Phrase(rule.phrase) else { return nil }
             if phrase.literal == request.literal {
-                guard exact == nil else { return nil }
+                guard exact == nil, wake != nil || !rule.requiresWake else { return nil }
                 exact = rule.id
             } else if let score = request.similarity(to: phrase) {
                 // A more restrictive rule must never redirect speech to its
                 // more permissive neighbor. Count even exact-only competitors.
                 equivalents += 1
-                if rule.semantic && score >= rule.threshold { candidate = (rule.id, score) }
+                if rule.semantic, score >= rule.threshold, wake != nil || !rule.requiresWake {
+                    candidate = (rule.id, score)
+                }
             }
         }
         if let exact { return (exact, 1) }
@@ -51,7 +62,7 @@ enum LylaMatcher {
     }
 
     private static let forbidden: Set<String> = [
-        "hey", "dictate", "and", "then", "or", "but", "also", "instead", "except", "unless",
+        "hey", "lyla", "lila", "dictate", "and", "then", "or", "but", "also", "instead", "except", "unless",
         "if", "when", "while", "before", "after", "because", "otherwise", "whether", "until",
         "no", "never", "nothing", "neither", "nor", "without", "dont", "cannot", "cant",
         "wont", "wouldnt", "shouldnt", "isnt", "wasnt", "didnt", "doesnt", "avoid", "skip",

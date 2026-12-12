@@ -9,7 +9,7 @@ enum NearbyAmbientCopy {
         case .session: return "this session"
         case .oneHour: return "1 hour"
         case .today: return "rest of today"
-        case .always: return "always"
+        case .always: return "until you unmute"
         }
     }
 
@@ -144,8 +144,11 @@ struct NearbyAmbientStatusRail: View {
                 railAction("Try again") {
                     store.requestMuteSelfFromAmbient(
                         peerIds: [listener.peerId],
-                        scope: listener.muteScope ?? .session
+                        scope: listener.muteScope ?? .always
                     )
+                }
+                if listener.muteScope == .always {
+                    railAction("Cancel mute") { store.onUnmuteSelfFromAmbient?(listener.peerId) }
                 }
                 railAction("Mute while I talk") {
                     store.onSetAmbientTalkMute?([listener.peerId], true, .session)
@@ -325,7 +328,10 @@ struct NearbyAmbientStatusRail: View {
 
             if listener.lastMuteError != nil {
                 railAction("Try again") {
-                    store.requestMuteSelfFromAmbient(peerIds: [listener.peerId], scope: listener.muteScope ?? .session)
+                    store.requestMuteSelfFromAmbient(peerIds: [listener.peerId], scope: listener.muteScope ?? .always)
+                }
+                if listener.muteScope == .always {
+                    railAction("Cancel mute") { store.onUnmuteSelfFromAmbient?(listener.peerId) }
                 }
             } else if listener.isConfirmedMuted {
                 erase5mAction(for: listener)
@@ -360,7 +366,7 @@ struct NearbyAmbientStatusRail: View {
     private func muteControl(label: String, peerIds: [String]) -> some View {
         HStack(spacing: 0) {
             Button {
-                store.requestMuteSelfFromAmbient(peerIds: peerIds, scope: .session)
+                store.requestMuteSelfFromAmbient(peerIds: peerIds)
             } label: {
                 Text(label)
                     .font(.system(size: 11, weight: .medium))
@@ -370,6 +376,7 @@ struct NearbyAmbientStatusRail: View {
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .help("Stay muted on these Macs until you unmute")
 
             Rectangle()
                 .fill(Surface.hairline(scheme))
@@ -770,7 +777,7 @@ struct NearbyAmbientVoiceCheckSheet: View {
                 Text("Muted from \(listenerName)’s Ambient")
                     .font(.system(size: 13.5, weight: .semibold))
             }
-            Text("Your Voice ID is saved locally. \(listenerName)’s Mac is dropping your voice for \(NearbyAmbientCopy.scopeLabel(scope)).")
+            Text("Your Voice ID is saved locally. \(listenerName)’s Mac is dropping your voice \(scope == .always ? "" : "for ")\(NearbyAmbientCopy.scopeLabel(scope)).")
                 .font(.system(size: 11.5))
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -1322,7 +1329,7 @@ struct AmbientMutedPeersPopover: View {
                             Text(peer.displayName)
                                 .font(.system(size: 12, weight: .semibold))
                                 .foregroundStyle(.primary)
-                            Text("since \(NearbyAmbientCopy.shortTime(peer.since)) · \(NearbyAmbientCopy.scopeLabel(peer.scope))")
+                            Text("since \(NearbyAmbientCopy.shortTime(peer.since)) · \(peer.scope == .always ? "until they unmute" : NearbyAmbientCopy.scopeLabel(peer.scope))")
                                 .font(.system(size: 10.5))
                                 .foregroundStyle(.secondary)
                             if peer.didEraseRecent {

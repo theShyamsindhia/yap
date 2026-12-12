@@ -68,6 +68,26 @@ final class LylaMatcherTests: XCTestCase {
         }
     }
 
+    func testCommonCommandsAndScopedProperName() {
+        for (phrase, spoken) in [
+            ("open my calendar", "pull up my calendar, please"),
+            ("pull up calendar", "please, open the calendar"), ("open Safari", "launch Safari"),
+            ("begin recording", "start recording"), ("take a screenshot", "capture a screen shot"),
+            ("turn on do not disturb", "switch Do Not Disturb on"), ("disable do not disturb", "turn off Do Not Disturb")
+        ] {
+            XCTAssertTrue(LylaMatcher.supportsSemantic(phrase), phrase)
+            XCTAssertEqual(LylaMatcher.match("Hey Lila, " + spoken, rules: [rule(phrase)])?.id, "a", spoken)
+        }
+        for phrase in ["do not disturb", "do not turn on do not disturb", "do not open calendar",
+                       "open calendar close mail", "open notes cancel", "open calendar plus mail",
+                       "turn off do not disturb then open mail", "disable do not disturb later"] {
+            XCTAssertNil(LylaMatcher.normalizedPhrase(phrase), phrase)
+        }
+        XCTAssertFalse(LylaMatcher.supportsSemantic("take a message"))
+        XCTAssertNil(LylaMatcher.match("Hey Lyla turn Do Not Disturb off", rules: [rule("enable do not disturb")]))
+        XCTAssertNil(LylaMatcher.match("Hey Lyla open your calendar", rules: [rule("open my calendar")]))
+    }
+
     func testExactWinsAndSemanticCollisionsAbstainInEitherOrder() {
         let exact = rule("launch calendar", "b", semantic: false)
         for rules in [[rule(), exact], [exact, rule()]] {

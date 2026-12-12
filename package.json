@@ -30,6 +30,7 @@
   },
   "files": [
     "NOTICE",
+    "CHANGELOG.md",
     "bin",
     "scripts",
     "native/Package.swift",

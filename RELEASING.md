@@ -77,7 +77,7 @@ xcrun notarytool history --keychain-profile yap-notary
 1. Ensure `main` is up to date and clean (`git status --short`).
 2. Bump the version in:
    - `package.json` (`"version": "X.Y.Z"`)
-   - `CHANGELOG.md` (add a `## X.Y.Z` section at the top)
+   - `CHANGELOG.md` (add a `## X.Y.Z · Dec 12, 2026` heading with the actual release date and short bullets at the top). Yap bundles this file for its offline Changelog window.
    - `README.md` (update the latest DMG filename `Yap-X.Y.Z-arm64.dmg`)
 3. Run the full test and syntax checks:
 

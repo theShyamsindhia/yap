@@ -1930,3 +1930,23 @@ final class WindowPreviewTests: XCTestCase {
 private extension String {
     var capitalizingFirst: String { prefix(1).uppercased() + dropFirst() }
 }
+
+extension WindowPreviewTests {
+    @MainActor
+    func testChangelogRendersInBothAppearances() throws {
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+        let notes = try String(contentsOf: root.appendingPathComponent("CHANGELOG.md"), encoding: .utf8)
+        let entries = ChangelogEntry.parse(notes)
+        let version = try XCTUnwrap(entries.first?.version)
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("yap-window-previews")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        for (appearance, name, size) in [(NSAppearance.Name.darkAqua, "dark", CGSize(width: 540, height: 560)),
+                                         (.aqua, "light", CGSize(width: 360, height: 400))] {
+            let view = ChangelogView(installedVersion: version, entries: entries)
+            let image = try renderView(view, size: size, appearance: appearance)
+            try XCTUnwrap(image.representation(using: .png, properties: [:]))
+                .write(to: directory.appendingPathComponent("changelog-\(name).png"))
+        }
+    }
+}

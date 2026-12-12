@@ -149,6 +149,7 @@ mkdirSync(path.join(contents, 'MacOS'), { recursive: true })
 mkdirSync(path.join(contents, 'Resources'), { recursive: true })
 
 // Regenerate with `swift scripts/make-icon.swift`.
+cpSync(path.join(root, 'CHANGELOG.md'), path.join(contents, 'Resources', 'CHANGELOG.md'))
 cpSync(path.join(native, 'Resources', 'AppIcon.icns'), path.join(contents, 'Resources', 'AppIcon.icns'))
 const multilingualWorker = path.join(root, 'scripts', 'meeting-multilingual-asr.py')
 if (existsSync(multilingualWorker)) {

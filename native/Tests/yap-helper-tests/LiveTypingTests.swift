@@ -1623,3 +1623,73 @@ final class LiveTypingTests: XCTestCase {
         }
     }
 }
+
+extension LiveTypingTests {
+    func testLiveFirstHypothesisAndImmediateTailRevision() {
+        var preview = StablePrefixConsensus()
+        func show(_ text: String, editable: Bool = true) -> ConsensusUpdate {
+            preview.preview(hypothesis: text, trailingSilenceSeconds: 0, now: 1, canRevise: editable)
+        }
+        XCTAssertEqual(show("Hello.").appendWords, ["Hello"])
+        XCTAssertTrue(show("Hello.").appendWords.isEmpty)
+        let second = show("Hello work.")
+        XCTAssertEqual(second.appendWords, ["work"])
+        let third = show("Hello world today.")
+        XCTAssertEqual(third.replaceLastWord, WordReplacement(oldWord: "work", newWord: "world"))
+        XCTAssertEqual(third.appendWords, ["today"])
+        XCTAssertNil(show("Hello world tomorrow", editable: false).replaceLastWord)
+        XCTAssertEqual(preview.emittedWords, ["Hello", "world", "today"])
+        let typed = preview.emittedWords.joined(separator: " ") + " "
+        let polished = "Hello, world today!"
+        let patch = KeyUpSuffixDiff.compute(alreadyTyped: typed, finalText: polished)
+        XCTAssertEqual(String(typed.dropLast(patch.backspaceCount)) + patch.textToInsert, polished)
+    }
+
+    func testLiveFirstWordCanChangeAndDoesNotFlashFillersOrSendCommands() {
+        var preview = StablePrefixConsensus()
+        func show(_ text: String) -> ConsensusUpdate {
+            preview.preview(hypothesis: text, trailingSilenceSeconds: 0, now: 1, canRevise: true)
+        }
+        XCTAssertTrue(show("Um").appendWords.isEmpty)
+        XCTAssertTrue(show("tr").appendWords.isEmpty)
+        XCTAssertEqual(show("Time").appendWords, ["Time"])
+        let corrected = show("Timer for ten minutes")
+        XCTAssertEqual(corrected.replaceLastWord, WordReplacement(oldWord: "Time", newWord: "Timer"))
+        XCTAssertEqual(corrected.appendWords, ["for", "ten", "minutes"])
+        XCTAssertTrue(show("Timer for ten minutes").appendWords.isEmpty)
+        XCTAssertEqual(show("Timer for ten minutes please").appendWords, ["please"])
+        let rules = VoiceCommandRule.defaults
+        XCTAssertTrue(VoiceCommandMatcher.isStandalonePrefix("Send.", rules: rules))
+        XCTAssertTrue(VoiceCommandMatcher.isStandalonePrefix("Send message!", rules: rules))
+        XCTAssertFalse(VoiceCommandMatcher.isStandalonePrefix("Send flowers", rules: rules))
+        XCTAssertFalse(VoiceCommandMatcher.isStandalonePrefix("Send", rules: []))
+    }
+
+    func testLiveReadyTranscriptRequiresCurrentSpeechAndVocabulary() {
+        let box = SpeculationBox()
+        func timeline(_ end: Double, loud: Double = 2) -> Recorder.CaptureTimeline {
+            .init(totalSeconds: end, loudEndSeconds: loud, heard: true, noiseFloorReady: true)
+        }
+        func accepted(_ clock: Recorder.CaptureTimeline, version: Int = 8, take: UInt64 = 7) -> Transcriber.Transcript? {
+            box.coveredTranscript(take: take, timeline: clock, screenVersion: version,
+                                  stopSilenceSeconds: 0.10, maxUncoveredSeconds: 0.10)
+        }
+        XCTAssertNil(box.livePartial(take: 7, timeline: timeline(2.04), screenVersion: 8))
+        XCTAssertTrue(box.shouldAttempt(take: 7, loudEnd: 2, coveredEnd: 2.04, refreshInterval: 0.06))
+        XCTAssertEqual(box.livePartial(take: 7, timeline: timeline(2.04), screenVersion: 8), "")
+        box.recordPendingASR(take: 7, loudEnd: 2, coveredEnd: 2.04, raw: "hello", screenVersion: 8,
+                             acoustic: ["term": 2])
+        XCTAssertEqual(box.livePartial(take: 7, timeline: timeline(2.04), screenVersion: 8), "hello")
+        XCTAssertNil(accepted(timeline(2.04)))
+        XCTAssertTrue(box.extendCoverageIfUnchanged(take: 7, loudEnd: 2, coveredEnd: 2.12,
+                                                    raw: "hello", screenVersion: 8))
+        box.seal(take: 7)
+        XCTAssertEqual(accepted(timeline(2.15))?.text, "hello")
+        XCTAssertEqual(accepted(timeline(2.15))?.acoustic, ["term": 2])
+        XCTAssertNil(accepted(timeline(2.15), version: 9))
+        XCTAssertNil(accepted(timeline(2.15), take: 8))
+        XCTAssertNil(accepted(timeline(2.15, loud: 2.01)))
+        XCTAssertNil(accepted(timeline(2.35)))
+        XCTAssertNil(box.livePartial(take: 7, timeline: timeline(2.15, loud: 2.12), screenVersion: 8))
+    }
+}

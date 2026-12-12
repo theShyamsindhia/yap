@@ -145,6 +145,46 @@ struct StablePrefixConsensus: Sendable {
         ).appendWords
     }
 
+    /// Present an unambiguous extension immediately. If the decoder revises the
+    /// last word, replace only that word and only while the editor is untouched.
+    /// Upstream changes still go through content anchoring and shift recovery.
+    mutating func preview(
+        hypothesis: String, trailingSilenceSeconds: Double, now: TimeInterval,
+        canRevise: Bool
+    ) -> ConsensusUpdate {
+        var words = Self.tokenize(hypothesis)
+        guard let last = words.last else { return .empty }
+        // Offline decoders often punctuate every partial as if speech ended.
+        // Leave that provisional stop to final polish instead of typing it mid-sentence.
+        if last.hasSuffix("."), last.count > 1, !last.dropLast().contains(".") {
+            words[words.count - 1].removeLast()
+        }
+        let norm = words.map(Self.normalizeToken)
+        let count = consumedNormalized.count
+        var replacement: WordReplacement?
+        if !norm.starts(with: consumedNormalized) {
+            guard canRevise, let last = emittedWords.last, last.count <= 32,
+                  consumedNormalized.last == Self.normalizeToken(last),
+                  norm.count >= count, count > 0,
+                  norm.starts(with: consumedNormalized.dropLast()),
+                  !Self.isStreamingBareFiller(words[count - 1]),
+                  !Self.isStreamingTruncatedFragment(words[count - 1]),
+                  !Self.isStreamingSingleConsonantFragment(words[count - 1])
+            else {
+                return ingestUpdate(hypothesis: hypothesis, trailingSilenceSeconds: trailingSilenceSeconds,
+                                    now: now, allowSingleWordReplace: canRevise)
+            }
+            replacement = WordReplacement(oldWord: last, newWord: words[count - 1])
+            emittedWords[emittedWords.count - 1] = words[count - 1]
+            consumedNormalized[count - 1] = norm[count - 1]
+        }
+        pendingReplacement = nil
+        previousWords = words
+        previousNormalized = norm
+        return emit(words: words, norm: norm, currAnchorEnd: count, confirmedCount: words.count - count,
+                    didShift: false, pauseFlush: false, replacement: replacement)
+    }
+
     /// Feeds the latest cumulative partial hypothesis from incremental ASR and returns newly
     /// confirmed words and/or a 3-pass-confirmed 1-word live replacement.
     mutating func ingestUpdate(
@@ -324,6 +364,14 @@ struct StablePrefixConsensus: Sendable {
             )
         }
 
+        return emit(words: words, norm: norm, currAnchorEnd: currAnchorEnd, confirmedCount: confirmedCount,
+                    didShift: didShift, pauseFlush: effectiveLag == 0, replacement: nil)
+    }
+
+    private mutating func emit(
+        words: [String], norm: [String], currAnchorEnd: Int, confirmedCount: Int,
+        didShift: Bool, pauseFlush: Bool, replacement: WordReplacement?
+    ) -> ConsensusUpdate {
         // Hold back trailing bare vocal hesitation fillers and 1–2 letter consonant-only non-word
         // fragments at the streaming boundary until a later ASR update confirms or replaces them.
         var emitCount = confirmedCount
@@ -343,7 +391,7 @@ struct StablePrefixConsensus: Sendable {
         guard emitCount > 0 else {
             return ConsensusUpdate(
                 appendWords: [],
-                replaceLastWord: nil,
+                replaceLastWord: replacement,
                 didIndexShift: didShift,
                 didPauseFlush: false,
                 suppressedStutters: 0
@@ -388,13 +436,13 @@ struct StablePrefixConsensus: Sendable {
         }
 
         expectedEndIndex = currAnchorEnd + emitCount
-        if effectiveLag == 0, !newlyConfirmed.isEmpty {
+        if pauseFlush, !newlyConfirmed.isEmpty {
             didPauseFlush = true
         }
 
         return ConsensusUpdate(
             appendWords: newlyConfirmed,
-            replaceLastWord: nil,
+            replaceLastWord: replacement,
             didIndexShift: didShift,
             didPauseFlush: didPauseFlush,
             suppressedStutters: suppressed
@@ -1992,12 +2040,12 @@ final class LiveDictationTyper: @unchecked Sendable {
         let autoCopiedFullText: Bool
     }
 
-    /// Incremental ASR poll cadence in `.live` (~160 ms).
-    static let pollIntervalNs: UInt64 = 160_000_000
+    /// Target start-to-start interval. Inference time counts toward the interval.
+    static let pollIntervalNs: UInt64 = 100_000_000
     /// Slowed ASR poll cadence while in `.held` (`1 Hz`).
     static let heldPollIntervalNs: UInt64 = 1_000_000_000
-    /// Initial speech accumulation wait before the first incremental pass (~220 ms).
-    static let initialPollDelayNs: UInt64 = 220_000_000
+    /// Initial speech accumulation wait before the first incremental pass (one 250 ms audio window).
+    static let initialPollDelayNs: UInt64 = 250_000_000
     /// Maximum duration a Parked tail waits for the user to return to the origin app/field.
     static let parkedTimeoutSeconds: TimeInterval = 60.0
     /// Return safety check retry schedule (150 ms initial wait, 3× total within 400 ms).
@@ -2284,10 +2332,11 @@ final class LiveDictationTyper: @unchecked Sendable {
 
                 switch currentState {
                 case .live:
+                    let started = DispatchTime.now().uptimeNanoseconds
                     if !self.verifyOriginFocusLocked() {
                         self.transitionToHeld(reason: "poll_focus_check")
                     } else if let hypothesis = await fetchPartialHypothesis(), !hypothesis.isEmpty {
-                        guard self.sessionID == session else { break }
+                        guard !Task.isCancelled, self.sessionID == session else { break }
                         if self.stateMachine.state == .live {
                             if !self.verifyOriginFocusLocked() {
                                 self.transitionToHeld(reason: "post_asr_focus_check")
@@ -2305,12 +2354,15 @@ final class LiveDictationTyper: @unchecked Sendable {
                             )
                         }
                     }
-                    try? await Task.sleep(nanoseconds: Self.pollIntervalNs)
+                    let elapsed = DispatchTime.now().uptimeNanoseconds - started
+                    if elapsed < Self.pollIntervalNs {
+                        try? await Task.sleep(nanoseconds: Self.pollIntervalNs - elapsed)
+                    }
 
                 case .held:
                     // Slowed 1 Hz poll while held — buffers newly spoken words cleanly in memory.
                     if let hypothesis = await fetchPartialHypothesis(), !hypothesis.isEmpty {
-                        guard self.sessionID == session else { break }
+                        guard !Task.isCancelled, self.sessionID == session else { break }
                         if case .held = self.stateMachine.state {
                             self.bufferHeldHypothesis(
                                 hypothesis,
@@ -2321,7 +2373,7 @@ final class LiveDictationTyper: @unchecked Sendable {
                     try? await Task.sleep(nanoseconds: Self.heldPollIntervalNs)
 
                 case .draining:
-                    // Wait briefly for draining to complete before resuming 160 ms polling.
+                    // Wait briefly for draining to complete before resuming live polling.
                     try? await Task.sleep(nanoseconds: 80_000_000)
 
                 case .detached, .idle, .listening, .parked, .landed:
@@ -2334,15 +2386,24 @@ final class LiveDictationTyper: @unchecked Sendable {
     @MainActor
     private func processLiveHypothesis(_ hypothesis: String, trailingSilence: Double, session: UInt64) async {
         let now = ProcessInfo.processInfo.systemUptime
-        let update = consensus.ingestUpdate(
-            hypothesis: hypothesis,
-            trailingSilenceSeconds: trailingSilence,
-            now: now,
-            allowSingleWordReplace: !userTouched
-        )
+        // A standalone "send message" must not type its own trigger into the field.
+        if !didEmitText, let config = activeConfig, config.voiceCommandsEnabled,
+           VoiceCommandMatcher.isStandalonePrefix(hypothesis, rules: config.voiceCommands) { return }
+        let update: ConsensusUpdate
+        if !focusProof.isOpaqueTerminal, !stateMachine.everLeftLive, !userTouched {
+            update = consensus.preview(
+                hypothesis: hypothesis, trailingSilenceSeconds: trailingSilence, now: now,
+                canRevise: pendingWordQueue.isEmpty && typingTask == nil &&
+                    alreadyTypedText.count > frozenTypedOffset)
+        } else {
+            update = consensus.ingestUpdate(
+                hypothesis: hypothesis, trailingSilenceSeconds: trailingSilence,
+                now: now, allowSingleWordReplace: !userTouched)
+        }
 
         if let replacement = update.replaceLastWord, !userTouched {
             await applySingleWordReplacement(replacement, session: session)
+            guard !Task.isCancelled, sessionID == session, stateMachine.state == .live else { return }
         }
 
         if !update.appendWords.isEmpty {
@@ -2788,8 +2849,8 @@ final class LiveDictationTyper: @unchecked Sendable {
 
     // MARK: - Key-Up Finalization & Cancellation
 
-    /// Synchronously halts the incremental ASR poll loop right at `keyUp` so the `Transcriber`
-    /// actor is immediately free for final transcription. Preserves `heldBufferWords` and
+    /// Cancel queued previews at key-up. An in-flight decode may still finish,
+    /// but its result must never be typed after release. Preserves `heldBufferWords` and
     /// `alreadyTypedText` for key-up finalization / Parking / Detached smart clipboard.
     @MainActor
     func stopPolling() {
@@ -2854,7 +2915,7 @@ final class LiveDictationTyper: @unchecked Sendable {
             return .fallthroughToInserter
 
         case .finalizeLive(let allowPostActions):
-            if !patch.isNoOp, verifyOriginFocusLocked() {
+            if !patch.isNoOp {
                 await applyFinalPatch(patch, finalText: effectiveFinalPasteText, shimmer: shimmer && shimmerEnabled)
             }
             finishVisualsAndLocator(immediately: false)
@@ -3012,12 +3073,7 @@ final class LiveDictationTyper: @unchecked Sendable {
 
                 let word = self.pendingWordQueue.removeFirst()
                 await self.typeSingleWord(word, session: session, addTrailingSpace: true)
-                if !self.pendingWordQueue.isEmpty,
-                   self.sessionID == session,
-                   self.stateMachine.state == .live
-                {
-                    try? await Task.sleep(nanoseconds: SyntheticUnicodeTyper.interChunkDelayNanoseconds)
-                }
+                if !self.pendingWordQueue.isEmpty { await Task.yield() }
             }
         }
     }
@@ -3079,6 +3135,7 @@ final class LiveDictationTyper: @unchecked Sendable {
                 }
             }
 
+            guard pollTask != nil else { return }
             let charCount = word.count
             let measurement = await Task.detached(priority: .userInitiated) {
                 await locatorRef.resolveWordBounds(expectedCharCount: charCount)
@@ -3186,7 +3243,7 @@ final class LiveDictationTyper: @unchecked Sendable {
 
         for idx in 0..<deleteCount {
             let focusOK = (idx % 8 == 0) ? verifyOriginFocusLocked() : isOriginAppFrontmost()
-            guard sessionID == session, stateMachine.state == .live, !userTouched, focusOK else {
+            guard !Task.isCancelled, sessionID == session, stateMachine.state == .live, !userTouched, focusOK else {
                 return
             }
             SyntheticUnicodeTyper.postBackspace(source: eventSource)
@@ -3206,7 +3263,7 @@ final class LiveDictationTyper: @unchecked Sendable {
         let chunks = SyntheticUnicodeTyper.utf16Chunks(for: replacementStr)
         let chunkDelay = SyntheticUnicodeTyper.interChunkDelayNanoseconds(chunkCount: chunks.count)
         for (idx, chunk) in chunks.enumerated() {
-            guard sessionID == session, stateMachine.state == .live, !userTouched, verifyOriginFocusLocked() else {
+            guard !Task.isCancelled, sessionID == session, stateMachine.state == .live, !userTouched, verifyOriginFocusLocked() else {
                 return
             }
             SyntheticUnicodeTyper.postChunk(chunk, source: eventSource)
@@ -3215,7 +3272,6 @@ final class LiveDictationTyper: @unchecked Sendable {
                 try? await Task.sleep(nanoseconds: chunkDelay)
             }
         }
-        Log.info("live typing: 1-word live replace \"\(replacement.oldWord)\" → \"\(replacement.newWord)\"")
     }
 
     /// Runs Pause Snap once per open sentence after `>= 0.45 s` silence, then freezes that sentence
@@ -3242,7 +3298,7 @@ final class LiveDictationTyper: @unchecked Sendable {
 
         for idx in 0..<plan.backspaceCount {
             let focusOK = (idx % 8 == 0) ? verifyOriginFocusLocked() : isOriginAppFrontmost()
-            guard sessionID == session, stateMachine.state == .live, !userTouched, focusOK else {
+            guard !Task.isCancelled, sessionID == session, stateMachine.state == .live, !userTouched, focusOK else {
                 return
             }
             SyntheticUnicodeTyper.postBackspace(source: eventSource)
@@ -3262,7 +3318,7 @@ final class LiveDictationTyper: @unchecked Sendable {
         let chunks = SyntheticUnicodeTyper.utf16Chunks(for: plan.replacementText)
         let chunkDelay = SyntheticUnicodeTyper.interChunkDelayNanoseconds(chunkCount: chunks.count)
         for (idx, chunk) in chunks.enumerated() {
-            guard sessionID == session, stateMachine.state == .live, !userTouched, verifyOriginFocusLocked() else {
+            guard !Task.isCancelled, sessionID == session, stateMachine.state == .live, !userTouched, verifyOriginFocusLocked() else {
                 return
             }
             SyntheticUnicodeTyper.postChunk(chunk, source: eventSource)

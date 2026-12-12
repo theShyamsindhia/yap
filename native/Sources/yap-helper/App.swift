@@ -1991,6 +1991,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         let streamTranscriber = streamingTranscriber
         let streamTakeID = activeStreamingTakeID
         let screenBox = self.screenVocabBox
+        let speculation = self.speculation
         let rec = self.recorder
         let pollTracker = LivePollWatermark()
 
@@ -2009,8 +2010,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                 }
             ) {
                 let timeline = rec.captureTimeline
-                guard timeline.heard, timeline.totalSeconds >= 0.25 else { return nil }
+                guard !Task.isCancelled, timeline.heard, timeline.totalSeconds >= 0.25 else { return nil }
 
+                // During a pause the audio feed already decodes the same samples for final
+                // polish. Publish that raw result without queueing a duplicate model pass.
+                if let streamTakeID,
+                   let partial = speculation.livePartial(take: streamTakeID, timeline: timeline,
+                                                          screenVersion: screenBox.snapshot().version) {
+                    return partial
+                }
+
+                guard await pollTracker.shouldTranscribe(endSeconds: timeline.totalSeconds,
+                                                         minDelta: 0.09), !Task.isCancelled else { return nil }
                 if useStreaming, let streamTranscriber, let streamTakeID {
                     if let spec = await streamTranscriber.speculate(generation: streamTakeID), !spec.isEmpty {
                         return spec
@@ -2018,18 +2029,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                     return await streamTranscriber.committedStreamingText(generation: streamTakeID)
                 }
 
-                // Offline fast models (Fluid Pro / Mini / Parakeet): transcribe incremental buffer
-                // whenever at least 100 ms of new audio has arrived since the previous pass.
+                // Offline fast models return a cumulative hypothesis for the current buffer.
                 guard !activeTranscriber.model.isStreaming else { return nil }
-                let snap = rec.snapshotRaw()
-                guard await pollTracker.shouldTranscribe(endSeconds: snap.endSeconds, minDelta: 0.10) else {
-                    return nil
-                }
-                let samples16k = Recorder.resample(snap.segments)
-                guard samples16k.count >= Int(Recorder.targetSampleRate * 0.25) else { return nil }
-                let plan = screenBox.snapshot().vocab?.plan
-                let transcript = try? await activeTranscriber.transcribe(samples16k, plan: plan)
-                return transcript?.text
+                let samples16k = Recorder.resample(rec.snapshotRaw().segments)
+                guard !Task.isCancelled, samples16k.count >= Int(Recorder.targetSampleRate * 0.25) else { return nil }
+                // Keep vocabulary rescoring on the final pass, off the preview path.
+                return try? await activeTranscriber.transcribe(samples16k)
             }
         }
     }
@@ -2241,7 +2246,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                 // the audio feed loop so `fedEndSeconds` keeps advancing smoothly!
                 speculation.recordPendingASR(
                     take: takeID, loudEnd: loudEndAtSpec, coveredEnd: actualCoveredEnd,
-                    raw: raw, screenVersion: screenSnap.version)
+                    raw: raw, screenVersion: screenSnap.version, acoustic: acoustic)
                 let polishKey = PolishRequestKey(
                     takeID: takeID, raw: raw, context: takeContext, screenVersion: screenSnap.version)
                 await polisher.submitSpeculative(
@@ -2317,22 +2322,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     /// Adaptive VAD tail: always waits at least `minimumTail` (50 ms) so in-flight hardware
     /// audio buffers flush into `Recorder`, then polls in 5 ms steps until `adaptiveSilenceThreshold`
     /// (100 ms) of continuous silence has been observed, capped at `tail` (150 ms).
-    private func waitForAdaptiveTail(earliest: Date, deadline: Date, completion: @escaping () -> Void) {
+    private func waitForAdaptiveTail(
+        earliest: Date, deadline: Date, liveTranscript: @escaping () -> Transcriber.Transcript?,
+        completion: @escaping (Transcriber.Transcript?) -> Void
+    ) {
+        // A pass already running at release may finish during this wait.
+        if let ready = liveTranscript() {
+            completion(ready)
+            return
+        }
         let now = Date()
         if now >= earliest, let silence = recorder.silenceDuration, silence >= Self.adaptiveSilenceThreshold {
-            completion()
+            completion(nil)
             return
         }
         let remaining = deadline.timeIntervalSince(now)
         guard remaining > 0.003 else {
-            completion()
+            completion(nil)
             return
         }
         let untilEarliest = earliest.timeIntervalSince(now)
-        let step = untilEarliest > 0.003 ? min(untilEarliest, remaining) : min(0.005, remaining)
+        let step = untilEarliest > 0.003 && !liveTyper.isSessionActive
+            ? min(untilEarliest, remaining) : min(0.005, remaining)
         DispatchQueue.main.asyncAfter(deadline: .now() + step) { [weak self] in
             guard let self else { return }
-            self.waitForAdaptiveTail(earliest: earliest, deadline: deadline, completion: completion)
+            self.waitForAdaptiveTail(earliest: earliest, deadline: deadline, liveTranscript: liveTranscript, completion: completion)
         }
     }
 
@@ -2429,15 +2443,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         }
 
         phase = .transcribing
-        if config.hud { hud.show(.transcribing) }
-        refresh()
+        // Avoid flashing the HUD and writing state on the critical path of an
+        // already finished live dictation. A longer decode still gets feedback.
+        if liveSessionActive {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
+                guard let self, self.take == thisTake, case .transcribing = self.phase else { return }
+                if self.config.hud { self.hud.show(.transcribing) }
+                self.refresh()
+            }
+        } else {
+            if config.hud { hud.show(.transcribing) }
+            refresh()
+        }
         // Capture intended target app and focused element right when dictation ends so auto-send
         // never submits into a different app/chat if the user switches windows mid-transcription.
         let targetFocus = resolveTargetFocus()
 
         // R&D normal path (tail + flush + format) used on miss or failed join.
         let normalPath = { [self] in
-            if !usedStreaming {
+            if !usedStreaming && !liveSessionActive {
                 Task(priority: .userInitiated) { await fallbackTranscriber.prewarm() }
             }
 
@@ -2446,7 +2470,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                 ? max(0.01, recorder.captureLatencySeconds + 0.005) : Self.minimumTail
             let tailEarliest = keyUpAt.addingTimeInterval(minimumTail)
             let tailDeadline = keyUpAt.addingTimeInterval(Self.tail)
-            waitForAdaptiveTail(earliest: tailEarliest, deadline: tailDeadline) { [self] in
+            // Reuse a complete ASR pass even if polish is still running. The existing
+            // finalizer joins that exact polish key (or takes its cached result) and
+            // computes the same focus-safe live suffix patch as a full decode.
+            let liveTranscript = { [self] () -> Transcriber.Transcript? in
+                guard liveSessionActive, contextMatchesKeyDown, let id = capturedStreamTakeID,
+                      let transcript = speculation.coveredTranscript(
+                        take: id, timeline: recorder.captureTimeline, screenVersion: screenVocabBox.snapshot().version,
+                        stopSilenceSeconds: requiredStopSilence, maxUncoveredSeconds: Self.maxSpeculationUncoveredSeconds),
+                      currentFrontBundleID == NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+                else { return nil }
+                return transcript
+            }
+            if let id = capturedStreamTakeID, liveSessionActive { speculation.seal(take: id) }
+            waitForAdaptiveTail(earliest: tailEarliest, deadline: tailDeadline, liveTranscript: liveTranscript) { [self] reusable in
                 if self.config.paused || self.take != thisTake {
                     self.liveTyper.cancel()
                     self.liveTypingFocusSnapshot = nil
@@ -2487,7 +2524,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                         let started: Date
                         let asrMs: Double
                         var moodAudioSamples: [Float]? = nil
-                        if usedStreaming, let streamTranscriber = capturedStreamTranscriber,
+                        if let reusable {
+                            started = Date()
+                            transcript = reusable
+                            audioSeconds = rawSegments.reduce(0.0) { $0 + Double($1.samples.count) / $1.sampleRate }
+                            asrMs = 0
+                            if let stream = capturedStreamTranscriber, let id = capturedStreamTakeID {
+                                self.streamingFeedTask = Task.detached(priority: .utility) {
+                                    await feedTask?.value
+                                    await stream.cancelStreaming(generation: id)
+                                }
+                            }
+                        } else if usedStreaming, let streamTranscriber = capturedStreamTranscriber,
                             let streamTakeID = capturedStreamTakeID
                         {
                             // Drain final in-flight live audio chunk, then flush only the trailing audio.
@@ -2496,11 +2544,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                             audioSeconds = rawSegments.reduce(0.0) { $0 + Double($1.samples.count) / $1.sampleRate }
                             transcript = try await streamTranscriber.finishStreaming(generation: streamTakeID)
                             asrMs = max(0, Date().timeIntervalSince(started) * 1000.0)
-                            if MeetingEmotionAnalyzer.isModelCached && audioSeconds >= 0.8 {
-                                moodAudioSamples = await Task.detached(priority: .utility) {
-                                    Recorder.resample(rawSegments)
-                                }.value
-                            }
                         } else {
                             let samples = await Task.detached(priority: .userInitiated) {
                                 Recorder.resample(rawSegments)
@@ -2596,7 +2639,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                         }
                         let telemetry = HistoryTelemetry(
                             model: activeModelID,
-                            path: liveSessionActive ? "live_typing" : (usedStreaming ? "streaming" : "offline"),
+                            path: reusable != nil ? "live_speculative" :
+                                (liveSessionActive ? "live_typing" : (usedStreaming ? "streaming" : "offline")),
                             tailMs: tailMs,
                             asrMs: asrMs,
                             formatMs: formatMs,
@@ -2614,6 +2658,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                                 suppressPostActions: suppressBeforeFinalize
                             )
                             if resolvedLive.text.isEmpty {
+                                // A misrecognized early partial must never be submitted as
+                                // the body of a standalone voice command.
+                                if self.liveTyper.didEmitText, resolvedLive.matchedRule != nil {
+                                    self.liveTyper.cancel()
+                                    self.liveTypingFocusSnapshot = nil
+                                    self.hud.flash(symbol: "exclamationmark.triangle", "Check the typed text before running the command")
+                                    self.phase = .idle
+                                    self.refresh()
+                                    self.recorder.prepare()
+                                    return
+                                }
                                 self.liveTyper.cancel()
                             } else {
                                 let outcome = await self.liveTyper.finalizeOnKeyUp(
@@ -2670,7 +2725,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                         self.deliver(
                             text, raw: raw, audioSeconds: audioSeconds, transcribeMs: elapsed,
                             keyUpAt: keyUpAt, targetFocus: targetFocus, telemetry: telemetry, trace: output.trace,
-                            screen: screen, audioForMood: moodAudioSamples, preDelivered: preDeliveredLive,
+                            screen: screen, audioForMood: moodAudioSamples,
+                            rawSegmentsForMood: moodAudioSamples == nil && audioSeconds >= 0.8 &&
+                                MeetingEmotionAnalyzer.isModelCached ? rawSegments : nil,
+                            preDelivered: preDeliveredLive,
                             latePolish: latePolish)
                     } catch is CancellationError {
                         self.liveTyper.cancel()
@@ -6208,6 +6266,7 @@ final class SpeculationBox: @unchecked Sendable {
         var coveredEnd: Double
         let raw: String
         let screenVersion: Int
+        var acoustic: [String: Float] = [:]
     }
 
     private let lock = NSLock()
@@ -6231,11 +6290,18 @@ final class SpeculationBox: @unchecked Sendable {
         spec: Result, take: UInt64, timeline: Recorder.CaptureTimeline,
         stopSilenceSeconds: Double, maxUncoveredSeconds: Double
     ) -> Bool {
-        guard spec.take == take, timeline.heard, timeline.noiseFloorReady else { return false }
-        guard !spec.text.isEmpty else { return false }
-        guard timeline.loudEndSeconds + stopSilenceSeconds <= spec.coveredEndSeconds + 1e-6 else { return false }
-        guard timeline.totalSeconds - spec.coveredEndSeconds <= maxUncoveredSeconds + 1e-6 else { return false }
-        return true
+        spec.take == take && !spec.text.isEmpty && coversSpeech(
+            through: spec.coveredEndSeconds, timeline: timeline,
+            stopSilenceSeconds: stopSilenceSeconds, maxUncoveredSeconds: maxUncoveredSeconds)
+    }
+
+    private static func coversSpeech(
+        through end: Double, timeline: Recorder.CaptureTimeline,
+        stopSilenceSeconds: Double, maxUncoveredSeconds: Double
+    ) -> Bool {
+        timeline.heard && timeline.noiseFloorReady &&
+            timeline.loudEndSeconds + stopSilenceSeconds <= end + 1e-6 &&
+            timeline.totalSeconds - end <= maxUncoveredSeconds + 1e-6
     }
 
     /// Prevents any further speculative passes from starting for `take` once key-up has occurred.
@@ -6293,11 +6359,13 @@ final class SpeculationBox: @unchecked Sendable {
     /// Records the newest ASR hypothesis for `take` before handing it off to the decoupled polisher.
     /// Invariant I5: older polishes for superseded `raw` hypotheses are ignored when they finish.
     func recordPendingASR(
-        take: UInt64, loudEnd: Double, coveredEnd: Double, raw: String, screenVersion: Int
+        take: UInt64, loudEnd: Double, coveredEnd: Double, raw: String, screenVersion: Int,
+        acoustic: [String: Float] = [:]
     ) {
         lock.lock(); defer { lock.unlock() }
         latestASR = PendingASR(
-            take: take, loudEnd: loudEnd, coveredEnd: coveredEnd, raw: raw, screenVersion: screenVersion)
+            take: take, loudEnd: loudEnd, coveredEnd: coveredEnd, raw: raw, screenVersion: screenVersion,
+            acoustic: acoustic)
         if let res = latest, res.take == take,
             (res.raw != raw || res.screenVersion != screenVersion || abs(res.loudEndAtSpec - loudEnd) >= 1e-6)
         {
@@ -6344,6 +6412,36 @@ final class SpeculationBox: @unchecked Sendable {
         if let p = pending, p.take == take, p.coveredEnd <= coveredEnd + 1e-6 {
             pending = nil
         }
+    }
+
+    /// Return only fully covered audio. A preview or an earlier pause must
+    /// never be mistaken for the final words of a live take.
+    func coveredTranscript(
+        take: UInt64, timeline: Recorder.CaptureTimeline, screenVersion: Int,
+        stopSilenceSeconds: Double, maxUncoveredSeconds: Double
+    ) -> Transcriber.Transcript? {
+        lock.lock(); defer { lock.unlock() }
+        guard let cur = latestASR, cur.take == take, cur.screenVersion == screenVersion,
+              abs(cur.loudEnd - timeline.loudEndSeconds) < 1e-6,
+              !cur.raw.isEmpty, Self.coversSpeech(
+                through: cur.coveredEnd, timeline: timeline,
+                stopSilenceSeconds: stopSilenceSeconds, maxUncoveredSeconds: maxUncoveredSeconds)
+        else { return nil }
+        return Transcriber.Transcript(text: cur.raw, acoustic: cur.acoustic)
+    }
+
+    /// nil means the live poller should decode. An empty string means a matching
+    /// pass is in flight. These previews are never evidence for final delivery.
+    func livePartial(take: UInt64, timeline: Recorder.CaptureTimeline, screenVersion: Int) -> String? {
+        lock.lock(); defer { lock.unlock() }
+        if let cur = latestASR, cur.take == take, cur.screenVersion == screenVersion,
+           abs(timeline.loudEndSeconds - cur.loudEnd) < 1e-6 {
+            return cur.raw
+        }
+        if let p = pending, p.take == take, abs(timeline.loudEndSeconds - p.loudEnd) < 1e-6 {
+            return ""
+        }
+        return nil
     }
 
     /// Returns the anchored `loudEnd` when `take` already has a speculative ASR snapshot or pending

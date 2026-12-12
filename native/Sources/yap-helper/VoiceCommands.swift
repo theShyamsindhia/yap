@@ -208,6 +208,11 @@ enum VoiceCommandMatcher {
         return nil
     }
 
+    static func isStandalonePrefix(_ input: String, rules: [VoiceCommandRule]) -> Bool {
+        let words = normalizedWords(input)
+        return !words.isEmpty && rules.contains { $0.enabled && normalizedWords($0.phrase).starts(with: words) }
+    }
+
     private static func normalizedWords(_ phrase: String) -> [String] {
         phrase
             .trimmingCharacters(in: .whitespacesAndNewlines)

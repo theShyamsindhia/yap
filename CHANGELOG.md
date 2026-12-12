@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.57 · Dec 13, 2026
+
+- Fixed a live typing bug that could drop everything you said after a pause. If Yap can’t safely finish the edit, it copies the full dictation and lets you know.
+- Live typing shows words sooner and reuses a complete transcript when you release Fn.
+- Fluid Speech Pro rechecks short dictations that sound like configured names, including “Helium,” when the first pass uses an unexpected spelling or alphabet.
+- Fixed a crash when saving LYLA commands. The command editor now includes examples you can customize.
+- LYLA recognizes shorter, quieter app commands more reliably. For common words, turn on “Require Hey Lyla” to avoid accidental launches.
+
 ## 0.1.56 · Dec 12, 2026
 
 - Create hands-free commands in Settings → Ambient → LYLA assistant → Manage Commands. Run an Apple Shortcut, open an app or website, or run a fixed shell command.

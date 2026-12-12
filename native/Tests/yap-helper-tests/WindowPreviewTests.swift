@@ -1983,16 +1983,89 @@ extension WindowPreviewTests {
                                      value: "/usr/local/bin/start-recording").hook(id: "record")
         store.config.ambientEnabled = true
         store.config.lylaEnabled = true
-        for (name, editor) in [("empty", nil), ("list", nil), ("semantic", calendar), ("script", script)] {
+        for (name, editor) in [("empty", nil), ("one", nil), ("list", nil), ("semantic", calendar), ("script", script)] {
+            if name == "one" {
+                store.lylaCommands.document.hooks = [calendar]
+                store.lylaCommands.approvals = ["calendar": .approved]
+            }
             if name == "list" {
                 store.lylaCommands.document.hooks = [calendar, script]
                 store.lylaCommands.approvals = ["calendar": .approved, "record": .pending]
             }
-            let view = LylaCommandSheet(store: store, editor: editor.map { .init($0) })
-            let rep = try renderView(view, size: CGSize(width: 520, height: 530),
-                                     appearance: editor == nil ? .aqua : .darkAqua)
-            try XCTUnwrap(rep.representation(using: .png, properties: [:]))
-                .write(to: directory.appendingPathComponent("lyla-commands-\(name).png"))
+            for (theme, appearance) in [("light", NSAppearance.Name.aqua), ("dark", .darkAqua)] {
+                let session = LylaCommandSheet.Session(editor: editor.map { .init($0) })
+                if name == "semantic" { session.test = "Launch Calendar" }
+                let view = LylaCommandSheet(store: store, session: session)
+                let size = NSHostingView(rootView: view).fittingSize
+                XCTAssertEqual(size.width, 540, accuracy: 1)
+                XCTAssertLessThanOrEqual(size.height, 530)
+                let rep = try renderView(view, size: size, appearance: appearance)
+                try XCTUnwrap(rep.representation(using: .png, properties: [:]))
+                    .write(to: directory.appendingPathComponent("lyla-commands-\(name)-\(theme).png"))
+            }
+        }
+    }
+}
+
+extension WindowPreviewTests {
+    /// Exercise teardown with live SwiftUI bindings. Static previews don't catch
+    /// a field trying to read its draft again after the editor has gone away.
+    @MainActor
+    func testLylaCommandSheetSaveAndCancel() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let commands = HookStore(url: directory.appendingPathComponent("commands.json"),
+                                 keyProvider: InMemoryHookKeyProvider())
+        let store = Self.sampleStore()
+        let draft = LylaTrigger(phrase: "Start my morning", action: .shortcut, value: "Morning")
+        let session = LylaCommandSheet.Session(editor: .init(template: draft), commands: commands)
+        let host = NSHostingView(rootView: LylaCommandSheet(store: store, session: session))
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 540, height: 530),
+                              styleMask: [.borderless], backing: .buffered, defer: false)
+        window.contentView = host
+        defer { window.contentView = nil }
+        store.reloadLylaCommands = { [weak store] in
+            let doc = commands.load().document
+            store?.lylaCommands = HookEngineSnapshot(document: doc,
+                approvals: Dictionary(uniqueKeysWithValues: doc.hooks.map { ($0.id, commands.approvalStatus(for: $0)) }))
+        }
+        func settle() {
+            host.layoutSubtreeIfNeeded()
+            RunLoop.main.run(until: Date().addingTimeInterval(0.08))
+            host.layoutSubtreeIfNeeded()
+        }
+        func save() throws -> EventHook {
+            session.save(reload: store.reloadLylaCommands)
+            let deadline = Date().addingTimeInterval(3)
+            repeat { settle() } while session.saving && Date() < deadline
+            settle()
+            XCTAssertNil(session.error)
+            XCTAssertFalse(session.editing)
+            let hook = try XCTUnwrap(store.lylaCommands.activeLylaCommands.first)
+            XCTAssertEqual(commands.approvalStatus(for: hook), .approved)
+            return hook
+        }
+        settle()
+        let saved = try save()
+        XCTAssertEqual(saved.lyla, draft)
+        session.edit(.init(saved))
+        settle()
+        session.editor.draft = LylaCommandSheet.examples[0].trigger
+        session.editor.draft.mode = .semantic
+        session.test = "Launch my calendar"
+        settle()
+        let updated = try save()
+        XCTAssertEqual(updated.id, saved.id)
+        XCTAssertEqual(updated.lyla?.action, .app)
+        for example in LylaCommandSheet.examples {
+            session.edit(.init(template: example.trigger))
+            settle()
+            XCTAssertNoThrow(try example.trigger.hook(id: "example"))
+            session.cancel()
+            settle()
+            XCTAssertFalse(session.editing)
+            XCTAssertEqual(commands.load().document.hooks, [updated])
         }
     }
 }

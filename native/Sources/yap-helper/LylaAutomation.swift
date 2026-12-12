@@ -33,6 +33,11 @@ struct LylaTrigger: Codable, Equatable, Sendable {
     var action: Action = .shortcut
     var value = ""
 
+    var isSingleWordLauncher: Bool {
+        action == .app && mode == .exact && !requiresWake &&
+            phrase.split(whereSeparator: { $0.isWhitespace }).count == 1
+    }
+
     static let minimumThreshold = 0.90
     static let maxCount = 100
 

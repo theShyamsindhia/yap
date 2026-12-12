@@ -182,3 +182,28 @@ extension LylaAutomationTests {
         XCTAssertTrue(store.load().document.hooks.isEmpty)
     }
 }
+
+extension LylaAutomationTests {
+    func testEditingLauncherReplacesOnlyItsTriggerInRunningEngine() throws {
+        let engine = HookEngine(store: store, history: HookRunHistory(url: root.appendingPathComponent("runs")),
+                                watchFilesystem: false)
+        defer { engine.stop() }
+        var launcher = LylaTrigger(phrase: "T3", action: .app, value: "T3 Code (Nightly)")
+        try store.saveLyla(launcher, id: "editor", replacing: nil, approve: true)
+        try store.saveLyla(calendar, id: "calendar", replacing: nil, approve: true)
+        engine.start(hooksEnabled: true, historyEnabled: false)
+        let before = engine.currentSnapshot.activeLylaCommands
+        let prior = try XCTUnwrap(before.first { $0.id == "editor" })
+        XCTAssertEqual(LylaMatcher.match("T three.", rules: LylaTrigger.rules(before))?.id, "editor")
+        launcher.phrase = "code"
+        try store.saveLyla(launcher, id: prior.id, replacing: prior, approve: true)
+        engine.reload()
+        let after = engine.currentSnapshot.activeLylaCommands
+        XCTAssertEqual(after.count, 2)
+        let rules = LylaTrigger.rules(after)
+        XCTAssertNil(LylaMatcher.match("T3", rules: rules))
+        XCTAssertNil(LylaMatcher.match("T three.", rules: rules))
+        XCTAssertEqual(LylaMatcher.match("Code.", rules: rules)?.id, "editor")
+        XCTAssertEqual(LylaMatcher.match("Open calendar.", rules: rules)?.id, "calendar")
+    }
+}

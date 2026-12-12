@@ -154,9 +154,12 @@ final class LylaCoordinator<Target: LylaTarget>: @unchecked Sendable {
         guard let pcm = gate.feed(samples, speech: speech, allowQuietAppLaunch: reading == nil && !commands.pending)
         else { return }
         guard let target = origin, target == focus() else { reset(); return }
+        let singleWordOnly = gate.singleWordOnly
         let appOnly = gate.appLaunchOnly || target.appLaunchOnly
         if appOnly {
-            guard reading == nil, !commands.pending, customCommands().contains(where: { $0.lyla?.action == .app })
+            guard reading == nil, !commands.pending, customCommands().contains(where: {
+                singleWordOnly ? $0.lyla?.isSingleWordLauncher == true : $0.lyla?.action == .app
+            })
             else { return }
         }
         let ticket = epoch
@@ -187,7 +190,9 @@ final class LylaCoordinator<Target: LylaTarget>: @unchecked Sendable {
                           self.speaker.playbackID == nil, target == self.focus(),
                           self.customCommands() == commands else { return }
                     if let match, let selected = commands.first(where: { $0.id == match.id }),
-                       !appOnly || (selected.lyla?.action == .app && match.score == 1) {
+                       !appOnly || (selected.lyla?.action == .app && match.score == 1),
+                       !singleWordOnly || (selected.lyla?.isSingleWordLauncher == true &&
+                           LylaMatcher.normalizedPhrase(transcript) == selected.lyla.flatMap { LylaMatcher.normalizedPhrase($0.phrase) }) {
                         self.reset()
                         let permit = LylaRunPermit()
                         self.permit = permit

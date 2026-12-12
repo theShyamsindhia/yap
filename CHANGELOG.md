@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.54
+## 0.1.54 · Dec 12, 2026
 
 - Switch tabs faster and keep the interface responsive while Yap prepares artwork, transcripts, search results and history.
 - Listen before confirming a speaker in Ambient. Short, overlapping and provisional turns are available when clean samples are scarce. Unlocked recordings play from memory.
@@ -8,7 +8,159 @@
 - Use the earlier-day arrow beside landscape artwork, see aligned cue rows and keep the original conversation layout with a softly blurred day cover.
 - Fix stale meeting details, delayed conversation jumps, hidden-tab shortcuts and late unlock responses.
 
-## 0.1.14
+## 0.1.53 · Dec 12, 2026
+
+- Yap uses less graphics memory during long Ambient sessions. Hidden tabs and background windows pause their animations.
+- Idle transcription and language model helpers now release memory sooner.
+
+## 0.1.52 · Dec 11, 2026
+
+- Dictation recognizes more Apple product names and can learn from your Mac’s spelling dictionary, text replacements and repeated terms in Yap.
+- Saying “send message” gives local text cleanup a little more time before Yap presses Return.
+- Home keeps follow-ups above Meetings so the recording controls stay near the top.
+
+## 0.1.51 · Dec 11, 2026
+
+- Home puts meetings beside the recording controls and recent dictations. You can switch Home and Vibes layouts from their headers.
+- Landscape covers fade into the window behind the controls. Yap keeps visited tabs ready when you switch back.
+
+## 0.1.50 · Dec 11, 2026
+
+- Fixed repeated clauses and broken contractions that could appear when you released the dictation key.
+
+## 0.1.49 · Dec 11, 2026
+
+- Reduced CPU use after meetings and improved cleanup as you finish dictating.
+
+## 0.1.48 · Dec 10, 2026
+
+- Fixed a mix-up that could show another meeting’s cover or background when switching meetings.
+
+## 0.1.47 · Dec 10, 2026
+
+- Nearby Ambient shows when someone nearby is using Ambient so you can ask to mute your voice.
+
+## 0.1.46 · Dec 10, 2026
+
+- Meeting covers now blend into the window background and tint nearby controls.
+
+## 0.1.45 · Dec 10, 2026
+
+- The model manager shows how much storage local models need and offers three download sizes.
+
+## 0.1.44 · Dec 10, 2026
+
+- Generate cover art on your Mac and describe an image aloud to create it with Speak an Image.
+
+## 0.1.43 · Dec 10, 2026
+
+- Live dictation updates more smoothly as Yap revises the words you’re speaking.
+
+## 0.1.42 · Dec 10, 2026
+
+- Turn on Type as you speak to see words appear in the active text field before you release the key.
+
+## 0.1.41 · Dec 10, 2026
+
+- Meetings finish processing faster, and collaborators catch up sooner when they join a session.
+
+## 0.1.40 · Dec 9, 2026
+
+- Reduced startup work and memory use by unloading idle speech models.
+
+## 0.1.39 · Dec 9, 2026
+
+- Live transcripts distinguish speakers as they talk. Ambient uses less power while listening.
+
+## 0.1.38 · Dec 9, 2026
+
+- Improved speaker recognition and how Ambient separates voices in conversations.
+
+## 0.1.37 · Dec 9, 2026
+
+- Select a person in Voice Vibes to see their individual report.
+
+## 0.1.36 · Dec 9, 2026
+
+- Local AI cleanup now starts while you’re still dictating to reduce the wait after you finish.
+
+## 0.1.35 · Dec 9, 2026
+
+- Yap includes a local language model helper for Apple Silicon.
+
+## 0.1.34 · Dec 9, 2026
+
+- Browse Ambient recordings by day and revisit saved moments in one place.
+
+## 0.1.33 · Dec 9, 2026
+
+- Ambient brings conversations, meetings and room sounds together on one timeline.
+
+## 0.1.32 · Dec 9, 2026
+
+- Share your Voice Vibes report as an image.
+
+## 0.1.31 · Dec 9, 2026
+
+- Voice Vibes introduces a Chill Score, voice profiles and seven ways to view your report.
+
+## 0.1.30 · Dec 8, 2026
+
+- Dictation turns more spoken numbers and expressions into written forms.
+
+## 0.1.29 · Dec 8, 2026
+
+- Zoom the multitrack timeline to inspect a short passage or fit the whole meeting.
+
+## 0.1.28 · Dec 8, 2026
+
+- Fixed a row of sound events that could take up too much space on the multitrack timeline.
+
+## 0.1.27 · Dec 8, 2026
+
+- Improved speaker separation in recordings with several voices and a silent system audio track.
+
+## 0.1.26 · Dec 8, 2026
+
+- Event Hooks can run local commands when Yap finishes tasks such as dictation or meeting transcription.
+
+## 0.1.24 · Dec 8, 2026
+
+- Install Yap’s local coding agent integrations from Settings.
+
+## 0.1.23 · Dec 8, 2026
+
+- Simplified the meeting list and made collaborative rooms easier to spot.
+
+## 0.1.22 · Dec 8, 2026
+
+- Improved dictation inserted in the middle of a sentence, voice commands, clipboard pasting and rejoining rooms.
+
+## 0.1.21 · Dec 7, 2026
+
+- Added optional always-on Ambient recording, support for longer sessions and controls for recording storage.
+
+## 0.1.20 · Dec 7, 2026
+
+- Improved overlapping speech in transcripts recorded with several microphones in the same room.
+
+## 0.1.18 · Dec 7, 2026
+
+- Automatic capture mode picks the audio source for a call or an in-person meeting.
+
+## 0.1.17 · Dec 7, 2026
+
+- Fixed timing drift between microphones in collaborative rooms.
+
+## 0.1.16 · Dec 7, 2026
+
+- Discover nearby Yap users and record a shared meeting with multiple microphones.
+
+## 0.1.15 · Dec 7, 2026
+
+- Choose from ten layouts for the stats header on Home.
+
+## 0.1.14 · Dec 7, 2026
 
 - **Native Multitrack + Scratchpad Meeting Workspace with Real Audio Waveforms:** Redesigned the Home & Meeting views in native SwiftUI with a live Notes scratchpad + transcript rail, a Today activity ribbon, and a Multitrack review timeline backed by real per-channel (`MIC` / `SYS`) RMS waveforms, `S` solo speaker filtering, scrubbing, and synchronized word-level karaoke highlighting during meeting audio playback (`audio.m4a`).
 - **Resume Recording into Existing Meetings:** Resume recording directly into any completed or interrupted meeting from the review header, recovery view, or Meetings context menu — sample-aligning `mic/` and `sys/` channels across the resume boundary, preserving notes, speaker renames, and prior transcript turns, and regenerating combined playback audio on stop.
@@ -17,7 +169,7 @@
 - **Stability & Dictation Accuracy Fixes:** Fixed a `SIGTRAP` crash in `MeetingBleedGate` when mic audio started at frame 0 or on short tail windows, prevented `YapFormatter-65M` from deleting `"I mean"` / `"you know"` on short sentences or after quoting verbs, and blocked local AI polish (`LFM2.5`) from inventing leading greetings (`"Hey, "`) or closers in chat apps.
 - **213 passing Swift tests.**
 
-## 0.1.13
+## 0.1.13 · Dec 6, 2026
 
 - **Home-integrated Meeting Notetaker & Speaker Diarization:** Record full online calls (`Online Call` dual-channel mic + CoreAudio system audio tap) or in-person discussions (`Room Mic`) directly from the **Home** tab with a live transcript, a Granola-style **Notes** scratchpad (`notes.md`), inline title & speaker renaming, transcript search, one-click Markdown/transcript copy, crash-resilient 60 s WAV chunking, and offline NVIDIA Nemotron 3 + WeSpeaker diarization.
 - **Continue hands-free dictation into a Meeting Note:** When locked into hands-free dictation (`fn + Space` or double-tap `fn`), the bottom HUD pill now includes a one-click **Meeting** button that seamlessly promotes your in-progress recording into a live Meeting Note — preserving all audio already spoken, sample-aligning dual-channel capture, continuing the timer seamlessly on the floating meeting chip, and populating live transcript immediately.
@@ -26,14 +178,14 @@
 - **Spoken `"dot"` filename snapping:** Spoken filenames like *"core ml data dot bin"* now snap cleanly to visible on-screen code/model filenames (`.bin`, `.mlmodelc`, `.wav`, `.log`, `.p8`, etc.).
 - **Release & notarization docs (`RELEASING.md`) + 200 passing Swift tests.**
 
-## 0.1.12
+## 0.1.12 · Dec 6, 2026
 
 - **Dictation accuracy & reliability overhaul:** Fixed streaming cold-start blank-output deadlocks (`LabNativeRNNT` / `LabStream`, gated by voiced-speech detection with zero no-speech hallucinations), replaced wall-clock speculative validity checks with a sample-clock `CaptureTimeline` + noise-floor-anchored quiet-speech threshold (`App` / `Recorder`), and added speculative pre-transcription during held silence for `fluid-speech-pro` and `fluid-speech-mini` (up to 15 s takes).
 - **Safer text cleanup & vocabulary snapping:** Hardened `Formatter.restarts()`, `Formatter.fragments()`, `DisfluencyCleaner`, and `SentenceRepairer` against clause deletions, polarity flips, broken `"an"`/`"a"` articles, and code-switching word drops; stopped unverified screen-context distractors from overwriting everyday English words (`"start"` → `"Stuart"`, `"links"` → `"Linux"`) while keeping explicit user dictionary terms intact.
 - **Opt-in local AI polish & formatting (`localPolish`):** Added a **Polish & format with local AI** toggle in Settings → Text and the menu bar (off by default) backed by the shared local `LFM2.5-1.2B` `llama-server` (`DictationRewriter`), with app-aware tone (`casual chat`, `email`, `technical`, `standard`), raw-speech formatting support, speculative pre-polish, and deterministic safety guardrails against chatbot drift, negation flips, or dropped numbers/code tokens.
 - **Expanded test coverage:** 175 passing Swift tests covering speculative invariants, formatter safety, vocabulary snapping, and local AI rewrite guardrails.
 
-## 0.1.11
+## 0.1.11 · Dec 6, 2026
 
 - **Sub-millisecond speculative streaming dictation (`parakeet-unified-streaming`):** Streams audio live via `Parakeet Unified 0.6B Streaming` with a forkable virtual-pad engine, Native Accelerate RNNT decoder, Apple Silicon AMX formatters (zero ANE contention), pre-armed `⌘V`, and speculative pre-flush during held silence so key-up → paste drops from ~350–450 ms to ~0–2 ms on normal pauses (~18 ms on tight releases).
 - **Compact `fluid-speech-mini` model:** Adds Fluid Speech Mini (~253 MB ANE) as a lightweight English option alongside Fluid Speech Pro and Parakeet.
@@ -42,21 +194,21 @@
 - **Rich dictation timing telemetry:** Records per-take path (`speculative_hit`, `speculative_join`, `streaming`, `offline`), `keyUpMs`, `tailMs`, `asrMs`, `formatMs`, `insertMs`, `speculateMs`, `silenceAtKeyUpMs`, model, and focused app in `history.jsonl`.
 - **Security, focus, updater, and reliability hardening:** Locks auto-send to the focused app/element captured at dictation end, hardens hotkey/modifier handling and Electron edit learning, improves atomic updater verification and CLI reliability, and expands tests to 164 passing cases.
 
-## 0.1.10
+## 0.1.10 · Dec 4, 2026
 
 - **Fixed `fn` / Globe key opening the macOS Emoji Picker:** When `fn` is your dictation key, Yap now intercepts bare `fn` presses at the HID event tap and swallows them before macOS can pop up the Emoji & Symbols picker — even when no text input is focused.
 - **Spoken hashtag & issue numbers + contextual screen-phrase fixes:** Spoken issue references like *"Finish hashtag 1, 2, 5, 4, 9"* now become `#12549`, and short misheard words flanked by matching on-screen words (*"Round or picker"* when *"Round org picker"* is on screen) snap cleanly to the on-screen spelling.
 - **Fixed automatic learning from your edits in Electron & rich-text apps:** `EditObserver` now reads Chromium/Electron `contenteditable` fields (T3 Code, Slack, Linear, Notion, Chrome) via `AXTextMarkerRange` and child text nodes, normalizes non-breaking spaces and rendered backticks, watches for 30 s with retry, and safely learns contextual phrases + acoustic vocabulary terms even when a stop-word was misheard.
 - **Lower memory footprint & smaller binary:** Stripped the release executable (`25 MB → 17 MB`), freed idle audio recording buffers and closed-window SwiftUI view trees, added `autoreleasepool` scopes around Core ML warm-up, and serialized startup model loading to avoid memory spikes.
 
-## 0.1.9
+## 0.1.9 · Dec 4, 2026
 
 Thanks to [@nandanhere](https://github.com/nandanhere) for reporting the crash ([#2](https://github.com/xrehpicx/yap/issues/2)).
 
 - **Fixed a crash on some Macs:** Yap could quit with a Metal error shortly after launch, usually around the first dictation, on macOS 26.6 with an M3 Pro. The formatter and YapRepair models let Core ML use the GPU, and preparing them there could abort the app. Both now run only on the Neural Engine and CPU, which is also faster: on an M4 Max, formatting takes 2.9 ms at the median instead of 7.2 ms, and 4.7 ms instead of 15.7 ms at p90.
 - **Faster first dictation after launch:** both models now make one throwaway prediction while Yap starts, so the first take no longer pays for Core ML's setup. Before, that setup added up to about 1.3 s.
 
-## 0.1.8
+## 0.1.8 · Dec 1, 2026
 
 Thanks to [@AR13570](https://github.com/AR13570) for all of this release ([#1](https://github.com/xrehpicx/yap/pull/1)), their first contribution.
 
@@ -65,7 +217,7 @@ Thanks to [@AR13570](https://github.com/AR13570) for all of this release ([#1](h
 - **New sounds:** a short mechanical click when a take starts and a softer one when it ends, replacing Tink and Pop. A double tap answers its second tap with a brighter click as hands-free turns on.
 - **Mouse buttons as hotkeys:** the middle button and the side buttons (`middle_click`, `mouse_back`, `mouse_forward`), alone or with modifiers. They are stored in the new `extraHotkeys` config key, and existing configs keep working unchanged.
 
-## 0.1.7
+## 0.1.7 · Nov 29, 2026
 
 - **Comprehensive spoken self-corrections (single, inline, chained, and multi-correction clips):**
   - Supports all natural spoken repair cues (`I mean`, `I meant`, `sorry`, `actually`, `wait`, `no`, `no wait`, `wait no`, `actually no`, `my bad`, `or rather`, `make it`, `scratch that`) without wiping the whole sentence when only a single slot or phrase was revised.
@@ -73,21 +225,21 @@ Thanks to [@AR13570](https://github.com/AR13570) for all of this release ([#1](h
   - Upgraded `YapRepair-22M` to v2 with multi-pass 3-attempt false-start collapse and equal-length 1-slot uncued revisions (*"Meet me at 5. Meet me at 6."*, *"Open the settings tab. Open the history tab."*) while keeping parallel multi-platform commands (*"Let's test it on macOS 14. Let's test it on macOS 15."*) and two-step instructions untouched.
   - Prevented `Vocabulary.unifyWithinNote` from rewriting prose verbs like `"Update"` into code filename stems like `"Updater"` (from `Updater.swift`), and prevented stray sentence breaks after dotted code filenames.
 
-## 0.1.6
+## 0.1.6 · Nov 29, 2026
 
 - **Phrase & slot-level `"I mean …"` self-corrections:** Handles spoken mid-phrase corrections like *"Is there season three in Chainsaw Man? In I mean season two in Chainsaw Man?"* → *"Is there season two in Chainsaw Man?"*, *"Let's meet on Tuesday at 5. I mean Wednesday at 5."*, and *"Send it to John. I mean Sarah."* before filler cleanup strips `"I mean"`.
 
-## 0.1.5
+## 0.1.5 · Nov 29, 2026
 
 - **Uncued sentence-level self-corrections (`YapRepair-22M`):** Bundled a fast (~2 ms) 22M int8 Core ML cross-encoder alongside `YapFormatter-65M` so when you start a sentence, change your mind, and immediately restate it without saying "scratch that" (e.g. *"Can you run auto update? Can you create an auto-update thing…"*), Yap cleanly drops the false start while keeping legitimate multi-step instructions untouched. Zero overhead on single-sentence dictations.
 
-## 0.1.4
+## 0.1.4 · Nov 29, 2026
 
 - **Built-in auto-updater & update notifications:** Yap checks GitHub Releases automatically and notifies you when a new version is out via a macOS notification, a slim in-window banner, and an "Update to …" item in the menu bar. **Install & Restart** verifies both the SHA-256 checksum and Developer ID signature (same team ID) before swapping the bundle. Opt into **Install updates automatically** in Settings ▸ Updates (or `yap config set autoUpdate true`) to install silently when you've been idle for ~90 seconds so dictation is never interrupted.
 - **Improved spoken self-correction handling:** Catches cross-punctuation verbatim restarts (`"Fix the crash. Fix the crash that happens when..."`), dangling abandoned clauses (`"Can you add an option to? Can you add a setting..."`), and unambiguous spoken retraction cues (`"wait, no,"`, `"no, wait,"`, `"actually, no,"`, `"never mind,"`), plus sentence-atomic neural repair decoding in `DisfluencyCleaner`.
 - Aligned `yap-helper batch-eval` / `batch-transcribe` formatting order with live dictation.
 
-## 0.1.3
+## 0.1.3 · Nov 28, 2026
 
 - An on/off switch at the top of the menu turns Yap off without quitting: the hotkey goes back to macOS, the screen is not read, and the microphone is released. The model stays loaded, so switching back on is instant. Also `yap on` and `yap off`; `yap status` and `yap doctor` show it. The setting survives restarts.
 - The menu's status line lines up with the items below it.
@@ -97,7 +249,15 @@ Thanks to [@AR13570](https://github.com/AR13570) for all of this release ([#1](h
 - FluidAudio 0.18.4.
 - For contributors: `yap-helper batch-eval` runs many recordings through the app's own steps, and `scripts/eval-wispr.py` scores them against reference transcripts with and without text on screen.
 
-## 0.1.0
+## 0.1.2 · Nov 28, 2026
+
+- Improved paragraph breaks and recognition of compound words and spoken corrections.
+
+## 0.1.1 · Nov 28, 2026
+
+- Added on-device formatting for longer dictations, including sentence breaks and balanced quotes.
+
+## 0.1.0 · Nov 28, 2026
 
 First release.
 

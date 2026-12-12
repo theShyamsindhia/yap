@@ -807,6 +807,7 @@ final class AppStore: ObservableObject {
     var onCheckForUpdates: (() -> Void)?
     var onInstallUpdate: (() -> Void)?
     var onOpenReleaseNotes: (() -> Void)?
+    var onShowChangelog: (() -> Void)?
     var levelProvider: (() -> Float)?
     var meetingMicLevelProvider: (() -> Float)?
     var meetingSystemLevelProvider: (() -> Float)?
@@ -5524,7 +5525,7 @@ private struct SettingsView: View {
         SearchEntry(id: "vibes-layout", sectionID: "vibesLayout", title: "Voice Vibes layout style", keywords: "vibes mood emotion layout style almanac portrait field instrument journal poster orbit spotlight appearance", category: .vibes),
         SearchEntry(id: "vibes-mood", sectionID: "vibesMood", title: "Mood analysis & rescan", keywords: "vibes mood model sensevoice emotion download rescan scan meetings analysis retag", category: .vibes),
         SearchEntry(id: "general-feedback", sectionID: "feedback", title: "Feedback & indicators", keywords: "hud floating pill indicator chip sounds clicks history privacy", category: .general),
-        SearchEntry(id: "general-updates", sectionID: "updates", title: "Software updates", keywords: "update release automatic check install version", category: .general),
+        SearchEntry(id: "general-updates", sectionID: "updates", title: "Software updates", keywords: "update release notes automatic check install version changelog change log what’s new whats new", category: .general),
         SearchEntry(id: "general-app", sectionID: "app", title: "App, login & files", keywords: "start login config json log data folder walkthrough onboarding", category: .general),
     ]
 
@@ -7071,7 +7072,12 @@ private struct UpdateStatusRow: View {
         let status = store.updateStatus
         HStack(alignment: .center, spacing: 12) {
             VStack(alignment: .leading, spacing: 4) {
-                Text("Yap \(version)")
+                HStack(spacing: 8) {
+                    Text("Yap \(version)")
+                    Button("Changelog") { store.onShowChangelog?() }
+                        .buttonStyle(.link)
+                        .font(.system(size: 12))
+                }
                 HStack(spacing: 5) {
                     if case .checking = status {
                         ProgressView().controlSize(.mini)

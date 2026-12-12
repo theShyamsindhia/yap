@@ -8,6 +8,7 @@ import path from 'node:path'
 const root = path.resolve(import.meta.dirname, '..')
 const inputs = [
   'package.json',
+  'CHANGELOG.md',
   'scripts/build-native.mjs',
   'native/Package.swift',
   'native/Package.resolved',

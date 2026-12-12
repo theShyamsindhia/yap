@@ -114,6 +114,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     private var signalSources: [DispatchSourceSignal] = []
     private var store: AppStore!
     private var windowController: SettingsWindowController!
+    private var changelogWindow: NSWindowController?
     private var hotkeySuspended = false
 
     private var dictationActivityToken: UUID?
@@ -626,6 +627,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         store.onCopyText = { [weak self] text in self?.copyTextToClipboard(text) }
         store.onCheckForUpdates = { [weak self] in self?.onUpdater { $0.checkNow(userInitiated: true) } }
         store.onInstallUpdate = { [weak self] in self?.onUpdater { $0.installAvailableUpdate() } }
+        store.onShowChangelog = { [weak self] in self?.showChangelog() }
         store.onOpenReleaseNotes = { [weak self] in self?.onUpdater { $0.openReleaseNotes() } }
         store.levelProvider = { [weak self] in self?.recorder.level ?? 0 }
         store.meetingMicLevelProvider = { [weak self] in self?.meetingController.micLevel ?? 0 }
@@ -1006,6 +1008,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         openSettings(tab: .settings)
     }
 
+    @objc private func showChangelog() {
+        if changelogWindow == nil {
+            let window = NSWindow(contentViewController: NSHostingController(rootView: ChangelogView()))
+            window.title = "Yap Changelog"
+            window.styleMask = [.titled, .closable, .miniaturizable, .resizable]
+            window.setContentSize(NSSize(width: 540, height: 560))
+            window.center()
+            changelogWindow = NSWindowController(window: window)
+        }
+        changelogWindow?.showWindow(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
     @objc private func checkForUpdates() {
         revealUpdates()
         onUpdater { $0.checkNow(userInitiated: true) }
@@ -1048,6 +1063,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         appMenu.addItem(withTitle: "About Yap", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
         let updatesItem = NSMenuItem(title: "Check for Updates…", action: #selector(checkForUpdates), keyEquivalent: "")
         updatesItem.target = self
+        appMenu.addItem(menuItem("Changelog…", action: #selector(showChangelog)))
         appMenu.addItem(updatesItem)
         appMenu.addItem(.separator())
         let settingsItem = NSMenuItem(title: "Settings…", action: #selector(openSettingsTab), keyEquivalent: ",")
@@ -3718,6 +3734,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         let settings = menuItem("Settings…", symbol: "slider.horizontal.3", action: #selector(openSettingsTab))
         settings.keyEquivalent = ","
         menu.addItem(settings)
+        menu.addItem(menuItem("Changelog…", symbol: "list.bullet.rectangle", action: #selector(showChangelog)))
         menu.addItem(menuItem("Check for Updates…", symbol: "arrow.triangle.2.circlepath", action: #selector(checkForUpdates)))
         let quit = menuItem("Quit Yap", symbol: "power", action: #selector(quit))
         quit.keyEquivalent = "q"

@@ -244,6 +244,55 @@ final class AmbientPipelineV2Tests: XCTestCase {
             overlapPrefixSamples: 0)
     }
 
+    func testThreeFailedFinalizationsKeepRealAudioAcrossRollingCuts() throws {
+        let controller = AmbientRecordingController(
+            hardwareEnabled: false, finalizeQueue: .global(qos: .userInitiated), storage: storage())
+        controller.sliceTranscriberOverride = { _, slice in
+            guard slice.index == 3 else { return nil }
+            return self.sliceDoc([self.segment("A", 0.1, 1.8, "back online")])
+        }
+        controller.applyConfig(ambientConfig(enabled: true))
+        for index in 0...3 {
+            let start = Double(index * 2)
+            let overlap = index == 0 ? 0.0 : 1.0
+            let slice = SealedAudioSlice(
+                index: index, episodeIndex: 0, startSeconds: start, endSeconds: start + 3,
+                overlapPrefixSeconds: overlap, trigger: .rollingHard, confirmedSpeechSeconds: 2,
+                primarySamples: tone(seconds: 3), secondaryMicSamples: nil)
+            controller.ingestSealedSliceForTesting(slice)
+            XCTAssertTrue(controller.waitUntilQuiescentForTesting())
+            if index < 3 { XCTAssertNotNil(controller.snapshot.lastFinalizeError) }
+        }
+        controller.closeEpisodeForTesting()
+        XCTAssertTrue(controller.waitUntilQuiescentForTesting())
+        let dir = try XCTUnwrap(sessionDirs().first)
+        let doc = try XCTUnwrap(MeetingStore.loadTranscript(in: dir))
+        XCTAssertEqual(doc.metrics.durationSeconds, 9, accuracy: 0.02)
+        XCTAssertEqual(doc.segments.count, 1)
+        XCTAssertNil(controller.snapshot.lastFinalizeError)
+        let pcm = MeetingStorageTier.loadChannelSamples(channel: .mic, in: dir)
+        XCTAssertEqual(Double(pcm.count) / 16000, 9, accuracy: 0.15)
+        guard pcm.count > 8 * sr else { return XCTFail("Missing archived samples") }
+        for second in 0..<8 {
+            XCTAssertGreaterThan(pcm[(second * sr)..<((second + 1) * sr)].map(abs).max() ?? 0, 0.03)
+        }
+    }
+
+    func testFailedFinalizationDoesNotArchiveAnUnidentifiedMutedPeer() throws {
+        let controller = AmbientRecordingController(
+            hardwareEnabled: false, finalizeQueue: .global(qos: .userInitiated), storage: storage())
+        controller.applyConfig(ambientConfig(enabled: true))
+        controller.mutedPeerRegistry.upsertMute(request: AmbientMuteRequest(
+            peerId: "test", displayName: "Peer", active: true, scope: .session,
+            voiceprintEmbedding: [1, 0], voiceprintDim: 2))
+        controller.sliceTranscriberOverride = { _, _ in nil }
+        controller.ingestSealedSliceForTesting(makeSlice(index: 0, startSec: 0, seconds: 3))
+        controller.closeEpisodeForTesting()
+        XCTAssertTrue(controller.waitUntilQuiescentForTesting())
+        XCTAssertNotNil(controller.snapshot.lastFinalizeError)
+        XCTAssertTrue(sessionDirs().isEmpty)
+    }
+
     func testOpenEpisodeCommitRenameBookmarkCloseAndForget() throws {
         let controller = AmbientRecordingController(
             hardwareEnabled: false, finalizeQueue: .global(qos: .userInitiated), storage: storage())

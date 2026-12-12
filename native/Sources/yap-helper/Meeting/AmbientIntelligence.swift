@@ -1263,8 +1263,15 @@ enum AmbientAgentContextBridge {
     /// `recent.md` is removed once the room has been quiet this long.
     static let quietExpirySeconds: TimeInterval = 15 * 60
 
+    // Privacy mute and config changes clear the default file even on a hardware-free
+    // controller. Never let a fixture touch the user's live context.
+    private static let testContext = FileManager.default.temporaryDirectory
+        .appendingPathComponent("yap-test-context-\(UUID().uuidString)", isDirectory: true)
+        .appendingPathComponent("recent.md")
+
     static var recentMarkdownURL: URL {
-        FileManager.default.homeDirectoryForCurrentUser
+        if TestDataGuard.isRunningUnderXCTest { return testContext }
+        return FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent(".yap", isDirectory: true)
             .appendingPathComponent("ambient", isDirectory: true)
             .appendingPathComponent("recent.md")

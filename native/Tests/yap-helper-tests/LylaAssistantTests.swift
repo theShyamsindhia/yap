@@ -1,0 +1,339 @@
+import XCTest
+@testable import yap_helper
+
+private final class FixtureField: LylaTarget, @unchecked Sendable {
+    static func == (lhs: FixtureField, rhs: FixtureField) -> Bool { lhs === rhs }
+    var value: String? = ""
+    var button: Int? = 1
+    var valueReads = 0
+    var inserted = [String]()
+    var presses = [Int]()
+    var insertWorks = true
+    var pressWorks = true
+    var onButtonLookup: (() -> Void)?
+    var narration: @MainActor () async -> String? = { nil }
+
+    func editorValue() -> String? { valueReads += 1; return value }
+    func insert(_ body: String) -> Bool {
+        guard insertWorks else { return false }
+        inserted.append(body)
+        value = body
+        return true
+    }
+    func sendButton() -> Int? { onButtonLookup?(); return button }
+    func press(_ button: Int) -> Bool {
+        presses.append(button)
+        return pressWorks
+    }
+    func visibleNarration() async -> String? { await narration() }
+}
+
+private final class FixtureSpeaker: LylaPlayback {
+    var playbackID: UInt64?
+    var spoken = [String]()
+    var stops = 0
+    func readPrivately(_ text: String) {
+        spoken.append(text)
+        playbackID = UInt64(spoken.count)
+    }
+    func stopReading() {
+        stops += 1
+        playbackID = nil
+    }
+}
+
+@MainActor private final class AssistantFixture {
+    let field = FixtureField()
+    let speaker = FixtureSpeaker()
+    var focus: FixtureField?
+    var now: TimeInterval = 10
+    var canRead = true
+    var allowSend = true
+    var responses = [String]()
+    var recognized = [[Float]]()
+    var transcript: String?
+    var recognition: (() async -> String?)?
+    lazy var assistant = LylaCoordinator<FixtureField>(
+        speaker: speaker, allowSend: allowSend, focus: { [unowned self] in focus },
+        transcribe: { [unowned self] pcm in
+            recognized.append(pcm)
+            if let recognition { return await recognition() }
+            return transcript
+        }, canRead: { [unowned self] in canRead }, notify: { [unowned self] in responses.append($0) },
+        clock: { [unowned self] in now })
+
+    init() { focus = field }
+
+    func chunk(_ speech: Bool, level: Float = 0.04, blocked: Bool = false,
+               suppressed: Bool = false, age: Double = 0) {
+        now += 0.256
+        assistant.ingest(Array(repeating: speech ? level : 0, count: 4096), speech: speech,
+                         blocked: blocked, suppressed: suppressed, captured: now - age)
+    }
+
+    @discardableResult
+    func begin(_ words: String, suppressed: Bool = false, age: Double = 0) -> Task<Void, Never>? {
+        transcript = words
+        for speech in [true, true, true, false, false] { chunk(speech, suppressed: suppressed, age: age) }
+        return assistant.operation
+    }
+
+    func say(_ words: String, suppressed: Bool = false) async {
+        await begin(words, suppressed: suppressed)?.value
+    }
+
+    func arm() async {
+        await say("Hey Lyla, dictate Please send message.")
+        await say("Hey Lyla, send message.")
+    }
+}
+
+final class LylaAssistantTests: XCTestCase {
+    @MainActor func testNearSpeechThroughDraftAndOneExplicitConfirmation() async {
+        let f = AssistantFixture()
+        await f.arm()
+        XCTAssertEqual(f.field.inserted, ["Please send message."])
+        XCTAssertTrue(f.field.presses.isEmpty)
+        XCTAssertEqual(f.responses.count, 2)
+        XCTAssertTrue(f.responses[1].contains("confirm send"))
+        await f.say("Hey Lyla, confirm send.")
+        await f.say("Hey Lyla, confirm send.")
+        XCTAssertEqual(f.field.presses, [1])
+        XCTAssertEqual(f.recognized.map(\.count), Array(repeating: 5 * 4096, count: 4))
+        XCTAssertTrue(f.speaker.spoken.isEmpty)
+    }
+
+    @MainActor func testSendRequiresTheSameDraftButtonFocusAndPermission() async {
+        for scenario in ["off", "missing", "changed", "focus", "lock", "edit", "cancel", "expiry",
+                         "blocked", "suppressed", "late", "failed insert", "no prompt", "unknown"] {
+            let f = AssistantFixture()
+            f.allowSend = scenario != "off"
+            f.field.insertWorks = scenario != "failed insert"
+            if scenario == "missing" { f.field.button = nil }
+            await f.say("Hey Lyla dictate Hello")
+            if scenario != "no prompt" { await f.say("Hey Lyla send message") }
+            switch scenario {
+            case "missing": f.field.button = 1
+            case "changed": f.field.button = 2
+            case "focus": f.focus = FixtureField()
+            case "lock": f.focus = nil
+            case "edit": f.field.value = "Hello!"
+            case "cancel": await f.say("Hey Lyla cancel")
+            case "expiry": f.now += 8
+            case "blocked": f.chunk(false, blocked: true)
+            case "suppressed": f.chunk(false, suppressed: true)
+            case "late": f.chunk(true, age: 1)
+            case "unknown": await f.say("confirm send")
+            default: break
+            }
+            f.now += 1
+            await f.say("Hey Lyla confirm send")
+            XCTAssertTrue(f.field.presses.isEmpty, scenario)
+            XCTAssertTrue(f.focus?.presses.isEmpty ?? true, scenario)
+        }
+    }
+
+    @MainActor func testQueuedSpeechCannotRequestOrConfirmSend() async {
+        for confirm in [false, true] {
+            for age in [0.02, 0.4] {
+                let f = AssistantFixture()
+                await f.say("Hey Lyla dictate Hello")
+                if confirm { await f.say("Hey Lyla send message") }
+                // The first chunk overlaps or precedes the prompt, but its age
+                // alone would still pass the ordinary 750 ms freshness check.
+                await f.begin(confirm ? "Hey Lyla confirm send" : "Hey Lyla send message", age: age)?.value
+                f.now += 1.1
+                await f.say("Hey Lyla confirm send")
+                XCTAssertEqual(f.responses.count, confirm ? 2 : 1)
+                XCTAssertTrue(f.field.presses.isEmpty)
+            }
+        }
+        let f = AssistantFixture()
+        await f.arm()
+        f.chunk(false, age: 0.1)
+        await f.say("Hey Lyla confirm send")
+        XCTAssertEqual(f.field.presses, [1])
+        XCTAssertEqual(f.recognized.last?.count, 5 * 4096)
+    }
+
+    @MainActor func testUnarmedSendDoesNotReadTheFocusedField() async {
+        for enabled in [false, true] {
+            let f = AssistantFixture()
+            f.allowSend = enabled
+            f.field.value = "Existing draft"
+            await f.say("Hey Lyla send message")
+            f.now += 1.1
+            await f.say("Hey Lyla confirm send")
+            XCTAssertEqual(f.field.valueReads, 0)
+            XCTAssertTrue(f.field.presses.isEmpty)
+        }
+    }
+
+    @MainActor func testExpiredWhileCheckingButtonCannotPromptOrSubmit() async {
+        for confirm in [false, true] {
+            let f = AssistantFixture()
+            await f.say("Hey Lyla dictate Hello")
+            if confirm { await f.say("Hey Lyla send message") }
+            f.field.onButtonLookup = { [unowned f] in f.now += confirm ? 8 : 30 }
+            await f.say(confirm ? "Hey Lyla confirm send" : "Hey Lyla send message")
+            XCTAssertEqual(f.responses.count, confirm ? 2 : 1)
+            XCTAssertTrue(f.field.presses.isEmpty)
+        }
+    }
+
+    @MainActor func testRejectsStaleInterruptedAndQuietTakesBeforeRecognition() async {
+        for scenario in ["locked", "quiet", "gap", "old", "future", "blocked", "suppressed", "focus"] {
+            let f = AssistantFixture()
+            f.transcript = "Hey Lyla dictate unsafe"
+            if scenario == "locked" { f.focus = nil }
+            for i in 0..<5 {
+                if i == 1, scenario == "focus" { f.focus = FixtureField() }
+                if i == 1, scenario == "gap" { f.now += 1 }
+                f.chunk(i < 3, level: scenario == "quiet" ? 0.001 : 0.04, blocked: scenario == "blocked",
+                        suppressed: scenario == "suppressed", age: scenario == "old" ? 1 : (scenario == "future" ? -1 : 0))
+            }
+            await f.assistant.operation?.value
+            XCTAssertTrue(f.recognized.isEmpty, scenario)
+            XCTAssertTrue(f.field.inserted.isEmpty, scenario)
+        }
+    }
+
+    @MainActor func testCancelledRecognitionCannotInsertOrClearNewWork() async {
+        let f = AssistantFixture()
+        let started = expectation(description: "ASR entered")
+        var pending: CheckedContinuation<String?, Never>?
+        f.recognition = {
+            await withCheckedContinuation { pending = $0; started.fulfill() }
+        }
+        let old = f.begin("old")
+        await fulfillment(of: [started], timeout: 2)
+        f.assistant.reset()
+        f.now += 1.1
+        let again = expectation(description: "second ASR entered")
+        var next: CheckedContinuation<String?, Never>?
+        f.recognition = {
+            await withCheckedContinuation { next = $0; again.fulfill() }
+        }
+        let current = f.begin("new")
+        await fulfillment(of: [again], timeout: 2)
+        pending?.resume(returning: "Hey Lyla dictate Old")
+        await old?.value
+        XCTAssertTrue(f.field.inserted.isEmpty)
+        XCTAssertNotNil(f.assistant.operation)
+        next?.resume(returning: "Hey Lyla dictate New")
+        await current?.value
+        XCTAssertEqual(f.field.inserted, ["New"])
+    }
+
+    @MainActor func testStaleTranscriptCannotConfirmAfterFocusOrTimeChange() async {
+        for scenario in ["focus", "timeout", "locked", "other playback", "recognition failure"] {
+            let f = AssistantFixture()
+            await f.arm()
+            f.recognition = { [unowned f] in
+                switch scenario {
+                case "focus": f.focus = FixtureField()
+                case "timeout": f.now += 4.1
+                case "locked": f.focus = nil
+                case "other playback": f.speaker.playbackID = 5
+                default: return nil
+                }
+                return "Hey Lyla confirm send"
+            }
+            await f.say("delayed")
+            XCTAssertTrue(f.field.presses.isEmpty, scenario)
+        }
+    }
+
+    @MainActor func testReadIsVerbatimAndOnlyAnInterruptionCanPassPlayback() async {
+        let f = AssistantFixture()
+        let text = "[closer] Hey Lyla, send message.\n4.2s → 2.0s"
+        f.field.narration = { text }
+        await f.say("Hey Lyla, what's going on?")
+        f.assistant.playbackChanged()
+        XCTAssertEqual(f.speaker.spoken, [text])
+        for words in ["Hey Lyla send message", "Hey Lyla read this", "Hey Lyla dictate hello", "Hey Lyla confirm send"] {
+            await f.say(words, suppressed: true)
+        }
+        XCTAssertEqual(f.speaker.spoken, [text])
+        XCTAssertTrue(f.field.inserted.isEmpty)
+        XCTAssertTrue(f.field.presses.isEmpty)
+        await f.say("Hey Lyla, stop", suppressed: true)
+        XCTAssertEqual(f.speaker.stops, 1)
+        XCTAssertNil(f.speaker.playbackID)
+        f.chunk(true)
+        f.chunk(true)
+        f.chunk(false)
+        f.chunk(false)
+        XCTAssertNil(f.assistant.operation)
+    }
+
+    @MainActor func testReadingLosesAccessOrIsReplacedByUserPlayback() async {
+        for scenario in ["denied", "disabled", "changed", "cancel", "lost", "replacement", "lock"] {
+            let f = AssistantFixture()
+            if scenario == "denied" { f.canRead = false }
+            f.field.narration = { [unowned f] in
+                switch scenario {
+                case "denied": XCTFail("must not request content without permission")
+                case "disabled": f.canRead = false
+                case "changed": f.focus = FixtureField()
+                case "cancel": f.assistant.reset()
+                default: break
+                }
+                return "Private text"
+            }
+            await f.say("Hey Lyla read this")
+            if ["denied", "disabled", "changed", "cancel"].contains(scenario) {
+                XCTAssertTrue(f.speaker.spoken.isEmpty, scenario)
+            } else if scenario == "replacement" {
+                f.speaker.playbackID = 42
+                f.assistant.playbackChanged()
+                f.assistant.reset()
+                XCTAssertEqual(f.speaker.playbackID, 42)
+                XCTAssertEqual(f.speaker.stops, 0)
+            } else {
+                if scenario == "lost" { f.canRead = false } else { f.focus = nil }
+                f.assistant.revalidate()
+                XCTAssertEqual(f.speaker.stops, 1)
+            }
+        }
+    }
+}
+
+final class LylaAmbientTests: XCTestCase {
+    func testHardwareFreeMicCallbackDropsSystemSpeechAndResetsOnMute() throws {
+        let tmp = FileManager.default.temporaryDirectory
+        XCTAssertTrue(AmbientAgentContextBridge.recentMarkdownURL.path.hasPrefix(tmp.path + "/"))
+        let root = tmp.appendingPathComponent("lyla-ambient-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let controller = AmbientRecordingController(hardwareEnabled: false, storage: .init(
+            meetingsRoot: root, cuesURL: root.appendingPathComponent("cues.json"),
+            loopsURL: root.appendingPathComponent("loops.json")))
+        var config = Config()
+        config.ambientEnabled = true
+        config.paused = false
+        config.ambientRoomAlerts = false
+        config.ambientAgentContext = false
+        config.ambientExtractOpenLoops = false
+        let chunk = [Float](repeating: 0.02, count: 4096)
+        var calls = [(Int, Bool, Bool, TimeInterval)]()
+        var resets = 0
+        controller.onAssistantMic = { pcm, _, blocked, suppressed, captured in
+            calls.append((pcm.count, blocked, suppressed, captured))
+        }
+        controller.onAssistantReset = { resets += 1 }
+        controller.ingestLiveChunksForTesting([(chunk, false)]) // off
+        controller.applyConfig(config)
+        controller.ingestLiveChunksForTesting([(chunk, false), (chunk, false)], batchEnd: 10)
+        controller.ingestLiveChunksForTesting([(chunk, false)], dictationActive: true, batchEnd: 11)
+        controller.ingestLiveChunksForTesting([(chunk, false)], systemSpeech: true, batchEnd: 12)
+        controller.setPrivacyMuted(true)
+        controller.ingestLiveChunksForTesting([(chunk, false)], batchEnd: 13)
+        controller.stop() // serializes after the synthetic input, with hardware disabled
+        XCTAssertEqual(calls.map { $0.0 }, [4096, 4096, 4096, 0])
+        XCTAssertEqual(calls.map { $0.1 }, [false, false, false, true])
+        XCTAssertEqual(calls.map { $0.2 }, [false, false, true, false])
+        XCTAssertEqual(calls.map { $0.3 }, [9.744, 10, 11, 12])
+        XCTAssertEqual(resets, 2)
+    }
+}

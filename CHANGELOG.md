@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.55 · Dec 12, 2026
+
+- Try LYLA in Settings → Ambient. Say “Hey Lyla, dictate…” in an empty field or “Hey Lyla, what’s going on?” to hear the focused window. Voice commands and voice-confirmed sending are separate opt-ins.
+- Open Changelog from the Yap menu or Settings → General to search release notes offline.
+- Hear more speech in Ambient speaker previews. Yap now ranks clips by how much speech falls inside the eight seconds you can play.
+- Keep eligible Ambient audio when transcription fails, even across consecutive failures. Yap still skips audio it cannot safely check for muted speakers.
+
 ## 0.1.54 · Dec 12, 2026
 
 - Switch tabs faster and keep the interface responsive while Yap prepares artwork, transcripts, search results and history.

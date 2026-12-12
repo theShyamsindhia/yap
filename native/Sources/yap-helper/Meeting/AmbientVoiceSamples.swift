@@ -31,8 +31,34 @@ enum AmbientVoiceSamples {
     static let shortLeadSeconds: Double = 0.15
     static let shortTailSeconds: Double = 0.25
 
-    /// Picks up to `limit` playable clips of `speakerId` in spoken order, preferring the cleanest
-    /// longest turns and falling back through progressively relaxed tiers so short, overlapping,
+    /// Estimate speech only in the playable part of a turn. A punctuated word can span
+    /// several seconds of quiet. Limit its contribution to 600 ms and pad word edges by
+    /// 200 ms for soft consonants. Playback and redaction keep the original timestamps.
+    static func speechScore(_ segment: MeetingSegment) -> Double {
+        guard !segment.isPeerMuted, segment.end > segment.start else { return 0 }
+        let duration = min(maxClipSeconds, segment.end - segment.start)
+        guard !segment.words.isEmpty else { return duration }
+        let stop = segment.start + duration
+        var previousStart = segment.start
+        var coveredUntil = segment.start
+        var speech = 0.0
+        for word in segment.words {
+            guard word.start >= previousStart, word.end >= word.start, word.end <= segment.end else {
+                return duration
+            }
+            previousStart = word.start
+            let start = max(coveredUntil, word.start - 0.2)
+            let end = min(stop, word.end + 0.2, word.start + 0.6)
+            if end > start {
+                speech += end - start
+                coveredUntil = end
+            }
+        }
+        return speech
+    }
+
+    /// Picks up to `limit` playable clips of `speakerId` in spoken order, preferring clean turns
+    /// with speech in the playable prefix and relaxing tiers so short, overlapping,
     /// or live provisional speakers still have a playable voice clip:
     /// - Tier 1: non-provisional, non-overlap, duration >= `minDuration` (default 1.2 s)
     /// - Tier 2: non-provisional, non-overlap, duration >= 0.2 s
@@ -72,9 +98,17 @@ enum AmbientVoiceSamples {
             }
         }
 
-        let best = candidates
-            .sorted { ($0.end - $0.start) != ($1.end - $1.start) ? ($0.end - $0.start) > ($1.end - $1.start) : $0.start < $1.start }
+        let scored = candidates.map { seg in
+            (segment: seg, score: doc.isAmbient ? speechScore(seg) : seg.end - seg.start)
+        }
+        let best = scored
+            .sorted { lhs, rhs in
+                if lhs.score != rhs.score { return lhs.score > rhs.score }
+                let a = lhs.segment, b = rhs.segment
+                return a.end - a.start != b.end - b.start ? a.end - a.start > b.end - b.start : a.start < b.start
+            }
             .prefix(limit)
+            .map(\.segment)
             .sorted { $0.start < $1.start }
         return best.compactMap { seg in
             guard let a = audioTime(seg.start) else { return nil }

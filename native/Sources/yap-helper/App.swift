@@ -800,13 +800,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         }
         nearbyAmbientToast.onMute = { [weak self] peerId in
             guard let self, let store = self.store else { return }
-            if store.selfVoiceProfile?.hasVoiceprint == true {
-                self.collab.muteSelfFromAmbient(peerId: peerId, scope: .session, eraseLastSeconds: nil)
-            } else {
+            if store.selfVoiceProfile?.hasVoiceprint != true {
                 self.nearbyAmbientToast.dismiss()
                 self.openSettings(tab: .home)
-                store.requestMuteSelfFromAmbient(peerIds: [peerId], scope: .session)
             }
+            store.requestMuteSelfFromAmbient(peerIds: [peerId])
         }
         nearbyAmbientToast.onErase5m = { [weak self] peerId in
             self?.collab.eraseLastAmbientMinutes(peerId: peerId, minutes: 5)
@@ -3533,7 +3531,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                     if store.selfVoiceProfile?.hasVoiceprint != true {
                         self.openSettings(tab: .home)
                     }
-                    store.requestMuteSelfFromAmbient(peerIds: [peerId], scope: .session)
+                    store.requestMuteSelfFromAmbient(peerIds: [peerId])
                 },
                 onUnmute: { [weak self] peerId in
                     self?.statusItem?.menu?.cancelTracking()

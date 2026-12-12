@@ -831,7 +831,7 @@ final class AppStore: ObservableObject {
     /// is enrolled yet, presents the lightweight 5-second voice check / talk-mute setup sheet first.
     func requestMuteSelfFromAmbient(
         peerIds: [String] = [],
-        scope: AmbientMuteScope = .session,
+        scope: AmbientMuteScope = .always,
         eraseLastSeconds: Double? = nil
     ) {
         let targets = peerIds.isEmpty ? nearbyAmbientListeners.map(\.peerId) : peerIds

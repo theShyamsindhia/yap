@@ -188,10 +188,13 @@ enum NearbyAmbientQuickVoiceCheckState: Equatable, Sendable {
 struct AmbientAlwaysMutePreference: Codable, Equatable, Sendable {
     /// Stable listener key: `listenerDeviceId` (lowercased UUID) once learned, or Bonjour `peerId` fallback.
     var listenerId: String
-    /// Display name at the time the preference was saved (for UX and fallback matching).
+    /// Display name at the time the preference was saved (display only).
     var displayName: String
-    /// Optional Bonjour host tag (`hk`) if the listener wasn't a Trusted Mac yet.
+    /// Discovery ID used before the listener's first reply.
     var lastKnownPeerId: String? = nil
+    /// The public key proven by the privacy channel. Only used for self-mute,
+    /// never for pairing, automatic room admission or profile syncing.
+    var listenerKey: Data? = nil
     var createdAt: Date
 }
 
@@ -226,10 +229,8 @@ final class AmbientAlwaysMuteStore: @unchecked Sendable {
         defer { lock.unlock() }
         let normDevice = deviceId?.lowercased()
         let normPeer = peerId.lowercased()
-        if let normDevice,
-           let hit = entries.first(where: { $0.listenerId.lowercased() == normDevice })
-        {
-            return hit
+        if let normDevice {
+            return entries.first { $0.listenerId.lowercased() == normDevice }
         }
         return entries.first {
             $0.listenerId.lowercased() == normPeer
@@ -239,7 +240,8 @@ final class AmbientAlwaysMuteStore: @unchecked Sendable {
 
     /// Saves or updates an always-mute preference. If an earlier placeholder existed under `peerId`
     /// and we now know `listenerDeviceId`, upgrades it cleanly in place.
-    func setAlwaysMute(listenerId: String, displayName: String, peerId: String? = nil, now: Date = Date()) {
+    func setAlwaysMute(listenerId: String, displayName: String, peerId: String? = nil,
+                       listenerKey: Data? = nil, now: Date = Date()) {
         let cleanId = listenerId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !cleanId.isEmpty else { return }
         let cleanPeer = peerId?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -254,11 +256,13 @@ final class AmbientAlwaysMuteStore: @unchecked Sendable {
         if let idx = entries.firstIndex(where: { $0.listenerId.lowercased() == cleanId }) {
             entries[idx].displayName = finalName
             if let cleanPeer { entries[idx].lastKnownPeerId = cleanPeer }
+            if let listenerKey { entries[idx].listenerKey = listenerKey }
         } else {
             entries.append(AmbientAlwaysMutePreference(
                 listenerId: cleanId,
                 displayName: finalName,
                 lastKnownPeerId: cleanPeer,
+                listenerKey: listenerKey,
                 createdAt: now
             ))
         }
@@ -275,7 +279,7 @@ final class AmbientAlwaysMuteStore: @unchecked Sendable {
         entries.removeAll { entry in
             let id = entry.listenerId.lowercased()
             let lp = entry.lastKnownPeerId?.lowercased()
-            if let normDevice, id == normDevice { return true }
+            if let normDevice { return id == normDevice || id == normPeer }
             if let normPeer, id == normPeer || lp == normPeer { return true }
             return false
         }

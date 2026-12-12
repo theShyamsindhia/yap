@@ -184,6 +184,126 @@ final class NearbyAmbientPresenceTests: XCTestCase {
     }
 
     @MainActor
+    func testDefaultMuteAndVoiceCheckUseAlwaysButRespectExplicitDurations() {
+        let store = AppStore(config: Config(), state: DaemonState())
+        store.nearbyAmbientListeners = [.init(peerId: peer.id, displayName: "Mac",
+                                               sessionToken: "a", lastSeenAt: start)]
+        store.setPreviewSpeakerProfiles([])
+        store.requestMuteSelfFromAmbient()
+        XCTAssertEqual(store.nearbyAmbientVoiceCheckTarget?.scope, .always)
+        store.requestMuteSelfFromAmbient(scope: .today)
+        XCTAssertEqual(store.nearbyAmbientVoiceCheckTarget?.scope, .today)
+
+        store.setPreviewSpeakerProfiles([.init(name: "Me", centroid: [1, 0], isSelf: true)])
+        var scopes: [AmbientMuteScope] = []
+        store.onMuteSelfFromAmbient = { _, scope, _ in scopes.append(scope) }
+        store.requestMuteSelfFromAmbient(peerIds: [peer.id])
+        for duration in [AmbientMuteScope.session, .oneHour, .today] {
+            store.requestMuteSelfFromAmbient(scope: duration)
+        }
+        XCTAssertEqual(scopes, [.always, .session, .oneHour, .today])
+    }
+
+    func testAlwaysRequiresFreshAckAndRetriesWithoutDuplicatingPendingRequests() {
+        var state = CollabService.PeerAmbientMuteState()
+        state.reconcile(session: "a", now: start)
+        XCTAssertTrue(state.reserveAlwaysMute(saved: true, now: start))
+        XCTAssertFalse(state.reserveAlwaysMute(saved: true, now: start))
+        state.pendingRequest = UUID()
+        state.fail("offline", retryFrom: start)
+        XCTAssertFalse(state.isMuted)
+        XCTAssertFalse(state.reserveAlwaysMute(saved: true, now: start.addingTimeInterval(14)))
+        XCTAssertTrue(state.reserveAlwaysMute(saved: true, now: start.addingTimeInterval(15)))
+        XCTAssertNil(state.retryAt)
+        state.pendingRequest = UUID()
+        XCTAssertFalse(state.reserveAlwaysMute(saved: true, now: start.addingTimeInterval(30)))
+        state.pendingRequest = nil
+        state.isMuted = true
+        state.reconcile(session: "b", now: start.addingTimeInterval(40))
+        XCTAssertFalse(state.isMuted)
+        XCTAssertTrue(state.reserveAlwaysMute(saved: true, now: start.addingTimeInterval(40)))
+        state.fail("Voice ID needed")
+        XCTAssertNil(state.retryAt)
+        XCTAssertFalse(state.reserveAlwaysMute(saved: true, now: start.addingTimeInterval(120)))
+        state.scope = .oneHour
+        state.fail("offline", retryFrom: start)
+        XCTAssertNil(state.retryAt)
+    }
+
+    func testMuteChecksChannelKeyAgainstAdvertisementAndSavedIdentity() {
+        let key = Data(repeating: 3, count: 32)
+        var remote = CollabPeerInfo(deviceId: "mac", displayName: "Mac", appVersion: "",
+                                    intent: .ambientPrivacy, staticPublicKey: key, signingPublicKey: Data())
+        var state = CollabService.PeerAmbientMuteState()
+        state.advertisedTag = CollabDiscovery.tag(staticPublicKey: key, token: peer.id)
+        XCTAssertTrue(state.accepts(remote, peerId: peer.id))
+        XCTAssertFalse(state.accepts(remote, peerId: "other"))
+        state.listenerDeviceId = remote.deviceId
+        state.listenerKey = key
+        remote.deviceId = "other"
+        XCTAssertFalse(state.accepts(remote, peerId: peer.id))
+        remote.deviceId = "mac"
+        remote.staticPublicKey = Data(repeating: 4, count: 32)
+        state.advertisedTag = CollabDiscovery.tag(staticPublicKey: remote.staticPublicKey, token: peer.id)
+        XCTAssertFalse(state.accepts(remote, peerId: peer.id))
+    }
+
+    @MainActor
+    func testSavedMuteRecognizesRotatedUnpairedListenerWithoutTrustAndUnmuteClearsIt() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let device = UUID().uuidString.lowercased()
+        let key = Data(repeating: 2, count: 32)
+        let saved = AmbientAlwaysMuteStore(directory: dir)
+        saved.setAlwaysMute(listenerId: device, displayName: "Mac", peerId: "old", listenerKey: key)
+        XCTAssertNil(saved.matches(deviceId: "other", peerId: "old"))
+        // An unrelated trusted record signals when attach has loaded both stores.
+        TrustedPeerStore(directory: dir).trust(deviceId: UUID().uuidString, displayName: "Other",
+            staticPublicKey: Data(repeating: 5, count: 32), signingPublicKey: Data(repeating: 6, count: 32))
+        let store = AppStore(config: Config(), state: DaemonState())
+        let service = CollabService(directory: dir)
+        service.attach(store: store)
+        defer { service.shutdown() }
+        for _ in 0..<200 where store.trustedPeers.isEmpty { try await Task.sleep(nanoseconds: 10_000_000) }
+        XCTAssertEqual(store.trustedPeers.count, 1)
+        var rotated = peer
+        service.receiveNearbySnapshot(snapshot([rotated]))
+        XCTAssertNil(store.nearbyAmbientListeners.first?.muteScope)
+        rotated.tag = CollabDiscovery.tag(staticPublicKey: key, token: rotated.id)
+        service.receiveNearbySnapshot(snapshot([rotated]))
+        let restored = try XCTUnwrap(store.nearbyAmbientListeners.first)
+        XCTAssertEqual(restored.listenerDeviceId, device)
+        XCTAssertFalse(restored.isTrusted)
+        XCTAssertEqual(restored.muteScope, .always)
+        // Offline service cannot dial. A saved preference is never a successful mute.
+        XCTAssertFalse(restored.isConfirmedMuted)
+        XCTAssertNotNil(restored.lastMuteError)
+        service.unmuteSelfFromAmbient(peerId: rotated.id)
+        XCTAssertTrue(AmbientAlwaysMuteStore(directory: dir).all.isEmpty)
+        rotated.ambientSessionToken = "next"
+        service.receiveNearbySnapshot(snapshot([rotated]))
+        XCTAssertNil(store.nearbyAmbientListeners.first?.muteScope)
+        XCTAssertNil(store.nearbyAmbientListeners.first?.lastMuteError)
+
+        // The default on a known Mac survives even an initial failed dial.
+        let trusted = try XCTUnwrap(store.trustedPeers.first)
+        rotated.tag = CollabDiscovery.tag(staticPublicKey: trusted.staticPublicKey, token: rotated.id)
+        service.receiveNearbySnapshot(snapshot([rotated]))
+        service.muteSelfFromAmbient(peerId: rotated.id, scope: .always)
+        let pref = try XCTUnwrap(AmbientAlwaysMuteStore(directory: dir).all.first)
+        XCTAssertEqual(pref.listenerId, trusted.deviceId)
+        XCTAssertEqual(pref.listenerKey, trusted.staticPublicKey)
+        rotated.id = "new-token"
+        rotated.tag = CollabDiscovery.tag(staticPublicKey: trusted.staticPublicKey, token: rotated.id)
+        service.receiveNearbySnapshot(snapshot([rotated]))
+        XCTAssertEqual(store.nearbyAmbientListeners.first?.muteScope, .always)
+        XCTAssertEqual(store.nearbyAmbientListeners.count, 1)
+        service.muteSelfFromAmbient(peerId: rotated.id, scope: .today)
+        XCTAssertTrue(AmbientAlwaysMuteStore(directory: dir).all.isEmpty)
+        XCTAssertEqual(store.nearbyAmbientListeners.first?.muteScope, .today)
+    }
+
+    @MainActor
     func testSharedStoreSurvivesRestartThenClearsBadgeOnShutdown() {
         let store = AppStore(config: Config(), state: DaemonState())
         let service = CollabService(directory: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString))

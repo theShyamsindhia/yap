@@ -648,3 +648,71 @@ extension LylaAssistantTests {
         f.assistant.reset()
     }
 }
+
+extension LylaAssistantTests {
+    @MainActor func testCustomSpeakerRequiresFreshMatchingEvidence() async throws {
+        let me = LylaSpeaker(.init(name: "Sam", isSelf: true))
+        let other = LylaSpeaker(.init(name: "Other"))
+        for scenario in ["yes", "any", "no match", "short", "missing", "wrong", "wrong proof",
+                         "focus", "changed", "playback", "cancelled", "timeout"] {
+            let f = AssistantFixture()
+            let rule = try LylaTrigger(phrase: "open my calendar", action: .app, value: "Calendar",
+                                      speaker: scenario == "any" ? nil : me).hook(id: "calendar")
+            var rules = [rule]
+            f.assistant.customCommands = { rules }
+            var checks = 0, runs = 0
+            f.assistant.verifySpeaker = { [unowned f] selected, pcm in
+                checks += 1
+                XCTAssertEqual(selected, me)
+                XCTAssertEqual(pcm, Array(repeating: Float(0.04), count: 3 * 4096))
+                await Task.yield()
+                switch scenario {
+                case "short": return .tooShort
+                case "missing": return .unavailable
+                case "wrong": return .mismatch
+                case "focus": f.focus = FixtureField()
+                case "changed": rules = []
+                case "playback": f.speaker.playbackID = 5
+                case "cancelled": f.assistant.reset()
+                case "timeout": f.now += 5
+                default: break
+                }
+                return .verified(.init(speaker: scenario == "wrong proof" ? other : me, revision: Date()))
+            }
+            f.assistant.runCommand = { hook, _, permit in
+                XCTAssertEqual(hook, rule)
+                XCTAssertEqual(permit.voiceProof?.speaker, rule.lyla?.speaker)
+                runs += 1
+            }
+            f.chunk(false)
+            await f.say(scenario == "no match" ? "do not open my calendar" : "open my calendar")
+            XCTAssertEqual(checks, ["any", "no match"].contains(scenario) ? 0 : 1, scenario)
+            XCTAssertEqual(runs, ["yes", "any"].contains(scenario) ? 1 : 0, scenario)
+            if scenario == "short" { XCTAssertEqual(f.assistant.diagnostics.last, .speakerShort) }
+            if scenario == "missing" { XCTAssertEqual(f.assistant.diagnostics.last, .speakerUnavailable) }
+            if scenario == "wrong" { XCTAssertEqual(f.assistant.diagnostics.last, .speakerMismatch) }
+        }
+    }
+
+    @MainActor func testCustomVoiceProofPrecedesScreenAccessAndFollowsBothPermits() async throws {
+        for accepted in [false, true] {
+            let f = AssistantFixture()
+            let me = LylaSpeaker(.init(name: "Sam", isSelf: true))
+            let hook = try LylaTrigger(phrase: "what is this", action: .narrateScreen, speaker: me).hook(id: "screen")
+            f.assistant.customCommands = { [hook] }
+            f.assistant.verifySpeaker = { _, _ in
+                accepted ? .verified(.init(speaker: me, revision: Date())) : .mismatch
+            }
+            var steps = [String]()
+            f.assistant.authorizeNarration = { _, _, permit, step in
+                XCTAssertEqual(permit.voiceProof?.speaker, me)
+                steps.append(step == .scan ? "scan" : "play")
+                return permit.consume()
+            }
+            f.field.narration = { steps.append("read"); return "Good morning." }
+            await f.say("what is this")
+            XCTAssertEqual(steps, accepted ? ["scan", "read", "play"] : [])
+            XCTAssertEqual(f.speaker.spoken.count, accepted ? 1 : 0)
+        }
+    }
+}

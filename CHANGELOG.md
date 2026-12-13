@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.63 · Dec 13, 2026
+
+- In LYLA’s Manage Commands, choose who can trigger each custom command. Pick Anyone, Only me or a saved speaker. Existing commands keep their settings.
+- Voice ID runs locally on macOS 15+ after the phrase matches. Unclear voices and missing profiles skip the action. Longer phrases work best, and recordings can still match.
+- Agents can list enrolled speakers with `yap lyla speakers` and propose commands with `--speaker me` or `--speaker ID`. Changes still need your approval.
+
 ## 0.1.62 · Dec 13, 2026
 
 - LYLA checks short commands that fall across audio blocks. For noisy speech it can retry an exact one-word app launcher or two-word screen command locally, keeping the whole recording.

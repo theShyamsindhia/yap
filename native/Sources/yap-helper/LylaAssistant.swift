@@ -4,6 +4,8 @@ import os
 /// Invalidated synchronously by a privacy, focus or playback reset while
 /// the hook queue rechecks its on-disk approval.
 final class LylaRunPermit: Sendable {
+    let voiceProof: LylaVoiceProof?
+    init(voiceProof: LylaVoiceProof? = nil) { self.voiceProof = voiceProof }
     private let valid = OSAllocatedUnfairLock(initialState: true)
     func cancel() { valid.withLock { $0 = false } }
     func consume() -> Bool { valid.withLock { state in
@@ -47,6 +49,9 @@ final class LylaCoordinator<Target: LylaTarget>: @unchecked Sendable {
     private let notify: (String) -> Void
     private let allowSend: Bool
     var customCommands: () -> [EventHook] = { [] }
+    var verifySpeaker: @MainActor (LylaSpeaker, [Float]) async -> LylaSpeakerResult = {
+        await LylaSpeakerVerifier.shared.verify($0, pcm: $1)
+    }
     var runCommand: (EventHook, [EventHook], LylaRunPermit) -> Void = { _, _, _ in }
     var authorizeNarration: @MainActor (EventHook, [EventHook], LylaRunPermit, LylaNarrationStep) async -> Bool = { _, _, _, _ in false }
     private var permit: LylaRunPermit?
@@ -171,6 +176,7 @@ final class LylaCoordinator<Target: LylaTarget>: @unchecked Sendable {
         }
         guard let target = origin, target == focus() else { diagnostics.record(.focus); reset(); return }
         let foregroundOnly = gate.foregroundOnly
+        let speechRange = gate.speechRange
         let singleWordOnly = gate.singleWordOnly
         let appOnly = gate.appLaunchOnly || target.appLaunchOnly
         if appOnly {
@@ -230,13 +236,25 @@ final class LylaCoordinator<Target: LylaTarget>: @unchecked Sendable {
                        !appOnly || (trigger.action == .app && result.score == 1),
                        !singleWordOnly || (trigger.isSingleWordLauncher &&
                            LylaMatcher.normalizedPhrase(heard) == LylaMatcher.normalizedPhrase(trigger.phrase)) {
+                        var voiceProof: LylaVoiceProof?
+                        if let required = trigger.speaker {
+                            // Never use enhanced retry audio or the quiet endpoint as voice evidence.
+                            let verification = await self.verifySpeaker(required, Array(pcm[speechRange]))
+                            guard current() else { return }
+                            switch verification {
+                            case .verified(let proof) where proof.speaker == required: voiceProof = proof
+                            case .tooShort: self.diagnostics.record(.speakerShort); return
+                            case .unavailable: self.diagnostics.record(.speakerUnavailable); return
+                            default: self.diagnostics.record(.speakerMismatch); return
+                            }
+                        }
                         if trigger.action.isNarration {
                             await self.narrate(target: target, ticket: ticket, command: selected,
-                                               matching: commands, captured: captured)
+                                               matching: commands, captured: captured, voiceProof: voiceProof)
                             return
                         }
                         self.reset()
-                        let permit = LylaRunPermit()
+                        let permit = LylaRunPermit(voiceProof: voiceProof)
                         self.permit = permit
                         self.diagnostics.record(.matched)
                         self.runCommand(selected, commands, permit)
@@ -294,7 +312,8 @@ final class LylaCoordinator<Target: LylaTarget>: @unchecked Sendable {
     }
 
     @MainActor private func narrate(target: Target, ticket: Int, command: EventHook? = nil,
-                                    matching snapshot: [EventHook] = [], captured: TimeInterval? = nil) async {
+                                    matching snapshot: [EventHook] = [], captured: TimeInterval? = nil,
+                                    voiceProof: LylaVoiceProof? = nil) async {
         defer {
             if ticket == epoch { diagnostics.record(reading == nil ? .declined : .reading) }
         }
@@ -307,7 +326,7 @@ final class LylaCoordinator<Target: LylaTarget>: @unchecked Sendable {
         }
         func authorized(_ step: LylaNarrationStep) async -> Bool {
             guard let command else { return true }
-            let check = LylaRunPermit()
+            let check = LylaRunPermit(voiceProof: voiceProof)
             permit = check
             defer { if permit === check { permit = nil } }
             return await authorizeNarration(command, snapshot, check, step)

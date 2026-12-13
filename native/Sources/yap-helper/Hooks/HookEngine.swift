@@ -198,6 +198,7 @@ final class HookEngine: @unchecked Sendable {
             fresh.document == load.document &&
             HookEngineSnapshot(document: fresh.document, approvals: approvals).activeLylaCommands == commands &&
             store.approvalStatus(for: expected).isApproved && !LylaTrigger.rules([expected]).isEmpty &&
+            (expected.lyla?.speaker == nil || permit.voiceProof?.allows(expected.lyla?.speaker) == true) &&
             ProcessInfo.processInfo.systemUptime - start < 1 && permit.consume()
     }
 

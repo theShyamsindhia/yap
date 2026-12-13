@@ -1540,10 +1540,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         guard wantsVocabulary else { return }
         let thisTake = take
         let learned = learnedRules
-        var always = Vocabulary.appendingSpeakerNames(enrolledSpeakerNameTerms, to: config.vocabulary)
-        for term in learned.alwaysTerms where !always.contains(where: { $0.caseInsensitiveCompare(term) == .orderedSame }) {
-            always.append(term)
-        }
+        let always = ScreenVocabulary.alwaysTerms(
+            configured: config.vocabulary, speakers: enrolledSpeakerNameTerms, learned: learned)
         refreshEnrolledSpeakerNamesIfStale()
         let personalTerms = personalVocabulary.cachedTerms()
         personalVocabulary.refreshIfNeeded()
@@ -1559,14 +1557,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                 texts: texts, always: always, personal: personalTerms,
                 supportsInlineCode: inlineCode, bundleIdentifier: bundleID)
             if await transcriber.supportsVocabulary {
-                // Learned specs first: they carry Class A aliases, and Class B terms stay canonical-only.
-                let learnedSpecs = Array(learned.vocabSpecs.suffix(40))
-                let learnedKeys = Set(learnedSpecs.map { $0.text.lowercased() })
-                let screenSpecs = vocabulary.terms.filter { !learnedKeys.contains($0.lowercased()) }
-                    .prefix(max(0, Vocabulary.maxTerms - learnedSpecs.count))
-                    .map { VocabTermSpec(text: $0) }
                 vocabulary.plan = await transcriber.prepareVocabulary(
-                    specs: learnedSpecs + screenSpecs, classBTriggers: learned.classBTriggers)
+                    specs: vocabulary.acousticSpecs(learned: learned), classBTriggers: learned.classBTriggers)
             }
             let totalMs = Self.milliseconds(since: started)
             let ready = vocabulary
@@ -2022,8 +2014,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                     return partial
                 }
 
+                let speechEnd = !useStreaming && timeline.noiseFloorReady ? timeline.loudEndSeconds : nil
                 guard await pollTracker.shouldTranscribe(endSeconds: timeline.totalSeconds,
-                                                         minDelta: 0.09), !Task.isCancelled else { return nil }
+                    minDelta: 0.09, speechEnd: speechEnd), !Task.isCancelled else { return nil }
                 if useStreaming, let streamTranscriber, let streamTakeID {
                     if let spec = await streamTranscriber.speculate(generation: streamTakeID), !spec.isEmpty {
                         return spec
@@ -3353,32 +3346,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         learnedDidChange()
     }
 
-    private var cachedReplacementRegexes: (source: [String: String], compiled: [(regex: NSRegularExpression, template: String)])?
+    private var cachedReplacements = DictationReplacements([:])
 
     private func applyReplacements(to text: String) -> String {
-        guard !config.replacements.isEmpty else { return text }
-        let compiled: [(regex: NSRegularExpression, template: String)]
-        if let cached = cachedReplacementRegexes, cached.source == config.replacements {
-            compiled = cached.compiled
-        } else {
-            let ordered = config.replacements
-                .filter { !$0.key.isEmpty }
-                .sorted { $0.key.count > $1.key.count }
-            let built: [(regex: NSRegularExpression, template: String)] = ordered.compactMap { phrase, replacement in
-                let pattern = "\\b" + NSRegularExpression.escapedPattern(for: phrase) + "\\b"
-                guard let regex = try? NSRegularExpression(pattern: pattern, options: .caseInsensitive) else { return nil }
-                return (regex, NSRegularExpression.escapedTemplate(for: replacement))
-            }
-            cachedReplacementRegexes = (config.replacements, built)
-            compiled = built
+        if cachedReplacements.source != config.replacements {
+            cachedReplacements = DictationReplacements(config.replacements)
         }
-        var text = text
-        for entry in compiled {
-            text = entry.regex.stringByReplacingMatches(
-                in: text, range: NSRange(text.startIndex..., in: text),
-                withTemplate: entry.template)
-        }
-        return text
+        return cachedReplacements.apply(to: text)
     }
 
     private func playSound(_ sound: NSSound?) {

@@ -217,7 +217,8 @@ The pill follows your system appearance: ink on paper in light mode, paper on in
 | `yap send` | List auto-send apps; `send add <app>`, `send remove <app>`, `send all`, `send off` |
 | `yap model [id]` | List models, or switch to one |
 | `yap config` | Print the config; `config set <key> <value>` changes it |
-| `yap transcribe <file>` | Transcribe an audio file (`--model`, `--runs`, `--raw` to skip formatting, `--json`) |
+| `yap ambient search "spare key" keys --through Friday --json` | Find any listed word or phrase in local saved Ambient speech. Filter by `--speaker`, `--on`, `--from` or `--through`. Get timestamps and surrounding turns with `--context`. |
+| `yap transcribe <file>` | Use your dictation model, saved vocabulary, learned corrections, replacements and polish without reading the screen. `--vocab` adds hints. `--raw` skips automatic personalization, formatting and polish. `--json` returns both stages. |
 | `yap download [model]` | Fetch a model ahead of time |
 | `yap history [n]` | Show recent dictations, with what the model heard when formatting changed it |
 | `yap loops [list\|complete\|dismiss]` | List or manage extracted Open Loops from the terminal |

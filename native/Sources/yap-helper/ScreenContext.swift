@@ -246,6 +246,8 @@ enum ScreenContext {
         let selectionLength: Int
         let textBeforeCaret: String
         let fieldText: String?
+        /// UTF-16 position, only when this element provides a numeric selection range.
+        var selectionLocation: Int? = nil
     }
 
     /// Reads the exact caret selection length and trailing characters immediately before the caret
@@ -346,7 +348,7 @@ enum ScreenContext {
                     return CaretSnapshot(
                         selectionLength: sel.length,
                         textBeforeCaret: sanitizedBefore,
-                        fieldText: fullValue ?? sanitizedBefore
+                        fieldText: fullValue ?? sanitizedBefore, selectionLocation: sel.location
                     )
                 }
 
@@ -359,7 +361,7 @@ enum ScreenContext {
                         return CaretSnapshot(
                             selectionLength: sel.length,
                             textBeforeCaret: before,
-                            fieldText: sanitizeInsertionSlice(full)
+                            fieldText: sanitizeInsertionSlice(full), selectionLocation: sel.location
                         )
                     }
                 }

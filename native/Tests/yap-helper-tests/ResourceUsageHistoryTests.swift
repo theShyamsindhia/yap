@@ -318,3 +318,27 @@ final class ResourceUsageHistoryTests: XCTestCase {
         XCTAssertEqual(ResourceUsageFormatting.activeDuration(95 * 60), "1h 35m")
     }
 }
+
+extension ResourceUsageHistoryTests {
+    func testChildSamplerCountsPIDsInsteadOfBytes() throws {
+        var children: [Process] = []
+        defer {
+            for child in children where child.isRunning { child.terminate() }
+            for child in children { child.waitUntilExit() }
+        }
+        for _ in 1...4 {
+            let child = Process()
+            child.executableURL = URL(fileURLWithPath: "/bin/sleep")
+            child.arguments = ["15"]
+            try child.run()
+            children.append(child)
+            let measured = Set(ProcessTreeSampler.directChildPIDs(of: getpid()))
+            XCTAssertTrue(Set(children.map(\.processIdentifier)).isSubset(of: measured))
+            XCTAssertTrue(ProcessTreeSampler.directChildPIDs(of: child.processIdentifier).isEmpty)
+        }
+        let last = children.removeLast()
+        last.terminate()
+        last.waitUntilExit()
+        XCTAssertFalse(ProcessTreeSampler.directChildPIDs(of: getpid()).contains(last.processIdentifier))
+    }
+}

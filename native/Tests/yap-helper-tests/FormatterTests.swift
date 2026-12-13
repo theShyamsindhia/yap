@@ -25,6 +25,24 @@ final class FormatterTests: XCTestCase {
         assertFormats("The umbrella is humming.", "The umbrella is humming.")
     }
 
+    func testAdjacentGerundRepairNeedsAnObjectAndSingleVerbSlot() {
+        let input = "Show the screenshot instead of licking linking me to the document."
+        let fixed = "Show the screenshot instead of linking me to the document."
+        assertFormats(input, fixed)
+        XCTAssertEqual(Formatter.formatLivePauseSnap(input), fixed)
+        XCTAssertEqual(Dictation.text(from: input, format: true, useFDT: false, screen: nil), fixed)
+        XCTAssertEqual(Dictation.text(from: input, format: false, useFDT: false, screen: nil), input)
+        assertFormats("Thanks for posting pasting it here.", "Thanks for pasting it here.")
+        for text in [
+            "The dog was licking and linking toys.",
+            "Instead of licking, linking me to the document was helpful.",
+            "We spoke about liking hiking in the mountains.",
+            "Try sending linking me to the file.",
+            "Instead of licking linking verbs, explain them.",
+            "Instead of clicking linking me to the document.",
+        ] { assertFormats(text, text) }
+    }
+
     func testRemovesStutters() {
         assertFormats("The the build is failing because I I forgot to commit the the lock file",
                       "The build is failing because I forgot to commit the lock file")

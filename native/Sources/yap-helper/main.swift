@@ -34,8 +34,8 @@ func runAsync(_ work: @escaping () async throws -> Void) -> Never {
     dispatchMain()
 }
 
-func resolveModel(_ arguments: [String]) -> ModelID {
-    let name = value(of: "--model", in: arguments) ?? Config.load().model
+func resolveModel(_ arguments: [String], config: Config = Config.load()) -> ModelID {
+    let name = value(of: "--model", in: arguments) ?? config.model
     guard let model = ModelID(rawValue: name) else {
         fail("unknown model \"\(name)\". Available: \(ModelID.allCases.map(\.rawValue).joined(separator: ", "))")
     }
@@ -48,7 +48,8 @@ case "transcribe":
     //            [--lang <code>] [--translate-to <code>]   (canary-1b-v2 / lfm3-audio-2b)
     let rest = Array(arguments.dropFirst())
     guard let path = rest.first, !path.hasPrefix("--") else { fail("usage: transcribe <audio-file>") }
-    let model = resolveModel(rest)
+    let loadedConfig = Config.load()
+    let model = resolveModel(rest, config: loadedConfig)
     let compute = value(of: "--compute", in: rest).flatMap(ComputeUnits.init(rawValue:)) ?? .ane
     let runs = max(1, value(of: "--runs", in: rest).flatMap { Int($0) } ?? 1)
     let asrOptions: ASROptions
@@ -60,30 +61,33 @@ case "transcribe":
         try await transcriber.load { message in Log.info(message) }
         let loadMs = Date().timeIntervalSince(loadStarted) * 1000
 
-        let loadedConfig = Config.load()
         let format = !rest.contains("--raw") && loadedConfig.format
         let localPolish =
             !rest.contains("--raw") && !rest.contains("--no-polish")
             && (rest.contains("--polish") || loadedConfig.localPolish)
         if localPolish {
+            SpeechRewriter.setPreferredModel(loadedConfig.localLLMModel)
             _ = await DictationRewriter.warmUp()
         }
         let terms = (value(of: "--vocab", in: rest) ?? "").split(separator: ",").map {
             $0.trimmingCharacters(in: .whitespaces)
         }.filter { !$0.isEmpty }
+        let profile = FileTranscription(config: loadedConfig, arguments: rest, extra: terms)
         var plan: VocabularyPlan?
         var vocabularyMs = 0.0
-        if !terms.isEmpty {
-            try await transcriber.loadVocabularySupport()
-            let started = Date()
-            // Identifiers such as RE-727 are matched by text only, as in the app.
-            plan = await transcriber.prepareVocabulary(terms.filter { !$0.contains(where: \.isNumber) })
-            vocabularyMs = (Date().timeIntervalSince(started) * 10_000).rounded() / 10
+        if model.usesCtcVocabulary && !profile.specs.isEmpty {
+            do {
+                try await transcriber.loadVocabularySupport()
+                let started = Date()
+                plan = await transcriber.prepareVocabulary(
+                    specs: profile.specs, classBTriggers: profile.learned.classBTriggers)
+                vocabularyMs = (Date().timeIntervalSince(started) * 10_000).rounded() / 10
+            } catch {
+                // Optional acoustic rescoring should not prevent ordinary offline transcription.
+                if !terms.isEmpty { throw error }
+                Log.info("file transcription: acoustic vocabulary unavailable, using text corrections")
+            }
         }
-        let screen = terms.isEmpty ? nil : ScreenVocabulary(texts: [], always: terms)
-        // Fixes learned from the user's edits apply here as they do to live pastes.
-        let learned = rest.contains("--raw") || rest.contains("--no-learned")
-            ? nil : LearnedRules(entries: LearnedStore.load().entries)
         var raw = ""
         var text = ""
         var fixes = 0
@@ -91,13 +95,14 @@ case "transcribe":
         var timings: [Double] = []
         for _ in 0..<runs {
             let started = Date()
-            let transcript = try await transcriber.transcribe(samples, plan: plan)
+            let transcript = try await transcriber.transcribe(samples, plan: plan, names: profile.names)
             raw = transcript.text
             fixes = transcript.fixes
             boosted = transcript.boostedTerms
             text = await Dictation.finalize(
-                from: raw, format: format, localPolish: localPolish, screen: screen, learned: learned,
+                from: raw, format: format, localPolish: localPolish, screen: profile.vocabulary, learned: profile.learned,
                 acoustic: transcript.acoustic, itn: loadedConfig.enableITN)
+            text = profile.replacements.apply(to: text)
             timings.append((Date().timeIntervalSince(started) * 10_000).rounded() / 10)
         }
         if localPolish {
@@ -110,7 +115,8 @@ case "transcribe":
             "compute": compute.rawValue,
             "audioSeconds": Double(samples.count) / Recorder.targetSampleRate,
             "loadMs": loadMs.rounded(),
-            "vocabularyTerms": terms.count,
+            "vocabularyTerms": profile.vocabulary?.terms.count ?? 0,
+            "acousticVocabularyTerms": plan?.terms.count ?? 0,
             "vocabularyFixes": fixes,
             "vocabularyPrepareMs": vocabularyMs,
             "transcribeMs": timings,
@@ -782,10 +788,12 @@ case "meeting":
     }
 
 case "ambient":
-    // ambient <on|off|pause [minutes]|resume|forget [15m|1h|episode]|status>
+    // ambient <search|on|off|pause [minutes]|resume|forget [15m|1h|episode]|status>
     let sub = arguments.dropFirst().first ?? "status"
     let rest = Array(arguments.dropFirst(2))
     switch sub {
+    case "search":
+        do { try AmbientSearch.run(rest) } catch { fail(error.localizedDescription) }
     case "on":
         let req = MeetingIPCRequest(command: "ambient-on")
         if let resp = MeetingIPC.send(req) {
@@ -844,7 +852,7 @@ case "ambient":
             printJSON(["ok": true, "status": cfg.ambientEnabled ? "enabled (daemon not running)" : "off (daemon not running)"])
         }
     default:
-        fail("usage: ambient <on|off|pause [minutes]|resume|forget [15m|1h|episode]|status>")
+        fail("usage: ambient <search|on|off|pause [minutes]|resume|forget [15m|1h|episode]|status>")
     }
 
 case "download":

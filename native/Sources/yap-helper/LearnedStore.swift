@@ -324,6 +324,68 @@ struct LearnedStore: Codable, Equatable {
         }
     }
 
+    enum EditError: LocalizedError {
+        case missing, empty, identical, unsupported, duplicate
+
+        var errorDescription: String? {
+            switch self {
+            case .missing: return "This correction is no longer available. Close the editor and try again."
+            case .empty: return "Fill in both fields."
+            case .identical: return "Enter a different spelling or phrase for Yap to type."
+            case .unsupported: return "Use words separated by spaces for what Yap heard. For longer text, use Replacements."
+            case .duplicate: return "Another correction already matches those words. Edit that correction instead."
+            }
+        }
+    }
+
+    /// Keep observations and promotion state attached to the edited pair. Rebuild the ID,
+    /// which is also the key used by the learner and the acoustic vocabulary.
+    mutating func edit(id: String, heard: String, intended: String) throws {
+        guard let index = entries.firstIndex(where: { $0.id == id && $0.status != .muted }) else {
+            throw EditError.missing
+        }
+        let old = entries[index]
+        let heard = heard.trimmingCharacters(in: .whitespacesAndNewlines)
+        let intended = intended.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !heard.isEmpty, !intended.isEmpty else { throw EditError.empty }
+        guard heard != intended else { throw EditError.identical }
+        guard heard != old.heard || intended != old.intended else { return }
+        guard heard.count <= 128, intended.count <= 128,
+              !heard.contains("→"), !intended.contains("→"),
+              !heard.contains(where: \.isNewline), !intended.contains(where: \.isNewline)
+        else { throw EditError.unsupported }
+        let tokens = EditDiff.tokens(in: heard)
+        let keys = tokens.map(\.key)
+        if heard != old.heard {
+            // Restrict input to what the whole-word matcher can actually consume.
+            guard !keys.isEmpty, tokens.map(\.text).joined(separator: " ") == heard,
+                  !heard.contains(where: { ".+#-".contains($0) }),
+                  tokens.dropLast().allSatisfy({ $0.key == $0.text.lowercased() })
+            else { throw EditError.unsupported }
+        }
+        let newID = LearnedEntry.makeID(heard: heard, intended: intended)
+        let changedSource = keys != EditDiff.tokens(in: old.heard).map(\.key)
+        guard !entries.contains(where: { other in
+            guard other.id != id, other.status != .muted else { return false }
+            return other.id == newID || ((changedSource || other.intended == intended) &&
+                EditDiff.tokens(in: other.heard).map(\.key) == keys)
+        }) else { throw EditError.duplicate }
+
+        var kind = old.kind
+        if changedSource {
+            let classified = EditDiff.classify(removed: tokens.map(\.text), inserted: EditDiff.tokens(in: intended).map(\.text))
+            if !old.kind.isContextual || classified?.isContextual == true {
+                kind = classified ?? .confusion
+            }
+        }
+        entries[index] = LearnedEntry(
+            heard: heard, intended: intended, kind: kind, status: old.status, count: old.count,
+            kept: old.kept, reverts: old.reverts, applied: old.applied, contexts: old.contexts,
+            firstSeen: old.firstSeen, lastSeen: old.lastSeen, userPromoted: old.userPromoted)
+        // Explicitly editing back to a previously forgotten pair supersedes its tombstone.
+        entries.removeAll { $0.id == newID && $0.status == .muted }
+    }
+
     /// "Always": trust this entry now and clear any prior negative evidence.
     mutating func promote(id: String) {
         guard let index = entries.firstIndex(where: { $0.id == id }) else { return }

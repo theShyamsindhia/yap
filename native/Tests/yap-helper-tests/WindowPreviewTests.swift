@@ -2069,3 +2069,21 @@ extension WindowPreviewTests {
         }
     }
 }
+
+extension WindowPreviewTests {
+    @MainActor
+    func testLearnedCorrectionEditorRenders() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("yap-window-previews")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        for (name, appearance) in [("light", NSAppearance.Name.aqua), ("dark", .darkAqua)] {
+            let entry = LearnedEntry(heard: "cloud", intended: "Claude", kind: .termFromWord, status: .active)
+            let editor = LearnedCorrectionEditor(entry: entry) { _, _ in XCTFail("Opening must not save") }
+            let size = NSHostingView(rootView: editor).fittingSize
+            XCTAssertLessThanOrEqual(size.width, 440)
+            XCTAssertLessThanOrEqual(size.height, 300)
+            let rep = try renderView(editor, size: size, appearance: appearance)
+            try XCTUnwrap(rep.representation(using: .png, properties: [:]))
+                .write(to: directory.appendingPathComponent("learned-edit-\(name).png"))
+        }
+    }
+}

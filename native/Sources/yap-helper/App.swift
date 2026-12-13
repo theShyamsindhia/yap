@@ -624,6 +624,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             self.speaker.speak(sample, mode: .verbatim, voice: voice)
         }
         store.learned = learnedStore.visibleEntries
+        store.onEditLearned = { [weak self] id, heard, intended in
+            guard let self else { throw LearnedStore.EditError.missing }
+            try self.learnedStore.edit(id: id, heard: heard, intended: intended)
+            self.learnedDidChange()
+        }
         store.onPromoteLearned = { [weak self] id in self?.promoteLearned(id: id) }
         store.onForgetLearned = { [weak self] id in self?.forgetLearned(id: id) }
         store.onForgetAllLearned = { [weak self] in self?.forgetAllLearned() }

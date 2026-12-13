@@ -899,6 +899,7 @@ final class AppStore: ObservableObject {
     var onSetNearbyDemand: ((_ reason: String, _ active: Bool) -> Void)?
     var onNearbyIntroSeen: (() -> Void)?
     var onDeleteHistoryEntry: ((HistoryEntry) -> Void)?
+    var onEditLearned: ((_ id: String, _ heard: String, _ intended: String) throws -> Void)?
     var onPromoteLearned: ((String) -> Void)?
     var onForgetLearned: ((String) -> Void)?
     var onForgetAllLearned: (() -> Void)?
@@ -5469,6 +5470,7 @@ private struct SettingsView: View {
     @State private var showMoreModels = false
     @State private var showIndividualModels = false
     @State private var searchQuery = ""
+    @State private var editingLearned: LearnedEntry?
     @State private var confirmForgetAllLearned = false
     @Environment(\.colorScheme) private var scheme
 
@@ -6744,6 +6746,7 @@ private struct SettingsView: View {
                 ForEach(store.learned) { entry in
                     LearnedRow(
                         entry: entry,
+                        onEdit: { editingLearned = entry },
                         onAlways: { store.onPromoteLearned?(entry.id) },
                         onForget: { store.onForgetLearned?(entry.id) })
                 }
@@ -6770,6 +6773,12 @@ private struct SettingsView: View {
                             Text("Yap won’t learn these same fixes again on its own.")
                         }
                 }
+            }
+        }
+        .sheet(item: $editingLearned) { entry in
+            LearnedCorrectionEditor(entry: entry) { heard, intended in
+                guard let edit = store.onEditLearned else { throw LearnedStore.EditError.missing }
+                try edit(entry.id, heard, intended)
             }
         }
         .onAppear { store.markLearnedSeen() }
@@ -7340,6 +7349,7 @@ struct RemoveButton: View {
 /// One learned correction: what Yap heard, in secondary ink, and what the user meant, in primary ink.
 private struct LearnedRow: View {
     let entry: LearnedEntry
+    let onEdit: () -> Void
     let onAlways: () -> Void
     let onForget: () -> Void
 
@@ -7373,6 +7383,9 @@ private struct LearnedRow: View {
                     .controlSize(.small)
                     .help("Use this fix from now on")
             }
+            Button("Edit…", action: onEdit)
+                .buttonStyle(.link)
+                .accessibilityLabel("Edit \(entry.heard) to \(entry.intended)")
             RemoveButton(label: "Forget \(entry.heard) → \(entry.intended)", help: "Forget", action: onForget)
         }
     }
@@ -7381,6 +7394,64 @@ private struct LearnedRow: View {
         let words = entry.contextWords.prefix(6)
         guard !words.isEmpty else { return "Applies only when the words around it match." }
         return "Near: " + words.joined(separator: ", ")
+    }
+}
+
+struct LearnedCorrectionEditor: View {
+    let entry: LearnedEntry
+    let save: (String, String) throws -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var heard: String
+    @State private var intended: String
+    @State private var error: String?
+    @FocusState private var editingReplacement: Bool
+
+    init(entry: LearnedEntry, save: @escaping (String, String) throws -> Void) {
+        self.entry = entry
+        self.save = save
+        _heard = State(initialValue: entry.heard)
+        _intended = State(initialValue: entry.intended)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Text("Edit learned correction").font(.headline)
+            Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 10) {
+                GridRow {
+                    Text("Yap heard").foregroundStyle(.secondary)
+                    TextField("Yap heard", text: $heard).labelsHidden()
+                }
+                GridRow {
+                    Text("Type instead").foregroundStyle(.secondary)
+                    TextField("Type instead", text: $intended).labelsHidden()
+                        .focused($editingReplacement)
+                }
+            }
+            .textFieldStyle(.roundedBorder)
+            if let error {
+                Text(error).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
+            } else if entry.kind.isContextual {
+                Text("This correction will still apply only in context.")
+                    .foregroundStyle(.secondary)
+            }
+            HStack {
+                Spacer()
+                Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
+                Button("Save") {
+                    do {
+                        try save(heard, intended)
+                        dismiss()
+                    } catch { self.error = error.localizedDescription }
+                }
+                .keyboardShortcut(.defaultAction)
+                .disabled(heard == entry.heard && intended == entry.intended)
+            }
+        }
+        .padding(22)
+        .frame(width: 410)
+        .onAppear { editingReplacement = true }
+        .onChange(of: heard) { error = nil }
+        .onChange(of: intended) { error = nil }
     }
 }
 

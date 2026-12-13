@@ -5,13 +5,17 @@ import Foundation
 struct LylaTrigger: Codable, Equatable, Sendable {
     enum Mode: String, Codable, CaseIterable { case exact, semantic }
     enum Action: String, Codable, CaseIterable {
-        case shortcut, app, url, shell
+        case shortcut, app, url, narrateScreen, speak, shell
+
+        var isNarration: Bool { self == .narrateScreen || self == .speak }
 
         var label: String {
             switch self {
             case .shortcut: return "Run Apple Shortcut"
             case .app: return "Open app"
             case .url: return "Open website"
+            case .narrateScreen: return "Narrate screen"
+            case .speak: return "Read text aloud"
             case .shell: return "Run shell command"
             }
         }
@@ -21,6 +25,8 @@ struct LylaTrigger: Codable, Equatable, Sendable {
             case .shortcut: return "Shortcut name"
             case .app: return "App name, e.g. Calendar"
             case .url: return "https://example.com"
+            case .narrateScreen: return ""
+            case .speak: return "Text to read aloud"
             case .shell: return "/absolute/path/to/script"
             }
         }
@@ -60,7 +66,13 @@ struct LylaTrigger: Codable, Equatable, Sendable {
         guard (Self.minimumThreshold...1).contains(threshold), (threshold * 100).rounded() / 100 == threshold else {
             throw HookStoreError(message: "Use a threshold from 0.90 to 1.00 in steps of 0.01.")
         }
-        guard clean(value), value.utf8.count <= 2048 else {
+        if action == .narrateScreen {
+            guard value.isEmpty else { throw HookStoreError(message: "Screen narration takes no extra text.") }
+        } else if action == .speak {
+            guard clean(value.replacingOccurrences(of: "\n", with: " ")), value.utf8.count <= 2048 else {
+                throw HookStoreError(message: "Enter up to 2,048 bytes of text to read aloud.")
+            }
+        } else if !clean(value) || value.utf8.count > 2048 {
             throw HookStoreError(message: "Enter a single line of up to 2,048 bytes for the action.")
         }
         let quoted = "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
@@ -77,6 +89,10 @@ struct LylaTrigger: Codable, Equatable, Sendable {
                 throw HookStoreError(message: "Enter an HTTP or HTTPS website without credentials.")
             }
             command = "/usr/bin/open " + quoted
+        case .narrateScreen, .speak:
+            // EventHook requires a nonempty command. Only the sealed lyla fields
+            // drive native playback and the shell dispatcher rejects these hooks.
+            command = ":"
         case .shell: command = value
         }
         var result = EventHook(id: id, events: [.voiceCommand], command: command, timeoutSeconds: 30,

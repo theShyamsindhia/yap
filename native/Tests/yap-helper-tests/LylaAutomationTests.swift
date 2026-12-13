@@ -207,3 +207,64 @@ extension LylaAutomationTests {
         XCTAssertEqual(LylaMatcher.match("Open calendar.", rules: rules)?.id, "calendar")
     }
 }
+
+extension LylaAutomationTests {
+    func testNarrationProposalsMatchWholeRequestsAndSealLiteralText() throws {
+        try cli("add", "--id", "screen", "--phrase", "what is this", "--narrate-screen")
+        let matched = try cli("test", "What is this?")
+        XCTAssertEqual(matched["id"] as? String, "screen")
+        XCTAssertEqual(matched["approval"] as? String, "pending")
+        XCTAssertEqual(try cli("test", "What is this about?")["matched"] as? Bool, false)
+        XCTAssertThrowsError(try cli("add", "--id", "other", "--phrase", "another phrase", "--narrate-screen", "--speak", "test"))
+        XCTAssertThrowsError(try cli("add", "--id", "other", "--phrase", "another phrase", "--speak", "  "))
+        XCTAssertThrowsError(try LylaTrigger(phrase: "another phrase", action: .narrateScreen, value: "extra").hook(id: "other"))
+        let literal = "Hello, world.\n$(date)"
+        try cli("add", "--id", "fixed", "--phrase", "packing checklist", "--speak", literal, "--require-wake")
+        XCTAssertEqual(try cli("test", "packing checklist")["matched"] as? Bool, false)
+        XCTAssertEqual(try cli("test", "Hey Lyla, packing checklist.")["id"] as? String, "fixed")
+        let proposed = try XCTUnwrap(store.load().document.hooks.last)
+        XCTAssertEqual(proposed.command, ":")
+        XCTAssertEqual(proposed.lyla?.value, literal)
+        try store.saveLyla(XCTUnwrap(proposed.lyla), id: "fixed", replacing: proposed, approve: true)
+        var edited = try XCTUnwrap(store.load().document.hooks.last)
+        XCTAssertEqual(store.approvalStatus(for: edited), .approved)
+        edited.lyla?.value = "Changed"
+        XCTAssertEqual(store.approvalStatus(for: edited), .invalidSeal)
+    }
+
+    func testNativeNarrationChecksDiskAndCooldownWithoutShellDispatch() async throws {
+        let history = HookRunHistory(url: root.appendingPathComponent("history"))
+        let engine = HookEngine(store: store, history: history, watchFilesystem: false)
+        defer { engine.stop() }
+        let screen = LylaTrigger(phrase: "what is this", action: .narrateScreen)
+        try store.saveLyla(screen, id: "screen", replacing: nil, approve: true)
+        try store.saveLyla(calendar, id: "calendar", replacing: nil, approve: true)
+        engine.start(hooksEnabled: true, historyEnabled: false)
+        let commands = engine.currentSnapshot.activeLylaCommands
+        engine.updateSettings(hooksEnabled: false, historyEnabled: false)
+        XCTAssertTrue(engine.currentSnapshot.activeLylaCommands.isEmpty)
+        let hook = try XCTUnwrap(commands.first)
+        func check(_ step: LylaNarrationStep, _ allowed: Bool, permit: LylaRunPermit = .init()) async {
+            let result = await engine.authorizeLylaNarration(hook, matching: commands, permit: permit, step: step)
+            XCTAssertEqual(result, allowed)
+        }
+        await check(.scan, false)
+        engine.updateSettings(hooksEnabled: true, historyEnabled: false)
+        let cancelled = LylaRunPermit()
+        cancelled.cancel()
+        await check(.scan, false, permit: cancelled)
+        engine.emitLyla(hook, matching: commands, permit: .init())
+        XCTAssertTrue(engine.waitUntilIdle(timeout: 2))
+        XCTAssertTrue(history.recent(limit: 5).isEmpty)
+        let permit = LylaRunPermit()
+        await check(.scan, true, permit: permit)
+        await check(.play, false, permit: permit)
+        try cli("disable", "screen")
+        await check(.play, false)
+        try cli("enable", "screen")
+        await check(.play, true)
+        await check(.scan, false)
+        await check(.play, false)
+        XCTAssertTrue(history.recent(limit: 5).isEmpty)
+    }
+}

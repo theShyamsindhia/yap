@@ -454,3 +454,89 @@ extension LylaAssistantTests {
         f.assistant.reset()
     }
 }
+
+extension LylaAssistantTests {
+    @MainActor func testCustomScreenNarrationRechecksApprovalFocusAndAccess() async throws {
+        let hook = try LylaTrigger(phrase: "what is this", action: .narrateScreen).hook(id: "screen")
+        for scenario in ["normal", "embedded", "off", "denied", "pending send", "revoked", "lost focus",
+                         "context off", "stale", "reset", "new playback", "rules changed", "empty", "no permit"] {
+            let f = AssistantFixture()
+            var rules = [hook]
+            var steps: [LylaNarrationStep] = []
+            var scans = 0
+            f.assistant.customCommands = { rules }
+            f.assistant.runCommand = { _, _, _ in XCTFail("Native actions cannot use shell execution") }
+            if scenario != "no permit" {
+                f.assistant.authorizeNarration = { [unowned f] selected, snapshot, permit, step in
+                    XCTAssertEqual(selected, hook)
+                    XCTAssertEqual(snapshot, [hook])
+                    steps.append(step)
+                    if step == .play {
+                        if scenario == "revoked" { return false }
+                        if scenario == "new playback" { f.speaker.playbackID = 33 }
+                    }
+                    return scenario != "denied" && permit.consume()
+                }
+            }
+            f.field.narration = { [unowned f] in
+                scans += 1
+                switch scenario {
+                case "lost focus": f.focus = FixtureField()
+                case "context off": f.canRead = false
+                case "stale": f.now += 4.1
+                case "reset": f.assistant.reset()
+                case "rules changed": rules = []
+                case "empty": return nil
+                default: break
+                }
+                return "The latest reply."
+            }
+            if scenario == "pending send" { await f.arm() }
+            if scenario == "off" { f.canRead = false }
+            await f.say(scenario == "embedded" ? "What is this about?" : "What is this?")
+            XCTAssertEqual(scans, ["off", "denied", "pending send", "embedded", "no permit"].contains(scenario) ? 0 : 1, scenario)
+            if scenario == "normal" {
+                XCTAssertEqual(steps, [.scan, .play])
+                XCTAssertEqual(f.speaker.spoken, ["The latest reply."])
+                f.canRead = false
+                f.assistant.revalidate()
+                XCTAssertEqual(f.speaker.stops, 1)
+            } else {
+                XCTAssertTrue(f.speaker.spoken.isEmpty, scenario)
+            }
+            if scenario == "new playback" { XCTAssertEqual(f.speaker.playbackID, 33) }
+            if scenario == "empty" { XCTAssertEqual(f.responses, ["No readable text in this window"]) }
+            f.assistant.reset()
+        }
+    }
+
+    @MainActor func testReadSavedTextIsIndependentOfScreenAndRespectsWakeAndStop() async throws {
+        let literal = "Wallet, keys, phone.\nDon't forget $(date)."
+        for wake in [false, true] {
+            let f = AssistantFixture()
+            f.canRead = false
+            let hook = try LylaTrigger(phrase: "packing checklist", requiresWake: wake,
+                                       action: .speak, value: literal).hook(id: "message")
+            f.assistant.customCommands = { [hook] }
+            f.assistant.runCommand = { _, _, _ in XCTFail("Unexpected shell action") }
+            f.assistant.authorizeNarration = { _, _, permit, step in
+                XCTAssertEqual(step, .play)
+                return permit.consume()
+            }
+            f.field.narration = { XCTFail("Saved text cannot access the screen"); return nil }
+            await f.say("Packing checklist.")
+            if wake {
+                XCTAssertTrue(f.speaker.spoken.isEmpty)
+                await f.say("Hey Lyla, packing checklist.")
+            }
+            f.assistant.playbackChanged()
+            f.assistant.revalidate()
+            XCTAssertEqual(f.speaker.playbackID, 1)
+            await f.say("Packing checklist.", suppressed: true)
+            XCTAssertEqual(f.speaker.spoken, [literal])
+            await f.say("Hey Lyla, stop", suppressed: true)
+            XCTAssertEqual(f.speaker.stops, 1)
+            XCTAssertEqual(f.field.valueReads, 0)
+        }
+    }
+}

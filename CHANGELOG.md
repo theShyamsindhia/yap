@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.60 · Dec 13, 2026
+
+- Open Trends in Vibes to compare your speech or a named speaker’s by day, week or month. Explore pace, airtime, words per turn, questions and chill using saved conversations. Your dictations appear separately.
+- Choose Narrate screen in LYLA custom commands to hear the latest accessible reply or visible text in the focused window. Try “what is this” with Exact matching. “Hey Lyla” is optional.
+- Choose Read text aloud to speak a message you save with the command. This works even with screen context off.
+- Agents can propose either action with `yap lyla add --narrate-screen` or `--speak`. Review and approve it in Manage Commands.
+
 ## 0.1.59 · Dec 13, 2026
 
 - Edit learned corrections in Settings → Vocabulary. Existing rules keep their context restrictions.

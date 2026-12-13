@@ -2007,7 +2007,10 @@ extension WindowPreviewTests {
                                      value: "/usr/local/bin/start-recording").hook(id: "record")
         store.config.ambientEnabled = true
         store.config.lylaEnabled = true
-        for (name, editor) in [("empty", nil), ("one", nil), ("list", nil), ("semantic", calendar), ("script", script)] {
+        let screen = try LylaTrigger(phrase: "what is this", action: .narrateScreen).hook(id: "screen")
+        let speak = try LylaTrigger(phrase: "packing checklist", action: .speak, value: "Wallet, keys, phone.").hook(id: "fixed")
+        for (name, editor) in [("empty", nil), ("one", nil), ("list", nil), ("semantic", calendar), ("script", script),
+                               ("screen", screen), ("speak", speak)] {
             if name == "one" {
                 store.lylaCommands.document.hooks = [calendar]
                 store.lylaCommands.approvals = ["calendar": .approved]
@@ -2019,6 +2022,7 @@ extension WindowPreviewTests {
             for (theme, appearance) in [("light", NSAppearance.Name.aqua), ("dark", .darkAqua)] {
                 let session = LylaCommandSheet.Session(editor: editor.map { .init($0) })
                 if name == "semantic" { session.test = "Launch Calendar" }
+                if name == "screen" { session.test = "What is this?" }
                 let view = LylaCommandSheet(store: store, session: session)
                 let size = NSHostingView(rootView: view).fittingSize
                 XCTAssertEqual(size.width, 540, accuracy: 1)
@@ -2108,6 +2112,33 @@ extension WindowPreviewTests {
             let rep = try renderView(editor, size: size, appearance: appearance)
             try XCTUnwrap(rep.representation(using: .png, properties: [:]))
                 .write(to: directory.appendingPathComponent("learned-edit-\(name).png"))
+        }
+    }
+}
+
+extension WindowPreviewTests {
+    @MainActor func testVibeTrendsSheet() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("yap-window-previews")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        var trends = Self.sampleVibesReport().trends
+        let key = VibeAnalytics.Trends.Source.conversations("pooja")
+        let day = try XCTUnwrap(trends.days[key]?.keys.first)
+        var sample = try XCTUnwrap(trends.days[key]?[day])
+        for offset in 1...8 {
+            let date = try XCTUnwrap(Calendar.current.date(byAdding: .day, value: -7 * offset, to: day))
+            sample.pace.add(words: 16 + offset, seconds: 6)
+            sample.seconds *= 0.9
+            trends.days[key]?[date] = sample
+        }
+        for (theme, appearance) in [("light", NSAppearance.Name.aqua), ("dark", .darkAqua)] {
+            let view = VibeTrendsView(trends: trends, person: "pooja", metric: theme == "light" ? .airtime : .pace,
+                                      period: theme == "light" ? .week : .day)
+            let size = NSHostingView(rootView: view).fittingSize
+            XCTAssertEqual(size.width, 586, accuracy: 1)
+            XCTAssertLessThanOrEqual(size.height, 540)
+            let rep = try renderView(view, size: size, appearance: appearance)
+            try XCTUnwrap(rep.representation(using: .png, properties: [:]))
+                .write(to: directory.appendingPathComponent("trends-\(theme).png"))
         }
     }
 }

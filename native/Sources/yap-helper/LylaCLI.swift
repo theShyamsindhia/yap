@@ -4,7 +4,7 @@ enum LylaCLI {
     static let usage = """
     yap lyla list
     yap lyla add --id ID --phrase "open calendar" --app Calendar [--match exact|semantic] [--threshold 0.90] [--require-wake] [--replace]
-        Choose one fixed action: --app NAME, --shortcut NAME, --url HTTPS_URL or --cmd "shell command".
+        Choose one fixed action: --app NAME, --shortcut NAME, --url HTTPS_URL, --narrate-screen, --speak "text" or --cmd "shell command".
     yap lyla test "launch calendar"    (match only, includes pending proposals)
     yap lyla enable|disable|remove ID
     Say the whole phrase alone. Add --require-wake to require “Hey Lyla” for this command.
@@ -47,9 +47,11 @@ enum LylaCLI {
         case "add":
             var options: [String: String] = [:]
             var iter = rest.makeIterator()
-            let flags: [String: LylaTrigger.Action] = ["--app": .app, "--shortcut": .shortcut, "--url": .url, "--cmd": .shell]
+            let flags: [String: LylaTrigger.Action] = ["--app": .app, "--shortcut": .shortcut, "--url": .url, "--cmd": .shell,
+                                                       "--narrate-screen": .narrateScreen, "--speak": .speak]
             while let flag = iter.next() {
                 guard options[flag] == nil else { throw badUsage }
+                if flag == "--narrate-screen" { options[flag] = ""; continue }
                 if flag == "--replace" || flag == "--require-wake" { options[flag] = "yes"; continue }
                 guard flags[flag] != nil || ["--id", "--phrase", "--match", "--threshold"].contains(flag),
                       let value = iter.next() else { throw badUsage }

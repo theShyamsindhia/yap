@@ -2001,8 +2001,10 @@ extension WindowPreviewTests {
         let store = Self.sampleStore()
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("yap-window-previews")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let me = LylaSpeaker.Profile(name: "Sam", centroid: Array(repeating: 0.01, count: 256), isSelf: true)
+        store.setPreviewSpeakerProfiles([me])
         let calendar = try LylaTrigger(phrase: "open Calendar", mode: .semantic, threshold: 0.94,
-                                       action: .app, value: "Calendar").hook(id: "calendar")
+                                       action: .app, value: "Calendar", speaker: LylaSpeaker(me)).hook(id: "calendar")
         let script = try LylaTrigger(phrase: "begin recording", requiresWake: true, action: .shell,
                                      value: "/usr/local/bin/start-recording").hook(id: "record")
         store.config.ambientEnabled = true

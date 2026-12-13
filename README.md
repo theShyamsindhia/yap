@@ -125,6 +125,8 @@ Enable Ambient recording and “Listen for voice commands” in Settings → Amb
 
 Open **Settings → Ambient → LYLA assistant → Manage Commands**. Enter a phrase like “open Calendar”, choose an app, website, Apple Shortcut or shell command, then try the phrase in **Test without running**. After approval, switch to another app and say “open Calendar.” The phrase works on its own. Turn on **Require “Hey Lyla” first** for any command that needs it, or add `--require-wake` in the CLI. Built-in dictation, reading and send commands still start with “Hey Lyla”. Keep Event Hooks enabled in Settings → Agents.
 
+Under **Who can trigger**, choose **Anyone** (default), **Only me** or an enrolled speaker. On macOS 15+, Yap compares the command locally with the chosen Voice ID after the words match. A missing profile, an unavailable model or an uncertain match blocks the command. Use a longer phrase if one word is too short to verify. Voice ID can mistake similar voices or replayed audio for the selected speaker. This setting applies only to custom commands.
+
 For a custom reading command, choose **Narrate screen** and enter “what is this” with **Exact** matching. Leave **Require “Hey Lyla” first** off to use that phrase alone. It uses the same focused-window reader as “Hey Lyla, what’s going on?” and requires **Use what’s on screen**. Choose **Read text aloud** to speak a fixed message instead, even with screen context off. Both actions use the local voice on macOS 15+. Say “Hey Lyla, stop” to interrupt.
 
 **Exact** uses the whole phrase. **Semantic** recognizes a limited set of English paraphrases on this Mac. The minimum score is a rule setting. At 0.98 you can add “please”, at 0.94 “launch Calendar” works, and at 0.90 you can also reorder “turn on the lights” to “turn the lights on”. A score of 1.00 requires the same words. Numbers and named targets must match. Exact matches win and ambiguous paraphrases do nothing.
@@ -135,6 +137,8 @@ Agents can propose and preview a command from the CLI. Replace `yap` with `/Appl
 yap lyla add --id calendar --phrase "open Calendar" --app Calendar --match semantic --threshold 0.94
 yap lyla test "launch Calendar"
 yap lyla status
+yap lyla speakers
+yap lyla add --id notes --phrase "open my notes" --app Notes --speaker me
 yap lyla add --id screen --phrase "what is this" --narrate-screen
 yap lyla add --id reminder --phrase "packing checklist" --speak "Wallet, keys, phone."
 yap lyla test "what is this?"
@@ -143,7 +147,7 @@ yap lyla help
 
 If a command seems silent, check **Manage Commands** or run `yap lyla status`. It reports listener state and recent outcomes since LYLA started, without saving speech or screen contents in diagnostics. Background conversations can obscure the phrase. Pause other audio and say the command on its own.
 
-New and edited proposals need approval in Yap. The test includes enabled proposals and never runs actions. Approved actions run immediately when triggered. Anyone nearby or a recording can trigger them. Choose distinctive phrases. Even Exact can trigger on everyday speech like “sounds good”. For common phrases, enable **Require “Hey Lyla” first**. Shell commands run as you with a 30-second timeout. Spoken text is never inserted into the action. Keep sensitive operations behind a separate confirmation in your Shortcut or script.
+Use `--speaker ID` for another saved speaker. `--replace` preserves the current speaker unless you specify a new one or `--speaker anyone`. Text tests check the phrase only. New and edited proposals need approval in Yap. The test includes enabled proposals and never runs actions. Approved actions run immediately when triggered. By default, anyone nearby or a recording can trigger them. Choose distinctive phrases. Even Exact can trigger on everyday speech like “sounds good”. For common phrases, enable **Require “Hey Lyla” first**. Shell commands run as you with a 30-second timeout. Spoken text is never inserted into the action. Keep sensitive operations behind a separate confirmation in your Shortcut or script.
 
 ## Meeting notes, Ambient & Voice Vibes
 

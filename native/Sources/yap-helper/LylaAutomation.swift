@@ -38,6 +38,7 @@ struct LylaTrigger: Codable, Equatable, Sendable {
     var requiresWake = false
     var action: Action = .shortcut
     var value = ""
+    var speaker: LylaSpeaker? = nil
 
     var isSingleWordLauncher: Bool {
         action == .app && mode == .exact && !requiresWake &&
@@ -56,6 +57,9 @@ struct LylaTrigger: Codable, Equatable, Sendable {
     }
 
     func hook(id: String) throws -> EventHook {
+        if let speaker, !clean(speaker.id) || speaker.id.utf8.count > 256 {
+            throw HookStoreError(message: "Choose an enrolled speaker.")
+        }
         guard EventHook.isValidID(id) else { throw HookStoreError(message: "Use a short command ID with letters, digits, dots, dashes or underscores.") }
         guard clean(phrase), phrase.count <= 160, LylaMatcher.normalizedPhrase(phrase) != nil else {
             throw HookStoreError(message: "Use one distinct phrase without “Hey Lyla” or a built-in command.")

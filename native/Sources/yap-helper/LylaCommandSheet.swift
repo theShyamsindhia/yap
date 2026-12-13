@@ -58,6 +58,10 @@ struct LylaCommandSheet: View {
                 return
             }
             write(reload: reload) { commands in
+                if let speaker = item.draft.speaker,
+                   speaker.resolve(in: LylaSpeaker.available(in: SpeakerVoiceprintStore.load())) == nil {
+                    throw HookStoreError(message: "This Voice ID is unavailable. Choose a speaker again.")
+                }
                 try commands.saveLyla(item.draft, id: item.id, replacing: item.prior, approve: true)
             }
         }
@@ -167,7 +171,7 @@ struct LylaCommandSheet: View {
                 } else {
                     Label(session.editing && session.editor.draft.action == .shell
                           ? "Runs in /bin/sh as you. Review the full command."
-                          : "Nearby voices can trigger approved commands.", systemImage: "person.wave.2")
+                          : "Recordings can also match Voice ID.", systemImage: "person.wave.2")
                         .font(.system(size: 12)).foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
@@ -201,6 +205,7 @@ struct LylaCommandSheet: View {
     }
 
     private var library: some View {
+        let profiles = LylaSpeaker.available(in: store.speakerProfiles)
         let hooks = snapshot.pendingHooks + snapshot.approvedHooks
         let examples = Self.examples.filter { example in
             !hooks.contains { hook in
@@ -225,7 +230,7 @@ struct LylaCommandSheet: View {
                         ForEach(hooks) { hook in
                             if let trigger = hook.lyla {
                                 if hook.id != hooks.first?.id { Divider().padding(.leading, 50) }
-                                row(hook, trigger)
+                                row(hook, trigger, profiles: profiles)
                             }
                         }
                     }
@@ -291,7 +296,11 @@ struct LylaCommandSheet: View {
             .accessibilityHidden(true)
     }
 
-    private func row(_ hook: EventHook, _ trigger: LylaTrigger) -> some View {
+    private func row(_ hook: EventHook, _ trigger: LylaTrigger, profiles: [LylaSpeaker.Profile]) -> some View {
+        let who = trigger.speaker.map { speaker in
+            guard let profile = speaker.resolve(in: profiles) else { return "Voice ID unavailable" }
+            return profile.isSelfProfile ? "Only me" : profile.name
+        } ?? "Anyone"
         let approved = snapshot.approvals[hook.id]?.isApproved == true
         let recent = snapshot.recentRuns.first { $0.hookId == hook.id }
         let mode = trigger.mode == .exact ? "Exact" : String(format: "Semantic ≥ %.2f", trigger.threshold)
@@ -300,7 +309,7 @@ struct LylaCommandSheet: View {
             actionIcon(trigger)
             VStack(alignment: .leading, spacing: 3) {
                 Text((trigger.requiresWake ? "Hey Lyla, " : "") + trigger.phrase).font(.body.weight(.medium))
-                Text(action + " · " + mode).font(.callout).foregroundStyle(.secondary).truncationMode(.middle)
+                Text(action + " · " + mode + " · " + who).font(.callout).foregroundStyle(.secondary).truncationMode(.middle)
                 if let reason = hook.autoDisabledReason {
                     Text(reason).foregroundStyle(.orange).font(.caption).help(reason)
                 } else if let recent, approved, !trigger.action.isNarration {
@@ -322,6 +331,40 @@ struct LylaCommandSheet: View {
                 .accessibilityLabel("Remove \(trigger.phrase)")
         }
         .frame(height: 66).padding(.leading, 14).padding(.trailing, 9)
+    }
+
+    private func speakerPicker(_ selection: Binding<LylaSpeaker?>) -> some View {
+        let profiles = LylaSpeaker.available(in: store.speakerProfiles)
+        let missing = selection.wrappedValue.map { $0.resolve(in: profiles) == nil } ?? false
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text("Who can trigger").font(.body.weight(.semibold)).foregroundStyle(.primary)
+                Spacer()
+                Picker("Who can trigger", selection: selection) {
+                    Text("Anyone").tag(LylaSpeaker?.none)
+                    if missing, let speaker = selection.wrappedValue {
+                        Text("Voice ID unavailable").tag(Optional(speaker))
+                    }
+                    if #available(macOS 15, *) {
+                        ForEach(profiles.sorted { $0.isSelfProfile && !$1.isSelfProfile }) { profile in
+                            Text(profile.isSelfProfile ? "Only me" : "Only " + profile.name)
+                                .tag(Optional(LylaSpeaker(profile)))
+                        }
+                    }
+                }.labelsHidden().frame(maxWidth: 240, alignment: .trailing)
+            }
+            if #unavailable(macOS 15) {
+                Text("Voice ID for commands requires macOS 15 or later.")
+            } else if missing {
+                Text("This command is blocked. Choose an available Voice ID.").foregroundStyle(.orange)
+            } else if selection.wrappedValue != nil {
+                Text("Short phrases are harder to verify. Try three or more words.")
+            } else if !profiles.contains(where: { $0.isSelfProfile }) {
+                Text("Set up Your Voice ID in Speaker Profiles to use Only me.")
+            } else {
+                Text("Anyone nearby can say this command.")
+            }
+        }.foregroundStyle(.secondary).font(.callout)
     }
 
     private var editor: some View {
@@ -400,6 +443,7 @@ struct LylaCommandSheet: View {
                             .foregroundStyle(.secondary).font(.callout)
                     }
                 }
+                speakerPicker(draft.speaker)
                 Divider()
                 HStack(spacing: 8) {
                     Image(systemName: "text.bubble").foregroundStyle(.secondary)
@@ -418,7 +462,7 @@ struct LylaCommandSheet: View {
             .padding(.horizontal, 22).padding(.bottom, 16)
         }
         .scrollBounceBehavior(.basedOnSize)
-        .frame(height: trigger.mode == .semantic ? 340 : 326)
+        .frame(height: trigger.mode == .semantic ? 400 : 390)
         .onAppear { focus = trigger.phrase.isEmpty ? .phrase : nil }
     }
 
@@ -428,7 +472,9 @@ struct LylaCommandSheet: View {
             let others = snapshot.activeLylaCommands.filter { $0.id != item.id }
             let rules = LylaTrigger.rules(others + [proposed])
             guard let match = LylaMatcher.match(session.test, rules: rules) else { return "No unique match" }
-            return match.id == item.id ? String(format: "Matches this command · %.2f", match.score) : "Matches a different command"
+            guard match.id == item.id else { return "Matches a different command" }
+            return String(format: "Phrase matches · %.2f", match.score) +
+                (item.draft.speaker == nil ? "" : " · Voice ID wasn’t tested")
         } catch { return error.localizedDescription }
     }
 }

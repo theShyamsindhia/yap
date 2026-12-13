@@ -9,6 +9,7 @@ struct LylaUtterance {
     private var clear = 0
     private var strongSyllable = false
     private var speechStart = 0
+    private(set) var speechRange = 0..<0
     private var previousHalfEnergy: Float?
     private var shiftedNear = 0
     private(set) var foregroundOnly = false
@@ -68,6 +69,7 @@ struct LylaUtterance {
         }
         exceededLimit = overflow
         guard !overflow else { return nil }
+        speechRange = speechStart..<(samples.count - quiet)
         if near >= 8000 { return samples }
         guard allowQuietAppLaunch, samples.count <= 16_000 * 4 else { return nil }
         if shiftedNear >= 8000 {

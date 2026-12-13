@@ -268,3 +268,68 @@ extension LylaAutomationTests {
         XCTAssertTrue(history.recent(limit: 5).isEmpty)
     }
 }
+
+extension LylaAutomationTests {
+    func testAgentSpeakerProposalsAreExplicitAndSealed() throws {
+        let v = Array(repeating: Float(0.1), count: 256)
+        let me = LylaSpeaker.Profile(name: "Sam", centroid: v, isSelf: true)
+        let other = LylaSpeaker.Profile(name: "Sam", centroid: v)
+        func run(_ args: [String]) throws -> [String: Any] {
+            try LylaCLI.perform(args, store: store, profiles: { [me, other, .init(name: "Empty")] })
+        }
+        let speakers = try XCTUnwrap(try run(["speakers"])["speakers"] as? [[String: Any]])
+        XCTAssertEqual(speakers.count, 2)
+        XCTAssertEqual(Set(speakers[0].keys), ["name", "id", "isSelf"])
+        let add = ["add", "--id", "cal", "--phrase", "open my calendar", "--app", "Calendar"]
+        XCTAssertThrowsError(try run(add + ["--speaker", "Sam"]))
+        XCTAssertThrowsError(try run(add + ["--speaker", "missing"]))
+        XCTAssertThrowsError(try run(add + ["--speaker", "me", "--speaker", "anyone"]))
+        XCTAssertEqual(try run(add + ["--speaker", "me"])["approval"] as? String, "pending")
+        let proposed = try XCTUnwrap(store.load().document.hooks.first)
+        XCTAssertEqual(proposed.lyla?.speaker, LylaSpeaker(me))
+        let dry = try run(["test", "open my calendar"])
+        XCTAssertEqual(dry["speakerRequired"] as? Bool, true)
+        XCTAssertEqual(dry["speakerVerified"] as? Bool, false)
+        try store.saveLyla(XCTUnwrap(proposed.lyla), id: "cal", replacing: proposed, approve: true)
+        let sealed = try XCTUnwrap(store.load().document.hooks.first)
+        XCTAssertEqual(store.approvalStatus(for: sealed), .approved)
+        var tampered = sealed
+        tampered.lyla?.speaker = nil
+        XCTAssertEqual(store.approvalStatus(for: tampered), .invalidSeal)
+        tampered.lyla?.speaker = LylaSpeaker(other)
+        XCTAssertEqual(store.approvalStatus(for: tampered), .invalidSeal)
+        let replace = add + ["--replace"]
+        _ = try run(replace)
+        XCTAssertEqual(store.load().document.hooks.first?.lyla?.speaker, LylaSpeaker(me))
+        _ = try run(replace + ["--speaker", other.id])
+        XCTAssertEqual(store.load().document.hooks.first?.lyla?.speaker, LylaSpeaker(other))
+        _ = try run(replace + ["--speaker", "anyone"])
+        XCTAssertNil(store.load().document.hooks.first?.lyla?.speaker)
+        XCTAssertEqual(try run(["test", "open my calendar"])["approval"] as? String, "pending")
+    }
+
+    func testRestrictedCommandsRejectMissingOrStaleProofOnHookQueue() async throws {
+        let speaker = LylaSpeaker(.init(name: "Sam"))
+        let marker = root.appendingPathComponent("ran")
+        let action = LylaTrigger(phrase: "open my project", action: .shell,
+                                 value: "/usr/bin/touch '\(marker.path)'", speaker: speaker)
+        let read = LylaTrigger(phrase: "what is this", action: .narrateScreen, speaker: speaker)
+        try store.saveLyla(action, id: "act", replacing: nil, approve: true)
+        try store.saveLyla(read, id: "read", replacing: nil, approve: true)
+        let engine = HookEngine(store: store, history: .init(url: root.appendingPathComponent("history")), watchFilesystem: false)
+        defer { engine.stop() }
+        engine.start(hooksEnabled: true, historyEnabled: false)
+        let commands = engine.currentSnapshot.activeLylaCommands
+        let a = try XCTUnwrap(commands.first { $0.id == "act" })
+        let b = try XCTUnwrap(commands.first { $0.id == "read" })
+        for proof in [nil, LylaVoiceProof(speaker: speaker, revision: .distantPast)] {
+            engine.emitLyla(a, matching: commands, permit: .init(voiceProof: proof))
+            for step in [LylaNarrationStep.scan, .play] {
+                let allowed = await engine.authorizeLylaNarration(b, matching: commands, permit: .init(voiceProof: proof), step: step)
+                XCTAssertFalse(allowed)
+            }
+        }
+        XCTAssertTrue(engine.waitUntilIdle(timeout: 5))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: marker.path))
+    }
+}

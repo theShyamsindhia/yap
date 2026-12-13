@@ -1170,11 +1170,13 @@ struct AgentSkillManager {
         yap lyla test "launch Calendar"
         yap lyla list
         yap lyla status
+        yap lyla speakers
         yap lyla disable calendar
         ```
 
         - Use one fixed action per ID, choosing `--narrate-screen`, `--speak "fixed text"`, `--app NAME`, `--shortcut NAME`, `--url HTTPS_URL` or `--cmd '/absolute/path/to/script'`. Shell actions run as the user under `/bin/sh` with a 30-second limit. No speech is inserted into the action.
         - For example, `yap lyla add --id screen --phrase "what is this" --narrate-screen` proposes reading the latest accessible reply or visible text. Both narration actions need macOS 15+ and a local voice. Only screen narration needs “Use what’s on screen” in Dictation.
+        - To restrict a custom command on macOS 15+, use `--speaker me` or `--speaker ID` from `yap lyla speakers`. Replacing a command keeps its speaker unless explicitly changed. Use `--speaker anyone` to remove the filter only on request. Text tests cannot verify a speaker. Prefer longer phrases. Recordings can also match Voice ID.
         - Set the phrase without “Hey Lyla”. `--match exact` is the default. `--match semantic` supports a limited set of English paraphrases of the entire command. The score is a rule tier. Use `--threshold` from 0.90 (default) to 1.00 (exact words). Targets and numbers must match. Use Exact for unsupported phrases.
         - `test` is a dry run including enabled proposals. Supply the entire spoken phrase. It works on its own by default. Add `--require-wake` when creating a command to require “Hey Lyla” for that command. It never executes actions. `add --replace` resets approval. Use `enable ID`, `disable ID` or `remove ID` to manage existing commands.
         - Listening requires Ambient, Accessibility, “Listen for voice commands” and Event Hooks for custom actions. Use the bundled helper in place of `yap` if needed.

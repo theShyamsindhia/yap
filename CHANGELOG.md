@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.59 · Dec 13, 2026
+
+- Edit learned corrections in Settings → Vocabulary. Existing rules keep their context restrictions.
+- Voice Vibes share cards now include matching local artwork when available. Sharing another speaker’s card can generate and save a cover for their vibe.
+- See airtime and call counts alongside speaking pace. Vibes accounts for group size when describing participation.
+- Circle rankings and awards now need 20 mood-tagged meeting turns, counting up to 15 per call toward eligibility. Early samples stay visible, and tied scores share a rank.
+
 ## 0.1.58 · Dec 13, 2026
 
 - Live typing can resume after the recognizer changes several words. On release, Yap can replace a long draft in place when it can verify the exact text and selection.

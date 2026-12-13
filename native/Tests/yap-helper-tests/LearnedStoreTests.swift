@@ -328,3 +328,67 @@ final class LearnedStoreTests: XCTestCase {
         XCTAssertLessThan(perCallMs, 0.1, String(format: "%.4f ms per call", perCallMs))
     }
 }
+
+extension LearnedStoreTests {
+    func testEditRekeysRuleAndPreservesPossessiveAfterReload() throws {
+        var store = LearnedStore()
+        let old = try XCTUnwrap(store.record(correction("Ania's", "anyas", .term)))
+        try store.edit(id: old.entry.id, heard: " Ania's ", intended: " Anya's ")
+        XCTAssertNil(store.entry(id: old.entry.id))
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: file) }
+        store.save(to: file)
+        let loaded = LearnedStore.load(from: file)
+        XCTAssertEqual(loaded.visibleEntries.map(\.id), ["ania's→Anya's"])
+        let rules = LearnedRules(entries: loaded.entries)
+        XCTAssertEqual(rules.apply(to: "Find Ania’s notes.").text, "Find Anya's notes.")
+        XCTAssertEqual(rules.exactAliases["ania's"], "Anya's")
+        XCTAssertFalse(rules.alwaysTerms.contains("anyas"))
+    }
+
+    func testEditKeepsContextAndPendingState() throws {
+        var store = LearnedStore()
+        let old = try XCTUnwrap(store.record(correction("yes", "yash", .termFromWord, before: ["call"])))
+        try store.edit(id: old.entry.id, heard: "yes", intended: "Yash")
+        let updated = try XCTUnwrap(store.entry(id: "yes→Yash"))
+        XCTAssertEqual(updated.contexts, old.entry.contexts)
+        XCTAssertEqual(updated.count, old.entry.count)
+        let rules = LearnedRules(entries: store.entries)
+        XCTAssertEqual(rules.apply(to: "Call yes").text, "Call Yash")
+        XCTAssertEqual(rules.apply(to: "Yes, of course").text, "Yes, of course")
+        XCTAssertNil(rules.exactAliases["yes"])
+        try store.edit(id: updated.id, heard: "Yesh", intended: "Yash")
+        XCTAssertTrue(try XCTUnwrap(store.entry(id: "yesh→Yash")).kind.isContextual)
+        store.record(correction("broad", "prod", .confusion, before: ["deploy"]))
+        try store.edit(id: "broad→prod", heard: "broad", intended: "PROD")
+        XCTAssertEqual(store.entry(id: "broad→PROD")?.status, .pending)
+    }
+
+    func testEditChangesHeardPhraseAndProtectsEverydayWords() throws {
+        var store = LearnedStore()
+        store.record(correction("Clawd", "Claude", .term, before: ["ask"]))
+        try store.edit(id: "clawd→Claude", heard: "cloud", intended: "Claude")
+        let rules = LearnedRules(entries: store.entries)
+        XCTAssertEqual(rules.apply(to: "Ask cloud").text, "Ask Claude")
+        XCTAssertEqual(rules.apply(to: "A cloud passed.").text, "A cloud passed.")
+        XCTAssertEqual(rules.apply(to: "Ask Clawd").text, "Ask Clawd")
+        XCTAssertTrue(rules.exactAliases.isEmpty)
+    }
+
+    func testInvalidAndStaleEditsDoNotMutateStore() throws {
+        var store = LearnedStore()
+        store.record(correction("Ania", "Anya", .term))
+        store.record(correction("Clawd", "Claude", .term))
+        let before = store
+        for input in [("", "Anya"), ("Ania", "  "), ("A", "A"), ("clawd", "Other"),
+                      ("two\nlines", "name"), ("Ania", "one\ntwo")] {
+            XCTAssertThrowsError(try store.edit(id: "ania→Anya", heard: input.0, intended: input.1))
+            XCTAssertEqual(store, before)
+        }
+        store.forget(id: "clawd→Claude")
+        XCTAssertThrowsError(try store.edit(id: "clawd→Claude", heard: "Clawd", intended: "Claud"))
+        try store.edit(id: "ania→Anya", heard: "Clawd", intended: "Claude")
+        XCTAssertEqual(store.entries.map(\.id), ["clawd→Claude"])
+        XCTAssertEqual(store.activeCount, 1)
+    }
+}

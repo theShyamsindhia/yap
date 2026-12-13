@@ -550,3 +550,101 @@ extension LylaAssistantTests {
         }
     }
 }
+
+extension LylaAssistantTests {
+    @MainActor func testNoisyRetryUsesWholeTakeAndCannotPromoteOtherActions() async throws {
+        let launch = try LylaTrigger(phrase: "code", action: .app, value: "Editor").hook(id: "editor")
+        let read = try LylaTrigger(phrase: "read out", action: .narrateScreen).hook(id: "screen")
+        let shell = try LylaTrigger(phrase: "deploy", action: .shell, value: "true").hook(id: "shell")
+        let wake = try LylaTrigger(phrase: "work", requiresWake: true, action: .app, value: "Calendar").hook(id: "wake")
+        for (first, retry, count, outcome) in [
+            ("Code.", "deploy", 1, "editor"), ("", "Code.", 2, "editor"),
+            ("unknown", "Read out.", 2, "screen"), ("", "Hey Lyla dictate hello", 2, ""),
+            ("", "deploy", 2, ""), ("", "work", 2, ""), ("", "Hey Lyla work", 2, ""),
+            ("", "code review", 2, ""), ("not", "code", 1, ""), ("don't", "code", 1, ""),
+            ("Do not open code", "code", 1, ""), ("Code review", "code", 1, ""),
+            ("Someone said read out.", "read out", 1, ""), ("", "lost focus", 2, "")
+        ] {
+            let f = AssistantFixture()
+            f.assistant.customCommands = { [launch, read, shell, wake] }
+            var result = ""
+            f.assistant.runCommand = { hook, _, _ in result = hook.id }
+            f.assistant.authorizeNarration = { _, _, permit, _ in permit.consume() }
+            f.field.narration = { "An answer." }
+            f.recognition = { [unowned f] in
+                if f.recognized.count == 1 { return first }
+                if retry == "lost focus" { f.focus = nil; return "Code." }
+                return retry
+            }
+            for level: Float in [0.005, 0.045, 0.03, 0.005, 0.005] {
+                f.now += 0.256
+                f.assistant.ingest([Float](repeating: level, count: 4096), speech: level > 0.01,
+                                   blocked: false, suppressed: false, captured: f.now)
+            }
+            await f.assistant.operation?.value
+            XCTAssertEqual(f.recognized.count, count, first + " / " + retry)
+            XCTAssertTrue(f.recognized.allSatisfy { $0.count == 5 * 4096 })
+            if !f.speaker.spoken.isEmpty { result = "screen" }
+            XCTAssertEqual(result, outcome, first + " / " + retry)
+            XCTAssertTrue(f.field.inserted.isEmpty && f.field.presses.isEmpty)
+            if result == "editor" { XCTAssertEqual(f.assistant.diagnostics.last, .matched) }
+            if result == "screen" { XCTAssertEqual(f.assistant.diagnostics.last, .reading) }
+            f.assistant.reset()
+        }
+    }
+
+    @MainActor func testShiftedVoiceWindowsAreRestrictedToExactAppOrShortScreenCommand() async throws {
+        let launch = try LylaTrigger(phrase: "code", action: .app, value: "Editor").hook(id: "editor")
+        let read = try LylaTrigger(phrase: "read out", action: .narrateScreen).hook(id: "screen")
+        let shell = try LylaTrigger(phrase: "deploy", action: .shell, value: "true").hook(id: "shell")
+        let half = [Float](repeating: 0.015, count: 2048)
+        let zero = [Float](repeating: 0, count: 2048)
+        for word in ["code", "read out", "deploy", "Hey Lyla dictate hello", "Hey Lyla read this", "code review"] {
+            let f = AssistantFixture()
+            f.transcript = word
+            f.assistant.customCommands = { [launch, read, shell] }
+            var ran = [String]()
+            f.assistant.runCommand = { hook, _, _ in ran.append(hook.id) }
+            f.assistant.authorizeNarration = { _, _, permit, _ in permit.consume() }
+            f.field.narration = { "An answer." }
+            for block in [zero + half, half + half, half + zero] {
+                f.now += 0.256
+                f.assistant.ingest(block, speech: true, blocked: false, suppressed: false, captured: f.now)
+            }
+            f.chunk(false)
+            f.chunk(false)
+            await f.assistant.operation?.value
+            XCTAssertEqual(ran, word == "code" ? ["editor"] : [])
+            XCTAssertEqual(f.speaker.spoken, word == "read out" ? ["An answer."] : [])
+            XCTAssertTrue(f.field.inserted.isEmpty)
+            f.assistant.reset()
+        }
+    }
+
+    @MainActor func testListenerFeedbackAndSingleSyllableAcrossQuietEdges() async throws {
+        let f = AssistantFixture()
+        f.chunk(true, level: 0.001)
+        f.chunk(false)
+        f.chunk(false)
+        XCTAssertEqual(f.assistant.diagnostics.last, .unclear)
+        let launch = try LylaTrigger(phrase: "code", action: .app, value: "Editor").hook(id: "editor")
+        f.assistant.customCommands = { [launch] }
+        f.transcript = "code"
+        let voice = [Float](repeating: 0.019, count: 960)
+        let zero = [Float](repeating: 0, count: 3136)
+        for block in [zero + voice, voice + zero] {
+            f.now += 0.256
+            f.assistant.ingest(block, speech: true, blocked: false, suppressed: false, captured: f.now)
+        }
+        f.chunk(false)
+        f.chunk(false)
+        await f.assistant.operation?.value
+        XCTAssertEqual(f.assistant.diagnostics.last, .matched)
+        f.chunk(false, blocked: true)
+        XCTAssertEqual(f.assistant.diagnostics.last, .blocked)
+        XCTAssertNil(LylaForeground.enhance(Array(repeating: 0.002, count: 16000)))
+        XCTAssertNil(LylaForeground.enhance(Array(repeating: Float.nan, count: 16000)))
+        XCTAssertNil(LylaForeground.enhance(Array(repeating: 0.042, count: 16000)))
+        f.assistant.reset()
+    }
+}

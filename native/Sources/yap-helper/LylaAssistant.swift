@@ -39,6 +39,7 @@ typealias LylaAssistant = LylaCoordinator<LylaFocus>
 /// Called on the main thread. Async recognition and AX scans must revalidate their
 /// original target and generation after suspension, even if cancellation was ignored.
 final class LylaCoordinator<Target: LylaTarget>: @unchecked Sendable {
+    let diagnostics = LylaDiagnostics()
     private let speaker: LylaPlayback
     private let focus: () -> Target?
     private let transcribe: @MainActor ([Float]) async throws -> String?
@@ -112,7 +113,11 @@ final class LylaCoordinator<Target: LylaTarget>: @unchecked Sendable {
 
     func revalidate() {
         guard let origin, origin == focus(), reading == speaker.playbackID,
-              !readingScreen || canRead() else { reset(); return }
+              !readingScreen || canRead() else {
+            if gate.active || operation != nil { diagnostics.record(.interrupted) }
+            reset()
+            return
+        }
         commands.invalidate(unless: origin, now: clock())
         if !commands.pending && reading == nil && operation == nil && !gate.active {
             button = nil
@@ -124,6 +129,8 @@ final class LylaCoordinator<Target: LylaTarget>: @unchecked Sendable {
 
     func ingest(_ samples: [Float], speech: Bool, blocked: Bool, suppressed: Bool, captured: TimeInterval) {
         let now = clock()
+        // Never derive speech activity from a privacy-blocked microphone.
+        if blocked && diagnostics.last != .blocked { diagnostics.record(.blocked) }
         guard !blocked, reading == speaker.playbackID, !suppressed || reading != nil else {
             reset()
             return
@@ -131,7 +138,7 @@ final class LylaCoordinator<Target: LylaTarget>: @unchecked Sendable {
         // HAL can deliver pre-roll in a batch. A stale quiet lead must never cancel
         // the next fresh wake phrase. A gap during a command discards the entire take.
         guard captured <= now, now - captured < 0.75 else {
-            if gate.active || commands.pending || operation != nil { reset() }
+            if gate.active || commands.pending || operation != nil { diagnostics.record(.interrupted); reset() }
             else { gate = LylaUtterance() }
             return
         }
@@ -143,7 +150,7 @@ final class LylaCoordinator<Target: LylaTarget>: @unchecked Sendable {
             return
         }
         if operation != nil {
-            if speech && reading == nil { reset() }
+            if speech && reading == nil { diagnostics.record(.interrupted); reset() }
             return
         }
         if gate.active, let lastChunk, captured <= lastChunk || captured - lastChunk > 0.75 {
@@ -152,20 +159,25 @@ final class LylaCoordinator<Target: LylaTarget>: @unchecked Sendable {
         }
         lastChunk = captured
         if speech && !gate.active {
-            guard let target = focus(), origin == nil || target == origin else { reset(); return }
+            guard let target = focus(), origin == nil || target == origin else { diagnostics.record(.focus); reset(); return }
             commands.invalidate(unless: target, now: now)
             watch(target)
         }
+        let wasActive = gate.active
         guard let pcm = gate.feed(samples, speech: speech, allowQuietAppLaunch: reading == nil && !commands.pending)
-        else { return }
-        guard let target = origin, target == focus() else { reset(); return }
+        else {
+            if wasActive && !gate.active { diagnostics.record(gate.exceededLimit ? .tooLong : .unclear) }
+            return
+        }
+        guard let target = origin, target == focus() else { diagnostics.record(.focus); reset(); return }
+        let foregroundOnly = gate.foregroundOnly
         let singleWordOnly = gate.singleWordOnly
         let appOnly = gate.appLaunchOnly || target.appLaunchOnly
         if appOnly {
             guard reading == nil, !commands.pending, customCommands().contains(where: {
                 singleWordOnly ? $0.lyla?.isSingleWordLauncher == true : $0.lyla?.action == .app
             })
-            else { return }
+            else { diagnostics.record(.limited); return }
         }
         let ticket = epoch
         let playback = reading
@@ -175,6 +187,7 @@ final class LylaCoordinator<Target: LylaTarget>: @unchecked Sendable {
             guard let self, ticket == self.epoch, !Task.isCancelled else { return }
             defer { if ticket == self.epoch { self.operation = nil } }
             guard self.clock() - captured < 4, target == self.focus(), playback == self.speaker.playbackID else {
+                self.diagnostics.record(.interrupted)
                 self.reset()
                 return
             }
@@ -185,20 +198,39 @@ final class LylaCoordinator<Target: LylaTarget>: @unchecked Sendable {
             }
             // Built-in commands (especially dictate and confirm send) always win.
             // Never interpret a pending send response as a custom action.
-            if intent == nil, !self.commands.pending, let transcript, !transcript.isEmpty {
+            if intent == nil, !self.commands.pending, let transcript {
                 let commands = self.customCommands()
                 if !commands.isEmpty {
-                    let match = await Task.detached(priority: .userInitiated) {
-                        LylaMatcher.match(transcript, rules: LylaTrigger.rules(commands))
+                    func current() -> Bool {
+                        ticket == self.epoch && !Task.isCancelled && self.clock() - captured < 4 &&
+                            self.speaker.playbackID == nil && target == self.focus() &&
+                            self.customCommands() == commands
+                    }
+                    let (match, retryAudio) = await Task.detached(priority: .userInitiated) {
+                        let match = LylaMatcher.match(transcript, rules: LylaTrigger.rules(commands))
+                        let retry = match == nil && LylaForeground.canRetry(transcript) && commands.contains {
+                            guard let trigger = $0.lyla, !appOnly || trigger.action == .app else { return false }
+                            return LylaForeground.accepts(trigger, transcript: trigger.phrase)
+                        }
+                        return (match, retry ? LylaForeground.enhance(pcm) : nil)
                     }.value
-                    guard ticket == self.epoch, !Task.isCancelled, self.clock() - captured < 4,
-                          self.speaker.playbackID == nil, target == self.focus(),
-                          self.customCommands() == commands else { return }
-                    if let match, let selected = commands.first(where: { $0.id == match.id }),
-                       !appOnly || (selected.lyla?.action == .app && match.score == 1),
-                       !singleWordOnly || (selected.lyla?.isSingleWordLauncher == true &&
-                           LylaMatcher.normalizedPhrase(transcript) == selected.lyla.flatMap { LylaMatcher.normalizedPhrase($0.phrase) }) {
-                        if selected.lyla?.action.isNarration == true {
+                    guard current() else { return }
+                    var result = match
+                    var heard = transcript
+                    if let retryAudio {
+                        guard let retry = try? await transcribe(retryAudio), current() else { return }
+                        heard = retry
+                        result = LylaMatcher.match(retry, rules: LylaTrigger.rules(commands))
+                    }
+                    if let result, let selected = commands.first(where: { $0.id == result.id }),
+                       let trigger = selected.lyla,
+                       retryAudio == nil || LylaForeground.accepts(trigger, transcript: heard),
+                       !foregroundOnly || (trigger.action == .app && result.score == 1) ||
+                           LylaForeground.accepts(trigger, transcript: heard),
+                       !appOnly || (trigger.action == .app && result.score == 1),
+                       !singleWordOnly || (trigger.isSingleWordLauncher &&
+                           LylaMatcher.normalizedPhrase(heard) == LylaMatcher.normalizedPhrase(trigger.phrase)) {
+                        if trigger.action.isNarration {
                             await self.narrate(target: target, ticket: ticket, command: selected,
                                                matching: commands, captured: captured)
                             return
@@ -206,12 +238,17 @@ final class LylaCoordinator<Target: LylaTarget>: @unchecked Sendable {
                         self.reset()
                         let permit = LylaRunPermit()
                         self.permit = permit
+                        self.diagnostics.record(.matched)
                         self.runCommand(selected, commands, permit)
                         return
                     }
                 }
             }
-            if !appOnly { await self.perform(intent, target: target, ticket: ticket) }
+            if intent == nil {
+                if transcript?.isEmpty != false { self.diagnostics.record(.failed) }
+                else { self.diagnostics.record(appOnly && !foregroundOnly ? .limited : .noMatch) }
+            }
+            if !appOnly && !foregroundOnly { await self.perform(intent, target: target, ticket: ticket) }
         }
     }
 
@@ -258,6 +295,9 @@ final class LylaCoordinator<Target: LylaTarget>: @unchecked Sendable {
 
     @MainActor private func narrate(target: Target, ticket: Int, command: EventHook? = nil,
                                     matching snapshot: [EventHook] = [], captured: TimeInterval? = nil) async {
+        defer {
+            if ticket == epoch { diagnostics.record(reading == nil ? .declined : .reading) }
+        }
         let screen = command == nil || command?.lyla?.action == .narrateScreen
         func current() -> Bool {
             ticket == epoch && !Task.isCancelled && speaker.playbackID == nil &&

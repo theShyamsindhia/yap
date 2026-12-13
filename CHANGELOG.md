@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.62 · Dec 13, 2026
+
+- LYLA checks short commands that fall across audio blocks. For noisy speech it can retry an exact one-word app launcher or two-word screen command locally, keeping the whole recording.
+- Manage Commands shows the last listener check. Run `yap lyla status` for current state and session counts. These diagnostics keep no audio, transcripts or screen text.
+
 ## 0.1.61 · Dec 13, 2026
 
 - LYLA now formats screen text for speech before reading it aloud. Both custom commands and “Hey Lyla, what’s going on?” handle Markdown, links, lists, units and version numbers locally. Saved messages keep their exact wording.

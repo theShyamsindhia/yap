@@ -134,11 +134,14 @@ Agents can propose and preview a command from the CLI. Replace `yap` with `/Appl
 ```sh
 yap lyla add --id calendar --phrase "open Calendar" --app Calendar --match semantic --threshold 0.94
 yap lyla test "launch Calendar"
+yap lyla status
 yap lyla add --id screen --phrase "what is this" --narrate-screen
 yap lyla add --id reminder --phrase "packing checklist" --speak "Wallet, keys, phone."
 yap lyla test "what is this?"
 yap lyla help
 ```
+
+If a command seems silent, check **Manage Commands** or run `yap lyla status`. It reports listener state and recent outcomes since LYLA started, without saving speech or screen contents in diagnostics. Background conversations can obscure the phrase. Pause other audio and say the command on its own.
 
 New and edited proposals need approval in Yap. The test includes enabled proposals and never runs actions. Approved actions run immediately when triggered. Anyone nearby or a recording can trigger them. Choose distinctive phrases. Even Exact can trigger on everyday speech like “sounds good”. For common phrases, enable **Require “Hey Lyla” first**. Shell commands run as you with a 30-second timeout. Spoken text is never inserted into the action. Keep sensitive operations behind a separate confirmation in your Shortcut or script.
 

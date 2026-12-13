@@ -4192,6 +4192,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     private func configureLyla() {
         lylaAssistant?.reset()
         lylaAssistant = nil
+        store?.lylaDiagnostics = nil
         guard config.lylaEnabled else {
             ambientController.setAssistantCallbacks(mic: nil, reset: nil)
             return
@@ -4221,6 +4222,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             await self?.lylaEngine.authorizeLylaNarration(hook, matching: commands, permit: permit, step: step) ?? false
         }
         lylaAssistant = assistant
+        store?.lylaDiagnostics = assistant.diagnostics
         ambientController.setAssistantCallbacks(mic: { [weak assistant] samples, speech, blocked, suppressed, captured in
             DispatchQueue.main.async {
                 assistant?.ingest(samples, speech: speech, blocked: blocked, suppressed: suppressed, captured: captured)
@@ -4517,6 +4519,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                     }
                     reply(MeetingIPCResponse(
                         ok: true, sessionId: loop.sessionId, message: "\(change.rawValue): \(loop.text)", error: nil))
+                case "lyla-status":
+                    let info = self.lylaAssistant?.diagnostics
+                    let snap = self.ambientController.snapshot
+                    let status: String
+                    if info == nil { status = "LYLA is off" }
+                    else if self.config.paused || !snap.isActivelyListening { status = "Ambient is paused or off" }
+                    else if !self.ambientController.activeMutedPeers.isEmpty { status = "Nearby privacy mute" }
+                    else if !self.state.modelReady { status = "Loading speech model" }
+                    else if !self.state.accessibility { status = "Accessibility permission required" }
+                    else if !self.phase.isIdle || self.speaker.isSpeaking { status = "Dictation or playback active" }
+                    else if !self.config.hooksEnabled { status = "Event Hooks are off" }
+                    else { status = "Ambient microphone active" }
+                    var result: [String: Any] = ["status": status,
+                        "activeCommands": self.store?.lylaCommands.activeLylaCommands.count ?? 0,
+                        "counts": info?.counts ?? [:]]
+                    if let info, let last = info.last, let at = info.lastAt {
+                        result["last"] = last.rawValue
+                        result["at"] = ISO8601DateFormatter().string(from: at)
+                    }
+                    let data = try? JSONSerialization.data(withJSONObject: result)
+                    reply(MeetingIPCResponse(ok: data != nil, sessionId: nil,
+                        message: data.flatMap { String(data: $0, encoding: .utf8) }, error: nil))
                 case "ambient-status":
                     let snap = self.ambientController.snapshot
                     let routePart = snap.routeReason.isEmpty ? "" : " · \(snap.routeReason)"
@@ -5158,6 +5182,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         lylaEngine.onSnapshot = { [weak store] snapshot in
             if store?.lylaCommands != snapshot { store?.lylaCommands = snapshot }
         }
+        store.lylaDiagnostics = lylaAssistant?.diagnostics
         store.reloadLylaCommands = { [weak self] in self?.lylaEngine.reload() }
         lylaEngine.start(hooksEnabled: config.hooksEnabled, historyEnabled: config.history)
         hookEngine.onSnapshot = { [weak self] snapshot in

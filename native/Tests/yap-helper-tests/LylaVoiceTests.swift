@@ -183,6 +183,29 @@ final class LylaVoiceTests: XCTestCase {
         XCTAssertTrue(pcm.contains(where: { abs($0) > 0.01 }))
     }
 
+    @available(macOS 15.0, *)
+    func testFormattedScreenRendersThroughInstalledVoice() async throws {
+        guard ProcessInfo.processInfo.environment["LYLA_TEST_LOCAL_PHONON"] == "1" else {
+            throw XCTSkip("optional offline screen narration probe")
+        }
+        let manager = PocketTtsSmallManager(model: .phonon31m)
+        try await Speaker.loadLocalPhonon(manager, roots: .live)
+        let text = SpeechFormatter.cleanScreen("## **Update**\n• Latency fell from 122ms → 11ms.\n• [Details](https://example.com)")
+        XCTAssertEqual(text, "Update. Latency fell from 122 milliseconds to 11 milliseconds. Details")
+        let session = try await manager.makeSession(voice: "en_us_Everly")
+        for chunk in SpeechFormatter.chunkForTTS(text) { session.enqueue(chunk) }
+        session.finish()
+        var samples = 0
+        var audible = false
+        for try await frame in session.frames {
+            XCTAssertTrue(frame.samples.allSatisfy(\.isFinite))
+            samples += frame.samples.count
+            audible = audible || frame.samples.contains { abs($0) > 0.01 }
+        }
+        XCTAssertGreaterThan(samples, 12000)
+        XCTAssertTrue(audible)
+    }
+
     func testPipeAndFailureBeforeFirstAudio() async throws {
         let voice = try fixture("""
         import sys, struct

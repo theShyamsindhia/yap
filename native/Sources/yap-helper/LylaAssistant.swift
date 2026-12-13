@@ -283,7 +283,13 @@ final class LylaCoordinator<Target: LylaTarget>: @unchecked Sendable {
             let visible = await target.visibleNarration()
             guard current() else { return }
             guard let visible else { notify("No readable text in this window"); return }
-            text = visible
+            // Format once before either local voice sees the screen. Saved
+            // messages below are literal, and neither path needs an LLM.
+            text = await Task.detached(priority: .userInitiated) {
+                SpeechFormatter.cleanScreen(visible)
+            }.value
+            guard current() else { return }
+            guard !text.isEmpty else { notify("No readable text in this window"); return }
         } else {
             guard let trigger = command?.lyla, trigger.action == .speak else { return }
             text = trigger.value

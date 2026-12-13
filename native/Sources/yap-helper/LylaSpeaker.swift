@@ -174,9 +174,10 @@ actor LylaSpeakerVerifier {
     }
 
     func verifyLauncher(_ speaker: LylaSpeaker, pcm: [Float], speech: Range<Int>,
-                        root: URL = MeetingStore.rootDirectory) async -> LylaSpeakerResult {
+                        onset: TimeInterval? = nil, root: URL = MeetingStore.rootDirectory) async -> LylaSpeakerResult {
         guard !speech.isEmpty, speech.lowerBound >= 0, speech.upperBound <= pcm.count else { return .tooShort }
-        guard let word = Self.launcherWindow(pcm, speech: speech) else {
+        guard let word = Self.launcherWindow(pcm, speech: speech)
+                ?? LylaForeground.dominantWord(pcm, speech: speech, onset: onset) else {
             return await verify(speaker, pcm: Array(pcm[speech]), root: root)
         }
         guard let revision = LylaVoiceProof.currentRevision(root: root) else { return .unavailable }

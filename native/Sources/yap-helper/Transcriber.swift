@@ -743,6 +743,9 @@ actor Transcriber {
 
     struct Transcript: Sendable {
         var text: String
+        /// Only requested by the command listener. TDT can extend the last
+        /// token through trailing silence, so retain just the onset.
+        var singleWordStart: TimeInterval?
         /// Words replaced by vocabulary terms.
         var fixes = 0
         /// Whether the transcript looked like it missed a term, so the audio check was waited for.
@@ -760,7 +763,7 @@ actor Transcriber {
 
     /// Transcribes 16 kHz mono audio. With a vocabulary plan, words that look like a misheard
     /// term are checked against the audio and replaced when it agrees.
-    func transcribe(_ samples: [Float], plan: VocabularyPlan?, names: IsolatedName? = nil) async throws -> Transcript {
+    func transcribe(_ samples: [Float], plan: VocabularyPlan?, names: IsolatedName? = nil, locateWord: Bool = false) async throws -> Transcript {
         try Task.checkCancellation()
         let originalCount = samples.count
         var samples = samples
@@ -775,6 +778,15 @@ actor Transcriber {
             try Task.checkCancellation()
             lastInferenceAt = Date()
             transcript.text = result.text
+            if locateWord, plan == nil, names == nil, let tokens = result.tokenTimings {
+                let words = buildWordTimings(from: tokens).filter { $0.word.contains(where: { $0.isLetter || $0.isNumber }) }
+                if words.count == 1, let word = words.first, word.startTime >= 0, word.startTime < word.endTime,
+                   word.endTime <= Double(originalCount) / 16000,
+                   word.word.trimmingCharacters(in: .punctuationCharacters).lowercased() ==
+                       result.text.trimmingCharacters(in: .whitespacesAndNewlines.union(.punctuationCharacters)).lowercased() {
+                    transcript.singleWordStart = word.startTime
+                }
+            }
 
             if model == .fluidPro, originalCount <= 32_000, let names,
                let candidate = names.candidate(for: result.text),

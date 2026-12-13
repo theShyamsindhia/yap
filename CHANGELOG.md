@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.65 · Dec 13, 2026
+
+- Fixed missed one-word LYLA app commands when background speech makes the recording longer. With a speaker selected, Yap can use the recognized word’s timing to check both the word and the full recording against that speaker.
+- If a noisy “Helium” command is misheard twice, Yap can retry locally with a short lead-in. Only an exact match to the full request can open the approved app.
+
 ## 0.1.64 · Dec 13, 2026
 
 - LYLA now checks short, exact app names against both the whole recording and the word with its edges intact. This helps Voice ID when a word crosses microphone blocks. Other actions keep their existing speaker checks.

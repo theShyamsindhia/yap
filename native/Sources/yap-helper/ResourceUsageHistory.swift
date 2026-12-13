@@ -282,17 +282,17 @@ enum ProcessTreeSampler {
 
     /// Lists direct child PIDs of `parentPID` via `proc_listchildpids`.
     static func directChildPIDs(of parentPID: pid_t) -> [pid_t] {
-        let bytesNeeded = proc_listchildpids(parentPID, nil, 0)
-        guard bytesNeeded > 0 else { return [] }
-        let stride = MemoryLayout<pid_t>.stride
-        let capacity = max(16, Int(bytesNeeded) / stride + 8)
+        // Buffer size is in bytes, but both calls return a PID count.
+        let estimatedCount = proc_listchildpids(parentPID, nil, 0)
+        guard estimatedCount > 0 else { return [] }
+        let capacity = max(16, Int(estimatedCount) + 8)
         var buffer = [pid_t](repeating: 0, count: capacity)
-        let actualBytes = buffer.withUnsafeMutableBytes { rawBuf -> Int32 in
+        let actualCount = buffer.withUnsafeMutableBytes { rawBuf -> Int32 in
             guard let base = rawBuf.baseAddress else { return 0 }
             return proc_listchildpids(parentPID, base, Int32(rawBuf.count))
         }
-        guard actualBytes > 0 else { return [] }
-        let count = min(capacity, Int(actualBytes) / stride)
+        guard actualCount > 0 else { return [] }
+        let count = min(capacity, Int(actualCount))
         var seen = Set<pid_t>()
         var result: [pid_t] = []
         result.reserveCapacity(count)
@@ -538,6 +538,7 @@ final class ResourceUsageMonitor: ObservableObject, @unchecked Sendable {
     private var timer: DispatchSourceTimer?
     private var isStarted = false
     private var previousSnapshot: ProcessTreeSnapshot?
+    private var previousSavedSnapshot: ProcessTreeSnapshot?
     private var lastSampledAt: Date?
     private var lastDayKey: String = ""
     private var cachedTodaySamples: [ResourceSample] = []
@@ -655,6 +656,7 @@ final class ResourceUsageMonitor: ObservableObject, @unchecked Sendable {
             self.store.clearAll()
             self.cachedTodaySamples = []
             self.previousSnapshot = nil
+            self.previousSavedSnapshot = nil
             self.lastSampledAt = nil
             self.publishOnMain(samples: [], now: Date(), force: true)
         }
@@ -714,7 +716,7 @@ final class ResourceUsageMonitor: ObservableObject, @unchecked Sendable {
         let rootPID = getpid()
         let snapshot = ProcessTreeSampler.captureSnapshot(now: now, rootPID: rootPID)
         let cpuPct: Double
-        if let prev = previousSnapshot {
+        if let prev = persist ? previousSavedSnapshot : previousSnapshot {
             let elapsed = now.timeIntervalSince(prev.timestamp)
             cpuPct = ProcessTreeSampler.computeCPUPercent(
                 previousCPUNanosByPID: prev.cpuNanosByPID,
@@ -726,6 +728,7 @@ final class ResourceUsageMonitor: ObservableObject, @unchecked Sendable {
             cpuPct = 0
         }
         previousSnapshot = snapshot
+        if persist { previousSavedSnapshot = snapshot }
 
         let activeTag = activityOverride ?? currentActivityTag
         let sample = ResourceSample(

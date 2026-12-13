@@ -1731,3 +1731,82 @@ extension LiveTypingTests {
         XCTAssertFalse(refused.needsRecovery(before: "Hello there ", after: "Hello there ", final: "hello there."))
     }
 }
+
+extension LiveTypingTests {
+    func testLiveMultiwordRevisionNeedsAgreementAndEditableTail() {
+        for limit in [4, 48] {
+            var c = StablePrefixConsensus()
+            func update(_ text: String) -> ConsensusUpdate {
+                c.preview(hypothesis: text, trailingSilenceSeconds: 0, now: 1,
+                          canRevise: true, editableCharacters: limit)
+            }
+            _ = update("Please send me the blue cot")
+            let revised = "Please send me the new quote tomorrow"
+            XCTAssertNil(update(revised).replaceLastWord)
+            let next = update(revised)
+            if limit == 4 {
+                XCTAssertNil(next.replaceLastWord)
+                XCTAssertEqual(c.emittedWords.suffix(2), ["blue", "cot"])
+            } else {
+                XCTAssertEqual(next.replaceLastWord, WordReplacement(oldWord: "blue cot", newWord: "new"))
+                XCTAssertEqual(next.appendWords, ["quote", "tomorrow"])
+                XCTAssertEqual(update(revised + " morning").appendWords, ["morning"])
+                XCTAssertEqual(c.emittedWords.joined(separator: " "), revised + " morning")
+            }
+        }
+    }
+
+    func testLivePreviewRebasesAfterUpstreamInsertion() {
+        var c = StablePrefixConsensus(stabilityLag: 0)
+        func show(_ text: String) -> ConsensusUpdate {
+            c.preview(hypothesis: text, trailingSilenceSeconds: 0, now: 1, canRevise: true)
+        }
+        _ = show("We need the correct invoice number")
+        let revised = "We also need the correct invoice number today before noon"
+        XCTAssertTrue(show(revised).didIndexShift)
+        // The shifted anchor holds back two uncertain tokens until the cursor rebases.
+        XCTAssertEqual(show(revised).appendWords, ["today"])
+        XCTAssertEqual(show(revised + " please").appendWords, ["before", "noon", "please"])
+    }
+
+    func testLongLiveDraftOwnershipAndReadback() throws {
+        let prefix = "🍎 Existing "
+        let typed = String(repeating: "We should review the draft today. ", count: 13) + "blue cot "
+        let final = "Please check this.\n\n" + String(repeating: "A new quote. ", count: 30)
+        let tail = "Keep this too."
+        let patch = KeyUpSuffixDiff.compute(alreadyTyped: typed, finalText: final)
+        XCTAssertTrue(patch.prefersVerifiedSelection(before: typed, final: final))
+        let start = prefix.utf16.count
+        let location = start + typed.utf16.count
+        let value = prefix + typed.dropLast() + "\u{a0}" + tail
+        func draft(_ text: String, _ caret: Int, length: Int = 0) -> LiveDraftEdit? {
+            LiveDraftEdit(field: .init(value: text, selection: NSRange(location: caret, length: length)),
+                          start: start, prefix: "xisting ", typed: typed, final: final)
+        }
+        let edit = try XCTUnwrap(draft(value, location))
+        XCTAssertEqual(edit.range, NSRange(location: start, length: typed.utf16.count))
+        XCTAssertTrue(edit.selected(.init(value: value, selection: edit.range)))
+        XCTAssertFalse(edit.selected(.init(value: value + "!", selection: edit.range)))
+        XCTAssertFalse(edit.selected(.init(value: value, selection: NSRange(location: 0, length: value.utf16.count))))
+        XCTAssertNil(draft(value, location - 1))
+        XCTAssertNil(draft(value, location, length: 1))
+        XCTAssertNil(draft(value.replacingOccurrences(of: "blue", with: "pink"), location))
+        XCTAssertNil(draft(value.replacingOccurrences(of: "Existing", with: "Previous"), location))
+        let landed = NSRange(location: start + final.utf16.count, length: 0)
+        XCTAssertTrue(edit.landed(.init(value: prefix + final + tail, selection: landed)))
+        XCTAssertFalse(edit.landed(.init(value: prefix + final, selection: landed)))
+        XCTAssertFalse(edit.landed(.init(value: prefix + final + tail, selection: edit.range)))
+        XCTAssertTrue(KeyUpSuffixDiff.compute(alreadyTyped: "Hi", finalText: "Hi\nthere").containsActionKeys)
+        XCTAssertFalse(KeyUpSuffixDiff.compute(alreadyTyped: "Hi", finalText: "Hi!").prefersVerifiedSelection(before: "Hi", final: "Hi!"))
+    }
+
+    func testOfflinePauseBackoffResumesOnFirstSpeechPoll() async {
+        let tracker = LivePollWatermark()
+        var updates: [Bool] = []
+        for (end, speech) in [(20.0, 20.0), (20.6, 20.0), (20.71, 20.0), (21.6, 20.0), (21.71, 21.7)] {
+            let update = await tracker.shouldTranscribe(endSeconds: end, minDelta: 0.09, speechEnd: speech)
+            updates.append(update)
+        }
+        XCTAssertEqual(updates, [true, true, false, true, true])
+    }
+}

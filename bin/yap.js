@@ -106,10 +106,12 @@ Usage: yap <command>
   config set <key> <value>
   config unset <key>
 
-  transcribe <file>        Transcribe an audio file (--model <id>, --runs <n>, --raw, --json)
+  transcribe <file>        Use your dictation model and vocabulary (--json, --model <id>, --runs <n>)
+                           --vocab adds comma-separated hints. --raw skips automatic personalization and polish.
                            canary-1b-v2: --lang <code>, --translate-to <code> (en <-> 25 European languages)
   speak [text]             Read text aloud locally (stdin when no text; --tts-engine, --emotion, --speaker,
                            --lang, --output <file.wav>, --no-play, --json; --engines lists them)
+  ambient search <terms>   Search saved Ambient speech (yap ambient search --help)
   meeting <subcommand>     Record, list, show, rename, recover, or diarize long meetings
                            (start | stop | status | list | show <id> | transcribe <file> | rename | recover | panel)
   lyla <subcommand>        Manage hands-free commands and dry-run a spoken sentence (yap lyla help)
@@ -223,6 +225,7 @@ function helperJSON(args, { quiet = false, stdin = 'ignore' } = {}) {
     stdio: [stdin, 'pipe', quiet ? 'pipe' : 'inherit'],
     maxBuffer: 64 * 1024 * 1024,
   })
+  if (result.error) die(result.error.message)
   if (result.status !== 0) {
     if (quiet && result.stderr) console.error(result.stderr.trim().replace(/^yap-helper:/gm, 'yap:'))
     process.exit(result.status ?? 1)
@@ -576,7 +579,7 @@ function transcribe(args) {
   const json = args.includes('--json')
   const rest = args.filter((arg) => arg !== '--json')
   if (rest.length === 0 || rest[0].startsWith('--')) {
-    die('usage: yap transcribe <audio-file> [--model <id>] [--runs <n>] [--raw] [--lang <code>] [--translate-to <code>]')
+    die('usage: yap transcribe <audio-file> [--model <id>] [--runs <n>] [--raw] [--vocab <a,b>] [--no-learned] [--no-polish] [--json] [--lang <code>] [--translate-to <code>]')
   }
   if (!existsSync(rest[0])) die(`no such file: ${rest[0]}`)
 
@@ -1119,12 +1122,29 @@ switch (command) {
     if (sub === 'help' || sub === '--help' || sub === '-h') {
       console.log(`Usage: yap ambient <subcommand>
 
+  search <terms> [--json]  Search saved speech by phrase, date and speaker (search --help)
   on                       Enable Always-On Ambient recording (local-only, AirPods HFP safe)
   off                      Disable Always-On Ambient recording
   pause [minutes]          Privacy Mute (stops mic immediately; optional snooze duration)
   resume                   Resume ambient listening after Privacy Mute
   forget [15m|1h|episode]  Permanently scrub recent ambient audio & transcripts
   status                   Show ambient status and active microphone route`)
+      break
+    }
+    if (sub === 'search') {
+      const result = helperJSON(['ambient', 'search', ...rest], { quiet: rest.includes('--json') })
+      if (rest.includes('--json')) console.log(JSON.stringify(result))
+      else if (result.message) console.log(result.message)
+      else {
+        console.log(`${result.total} matches in ${result.sessionsSearched} searched episodes · ${result.lockedSkipped} locked · ${result.unavailable} unavailable · ${result.emptyTranscripts} empty · ${result.timeZone}`)
+        for (const { sessionId, match, before, after, phraseOffsetSeconds, phraseTimestamp } of result.hits) {
+          console.log(`\n${sessionId} · ${phraseTimestamp ?? match.timestamp} · ${(phraseOffsetSeconds ?? match.offsetSeconds).toFixed(1)}s`)
+          for (const line of [...before, match, ...after]) {
+            console.log(`${line === match ? '>' : ' '} ${line.timestamp} ${line.speaker}${line.speakerUncertain ? '?' : ''}${line.overlap ? ' (overlap)' : ''}  ${line.text}`)
+          }
+        }
+        if (result.nextOffset != null) console.log(`More matches available with --offset ${result.nextOffset}`)
+      }
       break
     }
     const result = helperJSON(['ambient', sub, ...rest], { quiet: false })

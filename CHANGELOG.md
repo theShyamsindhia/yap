@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.1.58 · Dec 13, 2026
+
+- Live typing can resume after the recognizer changes several words. On release, Yap can replace a long draft in place when it can verify the exact text and selection.
+- Fixed a missed spoken correction where two similar verbs ran together, as in “thanks for posting pasting it here.”
+- “Mute myself” stays on across Nearby sessions and reconnects until you unmute. The menu still offers shorter mutes.
+- Search saved Ambient conversations with `yap ambient search` by phrase, date and speaker, with timestamps and surrounding turns.
+- `yap transcribe` now uses your dictation model, vocabulary and replacements by default. Use `--raw` to skip personalization and polish.
+- Offline live typing runs fewer transcription passes during long pauses.
+- Resource history now includes child processes that were missed and keeps its CPU measurements consistent while Settings is open.
+
 ## 0.1.57 · Dec 13, 2026
 
 - Fixed a live typing bug that could drop everything you said after a pause. If Yap can’t safely finish the edit, it copies the full dictation and lets you know.

@@ -977,7 +977,29 @@ enum Inserter {
 
     // MARK: - Synthetic keys
 
-    private static func postKey(_ keyCode: CGKeyCode, flags: CGEventFlags) {
+    /// Recheck the selection after reading the pasteboard (which can block on lazy owners).
+    /// Send only a paste, never an action. The caller must independently verify the landed text.
+    @MainActor
+    static func pasteLiveSelection(_ text: String, pid: pid_t, verified: () -> Bool) -> Bool {
+        let board = NSPasteboard.general
+        let snapshot = PromisedPasteCoordinator.claimPendingSnapshot(for: board) ?? PasteboardSnapshot(board)
+        let key = keyCodeForV()
+        guard verified() else { return false }
+        write(text, to: board, transient: snapshot != nil)
+        let count = board.changeCount
+        guard board.string(forType: .string) == text, verified(), board.changeCount == count else {
+            if board.changeCount == count { snapshot?.restore(to: board) }
+            return false
+        }
+        postKey(key, flags: .maskCommand, target: pid)
+        if let snapshot {
+            PromisedPasteCoordinator.trackEagerRestore(
+                pasteboard: board, changeCount: count, snapshot: snapshot, postPasteAction: nil, expectedFocus: nil)
+        }
+        return true
+    }
+
+    private static func postKey(_ keyCode: CGKeyCode, flags: CGEventFlags, target: pid_t? = nil) {
         let source = CGEventSource(stateID: .hidSystemState)
         for keyDown in [true, false] {
             guard let event = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: keyDown) else {
@@ -985,7 +1007,8 @@ enum Inserter {
             }
             event.flags = flags
             event.setIntegerValueField(.eventSourceUserData, value: HotkeyMonitor.syntheticEventTag)
-            event.post(tap: .cghidEventTap)
+            if let target { event.postToPid(target) }
+            else { event.post(tap: .cghidEventTap) }
         }
     }
 

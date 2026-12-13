@@ -829,8 +829,29 @@ enum Formatter {
         "svelte", "prisma", "graphql", "proto", "lock",
     ]
 
+    // Two very similar consecutive gerunds in one verb slot, followed by an object.
+    // Keep the second attempt. Never infer a repair from sound alone, a list or quoted tokens.
+    private static let adjacentGerunds = regex(
+        #"\b(?:of|by|for|about|without|before|after|from)[ \t]+([a-z]{3,12})ing[ \t]+([a-z]{3,12})ing(?=[ \t]+(?:me|us|you|them|him|her|it)\b)"#)
+
+    private static func repairGerundRestarts(_ input: String) -> String {
+        var text = input
+        for match in adjacentGerunds.matches(in: input, range: input.fullRange).reversed() {
+            guard let first = Range(match.range(at: 1), in: input),
+                  let second = Range(match.range(at: 2), in: input) else { continue }
+            let a = input[first], b = input[second]
+            guard a == a.lowercased(), b == b.lowercased(), a.first == b.first, a != b,
+                  a.count == b.count, zip(a, b).filter({ $0 != $1 }).count == 1,
+                  let removal = Range(NSRange(location: match.range(at: 1).location,
+                      length: match.range(at: 2).location - match.range(at: 1).location), in: text)
+            else { continue }
+            text.removeSubrange(removal)
+        }
+        return text
+    }
+
     private static func selfCorrections(_ input: String) -> String {
-        var text = notXRetraction(input)
+        var text = repairGerundRestarts(notXRetraction(input))
         // Immediate single-word name/term correction: "Keel, I mean Klee, is..." -> "Klee is..."
         // Only fires when BOTH words are capitalized or phonetically/orthographically close,
         // and preserves `second`'s own capitalization unless at sentence start.

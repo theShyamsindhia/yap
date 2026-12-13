@@ -150,7 +150,7 @@ struct StablePrefixConsensus: Sendable {
     /// Upstream changes still go through content anchoring and shift recovery.
     mutating func preview(
         hypothesis: String, trailingSilenceSeconds: Double, now: TimeInterval,
-        canRevise: Bool
+        canRevise: Bool, editableCharacters: Int = KeyUpSuffixDiff.defaultMaxSafeBackspaces
     ) -> ConsensusUpdate {
         var words = Self.tokenize(hypothesis)
         guard let last = words.last else { return .empty }
@@ -171,6 +171,11 @@ struct StablePrefixConsensus: Sendable {
                   !Self.isStreamingTruncatedFragment(words[count - 1]),
                   !Self.isStreamingSingleConsonantFragment(words[count - 1])
             else {
+                // A decoder may revise two or more provisional words at once. Neither the old
+                // tail anchor nor the single-word correction can ever advance after that.
+                if canRevise, let update = resumeRevisedTail(
+                    words: words, norm: norm, editableCharacters: editableCharacters
+                ) { return update }
                 return ingestUpdate(hypothesis: hypothesis, trailingSilenceSeconds: trailingSilenceSeconds,
                                     now: now, allowSingleWordReplace: canRevise)
             }
@@ -183,6 +188,39 @@ struct StablePrefixConsensus: Sendable {
         previousNormalized = norm
         return emit(words: words, norm: norm, currAnchorEnd: count, confirmedCount: words.count - count,
                     didShift: false, pauseFlush: false, replacement: replacement)
+    }
+
+    /// Reopen a short, unfrozen tail only after two decodes agree on the new words.
+    /// Require an unchanged prefix and exact correspondence with the words actually emitted.
+    private mutating func resumeRevisedTail(
+        words: [String], norm: [String], editableCharacters: Int
+    ) -> ConsensusUpdate? {
+        let count = consumedNormalized.count
+        guard count >= 5, norm.count > count, previousNormalized.count >= count else { return nil }
+        let shared = zip(consumedNormalized, norm).prefix { $0 == $1 }.count
+        let changed = count - shared
+        guard shared >= 3, (2...6).contains(changed), emittedWords.count >= changed,
+              previousNormalized.prefix(count).elementsEqual(norm.prefix(count)),
+              Self.locateContentAnchor(in: norm, consumedNormalized: consumedNormalized,
+                                       emittedNormalized: emittedWords.map(Self.normalizeToken),
+                                       expectedEndIndex: expectedEndIndex) == nil,
+              !Self.isStreamingBareFiller(words[shared]),
+              !Self.isStreamingTruncatedFragment(words[shared]),
+              !Self.isStreamingSingleConsonantFragment(words[shared]) else { return nil }
+        let old = emittedWords.suffix(changed)
+        guard old.map(Self.normalizeToken).elementsEqual(consumedNormalized.suffix(changed)) else { return nil }
+        let tail = old.joined(separator: " ")
+        guard tail.count + 1 <= min(editableCharacters, KeyUpSuffixDiff.defaultMaxSafeBackspaces) else { return nil }
+        emittedWords.removeLast(changed)
+        emittedWords.append(words[shared])
+        consumedNormalized = Array(norm.prefix(shared + 1))
+        expectedEndIndex = shared + 1
+        pendingReplacement = nil
+        previousWords = words
+        previousNormalized = norm
+        return emit(words: words, norm: norm, currAnchorEnd: shared + 1, confirmedCount: words.count - shared - 1,
+                    didShift: false, pauseFlush: false,
+                    replacement: WordReplacement(oldWord: tail, newWord: words[shared]))
     }
 
     /// Feeds the latest cumulative partial hypothesis from incremental ASR and returns newly
@@ -400,6 +438,11 @@ struct StablePrefixConsensus: Sendable {
 
         // Emit strictly AFTER `currAnchorEnd`, passing every word through the Boundary Stutter Guard
         // and streaming bare-filler / truncated-fragment filter.
+        // An upstream insertion/deletion can move the anchor. Rebase the decoder cursor so
+        // subsequent extensions immediately use preview again, independent of displayed edits.
+        if currAnchorEnd != consumedNormalized.count || !norm.starts(with: consumedNormalized) {
+            consumedNormalized = Array(norm.prefix(currAnchorEnd))
+        }
         var newlyConfirmed: [String] = []
         newlyConfirmed.reserveCapacity(emitCount)
         var suppressed = 0
@@ -1268,6 +1311,16 @@ struct KeyUpPatch: Equatable, Sendable {
 
     var isNoOp: Bool { backspaceCount == 0 && textToInsert.isEmpty }
 
+    var containsActionKeys: Bool {
+        textToInsert.contains { $0.isNewline || $0 == "\t" }
+    }
+
+    func prefersVerifiedSelection(before: String, final: String) -> Bool {
+        guard !before.isEmpty, !final.isEmpty, before != final else { return false }
+        return containsActionKeys || backspaceCount > KeyUpSuffixDiff.defaultMaxSafeBackspaces ||
+            (preservedEarlyParagraph && String(before.dropLast(backspaceCount)) + textToInsert != final)
+    }
+
     /// A refused rewrite and an exact match can both produce an empty patch.
     func needsRecovery(before: String, after: String, final: String) -> Bool {
         guard !final.isEmpty else { return false }
@@ -2112,6 +2165,7 @@ final class LiveDictationTyper: @unchecked Sendable {
     /// Bounded text immediately before the caret captured when entering `.live` so consecutive takes
     /// (e.g. `"actual typing."` → `"Especially..."`) auto-insert a separating `" "` before word 1.
     private var initialTextBeforeCaret: String?
+    private var initialCaretLocation: Int?
     /// Tracks whether Live Dictation auto-inserted a leading `" "` before the first emitted word.
     private var didInsertLeadingSpace = false
     /// Set `true` only when pushing a mid-word remainder back to the queue after focus loss so
@@ -2249,6 +2303,7 @@ final class LiveDictationTyper: @unchecked Sendable {
         frozenTypedOffset = 0
         didPauseSnapCurrentPause = false
         initialTextBeforeCaret = nil
+        initialCaretLocation = nil
         didInsertLeadingSpace = false
         nextQueuedWordIsContinuation = false
         alreadyTypedText = ""
@@ -2315,13 +2370,16 @@ final class LiveDictationTyper: @unchecked Sendable {
         guard let pid = targetPID else { return }
 
         if !focusProof.isOpaqueTerminal, let el = targetElement {
-            initialTextBeforeCaret = ScreenContext.caretSnapshot(
+            let initial = ScreenContext.caretSnapshot(
                 of: el,
                 pid: pid,
                 timeout: 0.05,
                 maxBeforeChars: 8
-            )?.textBeforeCaret
+            )
+            initialTextBeforeCaret = initial?.textBeforeCaret
+            initialCaretLocation = initial?.selectionLocation
         } else {
+            initialCaretLocation = nil
             initialTextBeforeCaret = nil
         }
 
@@ -2413,11 +2471,13 @@ final class LiveDictationTyper: @unchecked Sendable {
         if !didEmitText, let config = activeConfig, config.voiceCommandsEnabled,
            VoiceCommandMatcher.isStandalonePrefix(hypothesis, rules: config.voiceCommands) { return }
         let update: ConsensusUpdate
+        let previousConsensus = consensus
         if !focusProof.isOpaqueTerminal, !stateMachine.everLeftLive, !userTouched {
             update = consensus.preview(
                 hypothesis: hypothesis, trailingSilenceSeconds: trailingSilence, now: now,
                 canRevise: pendingWordQueue.isEmpty && typingTask == nil &&
-                    alreadyTypedText.count > frozenTypedOffset)
+                    alreadyTypedText.count > frozenTypedOffset,
+                editableCharacters: alreadyTypedText.count - frozenTypedOffset)
         } else {
             update = consensus.ingestUpdate(
                 hypothesis: hypothesis, trailingSilenceSeconds: trailingSilence,
@@ -2425,6 +2485,17 @@ final class LiveDictationTyper: @unchecked Sendable {
         }
 
         if let replacement = update.replaceLastWord, !userTouched {
+            if replacement.oldWord.contains(" ") {
+                // A multi-word repair is never allowed to erase a frozen sentence or a user edit.
+                let old = replacement.oldWord + " "
+                guard alreadyTypedText.hasSuffix(old), old.count <= alreadyTypedText.count - frozenTypedOffset,
+                      let pid = targetPID, let el = targetElement,
+                      let caret = ScreenContext.caretSnapshot(of: el, pid: pid, timeout: 0.05, maxBeforeChars: 128),
+                      caret.selectionLength == 0, caret.textBeforeCaret.hasSuffix(old) else {
+                    consensus = previousConsensus
+                    return
+                }
+            }
             await applySingleWordReplacement(replacement, session: session)
             guard !Task.isCancelled, sessionID == session, stateMachine.state == .live else { return }
         }
@@ -2939,15 +3010,22 @@ final class LiveDictationTyper: @unchecked Sendable {
 
         case .finalizeLive(let allowPostActions):
             let before = alreadyTypedText
-            if !patch.isNoOp {
+            let session = sessionID
+            let repair = await reconcileDraft(patch, final: effectiveFinalPasteText, session: session)
+            guard sessionID == session else { return .liveFinalized(allowPostActions: false) }
+            if repair == .landed {
+                alreadyTypedText = effectiveFinalPasteText
+            } else if repair == .unavailable, !patch.isNoOp, !patch.containsActionKeys {
                 await applyFinalPatch(patch, finalText: effectiveFinalPasteText, shimmer: shimmer && shimmerEnabled)
             }
-            if patch.needsRecovery(before: before, after: alreadyTypedText, final: effectiveFinalPasteText) {
+            guard sessionID == session else { return .liveFinalized(allowPostActions: false) }
+            if repair == .uncertain || (repair == .unavailable &&
+                patch.needsRecovery(before: before, after: alreadyTypedText, final: effectiveFinalPasteText)) {
                 // Never auto-submit a partial draft or paste over an unverified field.
                 let payload = SmartClipboardPayload(text: finalText, kind: .fullText,
                     toastTitle: "Full dictation copied", toastDetail: "Replace the unfinished text with ⌘V")
                 Inserter.copyPlainText(payload.text, transient: false)
-                Log.info("live typing: incomplete final edit, copied full dictation")
+                Log.info("live typing: incomplete final edit, copied full dictation (draft=\(before.count) final=\(effectiveFinalPasteText.count) touched=\(userTouched) repair=\(repair))")
                 finishVisualsAndLocator(immediately: false)
                 resetState()
                 return .detachedCopied(payload: payload)
@@ -3367,6 +3445,48 @@ final class LiveDictationTyper: @unchecked Sendable {
         Log.info("live typing: Pause Snap applied (\(plan.backspaceCount) bs, yapRepair=\(plan.usedYapRepair))")
     }
 
+    private enum DraftRepair { case unavailable, landed, uncertain }
+
+    /// A large edit must prove ownership at both ends. Once selection was attempted,
+    /// a failed readback must never fall through to backspacing over that selection.
+    @MainActor
+    private func reconcileDraft(_ patch: KeyUpPatch, final: String, session: UInt64) async -> DraftRepair {
+        guard patch.prefersVerifiedSelection(before: alreadyTypedText, final: final),
+              !focusProof.isOpaqueTerminal, stateMachine.state == .live, !userTouched,
+              let pid = targetPID, pid != getpid(), let element = targetElement,
+              let start = initialCaretLocation, let prefix = initialTextBeforeCaret else { return .unavailable }
+
+        // A proven return can finish an exact edit. handleKeyUp still suppresses all post-actions
+        // after any departure, including a temporary focus change in the same editor.
+        let returned = stateMachine.everLeftLive
+        func stillActive() -> Bool {
+            !Task.isCancelled && sessionID == session && stateMachine.state == .live &&
+                !userTouched && stateMachine.everLeftLive == returned && verifyOriginFocusLocked()
+        }
+        guard stillActive() else { return .uncertain }
+        guard let field = LiveDraftEdit.Field.read(element) else { return .unavailable }
+        guard let edit = LiveDraftEdit(field: field, start: start, prefix: prefix,
+                                       typed: alreadyTypedText, final: final) else { return .uncertain }
+        var settable = DarwinBoolean(false)
+        guard AXUIElementIsAttributeSettable(element, kAXSelectedTextRangeAttribute as CFString,
+                                             &settable) == .success, settable.boolValue else { return .unavailable }
+        guard stillActive(), LiveDraftEdit.Field.select(edit.range, in: element) else { return .uncertain }
+        func verified() -> Bool {
+            stillActive() && LiveDraftEdit.Field.read(element).map(edit.selected) == true
+        }
+        if !verified() { try? await Task.sleep(nanoseconds: 20_000_000) }
+        guard verified(), Inserter.pasteLiveSelection(final, pid: pid, verified: verified) else { return .uncertain }
+        for delay: UInt64 in [12, 24, 48, 96] {
+            try? await Task.sleep(nanoseconds: delay * 1_000_000)
+            guard stillActive() else { return .uncertain }
+            if let result = LiveDraftEdit.Field.read(element), edit.landed(result) {
+                Log.info("live typing: verified final draft replacement")
+                return .landed
+            }
+        }
+        return .uncertain
+    }
+
     @MainActor
     private func applyFinalPatch(_ initialPatch: KeyUpPatch, finalText: String, shimmer: Bool) async {
         guard verifyOriginFocusLocked() else { return }
@@ -3660,6 +3780,7 @@ final class LiveDictationTyper: @unchecked Sendable {
         frozenTypedOffset = 0
         didPauseSnapCurrentPause = false
         initialTextBeforeCaret = nil
+        initialCaretLocation = nil
         didInsertLeadingSpace = false
         nextQueuedWordIsContinuation = false
         pendingWordQueue.removeAll(keepingCapacity: false)
@@ -3677,8 +3798,11 @@ final class LiveDictationTyper: @unchecked Sendable {
 actor LivePollWatermark {
     private var lastEndSeconds: Double = 0
 
-    func shouldTranscribe(endSeconds: Double, minDelta: Double) -> Bool {
-        guard endSeconds >= lastEndSeconds + minDelta else { return false }
+    func shouldTranscribe(endSeconds: Double, minDelta: Double, speechEnd: Double? = nil) -> Bool {
+        // Allow pause cleanup first. Keep a slow probe for quiet speech below the noise floor.
+        // Derive the delay afresh so renewed speech bypasses the quiet interval immediately.
+        let paused = speechEnd.map { $0 > 0 && lastEndSeconds >= $0 + 0.6 } ?? false
+        guard endSeconds >= lastEndSeconds + (paused ? max(1, minDelta) : minDelta) else { return false }
         lastEndSeconds = endSeconds
         return true
     }

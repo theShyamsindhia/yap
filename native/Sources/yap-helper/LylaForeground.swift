@@ -3,6 +3,18 @@ import Foundation
 /// A second look at a short, noisy take. Keep every sample, including pre-roll,
 /// pauses and the end. Never extract a command from a longer recognized sentence.
 enum LylaForeground {
+    /// These isolated decodes may be Helium. Never execute an alias. Retry
+    /// once with 40 ms of leading silence and require the exact approved name.
+    static func heliumRetry(_ first: String, commands: [EventHook], count: Int) -> String? {
+        guard count <= 6 * TwoStageSpeechGate.chunkSamples,
+              let word = LylaMatcher.normalizedPhrase(first),
+              ["илим", "илем", "ilium", "iliam", "hilium", "hillium"].contains(word) else { return nil }
+        return commands.first {
+            guard let t = $0.lyla, t.isSingleWordLauncher, t.speaker != nil else { return false }
+            return t.phrase.lowercased() == "helium" && t.value.lowercased() == "helium"
+        }?.id
+    }
+
     static func canRetry(_ first: String) -> Bool {
         let word = first.trimmingCharacters(in: .whitespacesAndNewlines)
         if word.isEmpty { return true }

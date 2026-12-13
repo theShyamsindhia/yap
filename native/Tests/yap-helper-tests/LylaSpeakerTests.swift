@@ -82,3 +82,37 @@ final class LylaSpeakerTests: XCTestCase {
         }
     }
 }
+
+extension LylaSpeakerTests {
+    func testOneBlockLauncherMeasuresSpeechOnBothSidesOfBlock() {
+        let quiet = Array(repeating: Float(0), count: 4096)
+        var audio = quiet + quiet + quiet + quiet
+        let block = 4096..<8192
+        for i in 3200..<8000 { audio[i] = 0.026 }
+        XCTAssertNil(LylaSpeakerVerifier.voiceSpan(Array(audio[block])))
+        XCTAssertEqual(LylaSpeakerVerifier.launcherWindow(audio, speech: block), 800..<10400)
+        XCTAssertNil(LylaSpeakerVerifier.launcherWindow(audio, speech: 8192..<12288))
+        XCTAssertNil(LylaSpeakerVerifier.launcherWindow(audio, speech: 0..<20000))
+        for i in 3200..<5440 { audio[i] = 0 }
+        XCTAssertNil(LylaSpeakerVerifier.launcherWindow(audio, speech: block))
+    }
+
+    func testLauncherNeedsAgreementAndEnoughDistinctEnrollmentSamples() {
+        let samples = [Float(1), 0.999, 0.998].map { SpeakerVoiceprintStore.VoiceSample(label: "a", embedding: unit($0)) }
+        let profile = LylaSpeaker.Profile(name: "Sam", samples: samples)
+        let speaker = LylaSpeaker(profile)
+        let competitor = LylaSpeaker.Profile(name: "Pat", centroid: unit(-1))
+        let profiles = [profile, competitor]
+        let short = unit(0.48)
+        XCTAssertTrue(speaker.matchesLauncher(whole: short, word: short, against: profiles))
+        XCTAssertFalse(speaker.matches(short, against: profiles, seconds: 0.42))
+        XCTAssertFalse(speaker.matchesLauncher(whole: short, word: short, against: [profile]))
+        XCTAssertFalse(speaker.matchesLauncher(whole: short, word: unit(0), against: profiles))
+        XCTAssertFalse(speaker.matchesLauncher(whole: unit(0), word: short, against: profiles))
+        XCTAssertFalse(speaker.matchesLauncher(whole: short, word: short,
+                                                against: profiles + [.init(name: "Twin", samples: samples)]))
+        var sparse = profile
+        sparse.samples = Array(repeating: samples[0], count: 4)
+        XCTAssertFalse(speaker.matchesLauncher(whole: short, word: short, against: [sparse, competitor]))
+    }
+}

@@ -53,13 +53,15 @@ private final class FixtureSpeaker: LylaPlayback {
     var responses = [String]()
     var recognized = [[Float]]()
     var transcript: String?
+    var onset: TimeInterval?
     var recognition: (() async -> String?)?
     lazy var assistant = LylaCoordinator<FixtureField>(
         speaker: speaker, allowSend: allowSend, focus: { [unowned self] in focus },
         transcribe: { [unowned self] pcm in
             recognized.append(pcm)
-            if let recognition { return await recognition() }
-            return transcript
+            let text: String?
+            if let recognition { text = await recognition() } else { text = transcript }
+            return text.map { .init(text: $0, singleWordStart: onset) }
         }, canRead: { [unowned self] in canRead }, notify: { [unowned self] in responses.append($0) },
         clock: { [unowned self] in now })
 
@@ -739,7 +741,8 @@ extension LylaAssistantTests {
                 ran.append(hook.id)
             }
             f.assistant.verifySpeaker = { _, _ in XCTFail("Unexpected generic speaker check"); return .mismatch }
-            f.assistant.verifyLauncher = { [unowned f] speaker, pcm, range in
+            f.assistant.verifyLauncher = { [unowned f] speaker, pcm, range, onset in
+                XCTAssertNil(onset)
                 XCTAssertEqual(pcm, f.recognized.first)
                 XCTAssertEqual(range, 4096..<8192)
                 if retry == "lost focus" { f.focus = nil }
@@ -766,11 +769,96 @@ extension LylaAssistantTests {
                                        speaker: me).hook(id: "begin")
             let f = AssistantFixture()
             f.assistant.customCommands = { [hook] }
-            f.assistant.verifyLauncher = { _, _, _ in XCTFail("Only app launches qualify"); return .mismatch }
+            f.assistant.verifyLauncher = { _, _, _, _ in XCTFail("Only app launches qualify"); return .mismatch }
             f.assistant.verifySpeaker = { _, _ in .mismatch }
             f.assistant.runCommand = { _, _, _ in XCTFail("Unexpected action") }
             await f.say("begin")
             XCTAssertEqual(f.assistant.diagnostics.last, .speakerMismatch)
+        }
+    }
+}
+
+extension LylaAssistantTests {
+    @MainActor func testExtendedLauncherChecksOriginalVoiceAtMatchedWord() async throws {
+        let me = LylaSpeaker(.init(name: "Sam", isSelf: true))
+        let app = try LylaTrigger(phrase: "code", action: .app, value: "Editor", speaker: me).hook(id: "editor")
+        for scenario in ["exact", "retry", "different speaker", "code review", "do not open code", "interrupted"] {
+            let f = AssistantFixture()
+            f.assistant.customCommands = { [app] }
+            var ran = false
+            f.assistant.runCommand = { _, _, permit in
+                XCTAssertEqual(permit.voiceProof?.speaker, me)
+                ran = true
+            }
+            f.recognition = { [unowned f] in
+                if ["code review", "do not open code"].contains(scenario) { return scenario }
+                if scenario == "retry", f.recognized.count == 1 { return "coat" }
+                f.onset = 0.9
+                return "Code."
+            }
+            var checked = false
+            f.assistant.verifyLauncher = { [unowned f] speaker, pcm, speech, onset in
+                checked = true
+                XCTAssertEqual(pcm, f.recognized.first)
+                XCTAssertEqual(onset, 0.9)
+                XCTAssertNotNil(LylaForeground.dominantWord(pcm, speech: speech, onset: onset))
+                if scenario == "different speaker" { return .mismatch }
+                if scenario == "interrupted" { f.chunk(true) }
+                return .verified(.init(speaker: speaker, revision: Date()))
+            }
+            for i in 0..<10 {
+                f.now += 0.256
+                let block = [Float](repeating: (4...5).contains(i) ? 0.04 : 0.005, count: 4096)
+                f.assistant.ingest(block, speech: (1...7).contains(i), blocked: false, suppressed: false, captured: f.now)
+            }
+            await f.assistant.operation?.value
+            XCTAssertEqual(checked, !["code review", "do not open code"].contains(scenario), scenario)
+            XCTAssertEqual(ran, ["exact", "retry"].contains(scenario), scenario)
+            XCTAssertEqual(f.recognized.count, scenario == "retry" ? 2 : 1)
+        }
+    }
+}
+
+extension LylaAssistantTests {
+    @MainActor func testExtendedHeliumRetryCannotRedirectOrDropWords() async throws {
+        let me = LylaSpeaker(.init(name: "Sam", isSelf: true))
+        let helium = try LylaTrigger(phrase: "helium", action: .app, value: "Helium", speaker: me).hook(id: "helium")
+        let code = try LylaTrigger(phrase: "code", action: .app, value: "Editor", speaker: me).hook(id: "code")
+        for (second, last, expected) in [
+            ("ilium", "Helium!", true), ("ilium", "code", false), ("ilium", "helium browser", false),
+            ("ilium", "ilium", false), ("other", "", false), ("code", "", false), ("not helium", "", false)
+        ] {
+            let f = AssistantFixture()
+            f.assistant.customCommands = { [helium, code] }
+            var ran = false
+            f.assistant.runCommand = { hook, _, _ in
+                XCTAssertEqual(hook, helium)
+                ran = true
+            }
+            f.recognition = { [unowned f] in
+                switch f.recognized.count {
+                case 1: return "ilium"
+                case 2: return second
+                default:
+                    XCTAssertEqual(f.recognized.last, Array(repeating: Float(0), count: 640) + f.recognized[1])
+                    f.onset = 1.04
+                    return last
+                }
+            }
+            f.assistant.verifyLauncher = { [unowned f] speaker, pcm, _, onset in
+                XCTAssertTrue(expected)
+                XCTAssertEqual(pcm, f.recognized.first)
+                XCTAssertEqual(onset, 1)
+                return .verified(.init(speaker: speaker, revision: Date()))
+            }
+            for i in 0..<10 {
+                f.now += 0.256
+                let block = [Float](repeating: (4...5).contains(i) ? 0.04 : 0.005, count: 4096)
+                f.assistant.ingest(block, speech: (1...7).contains(i), blocked: false, suppressed: false, captured: f.now)
+            }
+            await f.assistant.operation?.value
+            XCTAssertEqual(f.recognized.count, last.isEmpty ? 2 : 3)
+            XCTAssertEqual(ran, expected)
         }
     }
 }

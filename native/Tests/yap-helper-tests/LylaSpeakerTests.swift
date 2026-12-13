@@ -116,3 +116,27 @@ extension LylaSpeakerTests {
         XCTAssertFalse(speaker.matchesLauncher(whole: short, word: short, against: [sparse, competitor]))
     }
 }
+
+extension LylaSpeakerTests {
+    func testDominantWordNeedsTimingAndDistinctSpeech() {
+        var pcm = [Float](repeating: 0.005, count: 40_960)
+        for i in 16_000..<22_400 { pcm[i] = 0.035 }
+        func window(_ onset: Double?, speech: Range<Int> = 4096..<32768) -> Range<Int>? {
+            LylaForeground.dominantWord(pcm, speech: speech, onset: onset)
+        }
+        XCTAssertEqual(window(0.82), 12_800..<25_600)
+        XCTAssertNil(window(nil))
+        XCTAssertNil(window(.nan))
+        XCTAssertNil(window(0.1))
+        XCTAssertNil(window(1.7))
+        XCTAssertNil(window(0.82, speech: 4096..<12288))
+        XCTAssertNil(window(0.82, speech: 0..<50_000))
+        for i in 6_400..<12_800 { pcm[i] = 0.035 }
+        XCTAssertNil(window(0.82), "Two equally loud bursts")
+        for i in 12_800..<16_000 { pcm[i] = 0.035 }
+        XCTAssertNil(window(0.82), "Sustained speech")
+        pcm = Array(repeating: 0.005, count: 40_960)
+        for i in 16_000..<18_880 { pcm[i] = 0.04 }
+        XCTAssertNil(window(0.82), "Less than 200 ms")
+    }
+}

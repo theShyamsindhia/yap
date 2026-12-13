@@ -4209,7 +4209,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             },
             transcribe: { [weak self] pcm in
                 guard let self, self.state.modelReady else { return nil }
-                return try await self.transcriber?.transcribe(pcm)
+                return try await self.transcriber?.transcribe(pcm, plan: nil, locateWord: true)
             },
             canRead: { [weak self] in self?.config.screenContext == true },
             notify: { [weak self] message in self?.hud.flash(symbol: "mic", message, for: 3) }

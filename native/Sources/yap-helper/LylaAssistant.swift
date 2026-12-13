@@ -44,7 +44,7 @@ final class LylaCoordinator<Target: LylaTarget>: @unchecked Sendable {
     let diagnostics = LylaDiagnostics()
     private let speaker: LylaPlayback
     private let focus: () -> Target?
-    private let transcribe: @MainActor ([Float]) async throws -> String?
+    private let transcribe: @MainActor ([Float]) async throws -> Transcriber.Transcript?
     private let canRead: () -> Bool
     private let notify: (String) -> Void
     private let allowSend: Bool
@@ -52,8 +52,8 @@ final class LylaCoordinator<Target: LylaTarget>: @unchecked Sendable {
     var verifySpeaker: @MainActor (LylaSpeaker, [Float]) async -> LylaSpeakerResult = {
         await LylaSpeakerVerifier.shared.verify($0, pcm: $1)
     }
-    var verifyLauncher: @MainActor (LylaSpeaker, [Float], Range<Int>) async -> LylaSpeakerResult = {
-        await LylaSpeakerVerifier.shared.verifyLauncher($0, pcm: $1, speech: $2)
+    var verifyLauncher: @MainActor (LylaSpeaker, [Float], Range<Int>, TimeInterval?) async -> LylaSpeakerResult = {
+        await LylaSpeakerVerifier.shared.verifyLauncher($0, pcm: $1, speech: $2, onset: $3)
     }
     var runCommand: (EventHook, [EventHook], LylaRunPermit) -> Void = { _, _, _ in }
     var authorizeNarration: @MainActor (EventHook, [EventHook], LylaRunPermit, LylaNarrationStep) async -> Bool = { _, _, _, _ in false }
@@ -72,7 +72,7 @@ final class LylaCoordinator<Target: LylaTarget>: @unchecked Sendable {
     private(set) var operation: Task<Void, Never>?
 
     init(speaker: LylaPlayback, allowSend: Bool, focus: @escaping () -> Target?,
-         transcribe: @escaping @MainActor ([Float]) async throws -> String?, canRead: @escaping () -> Bool,
+         transcribe: @escaping @MainActor ([Float]) async throws -> Transcriber.Transcript?, canRead: @escaping () -> Bool,
          notify: @escaping (String) -> Void, clock: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }) {
         self.speaker = speaker
         self.focus = focus
@@ -192,7 +192,8 @@ final class LylaCoordinator<Target: LylaTarget>: @unchecked Sendable {
         let playback = reading
         operation = Task { @MainActor [weak self, transcribe] in
             guard !Task.isCancelled else { return }
-            let transcript = try? await transcribe(pcm)
+            let decoded = try? await transcribe(pcm)
+            let transcript = decoded?.text
             guard let self, ticket == self.epoch, !Task.isCancelled else { return }
             defer { if ticket == self.epoch { self.operation = nil } }
             guard self.clock() - captured < 4, target == self.focus(), playback == self.speaker.playbackID else {
@@ -217,22 +218,36 @@ final class LylaCoordinator<Target: LylaTarget>: @unchecked Sendable {
                     }
                     let (match, retryAudio, retryID) = await Task.detached(priority: .userInitiated) {
                         let match = LylaMatcher.match(transcript, rules: LylaTrigger.rules(commands))
-                        let retryID = match == nil ? LylaForeground.heliumRetry(transcript, commands: commands, count: pcm.count) : nil
+                        let retryID = match == nil ? LylaForeground.heliumCandidate(transcript, commands: commands) : nil
                         let retry = match == nil && LylaForeground.canRetry(transcript) && commands.contains {
                             guard let trigger = $0.lyla, !appOnly || trigger.action == .app else { return false }
                             return LylaForeground.accepts(trigger, transcript: trigger.phrase)
                         }
-                        let audio = retryID != nil ? Array(repeating: Float(0), count: 640) + pcm :
+                        let audio = retryID != nil && pcm.count <= 6 * TwoStageSpeechGate.chunkSamples
+                            ? Array(repeating: Float(0), count: 640) + pcm :
                             (retry ? LylaForeground.enhance(pcm) : nil)
                         return (match, audio, retryID)
                     }.value
                     guard current() else { return }
                     var result = match
                     var heard = transcript
+                    var onset = decoded?.singleWordStart
                     if let retryAudio {
                         guard let retry = try? await transcribe(retryAudio), current() else { return }
-                        heard = retry
-                        result = LylaMatcher.match(retry, rules: LylaTrigger.rules(commands))
+                        heard = retry.text
+                        // Enhanced audio preserves timing. A padded retry does not.
+                        onset = retryAudio.count == pcm.count ? retry.singleWordStart : nil
+                        result = LylaMatcher.match(heard, rules: LylaTrigger.rules(commands))
+                        // A noisy take may get the same isolated mishearing twice.
+                        // Shift the full enhanced take by half a TDT frame, once.
+                        if result == nil, let id = retryID, retryAudio.count == pcm.count,
+                           LylaForeground.heliumCandidate(heard, commands: commands) == id {
+                            let shifted = Array(repeating: Float(0), count: 640) + retryAudio
+                            guard let last = try? await transcribe(shifted), current() else { return }
+                            heard = last.text
+                            onset = last.singleWordStart.map { $0 - 0.04 }
+                            result = LylaMatcher.match(heard, rules: LylaTrigger.rules(commands))
+                        }
                     }
                     if let result, let selected = commands.first(where: { $0.id == result.id }),
                        let trigger = selected.lyla,
@@ -249,7 +264,7 @@ final class LylaCoordinator<Target: LylaTarget>: @unchecked Sendable {
                             let verification: LylaSpeakerResult
                             if trigger.isSingleWordLauncher, result.score == 1,
                                LylaMatcher.normalizedPhrase(heard) == LylaMatcher.normalizedPhrase(trigger.phrase) {
-                                verification = await self.verifyLauncher(required, pcm, speechRange)
+                                verification = await self.verifyLauncher(required, pcm, speechRange, onset)
                             } else {
                                 verification = await self.verifySpeaker(required, Array(pcm[speechRange]))
                             }

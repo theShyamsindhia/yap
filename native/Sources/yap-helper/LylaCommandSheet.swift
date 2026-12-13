@@ -131,6 +131,10 @@ struct LylaCommandSheet: View {
         if !store.config.ambientEnabled || !store.config.lylaEnabled {
             return "To use commands, enable Ambient recording and “Listen for voice commands” in Settings."
         }
+        if !store.ambientSnapshot.isActivelyListening { return "Voice commands are paused while Ambient is off or paused." }
+        if !store.activeAmbientMutedPeers.isEmpty { return "A nearby privacy mute is active." }
+        if !store.state.modelReady { return "Waiting for the local speech model." }
+        if !store.state.accessibility { return "Allow Accessibility for Yap in System Settings." }
         return nil
     }
 
@@ -209,6 +213,10 @@ struct LylaCommandSheet: View {
             if let guidance {
                 Label(guidance, systemImage: invalid ? "exclamationmark.triangle" : "pause.circle")
                     .foregroundStyle(invalid ? Color.red : Color.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else if let last = store.lylaDiagnostics?.last {
+                Label("Last check · " + last.rawValue, systemImage: "waveform")
+                    .font(.callout).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
             if !hooks.isEmpty {

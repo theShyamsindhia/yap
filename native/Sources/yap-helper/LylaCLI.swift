@@ -2,6 +2,7 @@ import Foundation
 
 enum LylaCLI {
     static let usage = """
+    yap lyla status    (local listener and recent outcomes, no transcripts)
     yap lyla list
     yap lyla add --id ID --phrase "open calendar" --app Calendar [--match exact|semantic] [--threshold 0.90] [--require-wake] [--replace]
         Choose one fixed action: --app NAME, --shortcut NAME, --url HTTPS_URL, --narrate-screen, --speak "text" or --cmd "shell command".
@@ -21,6 +22,15 @@ enum LylaCLI {
         let sub = args.first ?? "list"
         let rest = Array(args.dropFirst())
         let badUsage = HookStoreError(message: usage)
+        if sub == "status" {
+            guard rest.isEmpty else { throw badUsage }
+            guard let reply = MeetingIPC.send(.init(command: "lyla-status")), reply.ok,
+                  let data = reply.message?.data(using: .utf8),
+                  let status = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                throw HookStoreError(message: "LYLA status unavailable. Start or update Yap.")
+            }
+            return status
+        }
         let current = store.load()
         guard !current.failedClosed, current.invalidEntryCount == 0 else {
             throw HookStoreError(message: current.error ?? "Fix invalid LYLA commands before continuing.")

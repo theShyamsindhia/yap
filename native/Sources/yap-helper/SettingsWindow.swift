@@ -750,6 +750,7 @@ final class AppStore: ObservableObject {
 
     // Event hooks (Settings → Agents).
     @Published var lylaCommands = HookEngineSnapshot()
+    @Published var lylaDiagnostics: LylaDiagnostics?
     var reloadLylaCommands: (() -> Void)?
     @Published var hooksSnapshot = HookEngineSnapshot()
     @Published var hookTestResults: [String: HookRunRecord] = [:]

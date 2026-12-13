@@ -186,6 +186,7 @@ Propose fixed actions when the user asks for voice automation. The user approves
 yap lyla add --id calendar --phrase "open Calendar" --app Calendar --match semantic --threshold 0.94
 yap lyla test "launch Calendar"
 yap lyla list
+yap lyla status
 yap lyla disable calendar
 ```
 

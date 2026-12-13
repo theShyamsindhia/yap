@@ -4217,6 +4217,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         assistant.runCommand = { [weak self] hook, commands, permit in
             self?.lylaEngine.emitLyla(hook, matching: commands, permit: permit)
         }
+        assistant.authorizeNarration = { [weak self] hook, commands, permit, step in
+            await self?.lylaEngine.authorizeLylaNarration(hook, matching: commands, permit: permit, step: step) ?? false
+        }
         lylaAssistant = assistant
         ambientController.setAssistantCallbacks(mic: { [weak assistant] samples, speech, blocked, suppressed, captured in
             DispatchQueue.main.async {

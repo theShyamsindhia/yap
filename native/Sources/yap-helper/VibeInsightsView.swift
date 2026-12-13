@@ -112,6 +112,7 @@ struct VibeInsightsView: View {
                 if let spID = selectedSpeakerID, let profile = report.speakerProfile(for: spID) {
                     SpeakerVibeDetailView(
                         profile: profile,
+                        trends: report.trends,
                         persona: speakerPersonas[spID],
                         isRegenerating: regeneratingSpeaker,
                         copiedCard: copiedSpeakerCard,
@@ -424,6 +425,7 @@ struct VibeInsightsView: View {
         VStack(spacing: 14) {
             HStack(spacing: 4) {
                 Spacer()
+                VibeTrendsButton(trends: report.trends)
                 VibeLayoutSwitcherButton(actions: actions)
                 VibeInfoTrigger(report: report, actions: actions)
             }
@@ -856,6 +858,7 @@ private struct VibeActionLinkStrip: View {
                     )
                 }
 
+                VibeTrendsButton(trends: report.trends, labeled: true)
                 VibeLayoutSwitcherButton(actions: actions)
 
                 if report.totalYourSamples > 0 {
@@ -1595,6 +1598,7 @@ private struct PortraitFieldVibeLayout: View {
                                 }
                                 .buttonStyle(.plain)
                             }
+                            VibeTrendsButton(trends: report.trends)
                             VibeLayoutSwitcherButton(actions: actions)
                             VibeInfoTrigger(report: report, actions: actions)
                         }
@@ -1969,6 +1973,7 @@ private struct InstrumentVibeLayout: View {
                         }
                         hardwareKey(actions.copiedCard ? "Copied" : "Share", action: actions.onShare)
                         VibeRegenerateButton(actions: actions)
+                        VibeTrendsButton(trends: report.trends)
                         VibeLayoutSwitcherButton(actions: actions)
                         VibeInfoTrigger(report: report, actions: actions)
                     }
@@ -2449,6 +2454,7 @@ private struct JournalVibeLayout: View {
                     VStack(spacing: 10) {
                         Rectangle().fill(VibePalette.hairline(scheme)).frame(height: 0.5)
                         HStack {
+                            VibeTrendsButton(trends: report.trends)
                             VibeLayoutSwitcherButton(actions: actions)
                             VibeInfoTrigger(report: report, actions: actions)
                             Text("100% local")
@@ -2532,6 +2538,7 @@ private struct PosterVibeLayout: View {
                                 .font(.system(size: 15, weight: .semibold))
                                 .foregroundStyle(VibePalette.ink(scheme))
                             Spacer()
+                            VibeTrendsButton(trends: report.trends)
                             VibeLayoutSwitcherButton(actions: actions)
                             VibeInfoTrigger(report: report, actions: actions)
                         }
@@ -2788,6 +2795,7 @@ private struct OrbitVibeLayout: View {
                                     .font(.system(size: 11, weight: .medium))
                                     .foregroundStyle(VibePalette.ink(scheme, opacity: 0.42))
                                 Spacer()
+                                VibeTrendsButton(trends: report.trends)
                                 VibeLayoutSwitcherButton(actions: actions)
                                 VibeInfoTrigger(report: report, actions: actions)
                             }
@@ -3096,6 +3104,7 @@ private struct SpotlightVibeLayout: View {
                         .buttonStyle(MatteButtonStyle())
                     }
 
+                    VibeTrendsButton(trends: report.trends)
                     VibeLayoutSwitcherButton(actions: actions)
                     VibeInfoTrigger(report: report, actions: actions)
                 }
@@ -3245,6 +3254,7 @@ private struct SpotlightVibeLayout: View {
 /// Computed exclusively from their meeting turns (no dictation-bias adjustment).
 private struct SpeakerVibeDetailView: View {
     let profile: VibeAnalytics.SpeakerProfile
+    let trends: VibeAnalytics.Trends
     let persona: VibePersona?
     let isRegenerating: Bool
     let copiedCard: Bool
@@ -3293,6 +3303,7 @@ private struct SpeakerVibeDetailView: View {
 
                     Spacer(minLength: 8)
 
+                    VibeTrendsButton(trends: trends, person: profile.id, labeled: true)
                     Button(action: onShare) {
                         Text(preparingCard ? "Preparing…" : (copiedCard ? "Copied image" : "Share"))
                             .font(.system(size: 11.5, weight: .medium))

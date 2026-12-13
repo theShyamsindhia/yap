@@ -33,14 +33,13 @@ struct LylaSettingsSection: View {
             }
             if store.config.lylaEnabled {
                 if #available(macOS 15, *) {
-                    if store.config.screenContext {
-                        LylaReadingRow()
-                    } else {
+                    LylaReadingRow(screenContext: store.config.screenContext)
+                    if !store.config.screenContext {
                         Text("To read the focused window, enable “Use what’s on screen” in Dictation.")
                             .foregroundStyle(.secondary)
                     }
                 } else {
-                    Text("Reading the screen aloud requires macOS 15 or later.").foregroundStyle(.secondary)
+                    Text("Reading aloud requires macOS 15 or later.").foregroundStyle(.secondary)
                 }
                 Toggle(isOn: Binding(get: { store.config.lylaAllowSend }, set: { enabled in
                     store.updateConfig { $0.lylaAllowSend = enabled }
@@ -60,6 +59,7 @@ struct LylaSettingsSection: View {
 
 @available(macOS 15, *)
 private struct LylaReadingRow: View {
+    let screenContext: Bool
     @State private var downloading = false
     @State private var ready: Bool?
     @State private var failed = false
@@ -82,8 +82,14 @@ private struct LylaReadingRow: View {
                 }
             }
         } label: {
-            Text("Read the screen aloud")
-            Text(ready == false ? "Install the local Phonon voice to read text aloud." : "Say “Hey Lyla, what’s going on?” to hear the latest reply or visible text. Say “Hey Lyla, stop” to interrupt.")
+            Text("Read aloud")
+            if ready == false {
+                Text("Install the local Phonon voice for narration commands.")
+            } else {
+                Text(screenContext
+                     ? "Use a custom phrase or say “Hey Lyla, what’s going on?” to hear the focused window. Say “Hey Lyla, stop” to interrupt."
+                     : "Use a custom phrase to read saved text aloud. Say “Hey Lyla, stop” to interrupt.")
+            }
         }
         .task {
             ready = await Task.detached(priority: .utility) {

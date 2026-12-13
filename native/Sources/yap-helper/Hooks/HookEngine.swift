@@ -188,26 +188,57 @@ final class HookEngine: @unchecked Sendable {
         hooksEnabledSetting && load.document.enabled && !load.failedClosed
     }
 
+    private func admitLylaLocked(_ expected: EventHook, matching commands: [EventHook],
+                                 permit: LylaRunPermit, start: TimeInterval) -> Bool {
+        guard isGloballyEnabled, expected.lyla != nil, commands.contains(expected),
+              running.count < Self.maxConcurrent, !running.contains(expected.id) else { return false }
+        // Re-read under the same policy as startup, even inside watcher debounce.
+        let fresh = store.load()
+        return !fresh.failedClosed && fresh.invalidEntryCount == 0 && fresh.document.enabled &&
+            fresh.document == load.document &&
+            HookEngineSnapshot(document: fresh.document, approvals: approvals).activeLylaCommands == commands &&
+            store.approvalStatus(for: expected).isApproved && !LylaTrigger.rules([expected]).isEmpty &&
+            ProcessInfo.processInfo.systemUptime - start < 1 && permit.consume()
+    }
+
+    /// Check before accessing the window and again before speaking. Only playback
+    /// spends the cooldown. Neither the text nor the window enters a shell job.
+    func authorizeLylaNarration(_ expected: EventHook, matching commands: [EventHook],
+                                 permit: LylaRunPermit, step: LylaNarrationStep) async -> Bool {
+        let start = ProcessInfo.processInfo.systemUptime
+        return await withCheckedContinuation { result in
+            stateQueue.async {
+                guard expected.lyla?.action.isNarration == true,
+                      self.admitLylaLocked(expected, matching: commands, permit: permit, start: start),
+                      self.checkCooldownLocked(expected, coalesceKey: nil, commit: step == .play) else {
+                    result.resume(returning: false)
+                    return
+                }
+                result.resume(returning: step == .scan || !self.tripRateLimitIfNeededLocked(expected))
+            }
+        }
+    }
+
     /// Only the one sealed command selected for this utterance can run. Never
     /// queue a voice action behind another job, or deliver it to dictation hooks.
     func emitLyla(_ expected: EventHook, matching commands: [EventHook], permit: LylaRunPermit) {
         let start = ProcessInfo.processInfo.systemUptime
         stateQueue.async {
-            guard self.isGloballyEnabled, expected.lyla != nil, commands.contains(expected),
-                  self.running.count < Self.maxConcurrent,
-                  !self.running.contains(expected.id) else { return }
-            // Re-read under the same policy as startup, even inside watcher debounce.
-            let fresh = self.store.load()
-            guard !fresh.failedClosed, fresh.invalidEntryCount == 0, fresh.document.enabled,
-                  fresh.document == self.load.document,
-                  HookEngineSnapshot(document: fresh.document, approvals: self.approvals).activeLylaCommands == commands,
-                  self.store.approvalStatus(for: expected).isApproved,
-                  !LylaTrigger.rules([expected]).isEmpty,
-                  ProcessInfo.processInfo.systemUptime - start < 1, permit.consume() else { return }
+            guard expected.lyla?.action.isNarration == false,
+                  self.admitLylaLocked(expected, matching: commands, permit: permit, start: start) else { return }
             self.dispatchLocked(HookEvent(type: .voiceCommand, data: [
                 "ruleId": .string(expected.id), "source": .string("lyla")
             ]), lyla: expected)
         }
+    }
+
+    private func checkCooldownLocked(_ hook: EventHook, coalesceKey: String?, commit: Bool) -> Bool {
+        guard let cooldown = hook.cooldownSeconds, cooldown > 0 else { return true }
+        let key = hook.id + "\u{1F}" + (coalesceKey ?? "")
+        let now = clock()
+        if let last = lastAccepted[key], now.timeIntervalSince(last) < cooldown { return false }
+        if commit { lastAccepted[key] = now }
+        return true
     }
 
     private func dispatchLocked(_ event: HookEvent, lyla: EventHook? = nil) {
@@ -228,12 +259,7 @@ final class HookEngine: @unchecked Sendable {
                 recordSkipLocked(hook: hook, event: event, status: .skippedDepth)
                 continue
             }
-            if let cooldown = hook.cooldownSeconds, cooldown > 0 {
-                let key = hook.id + "\u{1F}" + (event.coalesceKey ?? "")
-                let now = clock()
-                if let last = lastAccepted[key], now.timeIntervalSince(last) < cooldown { continue }
-                lastAccepted[key] = now
-            }
+            guard checkCooldownLocked(hook, coalesceKey: event.coalesceKey, commit: true) else { continue }
             var queue = queues[hook.id] ?? []
             if let key = event.coalesceKey, let idx = queue.firstIndex(where: { $0.event.coalesceKey == key }) {
                 // Still waiting: the newer occurrence replaces it instead of piling up behind it.

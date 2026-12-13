@@ -772,3 +772,64 @@ final class VibeAnalyticsTests: XCTestCase {
         XCTAssertNil(MeetingEmotionTagger.audioWindow(for: earlySeg, mic: tailAudio, sys: [], audioStartOffset: 100))
     }
 }
+
+extension VibeAnalyticsTests {
+    func testSpeakingTrendsUseDatedSourcesAndWeightedTotalsBeyondTwoWeeks() throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try XCTUnwrap(TimeZone(identifier: "Asia/Kolkata"))
+        let stamp = "2026-10-31T21:00:00Z"
+        let now = try XCTUnwrap(ISO8601DateFormatter().date(from: "2026-12-13T04:00:00Z"))
+        let dictation = HistoryEntry(at: stamp, text: "One two three", raw: nil, audioSeconds: 1,
+                                     transcribeMs: 42, delivery: "pasted", emotion: "happy", emotionScore: 0.9)
+        let excluded = HistoryEntry(at: stamp, text: "Another voice here", raw: nil, audioSeconds: 2,
+                                    transcribeMs: 42, delivery: "pasted", isYou: false)
+        var doc = MeetingTranscriptDocument(
+            id: "one", title: "Test", createdAt: stamp, status: .completed, captureMode: .dualChannel,
+            languageMode: .auto,
+            speakers: [MeetingSpeaker(id: "YOU", displayName: "You", isYou: true),
+                       MeetingSpeaker(id: "A", displayName: "Alex"),
+                       MeetingSpeaker(id: "B", displayName: "Other")],
+            segments: [
+                MeetingSegment(speakerId: "YOU", speakerLabel: "You", start: 0, end: 15, text: "One two three", channel: .mic),
+                MeetingSegment(speakerId: "A", speakerLabel: "Alex", start: 15, end: 20,
+                               text: "Are we there yet?", channel: .system, emotion: "neutral", emotionScore: 0.95),
+                MeetingSegment(speakerId: "B", speakerLabel: "Other", start: 20, end: 30, text: "Do not retain", channel: .system)
+            ])
+        doc.segments[2].isPeerMutedRedaction = true
+        var later = doc
+        later.id = "two"
+        later.createdAt = "2026-11-05T05:30:00Z"
+        later.segments[0].end = 40
+        later.segments[1].start = 40
+        later.segments[1].end = 80
+        later.segments[1].emotion = "angry"
+        var provisional = later.segments[1]
+        provisional.isProvisional = true
+        later.segments.append(provisional)
+        let report = VibeAnalytics.buildReport(history: [dictation, excluded], meetings: [later, doc], now: now, calendar: calendar)
+        XCTAssertTrue(report.timeline.allSatisfy { $0.total == 0 })
+        let t = report.trends
+        let days = t.grouped(.conversations("alex"), by: .day, calendar: calendar)
+        XCTAssertEqual(days.count, 2)
+        XCTAssertEqual(days.map { calendar.component(.day, from: $0.date) }, [5, 1])
+        XCTAssertEqual(days.map { $0.sample.value(.airtime) }, [50, 25])
+        XCTAssertEqual(days.map { $0.sample.value(.chill) }, [0, 100])
+        XCTAssertEqual(days.map { $0.sample.value(.pace) }, [40, 48])
+        let months = t.grouped(.conversations("alex"), by: .month, calendar: calendar)
+        XCTAssertEqual(months.count, 1)
+        let total = try XCTUnwrap(months.first?.sample)
+        XCTAssertEqual(total.turns, 2)
+        XCTAssertEqual(total.calls, 2)
+        XCTAssertEqual(total.value(.airtime), 45)
+        XCTAssertEqual(total.equalShare, 50)
+        XCTAssertEqual(total.value(.pace), 41)
+        XCTAssertNil(total.value(.questions))
+        XCTAssertNil(total.value(.length))
+        XCTAssertEqual(t.grouped(.conversations("__you__"), by: .month, calendar: calendar).first?.sample.turns, 2)
+        XCTAssertEqual(t.grouped(.dictations, by: .week, calendar: calendar).first?.sample.turns, 1)
+        XCTAssertNil(t.grouped(.dictations, by: .week, calendar: calendar).first?.sample.value(.airtime))
+        XCTAssertNil(t.names["other"])
+        let removed = VibeAnalytics.buildReport(history: [], meetings: [], now: now, calendar: calendar)
+        XCTAssertTrue(removed.trends.days.isEmpty)
+    }
+}

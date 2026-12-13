@@ -104,6 +104,8 @@ struct LylaCommandSheet: View {
     static let examples = [
         Example(trigger: LylaTrigger(phrase: "Open my calendar", action: .app, value: "Calendar"),
                 symbol: "calendar", description: "Opens Calendar"),
+        Example(trigger: LylaTrigger(phrase: "What is this", action: .narrateScreen),
+                symbol: "macwindow.and.cursorarrow", description: "Reads the latest reply or visible text aloud"),
         Example(trigger: LylaTrigger(phrase: "Check the weather", action: .url, value: "https://weather.com"),
                 symbol: "cloud.sun.fill", description: "Opens weather.com in your browser"),
         Example(trigger: LylaTrigger(phrase: "Show my downloads", action: .shell, value: #"/usr/bin/open "$HOME/Downloads""#),
@@ -171,7 +173,8 @@ struct LylaCommandSheet: View {
                         .buttonStyle(MatteButtonStyle()).keyboardShortcut(.cancelAction)
                     Button("Save & Approve") { session.save(reload: store.reloadLylaCommands) }
                         .buttonStyle(MatteButtonStyle(prominent: true))
-                        .disabled(session.editor.draft.phrase.isEmpty || session.editor.draft.value.isEmpty || invalid)
+                        .disabled(session.editor.draft.phrase.isEmpty || invalid ||
+                                  (session.editor.draft.action != .narrateScreen && session.editor.draft.value.isEmpty))
                 } else {
                     Button("Done") { dismiss() }.buttonStyle(MatteButtonStyle()).keyboardShortcut(.cancelAction)
                 }
@@ -268,6 +271,8 @@ struct LylaCommandSheet: View {
         case .app: (fallback, color) = ("macwindow", .orange)
         case .url: (fallback, color) = ("globe", .blue)
         case .shortcut: (fallback, color) = ("square.stack.3d.up.fill", .purple)
+        case .narrateScreen: (fallback, color) = ("macwindow.and.cursorarrow", .indigo)
+        case .speak: (fallback, color) = ("speaker.wave.2.fill", .pink)
         case .shell: (fallback, color) = ("terminal.fill", .teal)
         }
         let symbol = Self.examples.first { $0.hasSameAction(as: trigger) }?.symbol ?? fallback
@@ -282,7 +287,7 @@ struct LylaCommandSheet: View {
         let approved = snapshot.approvals[hook.id]?.isApproved == true
         let recent = snapshot.recentRuns.first { $0.hookId == hook.id }
         let mode = trigger.mode == .exact ? "Exact" : String(format: "Semantic ≥ %.2f", trigger.threshold)
-        let action = trigger.action == .shell ? trigger.action.label : trigger.value
+        let action = trigger.action == .shell || trigger.action.isNarration ? trigger.action.label : trigger.value
         return HStack(spacing: 11) {
             actionIcon(trigger)
             VStack(alignment: .leading, spacing: 3) {
@@ -290,7 +295,7 @@ struct LylaCommandSheet: View {
                 Text(action + " · " + mode).font(.callout).foregroundStyle(.secondary).truncationMode(.middle)
                 if let reason = hook.autoDisabledReason {
                     Text(reason).foregroundStyle(.orange).font(.caption).help(reason)
-                } else if let recent, approved {
+                } else if let recent, approved, !trigger.action.isNarration {
                     Text("Last run · " + recent.status.label).font(.caption).foregroundStyle(.secondary)
                 }
             }
@@ -339,16 +344,25 @@ struct LylaCommandSheet: View {
                             guard action != trigger.action else { return }
                             draft.action.wrappedValue = action
                             draft.value.wrappedValue = ""
-                            focus = .target
+                            focus = action == .narrateScreen ? nil : .target
                         })) {
                             ForEach(LylaTrigger.Action.allCases, id: \.self) { Text($0.label).tag($0) }
                         }.labelsHidden().fixedSize()
                     }
-                    TextField("Target", text: draft.value, prompt: Text(trigger.action.placeholder), axis: .vertical)
-                        .font(trigger.action == .shell ? .body.monospaced() : .body)
-                        .lineLimit(1...).fixedSize(horizontal: false, vertical: true)
-                        .focused($focus, equals: .target)
-                        .commandField(scheme, focused: focus == .target)
+                    if trigger.action == .narrateScreen {
+                        Label(store.config.screenContext
+                              ? "Reads the latest reply or visible text in the focused window aloud."
+                              : "To read the focused window aloud, turn on “Use what’s on screen” in Dictation.",
+                              systemImage: store.config.screenContext ? "speaker.wave.2" : "exclamationmark.triangle")
+                            .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    } else {
+                        TextField(trigger.action == .speak ? "Text to read aloud" : "Target",
+                                  text: draft.value, prompt: Text(trigger.action.placeholder), axis: .vertical)
+                            .font(trigger.action == .shell ? .body.monospaced() : .body)
+                            .lineLimit(1...).fixedSize(horizontal: false, vertical: true)
+                            .focused($focus, equals: .target)
+                            .commandField(scheme, focused: focus == .target)
+                    }
                 }
                 VStack(alignment: .leading, spacing: 7) {
                     HStack {

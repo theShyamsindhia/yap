@@ -32,6 +32,8 @@ protocol LylaPlayback: AnyObject {
     func stopReading()
 }
 
+enum LylaNarrationStep: Sendable { case scan, play }
+
 typealias LylaAssistant = LylaCoordinator<LylaFocus>
 
 /// Called on the main thread. Async recognition and AX scans must revalidate their
@@ -45,6 +47,7 @@ final class LylaCoordinator<Target: LylaTarget>: @unchecked Sendable {
     private let allowSend: Bool
     var customCommands: () -> [EventHook] = { [] }
     var runCommand: (EventHook, [EventHook], LylaRunPermit) -> Void = { _, _, _ in }
+    var authorizeNarration: @MainActor (EventHook, [EventHook], LylaRunPermit, LylaNarrationStep) async -> Bool = { _, _, _, _ in false }
     private var permit: LylaRunPermit?
     private let clock: () -> TimeInterval
     private var gate = LylaUtterance()
@@ -53,6 +56,7 @@ final class LylaCoordinator<Target: LylaTarget>: @unchecked Sendable {
     private var button: Target.Button?
     private var epoch = 0
     private var reading: UInt64?
+    private var readingScreen = false
     private var listenFrom: TimeInterval = 0
     private var lastChunk: TimeInterval?
     private var monitor: Timer?
@@ -85,6 +89,7 @@ final class LylaCoordinator<Target: LylaTarget>: @unchecked Sendable {
         monitor = nil
         if let reading, reading == speaker.playbackID { speaker.stopReading() }
         reading = nil
+        readingScreen = false
         listenFrom = clock() + 1
     }
 
@@ -107,7 +112,7 @@ final class LylaCoordinator<Target: LylaTarget>: @unchecked Sendable {
 
     func revalidate() {
         guard let origin, origin == focus(), reading == speaker.playbackID,
-              reading == nil || canRead() else { reset(); return }
+              !readingScreen || canRead() else { reset(); return }
         commands.invalidate(unless: origin, now: clock())
         if !commands.pending && reading == nil && operation == nil && !gate.active {
             button = nil
@@ -193,6 +198,11 @@ final class LylaCoordinator<Target: LylaTarget>: @unchecked Sendable {
                        !appOnly || (selected.lyla?.action == .app && match.score == 1),
                        !singleWordOnly || (selected.lyla?.isSingleWordLauncher == true &&
                            LylaMatcher.normalizedPhrase(transcript) == selected.lyla.flatMap { LylaMatcher.normalizedPhrase($0.phrase) }) {
+                        if selected.lyla?.action.isNarration == true {
+                            await self.narrate(target: target, ticket: ticket, command: selected,
+                                               matching: commands, captured: captured)
+                            return
+                        }
                         self.reset()
                         let permit = LylaRunPermit()
                         self.permit = permit
@@ -240,14 +250,47 @@ final class LylaCoordinator<Target: LylaTarget>: @unchecked Sendable {
             else { reset(); return }
             if !target.press(armedButton) { notify("Couldn’t press Send") }
         case .read:
-            guard canRead() else { return }
-            let text = await target.visibleNarration()
-            guard ticket == epoch, !Task.isCancelled, canRead(), target == focus(), speaker.playbackID == nil else { return }
-            guard let text else { notify("No readable text in this window"); return }
-            speaker.readPrivately(text)
-            reading = speaker.playbackID
+            await narrate(target: target, ticket: ticket)
         case .stop, .cancelled: reset()
         case .none: break
         }
+    }
+
+    @MainActor private func narrate(target: Target, ticket: Int, command: EventHook? = nil,
+                                    matching snapshot: [EventHook] = [], captured: TimeInterval? = nil) async {
+        let screen = command == nil || command?.lyla?.action == .narrateScreen
+        func current() -> Bool {
+            ticket == epoch && !Task.isCancelled && speaker.playbackID == nil &&
+                (!screen || canRead()) && target == focus() &&
+                (command == nil || customCommands() == snapshot) &&
+                (captured.map { clock() - $0 < 4 } ?? true)
+        }
+        func authorized(_ step: LylaNarrationStep) async -> Bool {
+            guard let command else { return true }
+            let check = LylaRunPermit()
+            permit = check
+            defer { if permit === check { permit = nil } }
+            return await authorizeNarration(command, snapshot, check, step)
+        }
+
+        let text: String
+        if screen {
+            guard canRead() else {
+                if command != nil { notify("Enable “Use what’s on screen” in Dictation") }
+                return
+            }
+            guard await authorized(.scan), current() else { return }
+            let visible = await target.visibleNarration()
+            guard current() else { return }
+            guard let visible else { notify("No readable text in this window"); return }
+            text = visible
+        } else {
+            guard let trigger = command?.lyla, trigger.action == .speak else { return }
+            text = trigger.value
+        }
+        guard await authorized(.play), current() else { return }
+        speaker.readPrivately(text)
+        reading = speaker.playbackID
+        readingScreen = screen && reading != nil
     }
 }

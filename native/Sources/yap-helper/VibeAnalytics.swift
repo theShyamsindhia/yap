@@ -280,6 +280,7 @@ enum VibeAnalytics {
         var subjectVsYouDelta: Int? = nil
         /// Full unadjusted meeting-audio profiles keyed by `SpeakerVibe.id` for every named circle speaker.
         var speakerProfiles: [String: SpeakerProfile] = [:]
+        var trends = Trends()
 
         var isPersonProfile: Bool { subjectName != nil }
 
@@ -372,6 +373,7 @@ enum VibeAnalytics {
         var yourMeetings = MoodDistribution()
         var modelSet: Set<String> = []
         var dna = VoiceDNABuilder(calendar: calendar)
+        var trends = Trends()
 
         // Daily 14-day buckets (oldest -> newest)
         let dayFmt = DateFormatter()
@@ -405,10 +407,16 @@ enum VibeAnalytics {
             guard entry.isByMe else { continue }
             let dictSession = entry.date.map { "dict:\(dayFmt.string(from: $0))" } ?? "dict:unknown"
             dna.addTurn(text: entry.text, seconds: entry.audioSeconds, at: entry.date, sessionId: dictSession)
+            let day = entry.date.map { calendar.startOfDay(for: $0) }
+            if let day, !entry.text.isEmpty {
+                trends.days[.dictations, default: [:]][day, default: .init()].add(
+                    text: entry.text, count: VoiceDNABuilder.wordCount(entry.text), duration: entry.audioSeconds)
+            }
             guard let mood = entry.parsedEmotion else { continue }
             if mood == .neutral, let score = entry.emotionScore, score < minNeutralConfidence { continue }
             let weight = (mood == .neutral) ? dictationCalmWeight : 1.0
             yourDictations.add(mood, weight: weight)
+            if let day { trends.days[.dictations, default: [:]][day, default: .init()].moods.add(mood, weight: weight) }
             if let m = entry.model, !m.isEmpty { modelSet.insert(m) }
             if let d = entry.date {
                 let key = dayFmt.string(from: d)
@@ -443,6 +451,8 @@ enum VibeAnalytics {
         for doc in meetings {
             let finalSegments = doc.segments.filter { !$0.isProvisional && !$0.isPeerMuted }
             let meetingDate = iso.date(from: doc.createdAt)
+            let day = meetingDate.map { calendar.startOfDay(for: $0) }
+            var call: [String: Trends.Sample] = [:]
             let youSpeakerIDs = Set(doc.speakers.filter(\.isYou).map(\.id))
 
             func identity(_ seg: MeetingSegment) -> (key: String, name: String, isYou: Bool) {
@@ -467,6 +477,10 @@ enum VibeAnalytics {
                 if wc > 0, duration > 0 {
                     let key = isUnlabeledSpeakerName(who.name) ? "id:\(seg.speakerId)" : who.key
                     intervalsBySpeaker[key, default: []].append(seg.start..<seg.end)
+                }
+                if day != nil, wc > 0, who.isYou || !isUnlabeledSpeakerName(who.name) {
+                    trends.names[who.key] = who.name
+                    call[who.key, default: .init()].add(text: seg.text, count: wc, duration: duration)
                 }
                 paceBySpeaker[who.key, default: PaceAccumulator()].add(words: wc, seconds: duration)
                 if wc > 0 {
@@ -503,6 +517,18 @@ enum VibeAnalytics {
                     end = max(end, span.upperBound)
                 }
                 return seconds
+            }
+            if let day {
+                let total = durationBySpeaker.values.reduce(0, +)
+                for (id, var sample) in call {
+                    if durationBySpeaker.count >= 2, total >= 15, let seconds = durationBySpeaker[id] {
+                        sample.seconds = seconds
+                        sample.totalSeconds = total
+                        sample.equalSeconds = total / Double(durationBySpeaker.count)
+                        sample.calls = 1
+                    }
+                    trends.days[.conversations(id), default: [:]][day, default: .init()].merge(sample)
+                }
             }
             dna.addMeeting(durationBySpeaker: durationBySpeaker, subjectKey: "__you__")
             for spKey in namedSpeakersInMeeting {
@@ -552,6 +578,10 @@ enum VibeAnalytics {
                     callsBySpeaker[who.key] = spCalls
                 }
 
+                if let day {
+                    trends.names[who.key] = who.name
+                    trends.days[.conversations(who.key), default: [:]][day, default: .init()].moods.add(mood)
+                }
                 var entry = accum[who.key] ?? SpeakerAccum(displayName: who.name)
                 if !who.isYou, let first = who.name.first, first.isUppercase,
                    let existingFirst = entry.displayName.first, !existingFirst.isUppercase
@@ -683,7 +713,8 @@ enum VibeAnalytics {
             taggedMeetingCount: taggedMeetingCount,
             untaggedMeetingCount: untaggedMeetingCount,
             voiceDNA: voiceDNA,
-            speakerProfiles: profiles
+            speakerProfiles: profiles,
+            trends: trends
         )
     }
 

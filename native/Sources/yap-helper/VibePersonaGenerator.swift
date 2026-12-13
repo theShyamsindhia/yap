@@ -34,7 +34,8 @@ enum VibePersonaGenerator {
         let peak = dna.peakHour.map(String.init) ?? "-"
         let phrase = dna.signaturePhrases.first ?? "-"
         let chillBucket = report.yourChillScore / 5
-        return "v2|s\(sampleBucket)|w\(wpmBucket)|h\(peak)|p\(phrase)|c\(chillBucket)"
+        let airtime = dna.meetingTalkSharePercent.map { "|a\($0 / 5)|e\((dna.equalSharePercent ?? 0) / 5)" } ?? ""
+        return "v2|s\(sampleBucket)|w\(wpmBucket)|h\(peak)|p\(phrase)|c\(chillBucket)\(airtime)"
     }
 
     // MARK: Cache
@@ -168,6 +169,7 @@ enum VibePersonaGenerator {
         The title is a fresh, specific speaking-style archetype in Title Case (describe HOW they talk: \
         pace, brevity, questions, cadence, composure — NEVER meeting topics or their proper name). \
         \(voiceRule) The tagline must cite one or two of the real numbers. \
+        Describe observed speech only. Never infer mood, personality, attention or engagement from airtime. \
         Never use: Zen Operator, Ambient, AI, synergy, passionate communicator, quotes inside values, emojis, or hashtags.
         """
         return [
@@ -184,7 +186,9 @@ enum VibePersonaGenerator {
         }
         if let wpm = dna.wordsPerMinute { lines.append("Pace: \(wpm) words per minute") }
         if let n = dna.avgWordsPerTurn { lines.append("Words per turn: \(n)") }
-        if let share = dna.meetingTalkSharePercent { lines.append("Meeting talk share: \(share)%") }
+        if let share = dna.meetingTalkSharePercent, let equal = dna.equalSharePercent, dna.airtimeCallCount >= 2 {
+            lines.append("Meeting talk share: \(share)% across \(dna.airtimeCallCount) calls (equal split \(equal)%)")
+        }
         if let q = dna.questionRatePercent { lines.append("Turns that are questions: \(q)%") }
         if let window = dna.peakWindowLabel {
             lines.append(dna.peakTimeLabel.map { "Peak time: \($0) (\(window))" } ?? "Peak time: \(window)")

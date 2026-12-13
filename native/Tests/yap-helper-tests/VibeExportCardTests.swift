@@ -18,7 +18,7 @@ final class VibeExportCardTests: XCTestCase {
                        emotion: mood, emotionScore: 0.9)
     }
 
-    private func circleReport() -> VibeAnalytics.Report {
+    private func circleReport(calls: Int = 1) -> VibeAnalytics.Report {
         let history = (0..<6).map { dictation($0 == 0 ? "happy" : "neutral", $0) }
         let meeting = MeetingTranscriptDocument(
             id: "m1", title: "Sync", createdAt: iso.string(from: now), status: .completed,
@@ -40,7 +40,12 @@ final class VibeExportCardTests: XCTestCase {
                 segment("S2", "pooja", "neutral", 28, channel: .system),
             ]
         )
-        return VibeAnalytics.buildReport(history: history, meetings: [meeting], now: now)
+        let meetings = (0..<calls).map { index in
+            var doc = meeting
+            doc.id = String(index)
+            return doc
+        }
+        return VibeAnalytics.buildReport(history: history, meetings: meetings, now: now)
     }
 
     // MARK: Content
@@ -54,14 +59,14 @@ final class VibeExportCardTests: XCTestCase {
         XCTAssertEqual(VibeExportSnapshot.displayName("deVos"), "deVos")
     }
 
-    func testCircleRowsIncludeYouCapitalizeNamesAndUseCallsOrTurns() {
+    func testEarlyCircleRowsShowParticipationAndIncludeYou() {
         let rows = VibeExportSnapshot.circleRows(for: circleReport())
         XCTAssertEqual(rows.count, 4)
         XCTAssertEqual(rows.filter(\.isYou).count, 1)
         XCTAssertEqual(Set(rows.map(\.name)), ["You", "Hitesh", "MKBHD", "Pooja"])
         let you = rows.first { $0.isYou }!
         XCTAssertTrue(you.detail.hasSuffix("· 2 turns"), you.detail)
-        XCTAssertEqual(rows.first { $0.name == "Pooja" }?.detail, "100% · 1 call")
+        XCTAssertEqual(rows.first { $0.name == "Pooja" }?.detail, "25% airtime · 2 turns")
     }
 
     func testCircleRowsCapAtFiveAndAlwaysKeepYou() {
@@ -92,14 +97,15 @@ final class VibeExportCardTests: XCTestCase {
     }
 
     func testDescriptionAppendsCircleDeltaWithoutDoublePeriods() {
-        let report = circleReport()
+        XCTAssertNil(VibeExportSnapshot.circleDelta(for: circleReport()))
+        let report = circleReport(calls: 10)
         let line = VibeExportSnapshot.descriptionLine(for: report)
         XCTAssertNotNil(VibeExportSnapshot.circleDelta(for: report))
         XCTAssertTrue(line.contains(" pts calmer than your circle average.") || line.contains(" pts livelier than your circle average."), line)
         XCTAssertFalse(line.contains(".."), line)
         XCTAssertFalse(line.contains(". —"), line)
         XCTAssertLessThanOrEqual(line.components(separatedBy: "—").count - 1, 1, line)
-        XCTAssertEqual(VibeExportSnapshot.footerLine(for: report), "8 moments · 1 meeting · 6 dictations")
+        XCTAssertEqual(VibeExportSnapshot.footerLine(for: report), "26 moments · 10 meetings · 6 dictations")
         XCTAssertEqual(VibeExportSnapshot.issueLabel(for: now), "Dec 2026")
     }
 
@@ -147,10 +153,10 @@ final class VibeExportCardTests: XCTestCase {
 
     func testCircleRowsShowWPMSoCalmSpeakersNoLongerTie() {
         let rows = VibeExportSnapshot.circleRows(for: dnaReport())
-        XCTAssertEqual(rows.first { $0.name == "Mayank" }?.detail, "100% · 141 wpm")
-        XCTAssertEqual(rows.first { $0.name == "Hitesh" }?.detail, "100% · 115 wpm")
+        XCTAssertEqual(rows.first { $0.name == "Mayank" }?.detail, "38% airtime · 141 wpm")
+        XCTAssertEqual(rows.first { $0.name == "Hitesh" }?.detail, "46% airtime · 115 wpm")
         let you = rows.first { $0.isYou }
-        XCTAssertTrue(you?.detail.hasPrefix("100% · ") == true && you?.detail.hasSuffix(" wpm") == true, you?.detail ?? "")
+        XCTAssertTrue(you?.detail.hasPrefix("15% airtime · ") == true && you?.detail.hasSuffix(" wpm") == true, you?.detail ?? "")
         XCTAssertEqual(Set(rows.map(\.detail)).count, rows.count, "every circle row should stand apart")
     }
 

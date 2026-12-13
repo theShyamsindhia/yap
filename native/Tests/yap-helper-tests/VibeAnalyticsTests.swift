@@ -70,12 +70,22 @@ final class VibeAnalyticsTests: XCTestCase {
         XCTAssertEqual(report.timeline.count, 14)
         XCTAssertEqual(report.timeline.last?.total, 5)
 
-        // You are chillest (97%), Pooja is most upbeat (100%), Mayank is most intense (100% heated).
-        XCTAssertEqual(report.speakers.first?.displayName, "You")
-        XCTAssertEqual(report.chillComparison?.headline, "Chillest voice in your circle")
-        XCTAssertEqual(report.awards.first(where: { $0.id == "chillest" })?.winnerName, "You")
-        XCTAssertEqual(report.awards.first(where: { $0.id == "upbeat" })?.winnerName, "Pooja")
-        XCTAssertEqual(report.awards.first(where: { $0.id == "serious" })?.winnerName, "Mayank")
+        XCTAssertNil(report.chillComparison)
+        XCTAssertTrue(report.awards.isEmpty)
+        XCTAssertTrue(report.speakers.allSatisfy { $0.rank == nil })
+        let recurring = (0..<10).map { index in
+            var call = meeting
+            call.id = "call-\(index)"
+            return call
+        }
+        let ranked = VibeAnalytics.buildReport(history: history, meetings: recurring, now: now)
+        XCTAssertEqual(ranked.speakers.first?.displayName, "You")
+        XCTAssertEqual(ranked.chillComparison?.headline, "Chillest voice in your circle")
+        XCTAssertEqual(ranked.awards.first(where: { $0.id == "chillest" })?.winnerName, "You")
+        XCTAssertEqual(ranked.awards.first(where: { $0.id == "upbeat" })?.winnerName, "Pooja")
+        XCTAssertEqual(ranked.awards.first(where: { $0.id == "serious" })?.winnerName, "Mayank")
+        XCTAssertEqual(ranked.speakerProfile(for: "pooja")?.comparisonToYou?.delta, -28)
+        XCTAssertEqual(ranked.speakerProfile(for: "pooja")?.asReport().subjectVsYouDelta, -28)
         XCTAssertTrue(report.shareText.contains("My Yap Vibe Check"))
     }
 
@@ -243,11 +253,13 @@ final class VibeAnalyticsTests: XCTestCase {
         dna.avgWordsPerTurn = 31
         XCTAssertEqual(dna.turnStyleLabel, "Storyteller")
         dna.meetingTalkSharePercent = 22
-        XCTAssertEqual(dna.talkShareLabel, "Quiet anchor")
+        XCTAssertNil(dna.talkShareLabel)
+        dna.equalSharePercent = 40
+        XCTAssertEqual(dna.talkShareLabel, "Less airtime")
         dna.meetingTalkSharePercent = 40
-        XCTAssertEqual(dna.talkShareLabel, "Balanced")
+        XCTAssertEqual(dna.talkShareLabel, "Near equal share")
         dna.meetingTalkSharePercent = 61
-        XCTAssertEqual(dna.talkShareLabel, "Room driver")
+        XCTAssertEqual(dna.talkShareLabel, "More airtime")
     }
 
     private func dnaMeeting(id: String, you: Double, mayank: Double, hitesh: Double = 0, createdAt: String = "2026-12-09T15:00:00Z") -> MeetingTranscriptDocument {
@@ -290,6 +302,93 @@ final class VibeAnalyticsTests: XCTestCase {
         XCTAssertNotEqual(mayank?.chillScore, nil)
         XCTAssertEqual(mayank?.chillScore, hitesh?.chillScore) // both 100% calm …
         XCTAssertNotEqual(mayank?.wordsPerMinute, hitesh?.wordsPerMinute) // … but no longer tied.
+    }
+
+    func testAirtimeUsesGroupSizeAndObservedSpeechOnly() throws {
+        var group = dnaMeeting(id: "group", you: 10, mayank: 10, hitesh: 10)
+        group.speakers.append(MeetingSpeaker(id: "S2", displayName: "Speaker 2", isYou: false))
+        group.segments.append(MeetingSegment(speakerId: "S2", speakerLabel: "Speaker 2", start: 30, end: 40,
+                                             text: "An untagged turn", channel: .system))
+        // Same-speaker overlap, empty speech and redacted audio must add no airtime.
+        group.segments.append(MeetingSegment(speakerId: "S0", speakerLabel: "Mayank", start: 12, end: 18,
+                                             text: "An overlap", channel: .system))
+        group.segments.append(MeetingSegment(speakerId: "S0", speakerLabel: "Mayank", start: 40, end: 90,
+                                             text: "", channel: .system))
+        group.segments.append(MeetingSegment(speakerId: "S0", speakerLabel: "Mayank", start: 90, end: 120,
+                                             text: "Muted turn", channel: .system, isPeerMutedRedaction: true))
+        let pair = dnaMeeting(id: "pair", you: 5, mayank: 15)
+        let four = VibeAnalytics.buildReport(history: [], meetings: [group])
+        let two = VibeAnalytics.buildReport(history: [], meetings: [pair])
+        XCTAssertEqual(four.voiceDNA.meetingTalkSharePercent, 25)
+        XCTAssertEqual(four.voiceDNA.equalSharePercent, 25)
+        XCTAssertEqual(four.voiceDNA.talkShareLabel, "Near equal share")
+        XCTAssertEqual(two.voiceDNA.meetingTalkSharePercent, 25)
+        XCTAssertEqual(two.voiceDNA.talkShareLabel, "Less airtime")
+        XCTAssertEqual(four.circleChillScore, two.circleChillScore)
+        XCTAssertEqual(four.speakers.count, 3)
+        let combined = VibeAnalytics.buildReport(history: [], meetings: [pair, group])
+        XCTAssertEqual(combined.voiceDNA.equalSharePercent, 33) // (40/4 + 20/2) / 60
+        let peer = try XCTUnwrap(combined.speakerProfile(for: "mayank"))
+        XCTAssertEqual(peer.voiceDNA.meetingTalkSharePercent, 42)
+        XCTAssertEqual(peer.voiceDNA.airtimeCallCount, 2)
+        XCTAssertEqual(combined.speakers.first { $0.id == "mayank" }?.talkSharePercent, 42)
+        XCTAssertEqual(combined.speakerProfile(for: "hitesh")?.voiceDNA.equalSharePercent, 25)
+        XCTAssertEqual(combined.speakers.first { $0.id == "hitesh" }?.airtimeCallCount, 1)
+        XCTAssertEqual(combined.speakers.first { $0.isYou }?.airtimeCallCount, 2)
+    }
+
+    func testSparseSpeechCannotWinOrSkewRankEvenWithManyUntaggedTurns() throws {
+        func call(_ id: String, _ count: Int) -> MeetingTranscriptDocument {
+            var doc = dnaMeeting(id: id, you: 10, mayank: 10, hitesh: 10)
+            doc.segments = (0..<count).flatMap { i in
+                let t = Double(i * 9)
+                return [
+                    MeetingSegment(speakerId: "YOU", speakerLabel: "You", start: t, end: t + 4,
+                                   text: "A measured turn", channel: .mic, emotion: "happy"),
+                    MeetingSegment(speakerId: "S0", speakerLabel: "Mayank", start: t + 4, end: t + 5,
+                                   text: "Brief", channel: .system, emotion: "happy"),
+                    MeetingSegment(speakerId: "S1", speakerLabel: "Hitesh", start: t + 5, end: t + 9,
+                                   text: "A longer turn", channel: .system, emotion: i == 0 ? "neutral" : nil)
+                ]
+            }
+            return doc
+        }
+        let long = call("long", 80)
+        let early = VibeAnalytics.buildReport(history: [], meetings: [long, call("short", 4)])
+        XCTAssertTrue(early.speakers.allSatisfy { !$0.eligibleForRanking })
+        let ranked = VibeAnalytics.buildReport(history: [], meetings: [long, call("short", 5)])
+        XCTAssertEqual(ranked.speakers.map(\.rank), [1, 1, nil])
+        XCTAssertEqual(ranked.chillComparison?.headline, "Level with your circle’s average")
+        XCTAssertEqual(ranked.circleAverage, 72)
+        XCTAssertTrue(ranked.awards.isEmpty)
+        let quiet = try XCTUnwrap(ranked.speakers.first { $0.id == "mayank" })
+        XCTAssertEqual(quiet.talkSharePercent, 11)
+        XCTAssertEqual(quiet.chillScore, 72)
+        let sparse = try XCTUnwrap(ranked.speakerProfile(for: "hitesh"))
+        XCTAssertEqual(sparse.turnCount, 85)
+        XCTAssertEqual(sparse.moodTurnCount, 2)
+        XCTAssertEqual(sparse.chillScore, 100)
+        XCTAssertNil(sparse.comparisonToYou)
+        XCTAssertNil(sparse.asReport().subjectVsYouDelta)
+        XCTAssertTrue(VibeExportSnapshot.footerLine(for: sparse.asReport()).contains("early sample"))
+        XCTAssertEqual(VibeExportSnapshot.circleDelta(for: ranked), 0)
+    }
+
+    func testSoloDictationsDoNotQualifyForTheCircle() {
+        let takes = (0..<60).map { _ in take("A whole sentence", seconds: 2, mood: "neutral") }
+        let meetings = (0..<20).map { index in
+            var meeting = dnaMeeting(id: String(index), you: 10, mayank: 10)
+            if index > 0 { meeting.segments.removeFirst() }
+            return meeting
+        }
+        let report = VibeAnalytics.buildReport(history: takes, meetings: meetings)
+        XCTAssertEqual(report.speakers.first { $0.isYou }?.totalSamples, 1)
+        XCTAssertEqual(report.speakers.first { $0.isYou }?.wordsPerMinute, 144)
+        XCTAssertTrue(report.speakers.allSatisfy { $0.rank == nil })
+        XCTAssertNil(report.chillComparison)
+        XCTAssertNil(VibeExportSnapshot.circleDelta(for: report))
+        XCTAssertNil(report.speakerProfile(for: "mayank")?.comparisonToYou)
+        XCTAssertTrue(report.awards.isEmpty)
     }
 
     func testVoiceDNAQuestionRate() {
@@ -401,8 +500,8 @@ final class VibeAnalyticsTests: XCTestCase {
             (reflective, DNA(), "Deep Thinker"),
             (calmMood(), dna { $0.wordsPerMinute = 158; $0.avgWordsPerTurn = 14 }, "Rapid-Fire Builder"),
             (calmMood(), dna { $0.wordsPerMinute = 130; $0.questionRatePercent = 30 }, "Socratic Explorer"),
-            (calmMood(), dna { $0.wordsPerMinute = 130; $0.meetingTalkSharePercent = 55 }, "Room Anchor"),
-            (calmMood(), dna { $0.wordsPerMinute = 130; $0.meetingTalkSharePercent = 20 }, "Quiet Closer"),
+            (calmMood(), dna { $0.equalSharePercent = 40; $0.airtimeCallCount = 2; $0.meetingTalkSharePercent = 55 }, "Room Anchor"),
+            (calmMood(), dna { $0.equalSharePercent = 40; $0.airtimeCallCount = 2; $0.meetingTalkSharePercent = 20 }, "Quiet Closer"),
             (calmMood(), dna { $0.wordsPerMinute = 130; $0.avgWordsPerTurn = 34 }, "Deep Storyteller"),
             (calmMood(), dna { $0.wordsPerMinute = 130; $0.avgWordsPerTurn = 9 }, "Crisp Minimalist"),
             (calmMood(), dna { $0.wordsPerMinute = 130; $0.avgWordsPerTurn = 18; $0.peakHour = 23 }, "Night-Owl Architect"),
@@ -498,10 +597,12 @@ final class VibeAnalyticsTests: XCTestCase {
             }
         )
 
-        let report = VibeAnalytics.buildReport(history: dictations, meetings: [meeting], now: dnaNow, calendar: utc)
+        var second = meeting
+        second.id = "second"
+        let report = VibeAnalytics.buildReport(history: dictations, meetings: [meeting, second], now: dnaNow, calendar: utc)
         // Raw counts stay honest.
         XCTAssertEqual(report.yourDictations.total, 200)
-        XCTAssertEqual(report.yourMeetings.total, 10)
+        XCTAssertEqual(report.yourMeetings.total, 20)
         XCTAssertEqual(report.yourMeetings.chillScore, 50)
         // Overall chill is capped so 200 calm dictations don't push a 50% meeting voice to 98%.
         XCTAssertLessThan(report.yourChillScore, 75)
@@ -578,8 +679,8 @@ final class VibeAnalyticsTests: XCTestCase {
 
         // Calls list ordered newest first.
         XCTAssertEqual(profile.meetings.map(\.id), ["call-2", "call-1"])
-        XCTAssertEqual(profile.yourMeetingChillScore, 100)
-        XCTAssertEqual(profile.comparisonToYou?.delta, -9)
+        XCTAssertNil(profile.yourMeetingChillScore)
+        XCTAssertNil(profile.comparisonToYou)
 
         // Converts cleanly to a person-scoped Report for share cards & local LLM personas.
         let asReport = profile.asReport()
@@ -587,7 +688,7 @@ final class VibeAnalyticsTests: XCTestCase {
         XCTAssertEqual(asReport.subjectName, "Mayank")
         XCTAssertEqual(asReport.yourChillScore, 91)
         XCTAssertEqual(asReport.yourDictations.total, 0)
-        XCTAssertEqual(asReport.subjectVsYouDelta, -9)
+        XCTAssertNil(asReport.subjectVsYouDelta)
     }
 
     func testSignaturePhrasesBlockSingleMeetingTopicsAndMetaWordsWhileKeepingVerbalTics() {

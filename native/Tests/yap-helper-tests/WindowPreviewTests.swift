@@ -1878,7 +1878,25 @@ final class WindowPreviewTests: XCTestCase {
         return NSBitmapImageRep(cgImage: cg).representation(using: .png, properties: [:])
     }
 
-    private static func sampleVibesReport() -> VibeAnalytics.Report {
+    @MainActor
+    func testVibesSpotlightParticipation() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("yap-window-previews")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let report = Self.sampleVibesReport(recurring: true)
+        XCTAssertEqual(report.speakers.map(\.rank), [1, 2, 3, nil])
+        for (appearance, width) in [(NSAppearance.Name.darkAqua, 840), (.aqua, 640)] {
+            let store = Self.sampleStore()
+            store.vibeLayoutStyle = .spotlight
+            store.config.vibeAlbumArtEnabled = false
+            store.previewVibesReport = report
+            store.selectedTab = .vibes
+            let bitmap = try render(store, size: CGSize(width: width, height: 610), appearance: appearance)
+            try XCTUnwrap(bitmap.representation(using: .png, properties: [:]))
+                .write(to: directory.appendingPathComponent("vibes-spotlight-\(width).png"))
+        }
+    }
+
+    private static func sampleVibesReport(recurring: Bool = false) -> VibeAnalytics.Report {
         let iso = ISO8601DateFormatter()
         let now = Date()
         let history: [HistoryEntry] = (0..<24).map { i in
@@ -1923,7 +1941,13 @@ final class WindowPreviewTests: XCTestCase {
                 MeetingSegment(speakerId: "S3", speakerLabel: "Mayank", start: 170, end: 184, text: "Ship it!", channel: .system, emotion: "happy", emotionScore: 0.92),
             ]
         )
-        return VibeAnalytics.buildReport(history: history, meetings: [doc], now: now)
+        let meetings = (0..<(recurring ? 7 : 1)).map { index in
+            var call = doc
+            call.id += "-\(index)"
+            if index > 0 { call.segments.removeAll { $0.speakerId == "S3" } }
+            return call
+        }
+        return VibeAnalytics.buildReport(history: history, meetings: meetings, now: now)
     }
 }
 

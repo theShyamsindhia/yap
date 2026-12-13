@@ -1118,15 +1118,29 @@ private struct DottedLeader: View {
     }
 }
 
+private extension VibeAnalytics.SpeakerVibe {
+    var circleLabel: String { eligibleForRanking ? "\(chillScore)%" : "Early" }
+
+    var evidenceHelp: String {
+        var lines = ["\(totalSamples) tagged moments."]
+        if meetingCount > 0 { lines.append("\(meetingCount) call\(meetingCount == 1 ? "" : "s") with mood tags.") }
+        if let share = talkSharePercent, let equal = equalSharePercent {
+            lines.append("\(share)% of speaking time. An equal split across the speakers heard would be \(equal)%.")
+        }
+        if !eligibleForRanking { lines.append(VibeAnalytics.rankingRule) }
+        return lines.joined(separator: " ")
+    }
+}
+
 private func speakerMetaString(_ sp: VibeAnalytics.SpeakerVibe, short: Bool = false) -> String {
     let base = speakerCountString(sp, short: short)
-    guard let wpm = sp.wordsPerMinute else { return base }
-    return "\(wpm) wpm · \(base)"
+    return [sp.talkSharePercent.map { "\($0)% airtime" }, sp.wordsPerMinute.map { "\($0) wpm" }, base]
+        .compactMap { $0 }.joined(separator: " · ")
 }
 
 private func speakerCountString(_ sp: VibeAnalytics.SpeakerVibe, short: Bool) -> String {
     if sp.isYou {
-        if short { return "\(sp.totalSamples) moments" }
+        if short && sp.dictationCount > 0 { return "\(sp.totalSamples) moments" }
         if sp.dictationCount > 0 && sp.turnCount > 0 {
             return "\(sp.dictationCount) takes · \(sp.turnCount) turns"
         }
@@ -1312,7 +1326,7 @@ private struct AlmanacVibeLayout: View {
 
                                         Spacer(minLength: 8)
 
-                                        Text("\(sp.chillScore)%")
+                                        Text(sp.circleLabel)
                                             .font(.system(size: 12, weight: sp.isYou ? .semibold : .regular).monospacedDigit())
                                             .foregroundStyle(VibePalette.ink(scheme))
                                             .frame(width: 44, alignment: .trailing)
@@ -1687,7 +1701,7 @@ private struct PortraitFieldVibeLayout: View {
                                             Spacer()
                                             MoodStrand(distribution: sp.distribution, height: 3)
                                                 .frame(width: 84)
-                                            Text("\(sp.chillScore)%")
+                                            Text(sp.circleLabel)
                                                 .font(.system(size: 12, weight: sp.isYou ? .semibold : .regular).monospacedDigit())
                                                 .frame(width: 44, alignment: .trailing)
                                         }
@@ -1980,7 +1994,7 @@ private struct InstrumentVibeLayout: View {
                                             .foregroundStyle(VibePalette.ink(scheme))
                                             .lineLimit(1)
                                         Spacer()
-                                        Text("\(sp.chillScore)")
+                                        Text(sp.circleLabel)
                                             .font(.system(size: 9.5, weight: .medium, design: .monospaced))
                                             .foregroundStyle(sp.isYou ? Palette.accent : VibePalette.ink(scheme, opacity: 0.6))
                                     }
@@ -1998,6 +2012,7 @@ private struct InstrumentVibeLayout: View {
                                         }
                                     }
                                     .frame(height: 12)
+                                    .opacity(sp.eligibleForRanking ? 1 : 0)
                                 }
                             }
                         }
@@ -2416,10 +2431,10 @@ private struct JournalVibeLayout: View {
                                         + Text(" — ")
                                             .font(.system(size: 11.5))
                                             .foregroundStyle(VibePalette.ink(scheme, opacity: 0.35))
-                                        + Text("\(sp.chillScore)")
+                                        + Text(sp.circleLabel)
                                             .font(.system(size: 11.5).monospacedDigit())
                                             .foregroundStyle(VibePalette.ink(scheme))
-                                        + Text(", \(sp.dominantMood.label.lowercased())")
+                                        + Text(sp.talkSharePercent.map { ", \($0)% airtime" } ?? "")
                                             .font(.system(size: 11.5))
                                             .foregroundStyle(VibePalette.ink(scheme, opacity: 0.58))
                                     )
@@ -2625,7 +2640,7 @@ private struct PosterVibeLayout: View {
                                         .foregroundStyle(sp.isYou ? Palette.accent : VibePalette.ink(scheme))
                                         .lineLimit(1)
                                     Spacer()
-                                    Text("\(sp.chillScore)")
+                                    Text(sp.circleLabel)
                                         .font(.system(size: 11).monospacedDigit())
                                         .foregroundStyle(VibePalette.ink(scheme))
                                 }
@@ -2976,7 +2991,7 @@ private struct OrbitVibeLayout: View {
             }
         }
 
-        let others = Array(report.speakers.filter { !$0.isYou }.prefix(8))
+        let others = Array(report.comparisonPeers.prefix(8))
         let maxTurns = max(1, others.map(\.totalSamples).max() ?? 1)
         var moodBuckets: [MeetingEmotion: Int] = [:]
         for (idx, sp) in others.enumerated() {
@@ -3009,7 +3024,7 @@ private struct OrbitVibeLayout: View {
             let nameText = Text("\(sp.displayName) ")
                 .font(.system(size: 10.5, weight: .medium))
                 .foregroundStyle(VibePalette.ink(scheme))
-            let scoreText = Text("\(sp.chillScore)")
+            let scoreText = Text(sp.circleLabel)
                 .font(.system(size: 9, design: .monospaced))
                 .foregroundStyle(VibePalette.ink(scheme, opacity: 0.45))
             ctx.draw(nameText + scoreText, at: CGPoint(x: px + dotR + 6, y: py), anchor: .leading)
@@ -3100,7 +3115,7 @@ private struct SpotlightVibeLayout: View {
                         let award = primaryAward(for: sp, in: report.awards)
                         ClickableSpeakerRow(speaker: sp, actions: actions) {
                             HStack(spacing: 12) {
-                                Text(String(format: "%02d", idx + 1))
+                                Text(sp.rank.map { String(format: "%02d", $0) } ?? "–")
                                     .font(.system(size: 10.5, weight: .medium, design: .monospaced))
                                     .foregroundStyle(sp.isYou ? Palette.accent : VibePalette.ink(scheme, opacity: 0.38))
                                     .frame(width: 26, alignment: .leading)
@@ -3127,14 +3142,22 @@ private struct SpotlightVibeLayout: View {
                                 .frame(maxWidth: .infinity, alignment: .leading)
 
                                 MoodStrand(distribution: sp.distribution, height: 2.5)
-                                    .frame(width: 148)
+                                    .frame(minWidth: 42, idealWidth: 110, maxWidth: 148)
 
-                                Text(speakerMetaString(sp, short: true))
-                                    .font(.system(size: 10.5))
-                                    .foregroundStyle(VibePalette.ink(scheme, opacity: 0.4))
-                                    .frame(width: 78, alignment: .trailing)
+                                VStack(alignment: .trailing, spacing: 2) {
+                                    if let share = sp.talkSharePercent {
+                                        Text("\(share)% airtime · \(sp.airtimeCallCount) call\(sp.airtimeCallCount == 1 ? "" : "s")")
+                                            .foregroundStyle(VibePalette.ink(scheme, opacity: 0.72))
+                                    }
+                                    Text([sp.wordsPerMinute.map { "\($0) wpm" }, speakerCountString(sp, short: true)]
+                                        .compactMap { $0 }.joined(separator: " · "))
+                                        .foregroundStyle(VibePalette.ink(scheme, opacity: 0.5))
+                                }
+                                .font(.system(size: 10.5).monospacedDigit())
+                                .lineLimit(1)
+                                .frame(width: 134, alignment: .trailing)
 
-                                Text("\(sp.chillScore)%")
+                                Text(sp.circleLabel)
                                     .font(.system(size: 15.5, weight: sp.isYou ? .semibold : .regular).monospacedDigit())
                                     .foregroundStyle(VibePalette.ink(scheme))
                                     .frame(width: 46, alignment: .trailing)
@@ -3146,6 +3169,7 @@ private struct SpotlightVibeLayout: View {
                                     .fill(sp.isYou ? Palette.accent.opacity(scheme == .dark ? 0.065 : 0.055) : Color.clear)
                             )
                         }
+                        .help(sp.evidenceHelp)
                         .overlay(alignment: .bottom) {
                             if !sp.isYou && idx < report.speakers.count - 1 {
                                 Rectangle().fill(VibePalette.hairline(scheme)).frame(height: 0.5)
@@ -3341,7 +3365,11 @@ private struct SpeakerVibeDetailView: View {
                             Spacer(minLength: 4)
                         }
 
-                        if let comp = profile.comparisonToYou {
+                        if !profile.eligibleForRanking {
+                            Text("Early sample. " + VibeAnalytics.rankingRule)
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(VibePalette.ink(scheme, opacity: 0.65))
+                        } else if let comp = profile.comparisonToYou {
                             Text(comp.summary)
                                 .font(.system(size: 12))
                                 .foregroundStyle(VibePalette.ink(scheme, opacity: 0.68))
@@ -3395,8 +3423,11 @@ private struct SpeakerVibeDetailView: View {
                                 ledgerLine("Turn length", value: "\(words) words / turn\(style)")
                             }
                             if let share = profile.voiceDNA.meetingTalkSharePercent {
-                                let label = profile.voiceDNA.talkShareLabel.map { " · \($0)" } ?? ""
-                                ledgerLine("Airtime share", value: "\(share)% across shared calls\(label)")
+                                let calls = profile.voiceDNA.airtimeCallCount
+                                ledgerLine("Airtime", value: "\(share)% of speech across \(calls) call\(calls == 1 ? "" : "s")")
+                                if let equal = profile.voiceDNA.equalSharePercent {
+                                    ledgerLine("Equal split", value: "\(equal)% for the group sizes heard")
+                                }
                             }
                             if let q = profile.voiceDNA.questionRatePercent, q > 0 {
                                 ledgerLine("Questions", value: "\(q)% of turns")
@@ -3794,14 +3825,8 @@ struct VibeExportSnapshot: View {
             .joined(separator: " ")
     }
 
-    /// Your chill score minus the average of recurring speakers (≥ 2 samples), or nil without a circle.
-    /// Compares your meeting voice apples-to-apples once you have ≥ 2 meeting turns.
     static func circleDelta(for report: VibeAnalytics.Report) -> Int? {
-        guard report.yourOverall.total > 0 else { return nil }
-        let others = report.speakers.filter { !$0.isYou && $0.totalSamples >= 2 }
-        guard !others.isEmpty else { return nil }
-        let avg = Int((Double(others.map(\.chillScore).reduce(0, +)) / Double(others.count)).rounded())
-        return report.circleChillScore - avg
+        report.circleAverage.map { report.circleChillScore - $0 }
     }
 
     static func title(for report: VibeAnalytics.Report, persona: VibePersona? = nil) -> String {
@@ -3846,37 +3871,25 @@ struct VibeExportSnapshot: View {
         if others.isEmpty {
             return soloRows(for: report)
         }
-        // Keep the most-heard named speakers, then show them in chill rank alongside You.
+        // Prioritize established comparisons. Early samples show participation instead of a rank.
         let topOthers = others
             .sorted { a, b in
-                a.totalSamples != b.totalSamples
-                    ? a.totalSamples > b.totalSamples
-                    : a.displayName.localizedCaseInsensitiveCompare(b.displayName) == .orderedAscending
+                if a.eligibleForRanking != b.eligibleForRanking { return a.eligibleForRanking }
+                if a.meetingCount != b.meetingCount { return a.meetingCount > b.meetingCount }
+                return a.displayName.localizedCaseInsensitiveCompare(b.displayName) == .orderedAscending
             }
             .prefix(limit - 1)
         let keepIDs = Set(topOthers.map(\.id))
         let you = report.speakers.first { $0.isYou }
         let ranked = report.speakers.filter { keepIDs.contains($0.id) || $0.id == you?.id }
         return ranked.map { sp in
-            // Pace sets people apart even when everyone reads 100% calm.
-            if sp.isYou {
-                let detail: String
-                if let wpm = sp.wordsPerMinute {
-                    detail = "\(sp.chillScore)% · \(wpm) wpm"
-                } else if sp.turnCount > 0 {
-                    detail = "\(sp.chillScore)% · \(sp.turnCount) turn\(sp.turnCount == 1 ? "" : "s")"
-                } else {
-                    detail = "\(sp.chillScore)% · \(sp.dictationCount) take\(sp.dictationCount == 1 ? "" : "s")"
-                }
-                return Row(name: "You", detail: detail, isYou: true)
-            }
-            let calls = sp.meetingCount
-            return Row(
-                name: displayName(sp.displayName),
-                detail: sp.wordsPerMinute.map { "\(sp.chillScore)% · \($0) wpm" }
-                    ?? "\(sp.chillScore)% · \(calls) call\(calls == 1 ? "" : "s")",
-                isYou: false
-            )
+            var bits: [String] = []
+            if sp.eligibleForRanking { bits.append("\(sp.chillScore)% chill") }
+            if let share = sp.talkSharePercent { bits.append("\(share)% airtime") }
+            if let wpm = sp.wordsPerMinute, bits.count < 2 { bits.append("\(wpm) wpm") }
+            if bits.count < 2 { bits.append(speakerCountString(sp, short: true)) }
+            return Row(name: sp.isYou ? "You" : displayName(sp.displayName),
+                       detail: bits.joined(separator: " · "), isYou: sp.isYou)
         }
     }
 
@@ -3902,6 +3915,10 @@ struct VibeExportSnapshot: View {
     private static func personMeetingRows(for report: VibeAnalytics.Report) -> [Row] {
         let dist = report.yourMeetings
         var rows: [Row] = []
+        if let share = report.voiceDNA.meetingTalkSharePercent {
+            let context = report.voiceDNA.equalSharePercent.map { " · \($0)% equal split" } ?? ""
+            rows.append(Row(name: "Airtime", detail: "\(share)%\(context)", isYou: false))
+        }
         for mood in VibePalette.moodOrder {
             let count = dist.count(for: mood)
             guard count > 0 else { continue }
@@ -3912,10 +3929,7 @@ struct VibeExportSnapshot: View {
                 isYou: false
             ))
         }
-        if let share = report.voiceDNA.meetingTalkSharePercent {
-            rows.append(Row(name: "Airtime", detail: "\(share)% of shared calls", isYou: false))
-        }
-        return Array(rows.prefix(5))
+        return rows
     }
 
     static func footerLine(for report: VibeAnalytics.Report) -> String {
@@ -3926,7 +3940,7 @@ struct VibeExportSnapshot: View {
             return [
                 part(report.yourMeetings.total, "turn", "turns"),
                 part(report.taggedMeetingCount, "meeting", "meetings"),
-                "from meeting audio",
+                report.subjectIsEarlySample ? "early sample from meeting audio" : "from meeting audio",
             ]
             .compactMap { $0 }
             .joined(separator: " · ")

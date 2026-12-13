@@ -111,6 +111,14 @@ enum VibeAnalytics {
         }
     }
 
+    /// A display policy, not a significance test. One long call cannot establish a recurring pattern.
+    /// The cap affects eligibility only. Descriptive scores always use all valid observations.
+    static let minimumRankTurns = 20
+    static let maxRankTurnsPerCall = 15
+    static var rankingRule: String {
+        "Ranking needs \(minimumRankTurns) mood-tagged turns, counting up to \(maxRankTurnsPerCall) per call."
+    }
+
     struct SpeakerVibe: Identifiable, Equatable, Sendable {
         let id: String
         let displayName: String
@@ -119,9 +127,12 @@ enum VibeAnalytics {
         let turnCount: Int
         let dictationCount: Int
         let distribution: MoodDistribution
-        /// Speaking pace from this speaker's meeting turns (≥ 0.8 s, ≥ 3 words); for You, combined
-        /// with dictations. Nil when there isn't enough timed speech yet.
         var wordsPerMinute: Int? = nil
+        var talkSharePercent: Int?
+        var airtimeCallCount = 0
+        var equalSharePercent: Int?
+        var eligibleForRanking = false
+        var rank: Int?
 
         var totalSamples: Int { distribution.total }
         var chillScore: Int { distribution.chillScore }
@@ -156,7 +167,8 @@ enum VibeAnalytics {
         let voiceDNA: VoiceDNA
         let timeline: [DailyPoint]
         let meetings: [SpeakerCallSummary]
-        /// Your meeting-only chill score (when ≥ 2 meeting turns exist) for apples-to-apples comparison.
+        let eligibleForRanking: Bool
+        /// Only compare when both speakers have enough tagged meeting speech.
         let yourMeetingChillScore: Int?
 
         var moodTurnCount: Int { distribution.total }
@@ -173,7 +185,7 @@ enum VibeAnalytics {
             return VibeAnalytics.archetype(for: distribution, dna: voiceDNA)
         }
 
-        /// Comparison of this speaker against your meeting voice, or nil if you don't have ≥ 2 meeting turns.
+        /// Comparison of this speaker against your meeting voice.
         var comparisonToYou: (delta: Int, summary: String)? {
             guard let yours = yourMeetingChillScore else { return nil }
             let diff = chillScore - yours
@@ -202,6 +214,7 @@ enum VibeAnalytics {
                 voiceDNA: voiceDNA,
                 persona: persona,
                 subjectName: displayName,
+                subjectIsEarlySample: !eligibleForRanking,
                 subjectVsYouDelta: yourMeetingChillScore.map { chillScore - $0 }
             )
         }
@@ -242,15 +255,18 @@ enum VibeAnalytics {
         var totalYourSamples: Int { yourOverall.total }
         var yourChillScore: Int { yourOverall.chillScore }
 
-        /// Apples-to-apples chill score used when comparing you against other speakers in meetings:
-        /// uses your meeting turns once you have ≥ 2, so solo dictations never pad your circle rank.
-        var circleChillScore: Int {
-            yourMeetings.total >= 2 ? yourMeetings.chillScore : yourOverall.chillScore
+        var circleChillScore: Int { yourMeetings.chillScore }
+
+        /// One vote per eligible speaker. Never substitute solo dictations for meeting speech.
+        var comparisonPeers: [SpeakerVibe] {
+            guard speakers.contains(where: { $0.isYou && $0.eligibleForRanking }) else { return [] }
+            return speakers.filter { !$0.isYou && $0.eligibleForRanking }
         }
 
-        /// True when Your Circle compares your meeting voice directly against other meeting speakers.
-        var comparesMeetingsApplesToApples: Bool {
-            yourDictations.total > 0 && yourMeetings.total >= 2
+        var circleAverage: Int? {
+            let peers = comparisonPeers
+            guard !peers.isEmpty else { return nil }
+            return Int((Double(peers.map(\.chillScore).reduce(0, +)) / Double(peers.count)).rounded())
         }
 
         /// Your local speech fingerprint (pace, turn length, talk share, questions, peak hour, phrases).
@@ -259,6 +275,7 @@ enum VibeAnalytics {
         var persona: VibePersona? = nil
         /// Non-nil when this report represents a single circle speaker built purely from meeting audio.
         var subjectName: String? = nil
+        var subjectIsEarlySample = false
         /// For a person profile (`subjectName != nil`), their chill score minus your meeting chill score.
         var subjectVsYouDelta: Int? = nil
         /// Full unadjusted meeting-audio profiles keyed by `SpeakerVibe.id` for every named circle speaker.
@@ -291,31 +308,26 @@ enum VibeAnalytics {
             return VibeAnalytics.archetype(for: yourOverall, dna: voiceDNA)
         }
 
-        /// Comparison of your chill score against other recurring speakers you meet with.
-        /// Uses your meeting turns (when ≥ 2) so solo dictation's calm bias doesn't skew the comparison.
         var chillComparison: (headline: String, detail: String)? {
-            guard yourOverall.total > 0 else { return nil }
-            let others = speakers.filter { !$0.isYou && $0.totalSamples >= 2 }
-            guard !others.isEmpty else { return nil }
+            guard let avgOthers = circleAverage else { return nil }
+            let others = comparisonPeers
             let myChill = circleChillScore
             let calmerThan = others.filter { myChill > $0.chillScore }.count
-            let avgOthers = Int((Double(others.map(\.chillScore).reduce(0, +)) / Double(others.count)).rounded())
             let diff = myChill - avgOthers
             let headline: String
             if calmerThan == others.count {
                 headline = "Chillest voice in your circle"
             } else if calmerThan > 0 {
-                headline = "Calmer than \(calmerThan) of \(others.count) people you talk to"
+                headline = "Calmer than \(calmerThan) of \(others.count) ranked speakers"
             } else if myChill == avgOthers {
-                headline = "Right on par with your meeting crowd"
+                headline = "Level with your circle’s average"
             } else {
-                headline = "More animated than most of your calls"
+                headline = "Below your circle’s average chill score"
             }
             let deltaText = diff == 0
                 ? "same chill score as the \(avgOthers)% group average"
                 : (diff > 0 ? "+\(diff) pts calmer than the \(avgOthers)% group average" : "\(diff) pts vs. the \(avgOthers)% group average")
-            let lead = comparesMeetingsApplesToApples ? "In meetings, you're" : "You're"
-            return (headline, "\(lead) \(myChill)% chill (\(deltaText)).")
+            return (headline, "In meetings, you're \(myChill)% chill (\(deltaText)).")
         }
 
         /// Plain-text shareable summary for clipboard/social posts.
@@ -409,9 +421,11 @@ enum VibeAnalytics {
         // 2) Meetings — aggregate per canonical speaker name
         struct SpeakerAccum {
             var displayName: String
-            var isYou: Bool
-            var meetingIDs: Set<String> = []
-            var turnCount: Int = 0
+            var tagsByCall: [String: Int] = [:]
+            var eligibleForRanking: Bool {
+                let evidence = tagsByCall.values.reduce(0) { $0 + min($1, VibeAnalytics.maxRankTurnsPerCall) }
+                return evidence >= VibeAnalytics.minimumRankTurns
+            }
             var dist = MoodDistribution()
         }
 
@@ -444,14 +458,16 @@ enum VibeAnalytics {
             }
 
             // Voice DNA + per-speaker pace + spoken turn counts read every finalized turn, mood-tagged or not.
-            var durationBySpeaker: [String: Double] = [:]
+            var intervalsBySpeaker: [String: [Range<Double>]] = [:]
             var namedSpeakersInMeeting: Set<String> = []
             for seg in finalSegments {
                 let who = identity(seg)
-                let duration = max(0, seg.end - seg.start)
-                let durationKey = who.isYou ? "__you__" : (isUnlabeledSpeakerName(who.name) ? "id:\(seg.speakerId)" : who.key)
-                durationBySpeaker[durationKey, default: 0] += duration
+                let duration = (seg.end - seg.start).isFinite ? max(0, seg.end - seg.start) : 0
                 let wc = VoiceDNABuilder.wordCount(seg.text)
+                if wc > 0, duration > 0 {
+                    let key = isUnlabeledSpeakerName(who.name) ? "id:\(seg.speakerId)" : who.key
+                    intervalsBySpeaker[key, default: []].append(seg.start..<seg.end)
+                }
                 paceBySpeaker[who.key, default: PaceAccumulator()].add(words: wc, seconds: duration)
                 if wc > 0 {
                     spokenTurnsBySpeaker[who.key, default: 0] += 1
@@ -477,6 +493,16 @@ enum VibeAnalytics {
                     )
                     dnaBySpeaker[who.key] = spDNA
                 }
+            }
+            // Transcript boundaries can overlap. Count each speaker's time once, even across aliases.
+            let durationBySpeaker = intervalsBySpeaker.mapValues { spans in
+                var end = -Double.infinity
+                var seconds = 0.0
+                for span in spans.sorted(by: { $0.lowerBound < $1.lowerBound }) {
+                    seconds += max(0, span.upperBound - max(end, span.lowerBound))
+                    end = max(end, span.upperBound)
+                }
+                return seconds
             }
             dna.addMeeting(durationBySpeaker: durationBySpeaker, subjectKey: "__you__")
             for spKey in namedSpeakersInMeeting {
@@ -526,14 +552,13 @@ enum VibeAnalytics {
                     callsBySpeaker[who.key] = spCalls
                 }
 
-                var entry = accum[who.key] ?? SpeakerAccum(displayName: who.name, isYou: who.isYou)
+                var entry = accum[who.key] ?? SpeakerAccum(displayName: who.name)
                 if !who.isYou, let first = who.name.first, first.isUppercase,
                    let existingFirst = entry.displayName.first, !existingFirst.isUppercase
                 {
                     entry.displayName = who.name
                 }
-                entry.meetingIDs.insert(doc.id)
-                entry.turnCount += 1
+                entry.tagsByCall[doc.id, default: 0] += 1
                 entry.dist.add(mood)
                 accum[who.key] = entry
             }
@@ -558,41 +583,43 @@ enum VibeAnalytics {
         let voiceDNA = dna.build()
 
         var rows: [SpeakerVibe] = []
-        // Include "You" in the speaker leaderboard. When comparing against other meeting speakers
-        // and you have ≥ 2 meeting turns, compare your meeting voice apples-to-apples so solo
-        // dictations don't artificially inflate your circle rank or awards.
-        let youMeetingsAccum = accum.removeValue(forKey: "__you__")
-        let hasOtherNamedSpeakers = !accum.isEmpty
+        let you = accum.removeValue(forKey: "__you__")
+        let solo = accum.isEmpty
         if yourOverall.total > 0 {
-            let useMeetingsOnlyForCircle = hasOtherNamedSpeakers && yourMeetings.total >= 2
             rows.append(SpeakerVibe(
-                id: "__you__",
-                displayName: "You",
-                isYou: true,
-                meetingCount: youMeetingsAccum?.meetingIDs.count ?? 0,
-                turnCount: youMeetingsAccum?.turnCount ?? 0,
-                dictationCount: useMeetingsOnlyForCircle ? 0 : yourDictations.total,
-                distribution: useMeetingsOnlyForCircle ? yourMeetings : yourOverall,
-                wordsPerMinute: voiceDNA.wordsPerMinute
+                id: "__you__", displayName: "You", isYou: true,
+                meetingCount: you?.tagsByCall.count ?? 0,
+                turnCount: max(yourMeetings.total, spokenTurnsBySpeaker["__you__"] ?? 0),
+                dictationCount: solo || yourMeetings.total == 0 ? yourDictations.total : 0,
+                distribution: solo || yourMeetings.total == 0 ? yourOverall : yourMeetings,
+                wordsPerMinute: solo ? voiceDNA.wordsPerMinute : paceBySpeaker["__you__"]?.wordsPerMinute,
+                talkSharePercent: voiceDNA.meetingTalkSharePercent,
+                airtimeCallCount: voiceDNA.airtimeCallCount,
+                equalSharePercent: voiceDNA.equalSharePercent,
+                eligibleForRanking: you?.eligibleForRanking == true
             ))
         }
         var profiles: [String: SpeakerProfile] = [:]
-        let yourMeetingBaseline = yourMeetings.total >= 2 ? yourMeetings.chillScore : nil
+        let yourMeetingBaseline = you?.eligibleForRanking == true ? yourMeetings.chillScore : nil
         for (k, v) in accum where v.dist.total > 0 {
-            let totalSpoken = max(v.turnCount, spokenTurnsBySpeaker[k] ?? v.turnCount)
+            let totalSpoken = max(v.dist.total, spokenTurnsBySpeaker[k] ?? 0)
+            var spDNA = dnaBySpeaker[k] ?? VoiceDNABuilder(calendar: calendar)
+            if let pace = paceBySpeaker[k] { spDNA.mergeMeetingPace(pace) }
+            let builtDNA = spDNA.build()
             rows.append(SpeakerVibe(
                 id: k,
                 displayName: v.displayName,
                 isYou: false,
-                meetingCount: v.meetingIDs.count,
+                meetingCount: v.tagsByCall.count,
                 turnCount: totalSpoken,
                 dictationCount: 0,
                 distribution: v.dist,
-                wordsPerMinute: paceBySpeaker[k]?.wordsPerMinute
+                wordsPerMinute: builtDNA.wordsPerMinute,
+                talkSharePercent: builtDNA.meetingTalkSharePercent,
+                airtimeCallCount: builtDNA.airtimeCallCount,
+                equalSharePercent: builtDNA.equalSharePercent,
+                eligibleForRanking: v.eligibleForRanking
             ))
-
-            var spDNA = dnaBySpeaker[k] ?? VoiceDNABuilder(calendar: calendar)
-            if let pace = paceBySpeaker[k] { spDNA.mergeMeetingPace(pace) }
             let spTimeline = dayKeys.compactMap { key -> DailyPoint? in
                 guard let d = dayDates[key] else { return nil }
                 let dist = dailyBySpeaker[k]?[key] ?? MoodDistribution()
@@ -618,19 +645,25 @@ enum VibeAnalytics {
             profiles[k] = SpeakerProfile(
                 id: k,
                 displayName: v.displayName,
-                meetingCount: v.meetingIDs.count,
+                meetingCount: v.tagsByCall.count,
                 turnCount: totalSpoken,
                 distribution: v.dist,
-                voiceDNA: spDNA.build(),
+                voiceDNA: builtDNA,
                 timeline: spTimeline,
                 meetings: spCalls,
-                yourMeetingChillScore: yourMeetingBaseline
+                eligibleForRanking: v.eligibleForRanking,
+                yourMeetingChillScore: v.eligibleForRanking ? yourMeetingBaseline : nil
             )
         }
         rows.sort { a, b in
-            if a.chillScore != b.chillScore { return a.chillScore > b.chillScore }
-            if a.totalSamples != b.totalSamples { return a.totalSamples > b.totalSamples }
+            if a.eligibleForRanking != b.eligibleForRanking { return a.eligibleForRanking }
+            if a.eligibleForRanking && a.chillScore != b.chillScore { return a.chillScore > b.chillScore }
             return a.displayName.localizedCaseInsensitiveCompare(b.displayName) == .orderedAscending
+        }
+        if rows.count >= 2 && rows[1].eligibleForRanking {
+            for i in rows.indices where rows[i].eligibleForRanking {
+                rows[i].rank = i > 0 && rows[i - 1].chillScore == rows[i].chillScore ? rows[i - 1].rank : i + 1
+            }
         }
 
         let awards = computeAwards(from: rows)
@@ -655,13 +688,18 @@ enum VibeAnalytics {
     }
 
     private static func computeAwards(from rows: [SpeakerVibe]) -> [Award] {
-        let eligible = rows.filter { $0.totalSamples >= 2 }
-        guard !eligible.isEmpty else { return [] }
+        let eligible = rows.filter(\.eligibleForRanking)
+        guard eligible.count >= 2 else { return [] }
         var out: [Award] = []
 
-        if let chillest = eligible.max(by: { a, b in
-            a.chillScore == b.chillScore ? a.totalSamples < b.totalSamples : a.chillScore < b.chillScore
-        }) {
+        // A tie at the precision shown in the UI is not a win for the louder speaker.
+        func winner(_ score: (SpeakerVibe) -> Int) -> SpeakerVibe? {
+            guard let best = eligible.max(by: { score($0) < score($1) }),
+                  eligible.filter({ score($0) == score(best) }).count == 1 else { return nil }
+            return best
+        }
+
+        if let chillest = winner(\.chillScore) {
             out.append(Award(
                 id: "chillest",
                 title: "Chillest",
@@ -674,9 +712,7 @@ enum VibeAnalytics {
             ))
         }
 
-        if let upbeat = eligible.max(by: { a, b in
-            a.upbeatPercent == b.upbeatPercent ? a.totalSamples < b.totalSamples : a.upbeatPercent < b.upbeatPercent
-        }), upbeat.upbeatPercent > 0 {
+        if let upbeat = winner(\.upbeatPercent), upbeat.upbeatPercent > 0 {
             out.append(Award(
                 id: "upbeat",
                 title: "Most Upbeat",
@@ -689,26 +725,20 @@ enum VibeAnalytics {
             ))
         }
 
-        if let serious = eligible.max(by: { a, b in
-            let ia = a.distribution.intensityScore
-            let ib = b.distribution.intensityScore
-            return ia == ib ? a.chillScore > b.chillScore : ia < ib
-        }), serious.distribution.intensityScore > 0 {
+        if let serious = winner(\.distribution.intensityScore), serious.distribution.intensityScore > 0 {
             out.append(Award(
                 id: "serious",
                 title: "Most Intense",
                 symbol: "flame.fill",
                 winnerName: serious.displayName,
                 isYou: serious.isYou,
-                metricLabel: serious.heatedPercent > 0 ? "\(serious.heatedPercent)% heated" : "\(100 - serious.chillScore)% intense",
+                metricLabel: "\(serious.distribution.intensityScore)% intense",
                 subtitle: "Most serious & high-stakes delivery",
                 mood: .angry
             ))
         }
 
-        if let reflective = eligible.max(by: { a, b in
-            a.reflectivePercent == b.reflectivePercent ? a.totalSamples < b.totalSamples : a.reflectivePercent < b.reflectivePercent
-        }), reflective.reflectivePercent > 0 {
+        if let reflective = winner(\.reflectivePercent), reflective.reflectivePercent > 0 {
             out.append(Award(
                 id: "reflective",
                 title: "Most Reflective",
@@ -747,6 +777,9 @@ extension VibeAnalytics {
         var wordsPerMinute: Int?
         var avgWordsPerTurn: Int?
         var meetingTalkSharePercent: Int?
+        /// Speech-duration-weighted equal split across the speakers actually heard in each call.
+        var equalSharePercent: Int?
+        var airtimeCallCount = 0
         var questionRatePercent: Int?
         var peakHour: Int?
         /// Typical start time inside your peak hour, e.g. "7:30 AM".
@@ -773,13 +806,21 @@ extension VibeAnalytics {
             return "Storyteller"
         }
 
-        /// "Quiet anchor" (< 30%), "Balanced" (30–48%), or "Room driver" (> 48%).
-        var talkShareLabel: String? {
-            guard let p = meetingTalkSharePercent else { return nil }
-            if p < 30 { return "Quiet anchor" }
-            if p <= 48 { return "Balanced" }
-            return "Room driver"
+        /// Use a broad descriptive band around the group-size baseline. Airtime never changes mood.
+        enum Participation: String {
+            case less = "Less airtime"
+            case even = "Near equal share"
+            case more = "More airtime"
         }
+
+        var participation: Participation? {
+            guard let share = meetingTalkSharePercent, let equal = equalSharePercent, equal > 0 else { return nil }
+            if share * 4 < equal * 3 { return .less }
+            if share * 4 > equal * 5 { return .more }
+            return .even
+        }
+
+        var talkShareLabel: String? { participation?.rawValue }
 
         /// Only the metrics we actually have, e.g. `158 wpm · 14 words/turn · 38% talk share · Peak 7:30 AM · “actually”`.
         func stripItems(compact: Bool) -> [String] {
@@ -829,6 +870,8 @@ extension VibeAnalytics {
         private var questions = 0
         private var yourMeetingSeconds: Double = 0
         private var allMeetingSeconds: Double = 0
+        private var equalSeconds = 0.0
+        private var airtimeCalls = 0
         private var hourCounts: [Int: Int] = [:]
         private var minutesByHour: [Int: [Int]] = [:]
         private var corpus: [[String]] = []
@@ -880,6 +923,8 @@ extension VibeAnalytics {
             guard total >= 15 else { return }
             yourMeetingSeconds += yours
             allMeetingSeconds += total
+            equalSeconds += total / Double(spoken.count)
+            airtimeCalls += 1
         }
 
         func build() -> VoiceDNA {
@@ -890,6 +935,8 @@ extension VibeAnalytics {
                 dna.avgWordsPerTurn = Int((Double(words) / Double(turns)).rounded())
             }
             if allMeetingSeconds > 0 {
+                dna.equalSharePercent = Int((equalSeconds / allMeetingSeconds * 100).rounded())
+                dna.airtimeCallCount = airtimeCalls
                 dna.meetingTalkSharePercent = Int((yourMeetingSeconds / allMeetingSeconds * 100).rounded())
             }
             if questionEligible >= 3 {
@@ -1136,11 +1183,13 @@ extension VibeAnalytics {
         if let qRate, qRate >= 22 {
             return ("Socratic Explorer", "\(qRate)% of your turns are questions — you steer the room by asking.")
         }
-        if let share, share >= 48, chill >= 82 {
-            return ("Room Anchor", "You hold \(share)% of the airtime and keep every room steady.")
-        }
-        if let share, share < 30, chill >= 85 {
-            return ("Quiet Closer", "Just \(share)% of the airtime — then you land the point that matters.")
+        if let share, let equal = dna.equalSharePercent, dna.airtimeCallCount >= 2 {
+            if dna.participation == .more, chill >= 82 {
+                return ("Room Anchor", "You took \(share)% of speaking time across calls where an equal split was \(equal)%.")
+            }
+            if dna.participation == .less, chill >= 85 {
+                return ("Quiet Closer", "You took \(share)% of speaking time across calls where an equal split was \(equal)%.")
+            }
         }
         if let turn, turn >= 28 {
             return ("Deep Storyteller", "\(turn)-word turns that build a whole arc — you think in stories.")

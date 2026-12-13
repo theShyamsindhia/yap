@@ -267,3 +267,100 @@ final class VibeExportCardTests: XCTestCase {
         XCTAssertGreaterThan(png.count, 10_000)
     }
 }
+
+extension VibeExportCardTests {
+    func testCoverMatchesOnlyCurrentVibeAndSpeaker() throws {
+        let report = dnaReport()
+        let person = try XCTUnwrap(report.speakerProfile(for: "mayank")).asReport()
+        var manifest = VibeInsightsView.VibeCoverManifest(
+            archetypeTitle: report.displayArchetype.title, chillScore: report.yourChillScore - 7,
+            fileName: "vibe-self-v3-test.png", line: "")
+        XCTAssertTrue(manifest.matches(report))
+        manifest.chillScore -= 1
+        XCTAssertFalse(manifest.matches(report))
+        manifest.chillScore = report.yourChillScore
+        manifest.archetypeTitle = "Another persona"
+        XCTAssertFalse(manifest.matches(report))
+        manifest.archetypeTitle = person.displayArchetype.title
+        manifest.chillScore = person.yourChillScore
+        XCTAssertFalse(manifest.matches(person))
+
+        let first = VibeInsightsView.speakerCoverURL(for: person, speakerID: "one/alex")
+        XCTAssertFalse(first.path.contains("alex"))
+        XCTAssertEqual(first, VibeInsightsView.speakerCoverURL(for: person, speakerID: "one/alex"))
+        XCTAssertNotEqual(first, VibeInsightsView.speakerCoverURL(for: person, speakerID: "two"))
+        let updated = person.applying(persona: VibePersona(
+            title: "Dawn Shipwright", tagline: "An early start.", fingerprint: "f", generatedAt: "t"))
+        XCTAssertNotEqual(first, VibeInsightsView.speakerCoverURL(for: updated, speakerID: "one/alex"))
+    }
+
+    @MainActor
+    func testShareLoadsOnlyTheMatchingCachedCover() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let report = dnaReport()
+        let person = try XCTUnwrap(report.speakerProfile(for: "mayank")).asReport()
+        let version = LocalImageGenerator.landscapeCoverCacheVersion
+        let manifest = VibeInsightsView.VibeCoverManifest(
+            archetypeTitle: report.displayArchetype.title, chillScore: report.yourChillScore,
+            fileName: "vibe-self-\(version)-test.png", line: "")
+        try JSONEncoder().encode(manifest).write(to: directory.appendingPathComponent("vibe-self-\(version)-manifest.json"))
+        let speakerFile = VibeInsightsView.speakerCoverURL(for: person, speakerID: "mayank").lastPathComponent
+        for (file, width) in [(manifest.fileName, 64), (speakerFile, 32)] {
+            let rep = try XCTUnwrap(NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: width, pixelsHigh: width / 2,
+                bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB,
+                bytesPerRow: 0, bitsPerPixel: 0))
+            try XCTUnwrap(rep.representation(using: .png, properties: [:])).write(to: directory.appendingPathComponent(file))
+        }
+        func cached(_ subject: VibeAnalytics.Report, _ id: String?) -> NSImage? {
+            VibeInsightsView.cachedShareArtwork(report: subject, speakerID: id, in: directory)
+        }
+        XCTAssertEqual(cached(report, nil)?.size.width, 64)
+        XCTAssertEqual(cached(person, "mayank")?.size.width, 32)
+        XCTAssertNil(cached(person, "another"))
+        XCTAssertNil(cached(person, nil))
+        XCTAssertNil(cached(report, "mayank"))
+    }
+
+    @MainActor
+    func testArtworkSurvivesPNGAndTIFFOnBothKindsOfCard() throws {
+        _ = NSApplication.shared
+        // Match the decoded CGImage backing used by the local cover cache.
+        let space = try XCTUnwrap(CGColorSpace(name: CGColorSpace.sRGB))
+        let context = try XCTUnwrap(CGContext(data: nil, width: 768, height: 384, bitsPerComponent: 8,
+            bytesPerRow: 0, space: space, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+        context.setFillColor(red: 0, green: 1, blue: 1, alpha: 1)
+        context.fill(CGRect(x: 0, y: 0, width: 384, height: 384))
+        context.setFillColor(red: 1, green: 0, blue: 1, alpha: 1)
+        context.fill(CGRect(x: 384, y: 0, width: 384, height: 384))
+        let image = NSImage(cgImage: try XCTUnwrap(context.makeImage()), size: .zero)
+        let report = dnaReport()
+        let person = try XCTUnwrap(report.speakerProfile(for: "mayank")).asReport()
+        for subject in [report, person] {
+            let bitmap = try XCTUnwrap(VibeExportSnapshot.renderBitmap(report: subject, artwork: image, date: now))
+            XCTAssertEqual(bitmap.pixelsWide, 1520)
+            for format in [NSBitmapImageRep.FileType.png, .tiff] {
+                let data = try XCTUnwrap(bitmap.representation(using: format, properties: [:]))
+                let decoded = try XCTUnwrap(NSBitmapImageRep(data: data))
+                // colorAt returns calibrated RGB even for an sRGB bitmap. Read the stored samples directly.
+                XCTAssertEqual(decoded.bitsPerSample, 8)
+                XCTAssertEqual(decoded.samplesPerPixel, 4)
+                var left = [Int](repeating: 0, count: decoded.samplesPerPixel)
+                var right = left
+                decoded.getPixel(&left, atX: 200, y: 300)
+                decoded.getPixel(&right, atX: 650, y: 300)
+                XCTAssertEqual(left, [0, 255, 255, 255])
+                XCTAssertEqual(right, [255, 0, 255, 255])
+            }
+        }
+        if let source = ProcessInfo.processInfo.environment["YAP_VIBE_PREVIEW_ART"],
+           let artwork = NSImage(contentsOfFile: source) {
+            for (name, subject) in [("overview", report), ("speaker", person)] {
+                let card = try XCTUnwrap(VibeExportSnapshot.renderBitmap(report: subject, artwork: artwork, date: now))
+                try XCTUnwrap(card.representation(using: .png, properties: [:]))
+                    .write(to: FileManager.default.temporaryDirectory.appendingPathComponent("yap-vibe-art-\(name).png"))
+            }
+        }
+    }
+}

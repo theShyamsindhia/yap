@@ -22,6 +22,7 @@ struct VibeInsightsView: View {
     @State private var speakerPersonas: [String: VibePersona] = [:]
     @State private var regeneratingSpeaker = false
     @State private var copiedSpeakerCard = false
+    @State private var shareTask: Task<Void, Never>?
     @State private var reloadTask: Task<Void, Never>?
     /// Adaptive 3-stop palette & `768×384` (`2:1`) landscape artwork state for the full-bleed Vibes crown backdrop.
     @State private var vibeCoverPalette: CoverColorPalette? = nil
@@ -43,32 +44,34 @@ struct VibeInsightsView: View {
         _activity = State(initialValue: state)
     }
 
-    private struct VibeCoverManifest: Codable {
+    struct VibeCoverManifest: Codable, Sendable {
         var archetypeTitle: String
         var chillScore: Int
         var fileName: String
         var line: String
+
+        func matches(_ report: VibeAnalytics.Report) -> Bool {
+            !report.isPersonProfile && archetypeTitle == report.displayArchetype.title &&
+                (0...100).contains(chillScore) && abs(chillScore - report.yourChillScore) < 8
+        }
     }
 
     /// `v3` (`768×384` landscape) primary manifest; `v2` remains readable as instant fallback.
-    nonisolated private static var vibeCoverManifestURL: URL {
-        LocalImageGenerator.vibeCoversDirectory.appendingPathComponent("vibe-self-\(LocalImageGenerator.landscapeCoverCacheVersion)-manifest.json")
+    nonisolated private static func manifestURL(in directory: URL, version: String) -> URL {
+        directory.appendingPathComponent("vibe-self-\(version)-manifest.json")
     }
 
-    nonisolated private static var legacyV2VibeCoverManifestURL: URL {
-        LocalImageGenerator.vibeCoversDirectory.appendingPathComponent("vibe-self-\(LocalImageGenerator.coverCacheVersion)-manifest.json")
-    }
-
-    nonisolated private static func loadVibeCoverManifest() -> (manifest: VibeCoverManifest, isLegacyV2: Bool)? {
-        if let data = try? Data(contentsOf: vibeCoverManifestURL),
-           let decoded = try? JSONDecoder().decode(VibeCoverManifest.self, from: data)
-        {
-            return (decoded, false)
-        }
-        if let data = try? Data(contentsOf: legacyV2VibeCoverManifestURL),
-           let decoded = try? JSONDecoder().decode(VibeCoverManifest.self, from: data)
-        {
-            return (decoded, true)
+    nonisolated private static func loadVibeCoverManifest(
+        in directory: URL = LocalImageGenerator.vibeCoversDirectory
+    ) -> (manifest: VibeCoverManifest, isLegacyV2: Bool)? {
+        for version in [LocalImageGenerator.landscapeCoverCacheVersion, LocalImageGenerator.coverCacheVersion] {
+            let url = manifestURL(in: directory, version: version)
+            guard let data = try? Data(contentsOf: url),
+                  let decoded = try? JSONDecoder().decode(VibeCoverManifest.self, from: data),
+                  decoded.fileName == (decoded.fileName as NSString).lastPathComponent,
+                  decoded.fileName.hasPrefix("vibe-self-"), decoded.fileName.hasSuffix(".png")
+            else { continue }
+            return (decoded, version == LocalImageGenerator.coverCacheVersion)
         }
         return nil
     }
@@ -92,7 +95,7 @@ struct VibeInsightsView: View {
             onScanUntagged: { store.scanUntaggedMeetingsForMood(forceRescan: false) },
             onRescanAll: { store.scanUntaggedMeetingsForMood(forceRescan: true) },
             onShare: {
-                if let report { copyShareCard(report: report, persona: customPersona, isSpeaker: false) }
+                if let report { share(report: report.applying(persona: customPersona), speakerID: nil) }
             },
             isRegenerating: regenerating,
             onRegenerate: { regeneratePersona() },
@@ -112,13 +115,10 @@ struct VibeInsightsView: View {
                         persona: speakerPersonas[spID],
                         isRegenerating: regeneratingSpeaker,
                         copiedCard: copiedSpeakerCard,
+                        preparingCard: shareTask != nil,
                         onBack: { selectedSpeakerID = nil },
                         onShare: {
-                            copyShareCard(
-                                report: profile.asReport(persona: speakerPersonas[spID]),
-                                persona: speakerPersonas[spID],
-                                isSpeaker: true
-                            )
+                            share(report: profile.asReport(persona: speakerPersonas[spID]), speakerID: spID)
                         },
                         onRegenerate: { regenerateSpeakerPersona(for: profile) },
                         onOpenMeeting: { meetingID in
@@ -163,6 +163,7 @@ struct VibeInsightsView: View {
                         reloadReport(debounced: false)
                     }
                 } else {
+                    cancelShare()
                     if showInfo { showInfo = false }
                     if showLayoutPicker { showLayoutPicker = false }
                     if showVibeCoverPopover { showVibeCoverPopover = false }
@@ -188,12 +189,17 @@ struct VibeInsightsView: View {
             }
         }
         .onDisappear {
+            cancelShare()
             reloadTask?.cancel()
             reloadTask = nil
             store.vibesCoverBackdrop = nil
         }
         .onChange(of: store.config.vibeAlbumArtEnabled) { _, _ in pushVibesBackdrop() }
-        .onChange(of: selectedSpeakerID) { _, _ in pushVibesBackdrop() }
+        .onChange(of: selectedSpeakerID) { _, _ in
+            cancelShare()
+            copiedSpeakerCard = false
+            pushVibesBackdrop()
+        }
         .onChange(of: store.historyRevision) { _, _ in
             guard store.previewVibesReport == nil else { return }
             if activity.isActive { reloadReport(debounced: true) } else { activity.isDirty = true }
@@ -338,8 +344,7 @@ struct VibeInsightsView: View {
             let shouldRepaint = force
                 || !exists
                 || loaded.isLegacyV2
-                || manifest.archetypeTitle != arch.title
-                || abs(manifest.chillScore - chill) >= 8
+                || !manifest.matches(report)
             if !shouldRepaint {
                 return
             }
@@ -385,7 +390,9 @@ struct VibeInsightsView: View {
                     at: LocalImageGenerator.vibeCoversDirectory,
                     withIntermediateDirectories: true
                 )
-                try? encoded.write(to: Self.vibeCoverManifestURL, options: .atomic)
+                let url = Self.manifestURL(in: LocalImageGenerator.vibeCoversDirectory,
+                                           version: LocalImageGenerator.landscapeCoverCacheVersion)
+                try? encoded.write(to: url, options: .atomic)
             }
             await applyVibeCover(url: destURL, caption: brief.line)
         } catch {
@@ -564,8 +571,81 @@ struct VibeInsightsView: View {
     }
 
     @MainActor
-    private func copyShareCard(report: VibeAnalytics.Report, persona: VibePersona?, isSpeaker: Bool) {
-        guard let rep = VibeExportSnapshot.renderBitmap(report: report, persona: persona),
+    private func cancelShare() {
+        shareTask?.cancel()
+        shareTask = nil
+    }
+
+    @MainActor
+    private func share(report: VibeAnalytics.Report, speakerID: String?) {
+        guard shareTask == nil else { return }
+        guard store.config.vibeAlbumArtEnabled, report.totalYourSamples > 0 else {
+            copyShareCard(report: report, artwork: nil)
+            return
+        }
+        if store.previewVibesReport != nil {
+            copyShareCard(report: report, artwork: speakerID == nil ? vibeCoverImage : nil)
+            return
+        }
+        // Snapshot the report at click time. A slow render must never overwrite a later copy
+        // or complete after the user has left this profile.
+        let changeCount = NSPasteboard.general.changeCount
+        shareTask = Task { @MainActor in
+            let artwork = await Self.shareArtwork(report: report, speakerID: speakerID)
+            guard !Task.isCancelled else { return }
+            shareTask = nil
+            guard speakerID == selectedSpeakerID, NSPasteboard.general.changeCount == changeCount else { return }
+            copyShareCard(report: report, artwork: store.config.vibeAlbumArtEnabled ? artwork : nil)
+        }
+    }
+
+    nonisolated static func speakerCoverURL(for report: VibeAnalytics.Report, speakerID: String) -> URL {
+        let version = LocalImageGenerator.landscapeCoverCacheVersion
+        let speaker = Flux2PromptSanitizer.contentHash(parts: ["speaker", speakerID])
+        let hash = Flux2PromptSanitizer.contentHash(parts: [
+            version, report.displayArchetype.title, report.displayArchetype.tagline, "\(report.yourChillScore / 8)"
+        ])
+        return LocalImageGenerator.vibeCoverURL(identifier: "speaker-\(speaker)", contentHash: hash)
+    }
+
+    nonisolated static func cachedShareArtwork(
+        report: VibeAnalytics.Report, speakerID: String?, in directory: URL = LocalImageGenerator.vibeCoversDirectory
+    ) -> NSImage? {
+        let fileName: String
+        if let speakerID {
+            guard report.isPersonProfile, !speakerID.isEmpty else { return nil }
+            fileName = speakerCoverURL(for: report, speakerID: speakerID).lastPathComponent
+        } else {
+            guard let (manifest, _) = loadVibeCoverManifest(in: directory), manifest.matches(report) else { return nil }
+            fileName = manifest.fileName
+        }
+        return LocalImageGenerator.loadCachedImage(at: directory.appendingPathComponent(fileName))
+    }
+
+    /// The main profile already produces a cover, including manual regenerations. For another
+    /// speaker, only spend GPU time on an explicit share and cache the result for that vibe.
+    nonisolated private static func shareArtwork(report: VibeAnalytics.Report, speakerID: String?) async -> NSImage? {
+        if let image = await PageLoading.run({ cachedShareArtwork(report: report, speakerID: speakerID) }) {
+            return image
+        }
+        guard let speakerID, report.isPersonProfile, !speakerID.isEmpty,
+              !Task.isCancelled, await PageLoading.run({ LocalImageGenerator.isCached }) else { return nil }
+        let url = speakerCoverURL(for: report, speakerID: speakerID)
+        let input = await PageLoading.run { vibeArtInput(for: report) }
+        guard !Task.isCancelled else { return nil }
+        let brief = await CoverArtDirector.direct(input: input)
+        guard !Task.isCancelled else { return nil }
+        let result = try? await LocalImageGenerator.shared.generateCoverWithQA(
+            brief: brief, destinationURL: url,
+            seed: Flux2PromptSanitizer.stableSeed(from: ["vibe-speaker", url.lastPathComponent]),
+            width: LocalImageGenerator.landscapeCoverWidth, height: LocalImageGenerator.landscapeCoverHeight,
+            backgroundCover: true, recordHistory: false)
+        return result?.nsImage
+    }
+
+    @MainActor
+    private func copyShareCard(report: VibeAnalytics.Report, artwork: NSImage?) {
+        guard let rep = VibeExportSnapshot.renderBitmap(report: report, artwork: artwork),
               let png = rep.representation(using: .png, properties: [:]),
               let tiff = rep.tiffRepresentation
         else { return }
@@ -578,7 +658,7 @@ struct VibeInsightsView: View {
         pb.setData(png, forType: .png)
         pb.setData(tiff, forType: .tiff)
 
-        if isSpeaker {
+        if report.isPersonProfile {
             copiedSpeakerCard = true
             DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
                 copiedSpeakerCard = false
@@ -3144,6 +3224,7 @@ private struct SpeakerVibeDetailView: View {
     let persona: VibePersona?
     let isRegenerating: Bool
     let copiedCard: Bool
+    let preparingCard: Bool
     let onBack: () -> Void
     let onShare: () -> Void
     let onRegenerate: () -> Void
@@ -3189,11 +3270,12 @@ private struct SpeakerVibeDetailView: View {
                     Spacer(minLength: 8)
 
                     Button(action: onShare) {
-                        Text(copiedCard ? "Copied image" : "Share")
+                        Text(preparingCard ? "Preparing…" : (copiedCard ? "Copied image" : "Share"))
                             .font(.system(size: 11.5, weight: .medium))
                             .foregroundStyle(copiedCard ? VibePalette.mood(.happy, scheme) : VibePalette.ink(scheme, opacity: 0.68))
                     }
                     .buttonStyle(.plain)
+                    .disabled(preparingCard)
                     .help("Copy \(displayName)’s Voice Vibe card to clipboard")
 
                     Button(action: onRegenerate) {
@@ -3489,6 +3571,7 @@ struct VibeExportSnapshot: View {
     var date: Date = Date()
     /// On-device LLM persona; falls back to the deterministic Voice DNA archetype.
     var persona: VibePersona? = nil
+    var artwork: NSImage? = nil
 
     static let cardWidth: CGFloat = 760
     static let renderScale = 2
@@ -3566,17 +3649,17 @@ struct VibeExportSnapshot: View {
 
     private var leftColumn: some View {
         VStack(alignment: .leading, spacing: 0) {
-            HStack(alignment: .top, spacing: 2) {
-                Text("\(report.yourChillScore)")
-                    .font(.system(size: 82, weight: .light).monospacedDigit())
-                    .tracking(-3.5)
-                    .foregroundStyle(Self.ink)
-                Text("%")
-                    .font(.system(size: 26, weight: .medium))
-                    .foregroundStyle(Self.vermilion)
-                    .padding(.top, 14)
+            if let artwork {
+                Image(nsImage: artwork)
+                    .resizable()
+                    .interpolation(.high)
+                    .scaledToFill()
+                    .frame(width: Self.leftColumnWidth, height: Self.leftColumnWidth / 2)
+                    .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                    .padding(.bottom, 10)
+            } else {
+                score
             }
-            .fixedSize()
 
             Text(Self.title(for: report, persona: persona))
                 .font(Font.system(size: 26, weight: .regular, design: .serif).italic())
@@ -3606,6 +3689,20 @@ struct VibeExportSnapshot: View {
         }
     }
 
+    private var score: some View {
+        HStack(alignment: .top, spacing: 2) {
+            Text("\(report.yourChillScore)")
+                .font(.system(size: 82, weight: .light).monospacedDigit())
+                .tracking(-3.5)
+                .foregroundStyle(Self.ink)
+            Text("%")
+                .font(.system(size: 26, weight: .medium))
+                .foregroundStyle(Self.vermilion)
+                .padding(.top, 14)
+        }
+        .fixedSize()
+    }
+
     // MARK: Right column — circle (or solo breakdown)
 
     private var rightColumn: some View {
@@ -3616,6 +3713,9 @@ struct VibeExportSnapshot: View {
             return solo ? "Your voice" : "Your circle"
         }()
         return VStack(alignment: .leading, spacing: 0) {
+            if artwork != nil {
+                score.padding(.bottom, 10)
+            }
             Text(heading)
                 .font(.system(size: 11.5, weight: .semibold))
                 .foregroundStyle(Self.inkMuted)
@@ -3845,8 +3945,10 @@ struct VibeExportSnapshot: View {
     /// Renders the card to an @2x bitmap via an offscreen `NSHostingView` (not `ImageRenderer`,
     /// which drops some effects). Shared by the Share button and tests.
     @MainActor
-    static func renderBitmap(report: VibeAnalytics.Report, persona: VibePersona? = nil, date: Date = Date()) -> NSBitmapImageRep? {
-        let hosting = NSHostingView(rootView: VibeExportSnapshot(report: report, date: date, persona: persona))
+    static func renderBitmap(report: VibeAnalytics.Report, persona: VibePersona? = nil,
+                             artwork: NSImage? = nil, date: Date = Date()) -> NSBitmapImageRep? {
+        let hosting = NSHostingView(rootView: VibeExportSnapshot(
+            report: report, date: date, persona: persona, artwork: artwork))
         hosting.appearance = NSAppearance(named: .aqua)
         let fitting = hosting.fittingSize
         let size = NSSize(width: cardWidth, height: max(200, ceil(fitting.height)))
@@ -3879,7 +3981,8 @@ struct VibeExportSnapshot: View {
             colorSpaceName: .deviceRGB,
             bytesPerRow: 0,
             bitsPerPixel: 0
-        ) else { return nil }
+        )?.retagging(with: .sRGB) else { return nil }
+        // Render into a tagged bitmap so both clipboard formats preserve the cover colors across displays.
         rep.size = size
         hosting.cacheDisplay(in: hosting.bounds, to: rep)
         return rep

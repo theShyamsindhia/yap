@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.61 · Dec 13, 2026
+
+- LYLA now formats screen text for speech before reading it aloud. Both custom commands and “Hey Lyla, what’s going on?” handle Markdown, links, lists, units and version numbers locally. Saved messages keep their exact wording.
+- Long passages now respect the voice model’s chunk limit even when punctuation comes late.
+
 ## 0.1.60 · Dec 13, 2026
 
 - Open Trends in Vibes to compare your speech or a named speaker’s by day, week or month. Explore pace, airtime, words per turn, questions and chill using saved conversations. Your dictations appear separately.

@@ -5,6 +5,24 @@ import Foundation
 /// sanitizer on streamed SLM output so markdown, URLs, backticks, camelCase, and symbols never
 /// leak verbatim into text-to-speech.
 enum SpeechFormatter {
+    /// Accessibility trees return both rendered list markers and literal Markdown.
+    /// Normalize the screen-specific syntax before the usual local speech cleanup.
+    static func cleanScreen(_ input: String) -> String {
+        var text = input.replacingOccurrences(of: "\r\n", with: "\n")
+        text = replaceRegex(text, #"(?m)^\h*[•◦▪‣]\h*"#) { _ in "" }
+        text = replaceRegex(text, #"(?m)^\h*(?:[-*_]\h*){3,}$"#) { _ in "" }
+        // Resolve links and code first so expanding units cannot expose pieces of a URL.
+        text = clean(text)
+        text = replaceRegex(text, #"\h*→\h*"#) { _ in " to " }
+        text = replaceRegex(text, #"\b(\d+(?:\.\d+)?)\h*s\b"#) { $0[1] == "1" ? "1 second" : "\($0[1]) seconds" }
+        text = replaceRegex(text, #"\b(\d+(?:\.\d+)?)\h*%"#) { "\($0[1]) percent" }
+        text = replaceRegex(text, #"(?<!\d\.)\b(\d+)\.(\d+)\.(\d+)\b(?!\.\d)"#) { "\($0[1]) point \($0[2]) point \($0[3])" }
+        // A fragment ending in punctuation already has a pause. Avoid "?.", ":."
+        // and similar combinations when the next accessibility node starts.
+        let cleaned = replaceRegex(text, #"([?!,:;])\s*\.(?=\s|$)"#) { $0[1] }
+        return cleaned.contains(where: { $0.isLetter || $0.isNumber }) ? cleaned : ""
+    }
+
     static func clean(_ input: String) -> String {
         var s = input
 
@@ -18,7 +36,7 @@ enum SpeechFormatter {
         s = replaceRegex(s, #"\[([^\]]+)\]\([^)]+\)"#) { $0.count > 1 ? $0[1] : "" }
 
         // 3. Bare URLs -> concise spoken form.
-        s = replaceRegex(s, #"https?://(?:www\.)?([A-Za-z0-9.-]+)(/[^\s)\]]*)?"#) { m in
+        s = replaceRegex(s, #"https?://(?:www\.)?([A-Za-z0-9.-]+)([/?#][^\s)\]]*)?"#) { m in
             let host = (m.count > 1 ? m[1] : "a web page").lowercased()
             let path = m.count > 2 ? m[2] : ""
             if host.contains("github.com") {
@@ -138,9 +156,10 @@ enum SpeechFormatter {
         return words.count <= 14
     }
 
-    /// Splits a cleaned passage into TTS-safe chunks (<= 28 words each) so PocketTTS's 512-position
+    /// Splits a cleaned passage into TTS-safe chunks (26 words by default) so PocketTTS's 512-position
     /// KV window never overflows on long verbatim clipboard text.
     static func chunkForTTS(_ cleaned: String, maxWords: Int = 26) -> [String] {
+        let maxWords = max(1, maxWords)
         var remaining = cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !remaining.isEmpty else { return [] }
         var chunks: [String] = []
@@ -152,7 +171,8 @@ enum SpeechFormatter {
                 chunks.append(remaining)
                 break
             }
-            if let splitIdx = findSplitIndex(in: remaining, isFirstChunk: isFirst, maxWords: maxWords) {
+            if let splitIdx = findSplitIndex(in: remaining, isFirstChunk: isFirst, maxWords: maxWords),
+               words.count <= maxWords || splitIdx <= words[maxWords].startIndex {
                 let piece = String(remaining[..<splitIdx]).trimmingCharacters(in: .whitespacesAndNewlines)
                 remaining = String(remaining[splitIdx...]).trimmingCharacters(in: .whitespacesAndNewlines)
                 if !piece.isEmpty {

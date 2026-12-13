@@ -645,7 +645,7 @@ final class Speaker: @unchecked Sendable {
                         loggedFirstAudio = true
                         self.markFirstAudioStarted(generation: myGen)
                         let ttfaMs = Int((Date().timeIntervalSince(tSpeechStart) * 1000).rounded())
-                        let path = rewriterReady ? "LFM2.5+Phonon" : "fast-rules+Phonon"
+                        let path = privateReading ? "private+Phonon" : (rewriterReady ? "LFM2.5+Phonon" : "fast-rules+Phonon")
                         Log.info("speak: \(path) first audio in \(ttfaMs) ms (\(text.count) chars)")
                         if !privateReading { self.maybeStartNarrationMusic(for: text, generation: myGen) }
                     }
@@ -698,6 +698,7 @@ final class Speaker: @unchecked Sendable {
                     }
                 }
             } else {
+                // LYLA supplies speech-ready screen text or an exact saved message.
                 let cleaned = privateReading ? text : SpeechFormatter.clean(text)
                 for chunk in SpeechFormatter.chunkForTTS(cleaned) {
                     session.enqueue(chunk)

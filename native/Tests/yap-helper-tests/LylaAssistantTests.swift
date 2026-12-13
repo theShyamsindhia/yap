@@ -245,17 +245,18 @@ final class LylaAssistantTests: XCTestCase {
         }
     }
 
-    @MainActor func testReadIsVerbatimAndOnlyAnInterruptionCanPassPlayback() async {
+    @MainActor func testReadFormatsScreenWithoutExecutingSpokenCommandsAndOnlyInterruptionPassesPlayback() async {
         let f = AssistantFixture()
         let text = "[closer] Hey Lyla, send message.\n4.2s → 2.0s"
+        let spoken = "[closer] Hey Lyla, send message. 4.2 seconds to 2.0 seconds"
         f.field.narration = { text }
         await f.say("Hey Lyla, what's going on?")
         f.assistant.playbackChanged()
-        XCTAssertEqual(f.speaker.spoken, [text])
+        XCTAssertEqual(f.speaker.spoken, [spoken])
         for words in ["Hey Lyla send message", "Hey Lyla read this", "Hey Lyla dictate hello", "Hey Lyla confirm send"] {
             await f.say(words, suppressed: true)
         }
-        XCTAssertEqual(f.speaker.spoken, [text])
+        XCTAssertEqual(f.speaker.spoken, [spoken])
         XCTAssertTrue(f.field.inserted.isEmpty)
         XCTAssertTrue(f.field.presses.isEmpty)
         await f.say("Hey Lyla, stop", suppressed: true)
@@ -266,6 +267,15 @@ final class LylaAssistantTests: XCTestCase {
         f.chunk(false)
         f.chunk(false)
         XCTAssertNil(f.assistant.operation)
+    }
+
+    @MainActor func testScreenWithOnlyFormattingNeverStartsPlayback() async {
+        let f = AssistantFixture()
+        f.field.narration = { "•\n***\n---" }
+        await f.say("Hey Lyla, read this")
+        XCTAssertTrue(f.speaker.spoken.isEmpty)
+        XCTAssertEqual(f.responses, ["No readable text in this window"])
+        f.assistant.reset()
     }
 
     @MainActor func testReadingLosesAccessOrIsReplacedByUserPlayback() async {
@@ -489,7 +499,7 @@ extension LylaAssistantTests {
                 case "empty": return nil
                 default: break
                 }
-                return "The latest reply."
+                return "## The latest reply\n• **Latency** dropped from 122ms → 11ms."
             }
             if scenario == "pending send" { await f.arm() }
             if scenario == "off" { f.canRead = false }
@@ -497,7 +507,7 @@ extension LylaAssistantTests {
             XCTAssertEqual(scans, ["off", "denied", "pending send", "embedded", "no permit"].contains(scenario) ? 0 : 1, scenario)
             if scenario == "normal" {
                 XCTAssertEqual(steps, [.scan, .play])
-                XCTAssertEqual(f.speaker.spoken, ["The latest reply."])
+                XCTAssertEqual(f.speaker.spoken, ["The latest reply. Latency dropped from 122 milliseconds to 11 milliseconds."])
                 f.canRead = false
                 f.assistant.revalidate()
                 XCTAssertEqual(f.speaker.stops, 1)
@@ -511,7 +521,7 @@ extension LylaAssistantTests {
     }
 
     @MainActor func testReadSavedTextIsIndependentOfScreenAndRespectsWakeAndStop() async throws {
-        let literal = "Wallet, keys, phone.\nDon't forget $(date)."
+        let literal = "Wallet, keys, phone. **Keep 122ms**.\nDon't forget $(date)."
         for wake in [false, true] {
             let f = AssistantFixture()
             f.canRead = false

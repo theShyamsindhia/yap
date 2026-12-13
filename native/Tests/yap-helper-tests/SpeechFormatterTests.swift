@@ -36,6 +36,33 @@ final class SpeechFormatterTests: XCTestCase {
         XCTAssertTrue(cleaned.contains("Postgres Q L"))
     }
 
+    func testScreenCleanupPreservesContentAndStripsPresentationSyntax() {
+        let raw = """
+        ## **Yap 0.1.61**
+        • Latency: 122ms → 11ms
+        • [Release notes](https://example.com/a)
+        • 25% faster!
+        Ready?
+        Test v0.1.60 in 1s
+        """
+        XCTAssertEqual(SpeechFormatter.cleanScreen(raw),
+                       "Yap 0 point 1 point 61. Latency: 122 milliseconds to 11 milliseconds. Release notes. 25 percent faster! Ready? Test version 0 point 1 point 60 in 1 second")
+        XCTAssertEqual(SpeechFormatter.cleanScreen("Don't send it. Is 11.1 enough?"), "Don't send it. Is 11.1 enough?")
+        XCTAssertEqual(SpeechFormatter.cleanScreen("Check 192.168.3.8"), "Check 192.168.3.8")
+        XCTAssertEqual(SpeechFormatter.cleanScreen("See https://example.com?next=1%20secret"), "See a link on example")
+        XCTAssertEqual(SpeechFormatter.cleanScreen("Visit https://example.com#ignore"), "Visit a link on example")
+        XCTAssertTrue(SpeechFormatter.cleanScreen(" \n•\n---").isEmpty)
+    }
+
+    func testScreenNarrationBoundsLatePunctuationWithoutDroppingWords() {
+        let text = SpeechFormatter.cleanScreen(String(repeating: "a short phrase ", count: 60) + "at the very end. Next thought.")
+        for maxWords in [1, 14, 26] {
+            let chunks = SpeechFormatter.chunkForTTS(text, maxWords: maxWords)
+            XCTAssertTrue(chunks.allSatisfy { $0.split(whereSeparator: \.isWhitespace).count <= maxWords })
+            XCTAssertEqual(chunks.joined(separator: " "), text)
+        }
+    }
+
     func testFindSplitIndexProtectsDecimalsAndVersions() {
         let decimal = "Audio starts streaming in 11.1 milliseconds on M4 Max. "
         let split = SpeechFormatter.findSplitIndex(in: decimal, isFirstChunk: false)

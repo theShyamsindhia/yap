@@ -716,3 +716,61 @@ extension LylaAssistantTests {
         }
     }
 }
+
+extension LylaAssistantTests {
+    @MainActor func testSingleBlockSpeakerAndHeliumRetryCannotRedirect() async throws {
+        let me = LylaSpeaker(.init(name: "Sam", isSelf: true))
+        let helium = try LylaTrigger(phrase: "helium", action: .app, value: "Helium", speaker: me).hook(id: "helium")
+        let code = try LylaTrigger(phrase: "code", action: .app, value: "Editor", speaker: me).hook(id: "code")
+        let shortcut = try LylaTrigger(phrase: "start", action: .shortcut, value: "Start", speaker: me).hook(id: "start")
+        for (first, retry, expected) in [
+            ("code", "", "code"), ("helium", "", "helium"), ("Илим.", "Helium!", "helium"),
+            ("hillium", "helium", "helium"), ("hilium", "code", ""), ("ilium", "start", ""),
+            ("илим", "helium browser", ""), ("илим", "Hey Lyla, helium", ""),
+            ("William", "", ""), ("или он", "", ""), ("don't open helium", "", ""),
+            ("code review", "", ""), ("hilium", "wrong voice", ""), ("hilium", "lost focus", "")
+        ] {
+            let f = AssistantFixture()
+            f.field.appLaunchOnly = true
+            f.assistant.customCommands = { [helium, code, shortcut] }
+            var ran: [String] = []
+            f.assistant.runCommand = { hook, _, permit in
+                XCTAssertEqual(permit.voiceProof?.speaker, me)
+                ran.append(hook.id)
+            }
+            f.assistant.verifySpeaker = { _, _ in XCTFail("Unexpected generic speaker check"); return .mismatch }
+            f.assistant.verifyLauncher = { [unowned f] speaker, pcm, range in
+                XCTAssertEqual(pcm, f.recognized.first)
+                XCTAssertEqual(range, 4096..<8192)
+                if retry == "lost focus" { f.focus = nil }
+                return retry == "wrong voice" ? .mismatch : .verified(.init(speaker: speaker, revision: Date()))
+            }
+            f.recognition = { [unowned f] in
+                if f.recognized.count == 1 { return first }
+                XCTAssertFalse(retry.isEmpty)
+                XCTAssertEqual(f.recognized.last, Array(repeating: Float(0), count: 640) + f.recognized[0])
+                return ["wrong voice", "lost focus"].contains(retry) ? "helium" : retry
+            }
+            for speech in [false, true, false, false] { f.chunk(speech) }
+            await f.assistant.operation?.value
+            XCTAssertEqual(ran, expected.isEmpty ? [] : [expected], first + "/" + retry)
+            XCTAssertEqual(f.recognized.count, retry.isEmpty ? 1 : 2)
+            if first == "William" { XCTAssertEqual(f.assistant.diagnostics.last, .noMatch) }
+        }
+    }
+
+    @MainActor func testOneWordNonAppRetainsStandardVerification() async throws {
+        let me = LylaSpeaker(.init(name: "Sam", isSelf: true))
+        for action in [LylaTrigger.Action.shortcut, .shell, .speak, .narrateScreen] {
+            let hook = try LylaTrigger(phrase: "begin", action: action, value: action == .narrateScreen ? "" : "fixed",
+                                       speaker: me).hook(id: "begin")
+            let f = AssistantFixture()
+            f.assistant.customCommands = { [hook] }
+            f.assistant.verifyLauncher = { _, _, _ in XCTFail("Only app launches qualify"); return .mismatch }
+            f.assistant.verifySpeaker = { _, _ in .mismatch }
+            f.assistant.runCommand = { _, _, _ in XCTFail("Unexpected action") }
+            await f.say("begin")
+            XCTAssertEqual(f.assistant.diagnostics.last, .speakerMismatch)
+        }
+    }
+}

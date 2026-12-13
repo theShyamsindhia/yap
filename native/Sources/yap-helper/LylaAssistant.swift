@@ -52,6 +52,9 @@ final class LylaCoordinator<Target: LylaTarget>: @unchecked Sendable {
     var verifySpeaker: @MainActor (LylaSpeaker, [Float]) async -> LylaSpeakerResult = {
         await LylaSpeakerVerifier.shared.verify($0, pcm: $1)
     }
+    var verifyLauncher: @MainActor (LylaSpeaker, [Float], Range<Int>) async -> LylaSpeakerResult = {
+        await LylaSpeakerVerifier.shared.verifyLauncher($0, pcm: $1, speech: $2)
+    }
     var runCommand: (EventHook, [EventHook], LylaRunPermit) -> Void = { _, _, _ in }
     var authorizeNarration: @MainActor (EventHook, [EventHook], LylaRunPermit, LylaNarrationStep) async -> Bool = { _, _, _, _ in false }
     private var permit: LylaRunPermit?
@@ -212,13 +215,16 @@ final class LylaCoordinator<Target: LylaTarget>: @unchecked Sendable {
                             self.speaker.playbackID == nil && target == self.focus() &&
                             self.customCommands() == commands
                     }
-                    let (match, retryAudio) = await Task.detached(priority: .userInitiated) {
+                    let (match, retryAudio, retryID) = await Task.detached(priority: .userInitiated) {
                         let match = LylaMatcher.match(transcript, rules: LylaTrigger.rules(commands))
+                        let retryID = match == nil ? LylaForeground.heliumRetry(transcript, commands: commands, count: pcm.count) : nil
                         let retry = match == nil && LylaForeground.canRetry(transcript) && commands.contains {
                             guard let trigger = $0.lyla, !appOnly || trigger.action == .app else { return false }
                             return LylaForeground.accepts(trigger, transcript: trigger.phrase)
                         }
-                        return (match, retry ? LylaForeground.enhance(pcm) : nil)
+                        let audio = retryID != nil ? Array(repeating: Float(0), count: 640) + pcm :
+                            (retry ? LylaForeground.enhance(pcm) : nil)
+                        return (match, audio, retryID)
                     }.value
                     guard current() else { return }
                     var result = match
@@ -230,6 +236,7 @@ final class LylaCoordinator<Target: LylaTarget>: @unchecked Sendable {
                     }
                     if let result, let selected = commands.first(where: { $0.id == result.id }),
                        let trigger = selected.lyla,
+                       retryID == nil || result.id == retryID,
                        retryAudio == nil || LylaForeground.accepts(trigger, transcript: heard),
                        !foregroundOnly || (trigger.action == .app && result.score == 1) ||
                            LylaForeground.accepts(trigger, transcript: heard),
@@ -238,8 +245,14 @@ final class LylaCoordinator<Target: LylaTarget>: @unchecked Sendable {
                            LylaMatcher.normalizedPhrase(heard) == LylaMatcher.normalizedPhrase(trigger.phrase)) {
                         var voiceProof: LylaVoiceProof?
                         if let required = trigger.speaker {
-                            // Never use enhanced retry audio or the quiet endpoint as voice evidence.
-                            let verification = await self.verifySpeaker(required, Array(pcm[speechRange]))
+                            // A retry can only supply words. Verify the original microphone audio.
+                            let verification: LylaSpeakerResult
+                            if trigger.isSingleWordLauncher, result.score == 1,
+                               LylaMatcher.normalizedPhrase(heard) == LylaMatcher.normalizedPhrase(trigger.phrase) {
+                                verification = await self.verifyLauncher(required, pcm, speechRange)
+                            } else {
+                                verification = await self.verifySpeaker(required, Array(pcm[speechRange]))
+                            }
                             guard current() else { return }
                             switch verification {
                             case .verified(let proof) where proof.speaker == required: voiceProof = proof
@@ -260,11 +273,15 @@ final class LylaCoordinator<Target: LylaTarget>: @unchecked Sendable {
                         self.runCommand(selected, commands, permit)
                         return
                     }
+                    if result != nil && (appOnly || foregroundOnly) {
+                        self.diagnostics.record(.limited)
+                        return
+                    }
                 }
             }
             if intent == nil {
                 if transcript?.isEmpty != false { self.diagnostics.record(.failed) }
-                else { self.diagnostics.record(appOnly && !foregroundOnly ? .limited : .noMatch) }
+                else { self.diagnostics.record(.noMatch) }
             }
             if !appOnly && !foregroundOnly { await self.perform(intent, target: target, ticket: ticket) }
         }

@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.64 · Dec 13, 2026
+
+- LYLA now checks short, exact app names against both the whole recording and the word with its edges intact. This helps Voice ID when a word crosses microphone blocks. Other actions keep their existing speaker checks.
+- For an enrolled “Helium” launcher, LYLA can retry a few isolated mishearings locally. The second pass still has to hear the exact name.
+- Manage Commands now distinguishes an unrecognized phrase from a matched command blocked by the current window or speech level.
+
 ## 0.1.63 · Dec 13, 2026
 
 - In LYLA’s Manage Commands, choose who can trigger each custom command. Pick Anyone, Only me or a saved speaker. Existing commands keep their settings.

@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.66 · Dec 14, 2026
+
+- Click a speaker’s name in a transcript and choose **Mark only this turn as Unknown** to correct one line without changing the others.
+- In **Hear this voice**, uncheck background audio or another person’s voice before saving or confirming. Unchecked turns become Unknown. Only the checked clips are eligible for Voice ID when you exclude a clip.
+- New Voice ID clips remember their source turn. Correcting a turn removes its linked sample and prevents Yap from reusing a mixed voice sample.
+
 ## 0.1.65 · Dec 13, 2026
 
 - Fixed missed one-word LYLA app commands when background speech makes the recording longer. With a speaker selected, Yap can use the recognized word’s timing to check both the word and the full recording against that speaker.

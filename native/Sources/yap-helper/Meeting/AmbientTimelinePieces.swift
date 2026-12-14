@@ -296,6 +296,7 @@ struct AmbientSpeakerToken: View {
     var font: Font = .system(size: 10, design: .monospaced)
     var color: Color = .secondary
     var interactive = true
+    var turn: (id: String, time: String)? = nil
     var unlockedDoc: MeetingTranscriptDocument? = nil
     var unlockedAudioData: Data? = nil
     var unlockedSession: UnlockedAmbientSession? = nil
@@ -330,6 +331,11 @@ struct AmbientSpeakerToken: View {
                             store.onMarkAmbientSpeakerUnknown?(sessionId, speaker.id)
                         },
                         onCancel: { renaming = false },
+                        turn: turn,
+                        onReview: { review in
+                            renaming = false
+                            store.onReviewSpeakerTurns?(sessionId, speaker.id, review)
+                        },
                         unlockedDoc: unlockedDoc,
                         unlockedAudioData: unlockedAudioData,
                         unlockedSession: unlockedSession,
@@ -410,6 +416,16 @@ struct AmbientSpeakerRenamePopover: View {
     /// "Mark as Unknown" for an unsure guess; nil hides the action.
     var onMarkUnknown: (() -> Void)? = nil
     let onCancel: () -> Void
+    var turn: (id: String, time: String)? = nil
+    var onReview: ((SpeakerTurnReview) -> Void)? = nil
+    @State private var excluded = Set<String>()
+    private var kept: Set<String> { Set(activeSamples.map(\.id)).subtracting(excluded) }
+    private var canReview: Bool {
+        onReview != nil && unlockedSession == nil && unlockedAudioData == nil && !isSealedForSamples
+            && unlockedDoc?.collab == nil && !activeSamples.contains(where: \.isProvisional)
+    }
+    private var noneKept: Bool { !excluded.isEmpty && kept.isEmpty }
+
     /// Preview/test override for the "Hear this voice" clips (skips reading the transcript).
     var voiceSamplesOverride: [AmbientVoiceSample]? = nil
     /// Optional in-memory transcript (e.g. from an already-unlocked AmbientVault moment or live cache).
@@ -451,7 +467,7 @@ struct AmbientSpeakerRenamePopover: View {
 
     private func isEnrolled(_ n: String) -> Bool { profile(named: n)?.hasVoiceprint == true }
 
-    /// Labeling a speaker with a person's name always enrolls all clean voice samples from this session.
+    /// Ordinary naming uses the full voice. Reviewed exclusions use the checked clips instead.
     private func savesVoiceID(for _: String) -> Bool {
         true
     }
@@ -471,6 +487,8 @@ struct AmbientSpeakerRenamePopover: View {
     }
 
     private var footer: String {
+        if noneKept { return "All previews excluded. No voice samples will be added." }
+        if !excluded.isEmpty { return "Only checked clips can be added to Voice ID. Unchecked turns become Unknown." }
         let who = targetName
         let clip = "~\(AmbientFormat.duration(max(1, speaker.seconds)))"
         if !who.isEmpty && isEnrolled(who) {
@@ -481,6 +499,20 @@ struct AmbientSpeakerRenamePopover: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 9) {
+            if canReview, let onReview {
+                if !excluded.isEmpty {
+                    let action = excluded.count == 1 ? "Mark unchecked turn as Unknown" : "Mark unchecked turns as Unknown"
+                    DecisionRow(title: action, detail: nil, kind: .plain) {
+                        onReview(SpeakerTurnReview(excluded: excluded))
+                    }
+                    .help("Leave the other turns as they are.")
+                } else if let turn, !speaker.isUnnamed {
+                    DecisionRow(title: "Mark only this turn as Unknown", detail: turn.time, kind: .plain) {
+                        onReview(SpeakerTurnReview(excluded: [turn.id]))
+                    }
+                    .help("Remove this turn’s linked voice sample. Keep every other turn.")
+                }
+            }
             if let guess {
                 Text("Assumed · \(guess.confidencePercent)% match")
                     .font(.system(size: 11, weight: .medium))
@@ -496,6 +528,7 @@ struct AmbientSpeakerRenamePopover: View {
                         confirm(guess.assumedName)
                     }
                     .keyboardShortcut(.defaultAction)
+                    .disabled(noneKept)
                     .help("Yes, this is \(guess.assumedName)")
 
                     if let runnerUp = guess.runnerUpName {
@@ -506,11 +539,12 @@ struct AmbientSpeakerRenamePopover: View {
                         ) {
                             confirm(runnerUp)
                         }
+                        .disabled(noneKept)
                         .help("No, this is \(runnerUp)")
                     }
-                    if let onMarkUnknown {
+                    if let onMarkUnknown, excluded.isEmpty {
                         DecisionRow(
-                            title: "Mark as Unknown",
+                            title: "Mark all turns as Unknown",
                             detail: speaker.placeholderLabel.isEmpty ? nil : "(\(speaker.placeholderLabel))",
                             kind: .plain,
                             action: onMarkUnknown
@@ -552,6 +586,7 @@ struct AmbientSpeakerRenamePopover: View {
                             if entry.isSelfProfile { isMe = true }
                             commit()
                         }
+                        .disabled(noneKept)
                     }
                 }
             }
@@ -580,17 +615,17 @@ struct AmbientSpeakerRenamePopover: View {
                     Button("Save", action: commit)
                         .buttonStyle(TimelineActionStyle(emphasized: true))
                         .keyboardShortcut(.defaultAction)
-                        .disabled(trimmed.isEmpty)
+                        .disabled(trimmed.isEmpty || noneKept)
                 } else {
                     // Return belongs to Confirm; a typed name saves from the field or here.
                     Button("Save", action: commit)
                         .buttonStyle(TimelineActionStyle(emphasized: !trimmed.isEmpty))
-                        .disabled(trimmed.isEmpty)
+                        .disabled(trimmed.isEmpty || noneKept)
                 }
             }
         }
         .padding(14)
-        .frame(width: 252, alignment: .leading)
+        .frame(width: 294, alignment: .leading)
         .background(VibePalette.popoverSurface(scheme))
         .onAppear {
             // An unsure guess keeps the field empty: the assumed name has its own Confirm row.
@@ -622,8 +657,12 @@ struct AmbientSpeakerRenamePopover: View {
     }
 
     private func commit() {
-        guard !trimmed.isEmpty else { return }
-        onCommit(trimmed, isMe, savesVoiceID(for: trimmed))
+        guard !trimmed.isEmpty, !noneKept else { return }
+        if !excluded.isEmpty {
+            onReview?(.init(excluded: excluded, kept: kept, name: trimmed, isMe: isMe))
+        } else {
+            onCommit(trimmed, isMe, savesVoiceID(for: trimmed))
+        }
     }
 
     // MARK: Hear this voice
@@ -656,7 +695,7 @@ struct AmbientSpeakerRenamePopover: View {
     /// Up to three playable clips of this speaker, or an unlock row when the moment is sealed in AmbientVault.
     private var voiceSamples: some View {
         VStack(alignment: .leading, spacing: 1) {
-            Text("Hear this voice")
+            Text(canReview ? "Hear this voice · Uncheck background clips" : "Hear this voice")
                 .font(.system(size: 10.5, weight: .medium))
                 .foregroundStyle(.tertiary)
                 .padding(.horizontal, 6)
@@ -667,8 +706,23 @@ struct AmbientSpeakerRenamePopover: View {
                 }
             } else {
                 ForEach(activeSamples) { sample in
-                    VoiceSampleRow(sample: sample, isPlaying: clips.playingId == sample.id) {
-                        toggleSample(sample)
+                    HStack(spacing: 2) {
+                        if canReview {
+                            Toggle("Include clip at \(sample.timeLabel)", isOn: Binding(
+                                get: { !excluded.contains(sample.id) },
+                                set: { keep in
+                                    if keep { excluded.remove(sample.id) } else { excluded.insert(sample.id) }
+                                }))
+                                .toggleStyle(.checkbox)
+                                .controlSize(.small)
+                                .labelsHidden()
+                                .padding(.leading, 6)
+                                .help("Uncheck to mark this turn as Unknown when you save or confirm.")
+                        }
+                        VoiceSampleRow(sample: sample, isPlaying: clips.playingId == sample.id) {
+                            toggleSample(sample)
+                        }
+                        .opacity(excluded.contains(sample.id) ? 0.5 : 1)
                     }
                 }
             }
@@ -903,6 +957,11 @@ struct AmbientSpeakerRenamePopover: View {
 
     /// 1-click answer for an unsure guess: `person` is the assumed name or the runner-up.
     private func confirm(_ person: String) {
+        guard !noneKept else { return }
+        if !excluded.isEmpty {
+            onReview?(.init(excluded: excluded, kept: kept, name: person, isMe: profile(named: person)?.isSelfProfile == true))
+            return
+        }
         let addSample = savesVoiceID(for: person)
         if let onConfirm {
             onConfirm(person, addSample)

@@ -778,7 +778,9 @@ final class AmbientRecordingController: @unchecked Sendable {
                 DispatchQueue.main.async { completion?(nil) }
                 return
             }
-            guard let ep = episodes.values.first(where: { $0.sessionId == sessionId }), let dir = ep.dir else {
+            // Split-off turns live in the saved document, outside the live stitcher.
+            guard !speakerId.hasPrefix("UNKNOWN-"),
+                  let ep = episodes.values.first(where: { $0.sessionId == sessionId }), let dir = ep.dir else {
                 let cb = onEpisodeUpdated
                 ioQueue.async {
                     let doc = try? MeetingStore.renameSpeaker(
@@ -820,7 +822,6 @@ final class AmbientRecordingController: @unchecked Sendable {
             }
             let io = ep.io
             let cb = onEpisodeUpdated
-            let title = ep.defaultTitle
             ioQueue.async { [self] in
                 var doc: MeetingTranscriptDocument? = nil
                 if io.materialized, FileManager.default.fileExists(atPath: dir.path) {
@@ -828,14 +829,36 @@ final class AmbientRecordingController: @unchecked Sendable {
                         .speakerRenamed(speakerId: speakerId, displayName: clean), in: dir)
                     doc = persistMergedIO(plan).doc
                 }
-                if enrollVoiceprint {
+                if enrollVoiceprint, let doc, !doc.mixedVoiceIDs.contains(speakerId) {
                     MeetingStore.enrollRenamedSpeakerVoiceprint(
                         name: clean, embedding: embedding, markAsSelf: markAsSelf,
-                        sourceLabel: doc?.title ?? title, meetingId: sessionId, speakerId: speakerId, root: root)
+                        sourceLabel: doc.title, meetingId: sessionId, speakerId: speakerId, root: root)
                 }
                 DispatchQueue.main.async {
                     cb?(sessionId)
                     completion?(doc)
+                }
+            }
+        }
+    }
+
+    /// Serialize the split with live slice writes. Only name the remaining turns after
+    /// the exclusion has been saved. A reviewed selection never enrolls a mixed centroid.
+    func reviewSpeakerTurns(sessionId: String, speakerID: String, review: SpeakerTurnReview,
+                            completion: @escaping (MeetingTranscriptDocument?) -> Void) {
+        let dir = MeetingStore.sessionDirectory(id: sessionId, root: storage.meetingsRoot)
+        workQueue.async { [self] in
+            let cb = onEpisodeUpdated
+            ioQueue.async { [self] in
+                let doc = try? MeetingStore.excludeSpeakerTurns(review, speakerID: speakerID, in: dir)
+                if doc != nil, let name = review.name {
+                    applySpeakerEdit(sessionId: sessionId, speakerId: speakerID, name: name,
+                                     markAsSelf: review.isMe, enrollVoiceprint: false, completion: completion)
+                } else {
+                    DispatchQueue.main.async {
+                        cb?(sessionId)
+                        completion(doc)
+                    }
                 }
             }
         }
@@ -2900,7 +2923,9 @@ final class AmbientRecordingController: @unchecked Sendable {
         var embs: [String: [Float]] = [:]
         // Every speaker's voice, You included: duplicate checks must compare You clusters too.
         var allEmbs: [String: [Float]] = [:]
-        for spk in doc.speakers {
+        var mixed = prior?.mixedVoiceIDs ?? []
+        for (drop, keep) in plan.merges where mixed.contains(drop) { mixed.insert(keep) }
+        for spk in doc.speakers where !mixed.contains(spk.id) {
             guard let e = spk.embedding, !e.isEmpty else { continue }
             allEmbs[spk.id] = e
             if !spk.isYou { embs[spk.id] = e }
@@ -2978,6 +3003,7 @@ final class AmbientRecordingController: @unchecked Sendable {
         for i in doc.segments.indices where !doc.segments[i].isPeerMuted {
             if let r = doc.speakerRenames[doc.segments[i].speakerId] { doc.segments[i].speakerLabel = r }
         }
+        if let prior { doc.preserveTurnCorrections(from: prior) }
         if plan.encryptWithVault {
             if !embs.isEmpty { MeetingStore.saveSpeakerEmbeddings(embs, in: dir) }
             if let dek = try? AmbientVault.sealSession(

@@ -100,6 +100,8 @@ struct MeetingWord: Codable, Equatable, Sendable {
 }
 
 struct MeetingSegment: Codable, Equatable, Identifiable, Sendable {
+    /// Original mixed cluster before a per-turn correction.
+    var excludedFromSpeakerID: String? = nil
     var id: String
     var speakerId: String
     var speakerLabel: String
@@ -1958,7 +1960,7 @@ enum MeetingStore {
         // A name the user gave (or confirmed) is final: no `?`, no "unknown" left behind.
         doc.clearMatchState(for: speakerId)
         try saveTranscript(doc, in: dir)
-        if enrollVoiceprint {
+        if enrollVoiceprint && !doc.mixedVoiceIDs.contains(speakerId) {
             enrollRenamedSpeakerVoiceprint(
                 name: clean, embedding: emb, markAsSelf: markAsSelf,
                 sourceLabel: doc.title, meetingId: doc.id, speakerId: speakerId, root: root)
@@ -1997,7 +1999,7 @@ enum MeetingStore {
         if markAsSelf {
             if let emb, !emb.isEmpty {
                 SpeakerVoiceprintStore.upsertSelfSample(
-                    name: clean, embedding: emb, label: sourceLabel, root: root)
+                    name: clean, embedding: emb, label: sourceLabel, meetingId: meetingId, speakerId: speakerId, root: root)
             } else {
                 SpeakerVoiceprintStore.markSelfProfile(name: clean, root: root)
             }
@@ -2040,7 +2042,8 @@ enum MeetingStore {
                   let doc = loadTranscript(in: dir)
             else { continue }
             let savedEmbs = loadSpeakerEmbeddings(in: dir)
-            for spk in doc.speakers {
+            let mixed = doc.mixedVoiceIDs
+            for spk in doc.speakers where !mixed.contains(spk.id) {
                 let raw = spk.embedding ?? savedEmbs[spk.id]
                 guard let raw, !raw.isEmpty else { continue }
                 out.append(MeetingSpeakerEmbeddingCandidate(
@@ -2127,7 +2130,8 @@ enum MeetingStore {
                   let doc = loadTranscript(in: dir)
             else { continue }
             let savedEmbs = loadSpeakerEmbeddings(in: dir)
-            for spk in doc.speakers {
+            let mixed = doc.mixedVoiceIDs
+            for spk in doc.speakers where !mixed.contains(spk.id) {
                 if doc.activeSuggestion(for: spk.id) != nil { continue }
                 let label = doc.resolvedLabel(for: spk.id).trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !label.isEmpty, label.lowercased() != "you", !MeetingSpeaker.isUnnamedLabel(label) else { continue }
@@ -2194,7 +2198,7 @@ enum MeetingStore {
                 }
             }
             let docUnknown = Set((doc.speakerMatchDecisions ?? [:]).compactMap { $0.value == .unknown ? $0.key : nil })
-            let unknownIds = docUnknown.union(manifestUnknown)
+            let unknownIds = docUnknown.union(manifestUnknown).union(doc.mixedVoiceIDs)
             let suggestionKeys = Set((doc.speakerSuggestions ?? [:]).keys)
             let manualRenamed = manifestRenamed.subtracting(suggestionKeys)
 
@@ -2985,6 +2989,7 @@ enum SpeakerVoiceprintStore {
     static let currentModelVersion = "wespeaker-v1"
 
     struct VoiceSample: Codable, Equatable, Identifiable, Sendable {
+        var segmentID: String? = nil
         var id: String
         var label: String
         var meetingId: String?
@@ -3463,6 +3468,7 @@ enum SpeakerVoiceprintStore {
     static func enrollTurnSamples(
         name: String,
         embeddings: [[Float]],
+        segmentIDs: [String]? = nil,
         sourceLabel: String? = nil,
         meetingId: String,
         speakerId: String,
@@ -3472,7 +3478,8 @@ enum SpeakerVoiceprintStore {
     ) -> Int {
         let clean = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty, clean.lowercased() != "you", !MeetingSpeaker.isUnnamedLabel(clean) else { return 0 }
-        let units = embeddings.map { normalize($0) }.filter { !$0.isEmpty }
+        let units = embeddings.map { normalize($0) }
+        if let segmentIDs, segmentIDs.count != units.count { return 0 }
         guard !units.isEmpty else { return 0 }
 
         var entries = load(root: root)
@@ -3490,7 +3497,7 @@ enum SpeakerVoiceprintStore {
         if markAsSelf { entries[idx].isSelf = true }
 
         var samples = entries[idx].samples
-        for (i, unit) in units.enumerated() {
+        for (i, unit) in units.enumerated() where !unit.isEmpty {
             guard acceptsEmbedding(unit, into: entries[idx]) else { continue }
             let isDup = samples.contains { existing in
                 existing.embedding.count == unit.count && cosine(existing.embedding, unit) >= duplicateCosine
@@ -3503,13 +3510,14 @@ enum SpeakerVoiceprintStore {
                 Log.info("voiceprints: rejected an outlier turn sample for \(clean) (\(reason))")
                 continue
             }
-            let sample = VoiceSample(
+            var sample = VoiceSample(
                 label: "\(baseLabel) (clip \(i + 1))",
                 meetingId: meetingId,
                 speakerId: "\(speakerId)#t\(i)",
                 embedding: unit,
                 createdAt: now
             )
+            sample.segmentID = segmentIDs?[i]
             if samples.count >= 24 {
                 if let sharedIdx = samples.firstIndex(where: { $0.source == "collab-room" }) {
                     samples.remove(at: sharedIdx)
@@ -3659,13 +3667,15 @@ enum SpeakerVoiceprintStore {
         name: String,
         embedding: [Float],
         label: String,
+        meetingId: String? = nil,
+        speakerId: String? = nil,
         root: URL = MeetingStore.rootDirectory
     ) -> [Entry] {
         let unit = normalize(embedding)
         let clean = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !unit.isEmpty, !clean.isEmpty else { return load(root: root) }
         let now = ISO8601DateFormatter().string(from: Date())
-        let sample = VoiceSample(label: label, embedding: unit, createdAt: now)
+        let sample = VoiceSample(label: label, meetingId: meetingId, speakerId: speakerId, embedding: unit, createdAt: now)
         var entries = load(root: root)
         let index = entries.firstIndex(where: { $0.isSelfProfile })
             ?? entries.firstIndex(where: { $0.name.caseInsensitiveCompare(clean) == .orderedSame })

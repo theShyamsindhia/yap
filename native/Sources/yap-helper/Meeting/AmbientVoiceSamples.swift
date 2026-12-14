@@ -16,6 +16,7 @@ struct AmbientVoiceSample: Identifiable, Equatable, Sendable {
     let audioEnd: Double
     /// True when this clip fell back to an overlapping turn because no clean solo turn existed.
     var isOverlap: Bool = false
+    var isProvisional: Bool = false
 }
 
 enum AmbientVoiceSamples {
@@ -132,7 +133,7 @@ enum AmbientVoiceSamples {
                 text: seg.text.trimmingCharacters(in: .whitespacesAndNewlines),
                 audioStart: clipStart,
                 audioEnd: clipEnd,
-                isOverlap: seg.isOverlap)
+                isOverlap: seg.isOverlap, isProvisional: seg.isProvisional)
         }
     }
 

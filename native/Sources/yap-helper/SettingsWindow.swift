@@ -521,6 +521,7 @@ final class AppStore: ObservableObject {
     ) -> Void)?
     /// "Mark as Unknown": back to `Speaker N`, and Yap stops guessing that speaker.
     var onMarkAmbientSpeakerUnknown: ((_ sessionId: String, _ speakerId: String) -> Void)?
+    var onReviewSpeakerTurns: ((_ sessionId: String, _ speakerID: String, _ review: SpeakerTurnReview) -> Void)?
     /// Bookmark / un-bookmark one transcript turn (a saved quote). Any saved quote protects the
     /// parent moment's whole audio. Bumps `meetingsRevision`.
     var onToggleAmbientTurnBookmark: ((

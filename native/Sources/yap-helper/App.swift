@@ -863,6 +863,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                 self?.ambientUserEditApplied(sessionId: id)
             }
         }
+        store.onReviewSpeakerTurns = { [weak self] id, speakerID, review in
+            self?.ambientController.reviewSpeakerTurns(sessionId: id, speakerID: speakerID, review: review) { [weak self] doc in
+                guard let self else { return }
+                self.ambientUserEditApplied(sessionId: id)
+                guard doc != nil else {
+                    self.hud.flash(symbol: "exclamationmark.triangle", "Couldn’t update voice clips", detail: "Reopen the transcript and try again.", for: 4)
+                    return
+                }
+                if let name = review.name {
+                    self.harvestAndRetroactivelyMatchSpeaker(sessionId: id, speakerName: name,
+                                                            markAsSelf: review.isMe, reviewedIDs: review.kept)
+                }
+            }
+        }
         store.onToggleAmbientTurnBookmark = { [weak self] id, segmentId, start, end, quote, speakers in
             self?.ambientController.toggleTurnBookmark(
                 sessionId: id, segmentId: segmentId, start: start, end: end, quote: quote, speakerNames: speakers
@@ -4939,7 +4953,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     /// Background pass triggered after labeling/confirming a speaker: immediately propagates the
     /// newly updated voiceprint across other saved meetings & Ambient episodes, then extracts
     /// diverse turn-level voice clips from this session's audio and re-matches once enriched.
-    private func harvestAndRetroactivelyMatchSpeaker(sessionId: String, speakerName: String, markAsSelf: Bool) {
+    private func harvestAndRetroactivelyMatchSpeaker(sessionId: String, speakerName: String, markAsSelf: Bool, reviewedIDs: Set<String>? = nil) {
         let sensitivity = config.speakerMatchSensitivity
         Task.detached(priority: .utility) { [weak self] in
             let firstPass = MeetingStore.retroactivelyMatchSavedSessions(
@@ -4951,7 +4965,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                 }
             }
             let added = await MeetingFinalizer.harvestMultiTurnVoiceSamples(
-                sessionId: sessionId, speakerName: speakerName, markAsSelf: markAsSelf)
+                sessionId: sessionId, speakerName: speakerName, markAsSelf: markAsSelf, reviewedIDs: reviewedIDs)
             if added > 0 {
                 let secondPass = MeetingStore.retroactivelyMatchSavedSessions(
                     sensitivity: sensitivity, excludingSessionId: sessionId)

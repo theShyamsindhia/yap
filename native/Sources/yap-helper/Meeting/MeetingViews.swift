@@ -4771,6 +4771,9 @@ struct HomeNotetakerView: View {
             scheme: scheme,
             turnText: highlightedTurnText(seg, isActive: isPlayingTurn, activeTime: activeWordTime),
             doc: doc,
+            onReview: { review in
+                store.onReviewSpeakerTurns?(doc.id, seg.speakerId, review)
+            },
             onGuessConfirm: { name, addSample in
                 store.onConfirmAmbientSpeaker?(doc.id, seg.speakerId, name, addSample)
             },
@@ -5269,6 +5272,7 @@ private struct TranscriptTurnRowContainer: View {
     let scheme: ColorScheme
     let turnText: Text
     var doc: MeetingTranscriptDocument? = nil
+    let onReview: (SpeakerTurnReview) -> Void
     let onGuessConfirm: (_ name: String, _ addSampleToVoiceID: Bool) -> Void
     let onGuessUnknown: () -> Void
     let onGuessRename: (_ name: String, _ isMe: Bool, _ saveVoiceID: Bool) -> Void
@@ -5286,6 +5290,12 @@ private struct TranscriptTurnRowContainer: View {
     /// Rename / filter / play / copy actions for this turn's speaker.
     @ViewBuilder
     private var speakerMenuItems: some View {
+        if !isUnnamed && !seg.isProvisional && !seg.isPeerMuted && doc?.collab == nil {
+            Button("Mark only this turn as Unknown") {
+                onReview(.init(excluded: [seg.id]))
+            }
+            Divider()
+        }
         if !isYou {
             Button("That’s me (\(collabDisplayName))") {
                 onTagAsMe()
@@ -5351,6 +5361,11 @@ private struct TranscriptTurnRowContainer: View {
                     onGuessUnknown()
                 },
                 onCancel: { showingGuess = false },
+                turn: seg.isProvisional ? nil : (seg.id, MeetingFormatting.clock(seg.start)),
+                onReview: doc?.collab == nil ? { review in
+                    showingGuess = false
+                    onReview(review)
+                } : nil,
                 unlockedDoc: doc
             )
         }

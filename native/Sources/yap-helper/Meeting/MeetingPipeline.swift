@@ -3668,8 +3668,20 @@ enum MeetingFinalizer {
         return unit
     }
 
+    static func eligibleVoiceTurns(in doc: MeetingTranscriptDocument, matchingIds: Set<String>,
+                                   reviewedIDs: Set<String>?) -> [MeetingSegment] {
+        doc.segments
+            .filter { seg in
+                !seg.isProvisional && !seg.isOverlap && !seg.isPeerMuted
+                    && (reviewedIDs?.contains(seg.id) ?? true)
+                    && matchingIds.contains(seg.speakerId)
+                    && (seg.end - seg.start) >= 1.8
+            }
+            .sorted { $0.start < $1.start }
+    }
+
     /// Selects up to `maxClips` well-spaced clean turns spoken by `speakerName` in `sessionId`,
-    /// extracts 256-d WeSpeaker embeddings off the ANE (`.cpuAndGPU`), and enrolls all diverse
+    /// extracts 256-d WeSpeaker embeddings off the ANE (`.cpuOnly`), and enrolls all diverse
     /// samples into `SpeakerVoiceprintStore` so future meetings recognize that person far better.
     @discardableResult
     static func harvestMultiTurnVoiceSamples(
@@ -3677,6 +3689,7 @@ enum MeetingFinalizer {
         speakerName: String,
         markAsSelf: Bool = false,
         maxClips: Int = 5,
+        reviewedIDs: Set<String>? = nil,
         root: URL = MeetingStore.rootDirectory
     ) async -> Int {
         let clean = speakerName.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -3689,13 +3702,7 @@ enum MeetingFinalizer {
         })
         guard !matchingIds.isEmpty else { return 0 }
 
-        let eligible = doc.segments
-            .filter { seg in
-                !seg.isProvisional && !seg.isOverlap
-                    && matchingIds.contains(seg.speakerId)
-                    && (seg.end - seg.start) >= 1.8
-            }
-            .sorted { $0.start < $1.start }
+        let eligible = eligibleVoiceTurns(in: doc, matchingIds: matchingIds, reviewedIDs: reviewedIDs)
         guard !eligible.isEmpty else { return 0 }
 
         // Pick up to `maxClips` turns spread evenly across the session (preferring the longest turn
@@ -3726,9 +3733,13 @@ enum MeetingFinalizer {
 
         let sr = 16_000.0
         var harvested: [[Float]] = []
+        var sourceIDs: [String] = []
+        let clock = doc.isAmbient ? AmbientMomentClock(doc: doc, fallbackDuration: 0) : AmbientMomentClock(total: 0)
         for seg in picked {
-            let start = max(0, seg.start + 0.05)
-            let end = min(Double(samples16k.count) / sr, min(seg.end - 0.05, start + 8.0))
+            guard let audioStart = clock.audioTime(for: seg.start),
+                  let audioEnd = clock.audioTime(for: seg.end) else { continue }
+            let start = audioStart + 0.05
+            let end = min(Double(samples16k.count) / sr, min(audioEnd - 0.05, audioStart + AmbientVoiceSamples.maxClipSeconds))
             guard end - start >= 1.6 else { continue }
             let s0 = Int(round(start * sr))
             let s1 = min(samples16k.count, Int(round(end * sr)))
@@ -3738,19 +3749,24 @@ enum MeetingFinalizer {
                !emb.isEmpty
             {
                 harvested.append(emb)
+                sourceIDs.append(seg.id)
             }
         }
         guard !harvested.isEmpty else { return 0 }
-        let primarySpkId = matchingIds.sorted().first ?? "SPEAKER"
-        return SpeakerVoiceprintStore.enrollTurnSamples(
-            name: clean,
-            embeddings: harvested,
-            sourceLabel: doc.title,
-            meetingId: doc.id,
-            speakerId: primarySpkId,
-            markAsSelf: markAsSelf,
-            root: root
-        )
+        // The user may have corrected a turn while the model was running.
+        return MeetingStore.withSpeakerReviewLock {
+            guard let latest = MeetingStore.loadTranscript(in: dir) else { return 0 }
+            let valid = Set(latest.segments.filter {
+                !$0.isPeerMuted && !$0.isOverlap && !$0.isProvisional && matchingIds.contains($0.speakerId)
+                    && latest.resolvedLabel(for: $0.speakerId).caseInsensitiveCompare(clean) == .orderedSame
+            }.map(\.id))
+            guard Set(sourceIDs).isSubset(of: valid) else { return 0 }
+            let primarySpkId = matchingIds.sorted().first ?? "SPEAKER"
+            return SpeakerVoiceprintStore.enrollTurnSamples(
+                name: clean, embeddings: harvested, segmentIDs: sourceIDs,
+                sourceLabel: doc.title, meetingId: doc.id, speakerId: primarySpkId,
+                markAsSelf: markAsSelf, root: root)
+        }
     }
 
     /// Loads 16 kHz mono Float samples from a session's playback audio (`audio.wav`, `audio.m4a`,

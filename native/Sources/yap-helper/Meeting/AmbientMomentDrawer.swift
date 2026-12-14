@@ -569,6 +569,7 @@ struct AmbientTurnRow: View, Equatable {
                 store: store,
                 font: .system(size: 11, weight: .semibold),
                 color: speakerColor,
+                turn: segment.isProvisional || segment.isPeerMuted ? nil : (segment.id, timeLabel),
                 unlockedDoc: unlockedDoc,
                 unlockedSession: unlockedSession
             )

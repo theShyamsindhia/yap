@@ -823,13 +823,13 @@ final class WindowPreviewTests: XCTestCase {
                 ("voice-samples", states[0].1, true, 330),
             ]
             for (state, speaker, hasVoice, height) in states + sampled {
-                let size = CGSize(width: 252, height: height)
+                let size = CGSize(width: 294, height: height + 80)
                 let view = AmbientSpeakerRenamePopover(
                     speaker: speaker, directory: URL(fileURLWithPath: "/nonexistent"), profiles: profiles + [
                         SpeakerVoiceprintStore.Entry(name: "Bishal", centroid: [0.1, 0.6]),
                     ],
                     voiceprintOverride: hasVoice, onCommit: { _, _, _ in }, onConfirm: { _, _ in },
-                    onMarkUnknown: {}, onCancel: {},
+                    onMarkUnknown: {}, onCancel: {}, turn: ("v1", "0:09"), onReview: { _ in },
                     voiceSamplesOverride: state.hasSuffix("samples") ? samples : nil)
                     .frame(maxHeight: .infinity, alignment: .top)
                 let image = try renderView(view, size: size, appearance: appearance)

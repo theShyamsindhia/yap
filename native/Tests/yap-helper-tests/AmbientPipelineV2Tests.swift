@@ -548,3 +548,123 @@ final class AmbientPipelineV2Tests: XCTestCase {
         XCTAssertTrue(decoded.excludedSpans.isEmpty)
     }
 }
+
+extension AmbientPipelineV2Tests {
+    func testExcludeOneTurnPreservesOtherTurnsAndVoiceSamples() throws {
+        let dir = tmpRoot.appendingPathComponent("slice", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let bad = segment("s", 0, 3, "background video")
+        let good = segment("s", 4, 7, "hello there")
+        var doc = sliceDoc([bad, good])
+        doc.speakers[0].displayName = "Sam"
+        doc.speakers[0].embedding = [1, 0]
+        doc.speakerRenames = ["s": "Sam"]
+        try MeetingStore.saveTranscript(doc, in: dir)
+        MeetingStore.saveSpeakerEmbeddings(["s": [1, 0]], in: dir)
+        typealias Voice = SpeakerVoiceprintStore
+        var remove = Voice.VoiceSample(label: "bad", meetingId: "slice", speakerId: "s#t3", embedding: [1, 0])
+        remove.segmentID = bad.id
+        var keep = Voice.VoiceSample(label: "good", meetingId: "slice", speakerId: "s#t0", embedding: [0.98, 0.02])
+        keep.segmentID = good.id
+        let legacy = Voice.VoiceSample(label: "legacy", meetingId: "slice", speakerId: "s#t1", embedding: [1, 0])
+        let combined = Voice.VoiceSample(label: "mixed", meetingId: "slice", speakerId: "s", embedding: [1, 0])
+        let other = Voice.VoiceSample(label: "other", meetingId: "another", speakerId: "s", embedding: [1, 0])
+        Voice.save([.init(name: "Sam", samples: [keep, remove, legacy, combined, other])], root: tmpRoot)
+        let review = SpeakerTurnReview(excluded: [bad.id], kept: [good.id])
+        let edited = try MeetingStore.excludeSpeakerTurns(review, speakerID: "s", in: dir)
+        let id = edited.segments[0].speakerId
+        XCTAssertTrue(edited.isMarkedUnknown(id))
+        XCTAssertEqual(edited.resolvedLabel(for: id), "Unknown")
+        XCTAssertTrue(edited.segments[0].words.allSatisfy { $0.speakerId == id })
+        XCTAssertEqual(edited.segments[1], good)
+        XCTAssertEqual(edited.speakers.first?.turnCount, 1)
+        XCTAssertEqual(edited.speakers.first?.wordCount, 2)
+        XCTAssertEqual(edited.speakers.first?.totalSpeakingSeconds, 3)
+        XCTAssertEqual(edited.metrics.speakerCount, 2)
+        XCTAssertEqual(MeetingStore.loadTranscript(in: dir), edited)
+        XCTAssertTrue(MeetingStore.availableSpeakerEmbeddingCandidates(root: tmpRoot).isEmpty)
+        XCTAssertEqual(MeetingStore.backfillVoiceprintsFromLabeledSessions(root: tmpRoot), 0)
+        let profile = try XCTUnwrap(Voice.load(root: tmpRoot).first)
+        XCTAssertEqual(profile.samples.map(\.id), [keep.id, legacy.id, other.id])
+        XCTAssertEqual(profile.centroid, Voice.recomputeCentroid(from: profile.samples))
+        XCTAssertThrowsError(try MeetingStore.excludeSpeakerTurns(review, speakerID: "s", in: dir))
+        XCTAssertEqual(MeetingStore.loadTranscript(in: dir), edited)
+    }
+
+    func testExcludedTurnSurvivesOpenEpisodeAndConfirmation() throws {
+        let controller = AmbientRecordingController(
+            hardwareEnabled: false, finalizeQueue: .global(qos: .userInitiated), storage: storage())
+        controller.sliceTranscriberOverride = { _, slice in
+            if slice.index == 0 {
+                return self.sliceDoc([self.segment("s", 0.1, 2.3, "background noise"),
+                                      self.segment("s", 3, 5, "real conversation"),
+                                      self.segment("s", 6, 8, "one more clip")])
+            }
+            return self.sliceDoc([self.segment("other", 0.5, 3, "another speaker")])
+        }
+        controller.applyConfig(ambientConfig(enabled: true))
+        waitUntil(10, "enabled") { controller.snapshot.isEnabled }
+        controller.ingestSealedSliceForTesting(makeSlice(index: 0, startSec: 0, seconds: 9))
+        XCTAssertTrue(controller.waitUntilQuiescentForTesting())
+        let dir = try XCTUnwrap(sessionDirs().first)
+        let doc = try XCTUnwrap(MeetingStore.loadTranscript(in: dir))
+        let first = try XCTUnwrap(doc.segments.first)
+        let saved = expectation(description: "reviewed")
+        let review = SpeakerTurnReview(excluded: [first.id], kept: Set(doc.segments.dropFirst().map(\.id)), name: "Sam")
+        controller.reviewSpeakerTurns(sessionId: doc.id, speakerID: first.speakerId, review: review) { result in
+            XCTAssertEqual(result?.segments.map(\.speakerLabel), ["Unknown", "Sam", "Sam"])
+            saved.fulfill()
+        }
+        wait(for: [saved], timeout: 10)
+        controller.ingestSealedSliceForTesting(makeSlice(index: 1, startSec: 12, seconds: 4))
+        XCTAssertTrue(controller.waitUntilQuiescentForTesting())
+        let updated = try XCTUnwrap(MeetingStore.loadTranscript(in: dir))
+        XCTAssertEqual(updated.segments.prefix(3).map(\.speakerLabel), ["Unknown", "Sam", "Sam"])
+        XCTAssertTrue(updated.isMarkedUnknown(updated.segments[0].speakerId))
+        controller.stop()
+    }
+
+    func testOnlyReviewedClipsCanEnrollAndKeepSourceIDsAfterDeduplication() throws {
+        let hidden = segment("s", 0, 8, "longer unreviewed clip")
+        let first = segment("s", 10, 13, "first")
+        let second = segment("s", 14, 17, "second")
+        let excluded = segment("s", 18, 22, "background")
+        let doc = sliceDoc([hidden, first, second, excluded])
+        let eligible = MeetingFinalizer.eligibleVoiceTurns(
+            in: doc, matchingIds: ["s"], reviewedIDs: [first.id, second.id])
+        XCTAssertEqual(eligible, [first, second])
+        XCTAssertTrue(MeetingFinalizer.eligibleVoiceTurns(in: doc, matchingIds: ["s"], reviewedIDs: []).isEmpty)
+        typealias Voice = SpeakerVoiceprintStore
+        XCTAssertEqual(Voice.enrollTurnSamples(
+            name: "Sam", embeddings: [[1, 0], [1, 0], [0.8, 0.6]],
+            segmentIDs: [first.id, "duplicate", second.id], meetingId: "slice", speakerId: "s", root: tmpRoot), 2)
+        XCTAssertEqual(Voice.load(root: tmpRoot).first?.samples.compactMap(\.segmentID), [first.id, second.id])
+    }
+
+    func testInvalidVoiceFileLeavesOriginalTurnRetryable() throws {
+        let dir = tmpRoot.appendingPathComponent("slice", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let turn = segment("s", 0, 3, "hello there")
+        let doc = sliceDoc([turn])
+        try MeetingStore.saveTranscript(doc, in: dir)
+        let url = SpeakerVoiceprintStore.fileURL(root: tmpRoot)
+        try Data("invalid".utf8).write(to: url)
+        XCTAssertThrowsError(try MeetingStore.excludeSpeakerTurns(.init(excluded: [turn.id]), speakerID: "s", in: dir))
+        XCTAssertEqual(MeetingStore.loadTranscript(in: dir), doc)
+        XCTAssertEqual(try Data(contentsOf: url), Data("invalid".utf8))
+    }
+
+    func testReviewRefusesStaleOrMutedSelections() throws {
+        let valid = segment("s", 0, 2, "one")
+        let muted = MeetingSegment.peerMutedPlaceholder(peerName: "X", start: 3, end: 4)
+        var doc = sliceDoc([valid, muted])
+        let before = doc
+        XCTAssertThrowsError(try doc.excludeTurns([valid.id, "absent"], from: "s"))
+        XCTAssertThrowsError(try doc.excludeTurns([muted.id], from: muted.speakerId))
+        XCTAssertThrowsError(try doc.excludeTurns([valid.id], from: "wrong"))
+        XCTAssertEqual(doc, before)
+        try doc.excludeTurns([valid.id], from: "s")
+        XCTAssertFalse(doc.speakers.contains(where: { $0.id == "s" }))
+        XCTAssertFalse(doc.segments[0].isPeerMuted)
+    }
+}

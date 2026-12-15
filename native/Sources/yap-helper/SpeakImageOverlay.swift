@@ -27,6 +27,8 @@ final class SpeakImageOverlayModel: ObservableObject {
     @Published var isRegenerating: Bool = false
     @Published var shortcutDisplay: String = "⌥⇧I"
 
+    var isRendering: Bool { phase == .generating || isRegenerating }
+
     var onStopListening: (() -> Void)?
     var onCopyPNG: (() -> Void)?
     var onSavePNG: (() -> Void)?
@@ -70,7 +72,7 @@ final class SpeakImageOverlay {
 
     private func ensurePanel() -> NSPanel {
         if let existing = panel { return existing }
-        let hosting = NSHostingController(rootView: SpeakImageOverlayView(model: model))
+        let hosting = FirstClickHostingView(rootView: SpeakImageOverlayView(model: model))
         let p = NSPanel(
             contentRect: NSRect(x: 0, y: 0, width: 392, height: 500),
             styleMask: [.borderless, .nonactivatingPanel],
@@ -84,7 +86,7 @@ final class SpeakImageOverlay {
         p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
         p.isMovableByWindowBackground = true
         p.hidesOnDeactivate = false
-        p.contentViewController = hosting
+        p.contentView = hosting
         self.panel = p
         return p
     }
@@ -144,7 +146,7 @@ final class SpeakImageOverlay {
 
 // MARK: - SwiftUI Matte-Dark Glass Card
 
-private struct SpeakImageOverlayView: View {
+struct SpeakImageOverlayView: View {
     @ObservedObject var model: SpeakImageOverlayModel
 
     private let cardWidth: CGFloat = 392
@@ -181,12 +183,27 @@ private struct SpeakImageOverlayView: View {
                 }
                 .allowsHitTesting(false)
 
-                // Top floating status bar
+                if model.isRegenerating {
+                    ZStack {
+                        Color.black.opacity(0.45)
+                        VStack(spacing: 8) {
+                            ProgressView()
+                                .controlSize(.regular)
+                                .tint(.white)
+                            Text("Rendering 512×512…")
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundStyle(.white.opacity(0.9))
+                        }
+                    }
+                    .allowsHitTesting(false)
+                }
+
+                // Keep controls above the busy scrim, including during regeneration.
                 VStack {
                     HStack(spacing: 6) {
                         statusPill
                         Spacer(minLength: 6)
-                        if let secs = model.generationSeconds, model.previewImage != nil {
+                        if !model.isRendering, let secs = model.generationSeconds, model.previewImage != nil {
                             Text(String(format: "%.1fs · 512²", secs))
                                 .font(.system(size: 10, weight: .semibold, design: .monospaced))
                                 .foregroundStyle(.white.opacity(0.92))
@@ -200,28 +217,17 @@ private struct SpeakImageOverlayView: View {
                             Image(systemName: "xmark")
                                 .font(.system(size: 10, weight: .bold))
                                 .foregroundStyle(.white.opacity(0.88))
-                                .frame(width: 24, height: 24)
-                                .background(Color.black.opacity(0.55), in: Circle())
+                                .frame(width: 30, height: 30)
+                                .background(Color.black.opacity(0.72), in: Circle())
+                                .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
-                        .help("Dismiss (Esc)")
+                        .accessibilityLabel(model.isRendering ? "Cancel render and close" : "Close")
+                        .accessibilityIdentifier("speakImage.close")
+                        .help(model.isRendering ? "Cancel render and close (Esc)" : "Close (Esc)")
                     }
                     .padding(10)
                     Spacer()
-                }
-
-                if model.isRegenerating {
-                    ZStack {
-                        Color.black.opacity(0.45)
-                        VStack(spacing: 8) {
-                            ProgressView()
-                                .controlSize(.regular)
-                                .tint(.white)
-                            Text("Rendering 512×512…")
-                                .font(.system(size: 11.5, weight: .medium))
-                                .foregroundStyle(.white.opacity(0.9))
-                        }
-                    }
                 }
             }
             .frame(width: squareCanvas, height: squareCanvas)
@@ -232,6 +238,7 @@ private struct SpeakImageOverlayView: View {
                         model.palette?.hairlineColor(for: .dark) ?? Color.white.opacity(0.10),
                         lineWidth: 1
                     )
+                    .allowsHitTesting(false)
             )
             .padding(.top, 12)
             .padding(.horizontal, 12)
@@ -296,6 +303,7 @@ private struct SpeakImageOverlayView: View {
                     model.palette?.haloColor(for: .dark) ?? Color.white.opacity(0.14),
                     lineWidth: 1.1
                 )
+                .allowsHitTesting(false)
         )
         .shadow(
             color: (model.palette?.dominant.swiftUIColor ?? Color.black).opacity(model.palette != nil ? 0.34 : 0.0),
@@ -492,6 +500,23 @@ private struct SpeakImageOverlayView: View {
 
     @ViewBuilder
     private var footerActionBar: some View {
+        if model.isRendering {
+            HStack {
+                Text("Esc to close")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.white.opacity(0.70))
+                Spacer()
+                Button("Cancel & Close") { model.onDismiss?() }
+                    .buttonStyle(OverlaySecondaryButtonStyle())
+                    .accessibilityIdentifier("speakImage.cancel")
+            }
+        } else {
+            idleActions
+        }
+    }
+
+    @ViewBuilder
+    private var idleActions: some View {
         switch model.phase {
         case .listening:
             HStack(spacing: 8) {
@@ -532,7 +557,6 @@ private struct SpeakImageOverlayView: View {
                     Label("Regenerate", systemImage: "arrow.clockwise")
                 }
                 .buttonStyle(OverlaySecondaryButtonStyle())
-                .disabled(model.isRegenerating)
 
                 Spacer()
 

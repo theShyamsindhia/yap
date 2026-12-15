@@ -415,7 +415,7 @@ private final class HUDPanel: NSPanel {
 }
 
 /// Lets the stop button work on the first click, without the panel being key first.
-private final class FirstClickHostingView<Content: View>: NSHostingView<Content> {
+final class FirstClickHostingView<Content: View>: NSHostingView<Content> {
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 }
 

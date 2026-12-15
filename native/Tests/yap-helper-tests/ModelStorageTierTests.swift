@@ -221,6 +221,13 @@ final class ModelStorageTierTests: XCTestCase {
         XCTAssertEqual(snapBefore.installStatusByTier[.core], .installed)
         XCTAssertEqual(snapBefore.installStatusByTier[.smart], .installed)
         XCTAssertEqual(snapBefore.installStatusByTier[.studio], .installed)
+        for free in [Int64(12_200_000_000), 8 * gb, 50 * gb] {
+            let snap = ModelStorageInspector.inspect(roots: roots, freeDiskBytes: free, ramBytes: 36 * ramGiB)
+            XCTAssertEqual(snap.selectedTier(preference: nil), .studio)
+            XCTAssertEqual(snap.selectedTier(preference: .studio), .studio)
+            XCTAssertEqual(snap.selectedTier(preference: .smart), .smart)
+        }
+        XCTAssertNil(ModelTierDiskUsageSnapshot.placeholder.selectedTier(preference: nil))
 
         // Trim Tier 3 -> Tier 2: ONLY Tier 3 model directories deleted
         let trimToSmart = ModelStorageInspector.trim(to: .smart, roots: roots)
@@ -241,6 +248,8 @@ final class ModelStorageTierTests: XCTestCase {
         XCTAssertEqual(snapAfterSmart.bytesByTier[.studio], 0)
         XCTAssertEqual(snapAfterSmart.installStatusByTier[.core], .installed)
         XCTAssertEqual(snapAfterSmart.installStatusByTier[.smart], .installed)
+        XCTAssertEqual(snapAfterSmart.selectedTier(preference: nil), .smart)
+        XCTAssertEqual(snapAfterSmart.selectedTier(preference: .studio), .studio)
         XCTAssertEqual(snapAfterSmart.installStatusByTier[.studio], .notInstalled)
 
         // User data is 100% untouched

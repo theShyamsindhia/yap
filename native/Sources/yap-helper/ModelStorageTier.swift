@@ -434,6 +434,12 @@ struct ModelTierDiskUsageSnapshot: Equatable, Sendable {
     /// Deterministic hardware recommendation derived from `freeDiskBytes` and `ramBytes`.
     let recommendation: ModelTierRecommendation
 
+    /// Settings reports an explicit preference or, for older configurations, the
+    /// highest complete installation. Disk-space advice is only a download suggestion.
+    func selectedTier(preference: ModelStorageTier?) -> ModelStorageTier? {
+        preference ?? ModelStorageTier.allCases.last { installStatusByTier[$0] == .installed }
+    }
+
     var totalModelBytes: Int64 {
         ModelStorageTier.allCases.reduce(0) { $0 + (bytesByTier[$1] ?? 0) }
     }

@@ -8,6 +8,40 @@ import XCTest
 @testable import yap_helper
 
 final class LocalImageGeneratorTests: XCTestCase {
+    @MainActor
+    func testSpeakImageCloseAvailableThroughoutRendering() {
+        let overlay = SpeakImageOverlay()
+        let model = overlay.model
+        for regenerating in [false, true] {
+            model.phase = regenerating ? .ready : .generating
+            model.isRegenerating = regenerating
+            XCTAssertTrue(model.isRendering)
+            let host = FirstClickHostingView(rootView: SpeakImageOverlayView(model: model))
+            XCTAssertTrue(host.acceptsFirstMouse(for: nil))
+            overlay.hide()
+            XCTAssertFalse(model.isRendering)
+            XCTAssertEqual(model.phase, .hidden)
+        }
+    }
+
+    func testDismissCancelsOnlyOwnedImageWork() async {
+        for owned in [true, false] {
+            let render = Task<GeneratedImageResult, Error> {
+                try await Task.sleep(nanoseconds: 80_000_000)
+                throw LocalImageGenerationError.unreadableImage("fixture")
+            }
+            let waiter = Task { try await LocalImageGenerator.awaitRender(render, owned: owned) }
+            waiter.cancel()
+            do {
+                _ = try await waiter.value
+                XCTFail("No image expected")
+            } catch {
+                XCTAssertEqual(error is CancellationError, owned)
+            }
+            XCTAssertEqual(render.isCancelled, owned)
+        }
+    }
+
     // MARK: - Model Constants & Strict Non-Human Prompt Sanitizer
 
     func testModelConstantsUseFlux2Klein4BApache2() {

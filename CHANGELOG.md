@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.68 · Dec 15, 2026
+
+- Close Speak an Image with one click, Escape, or **Cancel & Close** while an image is rendering or regenerating. Closing cancels that render and prevents a late result from replacing your clipboard.
+- Settings now shows your saved model tier separately from free-space recommendations. If you haven’t picked a tier, Yap highlights the highest fully installed tier.
+
 ## 0.1.67 · Dec 15, 2026
 
 - Dictation now finishes in one pass. If local polish runs late, Yap keeps the formatted text in place. Pressing Return during live typing or final transcription stops further automatic insertion and leaves the full text available to copy.

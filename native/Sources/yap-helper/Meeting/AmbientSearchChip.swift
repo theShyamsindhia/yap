@@ -52,16 +52,26 @@ struct AmbientSearchSettings: View {
                 store.updateConfig { $0.ambientLocalAnswers = enabled }
             })) {
                 Text("On-device answers")
-                Text("Uses your downloaded language model for short English questions and topics. Answers can be wrong. Uses more memory and battery.")
+                Text("Gemma 4 E2B can answer offline when selected and downloaded. Other models can summarize web sources. AI can be wrong.")
             }
-            Toggle(isOn: Binding(get: { store.config.ambientWebSearch }, set: { enabled in
-                store.updateConfig { $0.ambientWebSearch = enabled }
+            Picker("Web search", selection: Binding(get: {
+                !store.config.ambientWebSearch ? 0 : store.config.ambientWebAnswers ? 2 : 1
+            }, set: { mode in
+                store.updateConfig {
+                    $0.ambientWebSearch = mode != 0
+                    $0.ambientWebAnswers = mode == 2
+                }
             })) {
-                Text("Web search")
-                Text("Review the query in the chip. Only clicking Search sends the displayed words to your search engine through your browser.")
+                Text("Off").tag(0)
+                Text("On click").tag(1)
+                Text("Automatic answers").tag(2)
             }
+            Text(store.config.ambientWebAnswers
+                ? "Yap sends eligible spoken questions to DuckDuckGo and Wikipedia automatically. Nearby voices can trigger searches. The chip shows a source and, when available, a local AI summary."
+                : "Automatic answers send spoken questions to DuckDuckGo and Wikipedia, including nearby voices. On click only opens a search when you approve it.")
+                .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             if store.config.ambientWebSearch {
-                Picker("Search engine", selection: Binding(get: { store.config.ambientWebEngine }, set: { engine in
+                Picker("Open full results with", selection: Binding(get: { store.config.ambientWebEngine }, set: { engine in
                     store.updateConfig { $0.ambientWebEngine = engine }
                 })) {
                     ForEach(AmbientWebEngine.allCases, id: \.self) { Text($0.name).tag($0) }
@@ -86,13 +96,24 @@ struct AmbientSearchCard: View {
     var search: () -> Void = {}
 
     private var source: String {
-        if case .answer = answer { return "On-device AI · May be inaccurate" }
-        return hit.source
+        switch answer {
+        case .answer: return "On-device AI · May be inaccurate"
+        case .web(let result): return result.summary == nil ? "Wikipedia · Search result" : "Wikipedia · AI summary"
+        case .searching: return "Searching the web…"
+        default: return hit.source
+        }
+    }
+
+    private var showingWeb: Bool {
+        if case .web = answer { return true }
+        return false
     }
 
     private var summary: String {
         switch answer {
         case .answer(let text): return text
+        case .web(let result): return result.summary ?? result.source.passage
+        case .searching: return hit.detail.isEmpty ? "Looking for a source…" : hit.detail
         case .thinking: return hit.detail.isEmpty ? "Thinking on this Mac…" : hit.detail
         case .unavailable, .idle:
             if !hit.detail.isEmpty { return hit.detail }
@@ -127,7 +148,7 @@ struct AmbientSearchCard: View {
             }
             if expanded {
                 Divider()
-                if !hit.detail.isEmpty {
+                if !hit.detail.isEmpty && !showingWeb {
                     Text(verbatim: hit.detail).font(.callout).fixedSize(horizontal: false, vertical: true)
                 }
                 if let prompt = hit.prompt, prompt.text != hit.title {
@@ -135,11 +156,22 @@ struct AmbientSearchCard: View {
                     Text(verbatim: prompt.text).font(.callout.weight(.semibold)).fixedSize(horizontal: false, vertical: true)
                 }
                 switch answer {
+                case .searching: Text("Looking for a source…").foregroundStyle(.secondary)
+                case .web(let result):
+                    if let summary = result.summary {
+                        Text(verbatim: summary).font(.callout).fixedSize(horizontal: false, vertical: true)
+                    }
+                    Link(destination: result.source.url) {
+                        Label(result.source.title, systemImage: "book.closed")
+                            .font(.callout.weight(.medium)).lineLimit(2)
+                    }.foregroundStyle(Palette.accent)
+                    Text(verbatim: result.source.passage).font(.callout).foregroundStyle(.secondary)
+                        .lineLimit(5).fixedSize(horizontal: false, vertical: true)
                 case .thinking: Text("Thinking on this Mac…").foregroundStyle(.secondary)
                 case .answer(let text):
                     Text(verbatim: text).font(.callout).fixedSize(horizontal: false, vertical: true)
                 case .unavailable where hit.detail.isEmpty:
-                    Text("No local answer available.").foregroundStyle(.secondary)
+                    Text(hit.prompt?.automatic == true ? "No reliable web answer found." : "No local answer available.").foregroundStyle(.secondary)
                 default: EmptyView()
                 }
                 if hit.bookmark == nil, let engine = hit.prompt?.engine {
@@ -178,7 +210,15 @@ final class AmbientSearchChip {
     func update(_ hit: AmbientSearchHit?) {
         latest = hit
         guard hit != current else { return }
-        if expanded && current?.bookmark == nil { return }
+        if expanded && current?.bookmark == nil {
+            // A pinned card may keep a completed answer, but a revised partial
+            // must still cancel its pending automatic transmission.
+            if answer.state == .searching && current?.prompt != hit?.prompt {
+                answer.cancel()
+                draw()
+            }
+            return
+        }
         expanded = false
         present(hit)
     }

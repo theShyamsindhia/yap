@@ -55,6 +55,7 @@ final class AmbientSearchStream {
     private let owner: LylaSpeaker?
     private let webEngine: AmbientWebEngine?
     private let localAnswers: Bool
+    private let webAnswers: Bool
     private let allowed: () -> Bool
     private let savedIDs: () -> [String]
     private let status: (String) -> Void
@@ -74,10 +75,11 @@ final class AmbientSearchStream {
     private var now: Double { ProcessInfo.processInfo.systemUptime }
 
     init(ownerID: String, localAnswers: Bool = false, webEngine: AmbientWebEngine? = nil,
-         allowed: @escaping () -> Bool, savedIDs: @escaping () -> [String],
+         webAnswers: Bool = false, allowed: @escaping () -> Bool, savedIDs: @escaping () -> [String],
          status: @escaping (String) -> Void, open: @escaping (AmbientSearchHit.Bookmark) -> Void) {
         owner = ownerID.isEmpty ? nil : LylaSpeaker(ownerID: ownerID)
         self.webEngine = webEngine
+        self.webAnswers = webAnswers && webEngine != nil
         self.localAnswers = localAnswers
         self.allowed = allowed
         self.savedIDs = savedIDs
@@ -105,6 +107,7 @@ final class AmbientSearchStream {
         chip.canExpand = { [weak self] hit in
             guard let self, self.ready, self.allowed(), self.now - self.lastSpeech < self.lifetime,
                   self.owner == nil || self.proof?.allows(self.owner) == true else { return false }
+            if hit.prompt?.automatic == true && !self.webAnswers { return false }
             return hit.bookmark.map(self.canShow) ?? true
         }
         guard AmbientSearchModel.installed else { status("Download the speech model to start."); return }
@@ -115,7 +118,7 @@ final class AmbientSearchStream {
                 guard let self, !Task.isCancelled else { return }
                 self.gate.after = self.now
                 self.ready = true
-                self.status(self.owner != nil ? "Ready · Voice ID required" :
+                self.status(self.webAnswers ? "Ready · Automatic web answers" : self.owner != nil ? "Ready · Voice ID required" :
                     (self.webEngine == nil ? "Ready · On-device search" : "Ready · Web suggestions"))
             } catch {
                 if !Task.isCancelled { self?.status("Model unavailable. Download it again to retry.") }
@@ -209,12 +212,12 @@ final class AmbientSearchStream {
             watchdog = timer
         }
         let ids = owner == nil ? [] : savedIDs()
-        worker = Task.detached(priority: .utility) { [weak self, model, owner, webEngine, localAnswers] in
+        worker = Task.detached(priority: .utility) { [weak self, model, owner, webEngine, localAnswers, webAnswers] in
             await previous?.value
             guard !Task.isCancelled else { return }
             do {
                 try await Self.run(stream, model: model, owner: owner, ids: ids,
-                                   webEngine: webEngine, localAnswers: localAnswers) { [weak self] hit, proof, end in
+                                   webEngine: webEngine, localAnswers: localAnswers, webAnswers: webAnswers) { [weak self] hit, proof, end in
                     guard let self, ticket == self.generation, !Task.isCancelled else { return }
                     guard self.allowed(), self.now - end < 1.5 else { self.reset(); return }
                     self.proof = proof
@@ -231,7 +234,7 @@ final class AmbientSearchStream {
     }
 
     static func run(_ stream: AsyncStream<Block>, model: StreamingEouAsrManager, owner: LylaSpeaker?, ids: [String],
-                    webEngine: AmbientWebEngine? = nil, localAnswers: Bool = false,
+                    webEngine: AmbientWebEngine? = nil, localAnswers: Bool = false, webAnswers: Bool = false,
                     verify: (LylaSpeaker, [Float]) async -> LylaSpeakerResult = { owner, pcm in
                         await LylaSpeakerVerifier.shared.verify(owner, pcm: pcm)
                     },
@@ -255,7 +258,7 @@ final class AmbientSearchStream {
             if search == nil {
                 guard owner == nil || proof?.allows(owner) == true else { throw CancellationError() }
                 let saved = owner == nil ? [] : AmbientLiveSearch.saved(ids)
-                search = AmbientLiveSearch(passages: AmbientLiveSearch.reference + saved, webEngine: webEngine, localAnswers: localAnswers)
+                search = AmbientLiveSearch(passages: AmbientLiveSearch.reference + saved, webEngine: webEngine, localAnswers: localAnswers, webAnswers: webAnswers)
             }
             var hit: AmbientSearchHit?
             for frame in window {

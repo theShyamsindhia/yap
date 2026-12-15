@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.73 · Dec 15, 2026
+
+- **Ambient live search (Beta)** now offers Automatic answers. When you select it, Yap sends short factual questions to DuckDuckGo Instant Answers and English Wikipedia, then uses a local model to summarize a source for the chip. Expand to check the passage or open full results in your chosen browser search engine.
+- Web search stays off by default. Previous web users keep On click. Nearby voices can trigger automatic searches and filters can miss private details. Choose Off or On click for private conversations.
+- **Offline questions** use the downloaded Gemma 4 E2B model when selected. Yap asks it to skip uncertain answers. AI summaries and answers can still be wrong.
+- **Live typing** checks the original draft again after manual input and gives rich editors more time to confirm a paste. It can preserve a corrected acronym when the final transcript agrees. If the draft cannot be verified, Yap keeps a clipboard backup.
+- **Dictation** better protects ordinary phrases from being merged into similar code names on screen.
+
 ## 0.1.72 · Dec 15, 2026
 
 - **Ambient live search (Beta)** can now answer short English questions using your downloaded on-device language model. Disable On-device answers in Settings → Ambient to keep only local references and any saved matches. AI answers can be inaccurate.

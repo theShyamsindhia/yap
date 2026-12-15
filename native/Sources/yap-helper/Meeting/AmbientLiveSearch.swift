@@ -173,15 +173,17 @@ struct AmbientLiveSearch {
     private let lookup: (String) -> Hit?
     private let webEngine: AmbientWebEngine?
     private let localAnswers: Bool
+    private let webAnswers: Bool
     private var previous = "", cut = ""
     private var pending: Hit?
     private var since = 0.0, lastShown = -10.0, lastSupport = 0.0, changed = 0.0
     private(set) var visible: Hit?
 
     init(passages: [Passage] = reference, webEngine: AmbientWebEngine? = nil, localAnswers: Bool = false,
-         lookup: @escaping (String) -> Hit? = definition) {
+         webAnswers: Bool = false, lookup: @escaping (String) -> Hit? = definition) {
         self.webEngine = webEngine
         self.localAnswers = localAnswers
+        self.webAnswers = webAnswers && webEngine != nil
         items = passages
         self.lookup = lookup
         for (i, p) in items.enumerated() {
@@ -231,9 +233,13 @@ struct AmbientLiveSearch {
             var next = top(query)
             if (webEngine != nil || localAnswers), !query.recall, next?.bookmark == nil {
                 let question = AmbientSearchPrompt.suggestion(text)
-                // Prefer an existing source over generating a second, possibly
-                // contradictory explanation. Never send saved passages to the model.
-                if let title = next?.title, webEngine != nil {
+                // A matched bookmark cannot reach either the model or the web.
+                // Keep the offline entry available while web evidence is fetched.
+                if webAnswers, let question, AmbientSearchPrompt.canSend(question, from: text) {
+                    if next == nil { next = Hit(title: question, detail: "", source: "Web search") }
+                    next?.prompt = AmbientSearchPrompt(text: question, engine: webEngine,
+                                                       askModel: localAnswers, automatic: true)
+                } else if let title = next?.title, webEngine != nil {
                     next?.prompt = AmbientSearchPrompt(text: question ?? title, engine: webEngine, askModel: false)
                 } else if next == nil, let question {
                     let askModel = localAnswers && !AmbientSearchPrompt.needsWeb(question)
@@ -246,7 +252,7 @@ struct AmbientLiveSearch {
             if next != pending {
                 // Invalidate a revised question immediately so the old model answer
                 // cannot race the next partial or spend its inference budget.
-                if visible?.prompt?.askModel == true && visible?.prompt != next?.prompt { visible = nil }
+                if visible?.prompt != nil && visible?.prompt != next?.prompt { visible = nil }
                 pending = next
                 since = now
             }
@@ -254,7 +260,7 @@ struct AmbientLiveSearch {
         if now - changed >= 3 { pending = nil; visible = nil }
         if pending == visible { lastSupport = now; return visible }
         if now - lastSupport >= 0.768 { visible = nil }
-        if let pending, now - since >= (pending.detail.isEmpty ? 0.5 : 0.2), now - lastShown >= 1.5 {
+        if let pending, now - since >= (pending.detail.isEmpty || pending.prompt?.automatic == true ? 0.5 : 0.2), now - lastShown >= 1.5 {
             visible = pending
             lastShown = now
             lastSupport = now

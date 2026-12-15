@@ -297,6 +297,9 @@ final class VibeAnalyticsTests: XCTestCase {
         let mayank = report.speakers.first { $0.displayName == "Mayank" }
         let hitesh = report.speakers.first { $0.displayName == "Hitesh" }
         // Mayank: 30w/12.5s=144 ×12.5, 30w/10s=180 ×10, 30w/3s=280 (clamped from 600) ×3 → 4440 / 25.5 = 174.
+        XCTAssertEqual(report.voiceDNA.speakingSeconds, 33)
+        XCTAssertEqual(report.speakers.first { $0.isYou }?.speakingSeconds, 33)
+        XCTAssertEqual(mayank?.speakingSeconds, 25.5)
         XCTAssertEqual(mayank?.wordsPerMinute, 174)
         XCTAssertEqual(hitesh?.wordsPerMinute, 103) // 30 / 17.5 s
         XCTAssertNotEqual(mayank?.chillScore, nil)
@@ -329,6 +332,7 @@ final class VibeAnalyticsTests: XCTestCase {
         let combined = VibeAnalytics.buildReport(history: [], meetings: [pair, group])
         XCTAssertEqual(combined.voiceDNA.equalSharePercent, 33) // (40/4 + 20/2) / 60
         let peer = try XCTUnwrap(combined.speakerProfile(for: "mayank"))
+        XCTAssertEqual(peer.voiceDNA.speakingSeconds, 25)
         XCTAssertEqual(peer.voiceDNA.meetingTalkSharePercent, 42)
         XCTAssertEqual(peer.voiceDNA.airtimeCallCount, 2)
         XCTAssertEqual(combined.speakers.first { $0.id == "mayank" }?.talkSharePercent, 42)
@@ -774,6 +778,22 @@ final class VibeAnalyticsTests: XCTestCase {
 }
 
 extension VibeAnalyticsTests {
+    func testSpeakingTimeIncludesSoloUntaggedCallsWithoutChangingShare() throws {
+        let group = dnaMeeting(id: "group", you: 10, mayank: 10)
+        var solo = dnaMeeting(id: "solo", you: 0, mayank: 3)
+        solo.segments = [solo.segments[1]]
+        solo.segments[0].emotion = nil
+        let report = VibeAnalytics.buildReport(history: [], meetings: [group, solo])
+        let person = try XCTUnwrap(report.speakerProfile(for: "mayank"))
+        XCTAssertEqual(person.voiceDNA.speakingSeconds, 13)
+        XCTAssertEqual(person.voiceDNA.meetingTalkSharePercent, 50)
+        XCTAssertEqual(report.trends.grouped(.conversations("mayank"), by: .week).first?.sample.value(.speakingTime), 13)
+        XCTAssertNil(VibeAnalytics.speakingTime(0))
+        XCTAssertEqual(VibeAnalytics.speakingTime(0.3), "<1s")
+        XCTAssertEqual(VibeAnalytics.speakingTime(74), "1m 14s")
+        XCTAssertEqual(VibeAnalytics.speakingTime(3780), "1h 3m")
+    }
+
     func testSpeakingTrendsUseDatedSourcesAndWeightedTotalsBeyondTwoWeeks() throws {
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = try XCTUnwrap(TimeZone(identifier: "Asia/Kolkata"))
@@ -820,6 +840,8 @@ extension VibeAnalyticsTests {
         let total = try XCTUnwrap(months.first?.sample)
         XCTAssertEqual(total.turns, 2)
         XCTAssertEqual(total.calls, 2)
+        XCTAssertEqual(report.voiceDNA.speakingSeconds, 55)
+        XCTAssertEqual(total.value(.speakingTime), 45)
         XCTAssertEqual(total.value(.airtime), 45)
         XCTAssertEqual(total.equalShare, 50)
         XCTAssertEqual(total.value(.pace), 41)

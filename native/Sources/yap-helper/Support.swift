@@ -347,6 +347,8 @@ struct Config: Codable, Equatable {
     var ambientDeferOnBatteryThermal = true
     /// Headphones-On Awareness: spot door knocks, alarms, phone rings, and someone calling your name while Ambient is on.
     var ambientRoomAlerts = true
+    var ambientLiveSearch = false
+    var ambientSearchOwnerID = ""
     /// Optional extra comma-separated wake names for Ambient name-call alerts (in addition to your Voice ID name).
     var ambientAlertNames = ""
     /// Automatically extract spoken commitments ("I'll send…", "Remind me to…") into Home → Open Loops.
@@ -471,6 +473,8 @@ struct Config: Codable, Equatable {
         lylaAllowSend = lylaEnabled && decode(Bool.self, forKey: .lylaAllowSend, default: false)
         ambientDeferOnBatteryThermal = decode(
             Bool.self, forKey: .ambientDeferOnBatteryThermal, default: ambientDeferOnBatteryThermal)
+        ambientLiveSearch = decode(Bool.self, forKey: .ambientLiveSearch, default: false)
+        ambientSearchOwnerID = decode(String.self, forKey: .ambientSearchOwnerID, default: "")
         ambientRoomAlerts = decode(Bool.self, forKey: .ambientRoomAlerts, default: ambientRoomAlerts)
         ambientAlertNames = String(
             decode(String.self, forKey: .ambientAlertNames, default: ambientAlertNames)

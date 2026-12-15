@@ -830,3 +830,11 @@ final class InverseTextNormalizationTests: XCTestCase {
         }
     }
 }
+
+extension FormatterTests {
+    func testStrandedModifierBeforeRepeatedVerb() {
+        assertFormats("It works pretty it works perfectly here right now.", "It works perfectly here right now.")
+        assertFormats("It looks pretty it looks perfectly fine.", "It looks pretty it looks perfectly fine.")
+        assertFormats("It works pretty well. It works perfectly here.", "It works pretty well. It works perfectly here.")
+    }
+}

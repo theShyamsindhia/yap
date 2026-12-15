@@ -1452,6 +1452,10 @@ enum Vocabulary {
 
     private static func matches(_ span: Span, term: String, termKey: [UInt8], scratch: inout DistanceScratch) -> Bool {
         guard termKey.count >= 4, !span.key.isEmpty else { return false }
+        // The CTC path must respect the same prose guard as snap and
+        // soundAlike. Explicit aliases are accepted before this check.
+        if span.wordKeys.count > 1, term.first?.isLowercase == true,
+           !term.contains(" "), term.dropFirst().contains(where: \.isUppercase) { return false }
         if span.key == termKey { return span.text.lowercased() != term.lowercased() }
 
         let score = similarity(span.key, termKey, scratch: &scratch)

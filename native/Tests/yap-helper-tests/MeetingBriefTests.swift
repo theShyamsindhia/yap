@@ -95,7 +95,7 @@ final class MeetingBriefTests: XCTestCase {
                 enabled: true, doc: Self.doc(text: "short"), notes: words, existing: nil), "notes count")
         let agent = MeetingAgentSurface(panels: [AgentPanel(id: "summary", title: "S", blocks: [.markdown(MarkdownBlock(text: "x"))])])
         XCTAssertFalse(MeetingBriefGenerator.shouldGenerate(enabled: true, doc: doc, notes: "", existing: agent))
-        let own = MeetingAgentSurface(panels: [AgentPanel(id: "yap-brief", title: "B", blocks: [.markdown(MarkdownBlock(text: "x"))])])
+        let own = MeetingAgentSurface(panels: [AgentPanel(id: "yap-brief", title: "B", source: AgentPanelSource(agent: "yap"), blocks: [.markdown(MarkdownBlock(text: "x"))])])
         XCTAssertTrue(MeetingBriefGenerator.shouldGenerate(enabled: true, doc: doc, notes: "", existing: own))
         doc.isAmbient = true
         XCTAssertFalse(MeetingBriefGenerator.shouldGenerate(enabled: true, doc: doc, notes: "", existing: nil))
@@ -198,6 +198,7 @@ final class MeetingBriefTests: XCTestCase {
         let raw = "ACTION ITEMS:\n- A task | Raj and Speaker 1 | -\n- B task | Raj, Priya | -\n- C task | Speaker 1 & Speaker 2 | -\n- D task | Ana y Luis | -"
         let b = try XCTUnwrap(MeetingBriefGenerator.parse(raw))
         XCTAssertEqual(b.actions.map(\.owner), ["Raj", "Raj, Priya", nil, "Ana, Luis"])
+        XCTAssertTrue(b.actions.allSatisfy(\.sharedOwner))
     }
 
     func testEventsParseWithADayAndDemoteWhenThereIsNone() throws {

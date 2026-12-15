@@ -176,6 +176,8 @@ Yap records Zoom, Google Meet, Microsoft Teams, or any call straight from your M
   <img src="docs/images/meeting-multitrack.png" width="880" alt="Yap multitrack meeting timeline with per-speaker lanes and transcript">
 </p>
 
+- **Meeting briefs** use the local model to summarize longer meetings, decisions, open questions, action items and scheduled events. Yap skips Ambient recordings and meetings that already have a custom agent panel.
+- **Apple Reminders and Calendar** are available from the brief. Add open tasks to your default list or add scheduled events to Calendar. Under **Settings → Meetings**, optionally add just your own tasks from new briefs automatically and sync completion or reopening in both directions. Both options start off. Check the names and dates the model suggests. Calendar stays manual, and edits and deletions stay separate. Your Apple accounts may sync exported items to other devices.
 - **LocalVQE voice isolation, CAM++ stitching & tiered Voice ID** (`Mayank ?`) with 1-click Confirm / Switch / Unknown and playable voice samples right inside the speaker dialog.
 - **Nearby rooms with Yap Chime:** pair nearby Macs over local Wi-Fi using a 0.8 s audible room check (with 2-word spoken fallback), fuse multi-mic audio, and automatically sync only the speakers in that room.
 - **Ambient timeline & contextual Open Loops:** opt-in passive capture with a dedicated conversation reader, 90 s chapter scoping, compact promise pills with turn-context popovers, Privacy Mute, and one-click Forget.

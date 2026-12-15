@@ -20,8 +20,10 @@ final class MeetingBriefLiveEvalTests: XCTestCase {
     }
 
     private static func all(_ b: MeetingBrief) -> String {
-        ([b.summary] + b.decisions + b.openQuestions + b.actions.flatMap { [$0.text, $0.owner ?? "", $0.due ?? ""] }
-            + b.events.flatMap { [$0.title, $0.when] }).joined(separator: " ").lowercased()
+        var fields = [b.summary] + b.decisions + b.openQuestions
+        for action in b.actions { fields.append(contentsOf: [action.text, action.owner ?? "", action.due ?? ""]) }
+        for event in b.events { fields.append(contentsOf: [event.title, event.when]) }
+        return fields.joined(separator: " ").lowercased()
     }
 
     private static func language(_ s: String) -> String? {

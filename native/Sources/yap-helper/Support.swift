@@ -221,6 +221,8 @@ struct Config: Codable, Equatable {
     /// Write a short on-device brief (summary, decisions, open questions, action items) into the
     /// meeting rail when a meeting ends and no agent has written panels.
     var meetingBrief = true
+    var meetingAutoReminders = false
+    var meetingReminderSync = false
     /// On-device language model for polish, Read Aloud rewording, titles, and moments. `.auto` picks
     /// by this Mac's memory (Qwen 3.5 0.8B under 16 GB, Gemma 4 E2B otherwise).
     var localLLMModel = LocalLLMModelChoice.auto
@@ -408,6 +410,8 @@ struct Config: Codable, Equatable {
         paste = decode(Paste.self, forKey: .paste, default: paste)
         format = decode(Bool.self, forKey: .format, default: format)
         localPolish = decode(Bool.self, forKey: .localPolish, default: localPolish)
+        meetingAutoReminders = decode(Bool.self, forKey: .meetingAutoReminders, default: false)
+        meetingReminderSync = decode(Bool.self, forKey: .meetingReminderSync, default: false)
         meetingBrief = decode(Bool.self, forKey: .meetingBrief, default: meetingBrief)
         localLLMModel = decode(LocalLLMModelChoice.self, forKey: .localLLMModel, default: localLLMModel)
         selectedModelTier = decode(ModelStorageTier?.self, forKey: .selectedModelTier, default: nil)

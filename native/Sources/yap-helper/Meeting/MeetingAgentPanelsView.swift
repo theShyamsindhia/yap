@@ -504,6 +504,7 @@ struct ChecklistBlockView: View {
                 row(item)
             }
             if panelId == MeetingBriefGenerator.panelId, block.id == MeetingBriefGenerator.actionsBlockId,
+                store.selectedMeetingAgentSurface?.panels.first(where: { $0.id == panelId })?.source?.agent == MeetingBriefGenerator.agentName,
                 store.selectedMeetingId != nil
             {
                 remindersRow
@@ -517,7 +518,7 @@ struct ChecklistBlockView: View {
     /// draws merged panels), the same values the checkboxes show.
     private var pendingReminderItems: [ChecklistItem] {
         guard let meetingId = store.selectedMeetingId else { return [] }
-        let exported = MeetingReminderExporter.exportedKeys()
+        let exported = store.briefReminderKeys
         return block.items.filter { item in
             !item.checked
                 && !exported.contains(MeetingReminderExporter.ledgerKey(meetingId: meetingId, itemId: item.id))
@@ -536,19 +537,13 @@ struct ChecklistBlockView: View {
     private func addToReminders(_ items: [ChecklistItem]) {
         guard let meetingId = store.selectedMeetingId, !items.isEmpty, reminderStatus[meetingId] != .working
         else { return }
-        let record = store.meetingSessions.first { $0.id == meetingId }
-        let schedule = MeetingReminderExporter.BriefSchedule.load(in: MeetingStore.sessionDirectory(id: meetingId))
-        let drafts = MeetingReminderExporter.drafts(
-            items: items, meetingTitle: record?.title ?? "Meeting",
-            meetingDate: record.flatMap { ISO8601DateFormatter().date(from: $0.createdAt) },
-            schedule: schedule?.actions ?? [:])
         reminderStatus[meetingId] = .working
         Task { @MainActor in
             do {
-                let count = try await MeetingReminderExporter.export(drafts)
-                MeetingReminderExporter.record(
-                    drafts.map { MeetingReminderExporter.ledgerKey(meetingId: meetingId, itemId: $0.itemId) })
-                reminderStatus[meetingId] = .done("Added \(count) to Reminders")
+                try await MeetingReminderSync.requestAccess()
+                let count = try await MeetingReminderSync.shared.export(meetingID: meetingId, items: items, automatic: false)
+                store.refreshBriefReminderKeys()
+                reminderStatus[meetingId] = .done(count == 0 ? "Nothing left to add" : "Added \(count) to Reminders")
             } catch {
                 reminderStatus[meetingId] = .failed(error.localizedDescription)
             }
@@ -691,6 +686,7 @@ struct ListBlockView: View {
 
     private var isBriefEvents: Bool {
         panelId == MeetingBriefGenerator.panelId && block.id == MeetingBriefGenerator.eventsBlockId
+            && store.selectedMeetingAgentSurface?.panels.first(where: { $0.id == panelId })?.source?.agent == MeetingBriefGenerator.agentName
             && store.selectedMeetingId != nil
     }
 
@@ -709,7 +705,7 @@ struct ListBlockView: View {
         let schedule = MeetingReminderExporter.BriefSchedule.load(in: MeetingStore.sessionDirectory(id: meetingId))
         let drafts = MeetingReminderExporter.eventDrafts(
             items: items, meetingTitle: record?.title ?? "Meeting",
-            meetingDate: record.flatMap { ISO8601DateFormatter().date(from: $0.createdAt) },
+            meetingDate: record?.createdDate,
             schedule: schedule?.events ?? [:])
         guard !drafts.isEmpty else {
             calendarStatus[meetingId] = .failed("Couldn't read a date for these events. Add them by hand.")
@@ -718,10 +714,8 @@ struct ListBlockView: View {
         calendarStatus[meetingId] = .working
         Task { @MainActor in
             do {
-                let count = try await MeetingReminderExporter.exportEvents(drafts)
-                MeetingReminderExporter.record(
-                    drafts.map { MeetingReminderExporter.ledgerKey(meetingId: meetingId, itemId: "event:" + $0.itemId) })
-                let skipped = items.count - count
+                let count = try await MeetingReminderExporter.exportEvents(drafts, meetingID: meetingId)
+                let skipped = items.count - drafts.count
                 calendarStatus[meetingId] = .done(
                     "Added \(count) to Calendar" + (skipped > 0 ? ", \(skipped) without a readable date" : ""))
             } catch {

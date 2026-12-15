@@ -2389,7 +2389,7 @@ final class LiveDictationTyper: @unchecked Sendable {
                 of: el,
                 pid: pid,
                 timeout: 0.05,
-                maxBeforeChars: 8
+                maxBeforeChars: LiveDraftEdit.prefixLength
             )
             initialTextBeforeCaret = initial?.textBeforeCaret
             initialCaretLocation = initial?.selectionLocation
@@ -3041,9 +3041,9 @@ final class LiveDictationTyper: @unchecked Sendable {
                 patch.needsRecovery(before: before, after: alreadyTypedText, final: effectiveFinalPasteText)) {
                 // Never auto-submit a partial draft or paste over an unverified field.
                 let payload = SmartClipboardPayload(text: finalText, kind: .fullText,
-                    toastTitle: "Full dictation copied", toastDetail: "Replace the unfinished text with ⌘V")
+                    toastTitle: "Full dictation copied", toastDetail: "Couldn’t verify the final edit. Paste only if needed.")
                 Inserter.copyPlainText(payload.text, transient: false)
-                Log.info("live typing: incomplete final edit, copied full dictation (draft=\(before.count) final=\(effectiveFinalPasteText.count) touched=\(userTouched) repair=\(repair))")
+                Log.info("live typing: unverified final edit, copied full dictation (draft=\(before.count) final=\(effectiveFinalPasteText.count) touched=\(userTouched) repair=\(repair))")
                 finishVisualsAndLocator(immediately: false)
                 resetState()
                 return .detachedCopied(payload: payload)
@@ -3441,28 +3441,55 @@ final class LiveDictationTyper: @unchecked Sendable {
             !Task.isCancelled && sessionID == session && stateMachine.state == .live &&
                 !userTouched && stateMachine.everLeftLive == returned && verifyOriginFocusLocked()
         }
-        guard stillActive() else { return .uncertain }
-        guard let field = LiveDraftEdit.Field.read(element) else { return .unavailable }
-        guard let edit = LiveDraftEdit(field: field, start: start, prefix: prefix,
-                                       typed: alreadyTypedText, final: final) else { return .uncertain }
+        func failed(_ reason: String) -> DraftRepair {
+            Log.info("live typing: final verification failed (\(reason))")
+            return .uncertain
+        }
+        guard stillActive() else { return failed("focus") }
+        var candidate: LiveDraftEdit?
+        var observed: LiveDraftEdit.Field?
+        for source in [LiveDraftEdit.Field.Source.value, .range] {
+            guard let field = LiveDraftEdit.Field.read(element, source: source) else { continue }
+            observed = field
+            if LiveDraftEdit.alreadyFinal(final, in: field, start: start, prefix: prefix) {
+                guard stillActive() else { return failed("focus") }
+                Log.info("live typing: final text already present (\(source))")
+                return .landed
+            }
+            if let edit = LiveDraftEdit(field: field, start: start, prefix: prefix,
+                                        typed: alreadyTypedText, final: final) {
+                candidate = edit
+                break
+            }
+        }
+        guard let edit = candidate else {
+            guard let observed else { return .unavailable }
+            if observed.selection.length != 0 { return failed("selection") }
+            let delta = observed.selection.location - start - alreadyTypedText.utf16.count
+            return failed(delta == 0 ? "content or prefix" : "caret delta=\(delta)")
+        }
+        func readBack() -> LiveDraftEdit.Field? {
+            LiveDraftEdit.Field.read(element, source: edit.original.source)
+        }
         var settable = DarwinBoolean(false)
         guard AXUIElementIsAttributeSettable(element, kAXSelectedTextRangeAttribute as CFString,
                                              &settable) == .success, settable.boolValue else { return .unavailable }
-        guard stillActive(), LiveDraftEdit.Field.select(edit.range, in: element) else { return .uncertain }
+        guard stillActive(), LiveDraftEdit.Field.select(edit.range, in: element) else { return failed("select") }
         func verified() -> Bool {
-            stillActive() && LiveDraftEdit.Field.read(element).map(edit.selected) == true
+            stillActive() && readBack().map(edit.selected) == true
         }
         if !verified() { try? await Task.sleep(nanoseconds: 20_000_000) }
-        guard verified(), Inserter.pasteLiveSelection(final, pid: pid, verified: verified) else { return .uncertain }
+        guard verified() else { return failed("selection readback") }
+        guard Inserter.pasteLiveSelection(final, pid: pid, verified: verified) else { return failed("paste") }
         for delay: UInt64 in [12, 24, 48, 96] {
             try? await Task.sleep(nanoseconds: delay * 1_000_000)
-            guard stillActive() else { return .uncertain }
-            if let result = LiveDraftEdit.Field.read(element), edit.landed(result) {
-                Log.info("live typing: verified final draft replacement")
+            guard stillActive() else { return failed("focus after paste") }
+            if let result = readBack(), edit.landed(result) {
+                Log.info("live typing: verified final draft replacement (\(edit.original.source))")
                 return .landed
             }
         }
-        return .uncertain
+        return failed("paste readback")
     }
 
     @MainActor

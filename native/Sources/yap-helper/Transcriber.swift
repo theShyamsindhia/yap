@@ -918,12 +918,32 @@ extension Transcriber {
             cbw: plan.sizeConfig.cbw, marginSeconds: 0.5,
             minSimilarity: max(plan.sizeConfig.minSimilarity, plan.context.minSimilarity))
         var margins: [String: Float] = [:]
-        let targetTerms = Set(plan.classBTriggers.values.flatMap { $0 }.map { $0.lowercased() })
-        for candidate in evidence.candidates where targetTerms.contains(candidate.canonicalTerm.lowercased()) {
-            guard let vocab = candidate.rawVocabularyCTCScore, let original = candidate.rawOriginalCTCScore else {
-                continue
+        let keys = evidence.baseWords.map { EditDiff.matchKey($0.trimmingCharacters(in: .punctuationCharacters)) }
+        var counts: [String: Int] = [:]
+        let ordinals = keys.map { key in
+            let ordinal = counts[key, default: 0]
+            counts[key] = ordinal + 1
+            return ordinal
+        }
+        for candidate in evidence.candidates {
+            guard let vocab = candidate.rawVocabularyCTCScore, let original = candidate.rawOriginalCTCScore,
+                  (vocab - original).isFinite else { continue }
+            let heard = EditDiff.tokens(in: candidate.basePhrase).map(\.key).joined(separator: " ")
+            guard plan.classBTriggers[heard]?.contains(where: {
+                $0.lowercased() == candidate.canonicalTerm.lowercased()
+            }) == true else { continue }
+            let key: String
+            if !heard.contains(" ") {
+                // Use the ASR word range, never the strongest score from another occurrence.
+                let index = candidate.wordRange.lowerBound
+                guard candidate.wordRange.count == 1, keys.indices.contains(index), keys[index] == heard,
+                      let count = counts[heard] else { continue }
+                key = LearnedRules.acousticKey(heard: heard, intended: candidate.canonicalTerm,
+                                               occurrence: ordinals[index], count: count)
+            } else {
+                guard EditDiff.count(of: heard, in: lowered) == 1 else { continue }
+                key = LearnedRules.acousticKey(heard: heard, intended: candidate.canonicalTerm)
             }
-            let key = LearnedRules.acousticKey(heard: candidate.basePhrase, intended: candidate.canonicalTerm)
             margins[key] = max(margins[key] ?? -.infinity, vocab - original)
         }
         return margins

@@ -79,7 +79,12 @@ struct PolishRequestKey: Hashable, Sendable {
     let learnedVersion: Int
     let voiceCommandsFingerprint: Int
 
-    init(takeID: UInt64, raw: String, context: TakePolishContext, screenVersion: Int) {
+    // Identical ASR text can carry different evidence for a learned spelling at key-up.
+    let acoustic: [String: Float]
+
+    init(takeID: UInt64, raw: String, context: TakePolishContext, screenVersion: Int,
+         acoustic: [String: Float] = [:]) {
+        self.acoustic = acoustic
         self.takeID = takeID
         self.raw = raw
         self.format = context.format
@@ -286,7 +291,6 @@ actor SpeculativePolisher {
     /// speculative task for a different `raw` is cancelled immediately (latest-wins).
     func submitSpeculative(
         key: PolishRequestKey,
-        acoustic: [String: Float] = [:],
         context: TakePolishContext,
         screen: ScreenVocabulary?,
         onComplete: @escaping @Sendable (PolishRequestKey, SyncPolishMemo.Entry) -> Void
@@ -299,7 +303,7 @@ actor SpeculativePolisher {
         }
         cancelOtherSpeculativeTasks(keeping: key)
         let task = ensureTask(
-            key: key, acoustic: acoustic, context: context, screen: screen, priority: "speculative")
+            key: key, context: context, screen: screen, priority: "speculative")
         Task.detached(priority: .userInitiated) {
             let entry = await task.value
             guard !Task.isCancelled else { return }
@@ -337,7 +341,7 @@ actor SpeculativePolisher {
 
         let key = PolishRequestKey(takeID: takeID, raw: committedText, context: context, screenVersion: screenVersion)
         if syncMemo.get(key) != nil || inFlight[key] != nil { return }
-        _ = ensureTask(key: key, acoustic: [:], context: context, screen: screen, priority: "speculative")
+        _ = ensureTask(key: key, context: context, screen: screen, priority: "speculative")
     }
 
     /// Resolves the final key-up output for `key`:
@@ -347,7 +351,6 @@ actor SpeculativePolisher {
     ///   (preempting stale work in `yap-mlx`), and passes `lastDraftByTake[takeID]` as `draftHint`.
     func resolveFinal(
         key: PolishRequestKey,
-        acoustic: [String: Float] = [:],
         context: TakePolishContext,
         screen: ScreenVocabulary?
     ) async -> SyncPolishMemo.Entry {
@@ -358,7 +361,7 @@ actor SpeculativePolisher {
             return await existing.value
         }
         cancelOtherSpeculativeTasks(keeping: key)
-        let task = ensureTask(key: key, acoustic: acoustic, context: context, screen: screen, priority: "final")
+        let task = ensureTask(key: key, context: context, screen: screen, priority: "final")
         return await task.value
     }
 
@@ -371,7 +374,6 @@ actor SpeculativePolisher {
     ///   parallel from the start) and cancels outstanding polish.
     func resolveFinalWithDeadline(
         key: PolishRequestKey,
-        acoustic: [String: Float] = [:],
         context: TakePolishContext,
         screen: ScreenVocabulary?,
         deadlineMs: Int = SpeculativePolisher.keyUpPolishDeadlineMs
@@ -380,7 +382,7 @@ actor SpeculativePolisher {
             return .ready(cached)
         }
         guard context.localPolish else {
-            return .ready(await resolveFinal(key: key, acoustic: acoustic, context: context, screen: screen))
+            return .ready(await resolveFinal(key: key, context: context, screen: screen))
         }
 
         let polishTask: Task<SyncPolishMemo.Entry, Never>
@@ -388,14 +390,14 @@ actor SpeculativePolisher {
             polishTask = existing
         } else {
             cancelOtherSpeculativeTasks(keeping: key)
-            polishTask = ensureTask(key: key, acoustic: acoustic, context: context, screen: screen, priority: "final")
+            polishTask = ensureTask(key: key, context: context, screen: screen, priority: "final")
         }
 
         let finalizer = self.finalizer
         let deterministicTask = Task<SyncPolishMemo.Entry, Never>(priority: .userInitiated) {
             let t0 = CFAbsoluteTimeGetCurrent()
             let output = await finalizer(PolishWork(
-                raw: key.raw, context: context, screen: screen, acoustic: acoustic,
+                raw: key.raw, context: context, screen: screen, acoustic: key.acoustic,
                 localPolish: false, priority: nil, group: nil, seq: nil, draftHint: nil))
             let elapsedMs = Int(((CFAbsoluteTimeGetCurrent() - t0) * 1000.0).rounded())
             return SyncPolishMemo.Entry(output: output, elapsedMs: elapsedMs)
@@ -438,7 +440,6 @@ actor SpeculativePolisher {
 
     private func ensureTask(
         key: PolishRequestKey,
-        acoustic: [String: Float],
         context: TakePolishContext,
         screen: ScreenVocabulary?,
         priority: String
@@ -456,7 +457,7 @@ actor SpeculativePolisher {
         let task = Task<SyncPolishMemo.Entry, Never>(priority: .userInitiated) {
             let t0 = CFAbsoluteTimeGetCurrent()
             let output = await finalizer(PolishWork(
-                raw: key.raw, context: context, screen: screen, acoustic: acoustic,
+                raw: key.raw, context: context, screen: screen, acoustic: key.acoustic,
                 localPolish: context.localPolish, priority: priority, group: group,
                 seq: nextSeq, draftHint: draftHint))
             let elapsedMs = Int(((CFAbsoluteTimeGetCurrent() - t0) * 1000.0).rounded())

@@ -449,7 +449,7 @@ enum ScreenContext {
         return role == "AXWebArea"
     }
 
-    private static func stringForCFRange(_ element: AXUIElement, location: Int, length: Int) -> String? {
+    static func stringForCFRange(_ element: AXUIElement, location: Int, length: Int) -> String? {
         guard location >= 0, length >= 0 else { return nil }
         if length == 0 { return "" }
         var range = CFRange(location: location, length: length)

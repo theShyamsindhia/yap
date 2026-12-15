@@ -1690,7 +1690,7 @@ extension LiveTypingTests {
         XCTAssertEqual(box.livePartial(take: 7, timeline: timeline(2.04), screenVersion: 8), "hello")
         XCTAssertNil(accepted(timeline(2.04)))
         XCTAssertTrue(box.extendCoverageIfUnchanged(take: 7, loudEnd: 2, coveredEnd: 2.12,
-                                                    raw: "hello", screenVersion: 8))
+                                                    raw: "hello", screenVersion: 8, acoustic: ["term": 2]))
         box.seal(take: 7)
         XCTAssertEqual(accepted(timeline(2.15))?.text, "hello")
         XCTAssertEqual(accepted(timeline(2.15))?.acoustic, ["term": 2])
@@ -1775,6 +1775,46 @@ extension LiveTypingTests {
         // The shifted anchor holds back two uncertain tokens until the cursor rebases.
         XCTAssertEqual(show(revised).appendWords, ["today"])
         XCTAssertEqual(show(revised + " please").appendWords, ["before", "noon", "please"])
+    }
+
+    func testRichDraftUsesOneCoordinateSystemAndPreservesAttachments() throws {
+        let prefix = "A paragraph\n\n🍎\u{fffc} "
+        let start = prefix.utf16.count
+        let typed = "What is the file name "
+        let final = "What is the file name? "
+        let before = String(prefix.suffix(7)).replacingOccurrences(of: "\u{fffc}", with: "")
+        let caret = NSRange(location: start + typed.utf16.count, length: 0)
+        let flattened = LiveDraftEdit.Field(value: prefix.replacingOccurrences(of: "\u{fffc}", with: "") + typed,
+                                            selection: caret)
+        XCTAssertNil(LiveDraftEdit(field: flattened, start: start, prefix: before, typed: typed, final: final))
+        let field = LiveDraftEdit.Field(value: prefix + typed, selection: caret, source: .range)
+        let edit = try XCTUnwrap(LiveDraftEdit(field: field, start: start, prefix: before, typed: typed, final: final))
+        XCTAssertEqual(edit.range, NSRange(location: start, length: typed.utf16.count))
+        XCTAssertFalse(edit.selected(.init(value: field.value, selection: edit.range)))
+        XCTAssertTrue(edit.selected(.init(value: field.value, selection: edit.range, source: .range)))
+        let landed = LiveDraftEdit.Field(value: prefix + final.dropLast(),
+            selection: NSRange(location: start + final.utf16.count - 1, length: 0), source: .range)
+        XCTAssertTrue(edit.landed(landed))
+        XCTAssertTrue(LiveDraftEdit.alreadyFinal(final, in: landed, start: start, prefix: before))
+        XCTAssertFalse(LiveDraftEdit.alreadyFinal(final, in: field, start: start, prefix: before))
+        XCTAssertFalse(LiveDraftEdit.alreadyFinal(final, in: landed, start: start + 1, prefix: before))
+        XCTAssertFalse(LiveDraftEdit.alreadyFinal(final, in: landed, start: start, prefix: "wrong"))
+        XCTAssertFalse(LiveDraftEdit.alreadyFinal(final, in: landed, start: start, prefix: before + "x"))
+    }
+
+    func testTrimmedDraftSpaceOnlyAllowedAtFieldEnd() throws {
+        let caret = NSRange(location: 4, length: 0)
+        func edit(_ value: String, _ typed: String = "file ") -> LiveDraftEdit? {
+            LiveDraftEdit(field: .init(value: value, selection: caret),
+                          start: 0, prefix: "", typed: typed, final: "File.")
+        }
+        XCTAssertEqual(try XCTUnwrap(edit("file")).range, NSRange(location: 0, length: 4))
+        XCTAssertNil(edit("file "))
+        XCTAssertNil(edit("file another file"))
+        XCTAssertNil(edit("fileX"))
+        XCTAssertNil(edit("filE"))
+        XCTAssertNil(edit("fi\u{fffc}e", "fi\u{fffc}e "))
+        XCTAssertNil(edit("fil"))
     }
 
     func testLongLiveDraftOwnershipAndReadback() throws {

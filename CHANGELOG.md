@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.75 · Dec 16, 2026
+
+- **Meeting briefs** bring a summary, decisions, open questions, tasks and scheduled events into the meeting sidebar. Yap uses the local model on longer meetings and leaves custom agent panels alone.
+- **Add to Reminders** saves open tasks to your default list. **Add to Calendar** adds scheduled events when you click it. Review names and dates before exporting.
+- **Settings → Meetings** has two independent options for Apple Reminders. Automatically add tasks assigned to you in new briefs, or keep completion and reopening in sync for reminders added by Yap. Both start off. Titles, due dates and deletions stay separate. Your Apple account may sync exported items to other devices.
+- **Mark as me** in the speaker editor or right-click menu lets you make a saved speaker your Voice ID. If you already have one, review the merge to keep your profile and combine compatible samples. Yap blocks unsafe merges and keeps uncertain labels unconfirmed.
+
 ## 0.1.74 · Dec 15, 2026
 
 - **Vibes** opens with speaking time. Pick Participation, Delivery, Curiosity or Tone, or pin up to three stats of your own. Conversations and dictations keep separate pins. The top-right cards button opens your layouts and sharing tools.

@@ -349,6 +349,9 @@ struct Config: Codable, Equatable {
     var ambientRoomAlerts = true
     var ambientLiveSearch = false
     var ambientSearchOwnerID = ""
+    var ambientLocalAnswers = true
+    var ambientWebSearch = false
+    var ambientWebEngine: AmbientWebEngine = .duckDuckGo
     /// Optional extra comma-separated wake names for Ambient name-call alerts (in addition to your Voice ID name).
     var ambientAlertNames = ""
     /// Automatically extract spoken commitments ("I'll send…", "Remind me to…") into Home → Open Loops.
@@ -475,6 +478,9 @@ struct Config: Codable, Equatable {
             Bool.self, forKey: .ambientDeferOnBatteryThermal, default: ambientDeferOnBatteryThermal)
         ambientLiveSearch = decode(Bool.self, forKey: .ambientLiveSearch, default: false)
         ambientSearchOwnerID = decode(String.self, forKey: .ambientSearchOwnerID, default: "")
+        ambientLocalAnswers = decode(Bool.self, forKey: .ambientLocalAnswers, default: true)
+        ambientWebSearch = decode(Bool.self, forKey: .ambientWebSearch, default: false)
+        ambientWebEngine = decode(AmbientWebEngine.self, forKey: .ambientWebEngine, default: .duckDuckGo)
         ambientRoomAlerts = decode(Bool.self, forKey: .ambientRoomAlerts, default: ambientRoomAlerts)
         ambientAlertNames = String(
             decode(String.self, forKey: .ambientAlertNames, default: ambientAlertNames)

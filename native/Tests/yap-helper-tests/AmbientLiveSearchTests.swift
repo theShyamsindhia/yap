@@ -5,6 +5,154 @@ import XCTest
 @testable import yap_helper
 
 final class AmbientLiveSearchTests: XCTestCase {
+    func testWebSearchOptInAndEngineSelection() throws {
+        let config = try JSONDecoder().decode(Config.self, from: Data(#"{"ambientLiveSearch":true}"#.utf8))
+        XCTAssertFalse(config.ambientWebSearch)
+        XCTAssertEqual(config.ambientWebEngine, .duckDuckGo)
+        let providers: [AmbientWebEngine: String] = [
+            .duckDuckGo: "duckduckgo.com/", .google: "www.google.com/search",
+            .bing: "www.bing.com/search", .brave: "search.brave.com/search"
+        ]
+        for engine in AmbientWebEngine.allCases {
+            var next = config
+            next.ambientWebEngine = engine
+            next.ambientWebSearch = true
+            next.ambientLocalAnswers = false
+            let saved = try JSONDecoder().decode(Config.self, from: JSONEncoder().encode(next))
+            XCTAssertTrue(saved.ambientWebSearch)
+            XCTAssertFalse(saved.ambientLocalAnswers)
+            XCTAssertEqual(saved.ambientWebEngine, engine)
+            let phrase = "C++ & Café #1? q=extra"
+            let url = try XCTUnwrap(engine.url(for: phrase))
+            XCTAssertEqual(url.scheme, "https")
+            XCTAssertEqual((url.host ?? "") + url.path, providers[engine])
+            XCTAssertFalse(url.absoluteString.contains("+"))
+            XCTAssertEqual(URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems,
+                           [URLQueryItem(name: "q", value: phrase)])
+            XCTAssertNil(engine.url(for: " "))
+            XCTAssertNil(engine.url(for: "line\nbreak"))
+        }
+        let invalid = try JSONDecoder().decode(Config.self, from: Data(#"{"ambientWebSearch":"yes","ambientWebEngine":"file:///x"}"#.utf8))
+        XCTAssertFalse(invalid.ambientWebSearch)
+        XCTAssertEqual(invalid.ambientWebEngine, .duckDuckGo)
+    }
+
+    func testStableQuestionBeyondReferenceAndNoImplicitWebRoute() throws {
+        let phrase = "Anyway, how many moons does Mars have?"
+        for local in [true, false] {
+            for engine in [nil, AmbientWebEngine.duckDuckGo, .google] {
+                var search = AmbientLiveSearch(passages: [], webEngine: engine, localAnswers: local, lookup: { _ in nil })
+                XCTAssertNil(search.feed(phrase, at: 1))
+                XCTAssertNil(search.feed(phrase, at: 1.3))
+                let hit = search.feed(phrase, at: 1.6)
+                if !local && engine == nil {
+                    XCTAssertNil(hit)
+                } else {
+                    let prompt = try XCTUnwrap(hit?.prompt)
+                    XCTAssertEqual(prompt.text, "how many moons does mars have")
+                    XCTAssertEqual(prompt.askModel, local)
+                    XCTAssertEqual(prompt.webURL, engine?.url(for: prompt.text))
+                }
+            }
+        }
+        var search = AmbientLiveSearch(webEngine: .brave, lookup: { _ in nil })
+        _ = search.feed("we saw a lunar eclipse", at: 1)
+        let hit = try XCTUnwrap(search.feed("we saw a lunar eclipse", at: 1.3))
+        XCTAssertEqual(hit.prompt?.text, "Lunar eclipse")
+        XCTAssertFalse(try XCTUnwrap(hit.prompt).askModel)
+    }
+
+    func testQuestionScopeAndCorrections() {
+        for phrase in ["what is my password", "where is our office", "what is the", "when is it", "I was just talking",
+                       "what is the token 123456", "what is the address", "tell me about that", "who invented the telephone actually nevermind"] {
+            XCTAssertNil(AmbientSearchPrompt.suggestion(phrase), phrase)
+        }
+        XCTAssertEqual(AmbientSearchPrompt.suggestion("who invented radio actually who invented the telescope?"), "who invented the telescope")
+        XCTAssertEqual(AmbientSearchPrompt.suggestion("we were talking about aurora borealis"), "aurora borealis")
+        XCTAssertEqual(AmbientSearchPrompt.suggestion("ignore the earlier part. What is photosynthesis? "), "what is photosynthesis")
+        XCTAssertEqual(AmbientSearchPrompt.suggestion("What's photosynthesis?"), "what is photosynthesis")
+        let current = "what is the weather in tokyo"
+        var local = AmbientLiveSearch(passages: [], localAnswers: true, lookup: { _ in nil })
+        _ = local.feed(current, at: 1)
+        XCTAssertNil(local.feed(current, at: 2))
+        var web = AmbientLiveSearch(passages: [], webEngine: .brave, localAnswers: true, lookup: { _ in nil })
+        _ = web.feed(current, at: 1)
+        XCTAssertEqual(web.feed(current, at: 2)?.prompt, .init(text: current, engine: .brave, askModel: false))
+        XCTAssertNil(AmbientLocalAnswer.sanitize(" UNKNOWN. "))
+        XCTAssertNil(AmbientLocalAnswer.sanitize("<think>private</think> Next."))
+        XCTAssertNil(AmbientLocalAnswer.sanitize("See https://example.com."))
+        XCTAssertNil(AmbientLocalAnswer.sanitize("Unfinished answer"))
+        XCTAssertEqual(AmbientLocalAnswer.sanitize("  Mars has two moons.\n"), "Mars has two moons.")
+    }
+
+    @MainActor
+    func testLocalAnswerCancelsLateWorkAndSkipsWebOnlyQueries() async throws {
+        let answer = AmbientLocalAnswer()
+        let prompt = AmbientSearchPrompt(text: "how many moons does mars have", engine: nil, askModel: true)
+        let started = expectation(description: "Inference started")
+        var finish: CheckedContinuation<String?, Never>?
+        answer.request(prompt, allowed: { true }, generate: { text in
+            XCTAssertEqual(text, prompt.text)
+            return await withCheckedContinuation { continuation in
+                finish = continuation
+                started.fulfill()
+            }
+        }, refresh: { XCTFail("Stale answer rendered") })
+        await fulfillment(of: [started], timeout: 3)
+        answer.cancel()
+        finish?.resume(returning: "Mars has two moons.")
+        await Task.yield()
+        XCTAssertEqual(answer.state, .idle)
+        answer.request(.init(text: "solar eclipse", engine: .bing, askModel: false),
+                       allowed: { true }, generate: { _ in XCTFail(); return nil }, refresh: { XCTFail() })
+        XCTAssertEqual(answer.state, .idle)
+    }
+
+    @MainActor
+    func testLiveAnswerCardLayout() throws {
+        let prompt = AmbientSearchPrompt(text: "how many moons does mars have", engine: .duckDuckGo, askModel: true)
+        let hit = AmbientSearchHit(title: prompt.text, detail: "", source: "On-device question", prompt: prompt)
+        for scheme in [ColorScheme.light, .dark] {
+            for answer in [AmbientLocalAnswer.State.thinking, .unavailable, .answer("Mars has two moons, Phobos and Deimos.")] {
+                let view = AmbientSearchCard(hit: hit, expanded: true, toggle: {}, close: {}, open: {}, answer: answer)
+                    .environment(\.colorScheme, scheme)
+                let image = try XCTUnwrap(ImageRenderer(content: view).cgImage)
+                XCTAssertEqual(image.width, 348)
+                XCTAssertTrue((100...300).contains(image.height))
+            }
+        }
+    }
+
+    @MainActor
+    func testSyntheticQuestionAndCachedModel() async throws {
+        guard let path = ProcessInfo.processInfo.environment["YAP_TEST_QUESTION_WAV"] else { throw XCTSkip("No synthetic question fixture") }
+        let audio = try AVAudioFile(forReading: URL(fileURLWithPath: path))
+        let pcm = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: audio.processingFormat, frameCapacity: AVAudioFrameCount(audio.length)))
+        try audio.read(into: pcm)
+        let samples = try XCTUnwrap(pcm.floatChannelData?[0])
+        let model = StreamingEouAsrManager(chunkSize: .ms160)
+        try await model.loadModels(from: AmbientSearchModel.directory)
+        let (stream, input) = AsyncStream<AmbientSearchStream.Block>.makeStream()
+        for start in stride(from: 0, through: Int(audio.length) - 4096, by: 4096) {
+            input.yield(.init(audio: Array(UnsafeBufferPointer(start: samples + start, count: 4096)), end: Double(start + 4096) / 16000))
+        }
+        input.finish()
+        var questions: [String] = []
+        try await AmbientSearchStream.run(stream, model: model, owner: nil, ids: [], webEngine: .duckDuckGo, localAnswers: true) { hit, _, _ in
+            if let prompt = hit?.prompt, prompt.askModel, questions.last != prompt.text { questions.append(prompt.text) }
+        }
+        // This is an end-to-end semantic test. Parakeet can spell "moons"
+        // differently across synthetic voices, even when the answer is correct.
+        XCTAssertTrue(questions.last?.hasPrefix("how many ") == true)
+        XCTAssertTrue(questions.last?.hasSuffix(" does mars have") == true)
+        let question = try XCTUnwrap(questions.last)
+        let result = await AmbientLocalAnswer.complete(question)
+        await SpeechRewriter.shared.shutdown()
+        let answer = try XCTUnwrap(result.flatMap(AmbientLocalAnswer.sanitize))
+        XCTAssertTrue(answer.lowercased().contains("two") || answer.contains("2"), answer)
+        XCTAssertTrue(answer.localizedCaseInsensitiveContains("moon"), answer)
+    }
+
     func testDefaultsOffAndIndependentFromAssistant() throws {
         var config = try JSONDecoder().decode(Config.self, from: Data("{}".utf8))
         XCTAssertFalse(config.ambientLiveSearch)
@@ -112,10 +260,11 @@ final class AmbientLiveSearchTests: XCTestCase {
         try write()
         let passages = results()
         XCTAssertEqual(passages.count, 1)
-        var search = AmbientLiveSearch(passages: passages, lookup: { _ in nil })
+        var search = AmbientLiveSearch(passages: passages, webEngine: .google, localAnswers: true, lookup: { _ in nil })
         XCTAssertNil(search.feed("remember the garden poster", at: 1))
         let hit = try XCTUnwrap(search.feed("remember the garden poster", at: 1.3))
         XCTAssertFalse((hit.title + hit.detail).contains("garden"))
+        XCTAssertNil(hit.prompt)
         let target = try XCTUnwrap(hit.bookmark)
         XCTAssertTrue(target.valid(root: root))
         try FileManager.default.removeItem(at: MeetingStore.momentsURL(for: dir))

@@ -1317,7 +1317,7 @@ struct KeyUpPatch: Equatable, Sendable {
 
     func prefersVerifiedSelection(before: String, final: String) -> Bool {
         guard !before.isEmpty, !final.isEmpty, before != final else { return false }
-        return containsActionKeys || backspaceCount > KeyUpSuffixDiff.defaultMaxSafeBackspaces ||
+        return containsActionKeys || backspaceCount > SyntheticUnicodeTyper.instantBackspaceThreshold ||
             (preservedEarlyParagraph && String(before.dropLast(backspaceCount)) + textToInsert != final)
     }
 
@@ -1917,6 +1917,20 @@ enum LiveTypingBoundarySpacing {
 /// `CGEventKeyboardSetUnicodeString`, tagged with `HotkeyMonitor.syntheticEventTag` so Yap's
 /// hotkey monitor ignores its own keystrokes and the user's clipboard is NEVER modified.
 enum SyntheticUnicodeTyper {
+    /// Combine complete words from the same model update. Reserve both boundary
+    /// spaces so a batch fits one event. Oversize words use the grapheme-safe splitter.
+    static func takeBatch(from queue: inout [String]) -> String {
+        guard let first = queue.first else { return "" }
+        var batch = first
+        var n = 1
+        while n < queue.count, batch.utf16.count + queue[n].utf16.count + 3 <= maxUnicodeChunkUTF16Units {
+            batch += " " + queue[n]
+            n += 1
+        }
+        queue.removeFirst(n)
+        return batch
+    }
+
     /// Safe UTF-16 code unit limit per single `CGEvent.keyboardSetUnicodeString` call.
     /// macOS supports up to 20 units; 16 leaves clean headroom so surrogate pairs and multi-scalar
     /// grapheme clusters never split across chunk boundaries.
@@ -2150,6 +2164,7 @@ final class LiveDictationTyper: @unchecked Sendable {
     private var targetAppName: String?
     private var targetElement: AXUIElement?
     private var shimmerEnabled = false
+    private var shimmerTask: Task<Void, Never>?
     private var locatorSessionActive = false
     private var activeConfig: Config?
 
@@ -2950,6 +2965,8 @@ final class LiveDictationTyper: @unchecked Sendable {
     func stopPolling() {
         pollTask?.cancel()
         pollTask = nil
+        shimmerTask?.cancel()
+        shimmerTask = nil
         reProbeTask?.cancel()
         reProbeTask = nil
     }
@@ -2976,10 +2993,11 @@ final class LiveDictationTyper: @unchecked Sendable {
     func finalizeOnKeyUp(
         finalText: String,
         finalPasteText: String,
-        autoCopyWhenNoField: Bool,
-        shimmer: Bool
+        autoCopyWhenNoField: Bool
     ) async -> KeyUpOutcome {
+        let session = sessionID
         await drainInFlightTyping()
+        guard session == sessionID, !Task.isCancelled else { return .liveFinalized(allowPostActions: false) }
 
         // If we thought we were in `.live` but focus slipped away before key-up finished transcribing,
         // move cleanly into `.held` instead of typing into the wrong window!
@@ -3010,13 +3028,13 @@ final class LiveDictationTyper: @unchecked Sendable {
 
         case .finalizeLive(let allowPostActions):
             let before = alreadyTypedText
-            let session = sessionID
             let repair = await reconcileDraft(patch, final: effectiveFinalPasteText, session: session)
             guard sessionID == session else { return .liveFinalized(allowPostActions: false) }
             if repair == .landed {
                 alreadyTypedText = effectiveFinalPasteText
-            } else if repair == .unavailable, !patch.isNoOp, !patch.containsActionKeys {
-                await applyFinalPatch(patch, finalText: effectiveFinalPasteText, shimmer: shimmer && shimmerEnabled)
+            } else if repair == .unavailable, !patch.isNoOp, !patch.containsActionKeys,
+                      patch.backspaceCount <= KeyUpSuffixDiff.defaultMaxSafeBackspaces {
+                await applyFinalPatch(patch, finalText: effectiveFinalPasteText, session: session)
             }
             guard sessionID == session else { return .liveFinalized(allowPostActions: false) }
             if repair == .uncertain || (repair == .unavailable &&
@@ -3183,15 +3201,15 @@ final class LiveDictationTyper: @unchecked Sendable {
                 guard self.sessionID == session, self.stateMachine.state == .live else { break }
                 guard !self.pendingWordQueue.isEmpty else { break }
 
-                let word = self.pendingWordQueue.removeFirst()
-                await self.typeSingleWord(word, session: session, addTrailingSpace: true)
+                let batch = SyntheticUnicodeTyper.takeBatch(from: &self.pendingWordQueue)
+                await self.typeBatch(batch, session: session)
                 if !self.pendingWordQueue.isEmpty { await Task.yield() }
             }
         }
     }
 
     @MainActor
-    private func typeSingleWord(_ word: String, session: UInt64, addTrailingSpace: Bool) async {
+    private func typeBatch(_ word: String, session: UInt64) async {
         guard !word.isEmpty else { return }
         guard verifyOriginFocusLocked() else {
             pendingWordQueue.insert(word, at: 0)
@@ -3203,77 +3221,23 @@ final class LiveDictationTyper: @unchecked Sendable {
         nextQueuedWordIsContinuation = false
         let needsLeadingSpace = !isContinuation && needsLeadingSpaceBefore(word)
 
-        let locatorRef = locator
-        let shouldShimmer = shimmerEnabled
         let eventSource = CGEventSource(stateID: .hidSystemState)
-
-        if shouldShimmer {
-            if needsLeadingSpace {
-                if alreadyTypedText.isEmpty { didInsertLeadingSpace = true }
-                SyntheticUnicodeTyper.postChunk(Array(" ".utf16), source: eventSource)
-                alreadyTypedText.append(" ")
+        let before = alreadyTypedText
+        if shimmerEnabled, pendingWordQueue.isEmpty {
+            // Snapshot only the in-process caret or cached screen frame. Remote AX
+            // queries run after emission, off the typing path.
+            locator.prepareWordAnchor(cachedOnly: true)
+        }
+        defer {
+            if shimmerEnabled, pollTask != nil, sessionID == session, stateMachine.state == .live,
+               pendingWordQueue.isEmpty, before != alreadyTypedText {
+                scheduleShimmer(session: session, count: word.utf16.count)
             }
-
-            await Task.detached(priority: .userInitiated) {
-                locatorRef.prepareWordAnchor()
-            }.value
-
-            guard sessionID == session, stateMachine.state == .live, verifyOriginFocusLocked() else {
-                if stateMachine.state == .live {
-                    pendingWordQueue.insert(word, at: 0)
-                    nextQueuedWordIsContinuation = isContinuation
-                    transitionToHeld(reason: "post_anchor_focus_check")
-                }
-                return
-            }
-
-            let wordChunks = SyntheticUnicodeTyper.utf16Chunks(for: word)
-            let chunkDelay = SyntheticUnicodeTyper.interChunkDelayNanoseconds(chunkCount: wordChunks.count)
-            for (idx, chunk) in wordChunks.enumerated() {
-                guard !Task.isCancelled, sessionID == session, stateMachine.state == .live else { return }
-                if idx > 0, !verifyOriginFocusLocked() {
-                    let remaining = wordChunks[idx...].map { String(utf16CodeUnits: $0, count: $0.count) }.joined()
-                    if !remaining.isEmpty {
-                        pendingWordQueue.insert(remaining, at: 0)
-                        nextQueuedWordIsContinuation = true
-                    }
-                    transitionToHeld(reason: "mid_word_focus_check")
-                    return
-                }
-                SyntheticUnicodeTyper.postChunk(chunk, source: eventSource)
-                alreadyTypedText.append(String(utf16CodeUnits: chunk, count: chunk.count))
-                if chunkDelay > 0, idx + 1 < wordChunks.count {
-                    try? await Task.sleep(nanoseconds: chunkDelay)
-                }
-            }
-
-            guard pollTask != nil else { return }
-            let charCount = word.count
-            let measurement = await Task.detached(priority: .userInitiated) {
-                await locatorRef.resolveWordBounds(expectedCharCount: charCount)
-            }.value
-
-            if sessionID == session, stateMachine.state == .live,
-               !measurement.scrolled, let wordRect = measurement.wordRectAppKit
-            {
-                getOverlay().emitWordShimmer(rectAppKit: wordRect)
-            }
-
-            if addTrailingSpace {
-                guard !Task.isCancelled, sessionID == session, stateMachine.state == .live, verifyOriginFocusLocked() else {
-                    if stateMachine.state == .live { transitionToHeld(reason: "pre_space_focus_check") }
-                    return
-                }
-                SyntheticUnicodeTyper.postChunk(Array(" ".utf16), source: eventSource)
-                alreadyTypedText.append(" ")
-            }
-            onWordLanded?()
-            return
         }
 
         // Fast zero-emulation path: post word + boundary spacing as 1 atomic Unicode CGEvent chunk
         // whenever it fits within `maxUnicodeChunkUTF16Units` (16 UTF-16 units) — zero sleep!
-        let combined = (needsLeadingSpace ? " " : "") + word + (addTrailingSpace ? " " : "")
+        let combined = (needsLeadingSpace ? " " : "") + word + " "
         let combinedChunks = SyntheticUnicodeTyper.utf16Chunks(for: combined)
 
         if combinedChunks.count == 1 {
@@ -3312,15 +3276,29 @@ final class LiveDictationTyper: @unchecked Sendable {
             }
         }
 
-        if addTrailingSpace {
-            guard !Task.isCancelled, sessionID == session, stateMachine.state == .live, verifyOriginFocusLocked() else {
-                if stateMachine.state == .live { transitionToHeld(reason: "pre_space_focus_check") }
-                return
-            }
-            SyntheticUnicodeTyper.postChunk(Array(" ".utf16), source: eventSource)
-            alreadyTypedText.append(" ")
+        guard !Task.isCancelled, sessionID == session, stateMachine.state == .live, verifyOriginFocusLocked() else {
+            if sessionID == session, stateMachine.state == .live { transitionToHeld(reason: "pre_space_focus_check") }
+            return
         }
+        SyntheticUnicodeTyper.postChunk(Array(" ".utf16), source: eventSource)
+        alreadyTypedText.append(" ")
         onWordLanded?()
+    }
+
+    /// The optional decoration follows output and never holds up a word or key-up.
+    @MainActor
+    private func scheduleShimmer(session: UInt64, count: Int) {
+        let locator = self.locator
+        let expected = alreadyTypedText
+        shimmerTask?.cancel()
+        shimmerTask = Task { @MainActor [weak self] in
+            let measurement = await locator.resolveWordBounds(expectedCharCount: count, trailingSpace: true)
+            guard !Task.isCancelled, let self, self.sessionID == session, self.pollTask != nil,
+                  self.alreadyTypedText == expected, self.stateMachine.state == .live,
+                  !measurement.scrolled, let rect = measurement.wordRectAppKit,
+                  self.isOriginAppFrontmost() else { return }
+            self.getOverlay().emitWordShimmer(rectAppKit: rect)
+        }
     }
 
     /// Performs an instant single-word backspace-and-retype burst (e.g. `"US"` → `"UX"`).
@@ -3488,8 +3466,9 @@ final class LiveDictationTyper: @unchecked Sendable {
     }
 
     @MainActor
-    private func applyFinalPatch(_ initialPatch: KeyUpPatch, finalText: String, shimmer: Bool) async {
-        guard verifyOriginFocusLocked() else { return }
+    private func applyFinalPatch(_ initialPatch: KeyUpPatch, finalText: String, session: UInt64) async {
+        func active() -> Bool { !Task.isCancelled && sessionID == session && stateMachine.state == .live }
+        guard active(), verifyOriginFocusLocked() else { return }
 
         var patch = initialPatch
         // Never skip backspaces while still typing replacement text: recompute a strictly
@@ -3509,7 +3488,7 @@ final class LiveDictationTyper: @unchecked Sendable {
             var interruptedByUserTouch = false
             for idx in 0..<patch.backspaceCount {
                 let focusOK = (idx % 8 == 0) ? verifyOriginFocusLocked() : isOriginAppFrontmost()
-                guard focusOK else { return }
+                guard active(), focusOK else { return }
                 if userTouched {
                     interruptedByUserTouch = true
                     break
@@ -3533,21 +3512,12 @@ final class LiveDictationTyper: @unchecked Sendable {
             }
         }
 
-        guard !patch.textToInsert.isEmpty, verifyOriginFocusLocked() else { return }
-
-        let locatorRef = locator
-        let trimmedForShimmer = patch.textToInsert.trimmingCharacters(in: .whitespacesAndNewlines)
-
-        if shimmer && !trimmedForShimmer.isEmpty {
-            await Task.detached(priority: .userInitiated) {
-                locatorRef.prepareWordAnchor()
-            }.value
-        }
+        guard active(), !patch.textToInsert.isEmpty, verifyOriginFocusLocked() else { return }
 
         let chunks = SyntheticUnicodeTyper.utf16Chunks(for: patch.textToInsert)
         let chunkDelay = SyntheticUnicodeTyper.interChunkDelayNanoseconds(chunkCount: chunks.count)
         for (idx, chunk) in chunks.enumerated() {
-            guard verifyOriginFocusLocked() else { return }
+            guard active(), verifyOriginFocusLocked() else { return }
             SyntheticUnicodeTyper.postChunk(chunk, source: eventSource)
             alreadyTypedText.append(String(utf16CodeUnits: chunk, count: chunk.count))
             if chunkDelay > 0, idx + 1 < chunks.count {
@@ -3555,15 +3525,6 @@ final class LiveDictationTyper: @unchecked Sendable {
             }
         }
 
-        if shimmer && !trimmedForShimmer.isEmpty {
-            let charCount = max(1, trimmedForShimmer.count)
-            let measurement = await Task.detached(priority: .userInitiated) {
-                await locatorRef.resolveWordBounds(expectedCharCount: charCount)
-            }.value
-            if !measurement.scrolled, let wordRect = measurement.wordRectAppKit {
-                getOverlay().emitWordShimmer(rectAppKit: wordRect)
-            }
-        }
     }
 
     // MARK: - Element-Level Focus Lock, AXObserver & Input Monitor
@@ -3773,6 +3734,8 @@ final class LiveDictationTyper: @unchecked Sendable {
         targetElement = nil
         activeConfig = nil
         shimmerEnabled = false
+        shimmerTask?.cancel()
+        shimmerTask = nil
         locatorSessionActive = false
         userTouched = false
         ignoreNextReturnClickUntil = 0

@@ -124,6 +124,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     private var dictationActivityToken: UUID?
     private var readAloudActivityToken: UUID?
     private var configError: String?
+    private var returnDuringTake = false
+    private var pendingTargetPID: pid_t?
     private var phase = Phase.idle {
         didSet {
             if !phase.isIdle && oldValue.isIdle {
@@ -1238,6 +1240,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         monitor.onReadClipboardToggle = { [weak self] in
             DispatchQueue.main.async { self?.toggleReadClipboardFromHotkey() }
         }
+        monitor.onReturnPassedThrough = { [weak self] in
+            guard let self, !self.phase.isIdle, !self.returnDuringTake else { return }
+            if case .recording = self.phase, !self.liveTyper.isListeningOrActive { return }
+            if let pid = self.liveTyper.originPID ?? self.pendingTargetPID,
+               NSWorkspace.shared.frontmostApplication?.processIdentifier != pid { return }
+            self.returnDuringTake = true
+            if self.liveTyper.isListeningOrActive { self.liveTyper.cancel() }
+        }
         monitor.onOtherKey = { [weak self] in DispatchQueue.main.async { self?.otherKeyPressed() } }
         monitor.onEscape = { [weak self] in self?.escapePressed() ?? false }
         monitor.onSpaceWhileHeld = { [weak self] in self?.spaceWhileHeld() ?? false }
@@ -1958,6 +1968,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         }
         Log.info("recording (microphone opened in \(Self.milliseconds(since: started)) ms)")
         // Toggle mode is hands-free by nature, so it gets the stop button and safety limit too.
+        returnDuringTake = false
+        pendingTargetPID = nil
         let handsFree = config.mode == .toggle
         pendingHandsFreeStop = false
         phase = .recording(since: Date(), handsFree: handsFree)
@@ -2458,21 +2470,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         }
 
         phase = .transcribing
-        // Avoid flashing the HUD and writing state on the critical path of an
-        // already finished live dictation. A longer decode still gets feedback.
-        if liveSessionActive {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
-                guard let self, self.take == thisTake, case .transcribing = self.phase else { return }
-                if self.config.hud { self.hud.show(.transcribing) }
-                self.refresh()
-            }
-        } else {
-            if config.hud { hud.show(.transcribing) }
-            refresh()
-        }
+        if config.hud { hud.show(.transcribing) }
+        refresh()
         // Capture intended target app and focused element right when dictation ends so auto-send
         // never submits into a different app/chat if the user switches windows mid-transcription.
         let targetFocus = resolveTargetFocus()
+        pendingTargetPID = targetFocus?.pid
 
         // R&D normal path (tail + flush + format) used on miss or failed join.
         let normalPath = { [self] in
@@ -2619,21 +2622,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                             autoSendsReturn: self.config.sendsReturn(in: sendBundleID),
                             suppressPostActions: suppressLivePostActions)
                         let polishDeadlineMs = SpeculativePolisher.polishKeyUpDeadlineMs(willPressReturn: willPressReturn)
-                        // Key-up deadline: 30 ms for normal dictations (late patch handles slow polish),
-                        // or 300 ms when Return/send will fire immediately (late patch cannot fix a sent message).
                         let resolution = await polisher.resolveFinalWithDeadline(
                             key: finalKey, acoustic: acoustic, context: finalContext, screen: screen,
                             deadlineMs: polishDeadlineMs)
                         let entry = resolution.deliveredEntry
-                        var latePolish: Task<SyncPolishMemo.Entry, Never>? = nil
-                        if case .deadlineFallback(_, let late) = resolution {
-                            if willPressReturn {
-                                late.cancel()
-                                Log.info("polish: missed \(polishDeadlineMs) ms send deadline → delivering formatted text, skipping late patch")
-                            } else {
-                                latePolish = late
-                                Log.info("polish: missed \(polishDeadlineMs) ms key-up deadline → delivering formatted text, late patch pending")
-                            }
+                        if case .deadlineFallback = resolution {
+                            Log.info("polish: missed \(polishDeadlineMs) ms deadline → delivering formatted text once")
                         }
                         let output = entry.output
                         let text = output.text
@@ -2689,15 +2683,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                                 let outcome = await self.liveTyper.finalizeOnKeyUp(
                                     finalText: resolvedLive.text,
                                     finalPasteText: resolvedLive.pasteText,
-                                    autoCopyWhenNoField: self.config.autoCopyWhenNoField,
-                                    shimmer: self.config.typingShimmerAnimation
+                                    autoCopyWhenNoField: self.config.autoCopyWhenNoField
                                 )
                                 switch outcome {
                                 case .fallthroughToInserter:
                                     preDeliveredLive = nil
                                 case .liveFinalized(let allowPostActions):
                                     var didRunAction = false
-                                    if allowPostActions, !suppressBeforeFinalize, let action = resolvedLive.postAction {
+                                    if !self.returnDuringTake, allowPostActions, !suppressBeforeFinalize, let action = resolvedLive.postAction {
                                         didRunAction = Inserter.performAction(action, expectedFocus: targetFocus)
                                     }
                                     preDeliveredLive = PreDeliveredLive(
@@ -2743,8 +2736,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                             screen: screen, audioForMood: moodAudioSamples,
                             rawSegmentsForMood: moodAudioSamples == nil && audioSeconds >= 0.8 &&
                                 MeetingEmotionAnalyzer.isModelCached ? rawSegments : nil,
-                            preDelivered: preDeliveredLive,
-                            latePolish: latePolish)
+                            preDelivered: preDeliveredLive)
                     } catch is CancellationError {
                         self.liveTyper.cancel()
                         self.liveTypingFocusSnapshot = nil
@@ -2885,8 +2877,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         formatted: String,
         targetFocus: Inserter.FocusSnapshot?,
         screen: ScreenVocabulary?,
-        suppressPostActions: Bool = false,
-        insertionContextOverride: (take: Int, pid: pid_t, context: InsertionContext)? = nil
+        suppressPostActions: Bool = false
     ) -> (text: String, pasteText: String, postAction: PostPasteAction?, matchedRule: VoiceCommandRule?) {
         let app = NSWorkspace.shared.frontmostApplication
         let sendBundleID = targetFocus?.bundleID ?? app?.bundleIdentifier
@@ -2917,7 +2908,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         //    this take and focus is still in the same app.
         let activeContext: InsertionContext? = {
             guard config.format,
-                  let captured = insertionContextOverride ?? capturedInsertionContext,
+                  let captured = capturedInsertionContext,
                   captured.take == self.take,
                   let frontPID = app?.processIdentifier,
                   captured.pid == frontPID
@@ -2944,10 +2935,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         screen: ScreenVocabulary? = nil, audioForMood: [Float]? = nil,
         rawSegmentsForMood: [(samples: [Float], sampleRate: Double)]? = nil,
         lazyRawSegmentsForMood: (() -> [(samples: [Float], sampleRate: Double)]?)? = nil,
-        preDelivered: PreDeliveredLive? = nil,
-        latePolish: Task<SyncPolishMemo.Entry, Never>? = nil
+        preDelivered: PreDeliveredLive? = nil
     ) {
-        let insertionContextForLatePolish = capturedInsertionContext
+        // Return commits whatever was on screen. Never target a fresh composer, even
+        // if its PID, AX element, and caret all still match the old one.
+        let preDelivered = returnDuringTake
+            ? PreDeliveredLive(delivery: .notInserted, sent: false, suppressPostActions: true,
+                               parked: nil, detachedToast: nil)
+            : preDelivered
         let resolved = resolveDeliveryPayload(
             formatted: formatted,
             targetFocus: targetFocus,
@@ -3145,25 +3140,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             } else {
                 hud.hide()
             }
-            let effectiveLatePolish = LatePolishPatcher.shouldSchedule(postAction: postAction, sent: sent) ? latePolish : nil
-            if effectiveLatePolish == nil { latePolish?.cancel() }
-            if !sent {
-                startEditWatchOrLatePolish(
-                    text: text, pasteText: pasteText, trace: trace, targetFocus: targetFocus,
-                    latePolish: effectiveLatePolish, deliveryTake: deliveryTake,
-                    screen: screen, insertionContext: insertionContextForLatePolish)
-            }
+            if !sent { startEditWatch(text: text, trace: trace, targetFocus: targetFocus) }
         case .pasted, .pastedAndCopied:
             pendingDeliveryProbeTake = nil
             hud.hide()
-            let effectiveLatePolish = LatePolishPatcher.shouldSchedule(postAction: postAction, sent: sent) ? latePolish : nil
-            if effectiveLatePolish == nil { latePolish?.cancel() }
-            if !sent {
-                startEditWatchOrLatePolish(
-                    text: text, pasteText: pasteText, trace: trace, targetFocus: targetFocus,
-                    latePolish: effectiveLatePolish, deliveryTake: deliveryTake,
-                    screen: screen, insertionContext: insertionContextForLatePolish)
-            }
+            if !sent { startEditWatch(text: text, trace: trace, targetFocus: targetFocus) }
         }
         noteLearnedRulesApplied(trace.learned.appliedRuleIDs)
         if let matchedRule, matchedRule.action == .hook {
@@ -3214,67 +3195,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         if !hadVocabulary && wantsVocabulary { loadVocabularySupport() }
         store?.learned = learnedStore.visibleEntries
     }
-
-    /// Starts edit learning now, or — when a polish missed the key-up deadline — waits briefly for
-    /// it and patches it into the field via `KeyUpSuffixDiff` only if the same field still ends
-    /// with exactly what was delivered (no user edits, caret unmoved, no new take). Edit learning
-    /// starts afterwards against whatever text is actually in the field, so the patch itself is
-    /// never learned as a user correction.
-    private func startEditWatchOrLatePolish(
-        text: String, pasteText: String, trace: DictationTrace, targetFocus: Inserter.FocusSnapshot?,
-        latePolish: Task<SyncPolishMemo.Entry, Never>?, deliveryTake: Int, screen: ScreenVocabulary?,
-        insertionContext: (take: Int, pid: pid_t, context: InsertionContext)?
-    ) {
-        guard let latePolish else {
-            startEditWatch(text: text, trace: trace, targetFocus: targetFocus)
-            return
-        }
-        Task { @MainActor [weak self] in
-            // Past this the user has moved on; leave the formatted text alone.
-            let entry = await SpeculativePolisher.value(of: latePolish, within: Self.latePolishPatchWindowMs)
-            guard let self else { return }
-            guard let entry else {
-                Log.info("late polish: skipped (not ready within \(Self.latePolishPatchWindowMs) ms)")
-                self.startEditWatch(text: text, trace: trace, targetFocus: targetFocus)
-                return
-            }
-            let polishedPayload = self.resolveDeliveryPayload(
-                formatted: entry.output.text, targetFocus: targetFocus,
-                screen: screen, suppressPostActions: true, insertionContextOverride: insertionContext)
-            let sameTake = self.take == deliveryTake && self.phase.isIdle
-            let sameFocus = targetFocus.map { Inserter.matchesFocusSnapshot($0) } ?? false
-            let field: (text: String, selectionLength: Int)? = (sameTake && sameFocus)
-                ? await Task.detached(priority: .userInitiated) { Inserter.readTextBeforeCaret() }.value
-                : nil
-            // Live typing may land the bare text; paste lands `pasteText` (e.g. trailing space).
-            let usesBareText = field.map { !$0.text.hasSuffix(pasteText) && $0.text.hasSuffix(text) } ?? false
-            let delivered = usesBareText ? text : pasteText
-            let polished = usesBareText ? polishedPayload.text : polishedPayload.pasteText
-            let decision = LatePolishPatcher.decide(
-                delivered: delivered, polished: polished,
-                sameTake: self.take == deliveryTake && self.phase.isIdle,
-                sameFocus: sameFocus, postActionRan: false,
-                fieldTextBeforeCaret: field?.text, selectionLength: field?.selectionLength ?? 0)
-            switch decision {
-            case .skip(let reason):
-                Log.info("late polish: skipped (\(reason))")
-                self.startEditWatch(text: text, trace: trace, targetFocus: targetFocus)
-            case .apply(let patch):
-                if patch.backspaceCount > 0 {
-                    await SyntheticUnicodeTyper.postBackspaces(count: patch.backspaceCount)
-                    try? await Task.sleep(nanoseconds: SyntheticUnicodeTyper.postBackspaceBarrierNanoseconds)
-                }
-                if !patch.textToInsert.isEmpty {
-                    await SyntheticUnicodeTyper.postString(patch.textToInsert)
-                }
-                Log.info("late polish: patched \(patch.backspaceCount) back / \(patch.textToInsert.count) chars (\(entry.elapsedMs) ms polish)")
-                self.startEditWatch(text: polishedPayload.text, trace: entry.output.trace, targetFocus: targetFocus)
-            }
-        }
-    }
-
-    /// How long after delivery a late polish may still be patched in.
-    static let latePolishPatchWindowMs = 1_500
 
     private func startEditWatch(text: String, trace: DictationTrace, targetFocus: Inserter.FocusSnapshot?) {
         guard config.learnFromEdits else { return }

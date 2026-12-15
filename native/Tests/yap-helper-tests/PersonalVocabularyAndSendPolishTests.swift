@@ -292,16 +292,16 @@ final class PersonalVocabularyAndSendPolishTests: XCTestCase {
             bundleIdentifier: nil, inlineCode: false, learned: .empty,
             voiceCommands: VoiceCommandRule.defaults)
 
-        // Normal non-send take: 30 ms deadline -> fast fallback + late patch task.
+        // Normal non-send take: 30 ms deadline -> final formatted fallback.
         await polisher.beginTake(101)
         let normalKey = PolishRequestKey(takeID: 101, raw: "hey can you check this", context: ctx, screenVersion: 0)
         let normalRes = await polisher.resolveFinalWithDeadline(
             key: normalKey, context: ctx, screen: nil,
             deadlineMs: SpeculativePolisher.polishKeyUpDeadlineMs(willPressReturn: false))
-        guard case .deadlineFallback(_, let late) = normalRes else {
+        guard case .deadlineFallback = normalRes else {
             return XCTFail("expected deadline fallback for 30 ms normal deadline, got \(normalRes)")
         }
-        late.cancel()
+        XCTAssertEqual(normalRes.deliveredEntry.output.text, "hey can you check this send message")
 
         // Send-message take: 300 ms deadline -> waits 90 ms and delivers polished text BEFORE Return!
         await polisher.beginTake(102)
@@ -313,22 +313,5 @@ final class PersonalVocabularyAndSendPolishTests: XCTestCase {
             return XCTFail("expected polished entry within 300 ms send deadline, got \(sendRes)")
         }
         XCTAssertEqual(polishedEntry.output.text, "Hey, can you check this? Send message")
-    }
-
-    func testLatePolishIsSkippedWhenPressReturnFired() {
-        XCTAssertTrue(LatePolishPatcher.shouldSchedule(postAction: nil, sent: false))
-        XCTAssertFalse(LatePolishPatcher.shouldSchedule(postAction: .pressReturn, sent: false))
-        XCTAssertFalse(LatePolishPatcher.shouldSchedule(postAction: nil, sent: true))
-        XCTAssertFalse(LatePolishPatcher.shouldSchedule(postAction: .pressReturn, sent: true))
-
-        let decision = LatePolishPatcher.decide(
-            delivered: "ship it ",
-            polished: "Ship it. ",
-            sameTake: true,
-            sameFocus: true,
-            postActionRan: true,
-            fieldTextBeforeCaret: "ship it ",
-            selectionLength: 0)
-        XCTAssertEqual(decision, .skip("post-paste action ran"))
     }
 }

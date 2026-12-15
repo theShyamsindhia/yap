@@ -645,10 +645,16 @@ enum AmbientOpenLoopStore {
         let normalizedAliases = Set(youAliases.map { $0.lowercased() })
         let youIds = Set(doc.speakers.filter(\.isYou).map(\.id))
         let namedOthers: [String] = doc.speakers
-            .filter { !$0.isYou }
+            .filter { !$0.isYou && $0.id != "YOU" && doc.speakerMatchDecisions?[$0.id] == nil &&
+                doc.speakerSuggestions?[$0.id] == nil }
             .map { doc.resolvedLabel(for: $0.id).trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty && !VibeAnalytics.isUnlabeledSpeakerName($0) && !normalizedAliases.contains($0.lowercased()) }
-        let primaryOther = namedOthers.first
+        let others = Set(namedOthers)
+        // Only a dedicated local channel can identify its speaker by channel alone.
+        let localMic = doc.captureMode == .dualChannel && doc.collab == nil && !doc.isAmbient
+        let singleMicID = localMic && Set(doc.segments.lazy.filter {
+            $0.channel == .mic && !$0.isPeerMuted
+        }.map(\.speakerId)).count == 1
 
         let isoNow = ISO8601DateFormatter().string(from: now)
         var out: [AmbientOpenLoop] = []
@@ -657,8 +663,11 @@ enum AmbientOpenLoopStore {
 
         for seg in doc.segments where !seg.isProvisional && !seg.isPeerMuted {
             let rawName = doc.resolvedLabel(for: seg.speakerId).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard doc.speakerMatchDecisions?[seg.speakerId] != .unknown,
+                  doc.speakerSuggestions?[seg.speakerId] == nil else { continue }
             let isYou = seg.speakerId == "YOU"
-                || seg.channel == .mic
+                || (singleMicID && seg.channel == .mic && youIds.isEmpty
+                    && VibeAnalytics.isUnlabeledSpeakerName(rawName))
                 || youIds.contains(seg.speakerId)
                 || normalizedAliases.contains(rawName.lowercased())
             guard isYou else { continue }
@@ -668,6 +677,8 @@ enum AmbientOpenLoopStore {
                 let key = dedupeKey(sessionId: doc.id, text: cleaned)
                 guard seenKeys.insert(key).inserted else { continue }
                 let lines = contextLines(aroundTurnWithId: seg.id, focus: clause, in: turns)
+                let nearby = others.intersection(lines.filter { !$0.isMatch }.map(\.speaker))
+                let primaryOther = others.count == 1 ? others.first : (nearby.count == 1 ? nearby.first : nil)
                 out.append(AmbientOpenLoop(
                     id: "\(doc.id)-\(Int(seg.start.rounded()))-\(stableHash(cleaned.lowercased()) % 100_000)",
                     text: cleaned,
@@ -692,10 +703,13 @@ enum AmbientOpenLoopStore {
     }
 
     static func candidateClauses(from text: String) -> [String] {
-        text
-            .components(separatedBy: CharacterSet(charactersIn: ".!?\n"))
+        // Keep the question mark until the decision. Periods inside URLs and
+        // decimals are part of the object, not clause boundaries.
+        text.replacingOccurrences(of: #"([.!?])(?=\s|$)"#, with: "$1\n", options: .regularExpression)
+            .components(separatedBy: .newlines)
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { $0.count >= 12 }
+            .filter { $0.count >= 10 && !$0.hasSuffix("?") }
+            .map { $0.trimmingCharacters(in: CharacterSet(charactersIn: ".!")) }
     }
 
     // MARK: Commitment phrasing
@@ -711,9 +725,11 @@ enum AmbientOpenLoopStore {
         options: [.caseInsensitive])
     private static let legacyLeadRegex = try? NSRegularExpression(
         pattern: "^" + leadPattern + #"\b"#, options: [.caseInsensitive])
+    private static let imperativeRegex = try? NSRegularExpression(
+        pattern: "^(" + verbPattern + #")\b"#, options: [.caseInsensitive])
     /// Where a commitment stops and the reasoning or small talk after it starts.
     private static let tailRegex = try? NSRegularExpression(
-        pattern: #"(?:\s*,\s*|\s+)(?:because|but|although|though|so\s+that)\b.*$|\s*,\s*(?:so|and\s+then|then|okay|ok|right|yeah|you\s+know|i\s+mean|i\s+think|i\s+guess)\b.*$"#,
+        pattern: #"(?:\s*,\s*|\s+)(?:because|but|although|though|so\s+(?:that|i|you|we|they|he|she|it)|and\s+(?:i|we|they|he|she|you)|i\s+(?:think|guess|mean|was)|i[’\x27]ll)\b.*$|\s*,\s*(?:so|and\s+then|then|okay|ok|right|yeah|you\s+know|i\s+mean|i\s+think|i\s+guess)\b.*$"#,
         options: [.caseInsensitive])
 
     /// Words that add nothing to a task.
@@ -725,6 +741,8 @@ enum AmbientOpenLoopStore {
     static let vagueWords: Set<String> = [
         "it", "that", "this", "these", "those", "them", "they", "he", "she", "him", "her", "you", "me", "us", "we",
         "i", "my", "your", "our", "their", "his", "its", "one", "ones", "something", "anything", "everything",
+        "yours", "ours", "theirs", "hers", "myself", "someone", "whatever", "somewhere", "else",
+        "how", "what", "why", "where", "which", "who", "whether", "seems", "looks", "actual", "after", "before",
         "stuff", "thing", "things", "some", "any", "all", "more", "bit", "lot",
         "a", "an", "the", "to", "for", "on", "in", "at", "of", "with", "by", "from", "up", "out", "off", "over",
         "into", "about", "back", "and", "or", "but", "if", "when", "then", "as", "so", "than", "around", "through",
@@ -754,43 +772,54 @@ enum AmbientOpenLoopStore {
 
     /// Turns one spoken clause into a task, or nil when it is not a concrete commitment.
     /// `I have to send this to my manager` → `Send this to my manager`; `I will add it` → nil.
-    /// A commitment needs something to act on after its verb: a concrete word (a noun, a name,
-    /// a day), or failing that at least five meaningful words.
     static func extractCommitmentClause(_ raw: String) -> String? {
-        let clean = raw
-            .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+        let clean = raw.replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard clean.count >= 12, clean.count <= 220, let commitmentRegex else { return nil }
-        guard let match = commitmentRegex.firstMatch(in: clean, range: NSRange(clean.startIndex..., in: clean)),
-              let verbRange = Range(match.range(at: 1), in: clean),
-              let leadRange = Range(match.range, in: clean)
+        guard clean.count <= 220, !clean.hasSuffix("?"),
+              let match = commitmentRegex?.firstMatch(in: clean, range: NSRange(clean.startIndex..., in: clean)),
+              let verb = Range(match.range(at: 1), in: clean),
+              let lead = Range(match.range, in: clean) else { return nil }
+        let prefix = String(clean[..<lead.lowerBound])
+        guard !isReportedSpeech(before: prefix),
+              prefix.range(of: #"(?i)\b(?:if|unless|imagine|suppose|whether)\b|\b(?:maybe|perhaps|said|says|asked|quoted|told)\b[^,;]*$|["“]\s*$"#, options: .regularExpression) == nil,
+              clean[lead].range(of: #"(?i)\b(?:maybe|probably)\b"#, options: .regularExpression) == nil
         else { return nil }
-        // "she was just like I'll send you an account" quotes someone else: not your promise.
-        if isReportedSpeech(before: String(clean[..<leadRange.lowerBound])) { return nil }
+        return cleanedAction(String(clean[verb.lowerBound...]))
+    }
 
-        // Start at the verb: the lead-in ("I'll", "I have to") is dropped.
-        var task = String(clean[verbRange.lowerBound...])
+    /// Apply the same object and sentence checks to incoming and already saved suggestions.
+    static func cleanedAction(_ raw: String) -> String? {
+        var task = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !task.hasSuffix("?"), !task.hasSuffix("…"), !task.hasSuffix("..."),
+              let action = imperativeRegex?.firstMatch(in: task, range: NSRange(task.startIndex..., in: task)),
+              let verb = Range(action.range, in: task) else { return nil }
+        let verbCount = words(in: String(task[verb])).count
+        let lower = task.lowercased()
+        guard lower.range(of: #"\b(?:unless|instead|never\s+mind|forget\s+it|actually\s+no|maybe\s+not|won['’]t)\b"#,
+                          options: .regularExpression) == nil else { return nil }
         if let tailRegex {
             task = tailRegex.stringByReplacingMatches(
                 in: task, range: NSRange(task.startIndex..., in: task), withTemplate: "")
         }
-        task = trimDanglingTail(task)
-
-        let verbWordCount = words(in: String(clean[verbRange])).count
-        let after = words(in: task).dropFirst(verbWordCount)
-        let meaningful = after.filter { !fillerWords.contains($0) }
-        let concrete = meaningful.filter { word in
-            !vagueWords.contains(word) && (word.count >= 2 || word.contains(where: \.isNumber))
-        }
-        guard !concrete.isEmpty || meaningful.count >= 5 else { return nil }
-
-        if let first = task.first {
-            task = first.uppercased() + task.dropFirst()
-        }
-        if task.count > 120 {
-            task = String(task.prefix(118)).trimmingCharacters(in: .whitespacesAndNewlines) + "…"
-        }
-        return task
+        task = trimDanglingTail(task.trimmingCharacters(in: CharacterSet(charactersIn: ".! ")))
+        let body = words(in: task).dropFirst(verbCount).filter { !fillerWords.contains($0) }
+        let inquiry = lower.hasPrefix("check ") || lower.hasPrefix("confirm ")
+        guard let last = body.last, body.count <= 16, task.count <= 120,
+              !["as", "because", "how", "where", "when", "which", "what", "until", "from", "about"].contains(last),
+              !last.hasSuffix("’s"), !last.hasSuffix("'s"),
+              !body.contains("something"), !body.contains("whatever"),
+              inquiry || Set(body).isDisjoint(with: ["how", "whether", "if"]),
+              !body.contains("don't"), !body.contains("don’t"),
+              !body.contains(where: { ["he's", "it's", "she's", "i'm", "they're", "we're", "you're"].contains($0.replacingOccurrences(of: "’", with: "'")) })
+        else { return nil }
+        // Validate the object before a conjunction. A second verb or an aside
+        // cannot turn a vague first clause into a task.
+        let object = body.prefix { !["and", "or", "so"].contains($0) }
+        guard object.contains(where: {
+            !vagueWords.contains($0) && $0 != "link" && ($0.count >= 2 || $0.contains(where: \.isNumber))
+        })
+        else { return nil }
+        return task.prefix(1).uppercased() + task.dropFirst()
     }
 
     /// `she's like`, `he was just like`, `they said`, `some guy told me` … right before a commitment.
@@ -957,7 +986,7 @@ enum AmbientOpenLoopStore {
     static func canonicalText(_ text: String) -> String {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         if hasCommitmentLead(trimmed), let task = extractCommitmentClause(trimmed) { return task.lowercased() }
-        return trimmed.lowercased()
+        return (cleanedAction(trimmed) ?? trimmed).lowercased()
     }
 
     /// `dedupeKey` over the canonical task, so loops saved before the phrasing changed still
@@ -979,8 +1008,17 @@ enum AmbientOpenLoopStore {
         var out: [AmbientOpenLoop] = []
         out.reserveCapacity(items.count)
         for var item in items {
+            if item.completed || item.completionSource != nil || item.rejectedDoneSessionIds != nil ||
+                item.originalText != nil || item.contextSummary != nil {
+                out.append(item)
+                continue
+            }
             if hasCommitmentLead(item.text) {
                 guard let task = extractCommitmentClause(item.text) else { continue }
+                item.text = task
+            } else if item.contextLines?.contains(where: \.isMatch) == true,
+                      imperativeRegex?.firstMatch(in: item.text, range: NSRange(item.text.startIndex..., in: item.text)) != nil {
+                guard let task = cleanedAction(item.text) else { continue }
                 item.text = task
             }
             guard seen.insert(canonicalKey(sessionId: item.sessionId, text: item.text)).inserted else { continue }
@@ -1066,7 +1104,7 @@ enum AmbientOpenLoopStore {
                 if let lines = item.contextLines, lines.count >= (updated.contextLines?.count ?? 0) {
                     updated.contextLines = lines
                 }
-                if updated.withSpeaker == nil { updated.withSpeaker = item.withSpeaker }
+                updated.withSpeaker = item.withSpeaker
                 if updated != existing[idx] {
                     existing[idx] = updated
                     changed = true
@@ -1108,6 +1146,8 @@ enum AmbientOpenLoopStore {
                     }
                     existing[idx].rejectedDoneSessionIds = rejected
                 }
+                // Preserve an explicit reopen even for a manually completed suggestion.
+                if existing[idx].rejectedDoneSessionIds == nil { existing[idx].rejectedDoneSessionIds = [] }
                 existing[idx].completed = false
                 existing[idx].completionSource = nil
                 existing[idx].suggestedDoneAt = nil
@@ -1610,7 +1650,12 @@ enum OpenLoopPillText {
     static func clipped(_ text: String, to limit: Int) -> String {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard trimmed.count > limit else { return trimmed }
-        return String(trimmed.prefix(limit - 1)).trimmingCharacters(in: .whitespaces) + "…"
+        let prefix = trimmed.prefix(max(0, limit - 1))
+        if trimmed.dropFirst(prefix.count).first?.isWhitespace == true { return String(prefix) + "…" }
+        if let boundary = prefix.lastIndex(where: \.isWhitespace) {
+            return String(prefix[..<boundary]) + "…"
+        }
+        return String(prefix) + "…"
     }
 
     /// `with Bishal · Q3 deck`: who it was with, then the topic when shown standalone.

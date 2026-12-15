@@ -98,7 +98,7 @@ final class AmbientIntelligenceTests: XCTestCase {
             ("Remind me to call the bank on Monday", "Call the bank on Monday"),
             ("We need to fix the flaky build, but not today", "Fix the flaky build"),
             ("I need to follow up with Pooja about the invoice", "Follow up with Pooja about the invoice"),
-            ("I'll send link after or something", "Send link"),
+            ("I'll send the agenda after or something", "Send the agenda"),
             ("Let me look into the retention bug because it keeps coming back", "Look into the retention bug"),
             ("I'll call you back tomorrow morning", "Call you back tomorrow morning"),
         ]
@@ -106,10 +106,49 @@ final class AmbientIntelligenceTests: XCTestCase {
             XCTAssertEqual(AmbientOpenLoopStore.extractCommitmentClause(spoken), task, spoken)
         }
 
-        // No concrete word, but five meaningful ones still read as a real promise.
-        XCTAssertEqual(
-            AmbientOpenLoopStore.extractCommitmentClause("I'll send it over to you as soon as I can"),
-            "Send it over to you as soon as I can")
+        XCTAssertNil(AmbientOpenLoopStore.extractCommitmentClause("I'll send it over to you as soon as I can"))
+    }
+
+    func testTodoSentenceBoundariesAndObjects() {
+        for utterance in [
+            "I'll check with her and I think she's", "I should add theirs as", "I'll order something and cook",
+            "I'll send it how it would appear on the website", "I'll send you, I'll send you, I was just sending",
+            "I'll share the link so we can review it", "I'll send link after or something",
+            "I will send the file?", "Maybe I'll order lunch", "If I have time, I'll fix the build",
+            "I said I'll send the agenda", "I will book a ticket, actually no", "I'll share the report if needed"
+        ] {
+            XCTAssertNil(AmbientOpenLoopStore.extractCommitmentClause(utterance), utterance)
+        }
+        let clauses = AmbientOpenLoopStore.candidateClauses(from:
+            "I should order coffee? I'll order lunch. I'll pay 12.50 tomorrow. I'll share the release link so we can review it.")
+        XCTAssertEqual(clauses.compactMap(AmbientOpenLoopStore.extractCommitmentClause),
+                       ["Order lunch", "Pay 12.50 tomorrow", "Share the release link"])
+    }
+
+    func testRoomMicrophoneDoesNotImplyOwnerAndNoArbitraryCounterparty() {
+        var doc = conversation()
+        doc.captureMode = .singleMic
+        doc.speakers.append(MeetingSpeaker(id: "S2", displayName: "Dana"))
+        doc.segments = [MeetingSegment(id: "other", speakerId: "S2", speakerLabel: "Dana",
+            start: 5, end: 9, text: "I'll check the printer.", channel: .mic)]
+        XCTAssertTrue(AmbientOpenLoopStore.extract(from: doc).isEmpty)
+        let loops = AmbientOpenLoopStore.extract(from: doc, youAliases: ["Dana"])
+        XCTAssertEqual(loops.map(\.text), ["Check the printer"])
+        doc.speakerMatchDecisions = ["S2": .unknown]
+        XCTAssertTrue(AmbientOpenLoopStore.extract(from: doc, youAliases: ["Dana"]).isEmpty)
+    }
+
+    func testSavedSuggestionsKeepDecisionsAndDismissals() throws {
+        var loop = try XCTUnwrap(AmbientOpenLoopStore.extract(from: conversation()).first)
+        loop.text = "Send yours as"
+        XCTAssertTrue(AmbientOpenLoopStore.sanitized([loop]).isEmpty)
+        loop.completed = true
+        XCTAssertEqual(AmbientOpenLoopStore.sanitized([loop]), [loop])
+        loop.completed = false
+        loop.rejectedDoneSessionIds = ["another"]
+        XCTAssertEqual(AmbientOpenLoopStore.sanitized([loop]), [loop])
+        XCTAssertEqual(AmbientOpenLoopStore.canonicalText("Send the blueprint so we can check it"),
+                       AmbientOpenLoopStore.canonicalText("Send the blueprint"))
     }
 
     private func conversation(title: String = "Ambient — Dec 9, 11:40 AM") -> MeetingTranscriptDocument {
@@ -270,7 +309,7 @@ final class AmbientIntelligenceTests: XCTestCase {
         var tagged = loop
         tagged.withSpeaker = "Bishal"
         tagged.sessionTitle = "Quarterly storage budget review"
-        XCTAssertEqual(OpenLoopPillText.contextTag(for: tagged), "with Bishal · Quarterly storage bud…")
+        XCTAssertEqual(OpenLoopPillText.contextTag(for: tagged), "with Bishal · Quarterly storage…")
     }
 
     func testAgentContextBridgeWritesRollingWindowAndClearsOnPrivacyMute() throws {

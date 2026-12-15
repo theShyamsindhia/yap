@@ -540,7 +540,7 @@ final class TypingCaretLocator: @unchecked Sendable {
 
     /// Captures the pre-insertion anchor (Tier 1 location, Tier 2 text marker, and/or Tier 3
     /// before-frame snapshot) immediately BEFORE inserting a word.
-    func prepareWordAnchor() {
+    func prepareWordAnchor(cachedOnly: Bool = false) {
         lock.lock()
         let pid = activePID
         let cachedEl = activeFocusedElement
@@ -567,7 +567,7 @@ final class TypingCaretLocator: @unchecked Sendable {
         var t2Marker: CFTypeRef?
         var t2El: AXUIElement?
 
-        if !isTier3, let target = Self.resolveFocusedElement(pid: pid, cached: cachedEl) {
+        if !cachedOnly, !isTier3, let target = Self.resolveFocusedElement(pid: pid, cached: cachedEl) {
             if let sel = Self.readSelectedCFRange(target) {
                 t1Loc = sel.location
             }
@@ -592,7 +592,7 @@ final class TypingCaretLocator: @unchecked Sendable {
 
     /// Resolves the exact AppKit screen `CGRect` of the word that was just inserted, cascading
     /// cleanly across Tier 1 → Tier 2 → Tier 3.
-    func resolveWordBounds(expectedCharCount: Int) async -> WordBoundsMeasurement {
+    func resolveWordBounds(expectedCharCount: Int, trailingSpace: Bool = false) async -> WordBoundsMeasurement {
         lock.lock()
         let pid = activePID
         let cachedEl = activeFocusedElement
@@ -625,9 +625,14 @@ final class TypingCaretLocator: @unchecked Sendable {
             let target = Self.resolveFocusedElement(pid: pid, cached: cachedEl)
 
             // --- Tier 1: Native AXBoundsForRange (~0.012 ms) ---
-            if let target, let startLoc = anchor?.tier1Location {
+            // Streaming batches are already posted. Locate the last batch from the
+            // landed caret, excluding its trailing space, without a pre-insertion AX read.
+            if Task.isCancelled { return WordBoundsMeasurement(wordRectAppKit: nil, tier: .tier1AXRange, scrolled: false) }
+            let landedEnd = trailingSpace ? target.flatMap { Self.readSelectedCFRange($0) }.map { $0.location - 1 } : nil
+            let startLocation = landedEnd.map { $0 - expectedCharCount } ?? anchor?.tier1Location
+            if let target, let startLoc = startLocation, startLoc >= 0 {
                 let targetEnd = startLoc + max(1, expectedCharCount)
-                var endLoc = Self.readSelectedCFRange(target)?.location ?? startLoc
+                var endLoc = landedEnd ?? Self.readSelectedCFRange(target)?.location ?? startLoc
                 var prevEndLoc = endLoc
                 var stableReads = 0
 

@@ -1171,6 +1171,14 @@ final class LiveTypingTests: XCTestCase {
 
     // MARK: - 9. Instant Chunked Unicode Posting, Burst Pacing, Boundary Spacing & Yap Bias
 
+    func testBatchingKeepsWordsAndUnicodeBoundaries() {
+        var queue = ["here", "we", "go", "😀😀😀😀", "extraordinarilylong", "end"]
+        XCTAssertEqual(SyntheticUnicodeTyper.takeBatch(from: &queue), "here we go")
+        XCTAssertEqual(SyntheticUnicodeTyper.takeBatch(from: &queue), "😀😀😀😀")
+        XCTAssertEqual(SyntheticUnicodeTyper.takeBatch(from: &queue), "extraordinarilylong")
+        XCTAssertEqual(queue, ["end"])
+    }
+
     func testSyntheticUnicodeTyperUTF16ChunkingASCIIEmojiAndNewlines() {
         // Empty input produces no chunks.
         XCTAssertTrue(SyntheticUnicodeTyper.utf16Chunks(for: "").isEmpty)

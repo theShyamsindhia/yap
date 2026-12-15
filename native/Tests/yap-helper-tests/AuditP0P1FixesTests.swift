@@ -130,13 +130,12 @@ final class AuditP0P1FixesTests: XCTestCase {
         let resolution = await polisher.resolveFinalWithDeadline(key: key, context: ctx, screen: nil)
         let elapsedMs = (CFAbsoluteTimeGetCurrent() - t0) * 1000
         XCTAssertLessThan(elapsedMs, 50, "slow polish must never block key-up delivery")
-        guard case .deadlineFallback(let fallback, let late) = resolution else {
+        guard case .deadlineFallback(let fallback) = resolution else {
             return XCTFail("expected deadline fallback, got \(resolution)")
         }
         XCTAssertEqual(fallback.output.text, "polished text", "deterministic formatting ships now")
-        let lateEntry = await late.value
-        XCTAssertEqual(lateEntry.output.text, "Polished text.", "late polish still completes for a patch")
-        XCTAssertEqual(polisher.cachedResult(for: key)?.output.text, "Polished text.")
+        try? await Task.sleep(nanoseconds: 30_000_000)
+        XCTAssertNil(polisher.cachedResult(for: key))
     }
 
     func testFastPolishWithinDeadlineIsDeliveredDirectly() async {
@@ -171,43 +170,22 @@ final class AuditP0P1FixesTests: XCTestCase {
         XCTAssertEqual(entry.output.text, "polished text")
     }
 
-    func testLatePolishPatchAppliesOnlyToUntouchedField() {
-        let apply = LatePolishPatcher.decide(
-            delivered: "ship it tomorrow ", polished: "Ship it tomorrow. ",
-            sameTake: true, sameFocus: true, postActionRan: false,
-            fieldTextBeforeCaret: "Notes: ship it tomorrow ", selectionLength: 0)
-        guard case .apply(let patch) = apply else { return XCTFail("expected a patch, got \(apply)") }
-        XCTAssertEqual(patch.backspaceCount, "ship it tomorrow ".count)
-        XCTAssertEqual(patch.textToInsert, "Ship it tomorrow. ")
-
-        let appendOnly = LatePolishPatcher.decide(
-            delivered: "Ship it tomorrow ", polished: "Ship it tomorrow. ",
-            sameTake: true, sameFocus: true, postActionRan: false,
-            fieldTextBeforeCaret: "Ship it tomorrow ", selectionLength: 0)
-        XCTAssertEqual(appendOnly, .apply(KeyUpPatch(backspaceCount: 1, textToInsert: ". ", preservedEarlyParagraph: false)))
-
-        func skipped(_ d: LatePolishPatcher.Decision) -> Bool { if case .skip = d { return true } else { return false } }
-        XCTAssertTrue(skipped(LatePolishPatcher.decide(
-            delivered: "ship it ", polished: "Ship it. ", sameTake: true, sameFocus: true, postActionRan: false,
-            fieldTextBeforeCaret: "ship it now", selectionLength: 0)), "user kept typing → skip")
-        XCTAssertTrue(skipped(LatePolishPatcher.decide(
-            delivered: "ship it ", polished: "Ship it. ", sameTake: true, sameFocus: false, postActionRan: false,
-            fieldTextBeforeCaret: "ship it ", selectionLength: 0)), "focus moved → skip")
-        XCTAssertTrue(skipped(LatePolishPatcher.decide(
-            delivered: "ship it ", polished: "Ship it. ", sameTake: false, sameFocus: true, postActionRan: false,
-            fieldTextBeforeCaret: "ship it ", selectionLength: 0)), "new take → skip")
-        XCTAssertTrue(skipped(LatePolishPatcher.decide(
-            delivered: "ship it ", polished: "Ship it. ", sameTake: true, sameFocus: true, postActionRan: false,
-            fieldTextBeforeCaret: nil, selectionLength: 0)), "unreadable field → skip")
-        XCTAssertTrue(skipped(LatePolishPatcher.decide(
-            delivered: "ship it ", polished: "Ship it. ", sameTake: true, sameFocus: true, postActionRan: false,
-            fieldTextBeforeCaret: "ship it ", selectionLength: 3)), "selection → skip")
-        XCTAssertTrue(skipped(LatePolishPatcher.decide(
-            delivered: "ship it ", polished: "ship it ", sameTake: true, sameFocus: true, postActionRan: false,
-            fieldTextBeforeCaret: "ship it ", selectionLength: 0)), "unchanged → skip")
-        XCTAssertTrue(skipped(LatePolishPatcher.decide(
-            delivered: "ship it ", polished: "Ship it. ", sameTake: true, sameFocus: true, postActionRan: true,
-            fieldTextBeforeCaret: "ship it ", selectionLength: 0)), "auto-send ran → skip")
+    func testSlowRewriteCannotChangeLongDeliveryAfterReturn() async {
+        let ctx = polishContext()
+        let key = PolishRequestKey(takeID: 11, raw: String(repeating: "a", count: 238), context: ctx, screenVersion: 0)
+        let polisher = SpeculativePolisher { work in
+            if work.localPolish {
+                try? await Task.sleep(nanoseconds: 100_000_000)
+                return Dictation.Output(text: String(repeating: "b", count: 240))
+            }
+            return Dictation.Output(text: work.raw)
+        }
+        await polisher.beginTake(11)
+        let resolution = await polisher.resolveFinalWithDeadline(key: key, context: ctx, screen: nil, deadlineMs: 5)
+        guard case .deadlineFallback(let delivery) = resolution else { return XCTFail("expected fallback") }
+        XCTAssertEqual(delivery.output.text, key.raw)
+        try? await Task.sleep(nanoseconds: 120_000_000)
+        XCTAssertNil(polisher.cachedResult(for: key))
     }
 
     // MARK: - P1-1: ambient speaker over-splitting

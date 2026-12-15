@@ -84,7 +84,7 @@ actor OpenLoopContextResolver {
             defer { inFlight.remove(loop.id) }
             let title = loop.meaningfulSessionTitle ?? ""
             guard let answer = await resolveClause(loop.text, Self.contextTurns(for: loop), title),
-                  let resolved = Self.accept(answer, original: loop.text)
+                  let resolved = Self.accept(answer, original: loop.text, evidence: Self.contextTurns(for: loop))
             else { continue }
             if let updated = AmbientOpenLoopStore.applyResolvedText(
                 id: loop.id, expectedText: loop.text, resolved: resolved, in: url)
@@ -105,11 +105,23 @@ actor OpenLoopContextResolver {
     }
 
     /// The model's answer when it is a real improvement: different, and no longer vague.
-    static func accept(_ answer: String, original: String) -> String? {
+    static func accept(_ answer: String, original: String, evidence: [String]) -> String? {
         let clean = answer.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty, clean.count <= 140,
               clean.caseInsensitiveCompare(original.trimmingCharacters(in: .whitespacesAndNewlines)) != .orderedSame,
               !hasBarePronoun(clean)
+        else { return nil }
+        let source = AmbientOpenLoopStore.words(in: original)
+        let result = AmbientOpenLoopStore.words(in: clean)
+        let glue: Set<String> = ["the", "a", "an", "to", "of", "for"]
+        let required = Set(source).subtracting(vagueWords).subtracting(glue)
+        let additions = Set(result).subtracting(source).subtracting(glue)
+        // Keep the action and its named participants. Require one supporting
+        // turn for the added detail, never a guess assembled from unrelated turns.
+        guard result.first == source.first, required.isSubset(of: result),
+              AmbientOpenLoopStore.cleanedAction(clean) == clean,
+              !additions.isEmpty,
+              evidence.contains(where: { additions.isSubset(of: AmbientOpenLoopStore.words(in: $0)) })
         else { return nil }
         return clean
     }

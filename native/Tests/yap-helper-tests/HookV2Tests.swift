@@ -517,9 +517,16 @@ final class HookV2Tests: XCTestCase {
         XCTAssertFalse(
             OpenLoopContextResolver.isCandidate(sampleLoop(lines: [], title: "Ambient — Dec 9, 9:46 AM")),
             "nothing to resolve from")
-        XCTAssertEqual(OpenLoopContextResolver.accept("Send Priya the Figma link", original: "Send this"), "Send Priya the Figma link")
-        XCTAssertNil(OpenLoopContextResolver.accept("Send it to Priya", original: "Send this to Priya"))
-        XCTAssertNil(OpenLoopContextResolver.accept("send this to priya", original: "Send this to Priya"))
+        XCTAssertEqual(OpenLoopContextResolver.accept("Send Priya the Figma link", original: "Send this", evidence: ["Priya shared a Figma link"]), "Send Priya the Figma link")
+        XCTAssertNil(OpenLoopContextResolver.accept("Send it to Priya", original: "Send this to Priya", evidence: []))
+        XCTAssertNil(OpenLoopContextResolver.accept("send this to priya", original: "Send this to Priya", evidence: []))
+    }
+
+    func testRejectsInventedObjectsAndChangedRecipients() {
+        for answer in ["Send the budget to Sam", "Pay Sam for the deck", "Send the deck to Leo", "Send Sam 500"] {
+            XCTAssertNil(OpenLoopContextResolver.accept(answer, original: "Send this to Sam",
+                evidence: ["Leo has the deck"]), answer)
+        }
     }
 
     func testResolverRewritesVagueLoopsOnlyWhileTheEngineIsWarm() async throws {

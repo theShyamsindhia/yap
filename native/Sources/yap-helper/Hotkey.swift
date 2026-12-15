@@ -258,6 +258,7 @@ final class HotkeyMonitor {
     /// Called with the hotkey that was pressed, and later with the same one when it is released.
     var onDown: ((HotkeySpec) -> Void)?
     var onUp: ((HotkeySpec) -> Void)?
+    var onReturnPassedThrough: (() -> Void)?
     /// Called when `meetingSpec` is pressed to start or stop a meeting recording.
     var onMeetingToggle: (() -> Void)?
     /// Called when `readClipboardSpec` is pressed to read the clipboard or stop narration.
@@ -525,6 +526,16 @@ final class HotkeyMonitor {
 
     /// Returns true when the event should be swallowed. Internal so tests can drive it.
     func handle(type: CGEventType, event: CGEvent) -> Bool {
+        let swallowed = handleHotkey(type: type, event: event)
+        if !swallowed, type == .keyDown,
+           event.getIntegerValueField(.eventSourceUserData) != Self.syntheticEventTag {
+            let code = event.getIntegerValueField(.keyboardEventKeycode)
+            if code == 36 || code == 76 { onReturnPassedThrough?() }
+        }
+        return swallowed
+    }
+
+    private func handleHotkey(type: CGEventType, event: CGEvent) -> Bool {
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
             if let tap { CGEvent.tapEnable(tap: tap, enable: true) }
             swallowedFnDown = false

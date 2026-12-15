@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.67 · Dec 15, 2026
+
+- Dictation now finishes in one pass. If local polish runs late, Yap keeps the formatted text in place. Pressing Return during live typing or final transcription stops further automatic insertion and leaves the full text available to copy.
+- Live typing posts words together as they arrive. The typing indicator updates immediately on release, and optional shimmer no longer holds up the next words.
+- Todos filter out vague promises, questions and incomplete phrases, including older suggestions. Room conversations require a match to your speaker. On-device rewrites must keep the original action and use details from the conversation.
+
 ## 0.1.66 · Dec 14, 2026
 
 - Click a speaker’s name in a transcript and choose **Mark only this turn as Unknown** to correct one line without changing the others.

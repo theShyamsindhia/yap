@@ -391,6 +391,21 @@ final class MultipleHotkeyTests: XCTestCase {
         XCTAssertTrue(scheduled?.isCancelled ?? false)
     }
 
+    func testRealReturnBoundariesPassThroughOnce() throws {
+        let (monitor, _) = try makeMonitor(["fn"])
+        var count = 0
+        monitor.onReturnPassedThrough = { count += 1 }
+        for code: CGKeyCode in [36, 76] {
+            XCTAssertFalse(key(monitor, code, down: true, flags: 0))
+            XCTAssertFalse(key(monitor, code, down: false, flags: 0))
+            let event = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: true)!
+            event.setIntegerValueField(.eventSourceUserData, value: HotkeyMonitor.syntheticEventTag)
+            XCTAssertFalse(monitor.handle(type: .keyDown, event: event))
+        }
+        XCTAssertFalse(key(monitor, 48, down: true, flags: 0))
+        XCTAssertEqual(count, 2)
+    }
+
     // MARK: - Helpers
 
     private final class Log {

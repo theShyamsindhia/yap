@@ -160,14 +160,13 @@ struct PolishWork: Sendable {
 enum KeyUpPolishResolution: Sendable {
     /// Polish (or deterministic formatting when polish is off) was ready within the deadline.
     case ready(SyncPolishMemo.Entry)
-    /// Polish missed the deadline: deliver the deterministic `fallback` now; `late` completes with
-    /// the polished output so the caller may patch it in if the field is provably untouched.
-    case deadlineFallback(fallback: SyncPolishMemo.Entry, late: Task<SyncPolishMemo.Entry, Never>)
+    /// This is final. No pending task may mutate an editor after delivery.
+    case deadlineFallback(fallback: SyncPolishMemo.Entry)
 
     var deliveredEntry: SyncPolishMemo.Entry {
         switch self {
         case .ready(let entry): return entry
-        case .deadlineFallback(let fallback, _): return fallback
+        case .deadlineFallback(let fallback): return fallback
         }
     }
 }
@@ -197,20 +196,15 @@ actor SpeculativePolisher {
     /// formatting ships immediately (~0 ms extra) instead of blocking paste for 260–500 ms.
     static let keyUpPolishDeadlineMs = 30
 
-    /// Extended key-up budget when the take will immediately send/submit (e.g. trailing
-    /// `"send message"` voice command or auto-send app): once Return fires, a late-polish
-    /// patch can never fix the already-sent message, so wait briefly for in-flight polish first.
+    /// Give an automatically submitted message a little more time before sending.
     static let sendKeyUpPolishDeadlineMs = 300
 
-    /// Returns the key-up polish wait budget in milliseconds (`300` ms when Return/send will
-    /// fire immediately; `30` ms for normal non-send dictations with async late-polish patching).
     nonisolated static func polishKeyUpDeadlineMs(willPressReturn: Bool) -> Int {
         willPressReturn ? sendKeyUpPolishDeadlineMs : keyUpPolishDeadlineMs
     }
 
     /// Evaluates before calling `resolveFinalWithDeadline` whether the take will immediately
-    /// execute a send/submit/key action (e.g. trailing `"send message"` or auto-send app),
-    /// preventing late-polish patching after delivery.
+    /// execute a send/submit/key action (e.g. trailing `"send message"` or auto-send app).
     nonisolated static func willPressReturnBeforePolish(
         raw: String,
         format: Bool,
@@ -374,7 +368,7 @@ actor SpeculativePolisher {
     /// - Polish off → deterministic formatting, `.ready` (no LLM, nothing to wait for).
     /// - Otherwise joins/starts the `.final` polish and races it against `deadlineMs`. When the
     ///   polish misses, returns `.deadlineFallback` with the deterministic formatting (computed in
-    ///   parallel from the start) and the still-running polish task for an optional late patch.
+    ///   parallel from the start) and cancels outstanding polish.
     func resolveFinalWithDeadline(
         key: PolishRequestKey,
         acoustic: [String: Float] = [:],
@@ -416,7 +410,8 @@ actor SpeculativePolisher {
         if let cached = syncMemo.get(key) {
             return .ready(cached)
         }
-        return .deadlineFallback(fallback: fallback, late: polishTask)
+        polishTask.cancel()
+        return .deadlineFallback(fallback: fallback)
     }
 
     /// Awaits `task` for at most `milliseconds`, returning `nil` on timeout without cancelling it.
@@ -481,48 +476,5 @@ actor SpeculativePolisher {
         if !cancelled, key.takeID == activeTakeID, !output.text.isEmpty {
             lastDraftByTake[key.takeID] = output.text
         }
-    }
-}
-
-/// Decides whether a polish that missed the key-up deadline may be patched into the field
-/// after the deterministic text already landed. Conservative by design: any doubt → skip.
-enum LatePolishPatcher {
-    enum Decision: Equatable {
-        case apply(KeyUpPatch)
-        case skip(String)
-    }
-
-    /// Whether a late-polish patch may be scheduled after delivery. Never schedule once Return /
-    /// a post-paste key action has fired (`sent == true` or `postAction != nil`).
-    static func shouldSchedule(postAction: PostPasteAction?, sent: Bool) -> Bool {
-        !sent && postAction == nil
-    }
-
-    /// - Parameters:
-    ///   - delivered: exact text that was inserted (paste text incl. any trailing space).
-    ///   - polished: the late polish resolved through the same delivery payload rules.
-    ///   - fieldTextBeforeCaret: AX text immediately before the caret, `nil` if unreadable.
-    ///   - selectionLength: AX selected range length (a non-empty selection means the user acted).
-    static func decide(
-        delivered: String,
-        polished: String,
-        sameTake: Bool,
-        sameFocus: Bool,
-        postActionRan: Bool,
-        fieldTextBeforeCaret: String?,
-        selectionLength: Int
-    ) -> Decision {
-        guard sameTake else { return .skip("new take started") }
-        guard !postActionRan else { return .skip("post-paste action ran") }
-        guard sameFocus else { return .skip("focus moved") }
-        guard !delivered.isEmpty, !polished.isEmpty else { return .skip("empty text") }
-        guard delivered != polished else { return .skip("polish unchanged") }
-        guard let before = fieldTextBeforeCaret else { return .skip("field unreadable") }
-        guard selectionLength == 0 else { return .skip("selection active") }
-        guard before.hasSuffix(delivered) else { return .skip("field edited or caret moved") }
-        let patch = KeyUpSuffixDiff.compute(alreadyTyped: delivered, finalText: polished)
-        guard !patch.preservedEarlyParagraph else { return .skip("diff too large") }
-        guard patch.backspaceCount > 0 || !patch.textToInsert.isEmpty else { return .skip("no-op patch") }
-        return .apply(patch)
     }
 }

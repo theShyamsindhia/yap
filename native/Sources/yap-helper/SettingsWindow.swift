@@ -885,6 +885,8 @@ final class AppStore: ObservableObject {
     /// Drops a bookmark in the live meeting; `true` also opens the Quick-Note composer.
     var onAddMeetingMoment: ((_ withNote: Bool) -> Void)?
     var onSetupMeetingModels: (() -> Void)?
+    var onSelfProfileChanged: (() -> Void)?
+    @Published private(set) var assigningSelfProfile = false
     var onSaveSpeakerProfile: ((_ oldName: String?, _ newName: String, _ role: String?, _ notes: String?, _ colorHex: String?) -> Void)?
     var onClearSpeakerVoiceprint: ((_ name: String) -> Void)?
     var onDeleteSpeakerProfile: ((_ name: String) -> Void)?
@@ -933,6 +935,45 @@ final class AppStore: ObservableObject {
     /// "Your Voice ID", if this Mac's user enrolled one.
     var selfVoiceProfile: SpeakerVoiceprintStore.Entry? {
         SpeakerVoiceprintStore.selfEntry(in: speakerProfiles)
+    }
+
+    var canAssignSelfProfile: Bool {
+        !assigningSelfProfile && !isRecordingMeeting && !isFinalizingMeeting && finalizingMeetingIds.isEmpty &&
+        !isRecordingVoiceSample && !isProcessingVoiceSample && !selfVoiceEnrollment.isBusy && voiceprintSyncPhase != .applying
+    }
+
+    func markSpeakerAsMe(_ plan: SpeakerVoiceprintStore.SelfAssignment, root: URL = MeetingStore.rootDirectory,
+                         completion: @escaping (SpeakerVoiceprintStore.Entry?, String?) -> Void) {
+        guard canAssignSelfProfile else {
+            completion(nil, "Finish the current meeting or Voice ID operation first.")
+            return
+        }
+        assigningSelfProfile = true
+        meetingIOQueue.async { [weak self] in
+            do {
+                let owner = try SpeakerVoiceprintStore.markAsMe(plan, root: root)
+                DispatchQueue.main.async {
+                    self?.onSelfProfileChanged?()
+                }
+                let failures = try? MeetingStore.updateSelfLabels(from: plan.source.name, to: owner.name, root: root)
+                let profiles = SpeakerVoiceprintStore.load(root: root)
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    self.speakerProfiles = profiles
+                    self.selfVoiceEnrollment = .idle
+                    self.assigningSelfProfile = false
+                    self.meetingsRevision &+= 1
+                    self.reloadMeetings(root: root)
+                    completion(owner, failures == 0 ? nil : "Your profile was saved, but some meeting labels couldn’t be updated.")
+                }
+            } catch {
+                DispatchQueue.main.async {
+                    self?.assigningSelfProfile = false
+                    self?.reloadMeetings(root: root)
+                    completion(nil, error.localizedDescription)
+                }
+            }
+        }
     }
 
     /// Nearby has been explained; from now on discovery may start (and macOS may ask about Local Network).

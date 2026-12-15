@@ -3205,6 +3205,8 @@ enum SpeakerVoiceprintStore {
     }
 
     static func save(_ entries: [Entry], root: URL = MeetingStore.rootDirectory) {
+        MeetingStore.reviewLock.lock()
+        defer { MeetingStore.reviewLock.unlock() }
         let fm = FileManager.default
         if !fm.fileExists(atPath: root.path) {
             try? fm.createDirectory(at: root, withIntermediateDirectories: true)
@@ -3376,6 +3378,8 @@ enum SpeakerVoiceprintStore {
         colorHex: String? = nil,
         root: URL = MeetingStore.rootDirectory
     ) -> [Entry] {
+        MeetingStore.reviewLock.lock()
+        defer { MeetingStore.reviewLock.unlock() }
         let clean = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty else { return load(root: root) }
         let now = ISO8601DateFormatter().string(from: Date())
@@ -3407,6 +3411,8 @@ enum SpeakerVoiceprintStore {
         speakerId: String? = nil,
         root: URL = MeetingStore.rootDirectory
     ) -> [Entry] {
+        MeetingStore.reviewLock.lock()
+        defer { MeetingStore.reviewLock.unlock() }
         let unit = normalize(embedding)
         guard !unit.isEmpty else { return load(root: root) }
         let clean = name.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -3476,6 +3482,8 @@ enum SpeakerVoiceprintStore {
         duplicateCosine: Float = 0.94,
         root: URL = MeetingStore.rootDirectory
     ) -> Int {
+        MeetingStore.reviewLock.lock()
+        defer { MeetingStore.reviewLock.unlock() }
         let clean = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty, clean.lowercased() != "you", !MeetingSpeaker.isUnnamedLabel(clean) else { return 0 }
         let units = embeddings.map { normalize($0) }
@@ -3547,6 +3555,8 @@ enum SpeakerVoiceprintStore {
         sampleId: String,
         root: URL = MeetingStore.rootDirectory
     ) -> [Entry] {
+        MeetingStore.reviewLock.lock()
+        defer { MeetingStore.reviewLock.unlock() }
         let clean = name.trimmingCharacters(in: .whitespacesAndNewlines)
         var entries = load(root: root)
         if let idx = entries.firstIndex(where: { $0.name.caseInsensitiveCompare(clean) == .orderedSame }) {
@@ -3572,6 +3582,8 @@ enum SpeakerVoiceprintStore {
         propagateToMeetings: Bool = true,
         root: URL = MeetingStore.rootDirectory
     ) -> [Entry] {
+        MeetingStore.reviewLock.lock()
+        defer { MeetingStore.reviewLock.unlock() }
         let oldClean = oldName.trimmingCharacters(in: .whitespacesAndNewlines)
         let newClean = newName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !oldClean.isEmpty, !newClean.isEmpty else { return load(root: root) }
@@ -3646,6 +3658,8 @@ enum SpeakerVoiceprintStore {
     /// Marks an existing profile (creating it if needed) as this Mac's own user ("Your Voice ID").
     @discardableResult
     static func markSelfProfile(name: String, root: URL = MeetingStore.rootDirectory) -> [Entry] {
+        MeetingStore.reviewLock.lock()
+        defer { MeetingStore.reviewLock.unlock() }
         let clean = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty else { return load(root: root) }
         var entries = load(root: root)
@@ -3671,6 +3685,8 @@ enum SpeakerVoiceprintStore {
         speakerId: String? = nil,
         root: URL = MeetingStore.rootDirectory
     ) -> [Entry] {
+        MeetingStore.reviewLock.lock()
+        defer { MeetingStore.reviewLock.unlock() }
         let unit = normalize(embedding)
         let clean = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !unit.isEmpty, !clean.isEmpty else { return load(root: root) }
@@ -3721,6 +3737,8 @@ enum SpeakerVoiceprintStore {
         syncedFrom peerName: String,
         root: URL = MeetingStore.rootDirectory
     ) -> SyncImportResult {
+        MeetingStore.reviewLock.lock()
+        defer { MeetingStore.reviewLock.unlock() }
         let unit = normalize(centroid)
         let clean = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !unit.isEmpty, !clean.isEmpty else { return .rejected }
@@ -3763,6 +3781,8 @@ enum SpeakerVoiceprintStore {
     /// Clears all enrolled voiceprint samples while keeping profile name, role, and notes.
     @discardableResult
     static func clearVoiceprint(name: String, root: URL = MeetingStore.rootDirectory) -> [Entry] {
+        MeetingStore.reviewLock.lock()
+        defer { MeetingStore.reviewLock.unlock() }
         let clean = name.trimmingCharacters(in: .whitespacesAndNewlines)
         var entries = load(root: root)
         if let idx = entries.firstIndex(where: { $0.name.caseInsensitiveCompare(clean) == .orderedSame }) {
@@ -3778,6 +3798,8 @@ enum SpeakerVoiceprintStore {
     /// Deletes a saved speaker profile from `voiceprints.json`.
     @discardableResult
     static func deleteProfile(name: String, root: URL = MeetingStore.rootDirectory) -> [Entry] {
+        MeetingStore.reviewLock.lock()
+        defer { MeetingStore.reviewLock.unlock() }
         let clean = name.trimmingCharacters(in: .whitespacesAndNewlines)
         var entries = load(root: root)
         entries.removeAll { $0.name.caseInsensitiveCompare(clean) == .orderedSame }

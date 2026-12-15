@@ -515,6 +515,8 @@ enum CollabRoomSpeakerSync {
     ) -> (payload: CollabRoomSpeakerSyncPayload?, transcriptChanged: Bool) {
         guard autoSync, let doc = MeetingStore.loadTranscript(in: sessionDir) else { return (nil, false) }
         let embeddings = MeetingStore.loadSpeakerEmbeddings(in: sessionDir)
+        MeetingStore.reviewLock.lock()
+        defer { MeetingStore.reviewLock.unlock() }
         let original = SpeakerVoiceprintStore.load(root: voiceprintRoot)
         var entries = original
         bindRoomDevices(
@@ -576,6 +578,8 @@ enum CollabRoomSpeakerSync {
         guard !payloads.isEmpty else { return ApplyResult() }
         var doc = MeetingStore.loadTranscript(in: sessionDir)
         let protected = protectedSpeakerIds(in: sessionDir)
+        MeetingStore.reviewLock.lock()
+        defer { MeetingStore.reviewLock.unlock() }
         let original = SpeakerVoiceprintStore.load(root: voiceprintRoot)
         var entries = original
         var total = ApplyResult()

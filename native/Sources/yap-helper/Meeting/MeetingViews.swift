@@ -511,6 +511,8 @@ struct HomeNotetakerView: View {
     @State private var profileMeetings: [MeetingSessionRecord] = []
     @State private var hoveredProfileId: String? = nil
     @State private var pendingDeleteProfileName: String? = nil
+    @State private var pendingSelfAssignment: SpeakerVoiceprintStore.SelfAssignment?
+    @State private var assignmentNotice: String?
     @State private var pendingResetVoiceprint: SpeakerVoiceprintStore.Entry? = nil
     @State private var confirmUnsavedProfileExit = false
     @State private var profileSavedFlash = false
@@ -562,6 +564,36 @@ struct HomeNotetakerView: View {
 
     var body: some View {
         canvasWithMeetingAlerts
+            .disabled(store.assigningSelfProfile)
+            .overlay {
+                if store.assigningSelfProfile {
+                    ProgressView("Updating speaker labels…").padding().background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
+                }
+            }
+            .alert("Mark “\(pendingSelfAssignment?.source.name ?? "")” as me?",
+                   isPresented: Binding(get: { pendingSelfAssignment != nil }, set: { if !$0 { pendingSelfAssignment = nil } }),
+                   presenting: pendingSelfAssignment) { plan in
+                Button("Cancel", role: .cancel) {}
+                Button(plan.owner == nil ? "Mark as me" : "Merge profiles", role: .destructive) {
+                    store.markSpeakerAsMe(plan) { owner, notice in
+                        assignmentNotice = notice
+                        guard let owner else { return }
+                        profileSearchQuery = ""
+                        if selectedProfileName == plan.source.name {
+                            openSpeakerProfile(owner, returnToMeetingId: profileReturnMeetingId)
+                        }
+                    }
+                }
+            } message: { plan in
+                Text(plan.confirmationMessage)
+            }
+            .alert("Speaker Profiles", isPresented: Binding(
+                get: { assignmentNotice != nil }, set: { if !$0 { assignmentNotice = nil } }
+            )) {
+                Button("OK") {}
+            } message: {
+                Text(assignmentNotice ?? "")
+            }
             .alert(
                 "Delete speaker profile?",
                 isPresented: Binding(
@@ -2612,7 +2644,7 @@ struct HomeNotetakerView: View {
                                     }
                                 }
                                 .buttonStyle(ChipButtonStyle(selected: false))
-                                .help("Tag as me (\(store.config.resolvedCollabDisplayName)) and update my Voice ID")
+                                .help("Tag as me (\(store.selfVoiceProfile?.name ?? store.config.resolvedCollabDisplayName)) and update my Voice ID")
                             }
                             Button("Save") {
                                 commitSpeakerRename(docId: doc.id, speakerId: editSpkId)
@@ -3703,6 +3735,10 @@ struct HomeNotetakerView: View {
                                 Button("Edit Profile") {
                                     openSpeakerProfile(entry, returnToMeetingId: profileReturnMeetingId)
                                 }
+                                if !entry.isSelfProfile {
+                                    Button("Mark as me…") { prepareSelfAssignment(entry) }
+                                        .disabled(!store.canAssignSelfProfile)
+                                }
                                 if entry.hasVoiceprint {
                                     Button("Reset Voice Signatures…") {
                                         pendingResetVoiceprint = entry
@@ -3720,6 +3756,14 @@ struct HomeNotetakerView: View {
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
+        }
+    }
+
+    private func prepareSelfAssignment(_ entry: SpeakerVoiceprintStore.Entry) {
+        do {
+            pendingSelfAssignment = try .init(source: entry, profiles: store.speakerProfiles)
+        } catch {
+            assignmentNotice = error.localizedDescription
         }
     }
 
@@ -3835,6 +3879,18 @@ struct HomeNotetakerView: View {
                                     : "No voice signature enrolled yet")
                                     .font(.system(size: 11))
                                     .foregroundStyle(.secondary)
+                            }
+                        }
+                        if let existing {
+                            Spacer(minLength: 4)
+                            if existing.isSelfProfile {
+                                statusPill("You", color: Palette.accent)
+                            } else {
+                                Button("Mark as me…") { prepareSelfAssignment(existing) }
+                                    .buttonStyle(MatteButtonStyle())
+                                    .fixedSize()
+                                    .disabled(isDirty || !store.canAssignSelfProfile)
+                                    .help(isDirty ? "Save your edits first" : "Use this speaker’s saved samples for your Voice ID")
                             }
                         }
                     }
@@ -4763,7 +4819,7 @@ struct HomeNotetakerView: View {
             isAudioAvailable: audioPlayer.isAvailable,
             isFilteredToSpeaker: selectedSpeakerFilter == seg.speakerId,
             insideOverlapGroup: insideOverlapGroup,
-            collabDisplayName: store.config.resolvedCollabDisplayName,
+            collabDisplayName: store.selfVoiceProfile?.name ?? store.config.resolvedCollabDisplayName,
             segProfile: segProfile,
             unsure: meta?.unsure,
             directory: MeetingStore.sessionDirectory(id: doc.id),

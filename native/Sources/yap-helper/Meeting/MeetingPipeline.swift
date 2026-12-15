@@ -3480,9 +3480,9 @@ enum MeetingFinalizer {
         }
         var suggestions: [String: SpeakerMatchSuggestion] = [:]
         let presentIdsForMatch = Set(doc.speakers.map(\.id))
+        let enrolled = SpeakerVoiceprintStore.load(root: sessionDir.deletingLastPathComponent())
         if !embBySpeaker.isEmpty {
             MeetingStore.saveSpeakerEmbeddings(embBySpeaker, in: sessionDir)
-            let enrolled = SpeakerVoiceprintStore.load(root: sessionDir.deletingLastPathComponent())
             let guessable = embBySpeaker.filter { speakerRenames[$0.key] == nil && !unknownSpeakerIds.contains($0.key) }
             let matches = SpeakerVoiceprintStore.matchDetailed(
                 embeddings: guessable, against: enrolled, sensitivity: resolvedOpts.speakerMatchSensitivity,
@@ -3506,8 +3506,15 @@ enum MeetingFinalizer {
         doc.speakerSuggestions = suggestions
         doc.speakerMatchDecisions = Dictionary(
             uniqueKeysWithValues: unknownSpeakerIds.filter(presentSpeakerIds.contains).map { ($0, SpeakerMatchDecision.unknown) })
+        let ownerName = SpeakerVoiceprintStore.selfEntry(in: enrolled)?.name
         for i in doc.speakers.indices {
-            if let r = speakerRenames[doc.speakers[i].id] { doc.speakers[i].displayName = r }
+            let id = doc.speakers[i].id
+            guard let name = speakerRenames[id] else { continue }
+            doc.speakers[i].displayName = name
+            if doc.collab == nil, doc.speakers[i].deviceId == nil, suggestions[id] == nil,
+               !unknownSpeakerIds.contains(id), ownerName?.caseInsensitiveCompare(name) == .orderedSame {
+                doc.speakers[i].isYou = true
+            }
         }
         for i in doc.segments.indices {
             if let r = speakerRenames[doc.segments[i].speakerId] { doc.segments[i].speakerLabel = r }

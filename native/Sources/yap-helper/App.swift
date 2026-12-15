@@ -697,6 +697,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         store.onSetupMeetingModels = { [weak self] in
             self?.meetingController.ensureModelsReadyInBackground()
         }
+        store.onSelfProfileChanged = { [weak self] in
+            self?.collab.refreshSelfVoiceCard()
+            self?.refreshEnrolledSpeakerNamesIfStale(force: true)
+        }
         store.onSaveSpeakerProfile = { [weak self] oldName, newName, role, notes, colorHex in
             guard let self else { return }
             let existing = oldName.flatMap { targetName in
@@ -1563,22 +1567,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     /// Refreshed off the main thread at most once a minute; a take always uses the cached list.
     private var enrolledSpeakerNameTerms: [String] = []
     private var enrolledSpeakerNamesRefreshedAt: TimeInterval = -.greatestFiniteMagnitude
-    private var enrolledSpeakerNamesRefreshing = false
+    private var enrolledSpeakerNamesRefreshID: UUID?
     /// Cached permission-free personal vocabulary (`LocalDictionary`, macOS Text Replacements,
     /// recurring `history.jsonl` terms), refreshed asynchronously off the dictation hot path.
     private let personalVocabulary = PersonalVocabularyCache.shared
 
     private func refreshEnrolledSpeakerNamesIfStale(force: Bool = false) {
         let now = ProcessInfo.processInfo.systemUptime
-        guard !enrolledSpeakerNamesRefreshing, force || now - enrolledSpeakerNamesRefreshedAt >= 60 else { return }
-        enrolledSpeakerNamesRefreshing = true
+        guard force || (enrolledSpeakerNamesRefreshID == nil && now - enrolledSpeakerNamesRefreshedAt >= 60) else { return }
+        let refreshID = UUID()
+        enrolledSpeakerNamesRefreshID = refreshID
         Task.detached(priority: .utility) { [weak self] in
             let names = Vocabulary.speakerNameTerms(from: SpeakerVoiceprintStore.load().map(\.name))
             await MainActor.run { [weak self] in
-                guard let self else { return }
+                guard let self, self.enrolledSpeakerNamesRefreshID == refreshID else { return }
                 self.enrolledSpeakerNameTerms = names
                 self.enrolledSpeakerNamesRefreshedAt = ProcessInfo.processInfo.systemUptime
-                self.enrolledSpeakerNamesRefreshing = false
+                self.enrolledSpeakerNamesRefreshID = nil
             }
         }
     }
@@ -4929,7 +4934,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     }
 
     private func tagMeetingSpeakerAsMe(id: String, speakerId: String) {
-        let name = config.resolvedCollabDisplayName
+        let name = store?.selfVoiceProfile?.name ?? config.resolvedCollabDisplayName
         ambientController.applySpeakerEdit(
             sessionId: id, speakerId: speakerId, name: name, markAsSelf: true, enrollVoiceprint: true
         ) { [weak self] updated in

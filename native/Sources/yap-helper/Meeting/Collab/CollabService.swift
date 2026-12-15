@@ -500,11 +500,14 @@ final class CollabService: @unchecked Sendable {
         onRoomManagerReady?(manager)
     }
 
+    // A refresh started before a profile merge must not replace the newer room card.
+    private let voiceCardQueue = DispatchQueue(label: "yap.collab.voice-card", qos: .utility)
+
     /// Re-reads "Your Voice ID" (off the main thread) so it auto-shares when joining a room.
     func refreshSelfVoiceCard() {
         guard let manager = roomManager else { return }
         let displayName = config.resolvedCollabDisplayName
-        DispatchQueue.global(qos: .utility).async {
+        voiceCardQueue.async {
             let entries = SpeakerVoiceprintStore.load()
             let entry = SpeakerVoiceprintStore.selfEntry(in: entries)
                 ?? entries.first { $0.hasVoiceprint && $0.name.caseInsensitiveCompare(displayName) == .orderedSame }

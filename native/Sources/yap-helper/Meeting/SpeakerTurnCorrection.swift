@@ -89,7 +89,9 @@ extension MeetingTranscriptDocument {
 }
 
 extension MeetingStore {
-    private static let reviewLock = NSLock()
+    // Harvest, turn correction, sync and profile edits all read then replace voiceprints.json.
+    // These operations can nest (e.g. correcting a turn also updates a profile).
+    static let reviewLock = NSRecursiveLock()
 
     static func withSpeakerReviewLock<T>(_ body: () throws -> T) rethrows -> T {
         reviewLock.lock()

@@ -1005,7 +1005,7 @@ struct MeetingMultitrackTimeline: View {
 
             Menu {
                 if !spk.isYou, let onTagSpeakerAsMe {
-                    Button("That’s me (\(store.config.resolvedCollabDisplayName))") {
+                    Button("That’s me (\(store.selfVoiceProfile?.name ?? store.config.resolvedCollabDisplayName))") {
                         onTagSpeakerAsMe(spk.id)
                     }
                     Divider()

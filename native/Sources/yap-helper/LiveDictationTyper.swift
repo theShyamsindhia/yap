@@ -1200,6 +1200,17 @@ struct LiveTypingFocusStateMachine: Equatable, Sendable {
         }
     }
 
+    /// Once the user may have sent the draft, a new empty composer can still
+    /// be the very same AX element. Never resume typing into it.
+    mutating func submitted() {
+        switch state {
+        case .live, .draining, .held:
+            everLeftLive = true
+            state = .detached
+        default: break
+        }
+    }
+
     mutating func markLanded() {
         state = .landed
     }
@@ -2191,6 +2202,7 @@ final class LiveDictationTyper: @unchecked Sendable {
     private var pendingWordQueue: [String] = []
     private var heldBufferWords: [String] = []
     private var userTouched = false
+    private var inputRevision: UInt64 = 0
     private var ignoreNextReturnClickUntil: TimeInterval = 0
 
     // Parked session state (post-key-up).
@@ -3029,13 +3041,15 @@ final class LiveDictationTyper: @unchecked Sendable {
 
         case .finalizeLive(let allowPostActions):
             let before = alreadyTypedText
-            let repair = await reconcileDraft(patch, final: effectiveFinalPasteText, session: session)
+            let repair = userTouched && stateMachine.everLeftLive
+                ? DraftRepair.uncertain
+                : await reconcileDraft(patch, final: effectiveFinalPasteText, session: session)
             guard sessionID == session else { return .liveFinalized(allowPostActions: false) }
             if repair == .landed {
                 alreadyTypedText = effectiveFinalPasteText
-            } else if repair == .unavailable, !patch.isNoOp, !patch.containsActionKeys,
+            } else if repair == .unavailable, !userTouched, !patch.isNoOp, !patch.containsActionKeys,
                       patch.backspaceCount <= KeyUpSuffixDiff.defaultMaxSafeBackspaces {
-                await applyFinalPatch(patch, finalText: effectiveFinalPasteText, session: session)
+                await applyFinalPatch(patch, session: session)
             }
             guard sessionID == session else { return .liveFinalized(allowPostActions: false) }
             if repair == .uncertain || (repair == .unavailable &&
@@ -3049,9 +3063,10 @@ final class LiveDictationTyper: @unchecked Sendable {
                 resetState()
                 return .detachedCopied(payload: payload)
             }
+            let safePostActions = allowPostActions && !userTouched
             finishVisualsAndLocator(immediately: false)
             resetState()
-            return .liveFinalized(allowPostActions: allowPostActions)
+            return .liveFinalized(allowPostActions: safePostActions)
 
         case .park(let count):
             let appName = targetAppName ?? "App"
@@ -3430,8 +3445,9 @@ final class LiveDictationTyper: @unchecked Sendable {
     /// a failed readback must never fall through to backspacing over that selection.
     @MainActor
     private func reconcileDraft(_ patch: KeyUpPatch, final: String, session: UInt64) async -> DraftRepair {
-        guard patch.prefersVerifiedSelection(before: alreadyTypedText, final: final),
-              !focusProof.isOpaqueTerminal, stateMachine.state == .live, !userTouched,
+        let revision = inputRevision
+        guard userTouched || patch.prefersVerifiedSelection(before: alreadyTypedText, final: final),
+              !focusProof.isOpaqueTerminal, stateMachine.state == .live,
               let pid = targetPID, pid != getpid(), let element = targetElement,
               let start = initialCaretLocation, let prefix = initialTextBeforeCaret else { return .unavailable }
 
@@ -3440,7 +3456,8 @@ final class LiveDictationTyper: @unchecked Sendable {
         let returned = stateMachine.everLeftLive
         func stillActive() -> Bool {
             !Task.isCancelled && sessionID == session && stateMachine.state == .live &&
-                !userTouched && stateMachine.everLeftLive == returned && verifyOriginFocusLocked()
+                inputRevision == revision &&
+                stateMachine.everLeftLive == returned && verifyOriginFocusLocked()
         }
         func failed(_ reason: String) -> DraftRepair {
             Log.info("live typing: final verification failed (\(reason))")
@@ -3458,7 +3475,7 @@ final class LiveDictationTyper: @unchecked Sendable {
                 return .landed
             }
             if let edit = LiveDraftEdit(field: field, start: start, prefix: prefix,
-                                        typed: alreadyTypedText, final: final) {
+                                        typed: alreadyTypedText, final: final, allowCorrection: userTouched) {
                 candidate = edit
                 break
             }
@@ -3482,47 +3499,36 @@ final class LiveDictationTyper: @unchecked Sendable {
         if !verified() { try? await Task.sleep(nanoseconds: 20_000_000) }
         guard verified() else { return failed("selection readback") }
         guard Inserter.pasteLiveSelection(final, pid: pid, verified: verified) else { return failed("paste") }
-        for delay: UInt64 in [12, 24, 48, 96] {
+        // Retry only reads. Never send a second paste if the editor is slow.
+        for delay: UInt64 in [12, 24, 48, 96, 140, 180] {
             try? await Task.sleep(nanoseconds: delay * 1_000_000)
             guard stillActive() else { return failed("focus after paste") }
-            if let result = readBack(), edit.landed(result) {
-                Log.info("live typing: verified final draft replacement (\(edit.original.source))")
-                return .landed
+            let other: LiveDraftEdit.Field.Source = edit.original.source == .value ? .range : .value
+            for source in [edit.original.source, other] {
+                if let result = LiveDraftEdit.Field.read(element, source: source), edit.landed(result) {
+                    guard stillActive() else { return failed("focus after readback") }
+                    Log.info("live typing: verified final draft replacement (\(source))")
+                    return .landed
+                }
             }
         }
         return failed("paste readback")
     }
 
     @MainActor
-    private func applyFinalPatch(_ initialPatch: KeyUpPatch, finalText: String, session: UInt64) async {
+    private func applyFinalPatch(_ patch: KeyUpPatch, session: UInt64) async {
         func active() -> Bool {
-            !Task.isCancelled && sessionID == session && (stateMachine.state == .live || isDrainingState)
+            !userTouched && !Task.isCancelled && sessionID == session && (stateMachine.state == .live || isDrainingState)
         }
         guard active(), verifyOriginFocusLocked() else { return }
-
-        var patch = initialPatch
-        // Never skip backspaces while still typing replacement text: recompute a strictly
-        // append-only tail whenever userTouched prevents backspacing.
-        if userTouched, patch.backspaceCount > 0 {
-            patch = KeyUpSuffixDiff.compute(
-                alreadyTyped: alreadyTypedText,
-                finalText: finalText,
-                allowBackspaces: false
-            )
-        }
         guard !patch.isNoOp else { return }
 
         let eventSource = CGEventSource(stateID: .hidSystemState)
         if patch.backspaceCount > 0 {
             let bsDelay = SyntheticUnicodeTyper.backspaceDelayNanoseconds(count: patch.backspaceCount)
-            var interruptedByUserTouch = false
             for idx in 0..<patch.backspaceCount {
                 let focusOK = (idx % 8 == 0) ? verifyOriginFocusLocked() : isOriginAppFrontmost()
                 guard active(), focusOK else { return }
-                if userTouched {
-                    interruptedByUserTouch = true
-                    break
-                }
                 SyntheticUnicodeTyper.postBackspace(source: eventSource)
                 if !alreadyTypedText.isEmpty {
                     alreadyTypedText.removeLast()
@@ -3531,13 +3537,7 @@ final class LiveDictationTyper: @unchecked Sendable {
                     try? await Task.sleep(nanoseconds: bsDelay)
                 }
             }
-            if interruptedByUserTouch {
-                patch = KeyUpSuffixDiff.compute(
-                    alreadyTyped: alreadyTypedText,
-                    finalText: finalText,
-                    allowBackspaces: false
-                )
-            } else if !patch.textToInsert.isEmpty {
+            if !patch.textToInsert.isEmpty {
                 try? await Task.sleep(nanoseconds: SyntheticUnicodeTyper.postBackspaceBarrierNanoseconds)
             }
         }
@@ -3637,7 +3637,8 @@ final class LiveDictationTyper: @unchecked Sendable {
         let callback: CGEventTapCallBack = { _, type, event, refcon in
             guard let refcon else { return Unmanaged.passUnretained(event) }
             let typer = Unmanaged<LiveDictationTyper>.fromOpaque(refcon).takeUnretainedValue()
-            typer.handleObservedInputEvent(type: type, event: event)
+            // The input tap is attached exclusively to CFRunLoopGetMain().
+            MainActor.assumeIsolated { typer.handleObservedInputEvent(type: type, event: event) }
             return Unmanaged.passUnretained(event)
         }
 
@@ -3670,6 +3671,7 @@ final class LiveDictationTyper: @unchecked Sendable {
         inputMonitorSource = nil
     }
 
+    @MainActor
     private func handleObservedInputEvent(type: CGEventType, event: CGEvent) {
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
             if let tap = inputMonitorTap { CGEvent.tapEnable(tap: tap, enable: true) }
@@ -3689,6 +3691,15 @@ final class LiveDictationTyper: @unchecked Sendable {
                 originAppIsFrontmost: originFrontmost
             ) {
                 userTouched = true
+                inputRevision &+= 1
+                if keyCode == Int64(kVK_Return) || keyCode == Int64(kVK_ANSI_KeypadEnter) {
+                    if parkedContext != nil {
+                        cancel()
+                    } else {
+                        stateMachine.submitted()
+                        notifyStateChange()
+                    }
+                }
             }
         case .leftMouseDown, .rightMouseDown:
             let now = ProcessInfo.processInfo.systemUptime
@@ -3705,6 +3716,7 @@ final class LiveDictationTyper: @unchecked Sendable {
                 clickedInsideOriginApp: clickedInsideOrigin
             ) {
                 userTouched = true
+                inputRevision &+= 1
             }
         default:
             break

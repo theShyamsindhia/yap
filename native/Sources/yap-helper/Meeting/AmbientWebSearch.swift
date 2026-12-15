@@ -32,12 +32,42 @@ enum AmbientWebEngine: String, Codable, CaseIterable, Sendable {
     }
 }
 
-/// A suggestion stays in memory. Only the expanded card's search button
-/// hands its exact, visible text to the selected engine via the browser.
+/// Automatic requests require independent consent. Only a click opens
+/// the selected search engine in the browser.
 struct AmbientSearchPrompt: Equatable, Sendable {
     let text: String
     let engine: AmbientWebEngine?
     let askModel: Bool
+    var automatic = false
+
+    // Restrict background lookups to short factual questions. Fragments,
+    // free-form topic mentions and private recall stay click-only.
+    static func canSend(_ text: String) -> Bool {
+        let words = AmbientLiveSearch.words(text)
+        guard words.joined(separator: " ") == text, (3...12).contains(words.count),
+              let first = words.first, ["who", "where", "what", "why", "when", "how"].contains(first),
+              suggestion(text) == text, !text.hasPrefix("how to "), !needsWeb(text) else { return false }
+        let privateTerms: Set<String> = ["name", "called", "meeting", "client", "salary", "doctor", "hospital",
+            "medical", "diagnosis", "dose", "bank", "card", "home", "live", "office", "location", "number",
+            "key", "keys", "login", "code", "api", "contact", "message", "conversation", "project", "company",
+            "his", "her", "him", "their", "them", "us", "patient", "treatment", "prescription", "insurance",
+            "payment", "credit", "debit", "tax", "street", "school", "birthday", "passport", "ssn", "file",
+            "employee", "manager", "boss", "mom", "dad", "wife", "husband", "son", "daughter", "s", "re",
+            "happening", "wrong", "going", "doing", "here", "there", "next", "again", "someone", "everyone"]
+        return privateTerms.isDisjoint(with: words) && !words.contains { $0.contains(where: \.isNumber) }
+    }
+
+    // A cut such as "what is" can hide the recall cue from the local ranker.
+    // Avoid sending questions embedded in private context or longer speech.
+    static func canSend(_ text: String, from partial: String) -> Bool {
+        guard canSend(text), partial.count <= 600 else { return false }
+        let words = AmbientLiveSearch.words(partial.replacingOccurrences(
+            of: #"(?i)\b(what|where|when|who|why|how)['’]s\b"#, with: "$1 is", options: .regularExpression))
+        let count = text.split(separator: " ").count
+        guard words.suffix(count).joined(separator: " ") == text,
+              partial.rangeOfCharacter(from: CharacterSet(charactersIn: "@/#=+")) == nil else { return false }
+        return words.dropLast(count).allSatisfy { ["so", "okay", "anyway", "well", "um", "uh", "hey"].contains($0) }
+    }
 
     var webURL: URL? { engine?.url(for: text) }
 

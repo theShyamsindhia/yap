@@ -1282,6 +1282,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             previous.ambientSearchOwnerID != normalized.ambientSearchOwnerID ||
             previous.ambientLocalAnswers != normalized.ambientLocalAnswers ||
             previous.ambientWebSearch != normalized.ambientWebSearch ||
+            previous.ambientWebAnswers != normalized.ambientWebAnswers ||
             previous.ambientWebEngine != normalized.ambientWebEngine ||
             previous.ambientEnabled != normalized.ambientEnabled ||
             previous.ambientExcludedApps != normalized.ambientExcludedApps {
@@ -4185,7 +4186,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         guard config.ambientEnabled, config.ambientLiveSearch, !config.paused else { return }
         ambientSearch = AmbientSearchStream(
             ownerID: config.ambientSearchOwnerID, localAnswers: config.ambientLocalAnswers,
-            webEngine: config.ambientWebSearch ? config.ambientWebEngine : nil, allowed: { [weak self] in
+            webEngine: config.ambientWebSearch ? config.ambientWebEngine : nil,
+            webAnswers: config.ambientWebSearch && config.ambientWebAnswers, allowed: { [weak self] in
             guard let self, self.config.ambientLiveSearch, self.config.ambientEnabled, !self.config.paused,
                   self.phase.isIdle, !self.speaker.isSpeaking, self.voiceSampleRecorder == nil,
                   AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else { return false }

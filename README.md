@@ -34,7 +34,7 @@
 </p>
 
 - **Free forever. Never paid.** Native Swift, Core ML, and MLX under Apache 2.0. No account, no subscription, no paywalls, no telemetry — now or ever.
-- **Local by default.** Dictation and on-device answers work offline after model downloads. Optional web searches share only the query you approve with your browser and chosen search engine.
+- **Local by default.** Dictation and on-device answers work offline after model downloads. Web search stays off until you choose click-only searches or automatic lookups of spoken questions.
 - **Sub-millisecond key-up to paste — even with local AI polish.** Persistent KV/SSM prefix caching + exact greedy prompt-lookup speculative decoding (`yap-mlx`) + decoupled pre-key-up speculation push full AI-LLM-formatted dictation to **`0.2 ms` median** on Qwen 3.5 0.8B and **`~16 ms`** on Gemma 4 E2B at key-up (enabled by default, zero quality loss).
 - **Built-in MLX local intelligence.** Ships with an isolated `yap-mlx` engine (no Homebrew setup) that auto-picks **Qwen 3.5 0.8B** on 8 GB Macs or **Gemma 4 E2B** on 16 GB+ Macs (with optional **LFM 2.5 8B-A1B MoE**) for dictation polish, titles, open-loop context, Read Aloud rewording, and Voice DNA personas — releasing RAM when idle.
 - **Bot-free meeting notes & Nearby rooms.** Record Zoom, Google Meet, and Teams directly from your Mac (dual-channel mic + system audio, LocalVQE voice isolation, CAM++ speaker stitching, SenseVoice mood/sound cues, and playable speaker voice samples). Pair nearby Macs over local Wi-Fi with **Yap Chime** and automatic meeting-scoped Voice ID sync.
@@ -154,13 +154,19 @@ Use `--speaker ID` for another saved speaker. `--replace` preserves the current 
 
 In **Settings → Ambient**, enable Ambient recording, download the local Parakeet model if prompted (about 214 MB), then turn on **Live search**. While you speak, Yap looks for English phrases in your Mac’s installed dictionaries and a small built-in reference. Try saying “We were talking about a lunar eclipse and the shadow of the Earth.” Expand the chip to read the entry or dismiss it with ×. Nearby speakers can also trigger a result. There’s no wake word or spoken response.
 
-**On-device answers** is on by default within Live search. If there’s no reference match, Yap can ask your downloaded local language model a short English question such as “How many moons does Mars have?” It uses the model selected in Settings and skips obvious requests for current information. Generated answers can be wrong. Turn this switch off to save resources.
+**On-device answers** is on by default within Live search. If there’s no reference match, the downloaded Gemma 4 E2B model can answer short English questions offline when selected. Try “How many moons does Mars have?” Yap asks the model to skip uncertain answers and filters requests for current information. It can still make mistakes. Other selected local models can summarize retrieved sources. Turn this switch off to skip AI generation.
 
-**Web search** is off by default. Turn it on to see web suggestions. DuckDuckGo is the default search engine. You can also choose Google, Bing or Brave Search. Expand the chip to review the exact words, then click **Search with DuckDuckGo** (or your selected engine) to open the results in your browser. The browser and search engine may retain your query. Audio, saved passages and generated answers are excluded from this action.
+**Web search** has three settings. Existing web users keep **On click**.
+
+- **Off** (default) keeps searches on this Mac.
+- **On click** lets you review the suggested query in the expanded chip. Click **Search with DuckDuckGo** to open full results in your browser. You can pick Google, Bing or Brave Search instead.
+- **Automatic answers** sends short, stable factual questions to DuckDuckGo Instant Answers and English Wikipedia before generating an answer, even when there’s an offline reference match. The chip shows a source passage or a summary from your local model. Expand it to check the source or open full results with your chosen browser search engine. These reference sources have limited coverage. Requests for current information like prices and weather stay click-only.
+
+Automatic searches can include speech from people nearby. Filters for sensitive and personal questions can miss things. Use **Off** or **On click** for private conversations. Search providers and browsers may retain queries. Yap sends query text only. It never includes audio, saved passages or generated answers in a lookup.
 
 **Only my voice · Include saved conversations** requires your Voice ID and macOS 15 or later. It checks short windows of your voice before searching. A match from Ambient shows a generic chip. Choose **Open saved moment** to read the passage in Yap. The search covers up to 2,000 turns from up to 24 recent saved Ambient sessions, with a 16 MiB transcript budget. It uses pinned recordings and individual bookmarked turns. It skips vault, collaborative, paused and peer-redacted sessions. Voice checks can miss speech or misidentify a speaker. Use this in a private space.
 
-Search uses the existing Ambient mic and pauses for dictation, playback and privacy mute. It keeps partial queries in memory. Only the explicit Search button opens a web query. The regular Ambient recording and retention settings still apply. The model runs locally and can increase memory and battery use.
+Search uses the existing Ambient mic and pauses for dictation, playback and privacy mute. Yap keeps partial queries in memory. Only the Search button opens the query in your browser. The regular Ambient recording and retention settings still apply. The model runs locally and can increase memory and battery use.
 
 ## Meeting notes, Ambient & Voice Vibes
 

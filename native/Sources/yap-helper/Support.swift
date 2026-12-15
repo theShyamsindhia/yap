@@ -350,7 +350,11 @@ struct Config: Codable, Equatable {
     var ambientLiveSearch = false
     var ambientSearchOwnerID = ""
     var ambientLocalAnswers = true
-    var ambientWebSearch = false
+    var ambientWebSearch = false {
+        didSet { if !ambientWebSearch { ambientWebAnswers = false } }
+    }
+    // A previous opt-in only approved opening a query on click.
+    var ambientWebAnswers = false
     var ambientWebEngine: AmbientWebEngine = .duckDuckGo
     /// Optional extra comma-separated wake names for Ambient name-call alerts (in addition to your Voice ID name).
     var ambientAlertNames = ""
@@ -480,6 +484,7 @@ struct Config: Codable, Equatable {
         ambientSearchOwnerID = decode(String.self, forKey: .ambientSearchOwnerID, default: "")
         ambientLocalAnswers = decode(Bool.self, forKey: .ambientLocalAnswers, default: true)
         ambientWebSearch = decode(Bool.self, forKey: .ambientWebSearch, default: false)
+        ambientWebAnswers = ambientWebSearch && decode(Bool.self, forKey: .ambientWebAnswers, default: false)
         ambientWebEngine = decode(AmbientWebEngine.self, forKey: .ambientWebEngine, default: .duckDuckGo)
         ambientRoomAlerts = decode(Bool.self, forKey: .ambientRoomAlerts, default: ambientRoomAlerts)
         ambientAlertNames = String(

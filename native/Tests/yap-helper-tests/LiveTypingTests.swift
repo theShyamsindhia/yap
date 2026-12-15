@@ -1019,6 +1019,19 @@ final class LiveTypingTests: XCTestCase {
 
     // MARK: - 7. Step 3: Focus-Handoff State Machine, Return Safety Check & Smart Detached Clipboard
 
+    func testSubmitDuringLiveTypingCannotResumeIntoNewComposer() {
+        for phase in 0...2 {
+            var sm = LiveTypingFocusStateMachine()
+            sm.begin(proof: .chromiumEditable)
+            if phase > 0 { sm.focusLost(bufferedWords: 2) }
+            if phase > 1 { sm.applyReturnCheck(.safe, bufferedWords: 2) }
+            sm.submitted()
+            XCTAssertFalse(sm.allowPostActions)
+            XCTAssertEqual(sm.applyReturnCheck(.safe, bufferedWords: 2), .detached)
+            XCTAssertEqual(sm.handleKeyUp(remainingWords: 2), .detachedSmartCopy)
+        }
+    }
+
     func testFocusHandoffStateMachineTransitionsAndPostActionSuppression() {
         var sm = LiveTypingFocusStateMachine()
 
@@ -1788,6 +1801,31 @@ extension LiveTypingTests {
         // The shifted anchor holds back two uncertain tokens until the cursor rebases.
         XCTAssertEqual(show(revised).appendWords, ["today"])
         XCTAssertEqual(show(revised + " please").appendWords, ["before", "noon", "please"])
+    }
+
+    func testManualAcronymCorrectionMustSurviveTheFinalEdit() throws {
+        let typed = "Please ask the LRM about the code "
+        let corrected = "Please ask the LLM about the code "
+        let final = "Please ask the LLM about the code.\n\nThank you."
+        func make(_ value: String, _ target: String, _ allow: Bool = true, move: Int = 0) -> LiveDraftEdit? {
+            LiveDraftEdit(field: .init(value: "Hi " + value, selection: NSRange(location: 3 + value.utf16.count + move, length: 0)),
+                          start: 3, prefix: "Hi ", typed: typed, final: target, allowCorrection: allow)
+        }
+        let edit = try XCTUnwrap(make(corrected, final))
+        XCTAssertEqual(edit.range, NSRange(location: 3, length: corrected.utf16.count))
+        XCTAssertNil(make(corrected, final, false))
+        XCTAssertNil(make(corrected, final, move: -1))
+        XCTAssertNil(make(corrected, "Please ask the LRM about the code."))
+        XCTAssertNil(make(corrected, final + " " + final))
+        XCTAssertNil(make(corrected.replacingOccurrences(of: "code", with: "docs"), final))
+        XCTAssertNil(make(corrected.replacingOccurrences(of: "LLM", with: "API"), final))
+        XCTAssertNil(make(corrected.replacingOccurrences(of: "ask", with: "Ask"), final))
+        XCTAssertNil(make(corrected, final.replacingOccurrences(of: "LLM", with: "llm")))
+        let result = "Hi " + final.replacingOccurrences(of: "\n", with: "\r\n")
+        XCTAssertTrue(edit.landed(.init(value: result, selection: NSRange(location: result.utf16.count, length: 0), source: .range)))
+        XCTAssertFalse(edit.landed(.init(value: result, selection: NSRange(location: result.utf16.count - 1, length: 0), source: .range)))
+        let lost = result.replacingOccurrences(of: "\r\n", with: "")
+        XCTAssertFalse(edit.landed(.init(value: lost, selection: NSRange(location: lost.utf16.count, length: 0), source: .range)))
     }
 
     func testRichDraftUsesOneCoordinateSystemAndPreservesAttachments() throws {

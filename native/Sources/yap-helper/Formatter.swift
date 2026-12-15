@@ -2148,6 +2148,11 @@ enum Formatter {
     /// Sentence starts that the edits above may have left lowercase (skips emails/filenames like `raj.fps2000@gmail.com` or `package.json`).
     private static let sentenceStart = regex(#"(?:^|[.!?] +|\n)(\p{Ll}+)(?=[\s,;!?']|\.(?![A-Za-z0-9_])|$)"#, caseSensitive: true)
 
+    private static let companyNouns: Set<String> = [
+        "account", "app", "company", "dashboard", "domain", "email", "folder", "headquarters",
+        "office", "organization", "project", "team", "website", "workspace",
+    ]
+
     static func tidy(_ input: String) -> String {
         var text = input
         for (pattern, template) in tidyRules {
@@ -2156,6 +2161,11 @@ enum Formatter {
         text = text.trimmingCharacters(in: .whitespacesAndNewlines)
         for match in sentenceStart.matches(in: text, range: text.fullRange).reversed() {
             guard let word = Range(match.range(at: 1), in: text) else { continue }
+            // A company suffix inside a noun phrase does not start another sentence.
+            if companyNouns.contains(String(text[word])) {
+                let left = text[..<word.lowerBound].suffix(6)
+                if left.hasSuffix(" Inc. ") || left.hasSuffix(" Ltd. ") { continue }
+            }
             text.replaceSubrange(word, with: capitalizedFirst(String(text[word])))
         }
         return indefiniteArticles(text)

@@ -8,6 +8,28 @@ final class FormatterTests: XCTestCase {
         XCTAssertEqual(Formatter.format(input), expected, file: file, line: line)
     }
 
+    func testCompanySuffixInsideNounPhrase() {
+        assertFormats("Open the Blue Studio Inc. workspace. then check it.",
+                      "Open the Blue Studio Inc. workspace. Then check it.")
+        assertFormats("The Blue Ltd. team arrived.", "The Blue Ltd. team arrived.")
+        assertFormats("I called Blue Inc. we agreed.", "I called Blue Inc. We agreed.")
+    }
+
+    func testRunOnNeedsIndependentOpenerAndCombinedConfidence() {
+        func joins(_ next: String, _ cls: Int = 2, _ prob: Float = 0.66, _ para: Float = 0.28) -> Bool {
+            DisfluencyCleaner.longSentenceBoundary(next: next, boundaryClass: cls, probability: prob,
+                                                   paragraph: para, threshold: 0.88)
+        }
+        XCTAssertTrue(joins("And"))
+        XCTAssertTrue(joins("you"))
+        for word in ["to", "because", "which", "unless", "of", "where", "that", "with"] {
+            XCTAssertFalse(joins(word))
+        }
+        XCTAssertFalse(joins("and", 1))
+        XCTAssertFalse(joins("and", 2, 0.6, 0.1))
+        XCTAssertFalse(joins("and", 2, 0.53, 0.4))
+    }
+
     func testLeavesCleanTextAlone() {
         let text = "Okay so I'm thinking we refactor the authentication middleware first, then move the session store to Redis."
         assertFormats(text, text)

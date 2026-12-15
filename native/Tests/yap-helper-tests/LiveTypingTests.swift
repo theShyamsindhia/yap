@@ -1729,6 +1729,19 @@ extension LiveTypingTests {
         XCTAssertTrue(touched.needsRecovery(before: typed, after: typed, final: final))
     }
 
+    func testCompletedTailDoesNotHideEarlierWrongWords() {
+        let middle = String(repeating: "check the remaining notes ", count: 15)
+        let before = "We can ship " + middle + "tomorrow "
+        let final = "We cannot ship " + middle + "tomorrow."
+        let patch = KeyUpSuffixDiff.compute(alreadyTyped: before, finalText: final)
+        let after = String(before.dropLast(patch.backspaceCount)) + patch.textToInsert
+        XCTAssertTrue(patch.preservedEarlyParagraph)
+        XCTAssertFalse(patch.isNoOp)
+        XCTAssertTrue(patch.needsRecovery(before: before, after: after, final: final))
+        XCTAssertFalse(patch.needsRecovery(before: before, after: after,
+                                           final: "We can ship, " + middle + "tomorrow."))
+    }
+
     func testUnresolvedTailIsNotACompletedEdit() {
         let typed = String(repeating: "first paragraph ", count: 6)
         let final = "Different words that could not safely be inserted."

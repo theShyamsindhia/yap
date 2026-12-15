@@ -1324,12 +1324,13 @@ struct KeyUpPatch: Equatable, Sendable {
     /// A refused rewrite and an exact match can both produce an empty patch.
     func needsRecovery(before: String, after: String, final: String) -> Bool {
         guard !final.isEmpty else { return false }
-        if isNoOp {
-            guard before != final else { return false }
-            return KeyUpSuffixDiff.wordSpans(in: before).map(\.normalized)
-                != KeyUpSuffixDiff.wordSpans(in: final).map(\.normalized)
-        }
-        return after != String(before.dropLast(backspaceCount)) + textToInsert
+        let patched = String(before.dropLast(backspaceCount)) + textToInsert
+        if after != patched && !isNoOp { return true }
+        guard after != final, isNoOp || preservedEarlyParagraph else { return false }
+        // A successful tail edit can leave a wrong word hundreds of characters earlier.
+        // Never auto-submit that as a finished dictation. Cosmetic differences are fine.
+        return KeyUpSuffixDiff.wordSpans(in: after).map(\.normalized)
+            != KeyUpSuffixDiff.wordSpans(in: final).map(\.normalized)
     }
 }
 

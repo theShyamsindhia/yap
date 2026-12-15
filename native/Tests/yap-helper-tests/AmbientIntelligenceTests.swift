@@ -92,6 +92,8 @@ final class AmbientIntelligenceTests: XCTestCase {
         // A concrete object survives, with the "I'll" / "I have to" lead-in stripped.
         let kept: [(String, String)] = [
             ("I'll send the updated DMG to Mayank after lunch", "Send the updated DMG to Mayank after lunch"),
+            ("Don't forget to pick up tea", "Pick up tea"),
+            ("I'll drop off the parcel tonight", "Drop off the parcel tonight"),
             ("I have to send this to my manager", "Send this to my manager"),
             ("I'll send link after lunch", "Send link after lunch"),
             ("Yeah so I'll just quickly check the deploy logs", "Check the deploy logs"),
@@ -114,6 +116,7 @@ final class AmbientIntelligenceTests: XCTestCase {
             "I'll check with her and I think she's", "I should add theirs as", "I'll order something and cook",
             "I'll send it how it would appear on the website", "I'll send you, I'll send you, I was just sending",
             "I'll share the link so we can review it", "I'll send link after or something",
+            "I used to think I should replace the phone", "I thought I should call the hotel",
             "I will send the file?", "Maybe I'll order lunch", "If I have time, I'll fix the build",
             "I said I'll send the agenda", "I will book a ticket, actually no", "I'll share the report if needed"
         ] {

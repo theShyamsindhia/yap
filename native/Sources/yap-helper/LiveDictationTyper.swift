@@ -3467,7 +3467,9 @@ final class LiveDictationTyper: @unchecked Sendable {
 
     @MainActor
     private func applyFinalPatch(_ initialPatch: KeyUpPatch, finalText: String, session: UInt64) async {
-        func active() -> Bool { !Task.isCancelled && sessionID == session && stateMachine.state == .live }
+        func active() -> Bool {
+            !Task.isCancelled && sessionID == session && (stateMachine.state == .live || isDrainingState)
+        }
         guard active(), verifyOriginFocusLocked() else { return }
 
         var patch = initialPatch

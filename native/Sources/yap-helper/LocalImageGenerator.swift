@@ -1323,6 +1323,7 @@ actor LocalImageGenerator {
         let resolvedSeed = seed ?? UInt64.random(in: 1...UInt64(UInt32.max))
 
         let task = Task<GeneratedImageResult, Error> {
+            try Task.checkCancellation()
             try await self.acquireGPUSlot()
             Self.markGenerating(1)
             defer {
@@ -1330,6 +1331,8 @@ actor LocalImageGenerator {
                 self.releaseGPUSlot()
             }
 
+            // Cancellation while queued must release this slot without starting a worker.
+            try Task.checkCancellation()
             // Re-check recording gate right after waiting in queue for background covers.
             if backgroundCover && Self.isRecordingOrDictating() {
                 throw LocalImageGenerationError.busyRecording
@@ -1355,7 +1358,19 @@ actor LocalImageGenerator {
             inFlightByDestination.removeValue(forKey: destKey)
             backgroundTasks.removeValue(forKey: destKey)
         }
-        return try await task.value
+        // An unnamed foreground render has a private UUID destination. A cached
+        // cover may have other callers waiting for it, so leave that work shared.
+        return try await Self.awaitRender(task, owned: outputURL == nil && !backgroundCover)
+    }
+
+    nonisolated static func awaitRender(
+        _ task: Task<GeneratedImageResult, Error>, owned: Bool
+    ) async throws -> GeneratedImageResult {
+        try await withTaskCancellationHandler {
+            try await task.value
+        } onCancel: {
+            if owned { task.cancel() }
+        }
     }
 
     /// Loads an existing cached PNG at `destinationURL`, or generates and caches it if missing.

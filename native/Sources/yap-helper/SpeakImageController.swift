@@ -59,8 +59,11 @@ final class SpeakImageController {
     @discardableResult
     func dismissIfActive() -> Bool {
         guard isActive else { return false }
-        cancelSessionInternal()
+        // Order out before cancelling. Worker teardown can synchronously close pipes.
         overlay.hide()
+        cancelSessionInternal()
+        lastResult = nil
+        overlay.model.previewImage = nil
         return true
     }
 
@@ -152,6 +155,7 @@ final class SpeakImageController {
 
     @MainActor
     private func renderPrompt(_ spokenPrompt: String, seed: UInt64, token: UInt64, isRegenerate: Bool) async {
+        guard token == sessionToken, !Task.isCancelled else { return }
         let fullPrompt = Flux2PromptSanitizer.promptForSpokenIdea(spokenPrompt)
         do {
             let result = try await generator.generate(
@@ -233,8 +237,12 @@ final class SpeakImageController {
         sessionToken &+= 1
         liveTranscriptTask?.cancel()
         liveTranscriptTask = nil
-        generationTask?.cancel()
+        let render = generationTask
         generationTask = nil
+        if let render { Task.detached(priority: .userInitiated) { render.cancel() } }
+        // Detach our observer without interrupting downloads shared with Settings.
+        downloadTask?.cancel()
+        downloadTask = nil
         stopLevelMeter()
         if isListening {
             isListening = false
@@ -336,21 +344,24 @@ final class SpeakImageController {
 
     private func startInOverlayDownload() {
         guard downloadTask == nil else { return }
+        let token = sessionToken
         overlay.model.phase = .downloading(progress: 0.01)
         downloadTask = Task { @MainActor [weak self] in
-            guard let self else { return }
+            guard let self, !Task.isCancelled, self.sessionToken == token else { return }
             do {
                 try await self.generator.downloadModel { fraction in
                     Task { @MainActor [weak self] in
-                        guard let self else { return }
+                        guard let self, self.sessionToken == token else { return }
                         if case .downloading = self.overlay.model.phase {
                             self.overlay.model.phase = .downloading(progress: fraction)
                         }
                     }
                 }
+                guard !Task.isCancelled, self.sessionToken == token else { return }
                 self.downloadTask = nil
                 self.startSession()
             } catch {
+                guard !Task.isCancelled, self.sessionToken == token else { return }
                 self.downloadTask = nil
                 if case .cancelled = (error as? LocalImageGenerationError) {
                     self.overlay.model.phase = .needsModel
@@ -362,6 +373,7 @@ final class SpeakImageController {
     }
 
     private func cancelInOverlayDownload() {
+        sessionToken &+= 1
         downloadTask?.cancel()
         downloadTask = nil
         Task { await generator.cancelDownload() }

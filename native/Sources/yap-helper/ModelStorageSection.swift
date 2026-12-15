@@ -18,8 +18,13 @@ struct ModelStorageSection: View {
         snapshot.recommendation
     }
 
-    private var activeTier: ModelStorageTier {
-        store.config.selectedModelTier ?? recommendation.tier
+    private var activeTier: ModelStorageTier? {
+        snapshot.selectedTier(preference: store.config.selectedModelTier)
+    }
+
+    private var showRecommendation: Bool {
+        guard let activeTier else { return true }
+        return activeTier < recommendation.tier
     }
 
     // Tasteful macOS-style matte segment colors matching Yap's dark/light palette.
@@ -142,19 +147,24 @@ struct ModelStorageSection: View {
                     .foregroundStyle(.tertiary)
             }
 
-            // Hardware recommendation callout
-            HStack(spacing: 6) {
-                Image(systemName: "sparkles")
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(Palette.accent)
-                Text("Recommended: \(recommendation.tier.title) (\(recommendation.tier.tierLabel)) — \(recommendation.reason)")
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+            if showRecommendation {
+                recommendationHint
             }
-            .padding(.top, 1)
         }
         .padding(.vertical, 3)
+    }
+
+    private var recommendationHint: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "sparkles")
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(Palette.accent)
+            Text("Recommended: \(recommendation.tier.title) (\(recommendation.tier.tierLabel)) — \(recommendation.reason)")
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(.top, 1)
     }
 
     private func segmentedStorageBar(
@@ -231,7 +241,7 @@ struct ModelStorageSection: View {
 
     private func tierCard(_ tier: ModelStorageTier) -> some View {
         let isSelected = activeTier == tier
-        let isRecommended = recommendation.tier == tier
+        let isRecommended = showRecommendation && recommendation.tier == tier
         let status = snapshot.installStatusByTier[tier] ?? .notInstalled
         let isDownloadingThis = storage.activeDownloadTier == tier
         let reclaimable = snapshot.reclaimableBytes(trimmingTo: tier)
@@ -260,7 +270,7 @@ struct ModelStorageSection: View {
 
                 Spacer(minLength: 4)
 
-                if !isDownloadingThis && status.isFullyInstalled && reclaimable == 0 && isSelected {
+                if !isDownloadingThis && status.isFullyInstalled && isSelected {
                     HStack(spacing: 4) {
                         Image(systemName: "checkmark.circle.fill")
                             .font(.system(size: 11.5))
@@ -357,7 +367,7 @@ struct ModelStorageSection: View {
         } else if !status.isFullyInstalled {
             let remaining = snapshot.estimatedDownloadBytes(for: tier)
             let actionTitle: String = {
-                let verb = tier > activeTier ? "Upgrade" : "Install"
+                let verb = activeTier.map { tier > $0 } == true ? "Upgrade" : "Install"
                 if remaining > 0 {
                     return "\(verb) (\(ModelTierRecommender.formatGB(remaining)))"
                 }
@@ -366,7 +376,7 @@ struct ModelStorageSection: View {
             Button(actionTitle) {
                 storage.installTier(tier, store: store)
             }
-            .buttonStyle(MatteButtonStyle(prominent: isSelected || tier == recommendation.tier))
+            .buttonStyle(MatteButtonStyle(prominent: isSelected || (showRecommendation && tier == recommendation.tier)))
             .fixedSize()
             .disabled(storage.isDownloading || storage.isTrimming)
         } else if reclaimable > 0 {

@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.69 · Dec 15, 2026
+
+- Learned spellings now check each repeated word separately. Short learned names need both strong audio evidence and nearby words from a previous correction. A later recognition pass can also correct an earlier preview even when both heard the same words.
+- Live typing checks for text already in place and handles rich editors that report attachments, line breaks or trailing spaces differently. If Yap can’t verify the edit, it keeps a clipboard backup and explains why.
+
 ## 0.1.68 · Dec 15, 2026
 
 - Close Speak an Image with one click, Escape, or **Cancel & Close** while an image is rendering or regenerating. Closing cancels that render and prevents a late result from replacing your clipboard.

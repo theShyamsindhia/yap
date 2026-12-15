@@ -527,7 +527,6 @@ struct LearnedRules: Sendable {
         let kind: LearnedKind
         let before: Set<String>
         let after: Set<String>
-        let context: Set<String>
         let bundleIDs: Set<String>
         let count: Int
         let kept: Int
@@ -573,7 +572,7 @@ struct LearnedRules: Sendable {
             }
             let rule = Rule(
                 id: entry.id, heardWords: heardWords, heard: entry.heard, intended: entry.intended, kind: entry.kind,
-                before: before, after: after, context: before.union(after), bundleIDs: bundles, count: entry.count,
+                before: before, after: after, bundleIDs: bundles, count: entry.count,
                 kept: entry.kept, heardIsStopWord: heardWords.count == 1 && EditDiff.stopWords.contains(first),
                 isActive: isActive, intendedKey: entry.intended.lowercased())
             index[first, default: []].append(rule)
@@ -631,10 +630,12 @@ struct LearnedRules: Sendable {
         return order.compactMap { merged[$0] }
     }
 
-    static func acousticKey(heard: String, intended: String) -> String {
+    static func acousticKey(heard: String, intended: String, occurrence: Int = 0, count: Int = 1) -> String {
         let heardKey = EditDiff.tokens(in: heard).map(\.key).joined(separator: " ")
         let intendedKey = EditDiff.tokens(in: intended).map(\.key).joined(separator: " ")
-        return "\(heardKey)→\(intendedKey)"
+        // Include multiplicity so a formatter that drops a repeat cannot shift its score to another word.
+        let pair = "\(heardKey)→\(intendedKey)"
+        return count == 1 ? pair : "\(pair)#\(occurrence)/\(count)"
     }
 
     private struct Word {
@@ -692,6 +693,12 @@ struct LearnedRules: Sendable {
         guard !words.isEmpty else { return outcome }
 
         var edits: [(range: Range<String.Index>, replacement: String)] = []
+        var counts: [String: Int] = [:]
+        var ordinals: [Int: Int] = [:]
+        for (index, word) in words.enumerated() where byFirstWord[word.key] != nil {
+            ordinals[index] = counts[word.key, default: 0]
+            counts[word.key, default: 0] += 1
+        }
         var observedIDs = Set<String>()
         var hinted = Set<String>()
         var index = 0
@@ -735,7 +742,8 @@ struct LearnedRules: Sendable {
                 }
 
                 let decision = rule.isActive
-                    ? score(rule, words: words, at: index, length: length, screen: screen, bundleID: bundleID, acoustic: acoustic)
+                    ? score(rule, words: words, at: index, length: length, screen: screen, bundleID: bundleID,
+                            acoustic: acoustic, ordinal: ordinals[index] ?? 0, count: counts[words[index].key] ?? 1)
                     : .keep
                 switch decision {
                 case .apply:
@@ -770,8 +778,22 @@ struct LearnedRules: Sendable {
 
     private func score(
         _ rule: Rule, words: [Word], at index: Int, length: Int, screen: ScreenVocabulary?, bundleID: String?,
-        acoustic: [String: Float]
+        acoustic: [String: Float], ordinal: Int, count: Int
     ) -> Decision {
+        let repeated = length == 1 && count > 1
+        let key = Self.acousticKey(heard: rule.heard, intended: rule.intended,
+                                   occurrence: repeated ? ordinal : 0, count: repeated ? count : 1)
+        let margin = acoustic[key]
+        if rule.kind == .termFromWord {
+            // Short spellings compete with ordinary words even on a weak positive CTC score.
+            // App, screen and a take-wide polish hint cannot distinguish "file" from "fal".
+            if !rule.heardIsStopWord, rule.intendedKey.count <= 3 {
+                let adjacent = (index > 0 && rule.before.contains(words[index - 1].key)) ||
+                    (index + length < words.count && rule.after.contains(words[index + length].key))
+                guard adjacent, let margin, margin >= 1 else { return .keep }
+            }
+            if let margin, margin < -1 { return .keep }
+        }
         var score = 0.0
         var anchored = false
         var neighbourMatched = false
@@ -788,12 +810,14 @@ struct LearnedRules: Sendable {
             anchored = true
             neighbourMatched = true
         }
-        if let screen, Self.isOnScreen(rule.intended, key: rule.intendedKey, screen: screen) { score += 1 }
+        let visible = screen.map { Self.isOnScreen(rule.intended, key: rule.intendedKey, screen: $0) } ?? false
+        if visible { score += 1 }
         if let bundleID, rule.bundleIDs.contains(bundleID) { score += 0.5 }
-        if let margin = acoustic[Self.acousticKey(heard: rule.heard, intended: rule.intended)] {
+        if let margin {
             if margin > 0 {
                 score += 0.5
-                anchored = true
+                // An app is never a linguistic anchor. Require a learned context or the visible term.
+                if visible { anchored = true }
             } else if margin < -1 {
                 score -= 0.5
             }
@@ -806,13 +830,13 @@ struct LearnedRules: Sendable {
             guard prior > 0.5 else { return .keep }
         }
         if anchored && score >= Self.applyThreshold { return .apply }
-        if score > 0 && !rule.heardIsStopWord { return .hint }
+        if score > 0 && !rule.heardIsStopWord && !repeated && rule.kind != .termFromWord { return .hint }
         return .keep
     }
 
     /// Whether one of the two nearest content words on either side was seen around this fix before.
     private func neighbourMatches(_ rule: Rule, words: [Word], at index: Int, length: Int) -> Bool {
-        guard !rule.context.isEmpty else { return false }
+        guard !rule.before.isEmpty || !rule.after.isEmpty else { return false }
         for step in [-1, 1] {
             var position = step < 0 ? index - 1 : index + length
             var walked = 0
@@ -820,7 +844,7 @@ struct LearnedRules: Sendable {
             while position >= 0, position < words.count, walked < EditDiff.contextReach, found < 2 {
                 let key = words[position].key
                 if EditDiff.isContextWord(key) {
-                    if rule.context.contains(key) { return true }
+                    if (step < 0 ? rule.before : rule.after).contains(key) { return true }
                     found += 1
                 }
                 position += step

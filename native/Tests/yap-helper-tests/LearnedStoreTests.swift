@@ -11,6 +11,40 @@ final class LearnedStoreTests: XCTestCase {
 
     // MARK: - Promotion
 
+    func testShortLearnedTermNeedsLocalContextAndStrongAudio() {
+        var store = LearnedStore()
+        store.record(correction("file", "fal", .termFromWord, before: ["ask"], after: ["api"]), bundleID: "editor")
+        let rules = LearnedRules(entries: store.entries)
+        let screen = ScreenVocabulary(texts: ["fal"], always: rules.alwaysTerms)
+        let key = LearnedRules.acousticKey(heard: "file", intended: "fal")
+        for text in ["What is the file name?", "Save a file.", "The file asks a question.", "File ask", "Use fal."] {
+            let result = rules.apply(to: text, screen: screen, bundleID: "editor", acoustic: [key: 1.5])
+            XCTAssertEqual(result.text, text)
+            XCTAssertTrue(result.hints.isEmpty)
+        }
+        for scores: [String: Float] in [[:], [key: 0.286], [key: -1.5]] {
+            let result = rules.apply(to: "Ask file.", screen: screen, bundleID: "editor", acoustic: scores)
+            XCTAssertEqual(result.text, "Ask file.")
+            XCTAssertTrue(result.hints.isEmpty)
+        }
+        XCTAssertEqual(rules.apply(to: "Ask file.", acoustic: [key: 1.5]).text, "Ask fal.")
+        XCTAssertEqual(rules.apply(to: "The file API.", acoustic: [key: 1.5]).text, "The fal API.")
+        XCTAssertEqual(rules.apply(to: "File API.", acoustic: [key: 1.5]).text, "Fal API.")
+    }
+
+    func testRepeatedWordScoresCannotLeakBetweenOccurrences() {
+        var store = LearnedStore()
+        store.record(correction("file", "fal", .termFromWord, before: ["ask"]))
+        let rules = LearnedRules(entries: store.entries)
+        let text = "Ask file and ask file."
+        let first = LearnedRules.acousticKey(heard: "file", intended: "fal", occurrence: 0, count: 2)
+        let second = LearnedRules.acousticKey(heard: "file", intended: "fal", occurrence: 1, count: 2)
+        XCTAssertEqual(rules.apply(to: text, acoustic: [first: -2, second: 2]).text, "Ask file and ask fal.")
+        XCTAssertEqual(rules.apply(to: text, acoustic: [first: 2, second: -2]).text, "Ask fal and ask file.")
+        XCTAssertEqual(rules.apply(to: text, acoustic: ["file→fal": 2]).text, text)
+        XCTAssertEqual(rules.apply(to: "Ask file.", acoustic: [first: 2]).text, "Ask file.")
+    }
+
     func testClassAPromotesOnFirstSighting() {
         var store = LearnedStore()
         let ania = store.record(correction("Ania", "Anya", .term))

@@ -3,6 +3,24 @@ import XCTest
 @testable import yap_helper
 
 final class StreamingTests: XCTestCase {
+    func testSpeculationCannotReuseChangedWordEvidence() {
+        let ctx = TakePolishContext(take: 1, format: true, localPolish: false, enableITN: false,
+                                    bundleIdentifier: nil, inlineCode: false, learned: .empty, voiceCommands: [])
+        let raw = "Ask file"
+        let scores: [String: Float] = ["file→fal": 1.5]
+        XCTAssertNotEqual(PolishRequestKey(takeID: 1, raw: raw, context: ctx, screenVersion: 0),
+                          PolishRequestKey(takeID: 1, raw: raw, context: ctx, screenVersion: 0, acoustic: scores))
+        let box = SpeculationBox()
+        box.recordPendingASR(take: 1, loudEnd: 1, coveredEnd: 1.1, raw: raw, screenVersion: 0, acoustic: scores)
+        box.storePolish(take: 1, loudEnd: 1, coveredEnd: 1.1, raw: raw, text: "Ask fal", ms: 1, acoustic: scores)
+        XCTAssertNotNil(box.result(take: 1))
+        XCTAssertFalse(box.extendCoverageIfUnchanged(take: 1, loudEnd: 1, coveredEnd: 1.2, raw: raw, screenVersion: 0))
+        box.recordPendingASR(take: 1, loudEnd: 1, coveredEnd: 1.2, raw: raw, screenVersion: 0)
+        XCTAssertNil(box.result(take: 1))
+        box.storePolish(take: 1, loudEnd: 1, coveredEnd: 1.1, raw: raw, text: "Ask fal", ms: 1, acoustic: scores)
+        XCTAssertNil(box.result(take: 1))
+    }
+
     func testStreamingResamplerPreservesExactLengthAndContinuityAt48kHz() {
         let resampler = StreamingResampler(targetSampleRate: 16_000)
         let inputRate = 48_000.0

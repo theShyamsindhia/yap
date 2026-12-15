@@ -2255,7 +2255,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                 // without re-running the LLM so long LLM calls NEVER invalidate valid coverage!
                 if speculation.extendCoverageIfUnchanged(
                     take: takeID, loudEnd: loudEndAtSpec, coveredEnd: actualCoveredEnd,
-                    raw: raw, screenVersion: screenSnap.version)
+                    raw: raw, screenVersion: screenSnap.version, acoustic: acoustic)
                 {
                     if let latest = speculation.result(take: takeID),
                         SpeculationBox.canAccept(
@@ -2275,16 +2275,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                     take: takeID, loudEnd: loudEndAtSpec, coveredEnd: actualCoveredEnd,
                     raw: raw, screenVersion: screenSnap.version, acoustic: acoustic)
                 let polishKey = PolishRequestKey(
-                    takeID: takeID, raw: raw, context: takeContext, screenVersion: screenSnap.version)
+                    takeID: takeID, raw: raw, context: takeContext, screenVersion: screenSnap.version, acoustic: acoustic)
                 await polisher.submitSpeculative(
-                    key: polishKey, acoustic: acoustic, context: takeContext, screen: screenSnap.vocab
+                    key: polishKey, context: takeContext, screen: screenSnap.vocab
                 ) { [weak self] completedKey, entry in
                     guard let self else { return }
                     self.speculation.storePolish(
                         take: takeID, loudEnd: loudEndAtSpec, coveredEnd: actualCoveredEnd,
                         raw: completedKey.raw, text: entry.output.text,
                         ms: asrElapsedMs + entry.elapsedMs, trace: entry.output.trace,
-                        screenVersion: completedKey.screenVersion)
+                        screenVersion: completedKey.screenVersion, acoustic: completedKey.acoustic)
                     let postTimeline = self.recorder.captureTimeline
                     // Pre-arm clipboard as soon as polish finishes and speech hasn't resumed (even
                     // if `Q` evidence is still completing), so key-up is a bare 0.06 ms Cmd+V!
@@ -2610,7 +2610,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                             voiceCommands: activeVoiceCommands)
                         let finalKey = PolishRequestKey(
                             takeID: finalTakeID, raw: raw, context: finalContext,
-                            screenVersion: finalScreenSnap.version)
+                            screenVersion: finalScreenSnap.version, acoustic: acoustic)
                         let polisher = self.polisher
                         let sendBundleID = targetFocus?.bundleID ?? frontBundleID
                         let suppressLivePostActions = liveSessionActive && self.liveTyper.isSessionActive
@@ -2623,7 +2623,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                             suppressPostActions: suppressLivePostActions)
                         let polishDeadlineMs = SpeculativePolisher.polishKeyUpDeadlineMs(willPressReturn: willPressReturn)
                         let resolution = await polisher.resolveFinalWithDeadline(
-                            key: finalKey, acoustic: acoustic, context: finalContext, screen: screen,
+                            key: finalKey, context: finalContext, screen: screen,
                             deadlineMs: polishDeadlineMs)
                         let entry = resolution.deliveredEntry
                         if case .deadlineFallback = resolution {
@@ -6274,12 +6274,13 @@ final class SpeculationBox: @unchecked Sendable {
     /// returned the exact same `raw` transcript (under the same screen vocabulary), advance
     /// `coveredEndSeconds` in O(1) without re-running the LLM.
     func extendCoverageIfUnchanged(
-        take: UInt64, loudEnd: Double, coveredEnd: Double, raw: String, screenVersion: Int
+        take: UInt64, loudEnd: Double, coveredEnd: Double, raw: String, screenVersion: Int,
+        acoustic: [String: Float] = [:]
     ) -> Bool {
         lock.lock(); defer { lock.unlock() }
         if var cur = latestASR, cur.take == take,
             abs(cur.loudEnd - loudEnd) < 1e-6,
-            cur.raw == raw,
+            cur.raw == raw, cur.acoustic == acoustic,
             cur.screenVersion == screenVersion
         {
             cur.coveredEnd = max(cur.coveredEnd, coveredEnd)
@@ -6307,11 +6308,12 @@ final class SpeculationBox: @unchecked Sendable {
         acoustic: [String: Float] = [:]
     ) {
         lock.lock(); defer { lock.unlock() }
+        let evidenceChanged = latestASR?.acoustic != acoustic
         latestASR = PendingASR(
             take: take, loudEnd: loudEnd, coveredEnd: coveredEnd, raw: raw, screenVersion: screenVersion,
             acoustic: acoustic)
         if let res = latest, res.take == take,
-            (res.raw != raw || res.screenVersion != screenVersion || abs(res.loudEndAtSpec - loudEnd) >= 1e-6)
+            (evidenceChanged || res.raw != raw || res.screenVersion != screenVersion || abs(res.loudEndAtSpec - loudEnd) >= 1e-6)
         {
             latest = nil
         }
@@ -6322,11 +6324,11 @@ final class SpeculationBox: @unchecked Sendable {
     /// LLM was running.
     func storePolish(
         take: UInt64, loudEnd: Double, coveredEnd: Double, raw: String, text: String, ms: Int,
-        trace: DictationTrace = .none, screenVersion: Int = 0
+        trace: DictationTrace = .none, screenVersion: Int = 0, acoustic: [String: Float] = [:]
     ) {
         lock.lock(); defer { lock.unlock() }
         if let cur = latestASR, cur.take == take {
-            guard cur.raw == raw, cur.screenVersion == screenVersion, abs(cur.loudEnd - loudEnd) < 1e-6 else {
+            guard cur.raw == raw, cur.acoustic == acoustic, cur.screenVersion == screenVersion, abs(cur.loudEnd - loudEnd) < 1e-6 else {
                 return
             }
             let effectiveCovered = max(coveredEnd, cur.coveredEnd)

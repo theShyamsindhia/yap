@@ -4088,9 +4088,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                         notifyOnFailure: false
                     ) { [weak self] latest in
                         self?.emitMeetingFinalized(latest, reason: reason)
+                        self?.writeMeetingBrief(for: latest)
                     }
                 } else {
                     self.emitMeetingFinalized(doc, reason: reason)
+                    self.writeMeetingBrief(for: doc)
                 }
             }
             if self.config.hud && self.phase.isIdle && !self.speaker.isSpeaking {
@@ -5105,6 +5107,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                     self.store?.selectMeeting(id: updated.id)
                 }
                 finish(updated)
+            }
+        }
+    }
+
+    /// Local-model brief (summary, decisions, open questions, action items) written into the
+    /// meeting rail after the title settles. Runs after `meeting.finalized` is emitted, so it never
+    /// delays hooks, and never writes when an agent already owns the rail.
+    private func writeMeetingBrief(for doc: MeetingTranscriptDocument) {
+        guard config.meetingBrief, MeetingBriefGenerator.isAvailable else { return }
+        let dir = MeetingStore.sessionDirectory(id: doc.id)
+        let keepWarm = config.localPolish || speaker.isSpeaking
+        let selectedNotes = store?.selectedMeetingId == doc.id ? store?.selectedMeetingNotes : nil
+        Task.detached(priority: .utility) {
+            let notes = selectedNotes ?? MeetingStore.loadNotes(in: dir)
+            guard
+                MeetingBriefGenerator.shouldGenerate(
+                    enabled: true, doc: doc, notes: notes, existing: MeetingAgentPanelStore.loadSurface(in: dir)),
+                let brief = await MeetingBriefGenerator.generate(for: doc, notes: notes, keepServerWarm: keepWarm)
+            else { return }
+            do {
+                guard try MeetingBriefGenerator.write(brief, in: dir) else { return }
+                Log.info("meeting: wrote brief for \(doc.id)")
+            } catch {
+                Log.info("meeting: brief not written for \(doc.id): \(error.localizedDescription)")
             }
         }
     }

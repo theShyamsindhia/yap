@@ -92,6 +92,26 @@ enum MeetingAgentPanelStore {
         }
     }
 
+    /// Upserts `panel` only when no panel other than `ownedBy` exists, all under the panels lock.
+    /// Returns false (writing nothing) when an agent already owns the rail.
+    static func upsertUnlessForeign(
+        _ panel: AgentPanel, in dir: URL, ownedBy ownId: String, agent: String, now: String = HookClock.now()
+    ) throws -> Bool {
+        try requireMeetingFolder(dir)
+        return try SidecarFileLock.withExclusiveLock(at: dir.appendingPathComponent(panelsLockName)) {
+            var surface = try readSurfaceStrict(in: dir) ?? MeetingAgentSurface(updatedAt: now)
+            if surface.panels.contains(where: { $0.id != ownId }) { return false }
+            var next = panel
+            stamp(&next, agent: agent, now: now)
+            surface.panels = [next]
+            surface.schemaVersion = MeetingAgentSurface.currentSchemaVersion
+            surface.updatedAt = now
+            try surface.validateForWrite()
+            try writeSurface(surface, in: dir)
+            return true
+        }
+    }
+
     /// Removes one panel, or everything (both files) when `panelId` is nil or nothing is left.
     @discardableResult
     static func remove(panelId: String?, in dir: URL, now: String = HookClock.now()) throws -> MeetingAgentSurface? {

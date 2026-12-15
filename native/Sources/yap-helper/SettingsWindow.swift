@@ -5848,6 +5848,11 @@ private struct SettingsView: View {
                 Text(speakerMatchSensitivityNote)
             }
 
+            Toggle(isOn: binding(\.meetingBrief)) {
+                Text("Write a brief when a meeting ends")
+                Text("Adds a summary, decisions, open questions, and action items to the side panel using the on-device model. Skipped when an agent has already written panels.")
+            }
+
             Toggle(isOn: enhancementBinding(\.meetingEmotionHeatmap, model: .senseVoice)) {
                 Text("Show the mood of each turn on the timeline")
                 Text("Marks upbeat, excited, heated, and reflective moments with SenseVoice, on this Mac.")

@@ -232,7 +232,7 @@ struct AgentBlockView: View {
         case .checklist(let b):
             ChecklistBlockView(store: store, panelId: panelId, block: b)
         case .list(let b):
-            ListBlockView(store: store, block: b)
+            ListBlockView(store: store, block: b, panelId: panelId)
         case .facts(let b):
             FactsBlockView(store: store, block: b)
         case .callout(let b):
@@ -492,6 +492,9 @@ struct ChecklistBlockView: View {
     let panelId: String
     let block: ChecklistBlock
     @Environment(\.colorScheme) private var scheme
+    /// Keyed by meeting: this view is reused when another meeting is selected, and an export that
+    /// finishes after the switch must not report on the wrong meeting.
+    @State private var reminderStatus: [String: AgentExportStatus] = [:]
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -499,6 +502,55 @@ struct ChecklistBlockView: View {
             AgentBlockTitle(title: block.title, trailing: "\(done)/\(block.items.count)")
             ForEach(block.items) { item in
                 row(item)
+            }
+            if panelId == MeetingBriefGenerator.panelId, block.id == MeetingBriefGenerator.actionsBlockId,
+                store.selectedMeetingId != nil
+            {
+                remindersRow
+            }
+        }
+    }
+
+    // MARK: Reminders (brief action items only, on an explicit click)
+
+    /// Open items not yet sent. `block.items` already carry the user's check overrides (the rail
+    /// draws merged panels), the same values the checkboxes show.
+    private var pendingReminderItems: [ChecklistItem] {
+        guard let meetingId = store.selectedMeetingId else { return [] }
+        let exported = MeetingReminderExporter.exportedKeys()
+        return block.items.filter { item in
+            !item.checked
+                && !exported.contains(MeetingReminderExporter.ledgerKey(meetingId: meetingId, itemId: item.id))
+        }
+    }
+
+    @ViewBuilder private var remindersRow: some View {
+        let pending = pendingReminderItems
+        AgentExportRow(
+            title: "Add to Reminders", symbol: "checklist", help: "Create a reminder for each open action item",
+            pending: pending.count, hasItems: !block.items.isEmpty,
+            status: store.selectedMeetingId.flatMap { reminderStatus[$0] } ?? .idle
+        ) { addToReminders(pending) }
+    }
+
+    private func addToReminders(_ items: [ChecklistItem]) {
+        guard let meetingId = store.selectedMeetingId, !items.isEmpty, reminderStatus[meetingId] != .working
+        else { return }
+        let record = store.meetingSessions.first { $0.id == meetingId }
+        let schedule = MeetingReminderExporter.BriefSchedule.load(in: MeetingStore.sessionDirectory(id: meetingId))
+        let drafts = MeetingReminderExporter.drafts(
+            items: items, meetingTitle: record?.title ?? "Meeting",
+            meetingDate: record.flatMap { ISO8601DateFormatter().date(from: $0.createdAt) },
+            schedule: schedule?.actions ?? [:])
+        reminderStatus[meetingId] = .working
+        Task { @MainActor in
+            do {
+                let count = try await MeetingReminderExporter.export(drafts)
+                MeetingReminderExporter.record(
+                    drafts.map { MeetingReminderExporter.ledgerKey(meetingId: meetingId, itemId: $0.itemId) })
+                reminderStatus[meetingId] = .done("Added \(count) to Reminders")
+            } catch {
+                reminderStatus[meetingId] = .failed(error.localizedDescription)
             }
         }
     }
@@ -560,6 +612,54 @@ struct ChecklistBlockView: View {
     }
 }
 
+enum AgentExportStatus: Equatable {
+    case idle, working, done(String), failed(String)
+}
+
+/// "Add to Reminders" / "Add to Calendar" pill with its status line underneath.
+struct AgentExportRow: View {
+    let title: String
+    let symbol: String
+    let help: String
+    let pending: Int
+    let hasItems: Bool
+    let status: AgentExportStatus
+    let action: () -> Void
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Button(action: action) {
+                Label(title, systemImage: symbol)
+                    .font(.system(size: 11, weight: .medium))
+                    .lineLimit(1)
+                    .fixedSize()
+                    .padding(.horizontal, 8)
+                    .frame(height: 22)
+                    .background(Capsule().fill(Surface.control(scheme)))
+                    .overlay(Capsule().strokeBorder(Surface.faintHairline(scheme), lineWidth: 0.5))
+            }
+            .buttonStyle(.plain)
+            .disabled(pending == 0 || status == .working)
+            .opacity(pending == 0 ? 0.45 : 1)
+            .help(help)
+            switch status {
+            case .done(let message):
+                Text(message).font(.system(size: 10.5)).foregroundStyle(.secondary)
+            case .failed(let message):
+                Text(message)
+                    .font(.system(size: 10.5)).foregroundStyle(.red)
+                    .fixedSize(horizontal: false, vertical: true)
+            case .idle where pending == 0 && hasItems:
+                Text("Nothing left to add").font(.system(size: 10.5)).foregroundStyle(.secondary)
+            default:
+                EmptyView()
+            }
+        }
+        .padding(.top, 2)
+    }
+}
+
 /// Crisp 14pt square: caret-orange with a white check when done, a hairline outline otherwise.
 struct AgentCheckbox: View {
     let checked: Bool
@@ -585,6 +685,50 @@ struct AgentCheckbox: View {
 struct ListBlockView: View {
     @ObservedObject var store: AppStore
     let block: ListBlock
+    var panelId: String? = nil
+    /// Keyed by meeting, as in `ChecklistBlockView`.
+    @State private var calendarStatus: [String: AgentExportStatus] = [:]
+
+    private var isBriefEvents: Bool {
+        panelId == MeetingBriefGenerator.panelId && block.id == MeetingBriefGenerator.eventsBlockId
+            && store.selectedMeetingId != nil
+    }
+
+    private var pendingEvents: [ListItem] {
+        guard let meetingId = store.selectedMeetingId else { return [] }
+        let exported = MeetingReminderExporter.exportedKeys()
+        return block.items.filter {
+            !exported.contains(MeetingReminderExporter.ledgerKey(meetingId: meetingId, itemId: "event:" + $0.id))
+        }
+    }
+
+    private func addToCalendar(_ items: [ListItem]) {
+        guard let meetingId = store.selectedMeetingId, !items.isEmpty, calendarStatus[meetingId] != .working
+        else { return }
+        let record = store.meetingSessions.first { $0.id == meetingId }
+        let schedule = MeetingReminderExporter.BriefSchedule.load(in: MeetingStore.sessionDirectory(id: meetingId))
+        let drafts = MeetingReminderExporter.eventDrafts(
+            items: items, meetingTitle: record?.title ?? "Meeting",
+            meetingDate: record.flatMap { ISO8601DateFormatter().date(from: $0.createdAt) },
+            schedule: schedule?.events ?? [:])
+        guard !drafts.isEmpty else {
+            calendarStatus[meetingId] = .failed("Couldn't read a date for these events. Add them by hand.")
+            return
+        }
+        calendarStatus[meetingId] = .working
+        Task { @MainActor in
+            do {
+                let count = try await MeetingReminderExporter.exportEvents(drafts)
+                MeetingReminderExporter.record(
+                    drafts.map { MeetingReminderExporter.ledgerKey(meetingId: meetingId, itemId: "event:" + $0.itemId) })
+                let skipped = items.count - count
+                calendarStatus[meetingId] = .done(
+                    "Added \(count) to Calendar" + (skipped > 0 ? ", \(skipped) without a readable date" : ""))
+            } catch {
+                calendarStatus[meetingId] = .failed(error.localizedDescription)
+            }
+        }
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -602,6 +746,15 @@ struct ListBlockView: View {
                         }
                     }
                 }
+            }
+            if isBriefEvents {
+                let pending = pendingEvents
+                AgentExportRow(
+                    title: "Add to Calendar", symbol: "calendar.badge.plus",
+                    help: "Create a calendar event for each scheduled item", pending: pending.count,
+                    hasItems: !block.items.isEmpty,
+                    status: store.selectedMeetingId.flatMap { calendarStatus[$0] } ?? .idle
+                ) { addToCalendar(pending) }
             }
         }
     }

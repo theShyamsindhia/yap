@@ -2144,3 +2144,22 @@ extension WindowPreviewTests {
         }
     }
 }
+
+extension WindowPreviewTests {
+    @MainActor func testVibeBriefWindows() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("yap-window-previews")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let trends = Self.sampleVibesReport(recurring: true).trends
+        for mode in VibeBriefView.Mode.allCases {
+            for (width, height, appearance) in [(840, 560, NSAppearance.Name.aqua), (680, 400, .darkAqua), (580, 340, .aqua)] {
+                let size = CGSize(width: width, height: height)
+                let scheme = appearance == .darkAqua ? ColorScheme.dark : .light
+                let view = VibeBriefView(trends: trends, showCards: {}, mode: mode)
+                    .background(Color(nsColor: .windowBackgroundColor)).environment(\.colorScheme, scheme)
+                let rep = try renderView(view, size: size, appearance: appearance)
+                try XCTUnwrap(rep.representation(using: .png, properties: [:]))
+                    .write(to: directory.appendingPathComponent("vibes-\(mode.rawValue)-\(width).png"))
+            }
+        }
+    }
+}

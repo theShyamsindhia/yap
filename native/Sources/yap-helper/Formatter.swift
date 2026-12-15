@@ -428,6 +428,11 @@ enum Formatter {
         "my", "our", "your", "their", "this", "that",
     ]
 
+    // A stranded degree modifier before a repeated subject and verb.
+    // Keep adjectives such as “pretty” in “it looks pretty” intact.
+    private static let degreeRestart = regex(
+        #"\b((?:it|this|that|they|we|you|i)\s+(?:works?|runs?|performs?|functions?|behaves?|responds?|loads?))\s+(?:pretty|really|very|quite)\s+\1(?=\s+(?:\w+ly|well|fine|great|better|worse|fast|slow)\b)"#)
+
     /// Keeps the second attempt when the speaker starts a phrase twice:
     /// "you should you should still store it" → "you should still store it",
     /// "enable it for the enable it for the workspace" → "enable it for the workspace",
@@ -436,7 +441,7 @@ enum Formatter {
     /// ONLY when every gap word is a short function/disfluency stub (never content words or
     /// clause-separating commas/parentheses, which indicate parallel clauses or lists).
     private static func restarts(_ input: String) -> String {
-        var text = input
+        var text = degreeRestart.stringByReplacingMatches(in: input, range: input.fullRange, withTemplate: "$1")
         var changed = true
         // Collapsing one restart can bring the halves of another together.
         var passes = 0

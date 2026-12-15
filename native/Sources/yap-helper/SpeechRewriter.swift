@@ -328,6 +328,7 @@ actor SpeechRewriter {
         }
         let deadline = Date().addingTimeInterval(maxWaitSeconds)
         while Date() < deadline {
+            if Task.isCancelled { return false }
             if isRunning { return true }
             if startupTask == nil { return isRunning }
             try? await Task.sleep(for: .milliseconds(50))

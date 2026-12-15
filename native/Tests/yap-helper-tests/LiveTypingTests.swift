@@ -1019,6 +1019,19 @@ final class LiveTypingTests: XCTestCase {
 
     // MARK: - 7. Step 3: Focus-Handoff State Machine, Return Safety Check & Smart Detached Clipboard
 
+    func testSubmitDuringLiveTypingCannotResumeIntoNewComposer() {
+        for phase in 0...2 {
+            var sm = LiveTypingFocusStateMachine()
+            sm.begin(proof: .chromiumEditable)
+            if phase > 0 { sm.focusLost(bufferedWords: 2) }
+            if phase > 1 { sm.applyReturnCheck(.safe, bufferedWords: 2) }
+            sm.submitted()
+            XCTAssertFalse(sm.allowPostActions)
+            XCTAssertEqual(sm.applyReturnCheck(.safe, bufferedWords: 2), .detached)
+            XCTAssertEqual(sm.handleKeyUp(remainingWords: 2), .detachedSmartCopy)
+        }
+    }
+
     func testFocusHandoffStateMachineTransitionsAndPostActionSuppression() {
         var sm = LiveTypingFocusStateMachine()
 
@@ -1790,6 +1803,31 @@ extension LiveTypingTests {
         XCTAssertEqual(show(revised + " please").appendWords, ["before", "noon", "please"])
     }
 
+    func testManualAcronymCorrectionMustSurviveTheFinalEdit() throws {
+        let typed = "Please ask the LRM about the code "
+        let corrected = "Please ask the LLM about the code "
+        let final = "Please ask the LLM about the code.\n\nThank you."
+        func make(_ value: String, _ target: String, _ allow: Bool = true, move: Int = 0) -> LiveDraftEdit? {
+            LiveDraftEdit(field: .init(value: "Hi " + value, selection: NSRange(location: 3 + value.utf16.count + move, length: 0)),
+                          start: 3, prefix: "Hi ", typed: typed, final: target, allowCorrection: allow)
+        }
+        let edit = try XCTUnwrap(make(corrected, final))
+        XCTAssertEqual(edit.range, NSRange(location: 3, length: corrected.utf16.count))
+        XCTAssertNil(make(corrected, final, false))
+        XCTAssertNil(make(corrected, final, move: -1))
+        XCTAssertNil(make(corrected, "Please ask the LRM about the code."))
+        XCTAssertNil(make(corrected, final + " " + final))
+        XCTAssertNil(make(corrected.replacingOccurrences(of: "code", with: "docs"), final))
+        XCTAssertNil(make(corrected.replacingOccurrences(of: "LLM", with: "API"), final))
+        XCTAssertNil(make(corrected.replacingOccurrences(of: "ask", with: "Ask"), final))
+        XCTAssertNil(make(corrected, final.replacingOccurrences(of: "LLM", with: "llm")))
+        let result = "Hi " + final.replacingOccurrences(of: "\n", with: "\r\n")
+        XCTAssertTrue(edit.landed(.init(value: result, selection: NSRange(location: result.utf16.count, length: 0), source: .range)))
+        XCTAssertFalse(edit.landed(.init(value: result, selection: NSRange(location: result.utf16.count - 1, length: 0), source: .range)))
+        let lost = result.replacingOccurrences(of: "\r\n", with: "")
+        XCTAssertFalse(edit.landed(.init(value: lost, selection: NSRange(location: lost.utf16.count, length: 0), source: .range)))
+    }
+
     func testRichDraftUsesOneCoordinateSystemAndPreservesAttachments() throws {
         let prefix = "A paragraph\n\n🍎\u{fffc} "
         let start = prefix.utf16.count
@@ -1869,5 +1907,96 @@ extension LiveTypingTests {
             updates.append(update)
         }
         XCTAssertEqual(updates, [true, true, false, true, true])
+    }
+}
+
+extension LiveTypingTests {
+    func testRevisedDraftRecoveryUsesOnlyStableWords() throws {
+        for (start, revision, expected) in [
+            ("It works pretty", "It works perfectly here right now", "It works perfectly here right now"),
+            ("We need to fix the old part", "We also need to fix the new code this week", "We also need to fix the new code this week"),
+            ("Please fix the draft", "Please go over and review and then fix the draft again tomorrow", "Please go over and review and then fix the draft again tomorrow")
+        ] {
+            var c = StablePrefixConsensus()
+            _ = c.preview(hypothesis: start, trailingSilenceSeconds: 0, now: 1, canRevise: false)
+            XCTAssertNil(c.recoverPreview(revision, editable: 48))
+            _ = c.preview(hypothesis: revision, trailingSilenceSeconds: 0, now: 2, canRevise: false)
+            let update = try XCTUnwrap(c.recoverPreview(revision + " please", editable: 48))
+            XCTAssertFalse(update.appendWords.isEmpty)
+            XCTAssertEqual(c.preview(hypothesis: expected + " please continue", trailingSilenceSeconds: 0, now: 3, canRevise: true).appendWords, ["please", "continue"])
+        }
+    }
+
+    func testFrozenRevisionNeverRewritesOrCrossesAnUnrelatedDraft() {
+        var c = StablePrefixConsensus()
+        _ = c.preview(hypothesis: "Please open the editor", trailingSilenceSeconds: 0, now: 1, canRevise: false)
+        let revised = "Please open the viewer and check everything"
+        _ = c.preview(hypothesis: revised, trailingSilenceSeconds: 0, now: 2, canRevise: false)
+        let result = c.recoverPreview(revised, editable: 0)
+        XCTAssertNil(result?.replaceLastWord)
+        XCTAssertEqual(result?.appendWords, ["and", "check", "everything"])
+        let other = "Something else entirely without any shared text or context"
+        _ = c.preview(hypothesis: other, trailingSilenceSeconds: 0, now: 3, canRevise: false)
+        XCTAssertNil(c.recoverPreview(other, editable: 48))
+    }
+}
+
+extension LiveTypingTests {
+    func testRecoveryAfterPauseAndRevisionWhileSpeaking() throws {
+        for frozen in [false, true] {
+            var c = StablePrefixConsensus()
+            let text = "Please open the editor window"
+            let revised = frozen ? "Please open the viewer panel and check everything" :
+                "Actually please open the viewer panel and check everything"
+            _ = c.preview(hypothesis: text, trailingSilenceSeconds: 0.6, now: 1, canRevise: true)
+            if frozen { c.syncAfterOpenSpanRepair(oldOpenSpan: text, newOpenSpan: text + ".") }
+            let editable = frozen ? 0 : 32
+            for n in 1...2 {
+                var before = c
+                let partial = revised + (n == 2 ? " please" : "")
+                let result = c.preview(hypothesis: partial, trailingSilenceSeconds: 0, now: 1 + Double(n),
+                                       canRevise: !frozen, editableCharacters: editable)
+                XCTAssertNil(result.replaceLastWord)
+                XCTAssertTrue(result.appendWords.isEmpty)
+                let recovered = before.recoverPreview(partial, editable: editable)
+                if n == 1 { XCTAssertNil(recovered); continue }
+                let update = try XCTUnwrap(recovered)
+                if frozen {
+                    XCTAssertNil(update.replaceLastWord)
+                    XCTAssertEqual(update.appendWords, ["and", "check", "everything"])
+                } else {
+                    XCTAssertEqual(update.replaceLastWord?.oldWord, "editor window")
+                    XCTAssertEqual(update.appendWords, ["panel", "and", "check", "everything"])
+                }
+                c = before
+            }
+            XCTAssertEqual(c.preview(hypothesis: revised + " please now", trailingSilenceSeconds: 0, now: 4, canRevise: true).appendWords, ["please", "now"])
+        }
+    }
+}
+
+extension LiveTypingTests {
+    func testQuietContinuationOutlivesOfflineSpeculation() async {
+        let box = SpeculationBox()
+        let watermark = LivePollWatermark()
+        func partial(_ end: Double) -> String? {
+            box.livePartial(take: 8, timeline: .init(totalSeconds: end, loudEndSeconds: 14.8,
+                heard: true, noiseFloorReady: true), screenVersion: 4)
+        }
+        XCTAssertTrue(box.shouldAttempt(take: 8, loudEnd: 14.8, coveredEnd: 14.95, refreshInterval: 0.06))
+        XCTAssertEqual(partial(15.1), "")
+        XCTAssertNil(partial(15.7))
+        box.recordPendingASR(take: 8, loudEnd: 14.8, coveredEnd: 14.95, raw: "previous", screenVersion: 4)
+        XCTAssertEqual(partial(15.4), "previous")
+        XCTAssertNil(partial(15.7))
+        XCTAssertNil(partial(18.1))
+        let first = await watermark.shouldTranscribe(endSeconds: 15.7, minDelta: 0.09, speechEnd: 14.8)
+        let throttled = await watermark.shouldTranscribe(endSeconds: 15.9, minDelta: 0.09, speechEnd: 14.8)
+        let probe = await watermark.shouldTranscribe(endSeconds: 16.8, minDelta: 0.09, speechEnd: 14.8)
+        let resumed = await watermark.shouldTranscribe(endSeconds: 16.95, minDelta: 0.09, speechEnd: 16.9)
+        XCTAssertTrue(first)
+        XCTAssertFalse(throttled)
+        XCTAssertTrue(probe)
+        XCTAssertTrue(resumed)
     }
 }

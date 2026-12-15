@@ -7,7 +7,7 @@
 <p align="center">
   Hold a key, talk, let go. Your words land where you are typing.<br>
   Local ~50 ms dictation, bot-free meeting notes, Ambient timeline, and Voice DNA on Apple Silicon.<br>
-  <strong>Free forever. Never paid. 100% local.</strong>
+  <strong>Free forever. Never paid. On-device speech recognition.</strong>
 </p>
 
 <p align="center">
@@ -34,13 +34,14 @@
 </p>
 
 - **Free forever. Never paid.** Native Swift, Core ML, and MLX under Apache 2.0. No account, no subscription, no paywalls, no telemetry — now or ever.
-- **100% local.** Audio, transcripts, Voice IDs, and screen context stay on your Mac. The only network request is the one-time model download — turn Wi-Fi off afterward to verify.
+- **Local by default.** Dictation and on-device answers work offline after model downloads. Web search stays off until you choose click-only searches or automatic lookups of spoken questions.
 - **Sub-millisecond key-up to paste — even with local AI polish.** Persistent KV/SSM prefix caching + exact greedy prompt-lookup speculative decoding (`yap-mlx`) + decoupled pre-key-up speculation push full AI-LLM-formatted dictation to **`0.2 ms` median** on Qwen 3.5 0.8B and **`~16 ms`** on Gemma 4 E2B at key-up (enabled by default, zero quality loss).
 - **Built-in MLX local intelligence.** Ships with an isolated `yap-mlx` engine (no Homebrew setup) that auto-picks **Qwen 3.5 0.8B** on 8 GB Macs or **Gemma 4 E2B** on 16 GB+ Macs (with optional **LFM 2.5 8B-A1B MoE**) for dictation polish, titles, open-loop context, Read Aloud rewording, and Voice DNA personas — releasing RAM when idle.
 - **Bot-free meeting notes & Nearby rooms.** Record Zoom, Google Meet, and Teams directly from your Mac (dual-channel mic + system audio, LocalVQE voice isolation, CAM++ speaker stitching, SenseVoice mood/sound cues, and playable speaker voice samples). Pair nearby Macs over local Wi-Fi with **Yap Chime** and automatic meeting-scoped Voice ID sync.
 - **LYLA assistant (Beta).** Opt into hands-free dictation and screen reading in Settings → Ambient. Voice-confirmed sending has its own switch.
 - **Ambient timeline & contextual Open Loops.** Opt-in passive conversation capture that keeps AirPods in full-quality audio, splits long episodes into clean chapters, tracks promises with surrounding turn context, and includes one-click Privacy Mute and Forget.
-- **Voice Vibes & Voice DNA.** Speaking pace (WPM), turn length, talk share, peak hours, signature phrases, an on-device LLM persona, and a print-grade share card.
+- **Live search (Beta).** See local answers while you speak and optionally search the web from the chip. Turn it on in Settings → Ambient.
+- **Voice Vibes & Voice DNA.** Total speaking time, speaking pace (WPM), turn length, talk share, peak hours, signature phrases, an on-device LLM persona, and a print-grade share card.
 - **Built for developers & agents.** CLI (`yap`, `yap loops`), Auto-Send for Claude Code / Cursor / Slack, 13 local lifecycle hooks with Keychain HMAC approval & sealed response actions, dynamic per-meeting agent UI panels, and local Read Aloud (`yap speak`).
 
 ## Install
@@ -149,6 +150,24 @@ If a command seems silent, check **Manage Commands** or run `yap lyla status`. I
 
 Use `--speaker ID` for another saved speaker. `--replace` preserves the current speaker unless you specify a new one or `--speaker anyone`. Text tests check the phrase only. New and edited proposals need approval in Yap. The test includes enabled proposals and never runs actions. Approved actions run immediately when triggered. By default, anyone nearby or a recording can trigger them. Choose distinctive phrases. Even Exact can trigger on everyday speech like “sounds good”. For common phrases, enable **Require “Hey Lyla” first**. Shell commands run as you with a 30-second timeout. Spoken text is never inserted into the action. Keep sensitive operations behind a separate confirmation in your Shortcut or script.
 
+## Live search (Beta)
+
+In **Settings → Ambient**, enable Ambient recording, download the local Parakeet model if prompted (about 214 MB), then turn on **Live search**. While you speak, Yap looks for English phrases in your Mac’s installed dictionaries and a small built-in reference. Try saying “We were talking about a lunar eclipse and the shadow of the Earth.” Expand the chip to read the entry or dismiss it with ×. Nearby speakers can also trigger a result. There’s no wake word or spoken response.
+
+**On-device answers** is on by default within Live search. If there’s no reference match, the downloaded Gemma 4 E2B model can answer short English questions offline when selected. Try “How many moons does Mars have?” Yap asks the model to skip uncertain answers and filters requests for current information. It can still make mistakes. Other selected local models can summarize retrieved sources. Turn this switch off to skip AI generation.
+
+**Web search** has three settings. Existing web users keep **On click**.
+
+- **Off** (default) keeps searches on this Mac.
+- **On click** lets you review the suggested query in the expanded chip. Click **Search with DuckDuckGo** to open full results in your browser. You can pick Google, Bing or Brave Search instead.
+- **Automatic answers** sends short, stable factual questions to DuckDuckGo Instant Answers and English Wikipedia before generating an answer, even when there’s an offline reference match. The chip shows a source passage or a summary from your local model. Expand it to check the source or open full results with your chosen browser search engine. These reference sources have limited coverage. Requests for current information like prices and weather stay click-only.
+
+Automatic searches can include speech from people nearby. Filters for sensitive and personal questions can miss things. Use **Off** or **On click** for private conversations. Search providers and browsers may retain queries. Yap sends query text only. It never includes audio, saved passages or generated answers in a lookup.
+
+**Only my voice · Include saved conversations** requires your Voice ID and macOS 15 or later. It checks short windows of your voice before searching. A match from Ambient shows a generic chip. Choose **Open saved moment** to read the passage in Yap. The search covers up to 2,000 turns from up to 24 recent saved Ambient sessions, with a 16 MiB transcript budget. It uses pinned recordings and individual bookmarked turns. It skips vault, collaborative, paused and peer-redacted sessions. Voice checks can miss speech or misidentify a speaker. Use this in a private space.
+
+Search uses the existing Ambient mic and pauses for dictation, playback and privacy mute. Yap keeps partial queries in memory. Only the Search button opens the query in your browser. The regular Ambient recording and retention settings still apply. The model runs locally and can increase memory and battery use.
+
 ## Meeting notes, Ambient & Voice Vibes
 
 Yap records Zoom, Google Meet, Microsoft Teams, or any call straight from your Mac — capturing your mic and system audio on separate channels without inviting a bot into the meeting.
@@ -166,7 +185,10 @@ Yap records Zoom, Google Meet, Microsoft Teams, or any call straight from your M
 </p>
 
 - **Voice Vibes & Voice DNA:** combines SenseVoice tone tagging with speaking pace (WPM), turn length, talk share, peak hours, signature phrases, and a locally generated MLX persona you can export as a crisp editorial print card.
-- **Speaking trends.** Open Trends in Vibes or a speaker’s profile. Choose a day, week or month view for pace, airtime, words per turn, questions or chill. The tick on each airtime bar shows an equal split for the speakers heard on those calls. Periods without records are omitted. Trends use local, readable conversations grouped by start date. Your dictations from the latest 1,000 history entries are separate. Editing or removing source records changes the report.
+- **Brief** opens on speaking time. Choose Participation, Delivery, Curiosity or Tone, or use Edit pins to save one to three stats per source. Switch back to My pins after exploring a preset. The cards button opens the original layouts, mood scan and sharing.
+- **Rhythm** lines up your stats by date. Select a bar in Brief, drag across a range or use Shift with the arrow keys. Escape clears a selection. Open a conversation from the list to check its source. Gaps mean no usable sample.
+- **People** compares you with one speaker only in shared conversations with at least 15 seconds of speech. Filter by group size or view the speaker’s own Brief. Unnamed voices count toward airtime. Rates require three shared calls and enough data for each person. A quiet voice still contributes its recorded time.
+- **Speaking trends.** Open Trends from Voice cards or a speaker’s profile. Choose a day, week or month view for pace, time, airtime, words per turn, questions or chill. Time estimates speech from finalized, timed conversation turns, including short and solo calls. Overlaps by the same person in a call count once. Standalone dictations are separate. The tick on each airtime bar shows an equal split for the speakers heard on those calls. Periods without records are omitted. Trends use local, readable conversations grouped by start date. Your dictations from the latest 1,000 history entries are separate. Editing or removing source records changes the report.
 
 <p align="center">
   <img src="docs/images/voice-vibes-card.png" width="760" alt="Yap Editorial Print Voice Vibes share card with Voice DNA metrics and circle WPM">

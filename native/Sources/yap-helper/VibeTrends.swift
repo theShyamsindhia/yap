@@ -16,9 +16,12 @@ extension VibeAnalytics {
             }
         }
         enum Metric: String, CaseIterable {
-            case pace = "Pace", airtime = "Airtime", length = "Words / turn", questions = "Questions", chill = "Chill"
+            case pace = "Pace", speakingTime = "Time", airtime = "Airtime", length = "Words / turn", questions = "Questions", chill = "Chill"
+            var conversationsOnly: Bool { self == .airtime || self == .speakingTime }
+
             var unit: String {
                 switch self {
+                case .speakingTime: ""
                 case .pace: " wpm"
                 case .length: " words"
                 default: "%"
@@ -29,8 +32,11 @@ extension VibeAnalytics {
             var turns = 0, words = 0, questions = 0, eligible = 0
             var pace = PaceAccumulator()
             var moods = MoodDistribution()
+            var speakingSeconds = 0.0
             var seconds = 0.0, totalSeconds = 0.0, equalSeconds = 0.0
             var calls = 0
+            var records = 0
+            var toneEvidence = 0
 
             mutating func add(text: String, count: Int, duration: Double?) {
                 guard count > 0 else { return }
@@ -50,10 +56,13 @@ extension VibeAnalytics {
                 eligible += other.eligible
                 pace.merge(other.pace)
                 moods.merge(other.moods)
+                speakingSeconds += other.speakingSeconds
                 seconds += other.seconds
                 totalSeconds += other.totalSeconds
                 equalSeconds += other.equalSeconds
                 calls += other.calls
+                records += other.records
+                toneEvidence += other.toneEvidence
             }
 
             var equalShare: Int? {
@@ -62,6 +71,7 @@ extension VibeAnalytics {
 
             func value(_ metric: Metric) -> Int? {
                 switch metric {
+                case .speakingTime: speakingSeconds > 0 && speakingSeconds < Double(Int.max) ? max(1, Int(speakingSeconds.rounded())) : nil
                 case .pace: pace.wordsPerMinute
                 case .airtime: totalSeconds > 0 ? Int((100 * seconds / totalSeconds).rounded()) : nil
                 case .length: turns >= 3 ? Int((Double(words) / Double(turns)).rounded()) : nil
@@ -73,6 +83,8 @@ extension VibeAnalytics {
 
         var days: [Source: [Date: Sample]] = [:]
         var names: [String: String] = [:]
+        var records: [Record] = []
+        var truncatedThrough: Date?
 
         /// Aggregate raw denominators, never averages of daily percentages.
         func grouped(_ source: Source, by period: Period, calendar: Calendar = .current) -> [(date: Date, sample: Sample)] {
@@ -142,15 +154,15 @@ struct VibeTrendsView: View {
         }
         .labelsHidden()
         .onChange(of: source) { _, value in
-            if value == .dictations && metric == .airtime { metric = .pace }
+            if value == .dictations && metric.conversationsOnly { metric = .pace }
         }
     }
 
     var body: some View {
         let series = trends.grouped(source, by: period)
-        let active: Trends.Metric = source == .dictations && metric == .airtime ? .pace : metric
+        let active: Trends.Metric = source == .dictations && metric.conversationsOnly ? .pace : metric
         let peak = series.compactMap { $0.sample.value(active) }.max() ?? 0
-        let scale = active == .pace || active == .length ? max(1, peak) : 100
+        let scale = active == .pace || active == .length || active == .speakingTime ? max(1, peak) : 100
         VStack(alignment: .leading, spacing: 15) {
             HStack {
                 Text("Speaking trends").font(.system(size: 23, weight: .medium, design: .serif))
@@ -165,7 +177,7 @@ struct VibeTrendsView: View {
                 }.labelsHidden().pickerStyle(.segmented).frame(width: 225)
             }
             Picker("Metric", selection: $metric) {
-                ForEach(Trends.Metric.allCases.filter { source != .dictations || $0 != .airtime }, id: \.self) {
+                ForEach(Trends.Metric.allCases.filter { source != .dictations || !$0.conversationsOnly }, id: \.self) {
                     Text($0.rawValue).tag($0)
                 }
             }.labelsHidden().pickerStyle(.segmented)
@@ -198,6 +210,7 @@ struct VibeTrendsView: View {
 
     private func guide(_ metric: Trends.Metric) -> String {
         switch metric {
+        case .speakingTime: "Total speaking time across timed turns, including short and solo conversations. Overlapping turns by the same speaker count once."
         case .pace: "Pace uses timed speech of at least three words. Short samples can vary widely."
         case .airtime: "The tick marks an equal split for the group size. Counts calls with two or more speakers and at least 15 seconds of speech."
         case .length: "Average words per turn. At least three turns are needed."
@@ -223,12 +236,13 @@ struct VibeTrendsView: View {
             return "\(sample.calls) \(sample.calls == 1 ? "call" : "calls") · \(equal)% split"
         case .chill: return "\(sample.moods.total) tagged"
         case .questions: return "\(sample.questions) of \(sample.eligible) turns"
-        case .length: return "\(sample.turns) \(source == .dictations ? "takes" : "turns")"
+        case .speakingTime, .length: return "\(sample.turns) \(source == .dictations ? "takes" : "turns")"
         }
     }
 
     private func row(date: Date, sample: Trends.Sample, metric: Trends.Metric, scale: Int) -> some View {
         let value = sample.value(metric)
+        let labelText = metric == .speakingTime ? VibeAnalytics.speakingTime(sample.speakingSeconds) : value.map { "\($0)" + metric.unit }
         return HStack(spacing: 10) {
             Text(label(date)).frame(width: 146, alignment: .leading)
             GeometryReader { geo in
@@ -242,9 +256,9 @@ struct VibeTrendsView: View {
                     }.frame(height: geo.size.height)
                 }
             }.frame(height: 7).accessibilityHidden(true)
-            Text(value.map { "\($0)" + metric.unit } ?? "—").fontWeight(.medium)
+            Text(labelText ?? "—").fontWeight(.medium)
                 .frame(width: 76, alignment: .trailing)
-                .accessibilityLabel(value.map { "\($0)" + metric.unit } ?? "Insufficient data")
+                .accessibilityLabel(labelText ?? "Insufficient data")
             Text(evidence(sample, metric: metric)).font(.callout).foregroundStyle(.secondary)
                 .frame(width: 126, alignment: .trailing)
         }

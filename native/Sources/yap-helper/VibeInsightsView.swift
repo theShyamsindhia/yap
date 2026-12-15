@@ -18,6 +18,8 @@ struct VibeInsightsView: View {
     @State private var showLayoutPicker = false
     @State private var customPersona: VibePersona?
     @State private var regenerating = false
+    @State private var showVoiceCards = false
+    @State private var comparisonPeer: String?
     @State private var selectedSpeakerID: String?
     @State private var speakerPersonas: [String: VibePersona] = [:]
     @State private var regeneratingSpeaker = false
@@ -38,6 +40,7 @@ struct VibeInsightsView: View {
         _store = ObservedObject(wrappedValue: store)
         self.isActiveTab = isActiveTab
         _report = State(initialValue: store.previewVibesReport ?? store.lastVibeReport)
+        _showVoiceCards = State(initialValue: store.previewVibesReport != nil)
         let state = TabActivityState()
         state.isActive = isActiveTab
         state.isDirty = store.previewVibesReport == nil
@@ -118,6 +121,11 @@ struct VibeInsightsView: View {
                         copiedCard: copiedSpeakerCard,
                         preparingCard: shareTask != nil,
                         onBack: { selectedSpeakerID = nil },
+                        onCompare: {
+                            comparisonPeer = spID
+                            selectedSpeakerID = nil
+                            showVoiceCards = false
+                        },
                         onShare: {
                             share(report: profile.asReport(persona: speakerPersonas[spID]), speakerID: spID)
                         },
@@ -128,17 +136,35 @@ struct VibeInsightsView: View {
                         }
                     )
                     .transition(.opacity)
-                } else if report.totalYourSamples == 0 && report.speakers.isEmpty {
-                    emptyState(report: report)
+                } else if !showVoiceCards && !report.trends.days.isEmpty {
+                    VibeBriefView(trends: report.trends, initialPeer: comparisonPeer, showCards: {
+                        comparisonPeer = nil
+                        showVoiceCards = true
+                    }, open: { row in
+                        if row.ambient { store.openAmbientMoment(id: row.id) }
+                        else { store.openMeetingDetail(id: row.id) }
+                    })
                 } else {
-                    let applied = report.applying(persona: customPersona)
-                    let coverCtx = makeVibeHeroCoverContext(report: applied)
-                    layoutBody(report: applied, heroCover: coverCtx)
-                        .id(store.vibeLayoutStyle)
-                        .transition(.opacity)
-                        .task(id: "\(applied.displayArchetype.title)|\(applied.yourChillScore)|\(store.config.vibeAlbumArtEnabled)") {
-                            await syncOrGenerateVibeCover(report: applied, force: false)
+                    VStack(spacing: 0) {
+                        if !report.trends.days.isEmpty {
+                            Button { showVoiceCards = false } label: {
+                                Label("Back to Brief", systemImage: "chevron.left").font(.callout)
+                            }.buttonStyle(.plain).padding(.horizontal, 20).padding(.top, 8)
+                                .frame(maxWidth: .infinity, alignment: .leading)
                         }
+                        if report.totalYourSamples == 0 && report.speakers.isEmpty {
+                            emptyState(report: report)
+                        } else {
+                            let applied = report.applying(persona: customPersona)
+                            let coverCtx = makeVibeHeroCoverContext(report: applied)
+                            layoutBody(report: applied, heroCover: coverCtx)
+                                .id(store.vibeLayoutStyle)
+                                .transition(.opacity)
+                                .task(id: "\(applied.displayArchetype.title)|\(applied.yourChillScore)|\(store.config.vibeAlbumArtEnabled)") {
+                                    await syncOrGenerateVibeCover(report: applied, force: false)
+                                }
+                        }
+                    }
                 }
             } else if loading {
                 VStack(spacing: 10) {
@@ -196,6 +222,7 @@ struct VibeInsightsView: View {
             store.vibesCoverBackdrop = nil
         }
         .onChange(of: store.config.vibeAlbumArtEnabled) { _, _ in pushVibesBackdrop() }
+        .onChange(of: showVoiceCards) { _, _ in cancelShare(); pushVibesBackdrop() }
         .onChange(of: selectedSpeakerID) { _, _ in
             cancelShare()
             copiedSpeakerCard = false
@@ -264,6 +291,7 @@ struct VibeInsightsView: View {
     private func pushVibesBackdrop() {
         let show = Self.showsCover(enabled: store.config.vibeAlbumArtEnabled,
                                    samples: report?.totalYourSamples ?? 0, speakerID: selectedSpeakerID)
+            && (showVoiceCards || report?.trends.days.isEmpty == true)
             && (vibeCoverPath != nil || vibeCoverPalette != nil)
         let next: WindowCoverBackdrop? = show
             ? WindowCoverBackdrop(
@@ -490,7 +518,7 @@ struct VibeInsightsView: View {
                 try? await Task.sleep(nanoseconds: 200_000_000)
                 if Task.isCancelled { return }
             }
-            let entries = History.entries(limit: 1000)
+            let entries = History.entries(limit: 1001)
             let summaries = MeetingStore.listSessions()
             var docs: [MeetingTranscriptDocument] = []
             for summary in summaries {
@@ -504,7 +532,9 @@ struct VibeInsightsView: View {
                     .map { $0.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
                     .filter { !$0.isEmpty }
             )
-            let built = VibeAnalytics.buildReport(history: entries, meetings: docs, youAliases: selfAliases)
+            var report = VibeAnalytics.buildReport(history: Array(entries.prefix(1000)), meetings: docs, youAliases: selfAliases)
+            if entries.count > 1000 { report.trends.truncatedThrough = entries.last?.date }
+            let built = report
             if Task.isCancelled { return }
             await MainActor.run {
                 guard !Task.isCancelled else { return }
@@ -1060,7 +1090,8 @@ private struct VoiceDNAStrip: View {
     @Environment(\.colorScheme) private var scheme
 
     var body: some View {
-        let items = dna.stripItems(compact: compact)
+        let time = VibeAnalytics.speakingTime(dna.speakingSeconds)
+        let items = (time.map { ["\($0) spoken"] } ?? []) + dna.stripItems(compact: compact)
         if !items.isEmpty {
             Text(items.joined(separator: " · "))
                 .font(.system(size: 11).monospacedDigit())
@@ -1124,8 +1155,11 @@ private struct DottedLeader: View {
 private extension VibeAnalytics.SpeakerVibe {
     var circleLabel: String { eligibleForRanking ? "\(chillScore)%" : "Early" }
 
+    var spokenTime: String? { VibeAnalytics.speakingTime(speakingSeconds) }
+
     var evidenceHelp: String {
         var lines = ["\(totalSamples) tagged moments."]
+        if let spokenTime { lines.append("\(spokenTime) spoken in saved conversations.") }
         if meetingCount > 0 { lines.append("\(meetingCount) call\(meetingCount == 1 ? "" : "s") with mood tags.") }
         if let share = talkSharePercent, let equal = equalSharePercent {
             lines.append("\(share)% of speaking time. An equal split across the speakers heard would be \(equal)%.")
@@ -1137,7 +1171,7 @@ private extension VibeAnalytics.SpeakerVibe {
 
 private func speakerMetaString(_ sp: VibeAnalytics.SpeakerVibe, short: Bool = false) -> String {
     let base = speakerCountString(sp, short: short)
-    return [sp.talkSharePercent.map { "\($0)% airtime" }, sp.wordsPerMinute.map { "\($0) wpm" }, base]
+    return [sp.spokenTime.map { "\($0) spoken" }, sp.talkSharePercent.map { "\($0)% airtime" }, sp.wordsPerMinute.map { "\($0) wpm" }, base]
         .compactMap { $0 }.joined(separator: " · ")
 }
 
@@ -1999,6 +2033,9 @@ private struct InstrumentVibeLayout: View {
                                             .foregroundStyle(VibePalette.ink(scheme))
                                             .lineLimit(1)
                                         Spacer()
+                                        if let time = sp.spokenTime {
+                                            Text(time).font(.system(size: 10).monospacedDigit()).foregroundStyle(.secondary)
+                                        }
                                         Text(sp.circleLabel)
                                             .font(.system(size: 9.5, weight: .medium, design: .monospaced))
                                             .foregroundStyle(sp.isYou ? Palette.accent : VibePalette.ink(scheme, opacity: 0.6))
@@ -2439,6 +2476,9 @@ private struct JournalVibeLayout: View {
                                         + Text(sp.circleLabel)
                                             .font(.system(size: 11.5).monospacedDigit())
                                             .foregroundStyle(VibePalette.ink(scheme))
+                                        + Text(sp.spokenTime.map { ", \($0) spoken" } ?? "")
+                                            .font(.system(size: 11.5))
+                                            .foregroundStyle(VibePalette.ink(scheme, opacity: 0.68))
                                         + Text(sp.talkSharePercent.map { ", \($0)% airtime" } ?? "")
                                             .font(.system(size: 11.5))
                                             .foregroundStyle(VibePalette.ink(scheme, opacity: 0.58))
@@ -2647,6 +2687,9 @@ private struct PosterVibeLayout: View {
                                         .foregroundStyle(sp.isYou ? Palette.accent : VibePalette.ink(scheme))
                                         .lineLimit(1)
                                     Spacer()
+                                    if let time = sp.spokenTime {
+                                        Text(time).font(.system(size: 10).monospacedDigit()).foregroundStyle(.secondary)
+                                    }
                                     Text(sp.circleLabel)
                                         .font(.system(size: 11).monospacedDigit())
                                         .foregroundStyle(VibePalette.ink(scheme))
@@ -3154,8 +3197,8 @@ private struct SpotlightVibeLayout: View {
                                     .frame(minWidth: 42, idealWidth: 110, maxWidth: 148)
 
                                 VStack(alignment: .trailing, spacing: 2) {
-                                    if let share = sp.talkSharePercent {
-                                        Text("\(share)% airtime · \(sp.airtimeCallCount) call\(sp.airtimeCallCount == 1 ? "" : "s")")
+                                    if let time = sp.spokenTime {
+                                        Text(time + (sp.talkSharePercent.map { " · \($0)% airtime" } ?? " spoken"))
                                             .foregroundStyle(VibePalette.ink(scheme, opacity: 0.72))
                                     }
                                     Text([sp.wordsPerMinute.map { "\($0) wpm" }, speakerCountString(sp, short: true)]
@@ -3260,6 +3303,7 @@ private struct SpeakerVibeDetailView: View {
     let copiedCard: Bool
     let preparingCard: Bool
     let onBack: () -> Void
+    let onCompare: () -> Void
     let onShare: () -> Void
     let onRegenerate: () -> Void
     let onOpenMeeting: (String) -> Void
@@ -3303,6 +3347,9 @@ private struct SpeakerVibeDetailView: View {
 
                     Spacer(minLength: 8)
 
+                    if trends.names["__you__"] != nil, trends.names[profile.id] != nil {
+                        Button("Shared calls", action: onCompare).buttonStyle(.plain).font(.callout)
+                    }
                     VibeTrendsButton(trends: trends, person: profile.id, labeled: true)
                     Button(action: onShare) {
                         Text(preparingCard ? "Preparing…" : (copiedCard ? "Copied image" : "Share"))
@@ -3426,6 +3473,10 @@ private struct SpeakerVibeDetailView: View {
                 if !profile.voiceDNA.isEmpty {
                     sectionRow("Voice DNA") {
                         VStack(alignment: .leading, spacing: 6) {
+                            if let time = VibeAnalytics.speakingTime(profile.voiceDNA.speakingSeconds) {
+                                ledgerLine("Total speaking time", value: time)
+                                    .help("Estimated from all timed turns in saved conversations, including short and solo calls. Overlapping turns by the same person count once.")
+                            }
                             if let wpm = profile.voiceDNA.wordsPerMinute {
                                 ledgerLine("Speaking pace", value: "\(wpm) words / min")
                             }

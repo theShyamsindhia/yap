@@ -91,6 +91,20 @@ final class VocabularyTests: XCTestCase {
         XCTAssertFalse(Vocabulary.acceptsReplacement(of: "a React", with: "React"))
     }
 
+    func testAudioRescoreDoesNotFuseOrdinaryWordsIntoSimilarCode() {
+        let prose = "Please change one place in the document."
+        let screen = ScreenVocabulary(texts: ["func changeDone()"], always: [], supportsInlineCode: true)
+        let result = Vocabulary.apply([("change one", "changeDone")], to: prose)
+        XCTAssertEqual(result.count, 0)
+        XCTAssertEqual(Dictation.text(from: result.text, format: true, useFDT: false, screen: screen), prose)
+        XCTAssertFalse(Vocabulary.nearMisses(in: prose, terms: ["changeDone"]).contains("changeDone"))
+        XCTAssertFalse(Vocabulary.acceptsReplacement(of: "change done", with: "changeDone"))
+        XCTAssertFalse(Vocabulary.acceptsReplacement(of: "change one", with: "changeDone"))
+        XCTAssertFalse(Vocabulary.acceptsReplacement(of: "change the", with: "changeTheId"))
+        XCTAssertTrue(Vocabulary.acceptsReplacement(of: "change one", with: "changeDone", aliases: ["change one": "changeDone"]))
+        XCTAssertTrue(Vocabulary.acceptsReplacement(of: "Fluid Audio", with: "FluidAudio"))
+    }
+
     func testFindsIdentifiersOnScreen() {
         let ids = Vocabulary.identifiers(in: ["Fix RE-727 and RE-729 before ENG-4521. Version 2.1, PR42."])
         XCTAssertEqual(Set(ids), ["RE-727", "RE-729", "ENG-4521", "PR42"])

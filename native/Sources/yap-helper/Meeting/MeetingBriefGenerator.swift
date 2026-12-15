@@ -9,6 +9,8 @@ struct MeetingBrief: Equatable, Sendable {
         var text: String
         var owner: String?
         var due: String?
+        // Keep shared assignments manual even if cleanup drops a generic co-owner.
+        var sharedOwner = false
     }
 
     var summary: String = ""
@@ -57,7 +59,7 @@ enum MeetingBriefGenerator {
         enabled: Bool, doc: MeetingTranscriptDocument, notes: String, existing: MeetingAgentSurface?
     ) -> Bool {
         guard enabled, !doc.isAmbient else { return false }
-        if existing?.panels.contains(where: { $0.id != panelId }) == true { return false }
+        if existing?.panels.contains(where: { $0.id != panelId || $0.source?.agent != agentName }) == true { return false }
         let noteWords = notes.split(whereSeparator: \.isWhitespace).count
         return AmbientTitlePolicy.wordCount(of: doc) + noteWords >= minimumWords
     }
@@ -72,12 +74,12 @@ enum MeetingBriefGenerator {
         + "OPEN QUESTIONS:\n- one unresolved question per line\n"
         + "ACTION ITEMS:\n- task | owner | due\n"
         + "Rules:\n"
-        + "- Write the content in the language and script named on the Language line. Only the four labels stay English.\n"
+        + "- Write the content in the language and script named on the Language line. Only the five labels stay English.\n"
         + "- DECISIONS are things the group agreed, chose or scheduled.\n"
         + "- OPEN QUESTIONS are real questions nobody answered yet, written as a question ending in ?. "
         + "Never rhetorical checks such as \"does that sound good?\", and never tasks.\n"
         + "- ACTION ITEMS are things someone will do or must make sure of, including checks and sign-offs. "
-        + "Owner is a person's name said in the meeting, otherwise -. Due is a date or day said in the meeting, otherwise -.\n"
+        + "Use the exact speaker label as owner for a first-person commitment, or an explicitly assigned name. Otherwise use -. Due is a date or day said in the meeting, otherwise -.\n"
         + "- A meeting, call, review, sync or demo that has a day belongs in EVENTS only, never in DECISIONS or ACTION ITEMS. "
         + "EVENTS are things people will attend, on a day said in the meeting. "
         + "Add the time when one was said. A deadline or a task is not an event. Skip EVENTS when no day was said.\n"
@@ -167,13 +169,13 @@ enum MeetingBriefGenerator {
                 append(text, to: &brief.openQuestions, limit: maxQuestions)
             case .actions:
                 if let action = parseAction(text), brief.actions.count < maxActions,
-                    !brief.actions.contains(where: { $0.text.lowercased() == action.text.lowercased() })
+                    !brief.actions.contains(where: { AgentItemID.normalize($0.text) == AgentItemID.normalize(action.text) })
                 {
                     brief.actions.append(action)
                 }
             case .events:
                 if let event = parseEvent(text), brief.events.count < maxEvents,
-                    !brief.events.contains(where: { $0.title.lowercased() == event.title.lowercased() })
+                    !brief.events.contains(where: { AgentItemID.normalize($0.title) == AgentItemID.normalize(event.title) })
                 {
                     brief.events.append(event)
                 }
@@ -194,10 +196,18 @@ enum MeetingBriefGenerator {
             demoted.append(.init(text: e.title, owner: nil, due: e.when))
             return false
         }
-        for a in demoted where brief.actions.count < maxActions { brief.actions.append(a) }
+        var actionIDs = Set(brief.actions.map { AgentItemID.derive(from: $0.text) })
+        for a in demoted where brief.actions.count < maxActions {
+            if actionIDs.insert(AgentItemID.derive(from: a.text)).inserted { brief.actions.append(a) }
+        }
         brief.openQuestions = brief.openQuestions.filter(isQuestion)
         for i in brief.actions.indices {
-            brief.actions[i].owner = brief.actions[i].owner.flatMap(cleanOwner)
+            if let owner = brief.actions[i].owner {
+                let parts = ownerParts(owner)
+                brief.actions[i].sharedOwner = parts.count > 1
+                let names = parts.filter { !$0.isEmpty && !isGenericSpeakerLabel($0) }
+                brief.actions[i].owner = names.isEmpty ? nil : names.joined(separator: ", ")
+            }
         }
         let eventKeys = brief.events.map { wordKey($0.title) }
         brief.actions = brief.actions.filter { a in
@@ -218,13 +228,11 @@ enum MeetingBriefGenerator {
     }
 
     /// Keeps real names, drops generic speaker labels, including inside "Raj and Speaker 1".
-    private static func cleanOwner(_ owner: String) -> String? {
-        let parts = owner.replacingOccurrences(
+    private static func ownerParts(_ owner: String) -> [String] {
+        owner.replacingOccurrences(
             of: #"(?i)\s+(?:and|und|et|och|og|y|ja|en|και|и|та|ir|un)\s+|\s*[,&/+]\s*"#, with: "\u{1F}",
             options: .regularExpression
         ).split(separator: "\u{1F}").map { $0.trimmingCharacters(in: .whitespaces) }
-        let names = parts.filter { !$0.isEmpty && !isGenericSpeakerLabel($0) }
-        return names.isEmpty ? nil : names.joined(separator: ", ")
     }
 
     /// "Speaker 1", "Sprecher 2", "Locutor 3": a word followed by digits only.
@@ -341,7 +349,7 @@ enum MeetingBriefGenerator {
                 id: eventsBlockId, title: "Events", style: .bullet,
                 items: brief.events.map { ListItem(text: $0.title, detail: $0.when) })))
         }
-        return AgentPanel(id: panelId, title: "Brief", blocks: blocks)
+        return AgentPanel(id: panelId, title: "Brief", source: AgentPanelSource(agent: agentName), blocks: blocks)
     }
 
     // MARK: Generation + write
@@ -371,14 +379,14 @@ enum MeetingBriefGenerator {
     static func write(_ brief: MeetingBrief, in dir: URL, resolvedAt: Date = Date()) throws -> Bool {
         let panel = panel(from: brief)
         guard panel.isRenderable else { return false }
-        guard try MeetingAgentPanelStore.upsertUnlessForeign(panel, in: dir, ownedBy: panelId, agent: agentName)
-        else { return false }
-        do {
-            try MeetingReminderExporter.schedule(for: panel, at: resolvedAt).write(in: dir)
-        } catch {
-            // The panel is written; exports then resolve phrases at click time, near the meeting only.
-            Log.info("meeting: brief dates not saved: \(error.localizedDescription)")
+        let schedule = MeetingReminderExporter.schedule(for: panel, at: resolvedAt)
+        return try MeetingAgentPanelStore.upsertUnlessForeign(panel, in: dir, ownedBy: panelId, agent: agentName) {
+            do {
+                try schedule.write(in: dir)
+            } catch {
+                try? FileManager.default.removeItem(at: MeetingReminderExporter.BriefSchedule.url(in: dir))
+                Log.info("meeting: brief dates not saved: \(error.localizedDescription)")
+            }
         }
-        return true
     }
 }

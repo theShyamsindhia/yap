@@ -2,6 +2,7 @@ import AVFoundation
 import AppKit
 import ApplicationServices
 import Combine
+import EventKit
 import SwiftUI
 @preconcurrency import UserNotifications
 
@@ -74,6 +75,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         history: HookRunHistory(url: Paths.support.appendingPathComponent("lyla-runs.jsonl")))
     /// Watches the open meeting's `agent_panels.json` while the window shows it.
     private var panelWatcher: MeetingPanelWatcher?
+    private var reminderSyncCancellable: AnyCancellable?
     private var panelWatchCancellable: AnyCancellable?
     private var windowIsOpen = false
     private var lastSelectedMeetingIdForHooks: String?
@@ -1292,6 +1294,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             configureLyla()
         }
         if persist { config.save() }
+        if previous.meetingReminderSync != normalized.meetingReminderSync { configureReminderSync() }
         if previous.hooksEnabled != normalized.hooksEnabled || previous.history != normalized.history {
             hookEngine.updateSettings(hooksEnabled: normalized.hooksEnabled, historyEnabled: normalized.history)
             lylaEngine.updateSettings(hooksEnabled: normalized.hooksEnabled, historyEnabled: normalized.history)
@@ -4106,11 +4109,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                         notifyOnFailure: false
                     ) { [weak self] latest in
                         self?.emitMeetingFinalized(latest, reason: reason)
-                        self?.writeMeetingBrief(for: latest)
+                        self?.writeMeetingBrief(for: latest, reason: reason)
                     }
                 } else {
                     self.emitMeetingFinalized(doc, reason: reason)
-                    self.writeMeetingBrief(for: doc)
+                    self.writeMeetingBrief(for: doc, reason: reason)
                 }
             }
             if self.config.hud && self.phase.isIdle && !self.speaker.isSpeaking {
@@ -5181,23 +5184,60 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     /// Local-model brief (summary, decisions, open questions, action items) written into the
     /// meeting rail after the title settles. Runs after `meeting.finalized` is emitted, so it never
     /// delays hooks, and never writes when an agent already owns the rail.
-    private func writeMeetingBrief(for doc: MeetingTranscriptDocument) {
+    private func writeMeetingBrief(for doc: MeetingTranscriptDocument, reason: MeetingFinalizedReason) {
         guard config.meetingBrief, MeetingBriefGenerator.isAvailable else { return }
         let dir = MeetingStore.sessionDirectory(id: doc.id)
         let keepWarm = config.localPolish || speaker.isSpeaking
         let selectedNotes = store?.selectedMeetingId == doc.id ? store?.selectedMeetingNotes : nil
-        Task.detached(priority: .utility) {
+        let automatic = reason == .initial && config.meetingAutoReminders
+        Task.detached(priority: .utility) { [weak self] in
             let notes = selectedNotes ?? MeetingStore.loadNotes(in: dir)
             guard
                 MeetingBriefGenerator.shouldGenerate(
                     enabled: true, doc: doc, notes: notes, existing: MeetingAgentPanelStore.loadSurface(in: dir)),
-                let brief = await MeetingBriefGenerator.generate(for: doc, notes: notes, keepServerWarm: keepWarm)
+                let brief = await MeetingBriefGenerator.generate(for: doc, notes: notes, keepServerWarm: keepWarm),
+                Config.load().meetingBrief, let current = MeetingStore.loadTranscript(in: dir),
+                current.id == doc.id, !current.isAmbient, current.status == .completed,
+                current.segments == doc.segments, current.speakers == doc.speakers,
+                current.speakerRenames == doc.speakerRenames, MeetingStore.loadNotes(in: dir) == notes
             else { return }
             do {
                 guard try MeetingBriefGenerator.write(brief, in: dir) else { return }
-                Log.info("meeting: wrote brief for \(doc.id)")
             } catch {
                 Log.info("meeting: brief not written for \(doc.id): \(error.localizedDescription)")
+                return
+            }
+            guard automatic else { return }
+            let items = brief.actions.filter { !$0.sharedOwner }.map { ChecklistItem(text: $0.text, assignee: $0.owner, due: $0.due) }
+            do {
+                let added = try await MeetingReminderSync.shared.export(meetingID: doc.id, items: items, automatic: true)
+                if added > 0 {
+                    DispatchQueue.main.async { [weak self] in self?.store?.refreshBriefReminderKeys() }
+                }
+            } catch {
+                DispatchQueue.main.async { [weak self] in self?.store?.briefReminderError = error.localizedDescription }
+            }
+        }
+    }
+
+    private func configureReminderSync() {
+        reminderSyncCancellable = nil
+        guard config.meetingReminderSync else { return }
+        let center = NotificationCenter.default
+        reminderSyncCancellable = center.publisher(for: .EKEventStoreChanged)
+            .merge(with: center.publisher(for: NSApplication.didBecomeActiveNotification))
+            .debounce(for: .milliseconds(400), scheduler: DispatchQueue.main)
+            .sink { [weak self] _ in self?.syncReminders() }
+        syncReminders()
+    }
+
+    private func syncReminders(meetingID: String? = nil) {
+        guard config.meetingReminderSync else { return }
+        Task { @MainActor [weak self] in
+            do {
+                try await MeetingReminderSync.shared.reconcile(meetingID: meetingID)
+            } catch {
+                self?.store?.briefReminderError = error.localizedDescription
             }
         }
     }
@@ -5205,6 +5245,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     // MARK: - Event hooks & agent panels
 
     private func setupHooksAndPanels() {
+        configureReminderSync()
         guard let store else { return }
         lylaEngine.onSnapshot = { [weak store] snapshot in
             if store?.lylaCommands != snapshot { store?.lylaCommands = snapshot }
@@ -5400,10 +5441,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     ) {
         let dir = MeetingStore.sessionDirectory(id: meetingId)
         let engine = hookEngine
-        notesIOQueue.async {
+        notesIOQueue.async { [weak self] in
             do {
                 try MeetingAgentPanelStore.updateState(in: dir) { state in
                     state.setChecked(checked, panelId: panelId, itemId: item.id, contentChecked: item.checked)
+                }
+                if panelId == MeetingBriefGenerator.panelId, blockId == MeetingBriefGenerator.actionsBlockId {
+                    DispatchQueue.main.async { [weak self] in self?.syncReminders(meetingID: meetingId) }
                 }
             } catch {
                 Log.info("agent panels: could not save check-off (\(error.localizedDescription))")

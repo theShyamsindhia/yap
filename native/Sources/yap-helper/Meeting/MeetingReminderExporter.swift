@@ -19,9 +19,7 @@ struct EventDraft: Equatable, Sendable {
     var allDay: Bool
 }
 
-/// Sends the brief's action items to Apple Reminders, and its events to Calendar, on an explicit click. The pure parts
-/// (drafts, due-date parsing, the already-exported ledger) are unit tested; `export` is the thin
-/// EventKit layer.
+/// Converts generated brief items to dated drafts. MeetingReminderSync handles reminder links.
 enum MeetingReminderExporter {
     static let maxItems = 25
     /// "Thursday" only means something close to the meeting. For older meetings the phrase is kept
@@ -133,10 +131,13 @@ enum MeetingReminderExporter {
             else { return nil }
             let length = r.duration > 0 ? r.duration : defaultEventMinutes * 60
             let start = r.hasTime ? r.date : calendar.startOfDay(for: r.date)
+            guard let end = r.hasTime ? start.addingTimeInterval(length) : calendar.date(byAdding: .day, value: 1, to: start)
+            else { return nil }
             return EventDraft(
                 itemId: item.id, title: String(title.prefix(300)),
                 notes: noteHeader(meetingTitle), start: start,
-                end: r.hasTime ? start.addingTimeInterval(length) : start, allDay: !r.hasTime)
+                end: end,
+                allDay: !r.hasTime)
         }
     }
 
@@ -184,7 +185,7 @@ enum MeetingReminderExporter {
                 try? FileManager.default.removeItem(at: Self.url(in: dir))
                 return
             }
-            try JSONEncoder().encode(self).write(to: Self.url(in: dir), options: .atomic)
+            try AtomicFileWriter.write(JSONEncoder().encode(self), to: Self.url(in: dir), mode: 0o600)
         }
     }
 
@@ -215,39 +216,9 @@ enum MeetingReminderExporter {
 
     // MARK: EventKit
 
-    /// Creates the reminders in the user's default Reminders list. Throws a readable error when
-    /// access is denied. Returns how many were saved.
-    static func export(_ drafts: [ReminderDraft]) async throws -> Int {
-        guard !drafts.isEmpty else { return 0 }
-        let store = EKEventStore()
-        let granted: Bool
-        do {
-            granted = try await store.requestFullAccessToReminders()
-        } catch {
-            throw ExportError(errorDescription: "Reminders access failed: \(error.localizedDescription)")
-        }
-        guard granted else {
-            throw ExportError(
-                errorDescription: "Allow Yap in System Settings > Privacy & Security > Reminders, then try again.")
-        }
-        guard let list = store.defaultCalendarForNewReminders() else {
-            throw ExportError(errorDescription: "No default Reminders list. Create one in the Reminders app.")
-        }
-        for draft in drafts {
-            let reminder = EKReminder(eventStore: store)
-            reminder.title = draft.title
-            reminder.notes = draft.notes
-            reminder.calendar = list
-            reminder.dueDateComponents = draft.due
-            try store.save(reminder, commit: false)
-        }
-        try store.commit()
-        return drafts.count
-    }
-
     /// Creates the events in the user's default calendar. Write-only access: Yap can add events
     /// but never read the calendar. Returns how many were saved.
-    static func exportEvents(_ drafts: [EventDraft]) async throws -> Int {
+    @MainActor static func exportEvents(_ drafts: [EventDraft], meetingID: String) async throws -> Int {
         guard !drafts.isEmpty else { return 0 }
         let store = EKEventStore()
         let granted: Bool
@@ -263,17 +234,25 @@ enum MeetingReminderExporter {
         guard let calendar = store.defaultCalendarForNewEvents else {
             throw ExportError(errorDescription: "No default calendar. Create one in the Calendar app.")
         }
-        for draft in drafts {
+        let dir = MeetingStore.sessionDirectory(id: meetingID)
+        guard let record = MeetingStore.loadSummary(in: dir), record.id == meetingID,
+              record.status == .completed, !record.isAmbient, !record.isEncrypted else { return 0 }
+        let exported = exportedKeys()
+        func key(_ draft: EventDraft) -> String { ledgerKey(meetingId: meetingID, itemId: "event:" + draft.itemId) }
+        let pending = drafts.filter { !exported.contains(key($0)) }
+        guard !pending.isEmpty else { return 0 }
+        for draft in pending {
             let event = EKEvent(eventStore: store)
             event.title = draft.title
             event.notes = draft.notes
             event.calendar = calendar
             event.isAllDay = draft.allDay
             event.startDate = draft.start
-            event.endDate = draft.allDay ? draft.start : draft.end
+            event.endDate = draft.end
             try store.save(event, span: .thisEvent, commit: false)
         }
         try store.commit()
-        return drafts.count
+        Self.record(pending.map(key))
+        return pending.count
     }
 }

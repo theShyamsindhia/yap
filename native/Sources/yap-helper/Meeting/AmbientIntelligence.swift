@@ -718,7 +718,7 @@ enum AmbientOpenLoopStore {
         #"(?:i['’]ll|i\s+will|let\s+me|remind\s+me\s+to|i\s+need\s+to|i\s+have\s+to|i\s+should|i\s+promised\s+to|don['’]t\s+forget\s+to|we\s+need\s+to)"#
     private static let softenerPattern = #"(?:(?:just|quickly|also|probably|definitely|actually|really|maybe)\s+)*"#
     private static let verbPattern =
-        #"(?:send|share|check|email|message|ping|text|review|update|fix|ship|schedule|book|call|follow\s+up|look\s+into|add|push|deploy|create|prepare|write|reply|confirm|order|pay|buy|finish|merge|test|set\s+up|clean\s+up|reach\s+out|get\s+back)"#
+        #"(?:send|share|check|email|message|ping|text|review|update|fix|ship|schedule|book|call|follow\s+up|look\s+into|add|push|deploy|create|prepare|write|reply|confirm|order|pay|buy|pick\s+up|drop\s+off|finish|merge|test|set\s+up|clean\s+up|reach\s+out|get\s+back)"#
 
     private static let commitmentRegex = try? NSRegularExpression(
         pattern: #"\b"# + leadPattern + #"\s+"# + softenerPattern + "(" + verbPattern + #")\b"#,
@@ -781,7 +781,7 @@ enum AmbientOpenLoopStore {
               let lead = Range(match.range, in: clean) else { return nil }
         let prefix = String(clean[..<lead.lowerBound])
         guard !isReportedSpeech(before: prefix),
-              prefix.range(of: #"(?i)\b(?:if|unless|imagine|suppose|whether)\b|\b(?:maybe|perhaps|said|says|asked|quoted|told)\b[^,;]*$|["“]\s*$"#, options: .regularExpression) == nil,
+              prefix.range(of: #"(?i)\b(?:if|unless|imagine|suppose|whether)\b|\b(?:maybe|perhaps|said|says|asked|quoted|told|thought|used\s+to|was\s+thinking)\b[^,;]*$|["“]\s*$"#, options: .regularExpression) == nil,
               clean[lead].range(of: #"(?i)\b(?:maybe|probably)\b"#, options: .regularExpression) == nil
         else { return nil }
         return cleanedAction(String(clean[verb.lowerBound...]))

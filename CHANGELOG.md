@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.72 · Dec 15, 2026
+
+- **Ambient live search (Beta)** can now answer short English questions using your downloaded on-device language model. Disable On-device answers in Settings → Ambient to keep only local references and any saved matches. AI answers can be inaccurate.
+- **Optional web search** lets you review the suggested query in the expanded chip, then open results in your browser. DuckDuckGo is the default. Choose Google, Bing or Brave Search in Settings → Ambient. Web search is off by default and requires a click for each query.
+
 ## 0.1.71 · Dec 15, 2026
 
 - **Live search (Beta)** surfaces a quiet, expandable result while you speak. Turn it on in Settings → Ambient. It matches English phrases against your Mac’s dictionaries and a small offline reference, without a wake word or web search.

@@ -13,7 +13,7 @@ enum AmbientSearchModel {
         }
     }
 
-    /// The only network-capable call, invoked exclusively by the download button.
+    /// Speech model downloads are invoked exclusively by the download button.
     static func install() async throws {
         let model = StreamingEouAsrManager(chunkSize: .ms160)
         try await model.loadModels(to: directory.deletingLastPathComponent().deletingLastPathComponent())
@@ -53,6 +53,8 @@ final class AmbientSearchStream {
 
     private let model = StreamingEouAsrManager(chunkSize: .ms160)
     private let owner: LylaSpeaker?
+    private let webEngine: AmbientWebEngine?
+    private let localAnswers: Bool
     private let allowed: () -> Bool
     private let savedIDs: () -> [String]
     private let status: (String) -> Void
@@ -68,11 +70,15 @@ final class AmbientSearchStream {
     private var lastSpeech = 0.0
     private var proof: LylaVoiceProof?
     private var dismissedUntil = 0.0
+    private var lifetime: Double { chip.expanded ? 25 : 8 }
     private var now: Double { ProcessInfo.processInfo.systemUptime }
 
-    init(ownerID: String, allowed: @escaping () -> Bool, savedIDs: @escaping () -> [String],
+    init(ownerID: String, localAnswers: Bool = false, webEngine: AmbientWebEngine? = nil,
+         allowed: @escaping () -> Bool, savedIDs: @escaping () -> [String],
          status: @escaping (String) -> Void, open: @escaping (AmbientSearchHit.Bookmark) -> Void) {
         owner = ownerID.isEmpty ? nil : LylaSpeaker(ownerID: ownerID)
+        self.webEngine = webEngine
+        self.localAnswers = localAnswers
         self.allowed = allowed
         self.savedIDs = savedIDs
         self.status = status
@@ -87,8 +93,18 @@ final class AmbientSearchStream {
             self.reset()
             open(bookmark)
         }
+        chip.onSearch = { [weak self] query in
+            guard let self, self.ready, self.allowed(), self.webEngine == query.engine,
+                  self.chip.current?.prompt == query, self.chip.expanded,
+                  self.owner == nil || self.proof?.allows(self.owner) == true,
+                  self.now - self.lastSpeech < self.lifetime,
+                  let url = query.webURL else { self?.reset(); return }
+            self.reset()
+            NSWorkspace.shared.open(url)
+        }
         chip.canExpand = { [weak self] hit in
-            guard let self, self.allowed() else { return false }
+            guard let self, self.ready, self.allowed(), self.now - self.lastSpeech < self.lifetime,
+                  self.owner == nil || self.proof?.allows(self.owner) == true else { return false }
             return hit.bookmark.map(self.canShow) ?? true
         }
         guard AmbientSearchModel.installed else { status("Download the speech model to start."); return }
@@ -99,7 +115,8 @@ final class AmbientSearchStream {
                 guard let self, !Task.isCancelled else { return }
                 self.gate.after = self.now
                 self.ready = true
-                self.status(self.owner == nil ? "Ready · Local reference" : "Ready · Voice ID required")
+                self.status(self.owner != nil ? "Ready · Voice ID required" :
+                    (self.webEngine == nil ? "Ready · On-device search" : "Ready · Web suggestions"))
             } catch {
                 if !Task.isCancelled { self?.status("Model unavailable. Download it again to retry.") }
             }
@@ -167,7 +184,7 @@ final class AmbientSearchStream {
     }
 
     private func check() {
-        if !allowed() || now - lastSpeech >= 8 ||
+        if !allowed() || now - lastSpeech >= lifetime ||
             (proof != nil && proof?.allows(owner) != true) ||
             (chip.current?.bookmark.map { !$0.valid() } ?? false) {
             reset()
@@ -183,7 +200,7 @@ final class AmbientSearchStream {
         let previous = worker
         previous?.cancel()
         proof = nil
-        if chip.current?.bookmark != nil { chip.hide() }
+        if chip.current?.bookmark != nil || owner != nil { chip.hide() }
         let (stream, continuation) = AsyncStream<Block>.makeStream(bufferingPolicy: .bufferingOldest(6))
         input = continuation
         if watchdog == nil {
@@ -192,11 +209,12 @@ final class AmbientSearchStream {
             watchdog = timer
         }
         let ids = owner == nil ? [] : savedIDs()
-        worker = Task.detached(priority: .utility) { [weak self, model, owner] in
+        worker = Task.detached(priority: .utility) { [weak self, model, owner, webEngine, localAnswers] in
             await previous?.value
             guard !Task.isCancelled else { return }
             do {
-                try await Self.run(stream, model: model, owner: owner, ids: ids) { [weak self] hit, proof, end in
+                try await Self.run(stream, model: model, owner: owner, ids: ids,
+                                   webEngine: webEngine, localAnswers: localAnswers) { [weak self] hit, proof, end in
                     guard let self, ticket == self.generation, !Task.isCancelled else { return }
                     guard self.allowed(), self.now - end < 1.5 else { self.reset(); return }
                     self.proof = proof
@@ -213,6 +231,7 @@ final class AmbientSearchStream {
     }
 
     static func run(_ stream: AsyncStream<Block>, model: StreamingEouAsrManager, owner: LylaSpeaker?, ids: [String],
+                    webEngine: AmbientWebEngine? = nil, localAnswers: Bool = false,
                     verify: (LylaSpeaker, [Float]) async -> LylaSpeakerResult = { owner, pcm in
                         await LylaSpeakerVerifier.shared.verify(owner, pcm: pcm)
                     },
@@ -236,7 +255,7 @@ final class AmbientSearchStream {
             if search == nil {
                 guard owner == nil || proof?.allows(owner) == true else { throw CancellationError() }
                 let saved = owner == nil ? [] : AmbientLiveSearch.saved(ids)
-                search = AmbientLiveSearch(passages: AmbientLiveSearch.reference + saved)
+                search = AmbientLiveSearch(passages: AmbientLiveSearch.reference + saved, webEngine: webEngine, localAnswers: localAnswers)
             }
             var hit: AmbientSearchHit?
             for frame in window {

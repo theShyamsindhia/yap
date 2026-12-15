@@ -1060,7 +1060,8 @@ private struct VoiceDNAStrip: View {
     @Environment(\.colorScheme) private var scheme
 
     var body: some View {
-        let items = dna.stripItems(compact: compact)
+        let time = VibeAnalytics.speakingTime(dna.speakingSeconds)
+        let items = (time.map { ["\($0) spoken"] } ?? []) + dna.stripItems(compact: compact)
         if !items.isEmpty {
             Text(items.joined(separator: " · "))
                 .font(.system(size: 11).monospacedDigit())
@@ -1124,8 +1125,11 @@ private struct DottedLeader: View {
 private extension VibeAnalytics.SpeakerVibe {
     var circleLabel: String { eligibleForRanking ? "\(chillScore)%" : "Early" }
 
+    var spokenTime: String? { VibeAnalytics.speakingTime(speakingSeconds) }
+
     var evidenceHelp: String {
         var lines = ["\(totalSamples) tagged moments."]
+        if let spokenTime { lines.append("\(spokenTime) spoken in saved conversations.") }
         if meetingCount > 0 { lines.append("\(meetingCount) call\(meetingCount == 1 ? "" : "s") with mood tags.") }
         if let share = talkSharePercent, let equal = equalSharePercent {
             lines.append("\(share)% of speaking time. An equal split across the speakers heard would be \(equal)%.")
@@ -1137,7 +1141,7 @@ private extension VibeAnalytics.SpeakerVibe {
 
 private func speakerMetaString(_ sp: VibeAnalytics.SpeakerVibe, short: Bool = false) -> String {
     let base = speakerCountString(sp, short: short)
-    return [sp.talkSharePercent.map { "\($0)% airtime" }, sp.wordsPerMinute.map { "\($0) wpm" }, base]
+    return [sp.spokenTime.map { "\($0) spoken" }, sp.talkSharePercent.map { "\($0)% airtime" }, sp.wordsPerMinute.map { "\($0) wpm" }, base]
         .compactMap { $0 }.joined(separator: " · ")
 }
 
@@ -1999,6 +2003,9 @@ private struct InstrumentVibeLayout: View {
                                             .foregroundStyle(VibePalette.ink(scheme))
                                             .lineLimit(1)
                                         Spacer()
+                                        if let time = sp.spokenTime {
+                                            Text(time).font(.system(size: 10).monospacedDigit()).foregroundStyle(.secondary)
+                                        }
                                         Text(sp.circleLabel)
                                             .font(.system(size: 9.5, weight: .medium, design: .monospaced))
                                             .foregroundStyle(sp.isYou ? Palette.accent : VibePalette.ink(scheme, opacity: 0.6))
@@ -2439,6 +2446,9 @@ private struct JournalVibeLayout: View {
                                         + Text(sp.circleLabel)
                                             .font(.system(size: 11.5).monospacedDigit())
                                             .foregroundStyle(VibePalette.ink(scheme))
+                                        + Text(sp.spokenTime.map { ", \($0) spoken" } ?? "")
+                                            .font(.system(size: 11.5))
+                                            .foregroundStyle(VibePalette.ink(scheme, opacity: 0.68))
                                         + Text(sp.talkSharePercent.map { ", \($0)% airtime" } ?? "")
                                             .font(.system(size: 11.5))
                                             .foregroundStyle(VibePalette.ink(scheme, opacity: 0.58))
@@ -2647,6 +2657,9 @@ private struct PosterVibeLayout: View {
                                         .foregroundStyle(sp.isYou ? Palette.accent : VibePalette.ink(scheme))
                                         .lineLimit(1)
                                     Spacer()
+                                    if let time = sp.spokenTime {
+                                        Text(time).font(.system(size: 10).monospacedDigit()).foregroundStyle(.secondary)
+                                    }
                                     Text(sp.circleLabel)
                                         .font(.system(size: 11).monospacedDigit())
                                         .foregroundStyle(VibePalette.ink(scheme))
@@ -3154,8 +3167,8 @@ private struct SpotlightVibeLayout: View {
                                     .frame(minWidth: 42, idealWidth: 110, maxWidth: 148)
 
                                 VStack(alignment: .trailing, spacing: 2) {
-                                    if let share = sp.talkSharePercent {
-                                        Text("\(share)% airtime · \(sp.airtimeCallCount) call\(sp.airtimeCallCount == 1 ? "" : "s")")
+                                    if let time = sp.spokenTime {
+                                        Text(time + (sp.talkSharePercent.map { " · \($0)% airtime" } ?? " spoken"))
                                             .foregroundStyle(VibePalette.ink(scheme, opacity: 0.72))
                                     }
                                     Text([sp.wordsPerMinute.map { "\($0) wpm" }, speakerCountString(sp, short: true)]
@@ -3426,6 +3439,10 @@ private struct SpeakerVibeDetailView: View {
                 if !profile.voiceDNA.isEmpty {
                     sectionRow("Voice DNA") {
                         VStack(alignment: .leading, spacing: 6) {
+                            if let time = VibeAnalytics.speakingTime(profile.voiceDNA.speakingSeconds) {
+                                ledgerLine("Total speaking time", value: time)
+                                    .help("Estimated from all timed turns in saved conversations, including short and solo calls. Overlapping turns by the same person count once.")
+                            }
                             if let wpm = profile.voiceDNA.wordsPerMinute {
                                 ledgerLine("Speaking pace", value: "\(wpm) words / min")
                             }

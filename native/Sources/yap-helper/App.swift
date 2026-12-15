@@ -57,6 +57,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     private let meetingController = MeetingController()
     private let ambientController = AmbientRecordingController()
     private var lylaAssistant: LylaAssistant?
+    private var ambientSearch: AmbientSearchStream?
     private var meetingIPCServer: MeetingIPCServer?
     private var meetingStartedExternally = false
     private var meetingHUDMinimized = false
@@ -504,6 +505,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             DispatchQueue.main.async { [weak self] in
                 MainActor.assumeIsolated {
                     self?.lylaAssistant?.reset()
+                    self?.ambientSearch?.reset()
                     self?.liveTyper.handleAppSwitch(toPID: newPID)
                 }
             }
@@ -515,6 +517,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         ) { [weak self] _ in
             guard let self else { return }
             self.lylaAssistant?.reset()
+            self.ambientSearch?.reset()
             self.ambientController.handleSystemSleep()
             if self.meetingController.isRecording {
                 if self.meetingController.isInCollabRoom {
@@ -574,6 +577,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         collab.shutdown()
         meetingIPCServer?.stop()
         lylaAssistant?.reset()
+        ambientSearch?.stop()
         ambientController.stop()
         meetingController.stopForShutdown(
             pendingExcludedSpanStart: dictationSpanStartUptime ?? ttsSpanStartUptime)
@@ -904,6 +908,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             }
         }
         store.onForgetAmbientMoment = { [weak self] id in
+            self?.ambientSearch?.reset()
             self?.ambientController.forgetSession(id: id) { [weak self] _ in
                 self?.store?.reloadMeetings()
             }
@@ -983,6 +988,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             self?.ambientController.clearSessionScopedMutes(forSessionToken: previousToken)
         }
         self.store = store
+        store.onReloadAmbientSearch = { [weak self] in self?.configureAmbientSearch() }
+        configureAmbientSearch()
         collab.attach(store: store)
         applyCollabConfig()
 
@@ -1270,6 +1277,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             || previous.hooksEnabled != normalized.hooksEnabled
             || previous.screenContext != normalized.screenContext || previous.ambientExcludedApps != normalized.ambientExcludedApps {
             lylaAssistant?.reset()
+        }
+        if previous.ambientLiveSearch != normalized.ambientLiveSearch ||
+            previous.ambientSearchOwnerID != normalized.ambientSearchOwnerID ||
+            previous.ambientEnabled != normalized.ambientEnabled ||
+            previous.ambientExcludedApps != normalized.ambientExcludedApps {
+            configureAmbientSearch()
         }
         if previous.lylaEnabled != normalized.lylaEnabled || previous.lylaAllowSend != normalized.lylaAllowSend {
             configureLyla()
@@ -1703,6 +1716,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         config.paused = paused
         Config.persist("paused", paused)
         state.paused = paused
+        configureAmbientSearch()
         if paused {
             lylaAssistant?.reset()
             take += 1
@@ -4120,6 +4134,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     /// `SIGSTOP`/`SIGCONT` of its finalizer worker) instead of letting it read `phase` off-main.
     private func syncAmbientDictationFlag() {
         if !phase.isIdle { lylaAssistant?.reset() }
+        if !phase.isIdle || speaker.isSpeaking { ambientSearch?.reset() }
         ambientController.setDictationOrTTSActive(!phase.isIdle || speaker.isSpeaking)
     }
 
@@ -4128,7 +4143,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         lylaAssistant = nil
         store?.lylaDiagnostics = nil
         guard config.lylaEnabled else {
-            ambientController.setAssistantCallbacks(mic: nil, reset: nil)
+            connectAmbientListeners()
             return
         }
         Speaker.configureLylaLogging(environment: ProcessInfo.processInfo.environment, enabled: true)
@@ -4157,12 +4172,52 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         }
         lylaAssistant = assistant
         store?.lylaDiagnostics = assistant.diagnostics
-        ambientController.setAssistantCallbacks(mic: { [weak assistant] samples, speech, blocked, suppressed, captured in
+        connectAmbientListeners()
+    }
+
+    private func configureAmbientSearch() {
+        ambientSearch?.stop()
+        ambientSearch = nil
+        defer { connectAmbientListeners() }
+        guard config.ambientEnabled, config.ambientLiveSearch, !config.paused else { return }
+        ambientSearch = AmbientSearchStream(ownerID: config.ambientSearchOwnerID, allowed: { [weak self] in
+            guard let self, self.config.ambientLiveSearch, self.config.ambientEnabled, !self.config.paused,
+                  self.phase.isIdle, !self.speaker.isSpeaking, self.voiceSampleRecorder == nil,
+                  AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else { return false }
+            let state = self.ambientController.snapshot
+            return state.isActivelyListening && !state.isDeferredByThermalOrBattery &&
+                self.ambientController.activeMutedPeers.isEmpty &&
+                AmbientSearchStream.screenAllowed(excluded: self.config.ambientExcludedApps)
+        }, savedIDs: { [weak self] in
+            guard let sessions = self?.store?.meetingSessions else { return [] }
+            return sessions.lazy.filter {
+                $0.isAmbient && $0.isAudioProtected && $0.status == .completed && !$0.isEncrypted && !$0.isCollaborative
+            }.prefix(24).map(\.id)
+        }, status: { [weak self] message in
+            self?.store?.ambientSearchStatus = message
+        }, open: { [weak self] target in
+            self?.openSettings(tab: .ambient)
+            self?.store?.openAmbientMoment(id: target.session, at: target.time, focused: true)
+        })
+    }
+
+    private func connectAmbientListeners() {
+        let assistant = lylaAssistant
+        let search = ambientSearch
+        guard assistant != nil || search != nil else {
+            ambientController.setAssistantCallbacks(mic: nil, reset: nil)
+            return
+        }
+        ambientController.setAssistantCallbacks(mic: { [weak assistant, weak search] samples, speech, blocked, suppressed, captured in
             DispatchQueue.main.async {
                 assistant?.ingest(samples, speech: speech, blocked: blocked, suppressed: suppressed, captured: captured)
+                search?.ingest(samples, speech: speech, blocked: blocked || suppressed, captured: captured)
             }
-        }, reset: { [weak assistant] in
-            DispatchQueue.main.async { assistant?.reset() }
+        }, reset: { [weak assistant, weak search] in
+            DispatchQueue.main.async {
+                assistant?.reset()
+                search?.reset()
+            }
         })
     }
 
@@ -4172,6 +4227,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         ambientController.onSnapshotChange = { [weak self] snapshot in
             DispatchQueue.main.async {
                 guard let self else { return }
+                if !snapshot.isActivelyListening || snapshot.isDeferredByThermalOrBattery {
+                    self.ambientSearch?.reset()
+                }
                 if self.store?.ambientSnapshot != snapshot {
                     self.store?.ambientSnapshot = snapshot
                 }
@@ -4191,6 +4249,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         ambientController.onMutedPeersChanged = { [weak self] names in
             DispatchQueue.main.async {
                 guard let self else { return }
+                self.ambientSearch?.reset()
                 if self.store?.activeAmbientMutedPeers != names {
                     self.store?.activeAmbientMutedPeers = names
                 }
@@ -4310,6 +4369,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     }
 
     private func forgetAmbient(_ window: AmbientRecordingController.ForgetWindow, completion: ((Int) -> Void)? = nil) {
+        ambientSearch?.reset()
         ambientController.forget(window) { [weak self] count in
             guard let self else { return }
             self.store?.reloadMeetings()

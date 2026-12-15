@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.71 · Dec 15, 2026
+
+- **Live search (Beta)** surfaces a quiet, expandable result while you speak. Turn it on in Settings → Ambient. It matches English phrases against your Mac’s dictionaries and a small offline reference, without a wake word or web search.
+- **Only my voice** adds matches from pinned Ambient conversations and bookmarked turns after a Voice ID check on macOS 15 or later. Open a match in Yap to see the passage. The chip keeps the transcript hidden.
+- **Vibes** shows total speaking time for each person. Use Trends → Time for day, week and month totals, including short and solo conversations.
+
 ## 0.1.70 · Dec 15, 2026
 
 - Screen context now protects everyday phrases such as “and it” from similar-sounding words elsewhere on screen.

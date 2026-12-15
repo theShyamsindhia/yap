@@ -128,6 +128,7 @@ enum VibeAnalytics {
         let dictationCount: Int
         let distribution: MoodDistribution
         var wordsPerMinute: Int? = nil
+        var speakingSeconds = 0.0
         var talkSharePercent: Int?
         var airtimeCallCount = 0
         var equalSharePercent: Int?
@@ -521,6 +522,7 @@ enum VibeAnalytics {
             if let day {
                 let total = durationBySpeaker.values.reduce(0, +)
                 for (id, var sample) in call {
+                    sample.speakingSeconds = durationBySpeaker[id] ?? 0
                     if durationBySpeaker.count >= 2, total >= 15, let seconds = durationBySpeaker[id] {
                         sample.seconds = seconds
                         sample.totalSeconds = total
@@ -623,6 +625,7 @@ enum VibeAnalytics {
                 dictationCount: solo || yourMeetings.total == 0 ? yourDictations.total : 0,
                 distribution: solo || yourMeetings.total == 0 ? yourOverall : yourMeetings,
                 wordsPerMinute: solo ? voiceDNA.wordsPerMinute : paceBySpeaker["__you__"]?.wordsPerMinute,
+                speakingSeconds: voiceDNA.speakingSeconds,
                 talkSharePercent: voiceDNA.meetingTalkSharePercent,
                 airtimeCallCount: voiceDNA.airtimeCallCount,
                 equalSharePercent: voiceDNA.equalSharePercent,
@@ -645,6 +648,7 @@ enum VibeAnalytics {
                 dictationCount: 0,
                 distribution: v.dist,
                 wordsPerMinute: builtDNA.wordsPerMinute,
+                speakingSeconds: builtDNA.speakingSeconds,
                 talkSharePercent: builtDNA.meetingTalkSharePercent,
                 airtimeCallCount: builtDNA.airtimeCallCount,
                 equalSharePercent: builtDNA.equalSharePercent,
@@ -802,11 +806,18 @@ enum VibeAnalytics {
 // MARK: - Voice DNA (pace, turn style, talk share, questions, peak hour, signature phrases)
 
 extension VibeAnalytics {
+    static func speakingTime(_ seconds: Double) -> String? {
+        guard seconds.isFinite, seconds > 0, seconds < Double(Int.max) else { return nil }
+        return seconds < 1 ? "<1s" : AmbientFormat.preciseDuration(seconds)
+    }
+
     /// A local, text-and-timing fingerprint of how you speak. SenseVoice tags almost all calm speech
     /// as neutral, so this is what actually tells two "99% chill" people apart.
     struct VoiceDNA: Equatable, Sendable {
         var wordsPerMinute: Int?
         var avgWordsPerTurn: Int?
+        /// Union of finalized speech intervals per conversation, including short and solo calls.
+        var speakingSeconds = 0.0
         var meetingTalkSharePercent: Int?
         /// Speech-duration-weighted equal split across the speakers actually heard in each call.
         var equalSharePercent: Int?
@@ -825,7 +836,7 @@ extension VibeAnalytics {
         static let empty = VoiceDNA()
 
         var isEmpty: Bool {
-            wordsPerMinute == nil && avgWordsPerTurn == nil && meetingTalkSharePercent == nil
+            speakingSeconds == 0 && wordsPerMinute == nil && avgWordsPerTurn == nil && meetingTalkSharePercent == nil
                 && questionRatePercent == nil && peakHour == nil && signaturePhrases.isEmpty
         }
 
@@ -899,6 +910,7 @@ extension VibeAnalytics {
         private var words = 0
         private var questionEligible = 0
         private var questions = 0
+        private var speakingSeconds = 0.0
         private var yourMeetingSeconds: Double = 0
         private var allMeetingSeconds: Double = 0
         private var equalSeconds = 0.0
@@ -948,8 +960,10 @@ extension VibeAnalytics {
 
         /// Counts a meeting toward talk share when ≥ 2 speakers (including `subjectKey`) spoke ≥ 15 s in total.
         mutating func addMeeting(durationBySpeaker: [String: Double], subjectKey: String = "__you__") {
-            let spoken = durationBySpeaker.filter { $0.value > 0 }
-            guard spoken.count >= 2, let yours = spoken[subjectKey] else { return }
+            let spoken = durationBySpeaker.filter { $0.value.isFinite && $0.value > 0 }
+            guard let yours = spoken[subjectKey] else { return }
+            speakingSeconds += yours
+            guard spoken.count >= 2 else { return }
             let total = spoken.values.reduce(0, +)
             guard total >= 15 else { return }
             yourMeetingSeconds += yours
@@ -960,6 +974,7 @@ extension VibeAnalytics {
 
         func build() -> VoiceDNA {
             var dna = VoiceDNA()
+            dna.speakingSeconds = speakingSeconds
             dna.turnCount = turns
             dna.wordsPerMinute = pace.wordsPerMinute
             if turns >= 3 {

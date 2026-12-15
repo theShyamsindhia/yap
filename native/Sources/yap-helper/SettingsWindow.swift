@@ -481,6 +481,8 @@ final class AppStore: ObservableObject {
         didSet { timelineRevision &+= 1 }
     }
     @Published var ambientSnapshot = AmbientRecordingController.Snapshot()
+    @Published var ambientSearchStatus = ""
+    var onReloadAmbientSearch: (() -> Void)?
     @Published var openLoops: [AmbientOpenLoop] = AmbientOpenLoopStore.load() {
         didSet { timelineRevision &+= 1 }
     }
@@ -5972,6 +5974,8 @@ private struct SettingsView: View {
                     Text("Defer processing on low battery or high heat")
                     Text("Keeps capturing audio while postponing background transcription until plugged in or cool.")
                 }
+
+                AmbientSearchSettings(store: store)
 
                 Toggle(isOn: binding(\.ambientRoomAlerts)) {
                     Text("Headphones-on room alerts")

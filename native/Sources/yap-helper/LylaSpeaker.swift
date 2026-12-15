@@ -9,6 +9,11 @@ struct LylaSpeaker: Codable, Hashable, Sendable {
     let id: String
     let isSelf: Bool
 
+    init(ownerID: String) {
+        id = ownerID
+        isSelf = true
+    }
+
     init(_ profile: Profile) {
         id = profile.id
         isSelf = profile.isSelfProfile

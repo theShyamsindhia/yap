@@ -404,20 +404,29 @@ enum VibeAnalytics {
         //    Voice DNA reads every take of yours, tagged with a mood or not.
         //    Calm solo dictations are discounted (dictationCalmWeight) to account for the baseline
         //    bias of speaking calmly to a text cursor.
-        for entry in history {
+        for (index, entry) in history.enumerated() {
             guard entry.isByMe else { continue }
             let dictSession = entry.date.map { "dict:\(dayFmt.string(from: $0))" } ?? "dict:unknown"
             dna.addTurn(text: entry.text, seconds: entry.audioSeconds, at: entry.date, sessionId: dictSession)
             let day = entry.date.map { calendar.startOfDay(for: $0) }
-            if let day, !entry.text.isEmpty {
-                trends.days[.dictations, default: [:]][day, default: .init()].add(
-                    text: entry.text, count: VoiceDNABuilder.wordCount(entry.text), duration: entry.audioSeconds)
+            let mood = entry.parsedEmotion.flatMap { value in
+                value == .neutral && (entry.emotionScore ?? 1) < minNeutralConfidence ? nil : value
             }
-            guard let mood = entry.parsedEmotion else { continue }
-            if mood == .neutral, let score = entry.emotionScore, score < minNeutralConfidence { continue }
             let weight = (mood == .neutral) ? dictationCalmWeight : 1.0
+            if let date = entry.date, let day {
+                var sample = Trends.Sample()
+                sample.add(text: entry.text, count: VoiceDNABuilder.wordCount(entry.text), duration: entry.audioSeconds)
+                if let mood { sample.moods.add(mood, weight: weight) }
+                if sample.turns > 0 || mood != nil {
+                    sample.records = 1
+                    sample.toneEvidence = sample.moods.total
+                    trends.days[.dictations, default: [:]][day, default: .init()].merge(sample)
+                    trends.records.append(.init(id: "take-\(index)", date: date, title: "Dictation", ambient: false,
+                                                voices: 1, samples: [.dictations: sample]))
+                }
+            }
+            guard let mood else { continue }
             yourDictations.add(mood, weight: weight)
-            if let day { trends.days[.dictations, default: [:]][day, default: .init()].moods.add(mood, weight: weight) }
             if let m = entry.model, !m.isEmpty { modelSet.insert(m) }
             if let d = entry.date {
                 let key = dayFmt.string(from: d)
@@ -519,17 +528,27 @@ enum VibeAnalytics {
                 }
                 return seconds
             }
-            if let day {
-                let total = durationBySpeaker.values.reduce(0, +)
-                for (id, var sample) in call {
-                    sample.speakingSeconds = durationBySpeaker[id] ?? 0
-                    if durationBySpeaker.count >= 2, total >= 15, let seconds = durationBySpeaker[id] {
-                        sample.seconds = seconds
-                        sample.totalSeconds = total
-                        sample.equalSeconds = total / Double(durationBySpeaker.count)
-                        sample.calls = 1
+            let cleanTitle = doc.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Untitled meeting" : doc.title
+            // Commit once, after mood filtering, including calls with no tags.
+            defer {
+                if let day, let meetingDate, !call.isEmpty {
+                    let total = durationBySpeaker.values.reduce(0, +)
+                    var samples: [Trends.Source: Trends.Sample] = [:]
+                    for (id, var sample) in call {
+                        sample.records = 1
+                        sample.toneEvidence = min(sample.moods.total, maxRankTurnsPerCall)
+                        sample.speakingSeconds = durationBySpeaker[id] ?? 0
+                        if durationBySpeaker.count >= 2, total >= 15, let seconds = durationBySpeaker[id] {
+                            sample.seconds = seconds
+                            sample.totalSeconds = total
+                            sample.equalSeconds = total / Double(durationBySpeaker.count)
+                            sample.calls = 1
+                        }
+                        samples[.conversations(id)] = sample
+                        trends.days[.conversations(id), default: [:]][day, default: .init()].merge(sample)
                     }
-                    trends.days[.conversations(id), default: [:]][day, default: .init()].merge(sample)
+                    trends.records.append(.init(id: doc.id, date: meetingDate, title: cleanTitle, ambient: doc.isAmbient,
+                                                voices: durationBySpeaker.count, samples: samples))
                 }
             }
             dna.addMeeting(durationBySpeaker: durationBySpeaker, subjectKey: "__you__")
@@ -550,8 +569,6 @@ enum VibeAnalytics {
             taggedMeetingCount += 1
             if needsMoodScan && untaggedScannableCount >= 5 { untaggedMeetingCount += 1 }
             let dayKey = meetingDate.map { dayFmt.string(from: $0) }
-            let cleanTitle = doc.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Untitled meeting" : doc.title
-
             for seg in taggedSegments {
                 guard let mood = seg.parsedEmotion else { continue }
                 if mood == .neutral, let score = seg.emotionScore, Double(score) < minNeutralConfidence { continue }
@@ -580,9 +597,9 @@ enum VibeAnalytics {
                     callsBySpeaker[who.key] = spCalls
                 }
 
-                if let day {
+                if day != nil {
                     trends.names[who.key] = who.name
-                    trends.days[.conversations(who.key), default: [:]][day, default: .init()].moods.add(mood)
+                    call[who.key, default: .init()].moods.add(mood)
                 }
                 var entry = accum[who.key] ?? SpeakerAccum(displayName: who.name)
                 if !who.isYou, let first = who.name.first, first.isUppercase,
@@ -595,6 +612,8 @@ enum VibeAnalytics {
                 accum[who.key] = entry
             }
         }
+
+        trends.records.sort { $0.date > $1.date }
 
         // Blend dictations and meetings into `yourOverall` with dictation-volume capping so
         // hundreds of calm solo takes never overwhelm your live conversational voice.

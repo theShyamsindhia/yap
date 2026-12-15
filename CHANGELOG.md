@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.74 · Dec 15, 2026
+
+- **Vibes** opens with speaking time. Pick Participation, Delivery, Curiosity or Tone, or pin up to three stats of your own. Conversations and dictations keep separate pins. The top-right cards button opens your layouts and sharing tools.
+- **Rhythm** lets you select a date or drag across a range to see the conversations and dictations behind a change. Use Shift and the arrow keys to extend your selection.
+- **People** compares two speakers only in conversations they shared. Filter by one-on-one or group, see how much time other voices took, and open the original conversation. Sparse samples still show speaking time.
+- **Live typing** can resume when recognition revises several earlier words and the draft stops advancing. Yap checks the active field and caret before recovering. It also checks for softer speech when an earlier preview goes stale.
+- **Dictation** removes more unfinished restarts, including “it works pretty it works perfectly.”
+
 ## 0.1.73 · Dec 15, 2026
 
 - **Ambient live search (Beta)** now offers Automatic answers. When you select it, Yap sends short factual questions to DuckDuckGo Instant Answers and English Wikipedia, then uses a local model to summarize a source for the chip. Expand to check the passage or open full results in your chosen browser search engine.

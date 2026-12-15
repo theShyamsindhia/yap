@@ -855,3 +855,89 @@ extension VibeAnalyticsTests {
         XCTAssertTrue(removed.trends.days.isEmpty)
     }
 }
+
+extension VibeAnalyticsTests {
+    func testBriefSharedConversationsUseActualIntersectionIncludingQuietSpeech() throws {
+        var group = dnaMeeting(id: "group", you: 30, mayank: 1, hitesh: 69)
+        group.speakers[2].displayName = "Unknown"
+        group.segments.append(group.segments[0]) // same time and speaker
+        for i in group.segments.indices { group.segments[i].emotion = nil }
+        let pair = dnaMeeting(id: "pair", you: 20, mayank: 1)
+        let tiny = dnaMeeting(id: "tiny", you: 1, mayank: 1)
+        var muted = dnaMeeting(id: "muted", you: 40, mayank: 60)
+        muted.segments[1].isPeerMutedRedaction = true
+        let absent = dnaMeeting(id: "untimed", you: 60, mayank: 0)
+        let report = VibeAnalytics.buildReport(history: [], meetings: [group, pair, tiny, muted, absent],
+                                               now: dnaNow, calendar: utc)
+        let t = report.trends
+        let s = t.series(.conversations("__you__"), span: .week, now: dnaNow, calendar: utc)
+        XCTAssertNil(t.names["unknown"])
+        XCTAssertEqual(s.total.speakingSeconds, 151)
+        XCTAssertEqual(s.total.records, 5)
+        XCTAssertEqual(s.total.totalSeconds, 121)
+        XCTAssertEqual(s.total.value(.airtime), 41)
+        XCTAssertEqual(s.shared(with: "mayank", group: .pair).map(\.id), ["pair"])
+        XCTAssertEqual(s.shared(with: "mayank", group: .group).map(\.id), ["group"])
+        let rows = s.shared(with: "mayank", group: .all)
+        let quiet = VibeStats.Sample.sum(rows.compactMap { $0.samples[.conversations("mayank")] })
+        XCTAssertEqual(quiet.speakingSeconds, 2)
+        XCTAssertFalse(quiet.enough(.airtime))
+        XCTAssertEqual(quiet.totalSeconds, 121)
+        XCTAssertEqual(quiet.value(.airtime), 2)
+        XCTAssertEqual(s.current.filter { $0.sample.value(.speakingTime) != nil }.count, 1)
+        XCTAssertTrue(s.priorRecords.isEmpty)
+    }
+
+    func testBriefEvidenceProtectsSparseAndTruncatedPeriods() throws {
+        var doc = dnaMeeting(id: "many", you: 30, mayank: 5)
+        doc.segments += Array(repeating: doc.segments[0], count: 40)
+        let docs = [doc, dnaMeeting(id: "one", you: 15, mayank: 10), dnaMeeting(id: "two", you: 15, mayank: 8)]
+        var t = VibeAnalytics.buildReport(history: [], meetings: docs, now: dnaNow, calendar: utc).trends
+        let s = t.series(.conversations("__you__"), span: .week, now: dnaNow, calendar: utc)
+        XCTAssertEqual(s.total.toneEvidence, 17)
+        XCTAssertFalse(s.total.enough(.chill))
+        XCTAssertTrue(s.total.enough(.length))
+        XCTAssertTrue(s.total.enough(.questions))
+        XCTAssertTrue(s.total.enough(.pace))
+        XCTAssertNil(s.change(.speakingTime))
+        var sample = VibeStats.Sample()
+        for _ in 0..<12 { sample.add(text: "One two three", count: 3, duration: 5) }
+        sample.records = 3
+        t.days[.dictations] = [s.current.last!.id: sample, s.previous.first!.id: sample]
+        func series() -> VibeStats.Series { t.series(.dictations, span: .week, now: dnaNow, calendar: utc) }
+        XCTAssertEqual(series().change(.pace), 0)
+        XCTAssertEqual(series().change(.questions), 0)
+        t.truncatedThrough = s.prior.lowerBound
+        XCTAssertTrue(series().priorTruncated)
+        XCTAssertFalse(series().truncated)
+        XCTAssertNil(series().change(.pace))
+        t.truncatedThrough = dnaNow
+        XCTAssertTrue(series().truncated)
+        XCTAssertFalse(t.series(.conversations("__you__"), span: .week, now: dnaNow, calendar: utc).truncated)
+    }
+
+    func testBriefCalendarPagingAcrossDSTAndYear() throws {
+        var calendar = utc
+        calendar.timeZone = try XCTUnwrap(TimeZone(identifier: "America/New_York"))
+        let now = try XCTUnwrap(iso.date(from: "2026-03-10T18:00:00Z"))
+        for span in VibeStats.Span.allCases {
+            let ranges = span.periods(now: now, calendar: calendar)
+            let older = span.periods(now: now, offset: 1, calendar: calendar)
+            XCTAssertTrue(ranges.last!.contains(now))
+            XCTAssertEqual(Array(older.suffix(span.count)), Array(ranges.prefix(span.count)))
+            XCTAssertTrue(ranges.allSatisfy { calendar.startOfDay(for: $0.lowerBound) == $0.lowerBound })
+            XCTAssertTrue(zip(ranges, ranges.dropFirst()).allSatisfy { $0.upperBound == $1.lowerBound })
+            if span == .week { XCTAssertTrue(ranges.contains { $0.upperBound.timeIntervalSince($0.lowerBound) == 23 * 3600 }) }
+        }
+    }
+
+    func testBriefPinsKeepDictationsSeparate() {
+        let raw = "Time|Airtime|Time|Invalid|Pace|Questions"
+        XCTAssertEqual(VibeStats.Focus.decode(raw, dictation: true), [.pace, .questions])
+        XCTAssertEqual(VibeStats.Focus.decode(raw, dictation: false), [.speakingTime, .airtime, .pace])
+        XCTAssertEqual(VibeStats.Focus.decode("", dictation: false).first, .speakingTime)
+        for focus in VibeStats.Focus.allCases {
+            XCTAssertFalse(focus.pins(dictation: true).contains(where: \.conversationsOnly))
+        }
+    }
+}

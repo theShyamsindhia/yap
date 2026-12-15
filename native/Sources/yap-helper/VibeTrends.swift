@@ -35,6 +35,8 @@ extension VibeAnalytics {
             var speakingSeconds = 0.0
             var seconds = 0.0, totalSeconds = 0.0, equalSeconds = 0.0
             var calls = 0
+            var records = 0
+            var toneEvidence = 0
 
             mutating func add(text: String, count: Int, duration: Double?) {
                 guard count > 0 else { return }
@@ -59,6 +61,8 @@ extension VibeAnalytics {
                 totalSeconds += other.totalSeconds
                 equalSeconds += other.equalSeconds
                 calls += other.calls
+                records += other.records
+                toneEvidence += other.toneEvidence
             }
 
             var equalShare: Int? {
@@ -79,6 +83,8 @@ extension VibeAnalytics {
 
         var days: [Source: [Date: Sample]] = [:]
         var names: [String: String] = [:]
+        var records: [Record] = []
+        var truncatedThrough: Date?
 
         /// Aggregate raw denominators, never averages of daily percentages.
         func grouped(_ source: Source, by period: Period, calendar: Calendar = .current) -> [(date: Date, sample: Sample)] {

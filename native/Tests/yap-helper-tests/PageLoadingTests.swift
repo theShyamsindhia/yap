@@ -185,9 +185,11 @@ final class PageLoadingTests: XCTestCase {
         store.showOnboarding = false
         store.skipDiskAgentSkillRefresh = true
         let now = ISO8601DateFormatter().string(from: Date())
-        let turns = (0..<1000).map { i in
-            MeetingSegment(id: String(i), speakerId: "YOU", start: Double(i * 3), end: Double(i * 3 + 2),
-                           text: "one two three four five six seven eight")
+        let turns: [MeetingSegment] = (0..<1000).map { (i: Int) -> MeetingSegment in
+            let start = Double(i * 3)
+            return MeetingSegment(
+                id: String(i), speakerId: "YOU", start: start, end: start + 2,
+                text: "one two three four five six seven eight")
         }
         let doc = MeetingTranscriptDocument(id: "preview-long", title: "Long meeting", createdAt: now,
             speakers: [MeetingSpeaker(id: "YOU", displayName: "You", isYou: true)], segments: turns)

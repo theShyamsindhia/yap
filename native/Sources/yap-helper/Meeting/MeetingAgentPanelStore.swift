@@ -50,6 +50,16 @@ enum MeetingAgentPanelStore {
         return state
     }
 
+    static func readStateStrict(in dir: URL) throws -> MeetingAgentPanelState {
+        let url = stateURL(in: dir)
+        guard FileManager.default.fileExists(atPath: url.path) else { return MeetingAgentPanelState() }
+        let state = try JSONDecoder().decode(MeetingAgentPanelState.self, from: Data(contentsOf: url))
+        guard state.schemaVersion == MeetingAgentPanelState.currentSchemaVersion else {
+            throw StoreError(message: "Unsupported checklist version.")
+        }
+        return state
+    }
+
     // MARK: Agent writes (CLI)
 
     /// Replaces every panel. Validates limits and stamps `updatedAt` / `source.updatedAt`.
@@ -89,6 +99,28 @@ enum MeetingAgentPanelStore {
             try surface.validateForWrite()
             try writeSurface(surface, in: dir)
             return surface
+        }
+    }
+
+    /// Upserts `panel` only when no panel other than `ownedBy` exists, all under the panels lock.
+    /// Returns false (writing nothing) when an agent already owns the rail.
+    static func upsertUnlessForeign(
+        _ panel: AgentPanel, in dir: URL, ownedBy ownId: String, agent: String, now: String = HookClock.now(),
+        afterWrite: () -> Void = {}
+    ) throws -> Bool {
+        try requireMeetingFolder(dir)
+        return try SidecarFileLock.withExclusiveLock(at: dir.appendingPathComponent(panelsLockName)) {
+            var surface = try readSurfaceStrict(in: dir) ?? MeetingAgentSurface(updatedAt: now)
+            if surface.panels.contains(where: { $0.id != ownId || $0.source?.agent != agent }) { return false }
+            var next = panel
+            stamp(&next, agent: agent, now: now)
+            surface.panels = [next]
+            surface.schemaVersion = MeetingAgentSurface.currentSchemaVersion
+            surface.updatedAt = now
+            try surface.validateForWrite()
+            try writeSurface(surface, in: dir)
+            afterWrite()
+            return true
         }
     }
 
@@ -198,7 +230,7 @@ enum MeetingAgentPanelStore {
     @discardableResult
     static func updateState(in dir: URL, _ body: (inout MeetingAgentPanelState) -> Void) throws -> MeetingAgentPanelState {
         try SidecarFileLock.withExclusiveLock(at: dir.appendingPathComponent(stateLockName)) {
-            var state = loadState(in: dir)
+            var state = try readStateStrict(in: dir)
             body(&state)
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys]

@@ -1158,6 +1158,9 @@ enum Vocabulary {
         guard !heardWords.isEmpty, !screenWords.isEmpty,
             !screenWords.contains(where: { $0.contains(where: \.isNumber) })
         else { return nil }
+        // A screen phrase that sounds like a run of function words is weak evidence.
+        // Compare only the changed span, so a shared outer word cannot license the swap.
+        if heardWords.allSatisfy({ trigramStopWords.contains($0.lowercased()) }) { return nil }
         // Never swap spoken prose into a lowercase-initial camelCase code variable ("subconscious thread" -> "subconsciousThreadId").
         if screenWords.contains(where: { $0.first?.isLowercase == true && $0.dropFirst().contains(where: \.isUppercase) }) {
             return nil
@@ -1187,7 +1190,9 @@ enum Vocabulary {
             ? rawCloseness
             : max(rawCloseness, similarity(phoneticNormalized(heardJoined), phoneticNormalized(screenJoined)))
         if heardOrdinary && screenOrdinary {
-            guard heardWords.count > 1 && heardWords.count == screenWords.count && closeness >= 0.6 else { return nil }
+            // Phonetic similarity must not rewrite connectives, pronouns or negation.
+            guard !heardWords.contains(where: { trigramStopWords.contains($0.lowercased()) }),
+                heardWords.count > 1 && heardWords.count == screenWords.count && closeness >= 0.6 else { return nil }
             let pairMatch = zip(heardWords, screenWords).allSatisfy {
                 similarity(normalized($0), normalized($1)) >= 0.45
             }

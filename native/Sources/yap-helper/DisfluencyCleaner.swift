@@ -597,11 +597,46 @@ final class DisfluencyCleaner: @unchecked Sendable {
         return "\(core)\"\(trailing)"
     }
 
+    // In long runs the tagger can split its confidence between a full stop and a paragraph.
+    // Both end the sentence. Only combine them at plausible new clauses, never before a
+    // dependent phrase such as "to get work done" or "because I was late".
+    static func longSentenceBoundary(next: String, boundaryClass: Int, probability: Float,
+                                     paragraph: Float, threshold: Float) -> Bool {
+        guard boundaryClass == 2, probability >= 0.6, probability + paragraph >= threshold else { return false }
+        return ["i", "you", "we", "they", "he", "she", "it", "and", "but", "so", "then"].contains(next.lowercased())
+    }
+
+    private static let dependentOpeners: Set<String> = [
+        "because", "which", "whose", "that", "where", "unless", "although", "whereas", "to", "of", "with",
+    ]
+
+    private func longSentenceBreaks(_ kept: [KeptToken]) -> Set<Int> {
+        guard kept.count >= 37 else { return [] }
+        var breaks: Set<Int> = []
+        var start = 0
+        for i in 0..<(kept.count - 5) {
+            let word = kept[i].text
+            let pred = kept[i].pred
+            if let last = word.last, ".!?".contains(last) {
+                start = i + 1
+                continue
+            }
+            guard i - start >= 31, !word.contains("."), word.last?.isLetter == true,
+                  !Self.nonTerminalWords.contains(word.lowercased()),
+                  Self.longSentenceBoundary(next: kept[i + 1].text, boundaryClass: pred.boundaryClass,
+                      probability: pred.boundaryProb, paragraph: pred.paraProb, threshold: sentenceInsertProbThreshold)
+            else { continue }
+            breaks.insert(i)
+            start = i + 1
+        }
+        return breaks
+    }
+
     /// Global dynamic-programming paragraph boundary decoder:
     /// Scores all candidate sentence ends (and high-confidence run-on boundaries) jointly with
     /// the model's paragraph probability + a soft block-length prior, choosing the globally optimal
     /// sequence of paragraph breaks (including 0 breaks for short/cohesive notes).
-    private func chooseParagraphBreaks(_ kept: [KeptToken]) -> Set<Int> {
+    private func chooseParagraphBreaks(_ kept: [KeptToken], sentenceBreaks: Set<Int>) -> Set<Int> {
         let total = kept.count
         guard total >= paragraphMinTotalWords else { return [] }
 
@@ -619,11 +654,15 @@ final class DisfluencyCleaner: @unchecked Sendable {
             let pred = kept[i].pred
             // Inspect punctuation inside closing quotes (`done."`) so quoted sentence ends are recognized.
             let strippedDelims = token.trimmingCharacters(in: CharacterSet(charactersIn: "\"')]"))
-            let hasTerminal = strippedDelims.last.map { ".!?".contains($0) } ?? false
+            let hasTerminal = sentenceBreaks.contains(i) || (strippedDelims.last.map { ".!?".contains($0) } ?? false)
             let bare = token.lowercased().trimmingCharacters(in: .punctuationCharacters)
-            if Self.nonTerminalWords.contains(bare) { continue }
+            if !hasTerminal && (Self.nonTerminalWords.contains(bare) ||
+                Self.dependentOpeners.contains(kept[i + 1].text.lowercased())) { continue }
+            // Let the length penalty consider existing sentence ends in very long notes.
+            // Their original log-odds still compete with stronger breaks. No words are dropped.
+            let fallback = hasTerminal && total >= 150 && pred.boundaryClass == 2 && pred.boundaryProb >= 0.6
             let minP = hasTerminal ? paragraphProbThreshold : paragraphNoPunctProbThreshold
-            guard pred.paraProb >= minP else { continue }
+            guard pred.paraProb >= minP || (fallback && pred.paraProb >= 0.1) else { continue }
             // Log-odds evidence from the neural paragraph head, slightly favoring real sentence ends.
             let p = Double(min(max(pred.paraProb, 1e-4), 1 - 1e-4))
             let logOdds = log(p / (1.0 - p)) + (hasTerminal ? 0.85 : -0.45)
@@ -691,7 +730,8 @@ final class DisfluencyCleaner: @unchecked Sendable {
 
     private func reconstructWithBoundaries(_ kept: [KeptToken]) -> String {
         let totalWords = kept.count
-        let paragraphBreaks = chooseParagraphBreaks(kept)
+        let sentenceBreaks = longSentenceBreaks(kept)
+        let paragraphBreaks = chooseParagraphBreaks(kept, sentenceBreaks: sentenceBreaks)
 
         var out = ""
         var capitalizeNext = false
@@ -734,7 +774,7 @@ final class DisfluencyCleaner: @unchecked Sendable {
                 !isGlueWord,
                 remaining >= 1,
                 (pred.boundaryClass == 2 || pred.boundaryClass == 3),
-                pred.boundaryProb >= sentenceInsertProbThreshold
+                pred.boundaryProb >= sentenceInsertProbThreshold || sentenceBreaks.contains(i)
             {
                 token += (pred.boundaryClass == 3 ? "?" : ".")
                 out += token

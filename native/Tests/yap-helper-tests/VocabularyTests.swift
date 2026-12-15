@@ -3,6 +3,16 @@ import XCTest
 @testable import yap_helper
 
 final class VocabularyTests: XCTestCase {
+    func testScreenPhrasesCannotReplaceFunctionWords() {
+        let phrases = Vocabulary.phraseIndex(from: ["End at noon. End at work. End at."])
+        for text in ["And it works.", "Save it and it works.", "And it", "and it watches the inbox."] {
+            XCTAssertEqual(Vocabulary.soundAlike(text, phrases: phrases), text)
+        }
+        let screen = ScreenVocabulary(texts: ["End at"], always: [])
+        XCTAssertEqual(Dictation.text(from: "It starts and like it watches the queue.", format: true,
+                                       useFDT: false, screen: screen), "It starts and it watches the queue.")
+    }
+
     func testPicksUnusualWordsFromScreenText() {
         let screen = """
             #launch — Anusha: Supabase migration is done, Vercel deploy is running.

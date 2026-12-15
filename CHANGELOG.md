@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.70 · Dec 15, 2026
+
+- Screen context now protects everyday phrases such as “and it” from similar-sounding words elsewhere on screen.
+- Long dictations get better sentence and paragraph breaks. Yap also preserves lowercase nouns after company abbreviations such as “Inc.” in “Acme Inc. workspace.”
+- If live typing can only update the end of a draft, Yap checks for missed words earlier in the text before sending. If words still differ, it keeps a clipboard backup.
+
 ## 0.1.69 · Dec 15, 2026
 
 - Learned spellings now check each repeated word separately. Short learned names need both strong audio evidence and nearby words from a previous correction. A later recognition pass can also correct an earlier preview even when both heard the same words.

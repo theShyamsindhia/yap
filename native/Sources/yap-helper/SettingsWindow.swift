@@ -758,6 +758,11 @@ final class AppStore: ObservableObject {
     @Published var hooksSnapshot = HookEngineSnapshot()
     @Published var hookTestResults: [String: HookRunRecord] = [:]
     @Published var testingHookIds: Set<String> = []
+    @Published var briefReminderError: String?
+    @Published private(set) var briefReminderKeys = Set(MeetingReminderSync.savedLinks().keys)
+    func refreshBriefReminderKeys() {
+        briefReminderKeys = Set(MeetingReminderSync.savedLinks().keys)
+    }
     @Published var hookActionError: String? = nil
     var hooksDocument: HookStoreDocument { hooksSnapshot.document }
     var hookApprovalStates: [String: HookApprovalStatus] { hooksSnapshot.approvals }
@@ -5850,6 +5855,13 @@ private struct SettingsView: View {
                 Text(speakerMatchSensitivityNote)
             }
 
+            Toggle(isOn: binding(\.meetingBrief)) {
+                Text("Write a brief when a meeting ends")
+                Text("Adds a summary, decisions, open questions, and action items to the side panel using the on-device model. Skipped when an agent has already written panels.")
+            }
+
+            BriefReminderSettings(store: store)
+
             Toggle(isOn: enhancementBinding(\.meetingEmotionHeatmap, model: .senseVoice)) {
                 Text("Show the mood of each turn on the timeline")
                 Text("Marks upbeat, excited, heated, and reflective moments with SenseVoice, on this Mac.")
@@ -8098,5 +8110,49 @@ private struct NarrationMusicModelRow: View {
             }
             .buttonStyle(MatteButtonStyle())
         }
+    }
+}
+
+
+private struct BriefReminderSettings: View {
+    @ObservedObject var store: AppStore
+    @State private var requesting = false
+
+    private func setting(_ key: WritableKeyPath<Config, Bool>) -> Binding<Bool> {
+        Binding(get: { store.config[keyPath: key] }, set: { enabled in
+            store.briefReminderError = nil
+            guard enabled else {
+                store.updateConfig { $0[keyPath: key] = false }
+                return
+            }
+            requesting = true
+            Task { @MainActor in
+                defer { requesting = false }
+                do {
+                    try await MeetingReminderSync.requestAccess()
+                    store.updateConfig { $0[keyPath: key] = true }
+                } catch {
+                    store.briefReminderError = error.localizedDescription
+                }
+            }
+        })
+    }
+
+    var body: some View {
+        Group {
+            Toggle(isOn: setting(\.meetingAutoReminders)) {
+                Text("Automatically add my action items to Reminders")
+                Text("Only open tasks assigned to your name in new meeting briefs go to your default list. The model can misidentify owners. Your account may sync this list across devices.")
+            }
+            .disabled(!store.config.meetingBrief && !store.config.meetingAutoReminders)
+            Toggle(isOn: setting(\.meetingReminderSync)) {
+                Text("Sync completion with Apple Reminders")
+                Text("Complete or reopen a task in either app. Only reminders added by Yap are linked. Edits and deletions stay separate.")
+            }
+            if let error = store.briefReminderError {
+                Text(error).font(.caption).foregroundStyle(.red)
+            }
+        }
+        .disabled(requesting)
     }
 }

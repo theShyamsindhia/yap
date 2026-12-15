@@ -565,9 +565,9 @@ struct MeetingAgentPanelState: Codable, Equatable, Sendable {
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        schemaVersion = (try? c.decodeIfPresent(Int.self, forKey: .schemaVersion)).flatMap { $0 } ?? Self.currentSchemaVersion
-        checks = (try? c.decodeIfPresent([String: CheckOverride].self, forKey: .checks)).flatMap { $0 } ?? [:]
-        collapsedPanelIds = (try? c.decodeIfPresent([String].self, forKey: .collapsedPanelIds)).flatMap { $0 } ?? []
+        schemaVersion = try c.decodeIfPresent(Int.self, forKey: .schemaVersion) ?? Self.currentSchemaVersion
+        checks = try c.decodeIfPresent([String: CheckOverride].self, forKey: .checks) ?? [:]
+        collapsedPanelIds = try c.decodeIfPresent([String].self, forKey: .collapsedPanelIds) ?? []
     }
 
     static func itemKey(panelId: String, itemId: String) -> String { "\(panelId)/\(itemId)" }

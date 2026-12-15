@@ -6447,11 +6447,17 @@ final class SpeculationBox: @unchecked Sendable {
     /// pass is in flight. These previews are never evidence for final delivery.
     func livePartial(take: UInt64, timeline: Recorder.CaptureTimeline, screenVersion: Int) -> String? {
         lock.lock(); defer { lock.unlock() }
+        // Quiet speech can leave loudEnd unchanged. Offline speculation stops at
+        // 15s, so an old pause must not bypass the poller's quiet-speech probe.
+        // Expire both completed and pending snapshots on the capture clock.
+        let earliest = timeline.totalSeconds - 0.6
         if let cur = latestASR, cur.take == take, cur.screenVersion == screenVersion,
+           cur.coveredEnd >= earliest,
            abs(timeline.loudEndSeconds - cur.loudEnd) < 1e-6 {
             return cur.raw
         }
-        if let p = pending, p.take == take, abs(timeline.loudEndSeconds - p.loudEnd) < 1e-6 {
+        if let p = pending, p.take == take, p.coveredEnd >= earliest,
+           abs(timeline.loudEndSeconds - p.loudEnd) < 1e-6 {
             return ""
         }
         return nil

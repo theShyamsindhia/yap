@@ -190,6 +190,73 @@ struct StablePrefixConsensus: Sendable {
                     didShift: false, pauseFlush: false, replacement: replacement)
     }
 
+    /// Two successive growing decodes can agree with each other while both have
+    /// lost the old tail. Find a unique nearby phrase, even if an earlier word
+    /// shifted too. Never search the editor or use a floating single word.
+    mutating func recoverPreview(_ hypothesis: String, editable: Int) -> ConsensusUpdate? {
+        guard previousNormalized.count > consumedNormalized.count else { return nil }
+        var words = Self.tokenize(hypothesis)
+        guard let last = words.last, !emittedWords.isEmpty else { return nil }
+        if last.hasSuffix("."), last.count > 1, !last.dropLast().contains(".") {
+            words[words.count - 1].removeLast()
+        }
+        let norm = words.map(Self.normalizeToken)
+        let stable = zip(norm, previousNormalized).prefix { $0 == $1 }.count
+        let old = consumedNormalized
+        guard stable >= 3, stable > old.count, !norm.starts(with: old),
+              Self.locateContentAnchor(in: norm, consumedNormalized: old,
+                                       emittedNormalized: emittedWords.map(Self.normalizeToken),
+                                       expectedEndIndex: expectedEndIndex) == nil else { return nil }
+
+        // Re-anchor past an insertion or a rewrite upstream. A short opening
+        // draft can instead be replaced in full after exact field verification.
+        var boundary: (remove: Int, start: Int)?
+        for n in 0...min(8, max(0, old.count - 3)) where old.count - n >= 3 {
+            let end = old.count - n
+            let key = old[(end - 3)..<end]
+            let hits = (3...stable).filter { norm[($0 - 3)..<$0].elementsEqual(key) }
+            guard hits.count == 1, let pos = hits.first, abs(end - pos) <= 8,
+                  pos + n < stable,
+                  !(3...old.count).contains(where: { $0 != end && old[($0 - 3)..<$0].elementsEqual(key) })
+            else { continue }
+            boundary = (n, pos)
+            break
+        }
+        if boundary == nil, old.count <= 4, norm.first == old.first, stable >= old.count + 2 {
+            boundary = (old.count, 0)
+        }
+        guard let (remove, start) = boundary else { return nil }
+        var cursor = start
+        var replacement: WordReplacement?
+        if remove > 0 {
+            let tail = emittedWords.suffix(remove)
+            let phrase = tail.joined(separator: " ")
+            if tail.map(Self.normalizeToken).elementsEqual(old.suffix(remove)),
+               phrase.count + 1 <= min(editable, KeyUpSuffixDiff.defaultMaxSafeBackspaces),
+               !Self.isStreamingBareFiller(words[start]), !Self.isStreamingTruncatedFragment(words[start]),
+               !Self.isStreamingSingleConsonantFragment(words[start]) {
+                replacement = WordReplacement(oldWord: phrase, newWord: words[start])
+                emittedWords.removeLast(remove)
+                emittedWords.append(words[start])
+                cursor += 1
+            } else {
+                // Leave a frozen pause untouched. Only resume after a stable
+                // continuation, with the original context in the same position.
+                guard start >= 3, remove <= 2, start + remove == old.count,
+                      stable >= old.count + 3, norm.prefix(start).elementsEqual(old.prefix(start)),
+                      Set(old.suffix(remove)).isDisjoint(with: norm[old.count..<stable]) else { return nil }
+                cursor += remove
+            }
+        }
+        consumedNormalized = Array(norm.prefix(cursor))
+        expectedEndIndex = cursor
+        previousWords = words
+        previousNormalized = norm
+        pendingReplacement = nil
+        return emit(words: words, norm: norm, currAnchorEnd: cursor, confirmedCount: stable - cursor,
+                    didShift: true, pauseFlush: false, replacement: replacement)
+    }
+
     /// Reopen a short, unfrozen tail only after two decodes agree on the new words.
     /// Require an unchanged prefix and exact correspondence with the words actually emitted.
     private mutating func resumeRevisedTail(
@@ -2498,7 +2565,7 @@ final class LiveDictationTyper: @unchecked Sendable {
         // A standalone "send message" must not type its own trigger into the field.
         if !didEmitText, let config = activeConfig, config.voiceCommandsEnabled,
            VoiceCommandMatcher.isStandalonePrefix(hypothesis, rules: config.voiceCommands) { return }
-        let update: ConsensusUpdate
+        var update: ConsensusUpdate
         let previousConsensus = consensus
         if !focusProof.isOpaqueTerminal, !stateMachine.everLeftLive, !userTouched {
             update = consensus.preview(
@@ -2510,6 +2577,21 @@ final class LiveDictationTyper: @unchecked Sendable {
             update = consensus.ingestUpdate(
                 hypothesis: hypothesis, trailingSilenceSeconds: trailingSilence,
                 now: now, allowSingleWordReplace: !userTouched)
+        }
+
+        if update.appendWords.isEmpty, update.replaceLastWord == nil, !focusProof.isOpaqueTerminal,
+           !userTouched, !stateMachine.everLeftLive, typingTask == nil, pendingWordQueue.isEmpty,
+           let element = targetElement, let start = initialCaretLocation, let prefix = initialTextBeforeCaret {
+            var recovered = previousConsensus
+            if let next = recovered.recoverPreview(hypothesis, editable: alreadyTypedText.count - frozenTypedOffset),
+               let field = LiveDraftEdit.Field.read(element),
+               field.selection.location - start == alreadyTypedText.utf16.count,
+               LiveDraftEdit.alreadyFinal(alreadyTypedText, in: field, start: start, prefix: prefix),
+               verifyOriginFocusLocked(), sessionID == session, !userTouched {
+                consensus = recovered
+                update = next
+                Log.info("live typing: resumed after revised preview (added=\(next.appendWords.count))")
+            }
         }
 
         if let replacement = update.replaceLastWord, !userTouched {
@@ -2524,7 +2606,10 @@ final class LiveDictationTyper: @unchecked Sendable {
                     return
                 }
             }
-            await applySingleWordReplacement(replacement, session: session)
+            guard await applySingleWordReplacement(replacement, session: session) else {
+                if sessionID == session { consensus = previousConsensus }
+                return
+            }
             guard !Task.isCancelled, sessionID == session, stateMachine.state == .live else { return }
         }
 
@@ -3319,16 +3404,16 @@ final class LiveDictationTyper: @unchecked Sendable {
 
     /// Performs an instant single-word backspace-and-retype burst (e.g. `"US"` → `"UX"`).
     @MainActor
-    private func applySingleWordReplacement(_ replacement: WordReplacement, session: UInt64) async {
-        guard !userTouched, stateMachine.state == .live else { return }
+    private func applySingleWordReplacement(_ replacement: WordReplacement, session: UInt64) async -> Bool {
+        guard !userTouched, stateMachine.state == .live else { return false }
         // If the old word is still sitting untyped at the tail of `pendingWordQueue`, swap in-place!
         if let lastQueued = pendingWordQueue.last,
            StablePrefixConsensus.normalizeToken(lastQueued) == StablePrefixConsensus.normalizeToken(replacement.oldWord)
         {
             pendingWordQueue[pendingWordQueue.count - 1] = replacement.newWord
-            return
+            return true
         }
-        guard pendingWordQueue.isEmpty, typingTask == nil, verifyOriginFocusLocked() else { return }
+        guard pendingWordQueue.isEmpty, typingTask == nil, verifyOriginFocusLocked() else { return false }
 
         let oldWithSpace = replacement.oldWord + " "
         let hadTrailingSpace: Bool
@@ -3340,9 +3425,10 @@ final class LiveDictationTyper: @unchecked Sendable {
             hadTrailingSpace = false
             deleteCount = replacement.oldWord.count
         } else {
-            return
+            return false
         }
 
+        guard deleteCount <= alreadyTypedText.count - frozenTypedOffset else { return false }
         let replacementStr = replacement.newWord + (hadTrailingSpace ? " " : "")
         let eventSource = CGEventSource(stateID: .hidSystemState)
         let bsDelay = SyntheticUnicodeTyper.backspaceDelayNanoseconds(count: deleteCount)
@@ -3350,7 +3436,7 @@ final class LiveDictationTyper: @unchecked Sendable {
         for idx in 0..<deleteCount {
             let focusOK = (idx % 8 == 0) ? verifyOriginFocusLocked() : isOriginAppFrontmost()
             guard !Task.isCancelled, sessionID == session, stateMachine.state == .live, !userTouched, focusOK else {
-                return
+                return false
             }
             SyntheticUnicodeTyper.postBackspace(source: eventSource)
             if !alreadyTypedText.isEmpty {
@@ -3370,7 +3456,7 @@ final class LiveDictationTyper: @unchecked Sendable {
         let chunkDelay = SyntheticUnicodeTyper.interChunkDelayNanoseconds(chunkCount: chunks.count)
         for (idx, chunk) in chunks.enumerated() {
             guard !Task.isCancelled, sessionID == session, stateMachine.state == .live, !userTouched, verifyOriginFocusLocked() else {
-                return
+                return false
             }
             SyntheticUnicodeTyper.postChunk(chunk, source: eventSource)
             alreadyTypedText.append(String(utf16CodeUnits: chunk, count: chunk.count))
@@ -3378,6 +3464,7 @@ final class LiveDictationTyper: @unchecked Sendable {
                 try? await Task.sleep(nanoseconds: chunkDelay)
             }
         }
+        return true
     }
 
     /// Runs Pause Snap once per open sentence after `>= 0.45 s` silence, then freezes that sentence

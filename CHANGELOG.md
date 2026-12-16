@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.76 · Dec 16, 2026
+
+- **WhatsApp dictation** keeps live previews append-only and verifies the final edit against the composer to prevent repeated endings. When the draft can’t be verified, Yap copies the dictation for review.
+- **Formatting** cleans up more spoken false starts and approximate durations even when the optional polish pass misses its deadline.
+
 ## 0.1.75 · Dec 16, 2026
 
 - **Meeting briefs** bring a summary, decisions, open questions, tasks and scheduled events into the meeting sidebar. Yap uses the local model on longer meetings and leaves custom agent panels alone.

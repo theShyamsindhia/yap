@@ -6,12 +6,31 @@ import ApplicationServices
 struct LiveDraftEdit {
     static let prefixLength = 8
 
+    // In WhatsApp, successful key dispatch doesn't establish that the composer
+    // consumed a suffix rewrite. Only preview where we can verify the whole tail.
+    static func requiresVerifiedTail(_ bundleID: String?) -> Bool {
+        switch bundleID?.lowercased() {
+        case "net.whatsapp.whatsapp", "desktop.whatsapp": return true
+        default: return false
+        }
+    }
+
     struct Field {
         let value: String
         let selection: NSRange
 
         enum Source { case value, range }
         var source: Source = .value
+
+        var caretAtEnd: Bool {
+            selection.length == 0 && selection.location == value.utf16.count
+        }
+
+        static func canSelect(in element: AXUIElement) -> Bool {
+            var settable = DarwinBoolean(false)
+            return AXUIElementIsAttributeSettable(element, kAXSelectedTextRangeAttribute as CFString,
+                                                   &settable) == .success && settable.boolValue
+        }
 
         static func read(_ element: AXUIElement, source: Source = .value) -> Field? {
             AXUIElementSetMessagingTimeout(element, 0.06)

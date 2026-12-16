@@ -1163,6 +1163,19 @@ enum LiveTypingKeyUpDecision: Equatable, Sendable {
     case finalizeLive(allowPostActions: Bool)
     case park(bufferedWords: Int)
     case detachedSmartCopy
+
+    func forComposer(bundleID: String?, typed: String, userTouched: Bool) -> Self {
+        guard LiveDraftEdit.requiresVerifiedTail(bundleID) else { return self }
+        switch self {
+        case .finalizeLive(allowPostActions: true) where typed.isEmpty && !userTouched:
+            // A short take never emitted a preview. Use normal one-shot delivery.
+            return .fallthroughToInserter
+        case .park:
+            // A parked keystroke replay can't verify the entire draft on return.
+            return .detachedSmartCopy
+        default: return self
+        }
+    }
 }
 
 /// Pure, deterministic state machine governing `Listening → Live → Held → Draining → Detached / Parked`.
@@ -2594,7 +2607,10 @@ final class LiveDictationTyper: @unchecked Sendable {
             }
         }
 
-        if let replacement = update.replaceLastWord, !userTouched {
+        // Keep WhatsApp previews append-only. Reconcile all revisions once on
+        // release, using what we actually emitted as the ownership check.
+        let appendOnly = LiveDraftEdit.requiresVerifiedTail(targetBundleID)
+        if let replacement = update.replaceLastWord, !userTouched, !appendOnly {
             if replacement.oldWord.contains(" ") {
                 // A multi-word repair is never allowed to erase a frozen sentence or a user edit.
                 let old = replacement.oldWord + " "
@@ -2622,7 +2638,7 @@ final class LiveDictationTyper: @unchecked Sendable {
         let isPaused = trailingSilence >= PauseSnapEngine.silenceThresholdSeconds
         if !isPaused {
             didPauseSnapCurrentPause = false
-        } else if !didPauseSnapCurrentPause,
+        } else if !appendOnly, !didPauseSnapCurrentPause,
                   update.appendWords.isEmpty,
                   pendingWordQueue.isEmpty,
                   typingTask == nil,
@@ -3117,6 +3133,7 @@ final class LiveDictationTyper: @unchecked Sendable {
             + (patch.textToInsert.isEmpty ? 0 : (StablePrefixConsensus.tokenize(patch.textToInsert).isEmpty ? 1 : 0))
 
         let decision = stateMachine.handleKeyUp(remainingWords: remainingWordCount)
+            .forComposer(bundleID: targetBundleID, typed: alreadyTypedText, userTouched: userTouched)
 
         switch decision {
         case .fallthroughToInserter:
@@ -3533,10 +3550,12 @@ final class LiveDictationTyper: @unchecked Sendable {
     @MainActor
     private func reconcileDraft(_ patch: KeyUpPatch, final: String, session: UInt64) async -> DraftRepair {
         let revision = inputRevision
-        guard userTouched || patch.prefersVerifiedSelection(before: alreadyTypedText, final: final),
+        let strict = LiveDraftEdit.requiresVerifiedTail(targetBundleID)
+        let unavailable = strict ? DraftRepair.uncertain : .unavailable
+        guard strict || userTouched || patch.prefersVerifiedSelection(before: alreadyTypedText, final: final),
               !focusProof.isOpaqueTerminal, stateMachine.state == .live,
               let pid = targetPID, pid != getpid(), let element = targetElement,
-              let start = initialCaretLocation, let prefix = initialTextBeforeCaret else { return .unavailable }
+              let start = initialCaretLocation, let prefix = initialTextBeforeCaret else { return unavailable }
 
         // A proven return can finish an exact edit. handleKeyUp still suppresses all post-actions
         // after any departure, including a temporary focus change in the same editor.
@@ -3556,6 +3575,7 @@ final class LiveDictationTyper: @unchecked Sendable {
         for source in [LiveDraftEdit.Field.Source.value, .range] {
             guard let field = LiveDraftEdit.Field.read(element, source: source) else { continue }
             observed = field
+            if strict && !field.caretAtEnd { return failed("caret before composer end") }
             if LiveDraftEdit.alreadyFinal(final, in: field, start: start, prefix: prefix) {
                 guard stillActive() else { return failed("focus") }
                 Log.info("live typing: final text already present (\(source))")
@@ -3568,7 +3588,7 @@ final class LiveDictationTyper: @unchecked Sendable {
             }
         }
         guard let edit = candidate else {
-            guard let observed else { return .unavailable }
+            guard let observed else { return unavailable }
             if observed.selection.length != 0 { return failed("selection") }
             let delta = observed.selection.location - start - alreadyTypedText.utf16.count
             return failed(delta == 0 ? "content or prefix" : "caret delta=\(delta)")
@@ -3576,9 +3596,7 @@ final class LiveDictationTyper: @unchecked Sendable {
         func readBack() -> LiveDraftEdit.Field? {
             LiveDraftEdit.Field.read(element, source: edit.original.source)
         }
-        var settable = DarwinBoolean(false)
-        guard AXUIElementIsAttributeSettable(element, kAXSelectedTextRangeAttribute as CFString,
-                                             &settable) == .success, settable.boolValue else { return .unavailable }
+        guard LiveDraftEdit.Field.canSelect(in: element) else { return unavailable }
         guard stillActive(), LiveDraftEdit.Field.select(edit.range, in: element) else { return failed("select") }
         func verified() -> Bool {
             stillActive() && readBack().map(edit.selected) == true

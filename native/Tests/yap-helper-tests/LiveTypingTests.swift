@@ -2000,3 +2000,47 @@ extension LiveTypingTests {
         XCTAssertTrue(resumed)
     }
 }
+
+extension LiveTypingTests {
+    func testWhatsAppNeedsAProvenTailEvenForSmallChanges() throws {
+        XCTAssertTrue(LiveDraftEdit.requiresVerifiedTail("net.whatsapp.WhatsApp"))
+        XCTAssertTrue(LiveDraftEdit.requiresVerifiedTail("desktop.WhatsApp"))
+        XCTAssertFalse(LiveDraftEdit.requiresVerifiedTail("net.whatsapp.WhatsApp.other"))
+        XCTAssertFalse(LiveDraftEdit.requiresVerifiedTail(nil))
+        let prefix = "📎 Draft "
+        let typed = "Please check the printer "
+        func field(_ text: String, extra: String = "") -> LiveDraftEdit.Field {
+            .init(value: prefix + text + extra, selection: NSRange(location: (prefix + text).utf16.count, length: 0))
+        }
+        let draft = field(typed)
+        XCTAssertTrue(draft.caretAtEnd)
+        XCTAssertFalse(field(typed, extra: "unexpected tail").caretAtEnd)
+        XCTAssertFalse(LiveDraftEdit.Field(value: typed, selection: NSRange(location: 0, length: 1)).caretAtEnd)
+        let start = prefix.utf16.count
+        XCTAssertTrue(LiveDraftEdit.alreadyFinal(typed, in: draft, start: start, prefix: " Draft "))
+        for final in ["Please check the printer.", typed + "again."] {
+            let edit = try XCTUnwrap(LiveDraftEdit(field: draft, start: start, prefix: " Draft ", typed: typed, final: final))
+            XCTAssertEqual(edit.range, NSRange(location: start, length: typed.utf16.count))
+            XCTAssertTrue(edit.landed(field(final)))
+            let tail = String(final.suffix(16))
+            XCTAssertFalse(edit.landed(field(final + tail)))
+            XCTAssertFalse(edit.landed(field(final, extra: tail)))
+            XCTAssertNil(LiveDraftEdit(field: field(typed + tail), start: start, prefix: " Draft ", typed: typed, final: final))
+        }
+    }
+
+    func testWhatsAppNeverReplaysParkedKeysOrResendsSubmittedDraft() {
+        let app = "net.whatsapp.WhatsApp"
+        let live = LiveTypingKeyUpDecision.finalizeLive(allowPostActions: true)
+        let parked = LiveTypingKeyUpDecision.park(bufferedWords: 2)
+        XCTAssertEqual(live.forComposer(bundleID: app, typed: "", userTouched: false), .fallthroughToInserter)
+        XCTAssertEqual(live.forComposer(bundleID: app, typed: "draft", userTouched: false), live)
+        XCTAssertEqual(live.forComposer(bundleID: app, typed: "", userTouched: true), live)
+        XCTAssertEqual(parked.forComposer(bundleID: app, typed: "draft", userTouched: false), .detachedSmartCopy)
+        XCTAssertEqual(parked.forComposer(bundleID: "com.apple.TextEdit", typed: "draft", userTouched: false), parked)
+        let sent = LiveTypingKeyUpDecision.detachedSmartCopy
+        XCTAssertEqual(sent.forComposer(bundleID: app, typed: "", userTouched: false), sent)
+        let returned = LiveTypingKeyUpDecision.finalizeLive(allowPostActions: false)
+        XCTAssertEqual(returned.forComposer(bundleID: app, typed: "", userTouched: false), returned)
+    }
+}

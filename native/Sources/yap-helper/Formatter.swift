@@ -433,6 +433,16 @@ enum Formatter {
     private static let degreeRestart = regex(
         #"\b((?:it|this|that|they|we|you|i)\s+(?:works?|runs?|performs?|functions?|behaves?|responds?|loads?))\s+(?:pretty|really|very|quite)\s+\1(?=\s+(?:\w+ly|well|fine|great|better|worse|fast|slow)\b)"#)
 
+    // An abandoned infinitive followed by a restart with the same subject.
+    // Retain the adverb and require the second attempt to continue with a gerund.
+    private static let startedRestart = regex(
+        #"\b(it|he|she|they|we|you|i|this|that)[ \t]+started[ \t]+(?:just[ \t]+)?(randomly|suddenly|unexpectedly|automatically)[ \t]+start[ \t]+\1[ \t]+just[ \t]+started(?=[ \t]+[a-z]+ing\b)"#)
+
+    // Only expand adjacent counts in an approximate duration. Leave lists, dates,
+    // decimals, reversed counts and corrections alone.
+    private static let approximateDuration = regex(
+        #"\b(for|until|after)[ \t]+(?:a[ \t]+)?solid[ \t]+([a-z]+),[ \t]+([a-z]+)(?=[ \t]+(?:seconds|minutes|hours|days|weeks|months|years)\b)"#)
+
     /// Keeps the second attempt when the speaker starts a phrase twice:
     /// "you should you should still store it" → "you should still store it",
     /// "enable it for the enable it for the workspace" → "enable it for the workspace",
@@ -442,6 +452,18 @@ enum Formatter {
     /// clause-separating commas/parentheses, which indicate parallel clauses or lists).
     private static func restarts(_ input: String) -> String {
         var text = degreeRestart.stringByReplacingMatches(in: input, range: input.fullRange, withTemplate: "$1")
+        text = startedRestart.stringByReplacingMatches(in: text, range: text.fullRange, withTemplate: "$1 just $2 started")
+        for match in approximateDuration.matches(in: text, range: text.fullRange).reversed() {
+            guard let span = Range(match.range, in: text),
+                  let first = Range(match.range(at: 2), in: text),
+                  let second = Range(match.range(at: 3), in: text),
+                  let count = digitWords[text[first].lowercased()], count >= 1,
+                  (digitWords[text[second].lowercased()] ?? teenWords[text[second].lowercased()]) == count + 1
+            else { continue }
+            let phrase = approximateDuration.replacementString(for: match, in: text, offset: 0,
+                                                               template: "$1 a solid $2 or $3")
+            text.replaceSubrange(span, with: phrase)
+        }
         var changed = true
         // Collapsing one restart can bring the halves of another together.
         var passes = 0

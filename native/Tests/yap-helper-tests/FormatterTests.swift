@@ -838,3 +838,29 @@ extension FormatterTests {
         assertFormats("It works pretty well. It works perfectly here.", "It works pretty well. It works perfectly here.")
     }
 }
+
+extension FormatterTests {
+    func testInterruptedStartAndApproximateDurationWithoutPolish() {
+        let input = "We waited for like solid two, three minutes. It started just randomly start it just started spinning."
+        let expected = "We waited for a solid two or three minutes. It just randomly started spinning."
+        assertFormats(input, expected)
+        assertFormats(expected, expected)
+        XCTAssertEqual(Dictation.text(from: input, format: true, useFDT: false, screen: nil), expected)
+        XCTAssertEqual(Dictation.text(from: input, format: false, useFDT: false, screen: nil), input)
+        assertFormats("They started suddenly start they just started moving after a solid four, five hours.",
+                      "They just suddenly started moving after a solid four or five hours.")
+    }
+
+    func testRestartRequiresAdjacentMatchingSubjectAndContinuation() {
+        for input in [
+            "It started randomly. Start it just started blinking.",
+            "It started randomly start they just started blinking.",
+            "It started randomly start it just started again.",
+            "It started randomly start it just stopped blinking.",
+            "We waited for a solid five, three minutes.",
+            "We waited for a solid two, five minutes.",
+            "Try two, three minutes each.",
+            "We asked for solid two, three and four.",
+        ] { assertFormats(input, input) }
+    }
+}

@@ -490,7 +490,13 @@ enum Inserter {
     }
 
     static func liveTypingFocusProof(for snapshot: FocusSnapshot?, config: Config) -> LiveTypingFocusProof {
-        LiveTypingFocusProof.evaluate(liveTypingFocusSignals(for: snapshot, config: config))
+        let proof = LiveTypingFocusProof.evaluate(liveTypingFocusSignals(for: snapshot, config: config))
+        guard proof.isProven, LiveDraftEdit.requiresVerifiedTail(snapshot?.bundleID) else { return proof }
+        guard let element = snapshot?.element, LiveDraftEdit.Field.read(element)?.caretAtEnd == true,
+              LiveDraftEdit.Field.canSelect(in: element) else {
+            return .unproven(reason: "unverifiable_composer")
+        }
+        return proof
     }
 
     /// Text immediately before the caret in the currently focused element plus the selection

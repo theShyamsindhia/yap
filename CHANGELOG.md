@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.77 · Dec 18, 2026
+
+- **Live search (Beta)** now focuses on short spoken English questions and ranks relevant sentences and evidence more cleanly. Turn on **Also suggest related topics** in Settings → Ambient to include phrases from ordinary conversation.
+- **Live search for meeting questions** is a separate opt-in in Settings → Meetings. Pick **On device** for local results or **Web on click** to open a browser search when you click it. Meeting questions never trigger automatic web requests.
+- **Caramel-2 narration (Beta)** adds an opt-in local voice in **Settings → Models → Individual Models → Read Aloud Voice** on Apple silicon Macs running macOS 15 or later (separate download). Enable **Automatic tone and pauses** for Read Aloud, Narrate screen, and `yap speak --tts-engine caramel`. Phonon remains the default.
+
 ## 0.1.76 · Dec 16, 2026
 
 - **WhatsApp dictation** keeps live previews append-only and verifies the final edit against the composer to prevent repeated endings. When the draft can’t be verified, Yap copies the dictation for review.

@@ -17,7 +17,7 @@ struct AmbientSearchSettings: View {
             store.updateConfig { $0.ambientLiveSearch = enabled }
         })) {
             Text("Live search · Beta")
-            Text("Shows a quiet, expandable chip for English speech. Searches your Mac’s dictionaries and a small offline reference.")
+            Text("Shows an expandable answer chip for short English questions. Uses local references and your answer settings.")
         }
         .disabled(!installed && !store.config.ambientLiveSearch)
         if !installed || store.ambientSearchStatus.hasPrefix("Model unavailable") {
@@ -41,6 +41,12 @@ struct AmbientSearchSettings: View {
             }
         }
         if store.config.ambientLiveSearch && installed {
+            Toggle(isOn: Binding(get: { store.config.ambientSearchTopics }, set: { enabled in
+                store.updateConfig { $0.ambientSearchTopics = enabled }
+            })) {
+                Text("Also suggest related topics")
+                Text("Show matches for phrases even without a question. Only direct questions qualify for automatic web answers.")
+            }
             Toggle(isOn: Binding(get: { !store.config.ambientSearchOwnerID.isEmpty }, set: { enabled in
                 store.updateConfig { $0.ambientSearchOwnerID = enabled ? (owner ?? "") : "" }
             })) {

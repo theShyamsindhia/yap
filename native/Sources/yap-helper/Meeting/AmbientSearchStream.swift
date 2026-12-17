@@ -19,6 +19,12 @@ enum AmbientSearchModel {
         try await model.loadModels(to: directory.deletingLastPathComponent().deletingLastPathComponent())
     }
 
+    // Give the streaming encoder a quiet leading frame even when the first
+    // approved block starts mid-onset. Never read or reuse pre-gate audio.
+    static func prime(_ model: StreamingEouAsrManager) async {
+        await model.injectSilence(Double(TwoStageSpeechGate.chunkSamples) / 16_000)
+    }
+
     static func partial(_ pcm: [Float], model: StreamingEouAsrManager) async throws -> String {
         guard let format = AVAudioFormat(standardFormatWithSampleRate: 16_000, channels: 1),
               let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(pcm.count)),
@@ -54,6 +60,7 @@ final class AmbientSearchStream {
     private let model = StreamingEouAsrManager(chunkSize: .ms160)
     private let owner: LylaSpeaker?
     private let webEngine: AmbientWebEngine?
+    private let includeTopics: Bool
     private let localAnswers: Bool
     private let webAnswers: Bool
     private let allowed: () -> Bool
@@ -75,9 +82,10 @@ final class AmbientSearchStream {
     private var now: Double { ProcessInfo.processInfo.systemUptime }
 
     init(ownerID: String, localAnswers: Bool = false, webEngine: AmbientWebEngine? = nil,
-         webAnswers: Bool = false, allowed: @escaping () -> Bool, savedIDs: @escaping () -> [String],
+         webAnswers: Bool = false, includeTopics: Bool = false, allowed: @escaping () -> Bool, savedIDs: @escaping () -> [String],
          status: @escaping (String) -> Void, open: @escaping (AmbientSearchHit.Bookmark) -> Void) {
         owner = ownerID.isEmpty ? nil : LylaSpeaker(ownerID: ownerID)
+        self.includeTopics = includeTopics
         self.webEngine = webEngine
         self.webAnswers = webAnswers && webEngine != nil
         self.localAnswers = localAnswers
@@ -212,12 +220,12 @@ final class AmbientSearchStream {
             watchdog = timer
         }
         let ids = owner == nil ? [] : savedIDs()
-        worker = Task.detached(priority: .utility) { [weak self, model, owner, webEngine, localAnswers, webAnswers] in
+        worker = Task.detached(priority: .utility) { [weak self, model, owner, webEngine, localAnswers, webAnswers, includeTopics] in
             await previous?.value
             guard !Task.isCancelled else { return }
             do {
                 try await Self.run(stream, model: model, owner: owner, ids: ids,
-                                   webEngine: webEngine, localAnswers: localAnswers, webAnswers: webAnswers) { [weak self] hit, proof, end in
+                                   webEngine: webEngine, localAnswers: localAnswers, webAnswers: webAnswers, includeTopics: includeTopics) { [weak self] hit, proof, end in
                     guard let self, ticket == self.generation, !Task.isCancelled else { return }
                     guard self.allowed(), self.now - end < 1.5 else { self.reset(); return }
                     self.proof = proof
@@ -235,7 +243,7 @@ final class AmbientSearchStream {
 
     static func run(_ stream: AsyncStream<Block>, model: StreamingEouAsrManager, owner: LylaSpeaker?, ids: [String],
                     webEngine: AmbientWebEngine? = nil, localAnswers: Bool = false, webAnswers: Bool = false,
-                    verify: (LylaSpeaker, [Float]) async -> LylaSpeakerResult = { owner, pcm in
+                    includeTopics: Bool = false, verify: (LylaSpeaker, [Float]) async -> LylaSpeakerResult = { owner, pcm in
                         await LylaSpeakerVerifier.shared.verify(owner, pcm: pcm)
                     },
                     publish: @MainActor (AmbientSearchHit?, LylaVoiceProof?, Double) -> Void) async throws {
@@ -257,8 +265,12 @@ final class AmbientSearchStream {
             try Task.checkCancellation()
             if search == nil {
                 guard owner == nil || proof?.allows(owner) == true else { throw CancellationError() }
+                // Tune onset recovery for short questions only. Longer topic
+                // streams retain their original framing and latency.
+                if !includeTopics { await AmbientSearchModel.prime(model) }
+                try Task.checkCancellation()
                 let saved = owner == nil ? [] : AmbientLiveSearch.saved(ids)
-                search = AmbientLiveSearch(passages: AmbientLiveSearch.reference + saved, webEngine: webEngine, localAnswers: localAnswers, webAnswers: webAnswers)
+                search = AmbientLiveSearch(passages: AmbientLiveSearch.reference + saved, webEngine: webEngine, localAnswers: localAnswers, webAnswers: webAnswers, includeTopics: includeTopics)
             }
             var hit: AmbientSearchHit?
             for frame in window {

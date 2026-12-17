@@ -353,6 +353,8 @@ struct Config: Codable, Equatable {
     /// Headphones-On Awareness: spot door knocks, alarms, phone rings, and someone calling your name while Ambient is on.
     var ambientRoomAlerts = true
     var ambientLiveSearch = false
+    var ambientSearchTopics = false
+    var meetingQuestionSearch: MeetingQuestionMode = .off
     var ambientSearchOwnerID = ""
     var ambientLocalAnswers = true
     var ambientWebSearch = false {
@@ -488,6 +490,8 @@ struct Config: Codable, Equatable {
         lylaAllowSend = lylaEnabled && decode(Bool.self, forKey: .lylaAllowSend, default: false)
         ambientDeferOnBatteryThermal = decode(
             Bool.self, forKey: .ambientDeferOnBatteryThermal, default: ambientDeferOnBatteryThermal)
+        ambientSearchTopics = decode(Bool.self, forKey: .ambientSearchTopics, default: false)
+        meetingQuestionSearch = decode(MeetingQuestionMode.self, forKey: .meetingQuestionSearch, default: .off)
         ambientLiveSearch = decode(Bool.self, forKey: .ambientLiveSearch, default: false)
         ambientSearchOwnerID = decode(String.self, forKey: .ambientSearchOwnerID, default: "")
         ambientLocalAnswers = decode(Bool.self, forKey: .ambientLocalAnswers, default: true)

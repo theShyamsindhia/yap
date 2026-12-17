@@ -46,7 +46,7 @@ struct AmbientSearchPrompt: Equatable, Sendable {
         let words = AmbientLiveSearch.words(text)
         guard words.joined(separator: " ") == text, (3...12).contains(words.count),
               let first = words.first, ["who", "where", "what", "why", "when", "how"].contains(first),
-              suggestion(text) == text, !text.hasPrefix("how to "), !needsWeb(text) else { return false }
+              question(text) == text, !text.hasPrefix("how to "), !needsWeb(text) else { return false }
         let privateTerms: Set<String> = ["name", "called", "meeting", "client", "salary", "doctor", "hospital",
             "medical", "diagnosis", "dose", "bank", "card", "home", "live", "office", "location", "number",
             "key", "keys", "login", "code", "api", "contact", "message", "conversation", "project", "company",
@@ -66,7 +66,7 @@ struct AmbientSearchPrompt: Equatable, Sendable {
         let count = text.split(separator: " ").count
         guard words.suffix(count).joined(separator: " ") == text,
               partial.rangeOfCharacter(from: CharacterSet(charactersIn: "@/#=+")) == nil else { return false }
-        return words.dropLast(count).allSatisfy { ["so", "okay", "anyway", "well", "um", "uh", "hey"].contains($0) }
+        return words.dropLast(count).allSatisfy { fillers.contains($0) }
     }
 
     var webURL: URL? { engine?.url(for: text) }
@@ -94,6 +94,13 @@ struct AmbientSearchPrompt: Equatable, Sendable {
         "that", "it", "this", "there", "actually", "instead", "sorry", "forget", "cancel", "scratch", "nevermind"
     ]
 
+    static func retracted(_ text: String) -> Bool {
+        let clause = " " + AmbientLiveSearch.words(text).joined(separator: " ") + " "
+        return [" never mind ", " nevermind ", " forget that ", " cancel ", " scratch that ",
+                " ignore that ", " disregard ", " stop searching ", " don t search ", " do not search "]
+            .contains { clause.contains($0) }
+    }
+
     /// Suggest only a short, recognizable question or topic from the current
     /// spoken clause. This filter reduces noise. It cannot certify privacy.
     static func suggestion(_ partial: String) -> String? {
@@ -116,5 +123,58 @@ struct AmbientSearchPrompt: Equatable, Sendable {
             return query
         }
         return nil
+    }
+}
+
+/// A question must start its own clause. Do not treat quoted or reported
+/// speech, a bare topic, or a changing auxiliary at the end as a request.
+extension AmbientSearchPrompt {
+    private static let fillers: Set<String> = ["so", "ok", "okay", "anyway", "well", "um", "uh", "hey"]
+    private static let requests = ["can you explain", "can someone explain", "can anyone explain",
+        "could you explain", "could you tell me", "can you tell me", "does anyone know", "do you know"]
+        .map { $0.split(separator: " ").map(String.init) }
+    private static let unfinished: Set<String> = ["and","or","to","the","of","an","a","for","is","are","do","does","did",
+        "was","were","can","could","would","should","in","on","by","with","that","which","about","from","than","any"]
+    private static let conversational: Set<String> = ["plan", "agenda", "responsible", "his", "her", "their", "doing", "going",
+        "wrong", "team", "office", "meeting", "client", "send", "password", "passcode", "someone", "everyone"]
+
+    // Shorten literal definitions only after checking the original utterance.
+    // Keep comparison, count, date and causal questions intact for the model.
+    static func searchTerms(_ question: String) -> String {
+        let words = question.split(separator: " ")
+        guard words.count >= 3, words[0] == "what", ["is","are"].contains(words[1]) else { return question }
+        let subject = words.dropFirst(2).drop(while: { ["a","an","the"].contains($0) })
+        guard !subject.isEmpty, subject.count <= 6 else { return question }
+        return subject.joined(separator: " ")
+    }
+
+    static func question(_ partial: String) -> String? {
+        guard partial.count <= 600, !retracted(partial),
+              let clause = partial.trimmingCharacters(in: .whitespacesAndNewlines).split(whereSeparator: { ".?!;\n".contains($0) }).last else { return nil }
+        var words = Array(AmbientLiveSearch.words(String(clause).replacingOccurrences(
+            of: #"(?i)\b(what|where|when|who|why|how)['’]s\b"#, with: "$1 is", options: .regularExpression))
+            .drop(while: { fillers.contains($0) }))
+        guard words.count <= 20 else { return nil }
+        if let request = requests.first(where: { words.starts(with: $0) }) {
+            words.removeFirst(request.count)
+            if words.first == "what", words.last == "is" {
+                words.removeLast()
+                words.insert("is", at: 1)
+            }
+        }
+        guard (3...14).contains(words.count), let first = words.first, let last = words.last,
+              !unfinished.contains(last) || words.suffix(2) == ["stand", "for"],
+              !words.contains(where: { skip.contains($0) || conversational.contains($0) || $0.count > 30 }),
+              last != "anyway", words.suffix(2) != ["the","point"] else { return nil }
+        let text = words.joined(separator: " ")
+        guard text.count <= 120 else { return nil }
+        if ["what","which","when","why","how","who","where"].contains(first) {
+            guard suggestion(text) == text || first == "which" || words.suffix(2) == ["stand", "for"] ||
+                (first == "how" && ["work", "works"].contains(last)) else { return nil }
+        } else {
+            guard ["is","are","can","does","do","did","was","were"].contains(first),
+                  words.count >= 4, AmbientLiveSearch.Query(text).terms.count >= 2 else { return nil }
+        }
+        return text
     }
 }

@@ -174,13 +174,15 @@ struct AmbientLiveSearch {
     private let webEngine: AmbientWebEngine?
     private let localAnswers: Bool
     private let webAnswers: Bool
+    private let includeTopics: Bool
     private var previous = "", cut = ""
     private var pending: Hit?
     private var since = 0.0, lastShown = -10.0, lastSupport = 0.0, changed = 0.0
     private(set) var visible: Hit?
 
     init(passages: [Passage] = reference, webEngine: AmbientWebEngine? = nil, localAnswers: Bool = false,
-         webAnswers: Bool = false, lookup: @escaping (String) -> Hit? = definition) {
+         webAnswers: Bool = false, includeTopics: Bool = false, lookup: @escaping (String) -> Hit? = definition) {
+        self.includeTopics = includeTopics
         self.webEngine = webEngine
         self.localAnswers = localAnswers
         self.webAnswers = webAnswers && webEngine != nil
@@ -218,36 +220,57 @@ struct AmbientLiveSearch {
         return nil
     }
 
+    /// One completed caption can be evaluated directly. Streaming recognition
+    /// applies the additional stability window below.
+    func candidate(_ text: String) -> Hit? {
+        if includeTopics && AmbientSearchPrompt.retracted(text) { return nil }
+        let direct = AmbientSearchPrompt.question(text)
+        let raw = Query(text)
+        let recall = raw.recall && (includeTopics || ["what", "when", "where", "who", "how", "did", "do"].contains(Self.words(text).first ?? ""))
+        guard includeTopics || direct != nil || recall else {
+            return nil
+        }
+        let query = direct.map(Query.init) ?? raw
+        var next = top(query)
+        // A related entry may not answer the question (e.g. time vs definition).
+        if let direct, let result = next, result.bookmark == nil,
+           !AmbientWebAnswer.supports(title: result.title, passage: result.detail, question: direct) {
+            next = nil
+        }
+        if !includeTopics && direct == nil && next?.bookmark == nil { next = nil }
+        if (webEngine != nil || localAnswers), !raw.recall, next?.bookmark == nil {
+            let question = direct ?? (includeTopics ? AmbientSearchPrompt.suggestion(text) : nil)
+            // A matched bookmark cannot reach either the model or the web.
+            // Keep the offline entry available while web evidence is fetched.
+            if webAnswers, let question = direct, AmbientSearchPrompt.canSend(question, from: text) {
+                if next == nil { next = Hit(title: question, detail: "", source: "Web search") }
+                next?.prompt = AmbientSearchPrompt(text: question, engine: webEngine,
+                                                   askModel: localAnswers, automatic: true)
+            } else if let title = next?.title, webEngine != nil {
+                next?.prompt = AmbientSearchPrompt(text: question ?? title, engine: webEngine, askModel: false)
+            } else if next == nil, let question {
+                let askModel = localAnswers && !AmbientSearchPrompt.needsWeb(question)
+                if askModel || webEngine != nil {
+                    next = Hit(title: question, detail: "", source: askModel ? "On-device question" : "Web suggestion",
+                               prompt: AmbientSearchPrompt(text: question, engine: webEngine, askModel: askModel))
+                }
+            }
+        }
+        return next
+    }
+
     /// One cumulative partial per audio block. Repeated hypotheses confirm a match
     /// but cannot keep it alive indefinitely. Times use the capture clock.
     mutating func feed(_ text: String, at now: Double) -> Hit? {
         if previous != text {
             previous = text
             changed = now
-            let query = Query(text)
-            if cut != query.cut {
-                cut = query.cut
+            let next = candidate(text)
+            let currentCut = Query(text).cut
+            if cut != currentCut || (next == nil && !includeTopics) {
+                cut = currentCut
                 visible = nil
                 pending = nil
-            }
-            var next = top(query)
-            if (webEngine != nil || localAnswers), !query.recall, next?.bookmark == nil {
-                let question = AmbientSearchPrompt.suggestion(text)
-                // A matched bookmark cannot reach either the model or the web.
-                // Keep the offline entry available while web evidence is fetched.
-                if webAnswers, let question, AmbientSearchPrompt.canSend(question, from: text) {
-                    if next == nil { next = Hit(title: question, detail: "", source: "Web search") }
-                    next?.prompt = AmbientSearchPrompt(text: question, engine: webEngine,
-                                                       askModel: localAnswers, automatic: true)
-                } else if let title = next?.title, webEngine != nil {
-                    next?.prompt = AmbientSearchPrompt(text: question ?? title, engine: webEngine, askModel: false)
-                } else if next == nil, let question {
-                    let askModel = localAnswers && !AmbientSearchPrompt.needsWeb(question)
-                    if askModel || webEngine != nil {
-                        next = Hit(title: question, detail: "", source: askModel ? "On-device question" : "Web suggestion",
-                                   prompt: AmbientSearchPrompt(text: question, engine: webEngine, askModel: askModel))
-                    }
-                }
             }
             if next != pending {
                 // Invalidate a revised question immediately so the old model answer

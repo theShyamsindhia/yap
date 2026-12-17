@@ -5903,6 +5903,17 @@ private struct SettingsView: View {
 
             BriefReminderSettings(store: store)
 
+            Picker(selection: Binding(get: { store.config.meetingQuestionSearch }, set: { mode in
+                store.updateConfig { $0.meetingQuestionSearch = mode }
+            })) {
+                Text("Off").tag(MeetingQuestionMode.off)
+                Text("On device").tag(MeetingQuestionMode.local)
+                Text("Web on click").tag(MeetingQuestionMode.onClick)
+            } label: {
+                Text("Live search for meeting questions · Beta")
+                Text("Looks for English questions from any speaker in live captions. Uses your local answer settings. Web searches require a click. Excludes Nearby rooms and saved conversations.")
+            }
+
             Toggle(isOn: enhancementBinding(\.meetingEmotionHeatmap, model: .senseVoice)) {
                 Text("Show the mood of each turn on the timeline")
                 Text("Marks upbeat, excited, heated, and reflective moments with SenseVoice, on this Mac.")

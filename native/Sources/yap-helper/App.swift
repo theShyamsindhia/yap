@@ -59,6 +59,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     private let ambientController = AmbientRecordingController()
     private var lylaAssistant: LylaAssistant?
     private var ambientSearch: AmbientSearchStream?
+    private lazy var meetingSearch = MeetingQuestionSearch { [weak self] in
+        guard let self, self.config.meetingQuestionSearch != .off, !self.config.paused,
+              self.meetingController.isRecording, !self.meetingController.isPaused,
+              !self.meetingController.isInCollabRoom, !self.meetingController.isCollabMuted,
+              self.phase.isIdle, !self.speaker.isSpeaking, self.voiceSampleRecorder == nil,
+              self.ambientController.activeMutedPeers.isEmpty else { return false }
+        return AmbientSearchStream.screenAllowed(excluded: self.config.ambientExcludedApps)
+    }
     private var meetingIPCServer: MeetingIPCServer?
     private var meetingStartedExternally = false
     private var meetingHUDMinimized = false
@@ -508,6 +516,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                 MainActor.assumeIsolated {
                     self?.lylaAssistant?.reset()
                     self?.ambientSearch?.reset()
+                    self?.meetingSearch.reset()
                     self?.liveTyper.handleAppSwitch(toPID: newPID)
                 }
             }
@@ -520,6 +529,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             guard let self else { return }
             self.lylaAssistant?.reset()
             self.ambientSearch?.reset()
+            self.meetingSearch.reset()
             self.ambientController.handleSystemSleep()
             if self.meetingController.isRecording {
                 if self.meetingController.isInCollabRoom {
@@ -1284,7 +1294,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             || previous.screenContext != normalized.screenContext || previous.ambientExcludedApps != normalized.ambientExcludedApps {
             lylaAssistant?.reset()
         }
-        if previous.ambientLiveSearch != normalized.ambientLiveSearch ||
+        if previous.meetingQuestionSearch != normalized.meetingQuestionSearch ||
+            previous.ambientLocalAnswers != normalized.ambientLocalAnswers ||
+            previous.ambientWebEngine != normalized.ambientWebEngine ||
+            previous.ambientExcludedApps != normalized.ambientExcludedApps || previous.paused != normalized.paused {
+            meetingSearch.reset()
+        }
+        if previous.ambientSearchTopics != normalized.ambientSearchTopics ||
+            previous.ambientLiveSearch != normalized.ambientLiveSearch ||
             previous.ambientSearchOwnerID != normalized.ambientSearchOwnerID ||
             previous.ambientLocalAnswers != normalized.ambientLocalAnswers ||
             previous.ambientWebSearch != normalized.ambientWebSearch ||
@@ -1727,6 +1744,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         guard paused != config.paused else { return }
         config.paused = paused
         Config.persist("paused", paused)
+        meetingSearch.reset()
         state.paused = paused
         configureAmbientSearch()
         if paused {
@@ -4027,9 +4045,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
 
     // MARK: - Meeting Mode
 
+    private func refreshMeetingSearch() {
+        guard config.meetingQuestionSearch != .off else { return }
+        guard let id = meetingController.activeSessionID, meetingController.isRecording else {
+            meetingSearch.reset()
+            return
+        }
+        meetingSearch.update(session: id, time: meetingController.currentSessionSeconds,
+                             segments: meetingController.liveSegments, config: config)
+    }
+
     private func setupMeetingController() {
         meetingController.onStateChange = { [weak self] in
             guard let self else { return }
+            self.refreshMeetingSearch()
             self.refresh()
             self.updateStatusItems()
             self.restoreMeetingHUDIfNeeded()
@@ -4044,6 +4073,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         // rewriting state.json on main every second.
         meetingController.onTick = { [weak self] in
             guard let self else { return }
+            self.refreshMeetingSearch()
             if let store = self.store {
                 if store.meetingElapsedSeconds != self.meetingController.elapsedSeconds {
                     store.meetingElapsedSeconds = self.meetingController.elapsedSeconds
@@ -4148,7 +4178,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     /// `SIGSTOP`/`SIGCONT` of its finalizer worker) instead of letting it read `phase` off-main.
     private func syncAmbientDictationFlag() {
         if !phase.isIdle { lylaAssistant?.reset() }
-        if !phase.isIdle || speaker.isSpeaking { ambientSearch?.reset() }
+        if !phase.isIdle || speaker.isSpeaking {
+            ambientSearch?.reset()
+            if config.meetingQuestionSearch != .off { meetingSearch.reset() }
+        }
         ambientController.setDictationOrTTSActive(!phase.isIdle || speaker.isSpeaking)
     }
 
@@ -4197,7 +4230,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         ambientSearch = AmbientSearchStream(
             ownerID: config.ambientSearchOwnerID, localAnswers: config.ambientLocalAnswers,
             webEngine: config.ambientWebSearch ? config.ambientWebEngine : nil,
-            webAnswers: config.ambientWebSearch && config.ambientWebAnswers, allowed: { [weak self] in
+            webAnswers: config.ambientWebSearch && config.ambientWebAnswers, includeTopics: config.ambientSearchTopics, allowed: { [weak self] in
             guard let self, self.config.ambientLiveSearch, self.config.ambientEnabled, !self.config.paused,
                   self.phase.isIdle, !self.speaker.isSpeaking, self.voiceSampleRecorder == nil,
                   AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else { return false }

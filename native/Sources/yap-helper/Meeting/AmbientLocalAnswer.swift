@@ -7,6 +7,9 @@ final class AmbientLocalAnswer {
         case idle, thinking, searching, unavailable, answer(String), web(AmbientWebAnswer)
     }
 
+    // Let two more 256 ms partials retract a question before going online.
+    static let webDelayMs = 550
+
     private var task: Task<Void, Never>?
     private var lastRequest = -Double.infinity
     private(set) var state: State = .idle
@@ -29,7 +32,7 @@ final class AmbientLocalAnswer {
         state = prompt.automatic ? .searching : .thinking
         task = Task { @MainActor [weak self] in
             // Wait out changing partials and coalesce bursts of questions.
-            do { try await Task.sleep(for: .milliseconds(350)) } catch { return }
+            do { try await Task.sleep(for: .milliseconds(prompt.automatic ? Self.webDelayMs : 350)) } catch { return }
             guard let self, !Task.isCancelled, allowed() else { return }
             let now = ProcessInfo.processInfo.systemUptime
             let result: State

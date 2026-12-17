@@ -152,7 +152,9 @@ Use `--speaker ID` for another saved speaker. `--replace` preserves the current 
 
 ## Live search (Beta)
 
-In **Settings → Ambient**, enable Ambient recording, download the local Parakeet model if prompted (about 214 MB), then turn on **Live search**. While you speak, Yap looks for English phrases in your Mac’s installed dictionaries and a small built-in reference. Try saying “We were talking about a lunar eclipse and the shadow of the Earth.” Expand the chip to read the entry or dismiss it with ×. Nearby speakers can also trigger a result. There’s no wake word or spoken response.
+In **Settings → Ambient**, enable Ambient recording, download the local Parakeet model if prompted (about 214 MB), then turn on **Live search**. Yap listens for short English questions such as “What is a lunar eclipse?” and checks your Mac’s dictionaries and a small built-in reference. Turn on **Also suggest related topics** to include phrases from ordinary conversation. Expand the chip to read the entry or dismiss it with ×. Nearby speakers can also trigger a result. There’s no wake word or spoken response.
+
+In **Settings → Meetings**, **Live search for meeting questions** is a separate opt-in. It checks recent committed captions from any speaker in a recorded meeting. Pick **On device** for local results or **Web on click** to also offer a browser search. Meeting questions never trigger automatic web requests. This mode skips Nearby rooms and saved conversations.
 
 **On-device answers** is on by default within Live search. If there’s no reference match, the downloaded Gemma 4 E2B model can answer short English questions offline when selected. Try “How many moons does Mars have?” Yap asks the model to skip uncertain answers and filters requests for current information. It can still make mistakes. Other selected local models can summarize retrieved sources. Turn this switch off to skip AI generation.
 

@@ -55,7 +55,7 @@ final class AmbientLiveSearchTests: XCTestCase {
                 }
             }
         }
-        var search = AmbientLiveSearch(webEngine: .brave, lookup: { _ in nil })
+        var search = AmbientLiveSearch(webEngine: .brave, includeTopics: true, lookup: { _ in nil })
         _ = search.feed("we saw a lunar eclipse", at: 1)
         let hit = try XCTUnwrap(search.feed("we saw a lunar eclipse", at: 1.3))
         XCTAssertEqual(hit.prompt?.text, "Lunar eclipse")
@@ -166,7 +166,7 @@ final class AmbientLiveSearchTests: XCTestCase {
     }
 
     func testSpeechWithoutWakePersistsCorrectsAndExpires() {
-        var search = AmbientLiveSearch(lookup: { _ in nil })
+        var search = AmbientLiveSearch(includeTopics: true, lookup: { _ in nil })
         XCTAssertNil(search.feed("we saw a lunar", at: 0))
         XCTAssertNil(search.feed("we saw a lunar eclipse", at: 0.26))
         XCTAssertNil(search.feed("we saw a lunar eclipse", at: 0.35))
@@ -178,13 +178,13 @@ final class AmbientLiveSearchTests: XCTestCase {
     }
 
     func testUncertainMatchAndChatterAbstain() {
-        var search = AmbientLiveSearch(lookup: { _ in nil })
+        var search = AmbientLiveSearch(includeTopics: true, lookup: { _ in nil })
         for i in 0...10 {
             XCTAssertNil(search.feed("did we ever decide when to leave", at: Double(i)))
         }
         let first = AmbientSearchHit(title: "One", detail: "", source: "")
         let second = AmbientSearchHit(title: "Two", detail: "", source: "")
-        search = AmbientLiveSearch(passages: [.init("garden poster", hit: first), .init("garden poster", hit: second)])
+        search = AmbientLiveSearch(passages: [.init("garden poster", hit: first), .init("garden poster", hit: second)], includeTopics: true)
         XCTAssertNil(search.feed("garden poster", at: 1))
         XCTAssertNil(search.feed("garden poster", at: 2))
     }
@@ -192,7 +192,7 @@ final class AmbientLiveSearchTests: XCTestCase {
     func testDictionaryUsesOnlyAdjacentContentWords() {
         let q = AmbientLiveSearch.Query("I remember our project and machine learning 2026")
         XCTAssertEqual(q.phrases, ["machine learning"])
-        var search = AmbientLiveSearch(passages: [], lookup: { term in
+        var search = AmbientLiveSearch(passages: [], includeTopics: true, lookup: { term in
             .init(title: term, detail: "Offline", source: "Test")
         })
         XCTAssertNil(search.feed("machine", at: 1))
@@ -260,7 +260,7 @@ final class AmbientLiveSearchTests: XCTestCase {
         try write()
         let passages = results()
         XCTAssertEqual(passages.count, 1)
-        var search = AmbientLiveSearch(passages: passages, webEngine: .google, localAnswers: true, lookup: { _ in nil })
+        var search = AmbientLiveSearch(passages: passages, webEngine: .google, localAnswers: true, includeTopics: true, lookup: { _ in nil })
         XCTAssertNil(search.feed("remember the garden poster", at: 1))
         let hit = try XCTUnwrap(search.feed("remember the garden poster", at: 1.3))
         XCTAssertFalse((hit.title + hit.detail).contains("garden"))
@@ -317,7 +317,7 @@ final class AmbientLiveSearchTests: XCTestCase {
         }
         input.finish()
         var first: Double?
-        try await AmbientSearchStream.run(stream, model: model, owner: nil, ids: []) { hit, _, time in
+        try await AmbientSearchStream.run(stream, model: model, owner: nil, ids: [], includeTopics: true) { hit, _, time in
             if first == nil && hit?.title == "Binary search" { first = time }
         }
         XCTAssertLessThan(try XCTUnwrap(first), Double(audio.length) / 16_000 - 0.5)

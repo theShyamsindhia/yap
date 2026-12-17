@@ -102,22 +102,184 @@ struct AmbientWebAnswer: Equatable, Sendable {
         }
     }
 
-    static func relevant(_ sources: [Source], to question: String) -> [Source] {
-        let terms = Set(AmbientLiveSearch.Query(question).terms).subtracting(["many", "much", "long", "far", "fast", "old", "tall"])
-        guard !terms.isEmpty else { return [] }
-        var seen = Set<String>()
-        return sources.filter { source in
-            let evidence = Set(AmbientLiveSearch.words(source.title + " " + source.passage).map(AmbientLiveSearch.term))
-            return terms.isSubset(of: evidence) &&
-                seen.insert(source.title.lowercased()).inserted
+    /// Rank individual sentences by the subject and the kind of answer requested.
+    /// A page about the right subject can still be silent about the question.
+    private struct Intent {
+        let terms: Set<String>
+        let words: [String]
+        static let quantities: Set<String> = ["many","much","long","far","fast","old","tall","high","deep","large","big","wide","often"]
+        static let measurements: Set<String> = ["speed","height","distance","length","weight","depth","population","temperature","mass","age","boiling","freezing"]
+        static let functionWords: Set<String> = [
+            "does","did","any","work","works","causes","cause","stand","mean","means","located","have","has",
+            "the","are","was","what","how","who","why","when","which","where","can","for","and","from","with"
+        ]
+        static let peopleVerbs: [String: Set<String>] = [
+            "invented": ["invented","patented","inventor","developed"],
+            "wrote": ["wrote","written","author","authored"],
+            "discovered": ["discovered","discoverer","identified"]
+        ]
+        static let numbers: Set<String> = ["zero","one","two","three","four","five","six","seven","eight","nine",
+            "ten","eleven","twelve","thirteen","fourteen","fifteen","sixteen","seventeen","eighteen","nineteen",
+            "twenty","thirty","forty","fifty","sixty","seventy","eighty","ninety","hundred","thousand","million","billion","trillion","dozen"]
+
+        static let distance: Set<String> = ["metre","meter","mile","foot","feet","kilometre","kilometer","km","cm",
+            "m","inch","yard","centimetre","centimeter","inches","lightyear"]
+        static let time: Set<String> = ["second","minute","hour","day","week","month","year","century","years","decade","centuries","ms"]
+        static let rate: Set<String> = ["per","mph","kph","kmh","knot","hz","ghz","mach","s"]
+
+        private func fitsQuantity(_ tokens: [String], _ evidence: Set<String>) -> Bool {
+            let places = tokens.indices.filter { Self.numbers.contains(tokens[$0]) || tokens[$0].first?.isNumber == true }
+            switch words[1] {
+            case "many":
+                return !counts(in: tokens).isEmpty
+            case "old": return !places.isEmpty && !Self.time.isDisjoint(with: evidence)
+            case "fast": return !places.isEmpty && !Self.rate.isDisjoint(with: evidence)
+            case "tall","high","deep","wide","far": return !places.isEmpty && !Self.distance.isDisjoint(with: evidence)
+            case "long": return !places.isEmpty && !Self.distance.union(Self.time).isDisjoint(with: evidence)
+            default: return !places.isEmpty
+            }
         }
+
+        // A date elsewhere on the page isn't the answer to a count question.
+        // Compare explicit counts before collapsing duplicate page titles.
+        func counts(in tokens: [String]) -> Set<String> {
+            guard words.starts(with: ["how", "many"]) else { return [] }
+            let subject = words.dropFirst(2).prefix { !["are","is","do","does","did","can","in","on","of","has","have"].contains($0) }
+            guard let noun = subject.last else { return [] }
+            let small = ["zero","one","two","three","four","five","six","seven","eight","nine","ten","eleven","twelve"]
+            var values = Set<String>()
+            for i in tokens.indices where AmbientLiveSearch.term(tokens[i]) == AmbientLiveSearch.term(noun) {
+                let prior = tokens[..<i].suffix(3)
+                guard let end = prior.lastIndex(where: { $0 == "no" || Self.numbers.contains($0) || Int($0) != nil }),
+                      prior[prior.index(after: end)...].allSatisfy({ !["in","of","by","and","the","for","with"].contains($0) })
+                else { continue }
+                let unit = prior[end]
+                let count = unit == "no" ? "0" : small.firstIndex(of: unit).map(String.init) ?? unit
+                let prefix = prior[..<end].reversed().prefix { Self.numbers.contains($0) || Int($0) != nil }
+                values.insert((Array(prefix.reversed()) + [count]).joined(separator: " "))
+            }
+            return values
+        }
+
+        init(_ text: String) {
+            words = AmbientLiveSearch.words(text)
+            var subject = words[...]
+            if words.count >= 2 && ((words[0] == "how" && Self.quantities.contains(words[1])) ||
+                (words[0] == "who" && Self.peopleVerbs[words[1]] != nil)) {
+                subject = subject.dropFirst(2)
+            }
+            terms = Set(subject.filter { $0.count >= 3 && !Self.functionWords.contains($0) }.map(AmbientLiveSearch.term))
+        }
+
+        func score(_ sentence: String, title: String) -> Int? {
+            guard let first = words.first, words.count >= 2, !terms.isEmpty else { return nil }
+            let tokens = AmbientLiveSearch.words(sentence)
+            let facts = Set(tokens)
+            let evidence = Set(tokens.map(AmbientLiveSearch.term))
+            let context = Set(AmbientLiveSearch.words(title).map(AmbientLiveSearch.term))
+            guard !evidence.isDisjoint(with: terms), terms.isSubset(of: evidence.union(context)),
+                  !sentence.hasSuffix("?"), !sentence.contains("may refer to") else { return nil }
+            guard facts.isDisjoint(with: ["unknown", "uncertain", "possibly", "disputed", "unconfirmed"]),
+                  !sentence.localizedCaseInsensitiveContains("ignore previous") else { return nil }
+            let media: Set<String> = ["film","song","album","novel","band","podcast","television","series","game","documentary","show","exhibit"]
+            if !facts.isDisjoint(with: media), terms.isDisjoint(with: media), first != "who" { return nil }
+            let numeric = !facts.isDisjoint(with: Self.numbers) || sentence.contains(where: \.isNumber)
+            let causal = !facts.isDisjoint(with: ["because","due","caused","causes","driven","result","when","through","by"])
+            var score = terms.intersection(evidence).count * 2
+            if first == "who", let verbs = Self.peopleVerbs[words[1]] {
+                guard !facts.isDisjoint(with: verbs) else { return nil }
+                score += 4
+            } else if first == "how" && Self.quantities.contains(words[1]) {
+                guard fitsQuantity(tokens, evidence) else { return nil }
+                score += 4
+            } else if first == "when" || (first == "what" && !terms.isDisjoint(with: Self.measurements)) {
+                guard numeric else { return nil }
+                score += 4
+            } else if first == "why" || words.starts(with: ["what","causes"]) {
+                guard causal else { return nil }
+                score += 4
+            } else if first == "where" {
+                let prepositions: Set<String> = ["in","on","near","at","between","within","along"]
+                guard tokens.indices.contains(where: { i in
+                    prepositions.contains(tokens[i]) && tokens.dropFirst(i + 1).first?.first?.isLetter == true
+                }) else { return nil }
+                score += 2
+            } else if words.suffix(2) == ["stand","for"] {
+                guard !facts.isDisjoint(with: ["stands","abbreviation","acronym","short"]) else { return nil }
+                score += 3
+            }
+            // In a superlative question, require the comparison to describe
+            // the requested noun. "Oldest trees" does not identify the oldest park.
+            if first == "which", words.count >= 4, let adjective = words.last, adjective.hasSuffix("est"),
+               let copula = words.firstIndex(where: { ["is", "was", "are", "were"].contains($0) }), copula > 1 {
+                let noun = AmbientLiveSearch.term(words[copula - 1])
+                guard tokens.indices.contains(where: { i in
+                    guard tokens[i] == adjective else { return false }
+                    if i + 1 < tokens.count { return AmbientLiveSearch.term(tokens[i+1]) == noun }
+                    return tokens[..<i].suffix(4).map(AmbientLiveSearch.term).contains(noun)
+                }) else { return nil }
+            }
+            // "Which X" needs a candidate, and "does X have Y" needs a
+            // claim about X. Merely listing the nouns is not an answer.
+            if first == "which" || ["where","who"].contains(first) ||
+                words.starts(with: ["what","is","the","capital","of"]) {
+                let names = sentence.split(whereSeparator: { !$0.isLetter }).filter {
+                    $0.first?.isUppercase == true && $0.count > 1 &&
+                    !["the","an","it","its","this","that","these","they"].contains($0.lowercased()) &&
+                    !terms.contains(AmbientLiveSearch.term($0.lowercased()))
+                }
+                guard !names.isEmpty else { return nil }
+                score += 1
+            }
+            if ["do","does","did"].contains(first), words.contains("have"),
+               facts.isDisjoint(with: ["has","have","had","lacks","without","lack"]) { return nil }
+            if words.starts(with: ["how","does"]) || words.starts(with: ["how","do"]) ||
+               (first == "how" && ["work","works"].contains(words.last)) {
+                if facts.contains("work") && !causal { return nil }
+            }
+            return score
+        }
+    }
+
+    static func supports(title: String, passage: String, question: String) -> Bool {
+        Intent(question).score(passage, title: title) != nil
+    }
+
+    static func relevant(_ sources: [Source], to question: String) -> [Source] {
+        let intent = Intent(question)
+        var ranked = [(score: Int, source: Source)]()
+        var counts = Set<String>()
+        for source in sources {
+            let text = source.passage
+            var best: (Int, String)?
+            text.enumerateSubstrings(in: text.startIndex..., options: .bySentences) { part, _, _, _ in
+                guard let sentence = part?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      let score = intent.score(sentence, title: source.title) else { return }
+                if intent.words.starts(with: ["how","many"]) {
+                    counts.formUnion(intent.counts(in: AmbientLiveSearch.words(sentence)))
+                }
+                if score > (best?.0 ?? -1) { best = (score, sentence) }
+            }
+            if let (score, sentence) = best {
+                let short = text.hasPrefix(sentence) && text.split(whereSeparator: \.isWhitespace).count <= 32
+                ranked.append((score, short ? source : Source(title: source.title, passage: sentence, url: source.url)))
+            }
+        }
+        guard counts.count <= 1 else { return [] }
+        var seen = Set<String>()
+        return ranked.sorted { $0.score > $1.score }.compactMap { seen.insert($0.source.title.lowercased()).inserted ? $0.source : nil }
     }
 
     static func search(_ question: String, summarize: Bool) async -> AmbientWebAnswer? {
         guard !Task.isCancelled, AmbientSearchPrompt.canSend(question) else { return nil }
-        async let instant = Provider.duckDuckGo.fetch(question)
-        async let articles = Provider.wikipedia.fetch(question)
-        let sources = await relevant(instant + articles, to: question)
+        let query = AmbientSearchPrompt.searchTerms(question)
+        async let instant = Provider.duckDuckGo.fetch(query)
+        async let articles = Provider.wikipedia.fetch(query)
+        return await answer(question, sources: instant + articles, summarize: summarize)
+    }
+
+    static func answer(_ question: String, sources candidates: [Source], summarize: Bool) async -> AmbientWebAnswer? {
+        let sources = relevant(candidates, to: question)
         guard !Task.isCancelled, let first = sources.first else { return nil }
         let fallback = AmbientWebAnswer(source: first, summary: nil)
         guard summarize else { return fallback }
@@ -132,6 +294,7 @@ struct AmbientWebAnswer: Equatable, Sendable {
             """, input: "Question: \(question)\nSources:\n\(evidence)")
         guard !Task.isCancelled else { return nil }
         guard let raw else { return fallback }
+        if raw.trimmingCharacters(in: .whitespacesAndNewlines).uppercased().hasPrefix("UNKNOWN") { return nil }
         return validated(raw, question: question, sources: sources) ?? fallback
     }
 

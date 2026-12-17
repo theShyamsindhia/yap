@@ -295,6 +295,9 @@ final class Speaker: @unchecked Sendable {
     private var phononReady = false
     private var warmedPhononVoice: String?
 
+    /// Resolved on the main thread at the time LYLA is authorized to speak.
+    var privateNarrationVoice: () -> SpeakOptions? = { nil }
+
     /// Begins reading `text` aloud. Stops any currently playing speech first.
     /// `voice` selects a non-default engine (Kokoro-ANE, NeuTTS-2E, Supertonic-3, Chatterbox Nano/Multilingual)
     /// or a specific Phonon voice (e.g. `en_us_Everly`, `characters_Morwenna of the Deep`).
@@ -307,7 +310,7 @@ final class Speaker: @unchecked Sendable {
             return
         }
 
-        if let voice, voice.engine != .phonon {
+        if let voice, voice.engine != .phonon && voice.engine != .caramel {
             speakExpressive(trimmed, mode: mode, voice: voice)
             return
         }
@@ -319,7 +322,7 @@ final class Speaker: @unchecked Sendable {
             return
         }
 
-        let phononVoice = voice?.resolvedSpeaker ?? TTSEngineID.phonon.defaultSpeaker ?? "en_us_Everly"
+        let phononVoice = voice?.engine == .phonon ? voice?.resolvedSpeaker ?? "en_us_Everly" : "en_us_Everly"
 
         lock.lock()
         _lastSpokenText = privateReading ? nil : trimmed
@@ -333,13 +336,29 @@ final class Speaker: @unchecked Sendable {
 
         activeTask = Task.detached(priority: .userInitiated) { [weak self] in
             guard let self else { return }
-            let preferLyla = mode == .verbatim && ProcessInfo.processInfo.environment["YAP_LYLA_VOICE"] == "1"
-            if preferLyla, let lyla = LylaVoice() {
-                let result = await lyla.play(trimmed, rate: { self.playbackRate }) { samples, first in
+            let caramel = voice?.engine == .caramel
+            let preferLyla = !caramel && mode == .verbatim && ProcessInfo.processInfo.environment["YAP_LYLA_VOICE"] == "1"
+            let worker = caramel ? try? CaramelNarration.worker() : (preferLyla ? LylaVoice() : nil)
+            if let worker {
+                let requests: [String]
+                if let voice, caramel {
+                    // LYLA already formatted the screen or authorized a literal saved message.
+                    var text = trimmed
+                    if !privateReading {
+                        let spoken = await self.textForVoice(trimmed, mode: mode, voice: voice, generation: myGen)
+                        text = SpeechFormatter.cleanScreen(spoken)
+                    }
+                    guard self.isCurrent(myGen), !Task.isCancelled else { return }
+                    requests = (try? CaramelNarration.requests(text, voice: voice)) ?? []
+                } else {
+                    requests = [trimmed]
+                }
+                let result = await worker.play(requests: requests, rate: { self.playbackRate }) { samples, first in
                     guard self.isCurrent(myGen) else { throw CancellationError() }
                     if first {
                         try self.prepareAudioEngine(sampleRate: 48000)
                         self.markFirstAudioStarted(generation: myGen)
+                        if caramel && !privateReading { self.maybeStartNarrationMusic(for: trimmed, generation: myGen) }
                     }
                     self.schedulePCM(samples, generation: myGen)
                 }
@@ -353,14 +372,19 @@ final class Speaker: @unchecked Sendable {
                     DispatchQueue.main.async {
                         guard self.isCurrent(myGen) else { return }
                         self.stop()
-                        self.onStatusMessage?("exclamationmark.triangle", "LYLA playback interrupted", nil)
+                        self.onStatusMessage?("exclamationmark.triangle", caramel ? "Caramel narration interrupted" : "LYLA playback interrupted", nil)
                     }
                     return
                 case .fallback:
-                    Log.info("speak: local LYLA unavailable, using installed Phonon")
+                    Log.info("speak: local voice unavailable, trying Phonon")
                 }
             }
             guard self.isCurrent(myGen), !Task.isCancelled else { return }
+            if caramel {
+                DispatchQueue.main.async {
+                    if self.isCurrent(myGen) { self.onStatusMessage?("waveform", "Caramel unavailable. Trying Phonon.", nil) }
+                }
+            }
             await self.runSpeakPipeline(text: trimmed, mode: mode, voiceName: phononVoice,
                                         generation: myGen, privateReading: privateReading,
                                         offlineOnly: privateReading || preferLyla)
@@ -723,6 +747,37 @@ final class Speaker: @unchecked Sendable {
         }
     }
 
+    private func textForVoice(_ text: String, mode: Mode, voice: SpeakOptions, generation myGen: UInt64) async -> String {
+        // Reword dense English markdown/code for speech in `.smart` mode, matching Phonon Read Aloud.
+        // For expressive engines (`Chatterbox Nano` / `NeuTTS-2E`), also allow tasteful inline tags.
+        let isEnglish = voice.language == nil || voice.language?.lowercased().hasPrefix("en") == true
+        let expressiveStyle: SpeechRewriter.ExpressiveStyle = {
+            if voice.engine.supportsInlineParalinguistics { return .paralinguisticTags }
+            if voice.engine.supportsEmotion && voice.emotion == nil { return .sentenceEmotions }
+            return .none
+        }()
+        var spokenText = text
+        let wantsRewrite = mode == .smart && isEnglish
+            && (!SpeechFormatter.shouldFastPath(text) || expressiveStyle != .none)
+        if wantsRewrite, await rewriter.ensureReady(maxWaitSeconds: 2.5) {
+            guard isCurrent(myGen) else { return text }
+            var rewritten = ""
+            do {
+                for try await piece in await rewriter.streamRewrite(text, expressiveStyle: expressiveStyle) {
+                    guard isCurrent(myGen) else { return text }
+                    rewritten += piece
+                }
+                let trimmedRewritten = rewritten.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmedRewritten.isEmpty {
+                    spokenText = trimmedRewritten
+                }
+            } catch {
+                Log.info("speak (\(voice.engine.rawValue)): LFM2.5 rewrite failed (\(error.localizedDescription)); using raw text")
+            }
+        }
+        return spokenText
+    }
+
     /// Non-default engines synthesize sentence-sized pieces and schedule each one as soon as it is
     /// ready, at the engine's own sample rate (24 kHz NeuTTS / Chatterbox, 44.1 kHz Supertonic-3).
     private func runExpressivePipeline(text: String, mode: Mode, voice: SpeakOptions, generation myGen: UInt64) async {
@@ -737,33 +792,7 @@ final class Speaker: @unchecked Sendable {
             try await tts.prepare(voice)
             guard isCurrent(myGen) else { return }
 
-            // Reword dense English markdown/code for speech in `.smart` mode, matching Phonon Read Aloud.
-            // For expressive engines (`Chatterbox Nano` / `NeuTTS-2E`), also allow tasteful inline tags.
-            let isEnglish = voice.language == nil || voice.language?.lowercased().hasPrefix("en") == true
-            let expressiveStyle: SpeechRewriter.ExpressiveStyle = {
-                if voice.engine.supportsInlineParalinguistics { return .paralinguisticTags }
-                if voice.engine.supportsEmotion && voice.emotion == nil { return .sentenceEmotions }
-                return .none
-            }()
-            var spokenText = text
-            let wantsRewrite = mode == .smart && isEnglish
-                && (!SpeechFormatter.shouldFastPath(text) || expressiveStyle != .none)
-            if wantsRewrite, await rewriter.ensureReady(maxWaitSeconds: 2.5) {
-                guard isCurrent(myGen) else { return }
-                var rewritten = ""
-                do {
-                    for try await piece in await rewriter.streamRewrite(text, expressiveStyle: expressiveStyle) {
-                        guard isCurrent(myGen) else { return }
-                        rewritten += piece
-                    }
-                    let trimmedRewritten = rewritten.trimmingCharacters(in: .whitespacesAndNewlines)
-                    if !trimmedRewritten.isEmpty {
-                        spokenText = trimmedRewritten
-                    }
-                } catch {
-                    Log.info("speak (\(voice.engine.rawValue)): LFM2.5 rewrite failed (\(error.localizedDescription)); using raw text")
-                }
-            }
+            let spokenText = await textForVoice(text, mode: mode, voice: voice, generation: myGen)
             guard isCurrent(myGen) else { return }
 
             try prepareAudioEngine(sampleRate: Double(voice.engine.sampleRate))
@@ -1619,6 +1648,9 @@ extension Speaker: LylaPlayback {
         lock.withLock { _isSpeaking ? generation : nil }
     }
 
-    func readPrivately(_ text: String) { speak(text, mode: .verbatim, privateReading: true) }
+    func readPrivately(_ text: String) {
+        let voice = privateNarrationVoice()
+        speak(text, mode: .verbatim, voice: voice?.engine == .caramel ? voice : nil, privateReading: true)
+    }
     func stopReading() { stop() }
 }

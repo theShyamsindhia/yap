@@ -424,6 +424,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             }
             self.saveMeetingNotes(id: activeId, notes: notes)
         }
+        speaker.privateNarrationVoice = { [weak self] in
+            guard let self, self.config.ttsEngine == TTSEngineID.caramel.rawValue else { return nil }
+            return SpeakOptions.fromConfig(self.config)
+        }
         speaker.onStateChange = { [weak self] speaking in
             guard let self else { return }
             self.syncTTSSpan()
@@ -637,7 +641,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         store.onApplyConfig = { [weak self] next in self?.applyConfig(next) }
         store.onTestTTSVoice = { [weak self] in
             guard let self else { return }
-            let sample = "Hey, Yap is running completely locally on your Mac. Everything sounds clear and natural."
+            let sample = self.config.ttsEngine == TTSEngineID.caramel.rawValue
+                ? "Your meeting starts in five minutes. Want me to read the notes?"
+                : "Hey, Yap is running completely locally on your Mac. Everything sounds clear and natural."
             let voice = SpeakOptions.fromConfig(self.config)
             self.speaker.speak(sample, mode: .verbatim, voice: voice)
         }
@@ -3710,7 +3716,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             }
             speak.toolTip =
                 hasText
-                ? "Reword for speech (LFM2.5) and read aloud with Phonon 31M"
+                ? "Read aloud with the selected voice"
                 : "Select or copy some text first, then press to read it aloud"
             menu.addItem(speak)
 
@@ -3719,7 +3725,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                     readingSelection ? "Read Selection (Verbatim)" : "Read Clipboard (Verbatim)",
                     symbol: "text.quote",
                     action: #selector(readClipboardVerbatim))
-                verbatim.toolTip = "Read cleaned text verbatim with Phonon 31M (~10 ms)"
+                verbatim.toolTip = "Read cleaned text verbatim with the selected voice"
                 menu.addItem(verbatim)
             }
         }

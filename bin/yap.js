@@ -67,6 +67,7 @@ const DEFAULTS = {
   hooksEnabled: true,
   allowedAgentURLSchemes: [],
   ttsEngine: 'phonon',
+  caramelAutomaticDelivery: true,
   ttsEmotion: '',
   ttsSpeaker: '',
   ttsLanguage: '',
@@ -79,7 +80,7 @@ const CHOICES = {
   meetingASRModel: ['fluid-speech-pro', 'parakeet-v2', 'parakeet-v3', 'parakeet-ultra', 'nemotron-lite', 'mlx-qwen3-asr'],
   meetingDiarizer: ['nemotron3-rolling', 'nemotron3-offline', 'pyannote-vbx', 'sortformer-offline', 'lseend'],
   meetingSpeakerEmbedder: ['auto', 'campplus', 'wespeaker'],
-  ttsEngine: ['phonon', 'neutts', 'supertonic3', 'chatterbox'],
+  ttsEngine: ['phonon', 'caramel', 'neutts', 'supertonic3', 'chatterbox'],
   ttsEmotion: ['', 'neutral', 'happy', 'sad', 'angry', 'surprised', 'fearful', 'disgusted'],
 }
 
@@ -601,10 +602,12 @@ function transcribe(args) {
 const SPEAK_VALUE_FLAGS = new Set(['--tts-engine', '--engine', '--emotion', '--speaker', '--voice', '--lang', '--language', '--output', '-o'])
 const SPEAK_USAGE = `Usage: yap speak [text] [options]      (reads stdin when no text is given)
 
-  --tts-engine <id>   phonon (default, ~10 ms first audio) | neutts | supertonic3 | chatterbox
+  --tts-engine <id>   phonon (default, ~10 ms first audio) | caramel | neutts | supertonic3 | chatterbox
+  --no-auto-delivery  caramel: neutral delivery without automatic tone or pause cues
   --emotion <e>       NeuTTS-2E: neutral | happy | sad | angry | surprised | fearful | disgusted
                       (picks neutts automatically when no engine is given)
-  --speaker <name>    neutts: emily | paul | sophie | steven   supertonic3: f1-f5 | m1-m5
+  --speaker <name>    caramel: female | male (install in Read Aloud Voice first)
+                      neutts: emily | paul | sophie | steven   supertonic3: f1-f5 | m1-m5
   --lang <code>       supertonic3 (31 languages) or chatterbox (18 languages), e.g. de, fr, ja
   --output <file.wav> Also save the audio as a WAV file
   --no-play           Do not play it (use with --output)

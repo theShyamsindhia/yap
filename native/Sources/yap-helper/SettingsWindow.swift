@@ -5555,6 +5555,7 @@ private struct SettingsView: View {
         SearchEntry(id: "models-storage", sectionID: "storage", title: "Model storage & tiers", keywords: "storage tier disk space free reclaim trim delete core essentials smart expressive full studio pack model manager", category: .models),
         SearchEntry(id: "models-localllm", sectionID: "localllm", title: "Local language model", keywords: "llm mlx gemma qwen lfm language model rewrite polish ram memory download local ai", category: .models),
         SearchEntry(id: "models-imggen", sectionID: "imggen", title: "Local album art & Speak-an-Image (FLUX.2-Klein-4B)", keywords: "image album art cover flux klein 4b mlx 512 visual speak-an-image color tinting download apache", category: .models),
+        SearchEntry(id: "models-tts", sectionID: "tts", title: "Read Aloud Voice", keywords: "lyla narration caramel voice automatic tone pauses phonon tts", category: .models),
         SearchEntry(id: "models-speed", sectionID: "model", title: "Speed & Accuracy models", keywords: "model instant fast light accurate fluid speech pro mini parakeet streaming download latency wer", category: .models),
         SearchEntry(id: "dictation-deliver", sectionID: "text", title: "Deliver text & auto-copy", keywords: "paste clipboard auto copy no text field focused restore trailing space", category: .dictation),
         SearchEntry(id: "dictation-live-typing", sectionID: "text", title: "Type as you speak & liquid ink shimmer", keywords: "live typing type as you speak stream real time realtime shimmer liquid ink animation caret glow cursor", category: .dictation),
@@ -5634,6 +5635,7 @@ private struct SettingsView: View {
                                 if ids.contains("model") { modelSection.id("model") }
                                 if ids.contains("localllm") { LocalLLMModelSection(store: store).id("localllm") }
                                 if ids.contains("imggen") { LocalImageModelSection(store: store).id("imggen") }
+                                if ids.contains("tts") { readAloudVoiceSection.id("tts") }
                                 if ids.contains("text") { textSection.id("text") }
                                 if ids.contains("voicecommands") { voiceCommandsSection.id("voicecommands") }
                                 if ids.contains("autosend") { autoSendSection.id("autosend") }
@@ -6398,6 +6400,14 @@ private struct SettingsView: View {
                 Text(activeEngine.summary)
             }
 
+            if activeEngine == .caramel {
+                CaramelVoiceRow()
+                Toggle(isOn: binding(\.caramelAutomaticDelivery)) {
+                    Text("Automatic tone and pauses")
+                    Text("Keeps a brisk, conversational pace with brief pauses at changes of thought. Also applies to LYLA narration.")
+                }
+            }
+
             if activeEngine.supportsEmotion {
                 Picker(selection: Binding(
                     get: { store.config.ttsEmotion?.lowercased() ?? "neutral" },
@@ -6485,7 +6495,9 @@ private struct SettingsView: View {
         } header: {
             Text("Read Aloud Voice")
         } footer: {
-            footnote("Used by your Read Aloud shortcut and `yap speak`. Dense markdown and code are automatically reworded for natural speech on-device.")
+            footnote(activeEngine == .caramel
+                ? "Used for Read Aloud, Narrate screen and saved voice messages. Review important names and numbers. Use `yap speak --tts-engine caramel` from the command line."
+                : "Used by your Read Aloud shortcut. Dense markdown and code are automatically reworded for natural speech on-device.")
         }
     }
 

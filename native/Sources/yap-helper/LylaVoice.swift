@@ -1,10 +1,18 @@
 import Foundation
 
-/// Local development only. No shell expansion, implicit executable discovery or model downloads.
+/// Local framed audio worker. Only the development bridge uses environment overrides.
 struct LylaVoice: Equatable {
     let python: String
     let bridge: String
     let anchors: String
+    private let networkDenied: Bool
+
+    init(caramelPython: String, bridge: String, directory: String) {
+        self.python = caramelPython
+        self.bridge = bridge
+        self.anchors = directory
+        self.networkDenied = true
+    }
 
     init?(environment: [String: String] = ProcessInfo.processInfo.environment) {
         guard environment["YAP_LYLA_VOICE"] == "1",
@@ -19,6 +27,7 @@ struct LylaVoice: Equatable {
         self.python = python
         self.bridge = bridge
         self.anchors = anchors
+        self.networkDenied = false
     }
 
     enum Failure: Error { case invalidStream, unavailable, slowStartup }
@@ -70,6 +79,15 @@ struct LylaVoice: Equatable {
     func play(_ text: String, rate: () -> Float,
               clock: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
               schedule: ([Float], Bool) throws -> Void) async -> Playback {
+        await play(requests: [text], rate: rate, clock: clock, schedule: schedule)
+    }
+
+    /// Keep a single playback boundary across phrases. A later failure must never
+    /// replay an earlier phrase through the fallback voice.
+    func play(requests: [String], rate: () -> Float,
+              clock: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
+              schedule: ([Float], Bool) throws -> Void) async -> Playback {
+        guard !requests.isEmpty else { return .fallback }
         var startup = Startup()
         var started = false
         func send(_ pcm: [Float]) throws {
@@ -78,8 +96,10 @@ struct LylaVoice: Equatable {
             started = true
         }
         do {
-            try await synthesize(text) { samples in
-                if let ready = try startup.push(samples, at: clock(), rate: rate()) { try send(ready) }
+            for request in requests {
+                try await synthesize(request) { samples in
+                    if let ready = try startup.push(samples, at: clock(), rate: rate()) { try send(ready) }
+                }
             }
             if let tail = startup.finish() { try send(tail) }
             return .complete
@@ -100,8 +120,14 @@ struct LylaVoice: Equatable {
 
         init(_ voice: LylaVoice) throws {
             self.voice = voice
-            process.executableURL = URL(fileURLWithPath: voice.python)
-            process.arguments = ["-I", "-B", voice.bridge, voice.anchors]
+            let arguments = ["-I", "-B", voice.bridge, voice.anchors]
+            if voice.networkDenied {
+                process.executableURL = URL(fileURLWithPath: "/usr/bin/sandbox-exec")
+                process.arguments = ["-p", "(version 1)(allow default)(deny network*)", voice.python] + arguments
+            } else {
+                process.executableURL = URL(fileURLWithPath: voice.python)
+                process.arguments = arguments
+            }
             process.standardInput = input
             process.standardOutput = output
             process.standardError = FileHandle.nullDevice

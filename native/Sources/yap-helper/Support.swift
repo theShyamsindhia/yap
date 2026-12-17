@@ -316,8 +316,9 @@ struct Config: Codable, Equatable {
     var narrationMusic = false
     /// Perceived background music loudness relative to voice: "subtle" (-15.0 dB, default), "balanced" (-11.0 dB), or "present" (-7.5 dB).
     var narrationMusicLevel: String = NarrationMusicLevel.default.rawValue
-    /// Read-aloud TTS engine: "phonon" (default, ~10 ms first audio), "neutts", "supertonic3", or "chatterbox".
+    /// Stored TTSEngineID for Read Aloud. Caramel also applies to private LYLA narration.
     var ttsEngine = TTSEngineID.default.rawValue
+    var caramelAutomaticDelivery = true
     /// NeuTTS-2E emotion ("neutral", "happy", "sad", "angry", "surprised", "fearful", "disgusted").
     var ttsEmotion: String?
     /// Engine speaker/voice (NeuTTS: emily/paul/sophie/steven; Supertonic-3: f1–f5, m1–m5).
@@ -473,6 +474,7 @@ struct Config: Codable, Equatable {
             configValue: decode(String.self, forKey: .narrationMusicLevel, default: narrationMusicLevel)
         ).rawValue
         ttsEngine = decode(String.self, forKey: .ttsEngine, default: ttsEngine)
+        caramelAutomaticDelivery = decode(Bool.self, forKey: .caramelAutomaticDelivery, default: true)
         ttsEmotion = decode(String?.self, forKey: .ttsEmotion, default: nil)
         ttsSpeaker = decode(String?.self, forKey: .ttsSpeaker, default: nil)
         ttsLanguage = decode(String?.self, forKey: .ttsLanguage, default: nil)

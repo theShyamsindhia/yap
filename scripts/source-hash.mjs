@@ -10,6 +10,8 @@ const inputs = [
   'package.json',
   'CHANGELOG.md',
   'scripts/build-native.mjs',
+  'scripts/caramel-voice.py',
+  'scripts/install-caramel.sh',
   'native/Package.swift',
   'native/Package.resolved',
   'native/Sources',

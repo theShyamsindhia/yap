@@ -10,6 +10,7 @@ import Foundation
 enum TTSEngineID: String, CaseIterable, Codable, Sendable {
     /// Gradium Phonon 31M through PocketTTS. ~10 ms to first audio. The default.
     case phonon
+    case caramel
     /// Kokoro-82M on Apple Neural Engine with native speaking-speed control (1×–2×).
     case kokoro
     /// NeuTTS-2E: English with seven emotions and four speakers. macOS 15+.
@@ -25,6 +26,7 @@ enum TTSEngineID: String, CaseIterable, Codable, Sendable {
 
     var displayName: String {
         switch self {
+        case .caramel: return "Caramel-2 (Beta)"
         case .phonon: return "Phonon 31M"
         case .kokoro: return "Kokoro-ANE (Native Speed)"
         case .neutts: return "NeuTTS-2E (Emotional)"
@@ -36,6 +38,7 @@ enum TTSEngineID: String, CaseIterable, Codable, Sendable {
 
     var summary: String {
         switch self {
+        case .caramel: return "Two English voices with automatic tone and pauses. Apple silicon, macOS 15+."
         case .phonon: return "Default. English (Everly & 36+ voices), streams first audio in ~10 ms"
         case .kokoro: return "Natural English on ANE with live model-spoken speed scaling (1×–2×)"
         case .neutts: return "Expressive English: 7 emotions (auto-tagged per sentence), 4 speakers (macOS 15+)"
@@ -48,6 +51,7 @@ enum TTSEngineID: String, CaseIterable, Codable, Sendable {
     /// Output sample rate of the engine's PCM.
     var sampleRate: Int {
         switch self {
+        case .caramel: return 48_000
         case .phonon, .kokoro, .neutts, .chatterboxNano, .chatterbox: return 24_000
         case .supertonic3: return Supertonic3Constants.sampleRate
         }
@@ -135,6 +139,7 @@ enum TTSEngineID: String, CaseIterable, Codable, Sendable {
     /// Built-in speakers accepted by `--speaker` / Settings picker.
     var speakers: [String] {
         switch self {
+        case .caramel: return ["female", "male"]
         case .phonon: return Self.phononSelectableVoices.map(\.id)
         case .kokoro: return Self.kokoroSelectableVoices.map(\.id)
         case .chatterbox, .chatterboxNano: return []
@@ -170,6 +175,7 @@ enum TTSEngineID: String, CaseIterable, Codable, Sendable {
 
     var defaultSpeaker: String? {
         switch self {
+        case .caramel: return "female"
         case .phonon: return "en_us_Everly"
         case .kokoro: return KokoroAneConstants.defaultVoice
         case .neutts: return NeuTtsConstants.defaultSpeaker
@@ -181,7 +187,7 @@ enum TTSEngineID: String, CaseIterable, Codable, Sendable {
     /// ISO 639-1 codes accepted by `--lang`.
     var languages: [String] {
         switch self {
-        case .phonon, .kokoro, .neutts, .chatterboxNano: return ["en"]
+        case .phonon, .kokoro, .neutts, .chatterboxNano, .caramel: return ["en"]
         case .supertonic3: return Supertonic3Constants.availableLanguages
         case .chatterbox: return ChatterboxConstants.supportedLanguages.sorted()
         }
@@ -201,6 +207,7 @@ enum SpeakError: LocalizedError, Equatable {
     case invalidSpeed(String)
     case requiresMacOS15(TTSEngineID)
     case emptyText
+    case caramelUnavailable
 
     var errorDescription: String? {
         switch self {
@@ -229,6 +236,8 @@ enum SpeakError: LocalizedError, Equatable {
         case .requiresMacOS15(let engine):
             let alternative = engine == .supertonic3 ? "" : " Supertonic-3 (--tts-engine supertonic3) runs on macOS 14."
             return "\(engine.displayName) needs macOS 15 or later.\(alternative)"
+        case .caramelUnavailable:
+            return "Caramel-2 unavailable. Check its installation in Settings → Models → Read Aloud Voice."
         case .emptyText:
             return "nothing to speak. Pass text as an argument or pipe it on stdin"
         }
@@ -238,6 +247,7 @@ enum SpeakError: LocalizedError, Equatable {
 /// What `yap speak` (and the read-aloud hotkey) should say, and with which voice.
 struct SpeakOptions: Equatable, Sendable {
     var engine: TTSEngineID = .default
+    var automaticDelivery = true
     var emotion: String?
     var speaker: String?
     var language: String?
@@ -283,6 +293,8 @@ struct SpeakOptions: Equatable, Sendable {
                 options.speed = min(max(parsed, 0.5), 2.0)
             case "--output", "-o":
                 options.output = try next(arg)
+            case "--no-auto-delivery":
+                options.automaticDelivery = false
             case "--no-play":
                 options.play = false
             default:
@@ -307,7 +319,8 @@ struct SpeakOptions: Equatable, Sendable {
             return SpeakOptions(engine: .phonon, speaker: spk)
         }
         let options = SpeakOptions(
-            engine: engine, emotion: config.ttsEmotion, speaker: config.ttsSpeaker, language: config.ttsLanguage)
+            engine: engine, automaticDelivery: engine != .caramel || config.caramelAutomaticDelivery,
+            emotion: config.ttsEmotion, speaker: config.ttsSpeaker, language: config.ttsLanguage)
         do {
             return try options.validated()
         } catch {
@@ -349,7 +362,7 @@ struct SpeakOptions: Equatable, Sendable {
                     throw SpeakError.unknownSpeaker(raw, engine, available: engine.speakers)
                 }
                 out.speaker = lowered
-            case .neutts, .supertonic3:
+            case .neutts, .supertonic3, .caramel:
                 let lowered = raw.lowercased()
                 guard engine.speakers.contains(lowered) else {
                     throw SpeakError.unknownSpeaker(raw, engine, available: engine.speakers)
@@ -504,6 +517,8 @@ actor ExpressiveTTS {
     func prepare(_ options: SpeakOptions) async throws {
         try options.checkAvailability()
         switch options.engine {
+        case .caramel:
+            _ = try CaramelNarration.worker()
         case .phonon:
             guard #available(macOS 15.0, *) else { throw SpeakError.requiresMacOS15(.phonon) }
             let manager = try await phononManager()
@@ -590,6 +605,22 @@ actor ExpressiveTTS {
         speedProvider: (@Sendable () -> Float)? = nil,
         onChunk: (@Sendable (SynthesizedAudio) -> Bool)? = nil
     ) async throws -> SynthesizedAudio {
+        if options.engine == .caramel {
+            try options.checkAvailability()
+            var audio = SynthesizedAudio(samples: [], sampleRate: options.engine.sampleRate)
+            let requests = try CaramelNarration.requests(SpeechFormatter.cleanScreen(text), voice: options)
+            let worker = try CaramelNarration.worker()
+            // File-only exports have no real-time playback deadline.
+            let result = await worker.play(requests: requests, rate: { options.play ? 1 : 0 }) { pcm, _ in
+                audio.samples.append(contentsOf: pcm)
+                if onChunk?(SynthesizedAudio(samples: pcm, sampleRate: audio.sampleRate)) == false {
+                    throw CancellationError()
+                }
+            }
+            if result == .cancelled { throw CancellationError() }
+            guard result == .complete else { throw SpeakError.caramelUnavailable }
+            return audio
+        }
         let pieces = Self.chunks(
             for: text,
             engine: options.engine,
@@ -610,6 +641,9 @@ actor ExpressiveTTS {
 
     private func synthesizePiece(_ text: String, options: SpeakOptions, liveSpeed: Float) async throws -> SynthesizedAudio {
         switch options.engine {
+        case .caramel:
+            // Streaming is handled before splitting the text into legacy TTS chunks.
+            throw SpeakError.caramelUnavailable
         case .phonon:
             guard #available(macOS 15.0, *) else { throw SpeakError.requiresMacOS15(.phonon) }
             let samples = try await phononManager().synthesizeSamples(text: text, voice: options.resolvedSpeaker)

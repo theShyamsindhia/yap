@@ -151,6 +151,9 @@ mkdirSync(path.join(contents, 'Resources'), { recursive: true })
 // Regenerate with `swift scripts/make-icon.swift`.
 cpSync(path.join(root, 'CHANGELOG.md'), path.join(contents, 'Resources', 'CHANGELOG.md'))
 cpSync(path.join(native, 'Resources', 'AppIcon.icns'), path.join(contents, 'Resources', 'AppIcon.icns'))
+for (const name of ['caramel-voice.py', 'install-caramel.sh']) {
+  cpSync(path.join(root, 'scripts', name), path.join(contents, 'Resources', name))
+}
 const multilingualWorker = path.join(root, 'scripts', 'meeting-multilingual-asr.py')
 if (existsSync(multilingualWorker)) {
   cpSync(multilingualWorker, path.join(contents, 'Resources', 'meeting-multilingual-asr.py'))

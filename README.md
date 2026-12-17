@@ -119,8 +119,16 @@ Words you always want recognised, whatever is on screen: `yap config set vocabul
 Enable Ambient recording and “Listen for voice commands” in Settings → Ambient. Allow microphone and Accessibility access. The assistant uses the existing Ambient microphone and local dictation model. Ambient can retain what you say, including commands and drafts. Other people and recordings can trigger it. Use it in private and keep sending off in shared spaces.
 
 - Focus an empty editable field and say “Hey Lyla, dictate I’ll arrive in ten minutes.”
-- Say “Hey Lyla, what’s going on?” to hear the latest accessible reply or visible text in the focused window. Say “Hey Lyla, stop” to interrupt. This requires macOS 15+, “Use what’s on screen” in Dictation, and the local Phonon voice. Some apps expose only part of a conversation.
+- Say “Hey Lyla, what’s going on?” to hear the latest accessible reply or visible text in the focused window. Say “Hey Lyla, stop” to interrupt. This requires macOS 15+, “Use what’s on screen” in Dictation, and an installed local voice (Phonon or Caramel-2). Some apps expose only part of a conversation.
 - If you separately enable voice-confirmed sending, check the recipient and draft. Say “Hey Lyla, send message” within 30 seconds, then “Hey Lyla, confirm send” within 8 seconds of the prompt. “Hey Lyla, cancel” leaves the draft in place. Only apps with an identifiable Send button beside the same field are supported.
+
+### Caramel-2 narration (Beta)
+
+On Apple silicon with macOS 15 or later, open **Settings → Models → Individual Models → Read Aloud Voice**. Choose **Caramel-2 (Beta)** and click **Download**. Setup requires [uv](https://docs.astral.sh/uv/getting-started/installation/) and around 4 GB of free space for a separate Python environment and 2.4 GB of model files. Pick an English voice and click **Test voice**.
+
+**Automatic tone and pauses** uses a brisk, conversational delivery and adds short pauses at changes of thought. Switch it off for neutral delivery. The choice applies to Read Aloud, Narrate screen and saved voice messages. Caramel runs locally and can take a few seconds to start. If it cannot start, Yap tries Phonon. Private LYLA commands can use only installed voices. Playback stops on a mid-sentence failure so you don't hear the same passage twice.
+
+To save a sample without playing it, run `yap speak "Your meeting starts in five minutes. Want me to read the notes?" --tts-engine caramel --speaker female --output sample.wav --no-play`. Use `--speaker male` for the other voice or `--no-auto-delivery` for neutral speech.
 
 ### Custom commands
 

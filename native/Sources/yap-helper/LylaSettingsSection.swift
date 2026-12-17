@@ -33,7 +33,10 @@ struct LylaSettingsSection: View {
             }
             if store.config.lylaEnabled {
                 if #available(macOS 15, *) {
-                    LylaReadingRow(screenContext: store.config.screenContext)
+                    LylaReadingRow(screenContext: store.config.screenContext,
+                                   caramel: store.config.ttsEngine == TTSEngineID.caramel.rawValue) {
+                        store.focusSettingsAnchor = "tts"
+                    }
                     if !store.config.screenContext {
                         Text("To read the focused window, enable “Use what’s on screen” in Dictation.")
                             .foregroundStyle(.secondary)
@@ -60,15 +63,20 @@ struct LylaSettingsSection: View {
 @available(macOS 15, *)
 private struct LylaReadingRow: View {
     let screenContext: Bool
+    let caramel: Bool
+    let chooseVoice: () -> Void
+    @ObservedObject private var installer = CaramelInstaller.shared
+    private var usesCaramel: Bool { caramel && installer.ready }
     @State private var downloading = false
     @State private var ready: Bool?
     @State private var failed = false
 
     var body: some View {
         LabeledContent {
+            Button("Choose voice…", action: chooseVoice)
             if downloading {
                 ProgressView().controlSize(.small)
-            } else if ready == false {
+            } else if !usesCaramel && ready == false {
                 Button(failed ? "Retry download" : "Download voice (193 MB)") {
                     downloading = true
                     Task {
@@ -82,9 +90,11 @@ private struct LylaReadingRow: View {
                 }
             }
         } label: {
-            Text("Read aloud")
-            if ready == false {
-                Text("Install the local Phonon voice for narration commands.")
+            Text(usesCaramel ? "Read aloud with Caramel-2" : "Read aloud with Phonon")
+            if caramel && !usesCaramel {
+                Text("Finish installing Caramel-2 in Read Aloud Voice. LYLA can use an installed Phonon voice in the meantime.")
+            } else if ready == false && !usesCaramel {
+                Text("Install Phonon or choose Caramel-2 for narration commands.")
             } else {
                 Text(screenContext
                      ? "Use a custom phrase or say “Hey Lyla, what’s going on?” to hear the focused window. Say “Hey Lyla, stop” to interrupt."

@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.78 · Dec 18, 2026
+
+- **LYLA Computer Control (Beta)** adds opt-in voice computer control, off by default under **Settings → LYLA assistant · Beta**. It pairs a local-first `<5 ms` T0 voice router (scrolling, editing and browser chords, window tiling, chained commands, repeat, app launch, Shortcuts, and `raycast://`) with push-based `AXLiveCache` UI and menu targeting that rejects ambiguous or stale targets.
+- **Deterministic safety controls** run in `SafetyGate` outside any LLM: hard-blocking `AXSecureTextField`, password managers, Yap self-clicks, locked sessions, and disallowed URL schemes; requiring 10 s single-use confirmation tickets for sensitive actions, risky chords, and destructive shell patterns; supporting `Esc Esc` and `"stop"` emergency stops; and offering six modes (`Assist`, `Review`, `Background`, `Drive`, `Guide`, and `Dry Run`). Includes MIT attribution in `NOTICE` for patterns adapted from Glide.
+- **FluidAudio `0.18.7`** upgrades from `0.18.4` with decode-time custom vocabulary biasing, tail-speech fixes, and tensor reuse.
+- **Beta notes:** Requires Accessibility permission and Ambient listening. Tiers T0–T2 are active today, with T3/T4 screen-escalation modules staged for follow-up wiring.
+
 ## 0.1.77 · Dec 18, 2026
 
 - **Live search (Beta)** now focuses on short spoken English questions and ranks relevant sentences and evidence more cleanly. Turn on **Also suggest related topics** in Settings → Ambient to include phrases from ordinary conversation.

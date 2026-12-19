@@ -78,10 +78,6 @@ struct QuickDictateView: View {
                         .textSelection(.enabled)
                 }
                 .frame(maxHeight: 260)
-
-                Text("Saved to Yap history")
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
             }
 
         case .nothingHeard:
@@ -137,10 +133,9 @@ struct QuickDictateView: View {
                         Text("Sending to \(sync.state.macName ?? "your Mac")…")
                     }
                 } else if let subtitle = feedback.subtitle {
-                    Text(subtitle)
+                    Text("\(subtitle) · Saved to Yap history")
                 } else {
-                    // Keeps the layout still when the Mac's answer arrives.
-                    Text(" ")
+                    Text("Saved to Yap history")
                 }
             }
             .font(.footnote)
@@ -177,37 +172,28 @@ struct QuickDictateView: View {
         case .formatting:
             EmptyView()
 
-        case .copied(let text):
+        case .copied:
+            // The text is already on the clipboard: Done, or go again.
             VStack(spacing: 12) {
-                HStack(spacing: 12) {
-                    Button {
-                        model.copyToClipboard(text)
-                        YapHaptics.success()
-                    } label: {
-                        Label("Copy Again", systemImage: "doc.on.doc")
-                    }
-                    .buttonStyle(YapSecondaryButtonStyle())
-
-                    Button {
-                        model.beginQuickDictate()
-                    } label: {
-                        Label("Dictate Again", systemImage: "mic")
-                    }
-                    .buttonStyle(YapSecondaryButtonStyle())
-                    .accessibilityIdentifier("quick_dictate_again")
-                }
                 doneButton
+                Button {
+                    model.beginQuickDictate()
+                } label: {
+                    Label("Dictate Again", systemImage: "mic")
+                }
+                .buttonStyle(YapSecondaryButtonStyle())
+                .accessibilityIdentifier("quick_dictate_again")
             }
 
         case .nothingHeard, .failed:
             VStack(spacing: 12) {
+                doneButton
                 Button {
                     model.beginQuickDictate()
                 } label: {
                     Label("Try Again", systemImage: "mic")
                 }
                 .buttonStyle(YapSecondaryButtonStyle())
-                doneButton
             }
         }
     }

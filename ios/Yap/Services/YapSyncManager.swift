@@ -41,15 +41,21 @@ final class YapSyncManager: ObservableObject {
     private var pendingAutoSync: Task<Void, Never>?
     private var isSyncing = false
     private var syncAgainWhenDone = false
+    private let diagnosticLog: YapDiagnosticLog
+
+    /// A backlog of log lines is sent in at most this many extra requests after a sync.
+    private static let maxLogBacklogUploads = 4
 
     init(
         store: YapSharedStore,
         client: YapPeerSyncClient = YapPeerSyncClient(),
-        tokens: YapSyncTokenStoring = YapKeychainTokenStore()
+        tokens: YapSyncTokenStoring = YapKeychainTokenStore(),
+        diagnosticLog: YapDiagnosticLog = .shared
     ) {
         self.store = store
         self.client = client
         self.tokens = tokens
+        self.diagnosticLog = diagnosticLog
         var loaded = store.loadSyncState()
         // A pairing without its Keychain token (restored backup, new phone) cannot sync.
         if loaded.isPaired, tokens.loadToken() == nil {
@@ -141,8 +147,10 @@ final class YapSyncManager: ObservableObject {
             deviceId: state.deviceId
         )
         guard tokens.saveToken(response.token) else {
+            yapLog(.sync, "pair.keychain_failed")
             throw YapPeerSyncError.server(status: 0, message: "Couldn't save the pairing in the Keychain.")
         }
+        yapLog(.sync, "pair.ok", ["via": endpoint.kind.rawValue, "tailscale": response.tailscaleHost != nil])
 
         var next = store.loadSyncState()
         // Keep the address that was actually used to pair: a Bonjour name survives the Mac
@@ -188,6 +196,7 @@ final class YapSyncManager: ObservableObject {
     }
 
     func unpair() {
+        yapLog(.sync, "unpair")
         pendingAutoSync?.cancel()
         tokens.deleteToken()
         var next = store.loadSyncState()
@@ -216,6 +225,7 @@ final class YapSyncManager: ObservableObject {
         let candidates = state.endpointCandidates(extra: YapSyncEndpoint.parse(extraHost()))
         guard !candidates.isEmpty else { return .unreachable }
 
+        let startedAt = Date()
         let outcome = await client.pasteToMac(
             candidates: candidates,
             token: token,
@@ -227,6 +237,12 @@ final class YapSyncManager: ObservableObject {
                 deviceName: deviceName
             )
         )
+        // The outcome and how long it took, never what was pasted or into which app.
+        yapLog(.sync, "paste", [
+            "outcome": Self.diagnosticName(outcome),
+            "ms": Int(Date().timeIntervalSince(startedAt) * 1000),
+            "candidates": candidates.count
+        ])
         if case .pasted(_, let macName) = outcome, let macName, !macName.isEmpty, macName != state.macName {
             var next = store.loadSyncState()
             next.macName = macName
@@ -283,12 +299,16 @@ final class YapSyncManager: ObservableObject {
         let changedAfter: Date? = full
             ? nil
             : cursor.lastPushedAt.map { Date(timeIntervalSince1970: $0 - 60) }
+        // New diagnostic lines ride along. They are only marked as sent once the Mac has
+        // answered 200; until then the same lines go out again with the next sync.
+        let logs = sendsDiagnosticLogs ? diagnosticLog.pendingBatch() : .empty
         let payload = YapSyncMerger.makePayload(
             deviceId: cursor.deviceId,
             deviceName: deviceName,
             since: full ? 0 : cursor.lastServerTime,
             snapshot: localSnapshot(),
-            changedAfter: changedAfter
+            changedAfter: changedAfter,
+            diagnosticLogs: logs.lines
         )
 
         do {
@@ -297,18 +317,48 @@ final class YapSyncManager: ObservableObject {
             var response: YapSyncResponse?
             var reached: YapSyncEndpoint?
             var lastError: YapPeerSyncError = .unreachable("")
+            var latency = 0
+            var status = 0
             for candidate in candidates {
+                let attemptedAt = Date()
                 do {
-                    response = try await client.sync(candidate, token: token, payload: payload)
+                    let answer = try await client.syncReturningStatus(candidate, token: token, payload: payload)
+                    response = answer.response
+                    status = answer.status
                     reached = candidate
+                    latency = Int(Date().timeIntervalSince(attemptedAt) * 1000)
                     break
                 } catch let error as YapPeerSyncError where Self.isConnectivity(error) {
+                    yapLog(.sync, "sync.attempt_failed", [
+                        "via": candidate.kind.rawValue,
+                        "code": error.diagnosticCode,
+                        "ms": Int(Date().timeIntervalSince(attemptedAt) * 1000)
+                    ])
                     lastError = error
                 }
             }
             guard let response, let reached else { throw lastError }
+            // The lines count as delivered on a 200 and nothing else.
+            if status == 200 {
+                diagnosticLog.markSynced(logs)
+            }
+            yapLog(.sync, "sync.ok", [
+                "status": status,
+                "ms": latency,
+                "full": full,
+                "via": reached.kind.rawValue,
+                "sent_dictations": payload.dictations.count,
+                "sent_turns": payload.ambientTurns.count,
+                "sent_logs": logs.lines.count,
+                "got_dictations": response.dictations.count,
+                "got_turns": response.ambientTurns.count
+            ])
             apply(response, builtAt: builtAt, reached: reached)
+            if logs.hasMore, status == 200 {
+                await uploadLogBacklog(to: reached, token: token, deviceId: cursor.deviceId)
+            }
         } catch let error as YapPeerSyncError {
+            yapLog(.sync, "sync.failed", ["code": error.diagnosticCode, "full": full])
             if error == .unauthorized {
                 tokens.deleteToken()
                 markNeedsPairing("Your Mac no longer recognises this iPhone. Pair again.")
@@ -316,7 +366,47 @@ final class YapSyncManager: ObservableObject {
                 record(failure: error.errorDescription ?? "Sync failed.")
             }
         } catch {
+            yapLog(.sync, "sync.failed", ["code": YapDiagnosticLog.code(for: error), "full": full])
             record(failure: "Sync failed.")
+        }
+    }
+
+    // MARK: - Diagnostic Logs
+
+    /// "Sync Diagnostic Logs" in Mac Sync.
+    private var sendsDiagnosticLogs: Bool {
+        store.loadSettings().syncDiagnosticLogsToMac
+    }
+
+    /// More lines were waiting than fit into the sync: a first sync after a long time away
+    /// from the Mac. They go to `POST /v1/logs`, a batch at a time. Anything but a `200`
+    /// (a Mac that does not have the endpoint yet, the network going away) just ends this;
+    /// what is left rides along with later syncs.
+    private func uploadLogBacklog(to endpoint: YapSyncEndpoint, token: String, deviceId: String) async {
+        for _ in 0..<Self.maxLogBacklogUploads {
+            let batch = diagnosticLog.pendingBatch()
+            guard !batch.isEmpty else { return }
+            do {
+                try await client.uploadLogs(
+                    endpoint,
+                    token: token,
+                    upload: YapDiagnosticLogUpload(deviceId: deviceId, deviceName: deviceName, lines: batch.lines)
+                )
+                diagnosticLog.markSynced(batch)
+            } catch {
+                let code = (error as? YapPeerSyncError)?.diagnosticCode ?? YapDiagnosticLog.code(for: error)
+                yapLog(.sync, "logs.upload_failed", ["code": code, "lines": batch.lines.count])
+                return
+            }
+            guard batch.hasMore else { return }
+        }
+    }
+
+    private static func diagnosticName(_ outcome: YapMacPasteOutcome) -> String {
+        switch outcome {
+        case .pasted: return "pasted"
+        case .notPasted: return "not_pasted"
+        case .unreachable: return "unreachable"
         }
     }
 
@@ -344,7 +434,8 @@ final class YapSyncManager: ObservableObject {
         let merged = YapSyncMerger.merge(
             local: local,
             remote: response,
-            deletedDictationIds: Set(next.deletedDictationIds)
+            deletedDictationIds: Set(next.deletedDictationIds),
+            deletedTurnIds: Set(next.deletedTurnIds ?? [])
         )
 
         var changed = false

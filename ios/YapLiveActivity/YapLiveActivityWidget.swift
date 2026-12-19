@@ -20,7 +20,8 @@ struct YapLiveActivityWidgetBundle: WidgetBundle {
 ///
 /// Monochrome throughout. The only color is the red dot, and it is only there while a
 /// capture is taking audio in. The keyboard voice bridge is standing by, not recording, so
-/// it gets neither the dot nor a running clock: just a still "Ready".
+/// it gets neither the dot nor a running clock: "Yap Keyboard", a still "Ready", and one
+/// button to turn it off. It carries nothing that was said, so Privacy Lock never shows on it.
 struct YapLiveActivityWidget: Widget {
     /// Tapping the activity itself opens Yap on the session it shows, or on the whole
     /// Quick Catch-Up while its bullets are showing.
@@ -45,6 +46,7 @@ struct YapLiveActivityWidget: Widget {
                         Text(state.mode == .completed ? "Yap" : state.titleText)
                             .font(.subheadline.weight(.semibold))
                             .lineLimit(1)
+                            .minimumScaleFactor(0.85)
                         YapLiveDot(isVisible: state.showsLiveDot, pulses: state.mode == .dictating)
                     }
                     .foregroundStyle(.white)
@@ -149,7 +151,7 @@ private struct YapLockScreenActivityView: View {
                             .accessibilityLabel("Catch-Up, last \(state.catchUpWindowMinutes) minutes")
                     }
                     Spacer(minLength: 8)
-                    YapLiveTrailing(state: state, standbyText: "Keyboard ready")
+                    YapLiveTrailing(state: state)
                         .font(.subheadline.weight(.medium))
                         .frame(maxWidth: 120, alignment: .trailing)
                 }
@@ -197,7 +199,7 @@ private struct YapLiveDot: View {
 /// keyboard voice bridge, or nothing once a dictation has stopped.
 private struct YapLiveTrailing: View {
     let state: YapLiveActivityAttributes.ContentState
-    /// What the voice bridge shows. The Lock Screen has room for "Keyboard ready".
+    /// What the voice bridge shows. Its title already says "Yap Keyboard".
     var standbyText = "Ready"
 
     var body: some View {
@@ -421,7 +423,9 @@ private struct YapLiveButtons: View {
         YapPillRow(spacing: 6) {
             ForEach(actions, id: \.self) { action in
                 button(for: action)
-                    .accessibilityLabel(action.accessibilityLabel)
+                    .accessibilityLabel(
+                        state.mode == .voiceBridge ? action.title(for: state.mode) : action.accessibilityLabel
+                    )
             }
         }
         .frame(height: YapLivePill.height)
@@ -432,11 +436,6 @@ private struct YapLiveButtons: View {
     @ViewBuilder
     private func button(for action: YapLiveActivityAction) -> some View {
         switch action {
-        case .catchUp where !state.mode.capturesTurns:
-            // The keyboard voice bridge has no conversation of its own: open Yap's.
-            Link(destination: action.url) {
-                YapLivePill(action)
-            }
         case .catchUp:
             Button(intent: YapRefreshCatchUpLiveIntent(showsCatchUp: true)) {
                 YapLivePill(action)
@@ -459,7 +458,8 @@ private struct YapLiveButtons: View {
             .buttonStyle(.plain)
         case .stopSession:
             Button(intent: YapStopSessionIntent()) {
-                YapLivePill(action, symbolColor: .red)
+                // Red means a recording is being stopped. The voice bridge is only turned off.
+                YapLivePill(action, mode: state.mode, symbolColor: state.mode == .voiceBridge ? .white : .red)
             }
             .buttonStyle(.plain)
         case .finishDictation:
@@ -522,9 +522,16 @@ private struct YapLivePill: View {
     /// The one main action: a white capsule with dark text.
     var isProminent = false
 
-    init(_ action: YapLiveActivityAction, symbolColor: Color = .white, isProminent: Bool = false) {
-        self.title = action.buttonTitle
-        self.systemImage = action.symbolName
+    /// - Parameter mode: the session the button is on. It changes Stop to Turn Off for the
+    ///   keyboard voice bridge.
+    init(
+        _ action: YapLiveActivityAction,
+        mode: YapLiveSessionMode? = nil,
+        symbolColor: Color = .white,
+        isProminent: Bool = false
+    ) {
+        self.title = mode.map(action.title(for:)) ?? action.buttonTitle
+        self.systemImage = mode.map(action.symbolName(for:)) ?? action.symbolName
         self.symbolColor = symbolColor
         self.isProminent = isProminent
     }

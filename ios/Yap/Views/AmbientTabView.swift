@@ -4,6 +4,25 @@ import YapCore
 struct AmbientTabView: View {
     @EnvironmentObject private var model: YapAppModel
 
+    @State private var isConfirmingClear = false
+    #if DEBUG
+    @State private var isConfirmingSample = false
+    #endif
+
+    private var hasTimeline: Bool {
+        !model.turns.isEmpty || !model.bookmarks.isEmpty
+    }
+
+    /// The More menu only exists while it has something in it. In a release build that is
+    /// Clear Timeline alone, and only once there is a timeline to clear.
+    private var showsMoreMenu: Bool {
+        #if DEBUG
+        return true
+        #else
+        return hasTimeline
+        #endif
+    }
+
     var body: some View {
         NavigationStack {
             List {
@@ -12,27 +31,13 @@ struct AmbientTabView: View {
                 timelineSection
             }
             .listStyle(.insetGrouped)
-            .navigationTitle("Ambient & Meetings")
+            .navigationTitle("Ambient")
             .navigationBarTitleDisplayMode(.large)
             .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Menu {
-                        Button {
-                            model.seedSampleConversation()
-                        } label: {
-                            Label("Load Sample Conversation", systemImage: "text.bubble")
-                        }
-                        if !model.turns.isEmpty || !model.bookmarks.isEmpty {
-                            Button(role: .destructive) {
-                                model.clearAmbientTurns()
-                            } label: {
-                                Label("Clear Timeline", systemImage: "trash")
-                            }
-                        }
-                    } label: {
-                        Image(systemName: "ellipsis.circle")
+                if showsMoreMenu {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        moreMenu
                     }
-                    .accessibilityLabel("More")
                 }
             }
             .sheet(isPresented: $model.isShowingCatchUpSheet) {
@@ -41,6 +46,59 @@ struct AmbientTabView: View {
                     .presentationDetents([.medium, .large])
             }
         }
+    }
+
+    private var moreMenu: some View {
+        Menu {
+            #if DEBUG
+            // Debug builds only. It replaces the timeline, so it asks first when there is one.
+            Button {
+                if hasTimeline {
+                    isConfirmingSample = true
+                } else {
+                    model.seedSampleConversation()
+                }
+            } label: {
+                Label("Load Sample Conversation", systemImage: "text.bubble")
+            }
+            #endif
+            if hasTimeline {
+                Button(role: .destructive) {
+                    isConfirmingClear = true
+                } label: {
+                    Label("Clear Timeline", systemImage: "trash")
+                }
+            }
+        } label: {
+            // The toolbar draws its own circle around the item.
+            Image(systemName: "ellipsis")
+        }
+        .accessibilityLabel("More")
+        .accessibilityIdentifier("ambient_more_menu")
+        .confirmationDialog(
+            "Clear Timeline?",
+            isPresented: $isConfirmingClear,
+            titleVisibility: .visible
+        ) {
+            Button("Clear Timeline", role: .destructive) {
+                model.clearAmbientTurns()
+            }
+        } message: {
+            Text("Every turn and marked moment is removed from this iPhone. This can't be undone.")
+        }
+        #if DEBUG
+        .confirmationDialog(
+            "Replace Timeline with Sample?",
+            isPresented: $isConfirmingSample,
+            titleVisibility: .visible
+        ) {
+            Button("Replace Timeline", role: .destructive) {
+                model.seedSampleConversation()
+            }
+        } message: {
+            Text("The turns captured so far are overwritten by a scripted conversation. Debug builds only.")
+        }
+        #endif
     }
 
     // MARK: - Controls
@@ -56,85 +114,35 @@ struct AmbientTabView: View {
                     }
                 }
             )) {
-                Label {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Ambient Listening")
-                        Text(ambientDetail)
-                            .font(.footnote)
-                            .foregroundStyle(.secondary)
-                    }
-                } icon: {
-                    Image(systemName: "ear")
-                        .foregroundStyle(.secondary)
-                }
+                controlLabel("Ambient Listening", detail: ambientDetail, systemImage: "ear")
             }
             .accessibilityIdentifier("ambient_toggle_button")
 
-            Button {
-                YapHaptics.light()
-                model.toggleMeetingRecording()
-            } label: {
-                Label {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(model.activeMeeting != nil ? "End Meeting" : "Record Meeting")
-                            .foregroundStyle(model.activeMeeting != nil ? YapTheme.danger : YapTheme.textPrimary)
-                        if let meeting = model.activeMeeting {
-                            Text("Started \(meeting.startedAt.formatted(date: .omitted, time: .shortened))")
-                                .font(.footnote)
-                                .foregroundStyle(.secondary)
-                        }
+            // The same kind of control as the one above: on while a meeting is being recorded.
+            Toggle(isOn: Binding(
+                get: { model.activeMeeting != nil },
+                set: { newValue in
+                    if newValue != (model.activeMeeting != nil) {
+                        YapHaptics.light()
+                        model.toggleMeetingRecording()
                     }
-                } icon: {
-                    Image(systemName: model.activeMeeting != nil ? "stop.circle.fill" : "record.circle")
-                        .foregroundStyle(YapTheme.danger)
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .contentShape(Rectangle())
+            )) {
+                controlLabel("Record Meeting", detail: meetingDetail, systemImage: "record.circle")
             }
-            .buttonStyle(.plain)
             .accessibilityIdentifier("meeting_toggle_button")
 
             if model.canMarkMoment {
                 Button {
                     model.markMoment()
                 } label: {
-                    Label {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("Mark This Moment")
-                                .foregroundStyle(YapTheme.textPrimary)
-                            Text("Drops a bookmark you can find in the timeline")
-                                .font(.footnote)
-                                .foregroundStyle(.secondary)
-                        }
-                    } icon: {
-                        Image(systemName: "bookmark")
-                            .foregroundStyle(.secondary)
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .contentShape(Rectangle())
+                    controlLabel(
+                        "Mark This Moment",
+                        detail: "Adds a bookmark to the timeline",
+                        systemImage: "bookmark"
+                    )
                 }
-                .buttonStyle(.plain)
                 .accessibilityIdentifier("ambient_mark_moment_button")
-            }
-
-            Toggle(isOn: Binding(
-                get: { model.settings.privacyLockEnabled },
-                set: { newValue in
-                    model.settings.privacyLockEnabled = newValue
-                    model.saveSettings()
-                }
-            )) {
-                Label {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Privacy Lock")
-                        Text("Hides summaries in Yap and Yap Keyboard")
-                            .font(.footnote)
-                            .foregroundStyle(.secondary)
-                    }
-                } icon: {
-                    Image(systemName: model.settings.privacyLockEnabled ? "lock.fill" : "lock.open")
-                        .foregroundStyle(.secondary)
-                }
             }
         } footer: {
             VStack(alignment: .leading, spacing: 6) {
@@ -148,48 +156,52 @@ struct AmbientTabView: View {
         }
     }
 
+    /// A title over a line of detail, with a quiet symbol. Used by every row in the section
+    /// so switches and buttons line up.
+    private func controlLabel(_ title: String, detail: String, systemImage: String) -> some View {
+        Label {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .foregroundStyle(YapTheme.textPrimary)
+                Text(detail)
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+        } icon: {
+            Image(systemName: systemImage)
+                .foregroundStyle(.secondary)
+        }
+    }
+
     private var ambientDetail: String {
         guard model.isAmbientListening else { return "Keeps a rolling record of what's said" }
         return model.speechService.isAmbientCapturePaused ? "Paused while the microphone is in use" : "Listening"
+    }
+
+    private var meetingDetail: String {
+        guard let meeting = model.activeMeeting else { return "Saves what's said as a meeting" }
+        return "Recording since \(meeting.startedAt.formatted(date: .omitted, time: .shortened))"
     }
 
     // MARK: - Quick Catch-Up
 
     private var catchUpSection: some View {
         Section {
+            // Opens a sheet, so it is a plain button row: no chevron promising a push.
             Button {
                 model.refreshCatchUp()
                 model.isShowingCatchUpSheet = true
             } label: {
-                HStack {
-                    Label {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("Quick Catch-Up")
-                                .foregroundStyle(YapTheme.textPrimary)
-                            Text(catchUpDetail)
-                                .font(.footnote)
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                        }
-                    } icon: {
-                        Image(systemName: "sparkles")
-                            .foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                    Image(systemName: "chevron.right")
-                        .font(.footnote.weight(.semibold))
-                        .foregroundStyle(.tertiary)
-                }
-                .contentShape(Rectangle())
+                controlLabel("Quick Catch-Up", detail: catchUpDetail, systemImage: "sparkles")
             }
-            .buttonStyle(.plain)
             .accessibilityIdentifier("ambient_open_catchup_button")
         }
     }
 
     private var catchUpDetail: String {
         let summary = model.catchUpSummary
-        if summary.isPrivacyLocked { return "Locked" }
+        if summary.isPrivacyLocked { return "Hidden by Privacy Lock" }
         if summary.isEmpty { return "Summarize the last 5, 10 or 15 minutes" }
         return summary.headline
     }
@@ -223,26 +235,9 @@ struct AmbientTabView: View {
 
     @ViewBuilder
     private var timelineSection: some View {
-        if model.turns.isEmpty && model.bookmarks.isEmpty {
+        if !hasTimeline {
             Section {
-                VStack(spacing: 12) {
-                    Image(systemName: "waveform")
-                        .font(.system(size: 34))
-                        .foregroundStyle(.secondary)
-                    Text("No Conversation Yet")
-                        .font(.headline)
-                    Text("Turn on Ambient Listening or record a meeting. What's said shows up here.")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                        .multilineTextAlignment(.center)
-                    Button("Load Sample Conversation") {
-                        model.seedSampleConversation()
-                    }
-                    .buttonStyle(.bordered)
-                    .accessibilityIdentifier("ambient_seed_sample_button")
-                }
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 18)
+                emptyState
             }
         } else {
             Section {
@@ -265,6 +260,30 @@ struct AmbientTabView: View {
         }
     }
 
+    private var isCapturing: Bool {
+        model.isAmbientListening || model.activeMeeting != nil
+    }
+
+    private var emptyState: some View {
+        ContentUnavailableView {
+            Label("No Conversation Yet", systemImage: "waveform")
+        } description: {
+            Text(isCapturing
+                ? "Yap is listening. What's said shows up here."
+                : "Turn on Ambient Listening or record a meeting. What's said shows up here.")
+        } actions: {
+            if !isCapturing {
+                Button("Turn On Ambient Listening") {
+                    YapHaptics.light()
+                    model.toggleAmbientListening()
+                }
+                .buttonStyle(.bordered)
+                .accessibilityIdentifier("ambient_empty_turn_on")
+            }
+        }
+        .accessibilityIdentifier("ambient_empty_state")
+    }
+
     private func bookmarkRow(_ bookmark: YapMomentBookmark) -> some View {
         HStack(spacing: 8) {
             Image(systemName: "bookmark.fill")
@@ -280,10 +299,25 @@ struct AmbientTabView: View {
         .padding(.vertical, 1)
         .accessibilityElement(children: .combine)
         .accessibilityIdentifier("ambient_bookmark_row")
+        .swipeActions(edge: .trailing) {
+            Button(role: .destructive) {
+                model.deleteBookmark(bookmark)
+            } label: {
+                Label("Delete", systemImage: "trash")
+            }
+        }
+        .contextMenu {
+            Button(role: .destructive) {
+                model.deleteBookmark(bookmark)
+            } label: {
+                Label("Delete", systemImage: "trash")
+            }
+        }
     }
 
     private func turnRow(_ turn: YapTranscriptTurn) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
+        let quote = "\(turn.speaker): \(turn.text)"
+        return VStack(alignment: .leading, spacing: 4) {
             HStack(alignment: .firstTextBaseline) {
                 Text(turn.speaker)
                     .font(.subheadline.weight(.semibold))
@@ -312,6 +346,35 @@ struct AmbientTabView: View {
             }
         }
         .padding(.vertical, 2)
+        .accessibilityIdentifier("ambient_turn_row")
+        .swipeActions(edge: .trailing) {
+            Button(role: .destructive) {
+                model.deleteTurn(turn)
+            } label: {
+                Label("Delete", systemImage: "trash")
+            }
+        }
+        .swipeActions(edge: .leading) {
+            Button {
+                model.copyToClipboard(turn.text)
+            } label: {
+                Label("Copy", systemImage: "doc.on.doc")
+            }
+            .tint(Color(uiColor: .systemGray))
+        }
+        .contextMenu {
+            Button {
+                model.copyToClipboard(turn.text)
+            } label: {
+                Label("Copy", systemImage: "doc.on.doc")
+            }
+            ShareLink(item: quote)
+            Button(role: .destructive) {
+                model.deleteTurn(turn)
+            } label: {
+                Label("Delete", systemImage: "trash")
+            }
+        }
     }
 }
 

@@ -678,7 +678,7 @@ final class YapPhase2Tests: XCTestCase {
         XCTAssertNil(idle.snippet)
         XCTAssertEqual(idle.displayText(mode: .ambient), "Listening for conversation")
         XCTAssertEqual(idle.displayText(mode: .meeting), "Recording this meeting")
-        XCTAssertEqual(idle.displayText(mode: .voiceBridge), "Yap Keyboard can dictate in any app")
+        XCTAssertEqual(idle.displayText(mode: .voiceBridge), "Dictate in any app without opening Yap")
         XCTAssertEqual(idle.displayText(mode: .ambient, isPaused: true), "Paused")
     }
 
@@ -723,7 +723,7 @@ final class YapPhase2Tests: XCTestCase {
     func testLiveActivityModesActionsAndLabels() {
         XCTAssertEqual(YapLiveSessionMode.ambient.displayName, "Ambient")
         XCTAssertEqual(YapLiveSessionMode.meeting.displayName, "Meeting")
-        XCTAssertEqual(YapLiveSessionMode.voiceBridge.displayName, "Voice Ready")
+        XCTAssertEqual(YapLiveSessionMode.voiceBridge.displayName, "Yap Keyboard")
         XCTAssertFalse(YapLiveSessionMode.voiceBridge.capturesTurns)
 
         // A meeting outranks Ambient, which outranks the voice bridge.

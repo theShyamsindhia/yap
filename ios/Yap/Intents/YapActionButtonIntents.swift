@@ -32,6 +32,12 @@ final class YapIntentRouter {
     }
 
     func handle(_ request: Request) {
+        switch request {
+        case .quickDictate:
+            yapLog(.app, "intent.open_dictation", ["has_model": model != nil])
+        case .catchUp(let window):
+            yapLog(.app, "intent.catch_up", ["window": window?.minutes, "has_model": model != nil])
+        }
         if let model {
             deliver(request, to: model)
         } else {

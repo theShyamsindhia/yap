@@ -9,10 +9,7 @@ struct SettingsTabView: View {
         NavigationStack {
             Form {
                 connectionsSection
-                voiceBridgeSection
-                ModelStorageSection(storage: model.modelStorage)
-                formattingSection
-                catchUpSection
+                dictationSection
                 personalSection
                 privacySection
                 aboutSection
@@ -22,7 +19,7 @@ struct SettingsTabView: View {
         }
     }
 
-    // MARK: - Mac Sync & Action Button
+    // MARK: - Mac Sync, Action Button & Speech Models
 
     private var connectionsSection: some View {
         Section {
@@ -49,6 +46,8 @@ struct SettingsTabView: View {
                 }
             }
             .accessibilityIdentifier("settings_action_button")
+
+            SpeechModelsRow(storage: model.modelStorage)
         }
     }
 
@@ -64,73 +63,17 @@ struct SettingsTabView: View {
         }
     }
 
-    // MARK: - Keyboard Voice Bridge
+    // MARK: - Dictation
 
-    private var voiceBridgeSection: some View {
+    /// How dictated text is cleaned up and where it goes. The keyboard's own controls
+    /// (Voice Bridge, Stay Ready For, Listen When Keyboard Appears) live on the Keyboard tab.
+    private var dictationSection: some View {
         Section {
-            LabeledContent {
-                TimelineView(.periodic(from: .now, by: 20)) { _ in
-                    Text(bridgeStatus)
-                }
-            } label: {
-                YapRowLabel("Voice Bridge", systemImage: "dot.radiowaves.left.and.right")
-            }
-
-            Picker(selection: Binding(
-                get: { model.settings.bridgeKeepWarmMinutes },
-                set: { model.setKeepWarmMinutes($0) }
-            )) {
-                ForEach(YapSettings.keepWarmChoices, id: \.self) { minutes in
-                    Text(minutes == 60 ? "1 hour" : "\(minutes) minutes").tag(minutes)
-                }
-            } label: {
-                Text("Stay Ready For")
-            }
-
-            Toggle("Listen When Keyboard Appears", isOn: Binding(
-                get: { model.settings.autoListenOnKeyboardAppear },
-                set: { model.settings.autoListenOnKeyboardAppear = $0; model.saveSettings() }
-            ))
-            .accessibilityIdentifier("settings_auto_listen")
-
             Toggle("Copy Dictations to Clipboard", isOn: Binding(
                 get: { model.settings.autoCopyDictations },
                 set: { model.settings.autoCopyDictations = $0; model.saveSettings() }
             ))
             .accessibilityIdentifier("settings_auto_copy")
-
-            if model.bridgeWarmUntil != nil {
-                Button(role: .destructive) {
-                    model.stopVoiceBridge()
-                } label: {
-                    Label("Turn Off Voice Bridge", systemImage: "power")
-                }
-                .accessibilityIdentifier("settings_bridge_stop")
-            } else {
-                Button {
-                    model.startVoiceBridge()
-                } label: {
-                    Label("Turn On Voice Bridge", systemImage: "power")
-                }
-                .accessibilityIdentifier("settings_bridge_start")
-            }
-        } header: {
-            Text("Yap Keyboard")
-        } footer: {
-            Text("The voice bridge lets Yap Keyboard dictate inside other apps without opening Yap. iOS only allows that while Yap already has the microphone open, so the microphone indicator stays on until the bridge turns off. Audio is discarded unless you are dictating.")
-        }
-    }
-
-    private var bridgeStatus: String {
-        guard let until = model.bridgeWarmUntil else { return "Off" }
-        guard model.isVoiceBridgeWarm else { return "Paused" }
-        return "On until \(until.formatted(date: .omitted, time: .shortened))"
-    }
-
-    // MARK: - Formatting
-
-    private var formattingSection: some View {
-        Section {
             Toggle("Remove Filler Words", isOn: Binding(
                 get: { model.settings.formatting.removeFillerWords },
                 set: { model.settings.formatting.removeFillerWords = $0; model.saveSettings() }
@@ -148,26 +91,9 @@ struct SettingsTabView: View {
                 set: { model.settings.formatting.autoCapitalize = $0; model.saveSettings() }
             ))
         } header: {
-            Text("Formatting")
+            Text("Dictation")
         } footer: {
             Text("Restarts are phrases like “at 3, wait no, 4”. Yap keeps the correction.")
-        }
-    }
-
-    // MARK: - Quick Catch-Up
-
-    private var catchUpSection: some View {
-        Section {
-            Picker("Default Window", selection: Binding(
-                get: { model.settings.defaultCatchUpWindow },
-                set: { model.setDefaultCatchUpWindow($0) }
-            )) {
-                ForEach(YapCatchUpWindow.allCases) { window in
-                    Text(window.displayTitle).tag(window)
-                }
-            }
-        } header: {
-            Text("Quick Catch-Up")
         }
     }
 
@@ -205,16 +131,17 @@ struct SettingsTabView: View {
 
     private var privacySection: some View {
         Section {
-            Toggle(isOn: Binding(
+            // The one Privacy Lock switch. It goes through the model, which stops a summary
+            // being read aloud and redraws Live Activities the moment it is turned on.
+            Toggle("Privacy Lock", isOn: Binding(
                 get: { model.settings.privacyLockEnabled },
-                set: { model.settings.privacyLockEnabled = $0; model.saveSettings() }
-            )) {
-                YapRowLabel("Privacy Lock", systemImage: "lock")
-            }
+                set: { model.setPrivacyLockEnabled($0) }
+            ))
+            .accessibilityIdentifier("settings_privacy_lock")
         } header: {
             Text("Privacy")
         } footer: {
-            Text("Hides Quick Catch-Up summaries in Yap and Yap Keyboard.")
+            Text(YapPrivacyLock.explanation)
         }
     }
 

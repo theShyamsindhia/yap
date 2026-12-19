@@ -37,12 +37,14 @@ public enum YapKeyboardMetrics {
     public static let rowGap: CGFloat = 11
     public static let keyGap: CGFloat = 7
     public static let topInset: CGFloat = 3
-    public static let drawerHeight: CGFloat = 100
+    /// Room for the window picker and five lines of Catch-Up, so a bullet is never cut
+    /// through the middle.
+    public static let drawerHeight: CGFloat = 128
 
     /// Dictation deck: bar, voice key, one key row.
     public static let voiceDeckHeight: CGFloat = 226
     /// Dictation deck with the Catch-Up or Snippets drawer open.
-    public static let drawerDeckHeight: CGFloat = 326
+    public static let drawerDeckHeight: CGFloat = voiceDeckHeight + drawerHeight
     /// Bar plus four key rows.
     public static let qwertyDeckHeight: CGFloat = 246
 
@@ -120,6 +122,8 @@ public struct YapKeyboardActions {
     /// The voice key has been held past `YapBridgeTiming.holdThreshold`.
     public var onVoiceHoldBegan: () -> Void
     public var onVoiceHoldEnded: () -> Void
+    /// Cancel in the bar while listening: stop and throw the audio away.
+    public var onVoiceCancel: () -> Void
     public var onInsertText: (String) -> Void
     public var onDeleteBackward: () -> Void
     public var onDeleteWord: () -> Void
@@ -128,7 +132,12 @@ public struct YapKeyboardActions {
     /// Copy the last dictation to the clipboard.
     public var onCopyLast: () -> Void
     /// Insert the last dictation again at the cursor.
-    public var onPasteLast: () -> Void
+    public var onInsertLastAgain: () -> Void
+    /// "Dictation ready": put the waiting text in at the cursor, or drop it.
+    public var onInsertPending: () -> Void
+    public var onDiscardPending: () -> Void
+    /// The Catch-Up window was switched in the drawer; it is remembered everywhere.
+    public var onCatchUpWindowChange: ((YapCatchUpWindow) -> Void)?
     public var onNextKeyboard: (() -> Void)?
     /// Called when the deck changes size, so a keyboard extension can update its height constraint.
     public var onLayoutChange: ((_ isQwerty: Bool, _ drawerOpen: Bool) -> Void)?
@@ -137,26 +146,34 @@ public struct YapKeyboardActions {
         onVoiceTap: @escaping () -> Void,
         onVoiceHoldBegan: @escaping () -> Void,
         onVoiceHoldEnded: @escaping () -> Void,
+        onVoiceCancel: @escaping () -> Void,
         onInsertText: @escaping (String) -> Void,
         onDeleteBackward: @escaping () -> Void,
         onDeleteWord: @escaping () -> Void,
         onNewLine: @escaping () -> Void,
         onUndo: @escaping () -> Void,
         onCopyLast: @escaping () -> Void,
-        onPasteLast: @escaping () -> Void,
+        onInsertLastAgain: @escaping () -> Void,
+        onInsertPending: @escaping () -> Void = {},
+        onDiscardPending: @escaping () -> Void = {},
+        onCatchUpWindowChange: ((YapCatchUpWindow) -> Void)? = nil,
         onNextKeyboard: (() -> Void)? = nil,
         onLayoutChange: ((_ isQwerty: Bool, _ drawerOpen: Bool) -> Void)? = nil
     ) {
         self.onVoiceTap = onVoiceTap
         self.onVoiceHoldBegan = onVoiceHoldBegan
         self.onVoiceHoldEnded = onVoiceHoldEnded
+        self.onVoiceCancel = onVoiceCancel
         self.onInsertText = onInsertText
         self.onDeleteBackward = onDeleteBackward
         self.onDeleteWord = onDeleteWord
         self.onNewLine = onNewLine
         self.onUndo = onUndo
         self.onCopyLast = onCopyLast
-        self.onPasteLast = onPasteLast
+        self.onInsertLastAgain = onInsertLastAgain
+        self.onInsertPending = onInsertPending
+        self.onDiscardPending = onDiscardPending
+        self.onCatchUpWindowChange = onCatchUpWindowChange
         self.onNextKeyboard = onNextKeyboard
         self.onLayoutChange = onLayoutChange
     }
@@ -206,12 +223,18 @@ private struct YapKeycapShape: View {
     }
 }
 
-/// A key that fires once on touch-down and then repeats while held, like the system Delete key.
+/// A key that fires once on touch-down and then repeats while held, like the system Delete
+/// key. Held long enough it speeds up into `acceleratedAction`, the way holding Delete on
+/// the system keyboard goes from letters to whole words.
 private struct YapRepeatingKey<Label: View>: View {
+    /// Single repeats before the key speeds up: about a second and a half of holding.
+    private static var repeatsBeforeAccelerating: Int { 12 }
+
     let palette: YapKeyboardPalette
     var isFunction: Bool = true
     var insets: EdgeInsets
     let action: () -> Void
+    var acceleratedAction: (() -> Void)? = nil
     @ViewBuilder var label: () -> Label
 
     @GestureState private var isDown = false
@@ -236,9 +259,17 @@ private struct YapRepeatingKey<Label: View>: View {
                 action()
                 repeatTask = Task { @MainActor in
                     try? await Task.sleep(for: .milliseconds(420))
+                    var repeats = 0
                     while !Task.isCancelled {
-                        action()
-                        try? await Task.sleep(for: .milliseconds(85))
+                        if let acceleratedAction, repeats >= Self.repeatsBeforeAccelerating {
+                            YapHaptics.light()
+                            acceleratedAction()
+                            try? await Task.sleep(for: .milliseconds(190))
+                        } else {
+                            action()
+                            repeats += 1
+                            try? await Task.sleep(for: .milliseconds(85))
+                        }
                     }
                 }
             }
@@ -273,13 +304,18 @@ public struct YapKeyboardView: View {
     public var audioLevel: Double
     /// Short transient status for the bar, for example "Inserted" or "Didn't catch that".
     public var note: String?
-    /// The most recent dictation, offered for Copy / Paste / Undo.
-    public var lastResult: String?
+    /// A dictation was just inserted: the bar offers Copy and Insert Again for it.
+    public var showsResultActions: Bool
+    /// A finished dictation is waiting because the cursor may not be where it was asked
+    /// for: the bar asks, with Insert and Discard, instead of inserting it blindly.
+    public var hasPendingResult: Bool
     public var needsInputModeSwitchKey: Bool
     public var canUndo: Bool
     public var snippets: [YapSnippet]
     public var turns: [YapTranscriptTurn]
     public var privacyLockEnabled: Bool
+    /// The Catch-Up window chosen last, in Yap or in this drawer.
+    public var defaultCatchUpWindow: YapCatchUpWindow
     /// `true` in the in-app sandbox; the extension leaves it `false` for a clear background.
     public var paintsBackdrop: Bool
     /// Landscape on iPhone: shorter rows.
@@ -304,7 +340,8 @@ public struct YapKeyboardView: View {
         liveText: String = "",
         audioLevel: Double = 0,
         note: String? = nil,
-        lastResult: String? = nil,
+        showsResultActions: Bool = false,
+        hasPendingResult: Bool = false,
         needsInputModeSwitchKey: Bool,
         canUndo: Bool,
         snippets: [YapSnippet],
@@ -319,12 +356,14 @@ public struct YapKeyboardView: View {
         self.liveText = liveText
         self.audioLevel = audioLevel
         self.note = note
-        self.lastResult = lastResult
+        self.showsResultActions = showsResultActions
+        self.hasPendingResult = hasPendingResult
         self.needsInputModeSwitchKey = needsInputModeSwitchKey
         self.canUndo = canUndo
         self.snippets = snippets.filter { !$0.isDeleted }
         self.turns = turns
         self.privacyLockEnabled = privacyLockEnabled
+        self.defaultCatchUpWindow = defaultCatchUpWindow
         self.paintsBackdrop = paintsBackdrop
         self.isCompact = isCompact
         self.actions = actions
@@ -386,23 +425,103 @@ public struct YapKeyboardView: View {
             actions.onLayoutChange?(isQwerty, drawer != nil && !isQwerty)
         }
         .onChange(of: phase) { _, newPhase in
+            guard newPhase.isListening else { return }
             // The bar shows live words while listening, so a drawer would only get in the way.
-            if newPhase.isListening, drawer != nil {
+            if drawer != nil {
                 drawer = nil
+            }
+            // Listening belongs on the voice deck, where the key that finishes it is.
+            if isQwerty {
+                isQwerty = false
+            }
+        }
+        .onChange(of: defaultCatchUpWindow) { _, window in
+            // Switched in Yap while the keyboard was open.
+            if selectedWindow != window {
+                selectedWindow = window
             }
         }
     }
 
     // MARK: - Accessory Bar (QuickType-style)
 
+    /// What the bar is for right now. One thing at a time: it never shows the same control
+    /// twice, and never repeats what the voice key already says.
+    private enum BarMode {
+        /// Starting or listening: the words so far, and Cancel.
+        case capture
+        /// A dictation is waiting to be placed: Insert or Discard.
+        case pending
+        /// A dictation was just inserted: Copy, Insert Again.
+        case result
+        case standard
+    }
+
+    private var barMode: BarMode {
+        if phase.isListening || phase == .connecting {
+            return .capture
+        }
+        if hasPendingResult {
+            return .pending
+        }
+        if showsResultActions, phase == .ready || phase == .needsWake {
+            return .result
+        }
+        return .standard
+    }
+
     private var accessoryBar: some View {
         HStack(spacing: 0) {
-            barStatus
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.leading, 14)
-                .padding(.trailing, 8)
+            switch barMode {
+            case .capture:
+                captureStatus
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.leading, 14)
+                    .padding(.trailing, 8)
+                barButton("Cancel", systemImage: nil, compact: false, isOn: false, identifier: "yap_keyboard_cancel") {
+                    actions.onVoiceCancel()
+                }
+                .padding(.trailing, 6)
 
-            if !phase.isListening {
+            case .pending:
+                barText("Dictation ready", identifier: "yap_keyboard_pending_status")
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.leading, 14)
+                    .padding(.trailing, 8)
+                HStack(spacing: 0) {
+                    barButton("Discard", systemImage: nil, compact: false, isOn: false, identifier: "yap_keyboard_pending_discard") {
+                        actions.onDiscardPending()
+                    }
+                    barDivider
+                    barButton("Insert", systemImage: nil, compact: false, isOn: true, identifier: "yap_keyboard_pending_insert") {
+                        actions.onInsertPending()
+                    }
+                }
+                .layoutPriority(1)
+                .padding(.trailing, 6)
+
+            case .result:
+                Group {
+                    if let note, !note.isEmpty {
+                        // "Inserted", "Copied": said once, in place of the actions.
+                        barText(note, identifier: "yap_keyboard_status")
+                            .padding(.leading, 14)
+                    } else {
+                        resultActions
+                            .padding(.leading, 6)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                // The standing actions make room by shrinking to their symbols.
+                barActionRow(compact: true)
+                    .layoutPriority(1)
+                    .padding(.trailing, 6)
+
+            case .standard:
+                barText(statusText, identifier: "yap_keyboard_status")
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.leading, 14)
+                    .padding(.trailing, 8)
                 barActions
                     .layoutPriority(1)
                     .padding(.trailing, 6)
@@ -418,41 +537,43 @@ public struct YapKeyboardView: View {
         }
     }
 
-    @ViewBuilder
-    private var barStatus: some View {
-        if phase.isListening {
-            HStack(spacing: 7) {
+    private var captureStatus: some View {
+        HStack(spacing: 7) {
+            if phase.isListening {
                 Circle()
                     .fill(YapTheme.recording)
                     .frame(width: 6, height: 6)
                     .accessibilityHidden(true)
-                Text(liveText.isEmpty ? "Listening…" : liveText)
-                    .font(.system(size: 16))
-                    .foregroundStyle(liveText.isEmpty ? palette.secondaryLabel : palette.label)
-                    .lineLimit(1)
-                    .truncationMode(.head)
-                    .accessibilityIdentifier("yap_keyboard_live_text")
             }
-        } else {
-            Text(statusText)
-                .font(.system(size: 15))
-                .foregroundStyle(palette.secondaryLabel)
+            Text(liveText.isEmpty ? (phase.isListening ? "Listening…" : "Starting…") : liveText)
+                .font(.system(size: 16))
+                .foregroundStyle(liveText.isEmpty ? palette.secondaryLabel : palette.label)
                 .lineLimit(1)
-                .minimumScaleFactor(0.8)
-                .accessibilityIdentifier("yap_keyboard_status")
+                .truncationMode(.head)
+                .accessibilityIdentifier("yap_keyboard_live_text")
         }
     }
 
+    private func barText(_ text: String, identifier: String) -> some View {
+        Text(text)
+            .font(.system(size: 15))
+            .foregroundStyle(palette.secondaryLabel)
+            .lineLimit(1)
+            .minimumScaleFactor(0.8)
+            .accessibilityIdentifier(identifier)
+    }
+
+    /// A passing note, or nothing. The voice key says what it does and what it is doing
+    /// ("Hold to talk", "Formatting…"), so the bar does not say it again. On the letter
+    /// keys there is no voice key, and the bar reports what would otherwise go unseen.
     private var statusText: String {
         if let note, !note.isEmpty {
             return note
         }
+        guard isQwerty else { return "" }
         switch phase {
-        case .ready: return "Hold or tap mic"
-        case .connecting: return "Starting…"
-        case .listening: return "Listening…"
+        case .ready, .needsWake, .connecting, .listening: return ""
         case .processing: return "Formatting…"
-        case .needsWake: return "Yap is asleep"
         case .needsFullAccess: return "Full Access is off"
         }
     }
@@ -485,17 +606,6 @@ public struct YapKeyboardView: View {
             }
             barDivider
             barButton(
-                "Copy",
-                systemImage: "doc.on.doc",
-                compact: compact,
-                isOn: false,
-                isEnabled: lastResult != nil,
-                identifier: "yap_keyboard_copy"
-            ) {
-                actions.onCopyLast()
-            }
-            barDivider
-            barButton(
                 isQwerty ? "Voice" : "ABC",
                 systemImage: nil,
                 compact: compact,
@@ -505,6 +615,45 @@ public struct YapKeyboardView: View {
                 isQwerty.toggle()
                 layer = .letters
                 isShifted = false
+            }
+        }
+    }
+
+    /// What can be done with the dictation that was just inserted. Undo is here only on the
+    /// letter keys: the voice deck has an Undo key of its own right below.
+    private var resultActions: some View {
+        ViewThatFits(in: .horizontal) {
+            resultActionRow(compact: false)
+            resultActionRow(compact: true)
+        }
+    }
+
+    private func resultActionRow(compact: Bool) -> some View {
+        HStack(spacing: 0) {
+            barButton("Copy", systemImage: "doc.on.doc", compact: compact, isOn: false, identifier: "yap_keyboard_result_copy") {
+                actions.onCopyLast()
+            }
+            barDivider
+            barButton(
+                "Insert Again",
+                systemImage: "text.insert",
+                compact: compact,
+                isOn: false,
+                identifier: "yap_keyboard_result_insert_again"
+            ) {
+                actions.onInsertLastAgain()
+            }
+            if isQwerty, canUndo {
+                barDivider
+                barButton(
+                    "Undo",
+                    systemImage: "arrow.uturn.backward",
+                    compact: compact,
+                    isOn: false,
+                    identifier: "yap_keyboard_result_undo"
+                ) {
+                    actions.onUndo()
+                }
             }
         }
     }
@@ -572,6 +721,10 @@ public struct YapKeyboardView: View {
         }
     }
 
+    private static let catchUpFontSize: CGFloat = 13
+    /// The height of one line of Catch-Up text.
+    private static let catchUpLineHeight = UIFont.systemFont(ofSize: catchUpFontSize).lineHeight
+
     private var catchUpSummary: YapCatchUpSummary {
         recapEngine.summarize(turns: turns, window: selectedWindow, privacyLockEnabled: privacyLockEnabled)
     }
@@ -581,7 +734,13 @@ public struct YapKeyboardView: View {
         let canInsert = !summary.isPrivacyLocked && !summary.isEmpty
         return VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 10) {
-                Picker("Catch-Up window", selection: $selectedWindow) {
+                Picker("Catch-Up window", selection: Binding(
+                    get: { selectedWindow },
+                    set: { window in
+                        selectedWindow = window
+                        actions.onCatchUpWindowChange?(window)
+                    }
+                )) {
                     ForEach(YapCatchUpWindow.allCases) { window in
                         Text(window.shortLabel).tag(window)
                     }
@@ -608,9 +767,22 @@ public struct YapKeyboardView: View {
                 .accessibilityIdentifier("yap_keyboard_catchup_insert")
             }
 
-            ScrollView(.vertical, showsIndicators: false) {
-                catchUpBody(summary)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+            // The text area is cut to a whole number of lines, and scrolling comes to rest
+            // on a bullet, so a line is never sliced through the middle. The scroll
+            // indicator shows when there is more than fits.
+            GeometryReader { proxy in
+                let lineHeight = Self.catchUpLineHeight
+                let lines = max(1, (proxy.size.height / lineHeight).rounded(.down))
+                ScrollView(.vertical) {
+                    catchUpBody(summary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.trailing, 8)
+                }
+                .scrollTargetBehavior(.viewAligned)
+                .scrollBounceBehavior(.basedOnSize)
+                .scrollIndicators(.visible)
+                .scrollIndicatorsFlash(onAppear: true)
+                .frame(height: lines * lineHeight, alignment: .top)
             }
         }
         .padding(.horizontal, 10)
@@ -629,7 +801,9 @@ public struct YapKeyboardView: View {
                 .font(.system(size: 13))
                 .foregroundStyle(palette.secondaryLabel)
         } else {
-            VStack(alignment: .leading, spacing: 3) {
+            // No gap between bullets: every row is then a whole number of text lines tall,
+            // which is what lets the drawer stop on a line boundary.
+            VStack(alignment: .leading, spacing: 0) {
                 ForEach(Array(summary.bullets.prefix(4).enumerated()), id: \.offset) { _, bullet in
                     HStack(alignment: .firstTextBaseline, spacing: 6) {
                         Text("•")
@@ -638,9 +812,10 @@ public struct YapKeyboardView: View {
                             .foregroundStyle(palette.label)
                             .fixedSize(horizontal: false, vertical: true)
                     }
-                    .font(.system(size: 13))
+                    .font(.system(size: Self.catchUpFontSize))
                 }
             }
+            .scrollTargetLayout()
         }
     }
 
@@ -707,21 +882,25 @@ public struct YapKeyboardView: View {
                     .accessibilityLabel("Next Keyboard")
                 }
 
+                // Takes back exactly what the keyboard last inserted. Holding Delete is
+                // what removes whole words, as on the system keyboard.
                 Button {
                     YapHaptics.light()
-                    actions.onDeleteWord()
+                    actions.onUndo()
                 } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "delete.left")
-                            .font(.system(size: 17))
-                        Text("word")
+                    HStack(spacing: 5) {
+                        Image(systemName: "arrow.uturn.backward")
+                            .font(.system(size: 16))
+                        Text("Undo")
                             .font(.system(size: 16))
                     }
+                    .opacity(canUndo ? 1 : 0.35)
                 }
                 .buttonStyle(YapKeyStyle(palette: palette, isFunction: true, insets: cellInsets))
                 .frame(width: 92)
-                .accessibilityLabel("Delete Word")
-                .accessibilityIdentifier("yap_keyboard_delete_word")
+                .disabled(!canUndo)
+                .accessibilityLabel("Undo")
+                .accessibilityIdentifier("yap_keyboard_undo")
 
                 Button {
                     YapHaptics.light()
@@ -735,7 +914,12 @@ public struct YapKeyboardView: View {
                 .accessibilityLabel("Space")
                 .accessibilityIdentifier("yap_keyboard_space")
 
-                YapRepeatingKey(palette: palette, insets: cellInsets, action: actions.onDeleteBackward) {
+                YapRepeatingKey(
+                    palette: palette,
+                    insets: cellInsets,
+                    action: actions.onDeleteBackward,
+                    acceleratedAction: actions.onDeleteWord
+                ) {
                     Image(systemName: "delete.left")
                         .font(.system(size: 21))
                 }
@@ -767,20 +951,11 @@ public struct YapKeyboardView: View {
 
     // MARK: - Voice Key (hold to dictate, tap for hands-free)
 
-    private var showsResultChips: Bool {
-        guard lastResult != nil else { return false }
-        switch phase {
-        case .ready, .needsWake: return !isCompact
-        default: return false
-        }
-    }
-
     private var voiceKey: some View {
         YapKeycapShape(palette: palette, isPressed: isVoiceDown, cornerRadius: 12)
             .overlay {
                 voiceKeyContent
                     .padding(.horizontal, 16)
-                    .padding(.bottom, showsResultChips ? 30 : 0)
                     .allowsHitTesting(false)
             }
             .contentShape(Rectangle())
@@ -796,12 +971,8 @@ public struct YapKeyboardView: View {
             .accessibilityAddTraits(.isButton)
             .accessibilityAction { actions.onVoiceTap() }
             .accessibilityIdentifier("yap_keyboard_dictate_button")
-            .overlay(alignment: .bottom) {
-                if showsResultChips {
-                    resultChips
-                        .padding(.bottom, 9)
-                }
-            }
+            // Nothing else lives on this key: buttons on top of a press-and-hold surface
+            // would fight it for the touch.
             .padding(cellInsets)
     }
 
@@ -879,7 +1050,7 @@ public struct YapKeyboardView: View {
             voiceIdle(
                 symbol: "lock.fill",
                 title: "Allow Full Access in Settings",
-                caption: "Settings → General → Keyboard → Keyboards → Yap"
+                caption: "Settings → Keyboards → Yap Keyboard → Allow Full Access"
             )
         }
     }
@@ -914,49 +1085,6 @@ public struct YapKeyboardView: View {
                 .font(.system(size: 13))
                 .foregroundStyle(palette.secondaryLabel)
         }
-    }
-
-    private var resultChips: some View {
-        HStack(spacing: 8) {
-            resultChip("Copy", systemImage: "doc.on.doc", identifier: "yap_keyboard_result_copy") {
-                actions.onCopyLast()
-            }
-            resultChip("Paste", systemImage: "doc.on.clipboard", identifier: "yap_keyboard_result_paste") {
-                actions.onPasteLast()
-            }
-            if canUndo {
-                resultChip("Undo", systemImage: "arrow.uturn.backward", identifier: "yap_keyboard_result_undo") {
-                    actions.onUndo()
-                }
-            }
-        }
-    }
-
-    private func resultChip(
-        _ title: String,
-        systemImage: String,
-        identifier: String,
-        action: @escaping () -> Void
-    ) -> some View {
-        Button {
-            YapHaptics.light()
-            action()
-        } label: {
-            HStack(spacing: 5) {
-                Image(systemName: systemImage)
-                    .font(.system(size: 12))
-                Text(title)
-                    .font(.system(size: 13))
-            }
-            .foregroundStyle(palette.label)
-            .padding(.horizontal, 11)
-            .frame(height: 26)
-            .background(palette.label.opacity(0.1), in: Capsule())
-            .contentShape(Capsule())
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel(title)
-        .accessibilityIdentifier(identifier)
     }
 
     // MARK: - QWERTY Deck
@@ -1004,7 +1132,8 @@ public struct YapKeyboardView: View {
                     YapRepeatingKey(
                         palette: palette,
                         insets: sideKeyInsets(leading: true),
-                        action: actions.onDeleteBackward
+                        action: actions.onDeleteBackward,
+                        acceleratedAction: actions.onDeleteWord
                     ) {
                         Image(systemName: "delete.left")
                             .font(.system(size: 21))

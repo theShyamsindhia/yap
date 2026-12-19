@@ -18,6 +18,10 @@ public struct YapTextFormatter: Sendable {
 
         guard !text.isEmpty else { return "" }
 
+        // Deleted entries are kept as sync tombstones and must never be applied.
+        let vocabulary = vocabulary.filter { !$0.isDeleted }
+        let snippets = snippets.filter { !$0.isDeleted }
+
         // 1. Exact snippet trigger match takes priority before other rewrites.
         if let expanded = matchWholeSnippet(text, snippets: snippets) {
             return expanded

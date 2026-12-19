@@ -18,8 +18,9 @@ struct YapLiveActivityWidgetBundle: WidgetBundle {
 /// recording or the keyboard voice bridge is running, and for an Action Button dictation
 /// from the first word to "Pasted into Notes".
 ///
-/// Monochrome throughout. The only color is the red dot, and it is only there while audio
-/// is being taken in.
+/// Monochrome throughout. The only color is the red dot, and it is only there while a
+/// capture is taking audio in. The keyboard voice bridge is standing by, not recording, so
+/// it gets neither the dot nor a running clock: just a still "Ready".
 struct YapLiveActivityWidget: Widget {
     /// Tapping the activity itself opens Yap on the session it shows.
     private static let openURL = URL(string: "yap://live-session")
@@ -94,6 +95,10 @@ struct YapLiveActivityWidget: Widget {
                         .font(.footnote.weight(.medium))
                         .monospacedDigit()
                         .foregroundStyle(.white.opacity(0.8))
+                case .voiceBridge:
+                    // Standing by. A clock ticking here reads as a recording in progress.
+                    YapLiveStandby(text: "Ready")
+                        .font(.footnote.weight(.medium))
                 default:
                     YapLiveTimer(state: state)
                         .font(.footnote.weight(.medium))
@@ -131,9 +136,9 @@ private struct YapLockScreenActivityView: View {
                         .font(.subheadline.weight(.semibold))
                     YapLiveDot(isVisible: state.showsLiveDot, pulses: state.mode == .dictating)
                     Spacer(minLength: 8)
-                    YapLiveTrailing(state: state)
+                    YapLiveTrailing(state: state, standbyText: "Keyboard ready")
                         .font(.subheadline.weight(.medium))
-                        .frame(maxWidth: 80, alignment: .trailing)
+                        .frame(maxWidth: 120, alignment: .trailing)
                 }
                 .foregroundStyle(.white)
 
@@ -174,18 +179,35 @@ private struct YapLiveDot: View {
     }
 }
 
-/// What sits opposite the title: the running time, or nothing once a dictation has stopped.
+/// What sits opposite the title: the running time of a capture, a still word for the
+/// keyboard voice bridge, or nothing once a dictation has stopped.
 private struct YapLiveTrailing: View {
     let state: YapLiveActivityAttributes.ContentState
+    /// What the voice bridge shows. The Lock Screen has room for "Keyboard ready".
+    var standbyText = "Ready"
 
     var body: some View {
         if state.mode == .dictating, !state.isListening {
             // A Live Activity cannot spin a progress ring; this is on screen for a second.
             Image(systemName: "ellipsis")
                 .accessibilityLabel("Working")
+        } else if state.mode == .voiceBridge {
+            YapLiveStandby(text: state.isPaused ? "Paused" : standbyText)
         } else {
             YapLiveTimer(state: state)
         }
+    }
+}
+
+/// The voice bridge's stand-in for the timer: a quiet word that does not move.
+private struct YapLiveStandby: View {
+    let text: String
+
+    var body: some View {
+        Text(text)
+            .foregroundStyle(.white.opacity(0.6))
+            .lineLimit(1)
+            .minimumScaleFactor(0.8)
     }
 }
 
@@ -239,6 +261,7 @@ private struct YapDictationResult: View {
 }
 
 /// Elapsed time, counted by the system so it keeps running without updates from Yap.
+/// Only for a capture that is running: a dictation, Ambient Listening or a meeting.
 private struct YapLiveTimer: View {
     let state: YapLiveActivityAttributes.ContentState
 

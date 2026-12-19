@@ -44,6 +44,7 @@
 		547D9DA7AB64CA81787BB840 /* YapLiveActivityAttributes.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2611EBABD579358E7B00FAAE /* YapLiveActivityAttributes.swift */; };
 		ED57C5081EF62E435C70184B /* YapPhase2Tests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3268679F1D7D4EDF82A91F68 /* YapPhase2Tests.swift */; };
 		EB05C4D69F7B8CAD2E3F4A5B /* YapIslandDictationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = FC16D5E7A08C9DBE3F4A5B6C /* YapIslandDictationTests.swift */; };
+		A7C3E91F4D2B6058C1E7F3A9 /* YapTailscaleAutoFillTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B8D4FA205E3C7169D2F804BA /* YapTailscaleAutoFillTests.swift */; };
 		C02F257C8267ABE6FD73A8AA /* YapCore in Frameworks */ = {isa = PBXBuildFile; productRef = 23AB6168FC8ED020AEAA0BDC /* YapCore */; };
 		2B45CFA9DF9AA79304C810EA /* YapLiveActivity.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = D1A1DC48E560B4E124754A2E /* YapLiveActivity.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 /* End PBXBuildFile section */
@@ -126,6 +127,7 @@
 		755CAA29611E84DA1F1CCA69 /* YapLiveActivity.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; name = "YapLiveActivity.entitlements"; path = "YapLiveActivity/YapLiveActivity.entitlements"; sourceTree = "<group>"; };
 		3268679F1D7D4EDF82A91F68 /* YapPhase2Tests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapPhase2Tests.swift"; path = "YapCore/Tests/YapCoreTests/YapPhase2Tests.swift"; sourceTree = "<group>"; };
 		FC16D5E7A08C9DBE3F4A5B6C /* YapIslandDictationTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapIslandDictationTests.swift"; path = "YapCore/Tests/YapCoreTests/YapIslandDictationTests.swift"; sourceTree = "<group>"; };
+		B8D4FA205E3C7169D2F804BA /* YapTailscaleAutoFillTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapTailscaleAutoFillTests.swift"; path = "YapCore/Tests/YapCoreTests/YapTailscaleAutoFillTests.swift"; sourceTree = "<group>"; };
 		D1A1DC48E560B4E124754A2E /* YapLiveActivity.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = YapLiveActivity.appex; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
 
@@ -244,6 +246,7 @@
 				F9395CDAE8DECB6E46195B65 /* YapSyncAndBridgeTests.swift */,
 				3268679F1D7D4EDF82A91F68 /* YapPhase2Tests.swift */,
 				FC16D5E7A08C9DBE3F4A5B6C /* YapIslandDictationTests.swift */,
+				B8D4FA205E3C7169D2F804BA /* YapTailscaleAutoFillTests.swift */,
 			);
 			name = YapCoreTests;
 			sourceTree = "<group>";
@@ -475,6 +478,7 @@
 				5AD4040C5220E224071F3F90 /* YapSyncAndBridgeTests.swift in Sources */,
 				ED57C5081EF62E435C70184B /* YapPhase2Tests.swift in Sources */,
 				EB05C4D69F7B8CAD2E3F4A5B /* YapIslandDictationTests.swift in Sources */,
+				A7C3E91F4D2B6058C1E7F3A9 /* YapTailscaleAutoFillTests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

@@ -102,9 +102,10 @@ struct YapLiveActivityAttributes: ActivityAttributes {
             mode == .completed ? (completion?.symbolName ?? mode.symbolName) : mode.symbolName
         }
 
-        /// The red dot is only shown while audio is actually being taken in.
+        /// The red dot is only shown while a capture is actually taking audio in. The keyboard
+        /// voice bridge never shows it: standing by must not look like Ambient recording.
         var showsLiveDot: Bool {
-            isListening && !isPaused
+            isListening && !isPaused && mode != .voiceBridge
         }
     }
 
@@ -185,13 +186,16 @@ struct YapStopSessionIntent: LiveActivityIntent {
 /// showing; a second press (or Done, or a pause) cleans the text up, copies it, saves it to
 /// history and pastes it on the paired Mac.
 ///
+/// App Store Connect rejects a build (ITMS-90626) when an App Intent's title or description
+/// names an Apple product such as the Mac, so these say "your paired computer".
+///
 /// Compiled into the widget extension as well, because the control there names it as its
 /// action. iOS runs `perform()` in the Yap app process: that is what `LiveActivityIntent`
 /// and `AudioRecordingIntent` (below) ask for.
 struct YapQuickDictateIntent: LiveActivityIntent {
     static let title: LocalizedStringResource = "Dictate & Copy with Yap"
     static let description = IntentDescription(
-        "Listens in the Dynamic Island without opening Yap, cleans up what you said, copies it to the clipboard, saves it to Yap's history, and pastes it on your paired Mac when it's in reach. Run it again to finish.",
+        "Listens in the Dynamic Island without opening Yap, cleans up what you said, copies it to the clipboard, saves it to Yap's history, and pastes it on your paired computer when it's in reach. Run it again to finish.",
         categoryName: "Dictation"
     )
     /// Never brings Yap forward: whatever app is on screen stays there.

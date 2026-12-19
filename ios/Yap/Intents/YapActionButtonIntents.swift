@@ -54,7 +54,7 @@ final class YapIntentRouter {
 struct YapOpenDictationScreenIntent: AppIntent {
     static let title: LocalizedStringResource = "Open Yap Dictation Screen"
     static let description = IntentDescription(
-        "Opens Yap and starts listening on its dictation screen. The cleaned-up text is copied, saved to history, and pasted on your paired Mac when it's in reach.",
+        "Opens Yap and starts listening on its dictation screen. The cleaned-up text is copied, saved to history, and pasted on your paired computer when it's in reach.",
         categoryName: "Dictation"
     )
     static let openAppWhenRun: Bool = true

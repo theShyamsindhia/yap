@@ -128,10 +128,12 @@ final class QuickRecapTests: XCTestCase {
             mouseClock = t
             let down = try XCTUnwrap(CGEvent(
                 mouseEventSource: nil, mouseType: .otherMouseDown, mouseCursorPosition: .zero, mouseButton: .center))
+            down.flags = []
             down.setIntegerValueField(.mouseEventButtonNumber, value: 2)
             _ = mouseMonitor.handle(type: .otherMouseDown, event: down)
             let up = try XCTUnwrap(CGEvent(
                 mouseEventSource: nil, mouseType: .otherMouseUp, mouseCursorPosition: .zero, mouseButton: .center))
+            up.flags = []
             up.setIntegerValueField(.mouseEventButtonNumber, value: 2)
             _ = mouseMonitor.handle(type: .otherMouseUp, event: up)
         }
@@ -628,8 +630,10 @@ final class QuickRecapTests: XCTestCase {
 
         // Unbroken speech: every seal is a rolling cut that carries an overlap into the next slice.
         controller.applyCadenceForTesting(.fast)
-        while seen.value.isEmpty, fed < 6_000 { feed(40) }
-        waitUntil("slice 0 to commit") { controller.liveRecapInput().activeDocument != nil }
+        while controller.snapshot.pendingSlicesCount == 0 && seen.value.isEmpty, fed < 6_000 { feed(40) }
+        waitUntil("slice 0 to commit") {
+            controller.liveRecapInput().activeDocument != nil && controller.snapshot.pendingSlicesCount == 0
+        }
         while controller.snapshot.pendingSlicesCount < 2, fed < 6_000 { feed(40) }
         XCTAssertGreaterThanOrEqual(controller.snapshot.pendingSlicesCount, 2, "one slice in flight, one queued")
         feed(20)

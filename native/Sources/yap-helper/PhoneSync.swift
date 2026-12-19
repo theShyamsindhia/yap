@@ -1,0 +1,1223 @@
+import CryptoKit
+import Foundation
+import Security
+
+// MARK: - Wire protocol (shared with the iPhone's `YapPeerSyncClient`)
+
+enum PhoneSyncProtocol {
+    /// Bonjour service type (also listed under `NSBonjourServices` in Info.plist).
+    static let serviceType = "_yap-sync._tcp"
+    static let defaultPort: UInt16 = 48391
+    static let version = "1"
+    static let maxBodyBytes = 2 * 1024 * 1024
+    static let maxHeaderBytes = 16 * 1024
+    static let pinLifetime: TimeInterval = 5 * 60
+    static let maxPinAttempts = 5
+    static let maxDictations = 100
+    static let maxAmbientTurns = 100
+    static let ambientWindow: TimeInterval = 30 * 60
+    static let maxDevices = 12
+}
+
+struct YapSyncDictation: Codable, Equatable, Sendable {
+    var id: String
+    var text: String
+    var rawText: String
+    var createdAt: Double
+    /// `keyboard`, `app` or `actionButton` on an iPhone, `mac` here.
+    var source: String
+    var wordCount: Int
+
+    init(id: String, text: String, rawText: String, createdAt: Double, source: String, wordCount: Int) {
+        self.id = id
+        self.text = text
+        self.rawText = rawText
+        self.createdAt = createdAt
+        self.source = source
+        self.wordCount = wordCount
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        text = try c.decode(String.self, forKey: .text)
+        rawText = (try? c.decodeIfPresent(String.self, forKey: .rawText)) ?? text
+        createdAt = try c.decode(Double.self, forKey: .createdAt)
+        source = (try? c.decodeIfPresent(String.self, forKey: .source)) ?? "app"
+        wordCount = (try? c.decodeIfPresent(Int.self, forKey: .wordCount)) ?? PhoneSyncText.wordCount(text)
+    }
+}
+
+struct YapSyncVocabularyEntry: Codable, Equatable, Sendable {
+    var id: String
+    var spoken: String
+    var replacement: String
+    var updatedAt: Double
+    var deleted: Bool
+
+    init(id: String, spoken: String, replacement: String, updatedAt: Double, deleted: Bool) {
+        self.id = id
+        self.spoken = spoken
+        self.replacement = replacement
+        self.updatedAt = updatedAt
+        self.deleted = deleted
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        spoken = (try? c.decodeIfPresent(String.self, forKey: .spoken)) ?? ""
+        replacement = (try? c.decodeIfPresent(String.self, forKey: .replacement)) ?? ""
+        updatedAt = try c.decode(Double.self, forKey: .updatedAt)
+        deleted = (try? c.decodeIfPresent(Bool.self, forKey: .deleted)) ?? false
+    }
+}
+
+struct YapSyncSnippet: Codable, Equatable, Sendable {
+    var id: String
+    var trigger: String
+    var expansion: String
+    var updatedAt: Double
+    var deleted: Bool
+
+    init(id: String, trigger: String, expansion: String, updatedAt: Double, deleted: Bool) {
+        self.id = id
+        self.trigger = trigger
+        self.expansion = expansion
+        self.updatedAt = updatedAt
+        self.deleted = deleted
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        trigger = (try? c.decodeIfPresent(String.self, forKey: .trigger)) ?? ""
+        expansion = (try? c.decodeIfPresent(String.self, forKey: .expansion)) ?? ""
+        updatedAt = try c.decode(Double.self, forKey: .updatedAt)
+        deleted = (try? c.decodeIfPresent(Bool.self, forKey: .deleted)) ?? false
+    }
+}
+
+struct YapSyncAmbientTurn: Codable, Equatable, Sendable {
+    var id: String
+    var speaker: String
+    var text: String
+    var timestamp: Double
+    /// `ambient` or `meeting`.
+    var source: String
+}
+
+/// `POST /v1/sync` body. One malformed entry is dropped on its own, never the whole request.
+struct YapSyncPayload: Codable, Equatable, Sendable {
+    var deviceId: String = ""
+    var deviceName: String = ""
+    var since: Double = 0
+    var dictations: [YapSyncDictation] = []
+    var vocabulary: [YapSyncVocabularyEntry] = []
+    var snippets: [YapSyncSnippet] = []
+    var ambientTurns: [YapSyncAmbientTurn] = []
+
+    enum CodingKeys: String, CodingKey {
+        case deviceId, deviceName, since, dictations, vocabulary, snippets, ambientTurns
+    }
+
+    init() {}
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        deviceId = (try? c.decodeIfPresent(String.self, forKey: .deviceId)) ?? ""
+        deviceName = (try? c.decodeIfPresent(String.self, forKey: .deviceName)) ?? ""
+        let rawSince = (try? c.decodeIfPresent(Double.self, forKey: .since)) ?? 0
+        since = rawSince.isFinite ? max(0, rawSince) : 0
+        dictations = Self.lossy(c, .dictations)
+        vocabulary = Self.lossy(c, .vocabulary)
+        snippets = Self.lossy(c, .snippets)
+        ambientTurns = Self.lossy(c, .ambientTurns)
+    }
+
+    private struct Lossy<Element: Decodable>: Decodable {
+        let element: Element?
+        init(from decoder: Decoder) throws {
+            element = try? Element(from: decoder)
+        }
+    }
+
+    private static func lossy<Element: Decodable>(
+        _ container: KeyedDecodingContainer<CodingKeys>, _ key: CodingKeys
+    ) -> [Element] {
+        ((try? container.decodeIfPresent([Lossy<Element>].self, forKey: key)) ?? []).compactMap(\.element)
+    }
+}
+
+struct YapSyncResponse: Codable, Equatable, Sendable {
+    var dictations: [YapSyncDictation]
+    var vocabulary: [YapSyncVocabularyEntry]
+    var snippets: [YapSyncSnippet]
+    var ambientTurns: [YapSyncAmbientTurn]
+    var serverTime: Double
+    var macName: String
+}
+
+struct YapSyncPing: Codable, Equatable, Sendable {
+    var app = "yap"
+    var version = PhoneSyncProtocol.version
+    var macName: String
+    var pairingActive: Bool
+}
+
+struct YapSyncPairRequest: Codable, Equatable, Sendable {
+    var pin: String
+    var deviceName: String
+    var deviceId: String
+}
+
+struct YapSyncPairResponse: Codable, Equatable, Sendable {
+    var token: String
+    var macName: String
+    var host: String
+    var port: Int
+}
+
+struct YapSyncError: Codable, Equatable, Sendable {
+    var error: String
+}
+
+// MARK: - Small helpers
+
+enum PhoneSyncText {
+    static func wordCount(_ text: String) -> Int {
+        text.split(whereSeparator: \.isWhitespace).count
+    }
+
+    /// One line, no control characters, at most `limit` characters.
+    static func clean(_ raw: String, limit: Int) -> String {
+        let scalars = raw.unicodeScalars.filter { !CharacterSet.controlCharacters.contains($0) }
+        return String(String(String.UnicodeScalarView(scalars)).trimmingCharacters(in: .whitespaces).prefix(limit))
+    }
+
+    /// A stable UUID for content that has no identifier of its own, so sending it twice names the
+    /// same thing twice. Uppercase like `UUID().uuidString`, in case the other side parses a UUID.
+    static func stableID(_ namespace: String, _ parts: String...) -> String {
+        var hasher = SHA256()
+        hasher.update(data: Data(namespace.utf8))
+        for part in parts {
+            hasher.update(data: Data([0x1F]))
+            hasher.update(data: Data(part.utf8))
+        }
+        var bytes = Array(hasher.finalize().prefix(16))
+        bytes[6] = (bytes[6] & 0x0F) | 0x50
+        bytes[8] = (bytes[8] & 0x3F) | 0x80
+        return UUID(uuid: (
+            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+            bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15]
+        )).uuidString
+    }
+
+    /// At most `limit` UTF-8 bytes, never cutting a character in half (Bonjour names stop at 63).
+    static func truncated(_ text: String, utf8Bytes limit: Int) -> String {
+        var result = ""
+        var used = 0
+        for character in text {
+            let size = String(character).utf8.count
+            guard used + size <= limit else { break }
+            result.append(character)
+            used += size
+        }
+        return result
+    }
+
+    static func sameID(_ a: String, _ b: String) -> Bool {
+        a.caseInsensitiveCompare(b) == .orderedSame
+    }
+}
+
+enum PhoneSyncCrypto {
+    static func randomBytes(_ count: Int) -> [UInt8] {
+        var bytes = [UInt8](repeating: 0, count: count)
+        if SecRandomCopyBytes(kSecRandomDefault, count, &bytes) != errSecSuccess {
+            var generator = SystemRandomNumberGenerator()
+            for index in bytes.indices { bytes[index] = UInt8.random(in: .min ... .max, using: &generator) }
+        }
+        return bytes
+    }
+
+    /// 32 random bytes as 64 hex characters.
+    static func makeToken() -> String {
+        randomBytes(32).map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// Six digits, every value from `000000` to `999999` equally likely.
+    static func makePIN() -> String {
+        // Drop draws above the largest multiple of a million, so the remainder is not biased.
+        let limit = UInt32.max - (UInt32.max % 1_000_000)
+        while true {
+            let draw = randomBytes(4).reduce(UInt32(0)) { ($0 << 8) | UInt32($1) }
+            if draw < limit { return String(format: "%06u", draw % 1_000_000) }
+        }
+    }
+
+    static func sha256Hex(_ text: String) -> String {
+        SHA256.hash(data: Data(text.utf8)).map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// Compares every byte whatever the outcome, so timing tells nothing about where they differ.
+    static func constantTimeEquals(_ a: String, _ b: String) -> Bool {
+        let lhs = Array(a.utf8)
+        let rhs = Array(b.utf8)
+        var difference = UInt8(lhs.count == rhs.count ? 0 : 1)
+        for index in 0..<max(lhs.count, rhs.count) {
+            let x = index < lhs.count ? lhs[index] : 0
+            let y = index < rhs.count ? rhs[index] : 0
+            difference |= x ^ y
+        }
+        return difference == 0
+    }
+}
+
+enum PhoneSyncFiles {
+    /// Replaces `url` with `data`. The file is private (0600) from the moment it exists.
+    @discardableResult
+    static func writePrivate(_ data: Data, to url: URL) -> Bool {
+        let directory = url.deletingLastPathComponent()
+        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let temporary = directory.appendingPathComponent(".\(url.lastPathComponent).\(UUID().uuidString).tmp")
+        let descriptor = open(temporary.path, O_WRONLY | O_CREAT | O_EXCL, 0o600)
+        guard descriptor >= 0 else { return false }
+        let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+        do {
+            try handle.write(contentsOf: data)
+            try handle.synchronize()
+            try handle.close()
+        } catch {
+            try? handle.close()
+            unlink(temporary.path)
+            return false
+        }
+        guard rename(temporary.path, url.path) == 0 else {
+            unlink(temporary.path)
+            return false
+        }
+        return true
+    }
+}
+
+// MARK: - Pairing code
+
+struct PhoneSyncPairingCode: Equatable, Sendable {
+    let pin: String
+    let expiresAt: Date
+}
+
+/// The one pairing code that may be live: six digits, five minutes, one use, five tries.
+final class PhoneSyncPairing: @unchecked Sendable {
+    private struct Active {
+        let pin: String
+        let expiresAt: Date
+        var failures = 0
+    }
+
+    private let lock = NSLock()
+    private var active: Active?
+    private let now: () -> Date
+    private let makePIN: () -> String
+
+    init(now: @escaping () -> Date = Date.init, makePIN: @escaping () -> String = PhoneSyncCrypto.makePIN) {
+        self.now = now
+        self.makePIN = makePIN
+    }
+
+    /// Starts a fresh code, replacing any earlier one.
+    @discardableResult
+    func begin() -> PhoneSyncPairingCode {
+        lock.lock()
+        defer { lock.unlock() }
+        let code = Active(pin: makePIN(), expiresAt: now().addingTimeInterval(PhoneSyncProtocol.pinLifetime))
+        active = code
+        return PhoneSyncPairingCode(pin: code.pin, expiresAt: code.expiresAt)
+    }
+
+    func cancel() {
+        lock.lock()
+        active = nil
+        lock.unlock()
+    }
+
+    /// The live code, or nil once it expired, was used, or ran out of tries.
+    var current: PhoneSyncPairingCode? {
+        lock.lock()
+        defer { lock.unlock() }
+        return liveLocked().map { PhoneSyncPairingCode(pin: $0.pin, expiresAt: $0.expiresAt) }
+    }
+
+    var isActive: Bool { current != nil }
+
+    /// True once, for the right code. A wrong guess counts against the code; the fifth ends it.
+    func redeem(_ candidate: String) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard var code = liveLocked() else { return false }
+        if PhoneSyncCrypto.constantTimeEquals(candidate, code.pin) {
+            active = nil
+            return true
+        }
+        code.failures += 1
+        active = code.failures >= PhoneSyncProtocol.maxPinAttempts ? nil : code
+        return false
+    }
+
+    private func liveLocked() -> Active? {
+        guard let code = active else { return nil }
+        guard now() < code.expiresAt else {
+            active = nil
+            return nil
+        }
+        return code
+    }
+}
+
+// MARK: - Paired devices
+
+struct PhoneSyncDevice: Codable, Equatable, Identifiable, Sendable {
+    var deviceId: String
+    var deviceName: String
+    /// SHA-256 of the bearer token. The token itself is only ever held by the iPhone.
+    var tokenHash: String
+    var pairedAt: Double
+    var lastSyncedAt: Double?
+
+    var id: String { deviceId }
+}
+
+/// Paired iPhones in `phone-sync-devices.json` (mode 0600).
+final class PhoneSyncDeviceStore: @unchecked Sendable {
+    private struct File: Codable {
+        var version = 1
+        var devices: [PhoneSyncDevice] = []
+    }
+
+    private let url: URL
+    private let lock = NSLock()
+    private var loaded: [PhoneSyncDevice]?
+
+    init(url: URL = Paths.support.appendingPathComponent("phone-sync-devices.json")) {
+        self.url = url
+    }
+
+    var devices: [PhoneSyncDevice] {
+        lock.lock()
+        defer { lock.unlock() }
+        return loadLocked()
+    }
+
+    /// Pairs a device and returns its new token. Pairing the same device again replaces its old
+    /// token.
+    func pair(deviceId: String, deviceName: String, now: Date = Date()) -> String {
+        let token = PhoneSyncCrypto.makeToken()
+        lock.lock()
+        defer { lock.unlock() }
+        var all = loadLocked().filter { !PhoneSyncText.sameID($0.deviceId, deviceId) }
+        all.append(PhoneSyncDevice(
+            deviceId: deviceId, deviceName: deviceName, tokenHash: PhoneSyncCrypto.sha256Hex(token),
+            pairedAt: now.timeIntervalSince1970, lastSyncedAt: nil))
+        if all.count > PhoneSyncProtocol.maxDevices {
+            // Make room by dropping whichever device has been quiet the longest.
+            all.sort { ($0.lastSyncedAt ?? $0.pairedAt) < ($1.lastSyncedAt ?? $1.pairedAt) }
+            all.removeFirst(all.count - PhoneSyncProtocol.maxDevices)
+        }
+        all.sort { $0.pairedAt < $1.pairedAt }
+        saveLocked(all)
+        return token
+    }
+
+    /// The device a bearer token belongs to. Every paired token is compared, in constant time.
+    func authenticate(token: String) -> PhoneSyncDevice? {
+        let candidate = PhoneSyncCrypto.sha256Hex(token)
+        lock.lock()
+        defer { lock.unlock() }
+        var match: PhoneSyncDevice?
+        for device in loadLocked() where PhoneSyncCrypto.constantTimeEquals(device.tokenHash, candidate) {
+            match = device
+        }
+        return match
+    }
+
+    @discardableResult
+    func unpair(deviceId: String) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        let all = loadLocked()
+        let kept = all.filter { !PhoneSyncText.sameID($0.deviceId, deviceId) }
+        guard kept.count != all.count else { return false }
+        saveLocked(kept)
+        return true
+    }
+
+    func markSynced(deviceId: String, deviceName: String?, at date: Date) {
+        lock.lock()
+        defer { lock.unlock() }
+        var all = loadLocked()
+        guard let index = all.firstIndex(where: { PhoneSyncText.sameID($0.deviceId, deviceId) }) else { return }
+        all[index].lastSyncedAt = date.timeIntervalSince1970
+        if let deviceName, !deviceName.isEmpty { all[index].deviceName = deviceName }
+        saveLocked(all)
+    }
+
+    private func loadLocked() -> [PhoneSyncDevice] {
+        if let loaded { return loaded }
+        let file = (try? Data(contentsOf: url)).flatMap { try? JSONDecoder().decode(File.self, from: $0) }
+        let devices = file?.devices ?? []
+        loaded = devices
+        return devices
+    }
+
+    private func saveLocked(_ devices: [PhoneSyncDevice]) {
+        loaded = devices
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        guard let data = try? encoder.encode(File(devices: devices)) else { return }
+        if !PhoneSyncFiles.writePrivate(data, to: url) {
+            Log.info("phone sync: could not save paired devices")
+        }
+    }
+}
+
+// MARK: - Last-writer-wins tables (vocabulary, snippets)
+
+/// One synced entry: `key` is how this Mac's config names it, `value` what it holds.
+struct PhoneSyncRecord: Codable, Equatable, Sendable {
+    var id: String
+    var key: String
+    var value: String
+    var updatedAt: Double
+    var deleted: Bool
+}
+
+/// Who changed what last, for entries the config stores without identifiers or timestamps. The
+/// config stays the source of truth: `reconcile` notices local edits, `merge` takes remote ones.
+struct PhoneSyncTable: Codable, Equatable, Sendable {
+    enum Edit: Equatable, Sendable {
+        case set(key: String, value: String)
+        case remove(key: String)
+    }
+
+    static let tombstoneLifetime: TimeInterval = 180 * 24 * 3600
+    static let maxTombstones = 2000
+
+    var records: [PhoneSyncRecord] = []
+
+    /// A local change is always newer than what it replaces, whatever the clocks say.
+    private static func after(_ previous: Double, _ now: Double) -> Double {
+        max(now, previous + 0.001)
+    }
+
+    private func liveIndex(forKey key: String) -> Int? {
+        records.firstIndex { !$0.deleted && $0.key == key }
+    }
+
+    /// Records what changed on this Mac since last time: new entries, edits and removals.
+    @discardableResult
+    mutating func reconcile(with current: [(key: String, value: String)], now: Double) -> Bool {
+        var changed = false
+        var present = Set<String>()
+        for item in current where !item.key.isEmpty && present.insert(item.key).inserted {
+            if let index = liveIndex(forKey: item.key) {
+                guard records[index].value != item.value else { continue }
+                records[index].value = item.value
+                records[index].updatedAt = Self.after(records[index].updatedAt, now)
+            } else if let index = records.lastIndex(where: { $0.deleted && $0.key == item.key }) {
+                // Added back after a removal: the same entry returns, rather than a twin.
+                records[index].deleted = false
+                records[index].value = item.value
+                records[index].updatedAt = Self.after(records[index].updatedAt, now)
+            } else {
+                records.append(PhoneSyncRecord(
+                    id: UUID().uuidString, key: item.key, value: item.value, updatedAt: now, deleted: false))
+            }
+            changed = true
+        }
+        for index in records.indices where !records[index].deleted && !present.contains(records[index].key) {
+            records[index].deleted = true
+            records[index].updatedAt = Self.after(records[index].updatedAt, now)
+            changed = true
+        }
+        return changed
+    }
+
+    /// Takes entries from the other device, newest edit winning, and returns the edits this
+    /// Mac's config needs. An entry this Mac holds is only replaced by a newer one.
+    mutating func merge(_ inbound: [PhoneSyncRecord], now: Double) -> [Edit] {
+        var newest: [String: PhoneSyncRecord] = [:]
+        var order: [String] = []
+        for entry in inbound {
+            let id = entry.id.lowercased()
+            if let seen = newest[id] {
+                if entry.updatedAt > seen.updatedAt { newest[id] = entry }
+            } else {
+                newest[id] = entry
+                order.append(id)
+            }
+        }
+
+        var edits: [Edit] = []
+        for id in order {
+            guard let entry = newest[id] else { continue }
+            if let index = records.firstIndex(where: { $0.id.lowercased() == id }) {
+                let existing = records[index]
+                guard entry.updatedAt > existing.updatedAt else { continue }
+                if entry.deleted {
+                    records[index].deleted = true
+                    records[index].updatedAt = entry.updatedAt
+                    if !existing.deleted { edits.append(.remove(key: existing.key)) }
+                    continue
+                }
+                if let rival = liveIndex(forKey: entry.key), rival != index {
+                    if records[rival].updatedAt >= entry.updatedAt {
+                        // Another entry already holds this phrase and is newer: this one folds into it.
+                        if !existing.deleted { edits.append(.remove(key: existing.key)) }
+                        records[index].deleted = true
+                        records[index].updatedAt = Self.after(entry.updatedAt, now)
+                        continue
+                    }
+                    records[rival].deleted = true
+                    records[rival].updatedAt = Self.after(records[rival].updatedAt, now)
+                }
+                if !existing.deleted && existing.key != entry.key { edits.append(.remove(key: existing.key)) }
+                records[index] = PhoneSyncRecord(
+                    id: existing.id, key: entry.key, value: entry.value, updatedAt: entry.updatedAt, deleted: false)
+                edits.append(.set(key: entry.key, value: entry.value))
+            } else if entry.deleted {
+                records.append(entry)
+            } else {
+                if let rival = liveIndex(forKey: entry.key) {
+                    if records[rival].updatedAt >= entry.updatedAt {
+                        // Both devices made this phrase on their own and this Mac's is newer. Keep
+                        // one: the other device's copy is retired so the two never disagree.
+                        var retired = entry
+                        retired.deleted = true
+                        retired.updatedAt = Self.after(entry.updatedAt, now)
+                        records.append(retired)
+                        continue
+                    }
+                    records[rival].deleted = true
+                    records[rival].updatedAt = Self.after(records[rival].updatedAt, now)
+                }
+                records.append(entry)
+                edits.append(.set(key: entry.key, value: entry.value))
+            }
+        }
+        return edits
+    }
+
+    /// Forgets removals nobody can still be waiting to hear about.
+    mutating func prune(now: Double) {
+        records.removeAll { $0.deleted && now - $0.updatedAt > Self.tombstoneLifetime }
+        let tombstones = records.filter(\.deleted)
+        guard tombstones.count > Self.maxTombstones else { return }
+        let cutoff = tombstones.map(\.updatedAt).sorted()[tombstones.count - Self.maxTombstones]
+        records.removeAll { $0.deleted && $0.updatedAt < cutoff }
+    }
+}
+
+/// Vocabulary on the wire is `spoken → replacement`. This Mac keeps two lists: words to listen
+/// for (`vocabulary`), sent as a word that replaces itself, and `replacements`.
+enum PhoneSyncVocabulary {
+    private static let termPrefix = "t:"
+    private static let replacementPrefix = "r:"
+
+    static func items(in config: Config) -> [(key: String, value: String)] {
+        var items: [(key: String, value: String)] = []
+        for term in config.vocabulary {
+            let trimmed = term.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, trimmed == term else { continue }
+            items.append((termPrefix + term, term))
+        }
+        for (spoken, replacement) in config.replacements.sorted(by: { $0.key < $1.key })
+        where !spoken.isEmpty && !replacement.isEmpty && spoken != replacement {
+            items.append((replacementPrefix + spoken, replacement))
+        }
+        return items
+    }
+
+    static func record(from entry: YapSyncVocabularyEntry) -> PhoneSyncRecord? {
+        guard let id = PhoneSyncLimits.identifier(entry.id), entry.updatedAt.isFinite, entry.updatedAt >= 0 else {
+            return nil
+        }
+        let spoken = PhoneSyncText.clean(entry.spoken, limit: PhoneSyncLimits.phrase)
+        let replacement = String(entry.replacement.trimmingCharacters(in: .whitespacesAndNewlines)
+            .prefix(PhoneSyncLimits.replacement))
+        if spoken.isEmpty {
+            guard entry.deleted else { return nil }
+            return PhoneSyncRecord(id: id, key: "", value: "", updatedAt: entry.updatedAt, deleted: true)
+        }
+        let isTerm = replacement.isEmpty || replacement == spoken
+        return PhoneSyncRecord(
+            id: id, key: (isTerm ? termPrefix : replacementPrefix) + spoken, value: isTerm ? spoken : replacement,
+            updatedAt: entry.updatedAt, deleted: entry.deleted)
+    }
+
+    static func entry(from record: PhoneSyncRecord) -> YapSyncVocabularyEntry {
+        YapSyncVocabularyEntry(
+            id: record.id, spoken: String(record.key.dropFirst(2)), replacement: record.value,
+            updatedAt: record.updatedAt, deleted: record.deleted)
+    }
+
+    static func apply(_ edits: [PhoneSyncTable.Edit], to config: inout Config) {
+        for edit in edits {
+            switch edit {
+            case .set(let key, let value):
+                let name = String(key.dropFirst(2))
+                if key.hasPrefix(termPrefix) {
+                    if !config.vocabulary.contains(name) { config.vocabulary.append(name) }
+                } else {
+                    config.replacements[name] = value
+                }
+            case .remove(let key):
+                let name = String(key.dropFirst(2))
+                if key.hasPrefix(termPrefix) {
+                    config.vocabulary.removeAll { $0 == name }
+                } else {
+                    config.replacements.removeValue(forKey: name)
+                }
+            }
+        }
+    }
+}
+
+enum PhoneSyncSnippets {
+    static func items(in config: Config) -> [(key: String, value: String)] {
+        config.snippets.sorted { $0.key < $1.key }
+            .filter { !$0.key.isEmpty && !$0.value.isEmpty }
+            .map { (key: $0.key, value: $0.value) }
+    }
+
+    static func record(from snippet: YapSyncSnippet) -> PhoneSyncRecord? {
+        guard let id = PhoneSyncLimits.identifier(snippet.id), snippet.updatedAt.isFinite, snippet.updatedAt >= 0 else {
+            return nil
+        }
+        let trigger = PhoneSyncText.clean(snippet.trigger, limit: PhoneSyncLimits.phrase)
+        let expansion = String(snippet.expansion.prefix(PhoneSyncLimits.expansion))
+        if trigger.isEmpty || expansion.isEmpty {
+            guard snippet.deleted else { return nil }
+            return PhoneSyncRecord(id: id, key: trigger, value: "", updatedAt: snippet.updatedAt, deleted: true)
+        }
+        return PhoneSyncRecord(
+            id: id, key: trigger, value: expansion, updatedAt: snippet.updatedAt, deleted: snippet.deleted)
+    }
+
+    static func snippet(from record: PhoneSyncRecord) -> YapSyncSnippet {
+        YapSyncSnippet(
+            id: record.id, trigger: record.key, expansion: record.value, updatedAt: record.updatedAt,
+            deleted: record.deleted)
+    }
+
+    static func apply(_ edits: [PhoneSyncTable.Edit], to config: inout Config) {
+        for edit in edits {
+            switch edit {
+            case .set(let key, let value): config.snippets[key] = value
+            case .remove(let key): config.snippets.removeValue(forKey: key)
+            }
+        }
+    }
+}
+
+enum PhoneSyncLimits {
+    static let identifierLength = 128
+    static let phrase = 200
+    static let replacement = 4000
+    static let expansion = 20_000
+    static let dictationText = 100_000
+    static let deviceName = 64
+    static let entriesPerList = 5000
+
+    static func identifier(_ raw: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.count <= identifierLength,
+              trimmed.unicodeScalars.allSatisfy({ !CharacterSet.controlCharacters.contains($0) })
+        else { return nil }
+        return trimmed
+    }
+}
+
+/// The LWW tables, kept in `phone-sync-state.json` (mode 0600) next to the paired devices.
+struct PhoneSyncState: Codable, Equatable, Sendable {
+    var version = 1
+    var vocabulary = PhoneSyncTable()
+    var snippets = PhoneSyncTable()
+
+    static func load(from url: URL) -> PhoneSyncState {
+        (try? Data(contentsOf: url)).flatMap { try? JSONDecoder().decode(PhoneSyncState.self, from: $0) }
+            ?? PhoneSyncState()
+    }
+
+    func save(to url: URL) {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        guard let data = try? encoder.encode(self) else { return }
+        PhoneSyncFiles.writePrivate(data, to: url)
+    }
+}
+
+// MARK: - Dictations
+
+enum PhoneSyncDictations {
+    static let iPhoneSources: Set<String> = ["keyboard", "app", "actionButton"]
+    /// How far back in `history.jsonl` a sync looks.
+    static let historyScanLimit = 1000
+
+    private static let formatterLock = NSLock()
+    private static let formatter = ISO8601DateFormatter()
+
+    static func timestamp(_ date: Date) -> String {
+        formatterLock.lock()
+        defer { formatterLock.unlock() }
+        return formatter.string(from: date)
+    }
+
+    /// The identifier this Mac gives one of its own dictations.
+    static func localID(for entry: HistoryEntry) -> String {
+        PhoneSyncText.stableID("yap.dictation.v1", entry.at, entry.text)
+    }
+
+    /// This Mac's newest dictations since `since`, oldest first, without the ones that came from
+    /// `deviceId` in the first place.
+    static func outbound(
+        from history: [HistoryEntry], since: Double, excludingDevice deviceId: String,
+        limit: Int = PhoneSyncProtocol.maxDictations
+    ) -> [YapSyncDictation] {
+        // History is stamped to the second, so a dictation made in the same second as the last
+        // sync would otherwise be skipped for good. Sending one twice is harmless: same id.
+        let threshold = since > 0 ? since.rounded(.down) - 1 : -Double.infinity
+        var picked: [YapSyncDictation] = []
+        for entry in history {
+            guard let date = entry.date else { continue }
+            let createdAt = date.timeIntervalSince1970
+            guard createdAt >= threshold else { continue }
+            if let origin = entry.syncDevice, PhoneSyncText.sameID(origin, deviceId) { continue }
+            let text = entry.text
+            guard !text.isEmpty else { continue }
+            picked.append(YapSyncDictation(
+                id: entry.syncId ?? localID(for: entry), text: text, rawText: entry.raw ?? text,
+                createdAt: createdAt, source: entry.syncId == nil ? "mac" : (entry.syncSource ?? "app"),
+                wordCount: PhoneSyncText.wordCount(text)))
+        }
+        picked.sort { $0.createdAt > $1.createdAt }
+        return picked.prefix(max(0, limit)).reversed()
+    }
+
+    /// History lines for what an iPhone sent. Leaves out anything that started on this Mac.
+    static func inbound(
+        _ dictations: [YapSyncDictation], from device: PhoneSyncDevice, knownLocalIDs: Set<String>, now: Date
+    ) -> [HistoryEntry] {
+        var seen = Set<String>()
+        var entries: [HistoryEntry] = []
+        for dictation in dictations.prefix(PhoneSyncLimits.entriesPerList) {
+            guard let id = PhoneSyncLimits.identifier(dictation.id), seen.insert(id.lowercased()).inserted,
+                  dictation.source != "mac", !knownLocalIDs.contains(id.lowercased()),
+                  dictation.createdAt.isFinite, dictation.createdAt > 0
+            else { continue }
+            let text = String(dictation.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                .prefix(PhoneSyncLimits.dictationText))
+            guard !text.isEmpty else { continue }
+            let raw = String(dictation.rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+                .prefix(PhoneSyncLimits.dictationText))
+            // A phone whose clock runs ahead must not plant dictations in the future.
+            let created = min(Date(timeIntervalSince1970: dictation.createdAt), now)
+            entries.append(HistoryEntry(
+                at: timestamp(created), text: text, raw: raw.isEmpty || raw == text ? nil : raw,
+                audioSeconds: nil, transcribeMs: nil, delivery: "iPhone",
+                syncId: id, syncDevice: device.deviceId,
+                syncSource: iPhoneSources.contains(dictation.source) ? dictation.source : "app"))
+        }
+        return entries
+    }
+}
+
+// MARK: - Recent turns
+
+enum PhoneSyncTurns {
+    /// The last half hour of Ambient and meeting turns, oldest first. With the Ambient Vault on
+    /// nothing is returned at all, and a vault-encrypted session is never read.
+    static func recent(
+        now: Date = Date(),
+        activeMeeting: LiveMeetingRecapInput? = nil,
+        liveAmbient: LiveAmbientRecapInput? = nil,
+        meetingsRoot: URL = MeetingStore.rootDirectory,
+        ambientVaultEnabled: Bool,
+        isSessionEncrypted: (URL) -> Bool = { AmbientVault.isSessionEncrypted(in: $0) }
+    ) -> [YapSyncAmbientTurn] {
+        guard !ambientVaultEnabled, liveAmbient?.isVaultLocked != true else { return [] }
+        let collected = QuickRecapCollector.collectTurns(
+            windowSeconds: PhoneSyncProtocol.ambientWindow, now: now, activeMeeting: activeMeeting,
+            liveAmbient: liveAmbient, meetingsRoot: meetingsRoot, ambientVaultEnabled: false,
+            isSessionEncrypted: isSessionEncrypted)
+        return collected.turns.suffix(PhoneSyncProtocol.maxAmbientTurns).map { turn in
+            let name = turn.id.hasPrefix("live-mtg-") ? String(turn.id.dropFirst("live-mtg-".count)) : turn.id
+            return YapSyncAmbientTurn(
+                id: PhoneSyncText.stableID("yap.turn.v1", name), speaker: turn.speakerLabel, text: turn.text,
+                timestamp: turn.timestamp.timeIntervalSince1970, source: turn.isAmbient ? "ambient" : "meeting")
+        }
+    }
+}
+
+// MARK: - HTTP
+
+struct PhoneSyncHTTPRequest: Equatable, Sendable {
+    var method: String
+    var path: String
+    /// Header names lowercased.
+    var headers: [String: String] = [:]
+    var body = Data()
+}
+
+struct PhoneSyncHTTPResponse: Equatable, Sendable {
+    var status: Int
+    var body: Data
+    var headers: [String: String] = [:]
+
+    static func json<Value: Encodable>(_ status: Int, _ value: Value, headers: [String: String] = [:])
+        -> PhoneSyncHTTPResponse
+    {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        let body = (try? encoder.encode(value)) ?? Data("{}".utf8)
+        return PhoneSyncHTTPResponse(status: status, body: body, headers: headers)
+    }
+
+    static func error(_ status: Int, _ message: String, headers: [String: String] = [:]) -> PhoneSyncHTTPResponse {
+        json(status, YapSyncError(error: message), headers: headers)
+    }
+
+    static func reason(_ status: Int) -> String {
+        switch status {
+        case 200: return "OK"
+        case 400: return "Bad Request"
+        case 401: return "Unauthorized"
+        case 403: return "Forbidden"
+        case 404: return "Not Found"
+        case 405: return "Method Not Allowed"
+        case 408: return "Request Timeout"
+        case 411: return "Length Required"
+        case 413: return "Content Too Large"
+        case 431: return "Request Header Fields Too Large"
+        case 501: return "Not Implemented"
+        case 503: return "Service Unavailable"
+        case 505: return "HTTP Version Not Supported"
+        default: return "Error"
+        }
+    }
+
+    /// The bytes to put on the wire. Every response closes its connection.
+    func serialized() -> Data {
+        var head = "HTTP/1.1 \(status) \(Self.reason(status))\r\n"
+        head += "Content-Type: application/json; charset=utf-8\r\n"
+        head += "Content-Length: \(body.count)\r\n"
+        head += "Cache-Control: no-store\r\n"
+        head += "X-Content-Type-Options: nosniff\r\n"
+        for (name, value) in headers.sorted(by: { $0.key < $1.key }) {
+            head += "\(name): \(value)\r\n"
+        }
+        head += "Connection: close\r\n\r\n"
+        var data = Data(head.utf8)
+        data.append(body)
+        return data
+    }
+}
+
+/// Collects one HTTP/1.1 request from a socket. Anything it does not fully understand is refused:
+/// no chunked bodies, no folded headers, no conflicting lengths, nothing over the size limits.
+struct PhoneSyncHTTPAccumulator {
+    enum Result: Equatable {
+        case incomplete
+        case request(PhoneSyncHTTPRequest)
+        case failure(status: Int, message: String)
+    }
+
+    private struct Head {
+        var request: PhoneSyncHTTPRequest
+        var bodyStart: Int
+        var contentLength: Int
+    }
+
+    private var buffer = Data()
+    private var head: Head?
+    private var finished: Result?
+
+    mutating func append(_ data: Data) -> Result {
+        if let finished { return finished }
+        buffer.append(data)
+        let result = advance()
+        if result != .incomplete { finished = result }
+        return result
+    }
+
+    private mutating func advance() -> Result {
+        if head == nil {
+            let window = buffer.prefix(PhoneSyncProtocol.maxHeaderBytes + 4)
+            guard let terminator = window.range(of: Data("\r\n\r\n".utf8)) else {
+                return buffer.count > PhoneSyncProtocol.maxHeaderBytes
+                    ? .failure(status: 431, message: "Request headers are too large") : .incomplete
+            }
+            switch Self.parseHead(buffer.subdata(in: buffer.startIndex..<terminator.lowerBound)) {
+            case .failure(let status, let message):
+                return .failure(status: status, message: message)
+            case .success(let request, let contentLength):
+                head = Head(
+                    request: request, bodyStart: terminator.upperBound - buffer.startIndex,
+                    contentLength: contentLength)
+            }
+        }
+        guard let head else { return .incomplete }
+        let available = buffer.count - head.bodyStart
+        guard available >= head.contentLength else { return .incomplete }
+        var request = head.request
+        let start = buffer.startIndex + head.bodyStart
+        request.body = buffer.subdata(in: start..<(start + head.contentLength))
+        return .request(request)
+    }
+
+    private enum HeadResult {
+        case success(PhoneSyncHTTPRequest, contentLength: Int)
+        case failure(status: Int, message: String)
+    }
+
+    private static let tokenCharacters = CharacterSet(
+        charactersIn: "!#$%&'*+-.^_`|~0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ")
+
+    private static func isToken(_ text: String) -> Bool {
+        !text.isEmpty && text.unicodeScalars.allSatisfy(tokenCharacters.contains)
+    }
+
+    private static func parseHead(_ data: Data) -> HeadResult {
+        guard let text = String(data: data, encoding: .utf8),
+              text.unicodeScalars.allSatisfy({ $0.value >= 0x20 && $0.value != 0x7F || $0 == "\r" || $0 == "\n" || $0 == "\t" })
+        else { return .failure(status: 400, message: "Malformed request") }
+        let lines = text.components(separatedBy: "\r\n")
+        guard let requestLine = lines.first, !requestLine.contains("\n"), !requestLine.contains("\r") else {
+            return .failure(status: 400, message: "Malformed request")
+        }
+        let parts = requestLine.split(separator: " ", omittingEmptySubsequences: false).map(String.init)
+        guard parts.count == 3, isToken(parts[0]) else {
+            return .failure(status: 400, message: "Malformed request line")
+        }
+        guard parts[2] == "HTTP/1.1" || parts[2] == "HTTP/1.0" else {
+            return .failure(status: 505, message: "Unsupported HTTP version")
+        }
+        let target = parts[1]
+        guard target.hasPrefix("/"), target.count <= 2048, !target.contains("\t") else {
+            return .failure(status: 400, message: "Malformed request target")
+        }
+        let path = String(target.prefix { $0 != "?" && $0 != "#" })
+
+        var headers: [String: String] = [:]
+        guard lines.count - 1 <= 100 else {
+            return .failure(status: 431, message: "Too many request headers")
+        }
+        for line in lines.dropFirst() {
+            guard !line.contains("\n"), !line.contains("\r"), let colon = line.firstIndex(of: ":") else {
+                return .failure(status: 400, message: "Malformed header")
+            }
+            let name = String(line[..<colon])
+            // A name with spaces or a line that starts with one is a folded or smuggled header.
+            guard isToken(name) else { return .failure(status: 400, message: "Malformed header") }
+            let value = line[line.index(after: colon)...].trimmingCharacters(in: CharacterSet(charactersIn: " \t"))
+            let key = name.lowercased()
+            if let existing = headers[key] {
+                guard key != "content-length" && key != "authorization" && key != "host" else {
+                    return .failure(status: 400, message: "Repeated \(name) header")
+                }
+                headers[key] = existing + ", " + value
+            } else {
+                headers[key] = value
+            }
+        }
+        guard headers["transfer-encoding"] == nil else {
+            return .failure(status: 501, message: "Chunked requests are not supported")
+        }
+
+        let method = parts[0]
+        var contentLength = 0
+        if let raw = headers["content-length"] {
+            guard !raw.isEmpty, raw.count <= 10, raw.unicodeScalars.allSatisfy({ ("0"..."9").contains($0) }),
+                  let length = Int(raw)
+            else { return .failure(status: 400, message: "Malformed Content-Length") }
+            guard length <= PhoneSyncProtocol.maxBodyBytes else {
+                return .failure(status: 413, message: "Request body is larger than 2 MB")
+            }
+            contentLength = length
+        } else if method == "POST" || method == "PUT" || method == "PATCH" {
+            return .failure(status: 411, message: "Content-Length is required")
+        }
+        return .success(
+            PhoneSyncHTTPRequest(method: method, path: path, headers: headers), contentLength: contentLength)
+    }
+}
+
+// MARK: - Engine
+
+/// What reached the server: the address the iPhone dialed (so pairing can hand it back).
+struct PhoneSyncConnectionInfo: Equatable, Sendable {
+    var localHost: String?
+    var port: UInt16
+}
+
+/// Answers the three endpoints. Knows nothing about sockets, so tests can drive it directly.
+final class PhoneSyncEngine: @unchecked Sendable {
+    struct Host {
+        var readConfig: @MainActor () -> Config
+        var applyConfig: @MainActor (Config) -> Void
+        var historyURL: URL = Paths.history
+        /// Dictations from an iPhone were added to history.
+        var historyChanged: @MainActor () -> Void = {}
+        /// Recent Ambient and meeting turns, already cleared against the Ambient Vault.
+        var recentTurns: (Date) async -> [YapSyncAmbientTurn] = { _ in [] }
+        var macName: () -> String = { PhoneSyncNetwork.macName }
+        var fallbackHost: () -> String? = { PhoneSyncNetwork.addresses().preferred }
+        var now: () -> Date = Date.init
+    }
+
+    let pairing: PhoneSyncPairing
+    let devices: PhoneSyncDeviceStore
+    /// Called (on any thread) when the pairing code or the paired devices changed.
+    var onChange: (() -> Void)?
+
+    private let host: Host
+    private let stateURL: URL
+    /// Main thread only.
+    private var state: PhoneSyncState?
+    private let persistQueue = DispatchQueue(label: "yap.phone-sync.state", qos: .utility)
+
+    init(
+        host: Host,
+        devices: PhoneSyncDeviceStore = PhoneSyncDeviceStore(),
+        stateURL: URL = Paths.support.appendingPathComponent("phone-sync-state.json"),
+        pairing: PhoneSyncPairing? = nil
+    ) {
+        self.host = host
+        self.devices = devices
+        self.stateURL = stateURL
+        self.pairing = pairing ?? PhoneSyncPairing(now: host.now)
+    }
+
+    var macName: String { PhoneSyncText.clean(host.macName(), limit: 64) }
+
+    func respond(to request: PhoneSyncHTTPRequest, connection: PhoneSyncConnectionInfo) async -> PhoneSyncHTTPResponse {
+        // Yap on iPhone never sends `Origin`; a web page does. That keeps a page open in some
+        // browser on this network from guessing codes or probing the server.
+        guard request.headers["origin"] == nil else { return .error(403, "Forbidden") }
+        switch request.path {
+        case "/v1/ping":
+            guard request.method == "GET" else { return .error(405, "Method not allowed", headers: ["Allow": "GET"]) }
+            return .json(200, YapSyncPing(macName: macName, pairingActive: pairing.isActive))
+        case "/v1/pair":
+            guard request.method == "POST" else { return .error(405, "Method not allowed", headers: ["Allow": "POST"]) }
+            return pair(request, connection: connection)
+        case "/v1/sync":
+            guard request.method == "POST" else { return .error(405, "Method not allowed", headers: ["Allow": "POST"]) }
+            guard let device = authenticate(request) else {
+                return .error(401, "Unauthorized", headers: ["WWW-Authenticate": "Bearer"])
+            }
+            guard let payload = try? JSONDecoder().decode(YapSyncPayload.self, from: request.body) else {
+                return .error(400, "Invalid JSON body")
+            }
+            return .json(200, await sync(payload, device: device))
+        default:
+            return .error(404, "Not found")
+        }
+    }
+
+    private func authenticate(_ request: PhoneSyncHTTPRequest) -> PhoneSyncDevice? {
+        guard let header = request.headers["authorization"] else { return nil }
+        let parts = header.split(separator: " ", omittingEmptySubsequences: true)
+        guard parts.count == 2, parts[0].caseInsensitiveCompare("Bearer") == .orderedSame else { return nil }
+        let token = String(parts[1])
+        guard token.utf8.count == 64, token.utf8.allSatisfy({ ($0 >= 0x30 && $0 <= 0x39) || ($0 >= 0x61 && $0 <= 0x66) })
+        else { return nil }
+        return devices.authenticate(token: token)
+    }
+
+    private func pair(_ request: PhoneSyncHTTPRequest, connection: PhoneSyncConnectionInfo) -> PhoneSyncHTTPResponse {
+        let refusal = PhoneSyncHTTPResponse.error(403, "Invalid or expired pairing code")
+        guard pairing.isActive else { return refusal }
+        guard let body = try? JSONDecoder().decode(YapSyncPairRequest.self, from: request.body),
+              let deviceId = PhoneSyncLimits.identifier(body.deviceId)
+        else { return .error(400, "Invalid JSON body") }
+        guard pairing.redeem(body.pin) else {
+            onChange?()
+            return refusal
+        }
+        let cleaned = PhoneSyncText.clean(body.deviceName, limit: PhoneSyncLimits.deviceName)
+        let token = devices.pair(
+            deviceId: deviceId, deviceName: cleaned.isEmpty ? "iPhone" : cleaned, now: host.now())
+        Log.info("phone sync: paired a new device")
+        onChange?()
+        return .json(200, YapSyncPairResponse(
+            token: token, macName: macName, host: connection.localHost ?? host.fallbackHost() ?? "",
+            port: Int(connection.port)))
+    }
+
+    private func sync(_ payload: YapSyncPayload, device: PhoneSyncDevice) async -> YapSyncResponse {
+        let now = host.now()
+        let stamp = now.timeIntervalSince1970
+
+        // Vocabulary and snippets: one uninterrupted pass on the main thread, where the config lives.
+        let shared: (config: Config, vocabulary: [YapSyncVocabularyEntry], snippets: [YapSyncSnippet]) =
+            await MainActor.run {
+                var config = host.readConfig()
+                var state = self.state ?? PhoneSyncState.load(from: stateURL)
+                let before = state
+                state.vocabulary.reconcile(with: PhoneSyncVocabulary.items(in: config), now: stamp)
+                state.snippets.reconcile(with: PhoneSyncSnippets.items(in: config), now: stamp)
+                let vocabularyEdits = state.vocabulary.merge(
+                    payload.vocabulary.prefix(PhoneSyncLimits.entriesPerList).compactMap(PhoneSyncVocabulary.record),
+                    now: stamp)
+                let snippetEdits = state.snippets.merge(
+                    payload.snippets.prefix(PhoneSyncLimits.entriesPerList).compactMap(PhoneSyncSnippets.record),
+                    now: stamp)
+                state.vocabulary.prune(now: stamp)
+                state.snippets.prune(now: stamp)
+                if !vocabularyEdits.isEmpty || !snippetEdits.isEmpty {
+                    let previous = config
+                    PhoneSyncVocabulary.apply(vocabularyEdits, to: &config)
+                    PhoneSyncSnippets.apply(snippetEdits, to: &config)
+                    if config != previous { host.applyConfig(config) }
+                }
+                self.state = state
+                if state != before {
+                    let url = stateURL
+                    persistQueue.async { state.save(to: url) }
+                }
+                return (
+                    config, state.vocabulary.records.map(PhoneSyncVocabulary.entry),
+                    state.snippets.records.map(PhoneSyncSnippets.snippet)
+                )
+            }
+
+        // Dictations: file work, off the main thread. History off means nothing in and nothing out.
+        var outbound: [YapSyncDictation] = []
+        if shared.config.history {
+            let history = History.entries(limit: PhoneSyncDictations.historyScanLimit, from: host.historyURL)
+            let localIDs = Set(history.filter { $0.syncId == nil }.map { PhoneSyncDictations.localID(for: $0).lowercased() })
+            let incoming = PhoneSyncDictations.inbound(
+                payload.dictations, from: device, knownLocalIDs: localIDs, now: now)
+            if History.importSynced(incoming, to: host.historyURL) > 0 {
+                await MainActor.run { host.historyChanged() }
+            }
+            outbound = PhoneSyncDictations.outbound(
+                from: history, since: payload.since, excludingDevice: device.deviceId)
+        }
+
+        let turns = await host.recentTurns(now)
+        let name = PhoneSyncText.clean(payload.deviceName, limit: PhoneSyncLimits.deviceName)
+        devices.markSynced(deviceId: device.deviceId, deviceName: name.isEmpty ? nil : name, at: now)
+        onChange?()
+        return YapSyncResponse(
+            dictations: outbound, vocabulary: shared.vocabulary, snippets: shared.snippets,
+            ambientTurns: Array(turns.suffix(PhoneSyncProtocol.maxAmbientTurns)), serverTime: stamp,
+            macName: macName)
+    }
+
+    /// Waits for pending state writes. Tests only.
+    func flush() {
+        persistQueue.sync {}
+    }
+}

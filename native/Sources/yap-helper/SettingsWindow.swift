@@ -146,8 +146,8 @@ final class AppStore: ObservableObject {
             case "ai", "skills", "agents": return .ai
             case "resources", "usage", "performance", "telemetry": return .resources
             case "dictation", "text", "autosend": return .dictation
-            case "vocabulary", "replacements", "learned": return .vocabulary
-            case "updates", "general", "feedback", "app", "home", "homeHeader": return .general
+            case "vocabulary", "replacements", "snippets", "learned": return .vocabulary
+            case "updates", "general", "feedback", "app", "home", "homeHeader", "iphone", "phonesync": return .general
             default: return nil
             }
         }
@@ -649,6 +649,8 @@ final class AppStore: ObservableObject {
     // Nearby (Voice ID sync now, multi-mic rooms later)
     @Published var nearbySnapshot = NearbySnapshot.empty
     @Published var trustedPeers: [TrustedPeer] = []
+    /// iPhone Sync state, observed by its own Settings section only.
+    let phoneSync = PhoneSyncModel()
     /// Nearby Macs asking to connect to this one, oldest first (drives the floating approval panel).
     @Published var pendingPairingRequests: [CollabPairingRequest] = []
     @Published var voiceprintSyncPhase: VoiceprintSyncPhase = .idle
@@ -5425,7 +5427,10 @@ private struct HistoryRow: View {
     @State private var copied = false
 
     private var detail: String {
-        var parts = [item.entry.delivery.split(separator: "+").map { $0.capitalized }.joined(separator: " and ")]
+        // A dictation synced from a paired device says where it came from, spelled as given.
+        var parts = [item.entry.syncId != nil
+            ? item.entry.delivery
+            : item.entry.delivery.split(separator: "+").map { $0.capitalized }.joined(separator: " and ")]
         if let ms = item.entry.transcribeMs { parts.append("\(Int(ms)) ms") }
         return parts.joined(separator: " · ")
     }
@@ -5558,6 +5563,8 @@ private struct SettingsView: View {
     @State private var newWord = ""
     @State private var newPhrase = ""
     @State private var newReplacement = ""
+    @State private var newSnippetTrigger = ""
+    @State private var newSnippetExpansion = ""
     @State private var newVoiceCommandPhrase = ""
     @State private var newVoiceCommandAction: VoiceCommandRule.Action = .pressReturn
     @State private var newVoiceCommandShortcut = ""
@@ -5609,6 +5616,7 @@ private struct SettingsView: View {
         SearchEntry(id: "vocab-learned", sectionID: "learned", title: "Learned from your fixes", keywords: "learned corrections pronunciation fixes edits mishearing remember forget", category: .vocabulary),
         SearchEntry(id: "vocab-words", sectionID: "vocabulary", title: "Custom vocabulary", keywords: "vocabulary words names terms spelling jargon", category: .vocabulary),
         SearchEntry(id: "vocab-replace", sectionID: "replacements", title: "Text replacements", keywords: "replacements substitute phrase rewrite alias", category: .vocabulary),
+        SearchEntry(id: "vocab-snippets", sectionID: "snippets", title: "Snippets", keywords: "snippets trigger expansion expand shortcut phrase boilerplate address signature iphone sync", category: .vocabulary),
         SearchEntry(id: "meetings-settings", sectionID: "meetings", title: "Meetings & diarization", keywords: "meeting capture online call room mic language hinglish multilingual exclude dictation diarization nemotron wespeaker mood emotion heatmap sensevoice noise denoise localvqe echo reverb cam++ campplus speaker matching embedder auto-identification sensitivity strict balanced relaxed voice id confidence unsure", category: .meetings),
         SearchEntry(id: "lyla", sectionID: "lyla", title: "LYLA assistant (Beta)", keywords: "ambient hey lyla hands-free hands free dictate wake word send message read screen narration custom commands semantic exact phrase trigger threshold script shortcut shell", category: .ambient),
         SearchEntry(id: "ambient-recording", sectionID: "ambient", title: "Always-On Ambient Recording", keywords: "ambient always on listening background capture conversations timeline airpods", category: .ambient),
@@ -5625,6 +5633,7 @@ private struct SettingsView: View {
         SearchEntry(id: "vibes-layout", sectionID: "vibesLayout", title: "Voice Vibes layout style", keywords: "vibes mood emotion layout style almanac portrait field instrument journal poster orbit spotlight appearance", category: .vibes),
         SearchEntry(id: "vibes-mood", sectionID: "vibesMood", title: "Mood analysis & rescan", keywords: "vibes mood model sensevoice emotion download rescan scan meetings analysis retag", category: .vibes),
         SearchEntry(id: "general-feedback", sectionID: "feedback", title: "Feedback & indicators", keywords: "hud floating pill indicator chip sounds clicks history privacy", category: .general),
+        SearchEntry(id: "general-iphone", sectionID: "iphone", title: "iPhone Sync", keywords: "iphone ios phone sync pair pairing code pin tailscale wifi bonjour devices unpair dictations vocabulary snippets", category: .general),
         SearchEntry(id: "general-updates", sectionID: "updates", title: "Software updates", keywords: "update release notes automatic check install version changelog change log what’s new whats new", category: .general),
         SearchEntry(id: "general-app", sectionID: "app", title: "App, login & files", keywords: "start login config json log data folder walkthrough onboarding", category: .general),
     ]
@@ -5686,6 +5695,7 @@ private struct SettingsView: View {
                                 if ids.contains("learned") { learnedSection.id("learned") }
                                 if ids.contains("vocabulary") { vocabularySection.id("vocabulary") }
                                 if ids.contains("replacements") { replacementsSection.id("replacements") }
+                                if ids.contains("snippets") { snippetsSection.id("snippets") }
                                 if ids.contains("meetings") { meetingsSection.id("meetings") }
                                 if ids.contains("nearby") { NearbySettingsSection(store: store).id("nearby") }
                                 if ids.contains("lyla") { LylaSettingsSection(store: store).id("lyla") }
@@ -5696,6 +5706,7 @@ private struct SettingsView: View {
                                 if ids.contains("vibesLayout") { vibesLayoutSection.id("vibesLayout") }
                                 if ids.contains("vibesMood") { vibesMoodSection.id("vibesMood") }
                                 if ids.contains("feedback") { feedbackSection.id("feedback") }
+                                if ids.contains("iphone") { PhoneSyncSettingsSection(store: store).id("iphone") }
                                 if ids.contains("updates") { updatesSection.id(Self.updatesAnchor) }
                                 if ids.contains("app") { appSection.id("app") }
                             }
@@ -5720,6 +5731,7 @@ private struct SettingsView: View {
                                 if showsLearnedSection { learnedSection.id("learned") }
                                 vocabularySection.id("vocabulary")
                                 replacementsSection.id("replacements")
+                                snippetsSection.id("snippets")
                             case .meetings:
                                 meetingsSection.id("meetings")
                                 NearbySettingsSection(store: store).id("nearby")
@@ -5736,6 +5748,7 @@ private struct SettingsView: View {
                             case .general:
                                 homeSection.id("homeHeader")
                                 feedbackSection.id("feedback")
+                                PhoneSyncSettingsSection(store: store).id("iphone")
                                 updatesSection.id(Self.updatesAnchor)
                                 appSection.id("app")
                             }
@@ -5835,7 +5848,8 @@ private struct SettingsView: View {
         switch category {
         case .vocabulary:
             let active = store.learned.filter { $0.status == .active }.count
-            let total = store.config.vocabulary.count + store.config.replacements.count + active
+            let total = store.config.vocabulary.count + store.config.replacements.count
+                + store.config.snippets.count + active
             return total > 0 ? total : nil
         default:
             return nil
@@ -7006,6 +7020,44 @@ private struct SettingsView: View {
         }
     }
 
+    private var snippetsSection: some View {
+        Section {
+            HStack(spacing: 8) {
+                TextField("Trigger", text: $newSnippetTrigger, prompt: Text("When you say"))
+                    .labelsHidden()
+                Image(systemName: "arrow.right")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(.tertiary)
+                TextField("Expansion", text: $newSnippetExpansion, prompt: Text("Yap writes"))
+                    .labelsHidden()
+                    .onSubmit { addSnippet() }
+                Button("Add") { addSnippet() }
+                    .disabled(
+                        newSnippetTrigger.trimmingCharacters(in: .whitespaces).isEmpty
+                            || newSnippetExpansion.trimmingCharacters(in: .whitespaces).isEmpty)
+            }
+
+            ForEach(store.config.snippets.sorted { $0.key.lowercased() < $1.key.lowercased() }, id: \.key) {
+                trigger, expansion in
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Text(trigger).foregroundStyle(.secondary)
+                    Image(systemName: "arrow.right")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(.tertiary)
+                    Text(expansion).lineLimit(2)
+                    Spacer()
+                    RemoveButton(label: "Remove \(trigger)") {
+                        store.updateConfig { $0.snippets.removeValue(forKey: trigger) }
+                    }
+                }
+            }
+        } header: {
+            Text("Snippets")
+        } footer: {
+            footnote("Say the trigger and Yap writes the longer text. Snippets sync with Yap on your iPhone.")
+        }
+    }
+
     private var updatesSection: some View {
         Section {
             Toggle(isOn: binding(\.checkForUpdates)) {
@@ -7169,6 +7221,15 @@ private struct SettingsView: View {
         store.updateConfig { $0.replacements[phrase] = replacement }
         newPhrase = ""
         newReplacement = ""
+    }
+
+    private func addSnippet() {
+        let trigger = newSnippetTrigger.trimmingCharacters(in: .whitespacesAndNewlines)
+        let expansion = newSnippetExpansion.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trigger.isEmpty, !expansion.isEmpty else { return }
+        store.updateConfig { $0.snippets[trigger] = expansion }
+        newSnippetTrigger = ""
+        newSnippetExpansion = ""
     }
 }
 

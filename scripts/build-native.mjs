@@ -239,7 +239,7 @@ writeFileSync(
   <key>NSRemindersUsageDescription</key><string>Yap adds selected meeting tasks to your default list. If enabled, Yap automatically adds your tasks and reads and updates completion for linked reminders. Your account may sync this list.</string>
   <key>NSAudioCaptureUsageDescription</key><string>Yap captures system meeting audio alongside your microphone to separate you from remote speakers on this Mac.</string>
   <key>NSLocalNetworkUsageDescription</key><string>Yap finds your other Macs running Yap nearby so you can sync Voice IDs and record one meeting with several microphones. Everything stays on your local network, end-to-end encrypted.</string>
-  <key>NSBonjourServices</key><array><string>_yap-meeting._tcp</string></array>
+  <key>NSBonjourServices</key><array><string>_yap-meeting._tcp</string><string>_yap-sync._tcp</string></array>
 </dict>
 </plist>
 `,

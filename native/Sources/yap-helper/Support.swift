@@ -262,6 +262,9 @@ struct Config: Codable, Equatable {
     /// Log extra detail, including the words picked from the screen. Off by default.
     var debug = false
     var replacements: [String: String] = [:]
+    /// Spoken trigger → expansion text, shared with a paired iPhone. Applied like a replacement
+    /// (an explicit `replacements` entry for the same phrase wins).
+    var snippets: [String: String] = [:]
     /// Enable trailing spoken voice commands (e.g. "send message" presses Return automatically).
     var voiceCommandsEnabled = true
     /// User-configurable spoken voice commands triggered at the end of a dictation take.
@@ -356,6 +359,10 @@ struct Config: Codable, Equatable {
     /// Only let a Mac join after this Mac heard its Yap Chime or spoken words (or you typed the code
     /// shown on it). Off: you may also allow an unverified Mac.
     var collabRequireSameRoom = true
+    /// iPhone Sync: run the local `_yap-sync._tcp` server so a paired iPhone can sync dictations,
+    /// vocabulary, snippets and recent turns over Wi-Fi or Tailscale. Off until the user turns it
+    /// on or pairs an iPhone.
+    var phoneSyncEnabled = false
     /// Opt-in Always-On Ambient recording (VAD-gated episodes, AirPods HFP protected, local-only).
     var ambientEnabled = false
     // Independent opt-ins. Disabling the assistant revokes send & computer-control permissions.
@@ -458,6 +465,8 @@ struct Config: Codable, Equatable {
         vocabulary = decode([String].self, forKey: .vocabulary, default: vocabulary)
         debug = decode(Bool.self, forKey: .debug, default: debug)
         replacements = decode([String: String].self, forKey: .replacements, default: replacements)
+        snippets = decode([String: String].self, forKey: .snippets, default: snippets)
+        phoneSyncEnabled = decode(Bool.self, forKey: .phoneSyncEnabled, default: false)
         voiceCommandsEnabled = decode(Bool.self, forKey: .voiceCommandsEnabled, default: voiceCommandsEnabled)
         voiceCommands = decode([VoiceCommandRule].self, forKey: .voiceCommands, default: voiceCommands)
         meetingCaptureAuto = decode(Bool.self, forKey: .meetingCaptureAuto, default: meetingCaptureAuto)
@@ -559,6 +568,12 @@ struct Config: Codable, Equatable {
     }
 
     var usesVocabulary: Bool { screenContext || !vocabulary.isEmpty }
+
+    /// What dictation rewrites: snippets, then replacements on top so an explicit replacement for
+    /// the same phrase wins.
+    var effectiveReplacements: [String: String] {
+        snippets.isEmpty ? replacements : snippets.merging(replacements) { _, replacement in replacement }
+    }
 
     /// Every hotkey, the main one first. Setting it makes the first one the main hotkey and drops
     /// repeats, however they are spelled; an empty list falls back to fn.
@@ -780,6 +795,12 @@ struct HistoryEntry: Codable, Identifiable, Equatable {
     let speaker: String?
     /// False when Voice ID matched another speaker (or clearly not your enrolled Voice ID).
     let isYou: Bool?
+    /// Sync identifier of a dictation that arrived from a paired device (nil for this Mac's own).
+    let syncId: String?
+    /// Identifier of the paired device the dictation came from.
+    let syncDevice: String?
+    /// Where on that device it was dictated: `keyboard`, `app` or `actionButton`.
+    let syncSource: String?
 
     init(
         at: String, text: String, raw: String?, audioSeconds: Double?, transcribeMs: Double?, delivery: String,
@@ -788,7 +809,8 @@ struct HistoryEntry: Codable, Identifiable, Equatable {
         silenceAtKeyUpMs: Double? = nil, appBundleID: String? = nil, handsFree: Bool? = nil,
         lowLatencyAudio: Bool? = nil, sent: Bool? = nil,
         emotion: String? = nil, emotionScore: Double? = nil,
-        speaker: String? = nil, isYou: Bool? = nil
+        speaker: String? = nil, isYou: Bool? = nil,
+        syncId: String? = nil, syncDevice: String? = nil, syncSource: String? = nil
     ) {
         self.at = at
         self.text = text
@@ -813,6 +835,9 @@ struct HistoryEntry: Codable, Identifiable, Equatable {
         self.emotionScore = emotionScore
         self.speaker = speaker
         self.isYou = isYou
+        self.syncId = syncId
+        self.syncDevice = syncDevice
+        self.syncSource = syncSource
     }
 
     /// True unless Voice ID explicitly flagged this dictation as spoken by someone else.
@@ -970,6 +995,64 @@ enum History {
             guard updated else { return }
             let out = lines.joined(separator: "\n") + "\n"
             try? Data(out.utf8).write(to: url, options: .atomic)
+        }
+    }
+
+    /// Adds dictations that arrived from a paired device, each at its place in time. Entries whose
+    /// `syncId` is already in the file are skipped, so importing the same batch twice changes
+    /// nothing. Returns how many were added.
+    @discardableResult
+    static func importSynced(_ incoming: [HistoryEntry], to url: URL = Paths.history) -> Int {
+        let candidates = incoming.filter { $0.syncId?.isEmpty == false }
+        guard !candidates.isEmpty else { return 0 }
+        return ioQueue.sync {
+            let contents = (try? String(contentsOf: url, encoding: .utf8)) ?? ""
+            var lines = contents.split(separator: "\n", omittingEmptySubsequences: true).map(String.init)
+            let decoder = JSONDecoder()
+            var known = Set<String>()
+            for line in lines where line.contains("\"syncId\"") {
+                if let id = (try? decoder.decode(HistoryEntry.self, from: Data(line.utf8)))?.syncId {
+                    known.insert(id.lowercased())
+                }
+            }
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.sortedKeys]
+            var fresh: [(at: String, line: String)] = []
+            for entry in candidates {
+                guard let id = entry.syncId?.lowercased(), known.insert(id).inserted,
+                      let data = try? encoder.encode(entry), let line = String(data: data, encoding: .utf8)
+                else { continue }
+                fresh.append((entry.at, line))
+            }
+            guard !fresh.isEmpty else { return 0 }
+            fresh.sort { $0.at < $1.at }
+
+            func timestamp(_ line: String) -> String {
+                (try? decoder.decode(HistoryEntry.self, from: Data(line.utf8)))?.at ?? ""
+            }
+            if let last = lines.last, fresh[0].at < timestamp(last) {
+                // Something older than the newest line: merge by time, existing lines first on ties.
+                let existing = lines.map { (at: timestamp($0), line: $0) }
+                var merged: [String] = []
+                merged.reserveCapacity(existing.count + fresh.count)
+                var next = 0
+                for item in existing {
+                    while next < fresh.count, fresh[next].at < item.at {
+                        merged.append(fresh[next].line)
+                        next += 1
+                    }
+                    merged.append(item.line)
+                }
+                merged.append(contentsOf: fresh[next...].map(\.line))
+                lines = merged
+            } else {
+                lines.append(contentsOf: fresh.map(\.line))
+            }
+            try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            let out = lines.joined(separator: "\n") + "\n"
+            guard (try? Data(out.utf8).write(to: url, options: .atomic)) != nil else { return 0 }
+            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+            return fresh.count
         }
     }
 

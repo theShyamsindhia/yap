@@ -37,7 +37,7 @@ struct FileTranscription {
         let raw = arguments.contains("--raw")
         let rules = raw || arguments.contains("--no-learned") ? LearnedRules.empty : loadLearned()
         learned = rules
-        replacements = DictationReplacements(raw ? [:] : config.replacements)
+        replacements = DictationReplacements(raw ? [:] : config.effectiveReplacements)
         // Match live dictation's opt-out. Supplying a hint alone must not turn on personal sources.
         let inherit = !raw && (config.usesVocabulary || !rules.vocabSpecs.isEmpty)
         let configured = Vocabulary.appendingSpeakerNames(raw ? [] : config.vocabulary, to: extra)

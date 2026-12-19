@@ -1,0 +1,242 @@
+import AppKit
+import SwiftUI
+
+/// The iPhone Sync group in Settings ▸ General.
+struct PhoneSyncSettingsSection: View {
+    @ObservedObject var store: AppStore
+    @ObservedObject private var model: PhoneSyncModel
+    @State private var confirmUnpair: PhoneSyncDevice?
+
+    init(store: AppStore) {
+        _store = ObservedObject(wrappedValue: store)
+        _model = ObservedObject(wrappedValue: store.phoneSync)
+    }
+
+    private var snapshot: PhoneSyncSnapshot { model.snapshot }
+    private var enabled: Bool { store.config.phoneSyncEnabled }
+
+    var body: some View {
+        Section {
+            Toggle(isOn: Binding(
+                get: { enabled },
+                set: { on in store.updateConfig { $0.phoneSyncEnabled = on } }
+            )) {
+                Text("Sync with Yap on iPhone")
+                Text("Keeps dictations, vocabulary and snippets in step, and sends your iPhone the last 30 minutes of Ambient and meeting turns. Directly over Wi-Fi or Tailscale, never through a server.")
+            }
+
+            if let code = snapshot.pairing, enabled {
+                PhoneSyncPairingCard(
+                    code: code, snapshot: snapshot,
+                    onCancel: { model.onCancelPairing?() },
+                    onExpired: { model.onRefresh?() }
+                )
+                .listRowBackground(Color.clear)
+                .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
+            } else {
+                LabeledContent {
+                    Button(snapshot.devices.isEmpty ? "Pair iPhone…" : "Pair Another…") {
+                        if !enabled { store.updateConfig { $0.phoneSyncEnabled = true } }
+                        model.onStartPairing?()
+                    }
+                    .buttonStyle(MatteButtonStyle(prominent: snapshot.devices.isEmpty))
+                } label: {
+                    Text("Pair an iPhone")
+                    Text("Shows a 6-digit code to type into Yap on your iPhone.")
+                }
+            }
+
+            if snapshot.devices.isEmpty {
+                LabeledContent("Paired iPhones") {
+                    Text("None yet").foregroundStyle(.secondary)
+                }
+            } else {
+                ForEach(snapshot.devices) { device in
+                    LabeledContent {
+                        Button("Unpair") { confirmUnpair = device }
+                            .buttonStyle(MatteButtonStyle())
+                    } label: {
+                        Label(device.deviceName, systemImage: "iphone")
+                        TimelineView(.periodic(from: .now, by: 30)) { context in
+                            Text(Self.lastSynced(device, now: context.date))
+                        }
+                    }
+                }
+            }
+        } header: {
+            Text("iPhone Sync")
+        } footer: {
+            Text(footerText)
+                .font(.system(size: 11))
+                .foregroundStyle(snapshot.error != nil && enabled ? AnyShapeStyle(.orange) : AnyShapeStyle(.secondary))
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .onAppear { model.onRefresh?() }
+        .alert(
+            "Unpair iPhone?",
+            isPresented: Binding(get: { confirmUnpair != nil }, set: { if !$0 { confirmUnpair = nil } }),
+            presenting: confirmUnpair
+        ) { device in
+            Button("Cancel", role: .cancel) { confirmUnpair = nil }
+            Button("Unpair", role: .destructive) {
+                model.onUnpair?(device.deviceId)
+                confirmUnpair = nil
+            }
+        } message: { device in
+            Text("\(device.deviceName) stops syncing right away. Pair it again with a new code to resume.")
+        }
+    }
+
+    private var footerText: String {
+        guard enabled else { return "Off. This Mac isn’t listening for an iPhone." }
+        if let error = snapshot.error { return "Couldn’t start iPhone Sync: \(error)" }
+        guard snapshot.isRunning, let port = snapshot.port else { return "Starting…" }
+        var parts = ["Listening on port \(port)."]
+        if !snapshot.advertising {
+            parts.append("Local Network access is off, so your iPhone needs this Mac’s address to connect.")
+        }
+        if store.config.ambientEncryptWithSecureEnclave {
+            parts.append("Recent conversation turns stay on this Mac while the Ambient Vault is on.")
+        }
+        return parts.joined(separator: " ")
+    }
+
+    static func lastSynced(_ device: PhoneSyncDevice, now: Date) -> String {
+        guard let stamp = device.lastSyncedAt else { return "Paired · hasn’t synced yet" }
+        let seconds = max(0, now.timeIntervalSince1970 - stamp)
+        if seconds < 60 { return "Synced just now" }
+        let formatter = RelativeDateTimeFormatter()
+        formatter.unitsStyle = .full
+        return "Synced " + formatter.localizedString(for: Date(timeIntervalSince1970: stamp), relativeTo: now)
+    }
+}
+
+/// The code to type on the iPhone, how long it lasts, and where this Mac can be reached.
+private struct PhoneSyncPairingCard: View {
+    let code: PhoneSyncPairingCode
+    let snapshot: PhoneSyncSnapshot
+    let onCancel: () -> Void
+    let onExpired: () -> Void
+    @Environment(\.colorScheme) private var scheme
+
+    private var digits: String {
+        code.pin.count == 6 ? "\(code.pin.prefix(3)) \(code.pin.suffix(3))" : code.pin
+    }
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .firstTextBaseline) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Enter this code in Yap on your iPhone")
+                        .font(.system(size: 12.5, weight: .semibold))
+                    Text(snapshot.macName.isEmpty ? "This Mac" : snapshot.macName)
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 8)
+                Button("Cancel", action: onCancel)
+                    .buttonStyle(MatteButtonStyle())
+            }
+
+            HStack(alignment: .firstTextBaseline, spacing: 12) {
+                Text(digits)
+                    .font(.system(size: 34, weight: .semibold, design: .monospaced))
+                    .tracking(2)
+                    .foregroundStyle(Palette.ink(scheme))
+                    .textSelection(.enabled)
+                    .accessibilityLabel("Pairing code \(code.pin.map(String.init).joined(separator: " "))")
+                TimelineView(.periodic(from: .now, by: 1)) { context in
+                    let remaining = Int(code.expiresAt.timeIntervalSince(context.date).rounded(.up))
+                    Label(Self.countdown(remaining), systemImage: "timer")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .monospacedDigit()
+                        .foregroundStyle(remaining <= 30 ? AnyShapeStyle(.orange) : AnyShapeStyle(.secondary))
+                        .onChange(of: remaining <= 0) { _, expired in
+                            if expired { onExpired() }
+                        }
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                if let port = snapshot.port {
+                    if let lan = snapshot.addresses.lan.first {
+                        PhoneSyncAddressChip(label: "Wi-Fi", symbol: "wifi", address: "\(lan):\(port)")
+                    }
+                    if let tailscale = snapshot.addresses.tailscale {
+                        PhoneSyncAddressChip(label: "Tailscale", symbol: "network", address: "\(tailscale):\(port)")
+                    }
+                    if snapshot.addresses.lan.isEmpty && snapshot.addresses.tailscale == nil {
+                        Text("This Mac isn’t on a network yet.")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                    }
+                } else {
+                    Text("Starting…")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                }
+                Text("Your iPhone finds this Mac by itself on the same Wi-Fi. Away from home, type the Tailscale address.")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(shape.fill(Surface.card(scheme)))
+        .overlay(shape.strokeBorder(Surface.hairline(scheme), lineWidth: 0.5))
+    }
+
+    static func countdown(_ seconds: Int) -> String {
+        guard seconds > 0 else { return "Expired" }
+        return String(format: "Expires in %d:%02d", seconds / 60, seconds % 60)
+    }
+}
+
+/// An address in monospace that copies itself when clicked.
+private struct PhoneSyncAddressChip: View {
+    let label: String
+    let symbol: String
+    let address: String
+    @Environment(\.colorScheme) private var scheme
+    @State private var hovering = false
+    @State private var copied = false
+
+    var body: some View {
+        Button {
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(address, forType: .string)
+            copied = true
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.4) { copied = false }
+        } label: {
+            HStack(spacing: 7) {
+                Image(systemName: symbol)
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 13)
+                Text(label)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(.secondary)
+                Text(address)
+                    .font(.system(size: 11.5, design: .monospaced))
+                    .foregroundStyle(.primary)
+                Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .foregroundStyle(copied ? AnyShapeStyle(Palette.accent) : AnyShapeStyle(.tertiary))
+                    .frame(width: 12)
+            }
+            .padding(.horizontal, 9)
+            .padding(.vertical, 5)
+            .background(Capsule().fill(Surface.control(scheme, hovering: hovering)))
+            .overlay(Capsule().strokeBorder(Surface.faintHairline(scheme), lineWidth: 0.5))
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering = $0 }
+        .help("Copy \(address)")
+        .accessibilityLabel("\(label) address \(address)")
+        .accessibilityHint("Copies the address")
+    }
+}

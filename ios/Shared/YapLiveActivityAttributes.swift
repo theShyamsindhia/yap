@@ -146,6 +146,11 @@ struct YapLiveActivityAttributes: ActivityAttributes {
             mode == .completed ? (completion?.symbolName ?? mode.symbolName) : mode.symbolName
         }
 
+        /// A dictation's result at its smallest: it worked, or it did not.
+        var resultMarkSymbolName: String {
+            completion?.isSuccess == false ? "xmark" : YapLiveSessionMode.completed.symbolName
+        }
+
         /// The red dot is only shown while a capture is actually taking audio in. The keyboard
         /// voice bridge never shows it: standing by must not look like Ambient recording.
         var showsLiveDot: Bool {

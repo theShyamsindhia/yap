@@ -18,6 +18,10 @@ struct YapLiveActivityWidgetBundle: WidgetBundle {
 /// recording or the keyboard voice bridge is running, and for an Action Button dictation
 /// from the first word to "Pasted into Notes".
 ///
+/// Every session has its own symbol, the same one in the compact, minimal and expanded
+/// Dynamic Island and on the Lock Screen: a microphone for a dictation, a waveform for
+/// Ambient Listening, people for a meeting, a keyboard for the voice bridge.
+///
 /// Monochrome throughout. The only color is the red dot, and it is only there while a
 /// capture is taking audio in. The keyboard voice bridge is standing by, not recording, so
 /// it gets neither the dot nor a running clock: "Yap Keyboard", a still "Ready", and one
@@ -79,9 +83,10 @@ struct YapLiveActivityWidget: Widget {
                         // Recording: the dot leads, as it does in Voice Memos.
                         YapLiveDot(isVisible: state.showsLiveDot, pulses: true)
                     }
-                    Image(systemName: state.mode == .completed ? state.titleSymbolName : "waveform")
-                        .font(.footnote.weight(.semibold))
-                        .foregroundStyle(.white)
+                    YapLiveGlyph(
+                        symbolName: state.mode == .completed ? state.titleSymbolName : state.mode.symbolName,
+                        mode: state.mode
+                    )
                     if state.mode != .dictating, state.mode != .completed {
                         YapLiveDot(isVisible: state.showsLiveDot)
                     }
@@ -90,7 +95,7 @@ struct YapLiveActivityWidget: Widget {
             } compactTrailing: {
                 switch state.mode {
                 case .completed:
-                    Image(systemName: state.completion?.isSuccess == false ? "xmark" : "checkmark")
+                    Image(systemName: state.resultMarkSymbolName)
                         .font(.footnote.weight(.bold))
                         .foregroundStyle(.white.opacity(0.9))
                 case .dictating where !state.isListening:
@@ -114,9 +119,16 @@ struct YapLiveActivityWidget: Widget {
                         .minimumScaleFactor(0.8)
                 }
             } minimal: {
-                Image(systemName: state.mode == .completed ? "checkmark" : "waveform")
-                    .font(.footnote.weight(.semibold))
-                    .foregroundStyle(.white)
+                HStack(spacing: 2) {
+                    if state.mode == .dictating {
+                        // The one session that is recording because of a button press.
+                        YapLiveDot(isVisible: state.showsLiveDot, pulses: true)
+                    }
+                    YapLiveGlyph(
+                        symbolName: state.mode == .completed ? state.resultMarkSymbolName : state.mode.symbolName,
+                        mode: state.mode
+                    )
+                }
             }
             .widgetURL(Self.openURL(for: state))
             .keylineTint(.white.opacity(0.35))
@@ -137,6 +149,7 @@ private struct YapLockScreenActivityView: View {
                 YapDictationResult(state: state)
             } else {
                 HStack(spacing: 7) {
+                    // The same symbol as in the Dynamic Island. A result has its own header.
                     Image(systemName: state.mode.symbolName)
                         .font(.subheadline.weight(.semibold))
                     Text(state.titleText)
@@ -168,6 +181,19 @@ private struct YapLockScreenActivityView: View {
 }
 
 // MARK: - Pieces
+
+/// The session's symbol in the compact and minimal Dynamic Island, where there is no title
+/// next to it. The keyboard voice bridge's is dimmed: it is standing by, not capturing.
+private struct YapLiveGlyph: View {
+    let symbolName: String
+    let mode: YapLiveSessionMode
+
+    var body: some View {
+        Image(systemName: symbolName)
+            .font(.footnote.weight(.semibold))
+            .foregroundStyle(.white.opacity(mode == .voiceBridge ? 0.6 : 1))
+    }
+}
 
 /// The small red recording dot. Keeps its space when hidden so nothing shifts.
 private struct YapLiveDot: View {

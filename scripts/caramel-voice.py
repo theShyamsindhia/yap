@@ -4,8 +4,10 @@ import json
 import os
 from pathlib import Path
 import select
+import signal
 import struct
 import sys
+import time
 
 REVISION = "c9d3330b16626cbbf49339387c67386326aed792"
 FILES = {
@@ -18,6 +20,25 @@ FILES = {
     "vocoder.safetensors": "ca9f684d651c06ce388a091300afac81675102c10a11b39f4454adc721fe1e73",
     "model.safetensors": "8b450164f911c252e4bf3c6814acc4baf7c1c77d9c991fa0c129da07a87ff08a",
 }
+FILE_SIZES = {
+    "LICENSE": 11358,
+    "NOTICE": 517,
+    "caramel.py": 41900,
+    "config.json": 4171,
+    "tokenizer.json": 3676772,
+    "voices.safetensors": 1789343,
+    "vocoder.safetensors": 182957428,
+    "model.safetensors": 2201743416,
+}
+CURL_BIN = "/usr/bin/curl"
+POLL_INTERVAL = 0.25
+
+
+def emit_progress(stage, **fields):
+    payload = {"stage": stage}
+    payload.update(fields)
+    sys.stdout.write("YAP_PROGRESS " + json.dumps(payload, separators=(",", ":")) + "\n")
+    sys.stdout.flush()
 
 
 def verified(path, name):
@@ -27,30 +48,208 @@ def verified(path, name):
         return hashlib.file_digest(src, "sha256").hexdigest() == FILES[name]
 
 
+class _InstallCancelled(BaseException):
+    def __init__(self, signum):
+        super().__init__(f"Interrupted by signal {signum}")
+        self.signum = signum
+
+
+def _file_size(path):
+    try:
+        return path.stat().st_size
+    except OSError:
+        return 0
+
+
 def install(root):
     import subprocess
-    for name in FILES:
-        path = root / name
-        if verified(path, name):
-            continue
-        partial = root / (name + ".part")
-        if not verified(partial, name):
-            command = ["/usr/bin/curl", "-q", "--fail", "--silent", "--show-error",
-                       "--location", "--proto", "=https", "--retry", "3",
-                       "--connect-timeout", "20", "--speed-limit", "1024", "--speed-time", "90",
-                       "--output", str(partial),
-                       f"https://huggingface.co/naklecha/caramel-2/resolve/{REVISION}/{name}"]
-            result = subprocess.run(command + ["--continue-at", "-"])
-            if result.returncode == 33:  # Server refused a range request.
-                subprocess.run(command, check=True)
-            else:
-                result.check_returncode()
-        if not verified(partial, name):
-            partial.unlink(missing_ok=True)
-            raise ValueError("Caramel download verification failed")
-        partial.replace(path)
-    load_engine(root)
-    (root / "ready").write_text(REVISION)
+
+    file_names = list(FILES.keys())
+    file_count = len(file_names)
+    expected_sizes = {name: FILE_SIZES.get(name, 0) for name in file_names}
+    completed_bytes = 0
+    ewma_speed = 0.0
+    active_proc = None
+
+    def terminate_active():
+        nonlocal active_proc
+        proc = active_proc
+        if proc is None:
+            return
+        if proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                try:
+                    proc.kill()
+                    proc.wait(timeout=2.0)
+                except (OSError, subprocess.TimeoutExpired):
+                    pass
+            except OSError:
+                pass
+        active_proc = None
+
+    def handle_signal(signum, _frame):
+        signal.signal(signum, signal.SIG_IGN)
+        proc = active_proc
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+        raise _InstallCancelled(signum)
+
+    prev_sigterm = signal.signal(signal.SIGTERM, handle_signal)
+    prev_sigint = signal.signal(signal.SIGINT, handle_signal)
+
+    def current_totals(name, partial_bytes):
+        expected = expected_sizes.get(name, 0)
+        extra = max(0, partial_bytes - expected)
+        total = sum(expected_sizes.values()) + extra
+        downloaded = completed_bytes + partial_bytes
+        if total > 0:
+            fraction = min(1.0, max(0.0, downloaded / total))
+        else:
+            fraction = 0.0
+        return downloaded, total, fraction
+
+    def download_with_progress(command, name, file_index, partial):
+        nonlocal active_proc, ewma_speed
+
+        prev_bytes = _file_size(partial)
+        prev_time = time.monotonic()
+
+        def emit_tick(part_bytes):
+            downloaded, total, fraction = current_totals(name, part_bytes)
+            emit_progress(
+                "download",
+                file=name,
+                fileIndex=file_index,
+                fileCount=file_count,
+                bytesDownloaded=downloaded,
+                totalBytes=total,
+                speedBytesPerSec=round(ewma_speed, 1),
+                fraction=round(fraction, 6),
+                detail=f"Downloading {name}…",
+            )
+
+        emit_tick(prev_bytes)
+        proc = subprocess.Popen(command, stdout=subprocess.DEVNULL)
+        active_proc = proc
+        try:
+            while True:
+                try:
+                    rc = proc.wait(timeout=POLL_INTERVAL)
+                    done = True
+                except subprocess.TimeoutExpired:
+                    rc = None
+                    done = False
+
+                now = time.monotonic()
+                cur_bytes = _file_size(partial)
+                dt = now - prev_time
+                delta = cur_bytes - prev_bytes
+                if dt >= 0.1:
+                    if delta >= 0:
+                        inst_speed = delta / dt
+                        ewma_speed = inst_speed if ewma_speed <= 0 else (0.25 * inst_speed + 0.75 * ewma_speed)
+                    prev_bytes = cur_bytes
+                    prev_time = now
+
+                emit_tick(cur_bytes)
+                if done:
+                    return rc
+        finally:
+            terminate_active()
+
+    try:
+        for file_index, name in enumerate(file_names, start=1):
+            path = root / name
+            if path.is_file():
+                if _file_size(path) >= 1_000_000:
+                    downloaded, total, fraction = current_totals(name, _file_size(path))
+                    emit_progress(
+                        "verify",
+                        file=name,
+                        fileIndex=file_index,
+                        fileCount=file_count,
+                        bytesDownloaded=downloaded,
+                        totalBytes=total,
+                        fraction=round(fraction, 6),
+                        detail=f"Verifying {name}…",
+                    )
+                if verified(path, name):
+                    actual = _file_size(path)
+                    expected_sizes[name] = actual
+                    completed_bytes += actual
+                    continue
+
+            partial = root / (name + ".part")
+            expected = expected_sizes.get(name, 0)
+            partial_already_verified = False
+            if partial.is_file() and (expected == 0 or _file_size(partial) == expected):
+                part_bytes = _file_size(partial)
+                if part_bytes >= 1_000_000:
+                    downloaded, total, fraction = current_totals(name, part_bytes)
+                    emit_progress(
+                        "verify",
+                        file=name,
+                        fileIndex=file_index,
+                        fileCount=file_count,
+                        bytesDownloaded=downloaded,
+                        totalBytes=total,
+                        fraction=round(fraction, 6),
+                        detail=f"Verifying {name}…",
+                    )
+                if verified(partial, name):
+                    partial_already_verified = True
+                elif expected > 0:
+                    partial.unlink(missing_ok=True)
+
+            if not partial_already_verified:
+                command = [CURL_BIN, "-q", "--fail", "--silent", "--show-error",
+                           "--location", "--proto", "=https", "--retry", "3",
+                           "--connect-timeout", "20", "--speed-limit", "1024", "--speed-time", "90",
+                           "--output", str(partial),
+                           f"https://huggingface.co/naklecha/caramel-2/resolve/{REVISION}/{name}"]
+                rc = download_with_progress(command + ["--continue-at", "-"], name, file_index, partial)
+                if rc == 33:  # Server refused a range request.
+                    rc = download_with_progress(command, name, file_index, partial)
+                if rc != 0:
+                    raise subprocess.CalledProcessError(rc, command)
+
+                part_bytes = _file_size(partial)
+                downloaded, total, fraction = current_totals(name, part_bytes)
+                emit_progress(
+                    "verify",
+                    file=name,
+                    fileIndex=file_index,
+                    fileCount=file_count,
+                    bytesDownloaded=downloaded,
+                    totalBytes=total,
+                    fraction=round(fraction, 6),
+                    detail=f"Verifying {name}…",
+                )
+                if not verified(partial, name):
+                    partial.unlink(missing_ok=True)
+                    raise ValueError(f"Caramel download verification failed for {name}")
+            partial.replace(path)
+            actual = _file_size(path)
+            expected_sizes[name] = actual
+            completed_bytes += actual
+
+        emit_progress("warmup", detail="Verifying Caramel-2 runtime…")
+        load_engine(root)
+        (root / "ready").write_text(REVISION)
+        emit_progress("ready", detail="Caramel-2 is ready.")
+    except _InstallCancelled as exc:
+        terminate_active()
+        raise SystemExit(128 + exc.signum)
+    finally:
+        terminate_active()
+        signal.signal(signal.SIGTERM, prev_sigterm)
+        signal.signal(signal.SIGINT, prev_sigint)
 
 
 def load_engine(root):

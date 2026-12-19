@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import XCTest
 @testable import yap_helper
@@ -125,5 +126,247 @@ final class CaramelNarrationTests: XCTestCase {
         XCTAssertEqual(result, .interrupted)
         let empty = await voice.play(requests: [], rate: { 1 }) { _, _ in XCTFail("unexpected audio") }
         XCTAssertEqual(empty, .fallback)
+    }
+
+    func testProgressParsingAllStagesAndClamping() throws {
+        let venv = try XCTUnwrap(CaramelInstallProgress.parse(
+            line: #"YAP_PROGRESS {"stage":"venv","detail":"Setting up private Python 3.12 runtime…"}"#
+        ))
+        XCTAssertEqual(venv.stage, .venv)
+        XCTAssertEqual(venv.detail, "Setting up private Python 3.12 runtime…")
+        XCTAssertNil(venv.fraction)
+
+        let packages = try XCTUnwrap(CaramelInstallProgress.parse(
+            line: #"YAP_PROGRESS {"stage":"packages","detail":"Installing local MLX audio packages…"}"# + "\r\n"
+        ))
+        XCTAssertEqual(packages.stage, .packages)
+        XCTAssertEqual(packages.detail, "Installing local MLX audio packages…")
+
+        let download = try XCTUnwrap(CaramelInstallProgress.parse(
+            line: #"YAP_PROGRESS {"stage":"download","file":"model.safetensors","fileIndex":8,"fileCount":8,"bytesDownloaded":412000000,"totalBytes":2390224905,"speedBytesPerSec":8400000,"fraction":0.172368,"detail":"Downloading model.safetensors…"}"#
+        ))
+        XCTAssertEqual(download.stage, .download)
+        XCTAssertEqual(download.file, "model.safetensors")
+        XCTAssertEqual(download.fileIndex, 8)
+        XCTAssertEqual(download.fileCount, 8)
+        XCTAssertEqual(download.bytesDownloaded, 412_000_000)
+        XCTAssertEqual(download.totalBytes, 2_390_224_905)
+        XCTAssertEqual(download.speedBytesPerSec ?? -1, 8_400_000, accuracy: 0.1)
+        XCTAssertEqual(download.fraction ?? -1, 0.172368, accuracy: 0.0001)
+        XCTAssertEqual(
+            CaramelInstaller.formatStatus(for: download),
+            "Downloading Caramel-2 · 412 MB / 2.4 GB · 8.4 MB/s"
+        )
+
+        let verify = try XCTUnwrap(CaramelInstallProgress.parse(
+            line: #"YAP_PROGRESS {"stage":"verify","file":"model.safetensors","detail":"Verifying model.safetensors…","fraction":1.0}"#
+        ))
+        XCTAssertEqual(verify.stage, .verify)
+        XCTAssertEqual(CaramelInstaller.formatStatus(for: verify), "Verifying model.safetensors…")
+
+        let warmup = try XCTUnwrap(CaramelInstallProgress.parse(
+            line: #"YAP_PROGRESS {"stage":"warmup","detail":"Verifying Caramel-2 runtime…"}"#
+        ))
+        XCTAssertEqual(warmup.stage, .warmup)
+        XCTAssertEqual(CaramelInstaller.formatStatus(for: warmup), "Verifying Caramel-2 runtime…")
+
+        let ready = try XCTUnwrap(CaramelInstallProgress.parse(
+            line: #"YAP_PROGRESS {"stage":"ready","detail":"Caramel-2 is ready."}"#
+        ))
+        XCTAssertEqual(ready.stage, .ready)
+
+        // Fraction clamping to 0...1 and fallback calculation from bytes.
+        let high = try XCTUnwrap(CaramelInstallProgress.parse(line: #"YAP_PROGRESS {"stage":"download","fraction":1.75}"#))
+        XCTAssertEqual(high.fraction, 1.0)
+        let low = try XCTUnwrap(CaramelInstallProgress.parse(line: #"YAP_PROGRESS {"stage":"download","fraction":-0.4}"#))
+        XCTAssertEqual(low.fraction, 0.0)
+        let derived = try XCTUnwrap(CaramelInstallProgress.parse(line: #"YAP_PROGRESS {"stage":"download","bytesDownloaded":500,"totalBytes":1000}"#))
+        XCTAssertEqual(derived.fraction ?? -1, 0.5, accuracy: 0.0001)
+
+        // Invalid, partial, unknown, or non-progress lines are ignored safely.
+        XCTAssertNil(CaramelInstallProgress.parse(line: ""))
+        XCTAssertNil(CaramelInstallProgress.parse(line: "Using CPython 3.12"))
+        XCTAssertNil(CaramelInstallProgress.parse(line: "YAP_PROGRESS {truncated"))
+        XCTAssertNil(CaramelInstallProgress.parse(line: #"YAP_PROGRESS {"stage":"unknown"}"#))
+        XCTAssertNil(CaramelInstallProgress.parse(line: "YAP_PROGRESS "))
+    }
+
+    func testByteAndSpeedFormattingAndErrorExtraction() {
+        XCTAssertEqual(CaramelInstaller.formatBytes(-10), "0 B")
+        XCTAssertEqual(CaramelInstaller.formatBytes(512), "512 B")
+        XCTAssertEqual(CaramelInstaller.formatBytes(1_500), "2 KB")
+        XCTAssertEqual(CaramelInstaller.formatBytes(3_676_772), "3.7 MB")
+        XCTAssertEqual(CaramelInstaller.formatBytes(412_000_000), "412 MB")
+        XCTAssertEqual(CaramelInstaller.formatBytes(2_390_224_905), "2.4 GB")
+
+        XCTAssertNil(CaramelInstaller.formatSpeed(0))
+        XCTAssertNil(CaramelInstaller.formatSpeed(-10))
+        XCTAssertNil(CaramelInstaller.formatSpeed(.nan))
+        XCTAssertNil(CaramelInstaller.formatSpeed(.infinity))
+        XCTAssertEqual(CaramelInstaller.formatSpeed(640), "640 B/s")
+        XCTAssertEqual(CaramelInstaller.formatSpeed(42_500), "43 KB/s")
+        XCTAssertEqual(CaramelInstaller.formatSpeed(8_400_000), "8.4 MB/s")
+        XCTAssertEqual(CaramelInstaller.formatSpeed(1_200_000_000), "1.2 GB/s")
+
+        let curlStderr = "progress 10%\rprogress 20%\r\n\u{001B}[31mcurl: (6) Could not resolve host: huggingface.co\u{001B}[0m\n"
+        XCTAssertEqual(
+            CaramelInstaller.extractErrorMessage(from: curlStderr),
+            "curl: (6) Could not resolve host: huggingface.co"
+        )
+
+        let pyStderr = "Traceback (most recent call last):\n  File \"\(Paths.home.path)/script.py\", line 10\nValueError: Caramel download verification failed for model.safetensors\n"
+        XCTAssertEqual(
+            CaramelInstaller.extractErrorMessage(from: pyStderr),
+            "ValueError: Caramel download verification failed for model.safetensors"
+        )
+
+        XCTAssertNil(CaramelInstaller.extractErrorMessage(from: "   \r\n\n  "))
+    }
+
+    @MainActor
+    func testInstallerCancelKillsProcessGroupAndTransitionsCleanly() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("caramel-cancel-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let parentPidFile = dir.appendingPathComponent("parent.pid")
+        let childPidFile = dir.appendingPathComponent("child.pid")
+        let script = dir.appendingPathComponent("mock-install.sh")
+        try """
+        #!/bin/sh
+        set -eu
+        echo $$ > "\(parentPidFile.path)"
+        /bin/sleep 60 &
+        child=$!
+        echo "$child" > "\(childPidFile.path)"
+        printf 'YAP_PROGRESS {"stage":"download","file":"model.safetensors","fileIndex":8,"fileCount":8,"bytesDownloaded":240000000,"totalBytes":2400000000,"speedBytesPerSec":5200000,"fraction":0.1}\n'
+        wait "$child"
+        """.write(to: script, atomically: true, encoding: .utf8)
+
+        let installer = CaramelInstaller(
+            initialReady: false,
+            makeLaunchConfig: {
+                CaramelInstaller.LaunchConfig(
+                    executablePath: "/bin/sh",
+                    arguments: [script.path],
+                    environment: ProcessInfo.processInfo.environment
+                )
+            },
+            checkInstalled: { false }
+        )
+
+        installer.install()
+        XCTAssertTrue(installer.busy)
+
+        // Wait until the script has spawned its child sleep process and emitted download progress.
+        let deadline = Date().addingTimeInterval(5.0)
+        while Date() < deadline {
+            if FileManager.default.fileExists(atPath: childPidFile.path),
+               installer.stage == .download,
+               installer.fraction != nil {
+                break
+            }
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+
+        XCTAssertEqual(installer.stage, .download)
+        XCTAssertEqual(installer.fraction ?? -1, 0.1, accuracy: 0.001)
+        let parentPid = try XCTUnwrap(Int32(String(contentsOf: parentPidFile, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)))
+        let childPid = try XCTUnwrap(Int32(String(contentsOf: childPidFile, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)))
+        XCTAssertEqual(Darwin.kill(childPid, 0), 0, "Child sleep process should be alive before cancel")
+
+        installer.cancel()
+        XCTAssertFalse(installer.busy)
+        XCTAssertTrue(installer.cancelled)
+        XCTAssertFalse(installer.failed)
+        XCTAssertEqual(installer.stage, .idle)
+        XCTAssertNil(installer.fraction)
+
+        await installer.waitForCurrentProcessExit()
+
+        // Confirm both parent and child sleep process have exited cleanly.
+        let reapDeadline = Date().addingTimeInterval(3.0)
+        while Date() < reapDeadline {
+            if Darwin.kill(parentPid, 0) != 0 && Darwin.kill(childPid, 0) != 0 {
+                break
+            }
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+        XCTAssertNotEqual(Darwin.kill(parentPid, 0), 0, "Parent script process should be terminated")
+        XCTAssertNotEqual(Darwin.kill(childPid, 0), 0, "Child subprocess should be terminated via process group")
+
+        // Ensure late completion callbacks do not overwrite the cancelled state.
+        try await Task.sleep(nanoseconds: 50_000_000)
+        XCTAssertTrue(installer.cancelled)
+        XCTAssertFalse(installer.failed)
+        XCTAssertFalse(installer.busy)
+    }
+
+    @MainActor
+    func testInstallerCapturesStderrErrorAndClearsOnRetry() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("caramel-err-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let failFlag = dir.appendingPathComponent("should-fail")
+        try "1".write(to: failFlag, atomically: true, encoding: .utf8)
+        let readyFlag = dir.appendingPathComponent("ready")
+        let script = dir.appendingPathComponent("mock-retry.sh")
+        try """
+        #!/bin/sh
+        set -eu
+        printf 'YAP_PROGRESS {"stage":"venv","detail":"Setting up private Python 3.12 runtime…"}\n'
+        if [ -f "\(failFlag.path)" ]; then
+            echo "curl: (28) Operation timed out" >&2
+            exit 28
+        fi
+        printf 'YAP_PROGRESS {"stage":"download","bytesDownloaded":2400000000,"totalBytes":2400000000,"speedBytesPerSec":12000000,"fraction":1.0}\n'
+        printf 'YAP_PROGRESS {"stage":"warmup","detail":"Verifying Caramel-2 runtime…"}\n'
+        echo "ok" > "\(readyFlag.path)"
+        printf 'YAP_PROGRESS {"stage":"ready","detail":"Caramel-2 is ready."}\n'
+        """.write(to: script, atomically: true, encoding: .utf8)
+
+        let installer = CaramelInstaller(
+            initialReady: false,
+            makeLaunchConfig: {
+                CaramelInstaller.LaunchConfig(
+                    executablePath: "/bin/sh",
+                    arguments: [script.path],
+                    environment: ProcessInfo.processInfo.environment
+                )
+            },
+            checkInstalled: { FileManager.default.fileExists(atPath: readyFlag.path) }
+        )
+
+        installer.install()
+        await installer.waitForCurrentProcessExit()
+        // Allow MainActor completion Task to settle.
+        let failDeadline = Date().addingTimeInterval(2.0)
+        while installer.busy && Date() < failDeadline {
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+
+        XCTAssertFalse(installer.busy)
+        XCTAssertTrue(installer.failed)
+        XCTAssertFalse(installer.cancelled)
+        XCTAssertFalse(installer.ready)
+        XCTAssertEqual(installer.errorMessage, "curl: (28) Operation timed out")
+
+        // Now remove failFlag and retry: errorMessage clears and install succeeds.
+        try FileManager.default.removeItem(at: failFlag)
+        installer.install()
+        XCTAssertNil(installer.errorMessage)
+        XCTAssertFalse(installer.failed)
+
+        await installer.waitForCurrentProcessExit()
+        let okDeadline = Date().addingTimeInterval(2.0)
+        while installer.busy && Date() < okDeadline {
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        XCTAssertFalse(installer.busy)
+        XCTAssertTrue(installer.ready)
+        XCTAssertFalse(installer.failed)
+        XCTAssertFalse(installer.cancelled)
+        XCTAssertNil(installer.errorMessage)
     }
 }

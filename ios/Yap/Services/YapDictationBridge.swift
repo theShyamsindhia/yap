@@ -70,6 +70,8 @@ final class YapAppModel: ObservableObject {
     @Published var currentFormattedText: String = ""
     @Published var audioLevel: Double = 0
     @Published var dictationStatusBanner: String? = nil
+    /// The words are in and are being cleaned up: the formatting models, then the polish.
+    @Published private(set) var isPolishingDictation: Bool = false
     @Published private(set) var activeDictationSource: YapDictationSource = .app
     @Published private(set) var activeTrigger: YapDictationTrigger = .tap
 
@@ -116,6 +118,10 @@ final class YapAppModel: ObservableObject {
     let sync: YapSyncManager
     let modelStorage: YapModelStorageManager
     let liveActivity = YapLiveActivityManager()
+    let notifier = YapLocalNotifier.shared
+    private let moodAnalyzer = YapMoodAnalyzer()
+    /// Remembers when each Ambient Alert rule last fired.
+    private var alertEngine = YapAmbientAlertEngine()
 
     private struct DictationContext {
         var source: YapDictationSource
@@ -140,6 +146,8 @@ final class YapAppModel: ObservableObject {
     }
 
     private var context: DictationContext?
+    /// The dictation whose text is still going through the pipeline, and the work doing it.
+    private var finishing: (id: UUID, context: DictationContext, task: Task<Void, Never>)?
     private var ambientDemoTask: Task<Void, Never>?
     private var bridgeTimer: Timer?
     private var observerTokens: [(UUID, YapDarwinNotification)] = []
@@ -213,6 +221,7 @@ final class YapAppModel: ObservableObject {
         setupDarwinObservers()
         setupLiveActivity()
         refreshKeyboardSetup()
+        notifier.activate()
 
         let info = Bundle.main.infoDictionary
         yapLog(.app, "launch", [
@@ -221,6 +230,15 @@ final class YapAppModel: ObservableObject {
             "os": UIDevice.current.systemVersion,
             "app_group": store.isUsingAppGroupContainer,
             "paired": sync.isPaired
+        ])
+        // Which of the on-device engines this build and this iPhone actually have.
+        yapLog(.app, "neural.status", [
+            "formatter": YapNeuralPipeline.isBundled(.formatter),
+            "repair": YapNeuralPipeline.isBundled(.repair),
+            "sound_tagger": YapNeuralPipeline.isBundled(.soundTagger),
+            "polish": YapOnDeviceRewriter.availability.logValue,
+            "neural_on": loadedSettings.neuralFormattingEnabled,
+            "polish_on": loadedSettings.smartRewriteEnabled
         ])
     }
 
@@ -346,6 +364,11 @@ final class YapAppModel: ObservableObject {
             showCatchUp()
         case "keyboard":
             selectedTab = .keyboard
+        #if DEBUG
+        case "neural-self-test":
+            // Runs each bundled Core ML model once and logs the outcome. Debug builds only.
+            YapNeuralPipeline.runSelfTest()
+        #endif
         case YapLiveActivityAction.markMoment.rawValue:
             selectedTab = .ambient
             markMoment()
@@ -426,6 +449,9 @@ final class YapAppModel: ObservableObject {
             "sandbox": isSandbox,
             "engine_hot": speechService.isEngineHot
         ])
+        // Load the formatting models and wake the language model while the user talks, so
+        // none of that is waited for when they stop.
+        YapNeuralPipeline.prewarmForDictation(settings: settings)
 
         if requestId != nil {
             publishSession(status: .listening, requestId: requestId)
@@ -515,21 +541,67 @@ final class YapAppModel: ObservableObject {
         }
     }
 
+    /// The recognizer has handed over what it heard. The text now goes through the pipeline
+    /// (`YapNeuralPipeline`) off the main thread; `deliverDictation` takes it from there.
     private func finishDictation(rawText: String, usedEngine: YapSpeechEngine) {
         guard let context else { return }
+        let lastPartial = livePartialText
         self.context = nil
         showsReturnToAppHint = false
         isDictating = false
         audioLevel = 0
         livePartialText = ""
 
+        // Nothing was heard: there is nothing for a model to do.
+        guard !rawText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            deliverDictation(YapDictationResult(text: ""), rawText: rawText, usedEngine: usedEngine, context: context)
+            return
+        }
+
+        if let requestId = context.requestId {
+            publishSession(status: .processing, requestId: requestId, partial: lastPartial)
+        }
+        if context.source == .actionButton, !context.isIsland, quickDictate == .listening {
+            quickDictate = .formatting
+        }
+
+        let options = YapDictationOptions(settings: settings, learned: store.loadLearnedCorrections())
+        let id = UUID()
+        let task = Task { @MainActor [weak self] in
+            let result = await YapNeuralPipeline.finish(rawText, options: options, source: context.source.rawValue)
+            guard let self else { return }
+            if self.finishing?.id == id {
+                self.finishing = nil
+                self.isPolishingDictation = false
+            }
+            // Dismissed or cancelled while it was being cleaned up: nothing is kept.
+            guard !Task.isCancelled else { return }
+            self.deliverDictation(result, rawText: rawText, usedEngine: usedEngine, context: context)
+        }
+        finishing = (id, context, task)
+        isPolishingDictation = true
+    }
+
+    /// Throws away a dictation that is still being cleaned up, if it is one `matching` says.
+    private func discardFinishingDictation(where matching: (DictationContext) -> Bool) {
+        guard let finishing, matching(finishing.context) else { return }
+        finishing.task.cancel()
+        self.finishing = nil
+        isPolishingDictation = false
+        yapLog(.app, "dictation.discarded", ["source": finishing.context.source.rawValue])
+        if let requestId = finishing.context.requestId {
+            publishSession(status: .idle, requestId: requestId)
+        }
+    }
+
+    private func deliverDictation(
+        _ result: YapDictationResult,
+        rawText: String,
+        usedEngine: YapSpeechEngine,
+        context: DictationContext
+    ) {
         let duration = max(0.4, Date().timeIntervalSince(context.startedAt))
-        let formatted = formatter.format(
-            rawText,
-            config: settings.formatting,
-            vocabulary: settings.activeVocabulary,
-            snippets: settings.activeSnippets
-        )
+        let formatted = result.text
 
         yapLog(context.isIsland ? .island : .app, "dictation.finish", [
             "source": context.source.rawValue,
@@ -540,8 +612,13 @@ final class YapAppModel: ObservableObject {
             "empty": formatted.isEmpty
         ])
 
+        // A keyboard request that has since been replaced by another is not answered: the
+        // keyboard is waiting on the new one.
+        let keyboardIsWaiting = context.requestId != nil
+            && (self.context?.requestId == nil || self.context?.requestId == context.requestId)
+
         guard !formatted.isEmpty else {
-            if let requestId = context.requestId {
+            if let requestId = context.requestId, keyboardIsWaiting {
                 publishSession(status: .idle, requestId: requestId)
             }
             if context.isIsland {
@@ -567,7 +644,7 @@ final class YapAppModel: ObservableObject {
         store.appendDictation(item)
         history = store.loadHistory()
 
-        if let requestId = context.requestId {
+        if let requestId = context.requestId, keyboardIsWaiting {
             keyboardSession = YapKeyboardSessionState(
                 status: .completed,
                 finalText: formatted,
@@ -690,6 +767,7 @@ final class YapAppModel: ObservableObject {
         if isDictating, context?.source == .actionButton {
             cancelDictation()
         }
+        discardFinishingDictation { $0.source == .actionButton && !$0.isIsland }
         quickPasteTask?.cancel()
         quickDictate = nil
     }
@@ -785,6 +863,7 @@ final class YapAppModel: ObservableObject {
         if isDictating, context?.isIsland == true {
             cancelDictation()
         }
+        discardFinishingDictation { $0.isIsland }
         quickPasteTask?.cancel()
         islandEndTask?.cancel()
         islandDictation = nil
@@ -1106,8 +1185,12 @@ final class YapAppModel: ObservableObject {
                 preferredEngine: { [weak self] in
                     self?.settings.speechEngine ?? .appleOnDevice
                 },
-                onTurn: { [weak self] text, saidAt in
-                    self?.appendCapturedTurn(text: text, saidAt: saidAt)
+                onTurn: { [weak self] text, saidAt, acoustics in
+                    self?.appendCapturedTurn(text: text, saidAt: saidAt, acoustics: acoustics)
+                },
+                onSound: { [weak self] sounds, _ in
+                    // Heard with nobody talking: nothing for the timeline, but maybe an alert.
+                    self?.fireAmbientAlerts(text: "", soundTags: sounds.map(\.tag))
                 }
             )
             if let failure {
@@ -1143,9 +1226,9 @@ final class YapAppModel: ObservableObject {
         YapHaptics.warning()
     }
 
-    /// One utterance from the microphone, already transcribed: clean it up and add it to
-    /// the timeline. The Live Activity, Quick Catch-Up and the Mac follow from there.
-    private func appendCapturedTurn(text: String, saidAt: Date) {
+    /// One utterance from the microphone, already transcribed, with the sounds heard in it
+    /// and how it was said. The Live Activity, Quick Catch-Up and the Mac follow from there.
+    private func appendCapturedTurn(text: String, saidAt: Date, acoustics: YapTurnAcoustics) {
         // The last words of a session arrive just after it was stopped.
         let meeting: YapMeetingSession?
         if let activeMeeting {
@@ -1158,26 +1241,15 @@ final class YapAppModel: ObservableObject {
         let isAmbient = isAmbientListening || (ambientEndedAt.map { saidAt <= $0 } ?? false)
         guard meeting != nil || isAmbient else { return }
 
-        let formatted = formatter.format(
-            text,
-            config: settings.formatting,
-            vocabulary: settings.activeVocabulary,
-            snippets: settings.activeSnippets
-        )
-        guard !formatted.isEmpty else { return }
-
         // Who is speaking is not known on the iPhone yet.
-        let turn = YapTranscriptTurn(
+        guard recordTurn(
             speaker: "Speaker",
-            text: formatted,
-            timestamp: saidAt,
+            rawText: text,
+            saidAt: saidAt,
             source: meeting != nil ? .meeting : .ambient,
             sessionId: meeting?.id,
-            soundTags: formatted.hasSuffix("?") ? [.question] : []
-        )
-        // The store keeps a rolling window of the most recent turns.
-        store.appendTurn(turn)
-        turns = store.loadTurns()
+            acoustics: acoustics
+        ) != nil else { return }
         // The quick summary only; the on-device model runs when Catch-Up is opened. A
         // summary still on its way was made without this turn.
         summaryTickets.invalidate()
@@ -1189,6 +1261,106 @@ final class YapAppModel: ObservableObject {
         sync.requestAutoSync(after: 6)
     }
     #endif
+
+    /// Cleans up one turn, tags the sounds heard with it, reads its mood, adds it to the
+    /// timeline, and posts any Ambient Alert it sets off. Returns `nil` when nothing is left
+    /// of the text.
+    ///
+    /// A turn gets the rule-based stages only. The formatting models are for dictations: a
+    /// record of a conversation should not have somebody's sentence dropped from it.
+    @discardableResult
+    private func recordTurn(
+        speaker: String,
+        rawText: String,
+        saidAt: Date,
+        source: YapTurnSource,
+        sessionId: UUID?,
+        acoustics: YapTurnAcoustics,
+        tags extraTags: [YapSoundTag] = []
+    ) -> YapTranscriptTurn? {
+        let formatted = formatter.format(
+            rawText,
+            config: settings.formatting,
+            vocabulary: settings.activeVocabulary,
+            snippets: settings.activeSnippets,
+            learned: store.loadLearnedCorrections()
+        )
+        guard !formatted.isEmpty else { return nil }
+
+        var tags = extraTags
+        if formatted.hasSuffix("?"), !tags.contains(.question) {
+            tags.append(.question)
+        }
+        for tag in acoustics.soundTags where !tags.contains(tag) {
+            tags.append(tag)
+        }
+        let mood = moodAnalyzer.analyze(text: formatted, soundTags: tags, prosody: acoustics.prosody)
+
+        let turn = YapTranscriptTurn(
+            speaker: speaker,
+            text: formatted,
+            timestamp: saidAt,
+            source: source,
+            sessionId: sessionId,
+            soundTags: tags,
+            moodTag: mood?.mood,
+            moodConfidence: mood?.confidence
+        )
+        // The store keeps a rolling window of the most recent turns.
+        store.appendTurn(turn)
+        turns = store.loadTurns()
+        // What was detected, never what was said.
+        yapLog(.app, "turn.recorded", [
+            "source": source.rawValue,
+            "sounds": acoustics.sounds.count,
+            "mood": mood?.mood.rawValue,
+            "mood_conf": mood.map { Int(($0.confidence * 100).rounded()) }
+        ])
+        fireAmbientAlerts(text: formatted, soundTags: tags)
+        return turn
+    }
+
+    /// Posts a notification for each alert rule the turn (or a sound on its own) sets off.
+    private func fireAmbientAlerts(text: String, soundTags: [YapSoundTag]) {
+        guard settings.ambientAlerts.needsNotifications else { return }
+        let alerts = alertEngine.alerts(
+            text: text,
+            soundTags: soundTags,
+            settings: settings.ambientAlerts,
+            privacyLockEnabled: settings.privacyLockEnabled
+        )
+        for alert in alerts {
+            notifier.post(alert)
+        }
+    }
+
+    /// Saves the Ambient Alerts settings. iOS is asked for permission the first time an
+    /// alert is switched on, and not before.
+    func setAmbientAlerts(_ alerts: YapAmbientAlertSettings) {
+        let previous = settings.ambientAlerts
+        let wasNeeded = previous.needsNotifications
+        guard previous != alerts else { return }
+        settings.ambientAlerts = alerts
+        store.saveSettings(settings)
+        // Logged when a switch or a category changes, not for every letter typed. Counts
+        // only: the watch words themselves are never written down.
+        var withoutWords = previous
+        withoutWords.watchWords = alerts.watchWords
+        if withoutWords != alerts {
+            yapLog(.app, "alerts.settings", [
+                "mentions": alerts.mentionAlertsEnabled,
+                "words": alerts.parsedWatchWords.count,
+                "sounds": alerts.soundAlertsEnabled,
+                "categories": alerts.soundCategories.count
+            ])
+        }
+        if alerts.needsNotifications, !wasNeeded {
+            alertEngine.reset()
+            Task { @MainActor [weak self] in
+                await self?.notifier.requestPermission()
+            }
+        }
+    }
 
     #if DEBUG
     /// Replaces the timeline with a scripted conversation. Debug builds only: it overwrites
@@ -1202,29 +1374,6 @@ final class YapAppModel: ObservableObject {
         YapHaptics.success()
     }
     #endif
-
-    func appendQuickAmbientNote(speaker: String, text: String, tags: [YapSoundTag] = [.focus]) {
-        let formatted = formatter.format(
-            text,
-            config: settings.formatting,
-            vocabulary: settings.activeVocabulary,
-            snippets: settings.activeSnippets
-        )
-        guard !formatted.isEmpty else { return }
-        let turn = YapTranscriptTurn(
-            speaker: speaker,
-            text: formatted,
-            timestamp: Date(),
-            source: activeMeeting != nil ? .meeting : .ambient,
-            sessionId: activeMeeting?.id,
-            soundTags: tags,
-            moodTag: .focused
-        )
-        store.appendTurn(turn)
-        turns = store.loadTurns()
-        refreshCatchUp()
-        sync.requestAutoSync(after: 6)
-    }
 
     func clearAmbientTurns() {
         store.clearTurns()
@@ -1506,19 +1655,53 @@ final class YapAppModel: ObservableObject {
     }
 
     #if targetEnvironment(simulator)
+    /// The Simulator has no usable microphone, so a short scripted conversation stands in for
+    /// one. Each line comes with the sounds and delivery a real utterance would have had, and
+    /// goes through the same tagging, mood reading and alerts.
     private func startSimulatorAmbientFeed() {
         ambientDemoTask?.cancel()
         ambientDemoTask = Task { @MainActor [weak self] in
-            let demoLines: [(String, String, [YapSoundTag])] = [
-                ("Maya", "Quick check-in: we're keeping all transcription strictly on-device with zero cloud uploads.", [.decision]),
-                ("Alex", "The keyboard Quick Catch-Up tray pulls the latest 5, 10, and 15 minute summary directly from App Group storage.", [.focus]),
-                ("You", "Let's test inserting the Catch-Up bullets straight into a message from the Keyboard tab.", [.actionItem])
+            let demoLines: [(speaker: String, line: String, tags: [YapSoundTag], acoustics: YapTurnAcoustics)] = [
+                (
+                    "Maya",
+                    "Quick check-in: we need to make sure all transcription stays on-device with zero cloud uploads.",
+                    [.decision],
+                    YapTurnAcoustics(prosody: YapProsody(loudness: 0.07, variability: 0.32, wordsPerSecond: 2.6))
+                ),
+                (
+                    "Alex",
+                    "Ha, that's awesome, the keyboard Quick Catch-Up tray pulls the latest summary straight from App Group storage.",
+                    [.focus],
+                    YapTurnAcoustics(
+                        sounds: [YapDetectedSound(tag: .laughter, confidence: 0.71)],
+                        prosody: YapProsody(loudness: 0.11, variability: 0.62, wordsPerSecond: 3.0)
+                    )
+                ),
+                (
+                    "You",
+                    "Hold on, someone's at the door. Let's test inserting the Catch-Up bullets from the Keyboard tab after.",
+                    [.actionItem],
+                    YapTurnAcoustics(
+                        sounds: [YapDetectedSound(tag: .doorbell, confidence: 0.58)],
+                        prosody: YapProsody(loudness: 0.08, variability: 0.35, wordsPerSecond: 2.7)
+                    )
+                )
             ]
-            for (speaker, line, tags) in demoLines {
+            for entry in demoLines {
                 try? await Task.sleep(for: .seconds(4))
                 if Task.isCancelled { return }
                 guard let self, self.isAmbientListening || self.activeMeeting != nil else { return }
-                self.appendQuickAmbientNote(speaker: speaker, text: line, tags: tags)
+                guard self.recordTurn(
+                    speaker: entry.speaker,
+                    rawText: entry.line,
+                    saidAt: Date(),
+                    source: self.activeMeeting != nil ? .meeting : .ambient,
+                    sessionId: self.activeMeeting?.id,
+                    acoustics: entry.acoustics,
+                    tags: entry.tags
+                ) != nil else { continue }
+                self.refreshCatchUp()
+                self.sync.requestAutoSync(after: 6)
             }
         }
     }

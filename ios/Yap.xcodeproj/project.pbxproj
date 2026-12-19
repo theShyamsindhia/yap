@@ -48,6 +48,15 @@
 		C4B8E2A17F3D5069A1B2C3D4 /* YapBuild4Tests.swift in Sources */ = {isa = PBXBuildFile; fileRef = D5C9F3B2804E617AB2C3D4E5 /* YapBuild4Tests.swift */; };
 		C02F257C8267ABE6FD73A8AA /* YapCore in Frameworks */ = {isa = PBXBuildFile; productRef = 23AB6168FC8ED020AEAA0BDC /* YapCore */; };
 		2B45CFA9DF9AA79304C810EA /* YapLiveActivity.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = D1A1DC48E560B4E124754A2E /* YapLiveActivity.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
+		B614E593DA583DFEFD936495 /* YapDisfluencyCleaner.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8FCAFECFDB343D7B7D52D48A /* YapDisfluencyCleaner.swift */; };
+		0A4FD5FADD8ABD263A3CEF27 /* YapSentenceRepairer.swift in Sources */ = {isa = PBXBuildFile; fileRef = 609FCD16CD04265B66B79F4F /* YapSentenceRepairer.swift */; };
+		56983AA1963935F9DCCFF708 /* YapOnDeviceRewriter.swift in Sources */ = {isa = PBXBuildFile; fileRef = F2DAE67F34A82C655F3691D6 /* YapOnDeviceRewriter.swift */; };
+		3FFF3A368105A0B7CA1109E9 /* YapSoundEventDetector.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1950408DB9E24F78C1E036B2 /* YapSoundEventDetector.swift */; };
+		93960D0CDDEBB2483851989D /* YapLocalNotifier.swift in Sources */ = {isa = PBXBuildFile; fileRef = 39F7FA0D4261992C70CDCD4B /* YapLocalNotifier.swift */; };
+		F49BD2E8BC16DA35356E5B15 /* YapNeuralPipeline.swift in Sources */ = {isa = PBXBuildFile; fileRef = 386A9CF702B5EED5CC4A106A /* YapNeuralPipeline.swift */; };
+		91B5656988923EC6F4008DD5 /* YapBuild5Tests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B5B0926FE17112D0D29AFE6C /* YapBuild5Tests.swift */; };
+		B9E84A58D372CD44C4DF76DA /* YapMacFormatterTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B5AE9E50F33A92ED31089DB7 /* YapMacFormatterTests.swift */; };
+		9F3C782B0CACCAEF51F01350 /* YapDictationRewriterMacTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 616BF518A96EBFE49264397B /* YapDictationRewriterMacTests.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -131,6 +140,15 @@
 		B8D4FA205E3C7169D2F804BA /* YapTailscaleAutoFillTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapTailscaleAutoFillTests.swift"; path = "YapCore/Tests/YapCoreTests/YapTailscaleAutoFillTests.swift"; sourceTree = "<group>"; };
 		D5C9F3B2804E617AB2C3D4E5 /* YapBuild4Tests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapBuild4Tests.swift"; path = "YapCore/Tests/YapCoreTests/YapBuild4Tests.swift"; sourceTree = "<group>"; };
 		D1A1DC48E560B4E124754A2E /* YapLiveActivity.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = YapLiveActivity.appex; sourceTree = BUILT_PRODUCTS_DIR; };
+		8FCAFECFDB343D7B7D52D48A /* YapDisfluencyCleaner.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapDisfluencyCleaner.swift"; path = "Yap/Services/YapDisfluencyCleaner.swift"; sourceTree = "<group>"; };
+		609FCD16CD04265B66B79F4F /* YapSentenceRepairer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapSentenceRepairer.swift"; path = "Yap/Services/YapSentenceRepairer.swift"; sourceTree = "<group>"; };
+		F2DAE67F34A82C655F3691D6 /* YapOnDeviceRewriter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapOnDeviceRewriter.swift"; path = "Yap/Services/YapOnDeviceRewriter.swift"; sourceTree = "<group>"; };
+		1950408DB9E24F78C1E036B2 /* YapSoundEventDetector.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapSoundEventDetector.swift"; path = "Yap/Services/YapSoundEventDetector.swift"; sourceTree = "<group>"; };
+		39F7FA0D4261992C70CDCD4B /* YapLocalNotifier.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapLocalNotifier.swift"; path = "Yap/Services/YapLocalNotifier.swift"; sourceTree = "<group>"; };
+		386A9CF702B5EED5CC4A106A /* YapNeuralPipeline.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapNeuralPipeline.swift"; path = "Yap/Services/YapNeuralPipeline.swift"; sourceTree = "<group>"; };
+		B5B0926FE17112D0D29AFE6C /* YapBuild5Tests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapBuild5Tests.swift"; path = "YapCore/Tests/YapCoreTests/YapBuild5Tests.swift"; sourceTree = "<group>"; };
+		B5AE9E50F33A92ED31089DB7 /* YapMacFormatterTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapMacFormatterTests.swift"; path = "YapCore/Tests/YapCoreTests/YapMacFormatterTests.swift"; sourceTree = "<group>"; };
+		616BF518A96EBFE49264397B /* YapDictationRewriterMacTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapDictationRewriterMacTests.swift"; path = "YapCore/Tests/YapCoreTests/YapDictationRewriterMacTests.swift"; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -203,6 +221,12 @@
 				DB2B529F08EFBCC83035DEF0 /* YapBackgroundTaskManager.swift */,
 				6E16A7BB6A959EA22BFFCEF3 /* YapModelStorageManager.swift */,
 				2B22CD0E3A62892403A4E22D /* ModelStorageSection.swift */,
+				8FCAFECFDB343D7B7D52D48A /* YapDisfluencyCleaner.swift */,
+				609FCD16CD04265B66B79F4F /* YapSentenceRepairer.swift */,
+				F2DAE67F34A82C655F3691D6 /* YapOnDeviceRewriter.swift */,
+				1950408DB9E24F78C1E036B2 /* YapSoundEventDetector.swift */,
+				39F7FA0D4261992C70CDCD4B /* YapLocalNotifier.swift */,
+				386A9CF702B5EED5CC4A106A /* YapNeuralPipeline.swift */,
 				8BB92A1617049B1429ED52F4 /* Assets.xcassets */,
 				819E54D4845F6E965029ED54 /* Yap_Info.plist */,
 				5ABAECB9540CE34FFFAA75E3 /* Yap.entitlements */,
@@ -250,6 +274,9 @@
 				FC16D5E7A08C9DBE3F4A5B6C /* YapIslandDictationTests.swift */,
 				B8D4FA205E3C7169D2F804BA /* YapTailscaleAutoFillTests.swift */,
 				D5C9F3B2804E617AB2C3D4E5 /* YapBuild4Tests.swift */,
+				B5B0926FE17112D0D29AFE6C /* YapBuild5Tests.swift */,
+				B5AE9E50F33A92ED31089DB7 /* YapMacFormatterTests.swift */,
+				616BF518A96EBFE49264397B /* YapDictationRewriterMacTests.swift */,
 			);
 			name = YapCoreTests;
 			sourceTree = "<group>";
@@ -275,6 +302,7 @@
 				8682261519D15BD64A9E5D31 /* Sources */,
 				F001BC2AF9EB5498B3360756 /* Frameworks */,
 				E28FAD8F60ECDED9B4AD087A /* Resources */,
+				32826A6E094E3FB440F54E5E /* Bundle Yap Core ML Models */,
 				354DE1AFDDAA7FBB961D5290 /* Embed Foundation Extensions */,
 			);
 			buildRules = (
@@ -434,6 +462,28 @@
 		};
 /* End PBXResourcesBuildPhase section */
 
+/* Begin PBXShellScriptBuildPhase section */
+		32826A6E094E3FB440F54E5E /* Bundle Yap Core ML Models */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputFileListPaths = (
+			);
+			inputPaths = (
+			);
+			name = "Bundle Yap Core ML Models";
+			outputFileListPaths = (
+			);
+			outputPaths = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "# Copies Yap's three compiled Core ML models into Yap.app, the same three Yap for Mac\n# bundles (scripts/build-native.mjs). They live outside the repository, in FluidAudio's\n# model cache, and are never committed.\n#\n# A model that is not on this machine is skipped with a warning, so a fresh checkout still\n# builds: the stage that needs it reports itself unavailable. Set YAP_REQUIRE_MODELS=1 (as\n# release builds do) to make a missing model an error instead.\nset -eu\n\nMODELS_SOURCE=\"${YAP_MODELS_DIR:-${HOME}/Library/Application Support/FluidAudio/Models}\"\nRESOURCES=\"${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}\"\nMISSING=\"\"\n\nbundle_model() {\n  name=\"$1\"\n  model=\"$2\"\n  companion=\"$3\"\n  source=\"${MODELS_SOURCE}/${name}\"\n  destination=\"${RESOURCES}/${name}\"\n  if [ -d \"${source}/${model}\" ] && [ -f \"${source}/${companion}\" ]; then\n    mkdir -p \"${destination}\"\n    rsync -a --delete --exclude \".DS_Store\" \"${source}/\" \"${destination}/\"\n    echo \"Bundled ${name}\"\n  else\n    rm -rf \"${destination}\"\n    MISSING=\"${MISSING} ${name}\"\n    echo \"warning: ${name} was not found in ${MODELS_SOURCE}; Yap will be built without it.\"\n  fi\n}\n\nbundle_model \"yap-formatter-65m-coreml\" \"YapFormatter.mlmodelc\" \"vocab.txt\"\nbundle_model \"yap-repair-22m-coreml\" \"YapRepair.mlmodelc\" \"vocab.txt\"\nbundle_model \"yap-sound-tagger-coreml\" \"YapSoundTagger.mlmodelc\" \"labels.json\"\n\nif [ -n \"${MISSING}\" ] && [ \"${YAP_REQUIRE_MODELS:-0}\" = \"1\" ]; then\n  echo \"error: YAP_REQUIRE_MODELS=1 but these Core ML models are missing from ${MODELS_SOURCE}:${MISSING}\"\n  exit 1\nfi\n";
+		};
+/* End PBXShellScriptBuildPhase section */
+
 /* Begin PBXSourcesBuildPhase section */
 		8682261519D15BD64A9E5D31 /* Sources */ = {
 			isa = PBXSourcesBuildPhase;
@@ -457,6 +507,12 @@
 				893A9E9EFEBFAA2C397F1D4F /* YapBackgroundTaskManager.swift in Sources */,
 				811A4CB85A20439FD87568E8 /* YapModelStorageManager.swift in Sources */,
 				416F50575ADF3F254B48B5F6 /* ModelStorageSection.swift in Sources */,
+				B614E593DA583DFEFD936495 /* YapDisfluencyCleaner.swift in Sources */,
+				0A4FD5FADD8ABD263A3CEF27 /* YapSentenceRepairer.swift in Sources */,
+				56983AA1963935F9DCCFF708 /* YapOnDeviceRewriter.swift in Sources */,
+				3FFF3A368105A0B7CA1109E9 /* YapSoundEventDetector.swift in Sources */,
+				93960D0CDDEBB2483851989D /* YapLocalNotifier.swift in Sources */,
+				F49BD2E8BC16DA35356E5B15 /* YapNeuralPipeline.swift in Sources */,
 				422A6F3BB75447CA9DBF4854 /* YapLiveActivityAttributes.swift in Sources */,
 				5CF0940CEF7A149E7C6E3985 /* YapTheme.swift in Sources */,
 				110B2FC0123842C7A307D80C /* YapKeyboardView.swift in Sources */,
@@ -483,6 +539,9 @@
 				EB05C4D69F7B8CAD2E3F4A5B /* YapIslandDictationTests.swift in Sources */,
 				A7C3E91F4D2B6058C1E7F3A9 /* YapTailscaleAutoFillTests.swift in Sources */,
 				C4B8E2A17F3D5069A1B2C3D4 /* YapBuild4Tests.swift in Sources */,
+				91B5656988923EC6F4008DD5 /* YapBuild5Tests.swift in Sources */,
+				B9E84A58D372CD44C4DF76DA /* YapMacFormatterTests.swift in Sources */,
+				9F3C782B0CACCAEF51F01350 /* YapDictationRewriterMacTests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -573,7 +632,7 @@
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
 				CODE_SIGN_ENTITLEMENTS = Yap/Yap.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 4;
+				CURRENT_PROJECT_VERSION = 5;
 				DEVELOPMENT_TEAM = R9QFK9NM3Y;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = Yap/Info.plist;
@@ -582,7 +641,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 0.1.83;
+				MARKETING_VERSION = 0.1.84;
 				PRODUCT_BUNDLE_IDENTIFIER = "com.yap-dictate.ios";
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_EMIT_LOC_STRINGS = YES;
@@ -598,7 +657,7 @@
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
 				CODE_SIGN_ENTITLEMENTS = Yap/Yap.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 4;
+				CURRENT_PROJECT_VERSION = 5;
 				DEVELOPMENT_TEAM = R9QFK9NM3Y;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = Yap/Info.plist;
@@ -607,7 +666,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 0.1.83;
+				MARKETING_VERSION = 0.1.84;
 				PRODUCT_BUNDLE_IDENTIFIER = "com.yap-dictate.ios";
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_EMIT_LOC_STRINGS = YES;
@@ -622,7 +681,7 @@
 				APPLICATION_EXTENSION_API_ONLY = YES;
 				CODE_SIGN_ENTITLEMENTS = YapKeyboard/YapKeyboard.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 4;
+				CURRENT_PROJECT_VERSION = 5;
 				DEVELOPMENT_TEAM = R9QFK9NM3Y;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = YapKeyboard/Info.plist;
@@ -632,7 +691,7 @@
 					"@executable_path/Frameworks",
 					"@executable_path/../../Frameworks",
 				);
-				MARKETING_VERSION = 0.1.83;
+				MARKETING_VERSION = 0.1.84;
 				PRODUCT_BUNDLE_IDENTIFIER = "com.yap-dictate.ios.keyboard";
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SKIP_INSTALL = YES;
@@ -648,7 +707,7 @@
 				APPLICATION_EXTENSION_API_ONLY = YES;
 				CODE_SIGN_ENTITLEMENTS = YapKeyboard/YapKeyboard.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 4;
+				CURRENT_PROJECT_VERSION = 5;
 				DEVELOPMENT_TEAM = R9QFK9NM3Y;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = YapKeyboard/Info.plist;
@@ -658,7 +717,7 @@
 					"@executable_path/Frameworks",
 					"@executable_path/../../Frameworks",
 				);
-				MARKETING_VERSION = 0.1.83;
+				MARKETING_VERSION = 0.1.84;
 				PRODUCT_BUNDLE_IDENTIFIER = "com.yap-dictate.ios.keyboard";
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SKIP_INSTALL = YES;
@@ -672,7 +731,7 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 4;
+				CURRENT_PROJECT_VERSION = 5;
 				DEVELOPMENT_TEAM = R9QFK9NM3Y;
 				GENERATE_INFOPLIST_FILE = YES;
 				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
@@ -681,7 +740,7 @@
 					"@executable_path/Frameworks",
 					"@loader_path/Frameworks",
 				);
-				MARKETING_VERSION = 0.1.83;
+				MARKETING_VERSION = 0.1.84;
 				PRODUCT_BUNDLE_IDENTIFIER = "com.yap-dictate.ios.tests";
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_VERSION = 5.0;
@@ -693,7 +752,7 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 4;
+				CURRENT_PROJECT_VERSION = 5;
 				DEVELOPMENT_TEAM = R9QFK9NM3Y;
 				GENERATE_INFOPLIST_FILE = YES;
 				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
@@ -702,7 +761,7 @@
 					"@executable_path/Frameworks",
 					"@loader_path/Frameworks",
 				);
-				MARKETING_VERSION = 0.1.83;
+				MARKETING_VERSION = 0.1.84;
 				PRODUCT_BUNDLE_IDENTIFIER = "com.yap-dictate.ios.tests";
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_VERSION = 5.0;
@@ -716,7 +775,7 @@
 				APPLICATION_EXTENSION_API_ONLY = YES;
 				CODE_SIGN_ENTITLEMENTS = YapLiveActivity/YapLiveActivity.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 4;
+				CURRENT_PROJECT_VERSION = 5;
 				DEVELOPMENT_TEAM = R9QFK9NM3Y;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = YapLiveActivity/Info.plist;
@@ -726,7 +785,7 @@
 					"@executable_path/Frameworks",
 					"@executable_path/../../Frameworks",
 				);
-				MARKETING_VERSION = 0.1.83;
+				MARKETING_VERSION = 0.1.84;
 				PRODUCT_BUNDLE_IDENTIFIER = "com.yap-dictate.ios.widgets";
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SKIP_INSTALL = YES;
@@ -742,7 +801,7 @@
 				APPLICATION_EXTENSION_API_ONLY = YES;
 				CODE_SIGN_ENTITLEMENTS = YapLiveActivity/YapLiveActivity.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 4;
+				CURRENT_PROJECT_VERSION = 5;
 				DEVELOPMENT_TEAM = R9QFK9NM3Y;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = YapLiveActivity/Info.plist;
@@ -752,7 +811,7 @@
 					"@executable_path/Frameworks",
 					"@executable_path/../../Frameworks",
 				);
-				MARKETING_VERSION = 0.1.83;
+				MARKETING_VERSION = 0.1.84;
 				PRODUCT_BUNDLE_IDENTIFIER = "com.yap-dictate.ios.widgets";
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SKIP_INSTALL = YES;

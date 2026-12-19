@@ -75,6 +75,157 @@ struct ActionButtonSetupView: View {
     }
 }
 
+// MARK: - Ambient Alerts
+
+/// Settings → Ambient Alerts: a notification when a watched word is said or a watched sound
+/// is heard while Yap is listening. iOS is asked for permission when the first alert is
+/// switched on here, and not before.
+struct AmbientAlertsView: View {
+    @EnvironmentObject private var model: YapAppModel
+    @ObservedObject private var notifier = YapLocalNotifier.shared
+    @Environment(\.openURL) private var openURL
+
+    /// What is in the field, saved as it is typed.
+    @State private var watchWords: String = ""
+
+    private var alerts: YapAmbientAlertSettings {
+        model.settings.ambientAlerts
+    }
+
+    private func update(_ change: (inout YapAmbientAlertSettings) -> Void) {
+        var next = alerts
+        change(&next)
+        model.setAmbientAlerts(next)
+    }
+
+    var body: some View {
+        Form {
+            if alerts.needsNotifications, notifier.permission == .denied {
+                Section {
+                    Label("Notifications are turned off for Yap.", systemImage: "bell.slash")
+                        .foregroundStyle(.secondary)
+                    Button("Open Settings") {
+                        if let url = URL(string: UIApplication.openNotificationSettingsURLString) {
+                            openURL(url)
+                        }
+                    }
+                    .accessibilityIdentifier("alerts_open_settings")
+                }
+            }
+
+            Section {
+                Toggle("Mention Alerts", isOn: Binding(
+                    get: { alerts.mentionAlertsEnabled },
+                    set: { isOn in update { $0.mentionAlertsEnabled = isOn } }
+                ))
+                .accessibilityIdentifier("alerts_mention_toggle")
+
+                if alerts.mentionAlertsEnabled {
+                    // One line, so Return finishes instead of adding a line break.
+                    TextField("Your name, urgent", text: $watchWords)
+                        .submitLabel(.done)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .accessibilityLabel("Words to listen for")
+                        .accessibilityIdentifier("alerts_watch_words")
+                        .onChange(of: watchWords) { _, newValue in
+                            update { $0.watchWords = newValue }
+                        }
+                }
+            } header: {
+                Text("Mentions")
+            } footer: {
+                Text(mentionFooter)
+            }
+
+            Section {
+                Toggle("Sound Alerts", isOn: Binding(
+                    get: { alerts.soundAlertsEnabled },
+                    set: { isOn in update { $0.soundAlertsEnabled = isOn } }
+                ))
+                .accessibilityIdentifier("alerts_sound_toggle")
+
+                if alerts.soundAlertsEnabled {
+                    ForEach(YapSoundAlertCategory.allCases) { category in
+                        categoryRow(category)
+                    }
+                }
+            } header: {
+                Text("Sounds")
+            } footer: {
+                Text(soundFooter)
+            }
+
+            Section {
+            } footer: {
+                Text("Alerts are worked out on this iPhone while Ambient Listening or a meeting recording is on. Each one stays quiet for 45 seconds after it fires. With Privacy Lock on, a notification never shows what was said.")
+            }
+        }
+        .scrollDismissesKeyboard(.immediately)
+        .navigationTitle("Ambient Alerts")
+        .navigationBarTitleDisplayMode(.inline)
+        .onAppear {
+            watchWords = alerts.watchWords
+        }
+        .task {
+            await notifier.refresh()
+        }
+    }
+
+    private var mentionFooter: String {
+        guard alerts.mentionAlertsEnabled else {
+            return "Get a notification when a word you choose, like your name, is said."
+        }
+        let count = alerts.parsedWatchWords.count
+        if count == 0 {
+            return "Add the words to listen for, separated by commas."
+        }
+        return "Listening for \(count) \(count == 1 ? "word" : "words"). Separate words with commas."
+    }
+
+    private var soundFooter: String {
+        guard YapNeuralPipeline.isBundled(.soundTagger) else {
+            return "Sound detection isn't included in this build of Yap."
+        }
+        return "Get a notification when one of these sounds is heard, even when nobody is talking."
+    }
+
+    private func categoryRow(_ category: YapSoundAlertCategory) -> some View {
+        let isOn = alerts.soundCategories.contains(category)
+        return Button {
+            YapHaptics.light()
+            update { settings in
+                if isOn {
+                    settings.soundCategories.remove(category)
+                } else {
+                    settings.soundCategories.insert(category)
+                }
+            }
+        } label: {
+            HStack(spacing: 12) {
+                Label {
+                    Text(category.displayName)
+                        .foregroundStyle(YapTheme.textPrimary)
+                } icon: {
+                    Image(systemName: category.symbolName)
+                        .symbolVariant(.none)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 8)
+                // Orange marks what is selected, as everywhere else in Settings.
+                Image(systemName: "checkmark")
+                    .font(.body.weight(.semibold))
+                    .foregroundStyle(YapTheme.accent)
+                    .opacity(isOn ? 1 : 0)
+                    .accessibilityHidden(true)
+            }
+            .contentShape(Rectangle())
+        }
+        .accessibilityAddTraits(isOn ? .isSelected : [])
+        .accessibilityIdentifier("alerts_sound_\(category.rawValue)")
+    }
+}
+
 // MARK: - Vocabulary
 
 struct VocabularySettingsView: View {

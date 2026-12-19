@@ -40,6 +40,45 @@ public enum YapDictationSource: String, Codable, Sendable {
     case app
     case keyboard
     case simulatorDemo
+    /// Captured through the Action Button "Dictate & Copy" App Intent.
+    case actionButton
+    /// Arrived from the paired Mac through Yap Sync.
+    case mac
+
+    public init(from decoder: Decoder) throws {
+        let raw = try decoder.singleValueContainer().decode(String.self)
+        self = YapDictationSource(rawValue: raw) ?? .app
+    }
+
+    public var displayLabel: String {
+        switch self {
+        case .app, .simulatorDemo: return "Yap"
+        case .keyboard: return "Keyboard"
+        case .actionButton: return "Action Button"
+        case .mac: return "Mac"
+        }
+    }
+
+    public var symbolName: String {
+        switch self {
+        case .app, .simulatorDemo: return "mic"
+        case .keyboard: return "keyboard"
+        case .actionButton: return "button.horizontal.top.press"
+        case .mac: return "macbook"
+        }
+    }
+}
+
+/// Whole-second timestamps for sync-tracked records, so a value survives the
+/// ISO 8601 round-trip in `YapSharedStore` unchanged and last-write-wins stays stable.
+public enum YapSyncClock {
+    public static func now() -> Date {
+        stamp(Date())
+    }
+
+    public static func stamp(_ date: Date) -> Date {
+        Date(timeIntervalSince1970: date.timeIntervalSince1970.rounded(.down))
+    }
 }
 
 public struct YapDictationItem: Identifiable, Codable, Equatable, Sendable {
@@ -99,11 +138,32 @@ public struct YapVocabularyEntry: Identifiable, Codable, Equatable, Sendable {
     public let id: UUID
     public var spokenForm: String
     public var replacement: String
+    /// Last edit time, used for last-write-wins when syncing with the Mac.
+    public var updatedAt: Date
+    /// Tombstone: a deleted entry is kept so the deletion can reach other devices.
+    public var isDeleted: Bool
 
-    public init(id: UUID = UUID(), spokenForm: String, replacement: String) {
+    public init(
+        id: UUID = UUID(),
+        spokenForm: String,
+        replacement: String,
+        updatedAt: Date = YapSyncClock.now(),
+        isDeleted: Bool = false
+    ) {
         self.id = id
         self.spokenForm = spokenForm
         self.replacement = replacement
+        self.updatedAt = updatedAt
+        self.isDeleted = isDeleted
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(UUID.self, forKey: .id)
+        spokenForm = try c.decode(String.self, forKey: .spokenForm)
+        replacement = try c.decode(String.self, forKey: .replacement)
+        updatedAt = try c.decodeIfPresent(Date.self, forKey: .updatedAt) ?? Date(timeIntervalSince1970: 0)
+        isDeleted = try c.decodeIfPresent(Bool.self, forKey: .isDeleted) ?? false
     }
 }
 
@@ -112,12 +172,35 @@ public struct YapSnippet: Identifiable, Codable, Equatable, Sendable {
     public var label: String
     public var trigger: String
     public var expansion: String
+    /// Last edit time, used for last-write-wins when syncing with the Mac.
+    public var updatedAt: Date
+    /// Tombstone: a deleted snippet is kept so the deletion can reach other devices.
+    public var isDeleted: Bool
 
-    public init(id: UUID = UUID(), label: String, trigger: String, expansion: String) {
+    public init(
+        id: UUID = UUID(),
+        label: String,
+        trigger: String,
+        expansion: String,
+        updatedAt: Date = YapSyncClock.now(),
+        isDeleted: Bool = false
+    ) {
         self.id = id
         self.label = label
         self.trigger = trigger
         self.expansion = expansion
+        self.updatedAt = updatedAt
+        self.isDeleted = isDeleted
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(UUID.self, forKey: .id)
+        label = try c.decode(String.self, forKey: .label)
+        trigger = try c.decode(String.self, forKey: .trigger)
+        expansion = try c.decode(String.self, forKey: .expansion)
+        updatedAt = try c.decodeIfPresent(Date.self, forKey: .updatedAt) ?? Date(timeIntervalSince1970: 0)
+        isDeleted = try c.decodeIfPresent(Bool.self, forKey: .isDeleted) ?? false
     }
 }
 
@@ -314,10 +397,28 @@ public struct YapSettings: Codable, Equatable, Sendable {
     public var defaultCatchUpWindow: YapCatchUpWindow
     public var privacyLockEnabled: Bool
     public var ambientListeningEnabled: Bool
+    /// Manual Tailscale / LAN host for Mac Sync. Empty when only Bonjour is used.
     public var macCompanionHost: String
+    public var macCompanionPort: Int
     public var macCompanionConnected: Bool
+    /// Sync automatically after dictations, vocabulary edits and when Yap comes forward.
+    public var autoSyncEnabled: Bool
+    /// Start listening as soon as Yap Keyboard appears, when the voice bridge is already warm.
+    public var autoListenOnKeyboardAppear: Bool
+    /// Also copy each inserted dictation to the clipboard.
+    public var autoCopyDictations: Bool
+    /// How long Yap keeps the microphone bridge warm after it was last used.
+    public var bridgeKeepWarmMinutes: Int
+    /// Paste an Action Button dictation into the focused field on the paired Mac.
+    public var autoPasteToMacEnabled: Bool
+    /// Which on-device model packs Yap keeps on this iPhone. Drives `speechEngine`.
+    public var modelTier: YapModelTier
+    /// Includes tombstones. Use `activeVocabulary` for anything user-facing.
     public var vocabulary: [YapVocabularyEntry]
+    /// Includes tombstones. Use `activeSnippets` for anything user-facing.
     public var snippets: [YapSnippet]
+
+    public static let keepWarmChoices: [Int] = [5, 15, 30, 60]
 
     public init(
         speechEngine: YapSpeechEngine = .parakeetLocal,
@@ -325,8 +426,15 @@ public struct YapSettings: Codable, Equatable, Sendable {
         defaultCatchUpWindow: YapCatchUpWindow = .tenMinutes,
         privacyLockEnabled: Bool = false,
         ambientListeningEnabled: Bool = false,
-        macCompanionHost: String = "mac-studio.tailnet.ts.net",
+        macCompanionHost: String = "",
+        macCompanionPort: Int = 48391,
         macCompanionConnected: Bool = false,
+        autoSyncEnabled: Bool = true,
+        autoListenOnKeyboardAppear: Bool = true,
+        autoCopyDictations: Bool = false,
+        bridgeKeepWarmMinutes: Int = 15,
+        autoPasteToMacEnabled: Bool = true,
+        modelTier: YapModelTier? = nil,
         vocabulary: [YapVocabularyEntry] = YapSettings.defaultVocabulary,
         snippets: [YapSnippet] = YapSettings.defaultSnippets
     ) {
@@ -336,33 +444,92 @@ public struct YapSettings: Codable, Equatable, Sendable {
         self.privacyLockEnabled = privacyLockEnabled
         self.ambientListeningEnabled = ambientListeningEnabled
         self.macCompanionHost = macCompanionHost
+        self.macCompanionPort = macCompanionPort
         self.macCompanionConnected = macCompanionConnected
+        self.autoSyncEnabled = autoSyncEnabled
+        self.autoListenOnKeyboardAppear = autoListenOnKeyboardAppear
+        self.autoCopyDictations = autoCopyDictations
+        self.bridgeKeepWarmMinutes = bridgeKeepWarmMinutes
+        self.autoPasteToMacEnabled = autoPasteToMacEnabled
+        self.modelTier = modelTier ?? YapModelTier(engine: speechEngine)
         self.vocabulary = vocabulary
         self.snippets = snippets
     }
 
+    /// Tolerant decoding so settings saved by an older build keep the user's
+    /// vocabulary and snippets instead of falling back to defaults.
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let d = YapSettings()
+        speechEngine = try c.decodeIfPresent(YapSpeechEngine.self, forKey: .speechEngine) ?? d.speechEngine
+        formatting = try c.decodeIfPresent(YapFormattingConfig.self, forKey: .formatting) ?? d.formatting
+        defaultCatchUpWindow = try c.decodeIfPresent(YapCatchUpWindow.self, forKey: .defaultCatchUpWindow) ?? d.defaultCatchUpWindow
+        privacyLockEnabled = try c.decodeIfPresent(Bool.self, forKey: .privacyLockEnabled) ?? d.privacyLockEnabled
+        ambientListeningEnabled = try c.decodeIfPresent(Bool.self, forKey: .ambientListeningEnabled) ?? d.ambientListeningEnabled
+        let host = try c.decodeIfPresent(String.self, forKey: .macCompanionHost) ?? d.macCompanionHost
+        // The first iOS build shipped a placeholder host; treat it as "not set".
+        macCompanionHost = (host == "mac-studio.tailnet.ts.net") ? "" : host
+        macCompanionPort = try c.decodeIfPresent(Int.self, forKey: .macCompanionPort) ?? d.macCompanionPort
+        macCompanionConnected = try c.decodeIfPresent(Bool.self, forKey: .macCompanionConnected) ?? d.macCompanionConnected
+        autoSyncEnabled = try c.decodeIfPresent(Bool.self, forKey: .autoSyncEnabled) ?? d.autoSyncEnabled
+        autoListenOnKeyboardAppear = try c.decodeIfPresent(Bool.self, forKey: .autoListenOnKeyboardAppear) ?? d.autoListenOnKeyboardAppear
+        autoCopyDictations = try c.decodeIfPresent(Bool.self, forKey: .autoCopyDictations) ?? d.autoCopyDictations
+        bridgeKeepWarmMinutes = try c.decodeIfPresent(Int.self, forKey: .bridgeKeepWarmMinutes) ?? d.bridgeKeepWarmMinutes
+        autoPasteToMacEnabled = try c.decodeIfPresent(Bool.self, forKey: .autoPasteToMacEnabled) ?? d.autoPasteToMacEnabled
+        // Settings saved before tiers existed keep the engine the user had picked.
+        modelTier = try c.decodeIfPresent(YapModelTier.self, forKey: .modelTier) ?? YapModelTier(engine: speechEngine)
+        vocabulary = try c.decodeIfPresent([YapVocabularyEntry].self, forKey: .vocabulary) ?? d.vocabulary
+        snippets = try c.decodeIfPresent([YapSnippet].self, forKey: .snippets) ?? d.snippets
+    }
+
+    public var activeVocabulary: [YapVocabularyEntry] {
+        vocabulary.filter { !$0.isDeleted }
+    }
+
+    /// Switches tier and the speech engine that goes with it.
+    public mutating func selectModelTier(_ tier: YapModelTier) {
+        modelTier = tier
+        speechEngine = tier.speechEngine
+    }
+
+    public var activeSnippets: [YapSnippet] {
+        snippets.filter { !$0.isDeleted }
+    }
+
+    private static func seedID(_ suffix: String) -> UUID {
+        UUID(uuidString: "59415000-0000-4000-8000-0000000000\(suffix)") ?? UUID()
+    }
+
+    private static let seedDate = Date(timeIntervalSince1970: 0)
+
     public static let defaultVocabulary: [YapVocabularyEntry] = [
-        YapVocabularyEntry(spokenForm: "fluid audio", replacement: "FluidAudio"),
-        YapVocabularyEntry(spokenForm: "parakeet", replacement: "Parakeet"),
-        YapVocabularyEntry(spokenForm: "tail scale", replacement: "Tailscale"),
-        YapVocabularyEntry(spokenForm: "xcode", replacement: "Xcode")
+        YapVocabularyEntry(id: seedID("A1"), spokenForm: "fluid audio", replacement: "FluidAudio", updatedAt: seedDate),
+        YapVocabularyEntry(id: seedID("A2"), spokenForm: "parakeet", replacement: "Parakeet", updatedAt: seedDate),
+        YapVocabularyEntry(id: seedID("A3"), spokenForm: "tail scale", replacement: "Tailscale", updatedAt: seedDate),
+        YapVocabularyEntry(id: seedID("A4"), spokenForm: "xcode", replacement: "Xcode", updatedAt: seedDate)
     ]
 
     public static let defaultSnippets: [YapSnippet] = [
         YapSnippet(
+            id: seedID("B1"),
             label: "On my way",
             trigger: "on my way note",
-            expansion: "On my way now — should be there in about 10 minutes."
+            expansion: "On my way now — should be there in about 10 minutes.",
+            updatedAt: seedDate
         ),
         YapSnippet(
+            id: seedID("B2"),
             label: "Follow-up",
             trigger: "quick follow up",
-            expansion: "Thanks for the chat! Here are the next steps we agreed on:"
+            expansion: "Thanks for the chat! Here are the next steps we agreed on:",
+            updatedAt: seedDate
         ),
         YapSnippet(
+            id: seedID("B3"),
             label: "Scheduling",
             trigger: "my availability",
-            expansion: "I'm free tomorrow between 10:00 AM and 2:00 PM PT — let me know what works."
+            expansion: "I'm free tomorrow between 10:00 AM and 2:00 PM PT — let me know what works.",
+            updatedAt: seedDate
         )
     ]
 }
@@ -372,9 +539,21 @@ public struct YapSettings: Codable, Equatable, Sendable {
 public enum YapKeyboardCommandAction: String, Codable, Sendable {
     case startDictation
     case stopDictation
+    /// Stop listening and throw the audio away without inserting anything.
+    case cancelDictation
     case insertText
     case triggerCatchUp
     case heartbeat
+}
+
+/// How a keyboard dictation was started. The host app uses it to decide when to stop on its own.
+public enum YapDictationTrigger: String, Codable, Sendable {
+    /// Quick tap: hands-free until the mic key is tapped again.
+    case tap
+    /// Press and hold: listening lasts as long as the key is held.
+    case hold
+    /// Started automatically when the keyboard appeared; given up quietly if nobody speaks.
+    case autoListen
 }
 
 public struct YapKeyboardCommand: Identifiable, Codable, Equatable, Sendable {
@@ -383,19 +562,26 @@ public struct YapKeyboardCommand: Identifiable, Codable, Equatable, Sendable {
     public var payload: String?
     public var windowMinutes: Int?
     public var timestamp: Date
+    /// Identifies one dictation so the keyboard only inserts results it asked for.
+    public var requestId: UUID?
+    public var trigger: YapDictationTrigger?
 
     public init(
         id: UUID = UUID(),
         action: YapKeyboardCommandAction,
         payload: String? = nil,
         windowMinutes: Int? = nil,
-        timestamp: Date = Date()
+        timestamp: Date = Date(),
+        requestId: UUID? = nil,
+        trigger: YapDictationTrigger? = nil
     ) {
         self.id = id
         self.action = action
         self.payload = payload
         self.windowMinutes = windowMinutes
         self.timestamp = timestamp
+        self.requestId = requestId
+        self.trigger = trigger
     }
 }
 
@@ -417,6 +603,8 @@ public struct YapKeyboardSessionState: Codable, Equatable, Sendable {
     public var errorMessage: String?
     public var engineLabel: String
     public var updatedAt: Date
+    /// Echo of the keyboard request this state belongs to; `nil` for dictations started inside Yap.
+    public var requestId: UUID?
 
     public init(
         status: YapKeyboardSessionStatus = .idle,
@@ -426,7 +614,8 @@ public struct YapKeyboardSessionState: Codable, Equatable, Sendable {
         audioLevel: Double = 0,
         errorMessage: String? = nil,
         engineLabel: String = YapSpeechEngine.parakeetLocal.shortName,
-        updatedAt: Date = Date()
+        updatedAt: Date = Date(),
+        requestId: UUID? = nil
     ) {
         self.status = status
         self.partialText = partialText
@@ -436,5 +625,125 @@ public struct YapKeyboardSessionState: Codable, Equatable, Sendable {
         self.errorMessage = errorMessage
         self.engineLabel = engineLabel
         self.updatedAt = updatedAt
+        self.requestId = requestId
+    }
+}
+
+// MARK: - Warm Voice Bridge
+
+/// Written by the host app every `YapBridgeTiming.heartbeatInterval` seconds while its
+/// audio engine is running, so the keyboard can tell a live bridge from a suspended app.
+/// Times are raw epoch seconds to keep sub-second precision across processes.
+public struct YapBridgeStatus: Codable, Equatable, Sendable {
+    public var heartbeatAt: TimeInterval
+    public var warmUntil: TimeInterval
+    public var isCapturing: Bool
+
+    public init(heartbeatAt: TimeInterval, warmUntil: TimeInterval, isCapturing: Bool = false) {
+        self.heartbeatAt = heartbeatAt
+        self.warmUntil = warmUntil
+        self.isCapturing = isCapturing
+    }
+
+    public init(heartbeatAt: Date, warmUntil: Date, isCapturing: Bool = false) {
+        self.init(
+            heartbeatAt: heartbeatAt.timeIntervalSince1970,
+            warmUntil: warmUntil.timeIntervalSince1970,
+            isCapturing: isCapturing
+        )
+    }
+}
+
+public enum YapBridgeTiming {
+    /// How often the host app stamps `bridgeHeartbeatAt`.
+    public static let heartbeatInterval: TimeInterval = 2.0
+    /// A heartbeat older than this means the host app is suspended or gone.
+    public static let heartbeatFreshness: TimeInterval = 5.0
+    /// How long the keyboard waits for the host app to acknowledge before offering a retry.
+    public static let wakeAckTimeout: TimeInterval = 2.5
+    /// Delay before auto-listening, so cycling past Yap with the Globe key never starts the mic.
+    public static let autoListenDelay: TimeInterval = 0.22
+    /// Presses shorter than this are taps (hands-free); longer ones are hold-to-dictate.
+    public static let holdThreshold: TimeInterval = 0.2
+    /// A start command older than this is ignored by the host app.
+    public static let staleCommandAge: TimeInterval = 6.0
+    /// How long the keyboard waits for text after asking the host app to finish.
+    public static let finishTimeout: TimeInterval = 12.0
+}
+
+public enum YapBridgeStartDecision: Equatable, Sendable {
+    /// Full Access is off, so the keyboard cannot reach the shared container at all.
+    case needsFullAccess
+    /// The host app is running with a live audio engine: start without leaving the current app.
+    case startWarm
+    /// The host app is suspended: it has to come forward once to take the microphone.
+    case wakeHost
+}
+
+/// Pure decision logic for the keyboard ↔ host app voice bridge.
+public enum YapBridgeLogic {
+    public static func isWarm(
+        _ status: YapBridgeStatus?,
+        now: Date = Date(),
+        maxAge: TimeInterval = YapBridgeTiming.heartbeatFreshness
+    ) -> Bool {
+        guard let status else { return false }
+        let t = now.timeIntervalSince1970
+        let age = t - status.heartbeatAt
+        // A heartbeat from the future means a clock change; do not trust it.
+        guard age >= -1, age < maxAge else { return false }
+        return t < status.warmUntil
+    }
+
+    public static func decideStart(
+        hasFullAccess: Bool,
+        status: YapBridgeStatus?,
+        now: Date = Date()
+    ) -> YapBridgeStartDecision {
+        guard hasFullAccess else { return .needsFullAccess }
+        return isWarm(status, now: now) ? .startWarm : .wakeHost
+    }
+
+    /// True once a start request has gone unanswered long enough that the keyboard
+    /// must stop showing a connecting state and offer a retry instead.
+    public static func hasTimedOut(
+        requestedAt: Date,
+        now: Date = Date(),
+        acknowledged: Bool,
+        timeout: TimeInterval = YapBridgeTiming.wakeAckTimeout
+    ) -> Bool {
+        guard !acknowledged else { return false }
+        return now.timeIntervalSince(requestedAt) >= timeout
+    }
+
+    public static func shouldAutoListen(
+        hasFullAccess: Bool,
+        autoListenEnabled: Bool,
+        isWarm: Bool,
+        isBusy: Bool
+    ) -> Bool {
+        hasFullAccess && autoListenEnabled && isWarm && !isBusy
+    }
+
+    public static func isStale(
+        _ command: YapKeyboardCommand,
+        now: Date = Date(),
+        maxAge: TimeInterval = YapBridgeTiming.staleCommandAge
+    ) -> Bool {
+        now.timeIntervalSince(command.timestamp) > maxAge
+    }
+}
+
+/// The dictation the keyboard is currently waiting on. Persisted so a keyboard process
+/// recreated after the hop to Yap can pick the session back up.
+public struct YapKeyboardPendingRequest: Codable, Equatable, Sendable {
+    public var id: UUID
+    public var startedAt: TimeInterval
+    public var trigger: YapDictationTrigger
+
+    public init(id: UUID = UUID(), startedAt: Date = Date(), trigger: YapDictationTrigger = .tap) {
+        self.id = id
+        self.startedAt = startedAt.timeIntervalSince1970
+        self.trigger = trigger
     }
 }

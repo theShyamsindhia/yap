@@ -3,6 +3,7 @@ import AVFoundation
 import CoreML
 import Speech
 import FluidAudio
+import UIKit
 import YapCore
 
 /// Status of the local Parakeet Core ML model managed by FluidAudio 0.18.7.
@@ -402,12 +403,15 @@ final class YapSpeechService: NSObject, ObservableObject {
             }
             try Task.checkCancellation()
             parakeetStatus = .ready
+            yapLog(.audio, "parakeet.ready")
             return true
         } catch {
             if Task.isCancelled || error is CancellationError {
+                yapLog(.audio, "parakeet.cancelled")
                 await parakeetEngine.unload()
                 await refreshParakeetStatus()
             } else {
+                yapLog(.audio, "parakeet.failed", ["code": YapDiagnosticLog.code(for: error)])
                 parakeetStatus = .failed("Couldn't download Parakeet")
             }
             return false
@@ -497,7 +501,17 @@ final class YapSpeechService: NSObject, ObservableObject {
             return
         }
 
-        try configureSession()
+        let startedAt = Date()
+        do {
+            try configureSession()
+        } catch {
+            // Usually: asked for from the background, or another app holds the microphone.
+            yapLog(.audio, "session.error", [
+                "code": YapDiagnosticLog.code(for: error),
+                "foreground": UIApplication.shared.applicationState == .active
+            ])
+            throw error
+        }
 
         let input = audioEngine.inputNode
         if tapInstalled {
@@ -506,9 +520,11 @@ final class YapSpeechService: NSObject, ObservableObject {
         }
         let format = input.outputFormat(forBus: 0)
         guard format.sampleRate > 0, format.channelCount > 0 else {
+            yapLog(.audio, "engine.no_input")
             throw EngineError.noInput
         }
         guard box.configure(inputFormat: format), ambientBox.configure(inputFormat: format) else {
+            yapLog(.audio, "engine.converter_failed", ["rate": Int(format.sampleRate)])
             throw EngineError.converter
         }
         input.installTap(
@@ -525,9 +541,15 @@ final class YapSpeechService: NSObject, ObservableObject {
         } catch {
             input.removeTap(onBus: 0)
             tapInstalled = false
+            yapLog(.audio, "engine.start_failed", ["code": YapDiagnosticLog.code(for: error)])
             throw error
         }
         isEngineHot = true
+        yapLog(.audio, "engine.started", [
+            "ms": Int(Date().timeIntervalSince(startedAt) * 1000),
+            "rate": Int(format.sampleRate),
+            "channels": Int(format.channelCount)
+        ])
     }
 
     private func stopEngine() {
@@ -541,6 +563,7 @@ final class YapSpeechService: NSObject, ObservableObject {
         }
         if audioEngine.isRunning {
             audioEngine.stop()
+            yapLog(.audio, "engine.stopped")
         }
         isEngineHot = false
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
@@ -555,7 +578,10 @@ final class YapSpeechService: NSObject, ObservableObject {
     /// in the foreground. Returns `false` when the microphone is unavailable or not allowed.
     @discardableResult
     func beginKeepingWarm() async -> Bool {
-        guard await requestMicrophoneAccess() else { return false }
+        guard await requestMicrophoneAccess() else {
+            yapLog(.audio, "microphone.denied", ["for": "bridge"])
+            return false
+        }
         keepsEngineWarm = true
         do {
             try ensureEngineRunning()
@@ -613,12 +639,15 @@ final class YapSpeechService: NSObject, ObservableObject {
             guard let rawType, let type = AVAudioSession.InterruptionType(rawValue: rawType) else { return }
             switch type {
             case .began:
+                yapLog(.audio, "interruption.began", ["engine_hot": self.isEngineHot])
                 self.engineWasLost()
             case .ended:
                 let options = AVAudioSession.InterruptionOptions(rawValue: rawOptions)
-                if options.contains(.shouldResume) {
-                    self.reviveEngineIfNeeded()
-                }
+                let revived = options.contains(.shouldResume) ? self.reviveEngineIfNeeded() : false
+                yapLog(.audio, "interruption.ended", [
+                    "should_resume": options.contains(.shouldResume),
+                    "revived": revived
+                ])
             @unknown default:
                 break
             }
@@ -630,6 +659,7 @@ final class YapSpeechService: NSObject, ObservableObject {
             // The route changed (AirPods, CarPlay…): the engine stopped and its format may differ.
             guard self.keepsEngineWarm || self.isAmbientCapturing || self.active != nil else { return }
             guard !self.audioEngine.isRunning else { return }
+            yapLog(.audio, "route.changed", ["dictating": self.active != nil])
             if self.active != nil {
                 self.stopDictation()
             }
@@ -643,6 +673,7 @@ final class YapSpeechService: NSObject, ObservableObject {
 
     @objc private nonisolated func handleMediaServicesReset(_ notification: Notification) {
         Task { @MainActor in
+            yapLog(.audio, "media_services.reset")
             self.tapInstalled = false
             self.engineWasLost()
         }
@@ -659,6 +690,7 @@ final class YapSpeechService: NSObject, ObservableObject {
         ambientBox.flush()
         isEngineHot = false
         if wasHot {
+            yapLog(.audio, "engine.lost", ["warm": keepsEngineWarm, "ambient": isAmbientCapturing])
             onEngineLost?()
         }
     }
@@ -685,13 +717,17 @@ final class YapSpeechService: NSObject, ObservableObject {
         onTurn: @escaping @MainActor (_ text: String, _ saidAt: Date) -> Void
     ) async -> YapAmbientCaptureFailure? {
         if isAmbientCapturing { return nil }
-        guard await requestMicrophoneAccess() else { return .microphoneDenied }
+        guard await requestMicrophoneAccess() else {
+            yapLog(.audio, "microphone.denied", ["for": "ambient"])
+            return .microphoneDenied
+        }
 
         // Apple's recognizer is the fallback, so ask for it now: iOS cannot show the
         // prompt later, when an utterance needs it in the background.
         if !canUseParakeet(preferredEngine()) {
             _ = await Self.requestSpeechAuthorization()
             guard YapUtteranceRecognizer.isAvailable || canUseParakeet(preferredEngine()) else {
+                yapLog(.audio, "ambient.no_recognizer")
                 return .noRecognizer
             }
         }
@@ -705,6 +741,7 @@ final class YapSpeechService: NSObject, ObservableObject {
             releaseEngineIfIdle()
             return .microphoneUnavailable
         }
+        yapLog(.audio, "ambient.capture_started", ["parakeet": canUseParakeet(preferredEngine())])
 
         let utterances = ambientBox.begin()
         ambientBox.setSuspended(active != nil)
@@ -725,6 +762,7 @@ final class YapSpeechService: NSObject, ObservableObject {
     func stopAmbientCapture() {
         guard isAmbientCapturing else { return }
         isAmbientCapturing = false
+        yapLog(.audio, "ambient.capture_stopped")
         // Hands over whatever was being said and ends the stream `ambientTask` is reading.
         ambientBox.end()
         ambientTask = nil
@@ -774,6 +812,8 @@ final class YapSpeechService: NSObject, ObservableObject {
 
         if isRunningOnSimulator {
             isEngineHot = true
+            // The scripted phrase stands in for whichever engine a real dictation would use.
+            active?.engine = canUseParakeet(preferredEngine) ? .parakeetLocal : .appleOnDevice
             startSimulatorDemoStream(id: id)
             startLevelTimer()
             onCaptureStarted?()
@@ -782,6 +822,7 @@ final class YapSpeechService: NSObject, ObservableObject {
 
         Task { @MainActor in
             guard await self.requestMicrophoneAccess() else {
+                yapLog(.audio, "microphone.denied", ["for": "dictation"])
                 self.fail(id: id, message: "Microphone access is off. Turn it on in Settings → Yap.")
                 return
             }
@@ -790,6 +831,7 @@ final class YapSpeechService: NSObject, ObservableObject {
             let useParakeet = preferredEngine == .parakeetLocal && self.parakeetStatus.isReady
             if !useParakeet {
                 guard await Self.requestSpeechAuthorization() else {
+                    yapLog(.audio, "speech_recognition.denied")
                     self.fail(id: id, message: "Speech Recognition is off. Turn it on in Settings → Yap, or download Parakeet.")
                     return
                 }
@@ -814,6 +856,7 @@ final class YapSpeechService: NSObject, ObservableObject {
             // These words are a dictation, not part of the conversation being captured.
             self.ambientBox.setSuspended(true)
             self.startLevelTimer()
+            yapLog(.audio, "capture.started", ["engine": useParakeet ? "parakeet" : "apple"])
             onCaptureStarted?()
         }
     }
@@ -886,6 +929,12 @@ final class YapSpeechService: NSObject, ObservableObject {
         guard let dictation = active, dictation.id == id else { return }
         discardActiveDictation()
         releaseEngineIfIdle()
+        // How long and whether anything was heard. Never the words.
+        yapLog(.audio, "capture.finished", [
+            "engine": engine == .parakeetLocal ? "parakeet" : "apple",
+            "ms": Int(Date().timeIntervalSince(dictation.startedAt) * 1000),
+            "empty": text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        ])
         dictation.onComplete(text.trimmingCharacters(in: .whitespacesAndNewlines), engine)
     }
 
@@ -1001,6 +1050,7 @@ final class YapSpeechService: NSObject, ObservableObject {
     private func startAppleRecognition(id: UUID) -> Bool {
         let recognizer = SFSpeechRecognizer(locale: Locale(identifier: "en-US")) ?? SFSpeechRecognizer()
         guard let recognizer, recognizer.isAvailable else {
+            yapLog(.audio, "speech_recognition.unavailable")
             fail(id: id, message: "On-device speech recognition isn't available right now.")
             return false
         }
@@ -1046,11 +1096,14 @@ final class YapSpeechService: NSObject, ObservableObject {
         utterance.voice = AVSpeechSynthesisVoice(language: "en-US")
         isSpeakingCatchUp = true
         synthesizer.speak(utterance)
+        yapLog(.audio, "read_aloud.start")
     }
 
+    /// Stops a summary that is being read out. Called when Privacy Lock is turned on.
     func stopReadAloud() {
         if synthesizer.isSpeaking {
             synthesizer.stopSpeaking(at: .immediate)
+            yapLog(.audio, "read_aloud.stop")
         }
         isSpeakingCatchUp = false
     }

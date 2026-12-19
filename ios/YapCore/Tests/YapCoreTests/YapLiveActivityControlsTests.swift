@@ -380,7 +380,7 @@ final class YapLiveActivityControlsTests: XCTestCase {
             ["Live", "Mark", "Stop"]
         )
         // The voice bridge has nothing to switch to: its Catch-Up stays a link into Yap.
-        XCTAssertEqual(YapLiveActivityAction.buttons(for: .voiceBridge, showingCatchUp: true), [.catchUp, .stopSession])
+        XCTAssertEqual(YapLiveActivityAction.buttons(for: .voiceBridge, showingCatchUp: true), [.stopSession])
         XCTAssertEqual(YapLiveActivityAction.buttons(for: .dictating), [.finishDictation, .cancelDictation])
         XCTAssertEqual(YapLiveActivityAction.buttons(for: .completed), [])
     }

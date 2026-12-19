@@ -9,6 +9,8 @@ enum Paths {
     static let state = support.appendingPathComponent("state.json")
     static let history = support.appendingPathComponent("history.jsonl")
     static let log = home.appendingPathComponent("Library/Logs/yap/yap.log")
+    /// Diagnostic lines sent by paired iPhones, written only by iPhone Sync (mode 0600, rotated at 5 MB).
+    static let phoneLog = home.appendingPathComponent("Library/Logs/yap/iphone.log")
     /// Local event hooks, written only by the Swift binary (sidecar lock + atomic rename, mode 0600).
     static let hooks = home.appendingPathComponent(".config/yap/hooks.json")
     /// Non-unlinked sidecar `flock` file that serializes every `hooks.json` writer.

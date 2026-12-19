@@ -98,10 +98,12 @@ final class PhoneSyncTests: XCTestCase {
         let devicesURL: URL
         let stateURL: URL
         let historyURL: URL
+        /// Stands in for `~/Library/Logs/yap/iphone.log`, so no test writes to the real one.
+        let logURL: URL
     }
 
     private func makeRig(
-        name: String = "rig", pin: String? = nil,
+        name: String = "rig", pin: String? = nil, maxLogBytes: UInt64 = PhoneSyncProtocol.maxLogFileBytes,
         recentTurns: ((Date) async -> [YapSyncAmbientTurn])? = nil
     ) -> Rig {
         let app = FakeApp()
@@ -111,6 +113,7 @@ final class PhoneSyncTests: XCTestCase {
         let devicesURL = dir.appendingPathComponent("phone-sync-devices.json")
         let stateURL = dir.appendingPathComponent("phone-sync-state.json")
         let historyURL = dir.appendingPathComponent("history.jsonl")
+        let logURL = dir.appendingPathComponent("Logs/yap/iphone.log")
         let host = PhoneSyncEngine.Host(
             readConfig: { app.config },
             applyConfig: { next in
@@ -133,10 +136,11 @@ final class PhoneSyncTests: XCTestCase {
         )
         let pairing = pin.map { fixed in PhoneSyncPairing(now: { clock.now }, makePIN: { fixed }) }
         let engine = PhoneSyncEngine(
-            host: host, devices: PhoneSyncDeviceStore(url: devicesURL), stateURL: stateURL, pairing: pairing)
+            host: host, devices: PhoneSyncDeviceStore(url: devicesURL), stateURL: stateURL, pairing: pairing,
+            diagnosticLog: PhoneSyncDiagnosticLog(url: logURL, maxBytes: maxLogBytes))
         return Rig(
             engine: engine, app: app, mac: mac, clock: clock, devicesURL: devicesURL, stateURL: stateURL,
-            historyURL: historyURL)
+            historyURL: historyURL, logURL: logURL)
     }
 
     private let connection = PhoneSyncConnectionInfo(localHost: "192.168.1.20", port: 48391)
@@ -636,6 +640,9 @@ final class PhoneSyncTests: XCTestCase {
         XCTAssertEqual(paired.json["port"] as? Int, Int(port), "the port in the reply is the one really bound")
         XCTAssertEqual(paired.json["host"] as? String, "192.168.1.20", "loopback is never handed out as the host")
         XCTAssertEqual(paired.json["macName"] as? String, "Raj’s MacBook Pro")
+        XCTAssertEqual(
+            paired.json["tailscaleHost"] as? String, "100.101.102.103",
+            "the Tailscale address goes along even when the iPhone paired over Wi-Fi, and without the port")
 
         var first = payload
         first["dictations"] = [[
@@ -645,7 +652,9 @@ final class PhoneSyncTests: XCTestCase {
         let synced = try await http("POST", "/v1/sync", port: port, token: token, json: first)
         XCTAssertEqual(synced.status, 200)
         XCTAssertEqual(
-            Set(synced.json.keys), ["dictations", "vocabulary", "snippets", "ambientTurns", "serverTime", "macName"])
+            Set(synced.json.keys),
+            ["dictations", "vocabulary", "snippets", "ambientTurns", "serverTime", "macName", "tailscaleHost"])
+        XCTAssertEqual(synced.json["tailscaleHost"] as? String, "100.101.102.103")
         XCTAssertEqual(synced.json["serverTime"] as? Double, t0.timeIntervalSince1970)
         XCTAssertEqual(synced.json["macName"] as? String, "Raj’s MacBook Pro")
         let vocabulary = try XCTUnwrap(synced.json["vocabulary"] as? [[String: Any]])
@@ -1829,5 +1838,591 @@ final class PhoneSyncTests: XCTestCase {
         XCTAssertEqual(locked.json["pasted"] as? Bool, false)
         XCTAssertEqual(locked.json["reason"] as? String, "screenLocked")
         XCTAssertEqual(rig.mac.typed.count, 1)
+    }
+
+    // MARK: - 10. Tailscale address
+
+    private func interface(
+        _ name: String, _ address: String, flags: Int32 = IFF_UP | IFF_RUNNING
+    ) -> PhoneSyncNetwork.Interface {
+        PhoneSyncNetwork.Interface(name: name, octets: address.split(separator: ".").map { UInt8($0)! }, flags: flags)
+    }
+
+    func testTailscaleIPv4RangeIsExactlyOneHundredSixtyFourSlashTen() {
+        for address in ["100.64.0.1", "100.64.0.0", "100.100.100.100", "100.101.102.103", "100.127.255.254",
+                        "100.127.255.255"] {
+            XCTAssertTrue(PhoneSyncNetwork.isTailscaleIPv4(address), address)
+            XCTAssertTrue(PhoneSyncNetwork.isTailscaleIPv4(address.split(separator: ".").map { UInt8($0)! }), address)
+        }
+        for address in ["100.63.255.255", "100.63.0.1", "100.128.0.1", "100.128.255.255", "100.0.0.1", "100.255.0.1",
+                        "192.168.1.20", "192.168.100.64", "10.100.64.1", "101.64.0.1", "99.64.0.1", "172.16.0.1",
+                        "127.0.0.1", "8.8.8.8"] {
+            XCTAssertFalse(PhoneSyncNetwork.isTailscaleIPv4(address), address)
+            XCTAssertFalse(PhoneSyncNetwork.isTailscaleIPv4(address.split(separator: ".").map { UInt8($0)! }), address)
+        }
+        // Only a bare dotted address counts: never one with a port, a name, or a stray character.
+        for text in ["", "100.64.0.1:48391", "100.64.0", "100.64.0.1.2", "100.64.0.256", "100.64.0.-1", "100.64..1",
+                     " 100.64.0.1", "100.64.0.1\n", "100.64.0.+1", "100.64.0.0001", "mac.tailnet.ts.net",
+                     "fd7a:115c:a1e0::1", "１００.64.0.1"] {
+            XCTAssertFalse(PhoneSyncNetwork.isTailscaleIPv4(text), text)
+        }
+        XCTAssertFalse(PhoneSyncNetwork.isTailscaleIPv4([100, 64, 0]))
+        XCTAssertFalse(PhoneSyncNetwork.isTailscaleIPv4([UInt8]()))
+    }
+
+    func testTailscaleAddressComesFromAnActiveInterfacePreferringUtun() {
+        let wifi = interface("en0", "192.168.1.20")
+        let loopback = interface("lo0", "127.0.0.1", flags: IFF_UP | IFF_RUNNING | IFF_LOOPBACK)
+
+        // Tailscale connected: its `utun` address, and the LAN address is unchanged.
+        let connected = [loopback, wifi, interface("utun4", "100.101.102.103")]
+        XCTAssertEqual(PhoneSyncNetwork.tailscaleIPv4(among: connected), "100.101.102.103")
+        XCTAssertEqual(
+            PhoneSyncNetwork.addresses(from: connected),
+            PhoneSyncNetwork.Addresses(lan: ["192.168.1.20"], tailscale: "100.101.102.103"))
+
+        // `utun` wins over the same range on another interface, whichever is listed first.
+        let carrier = interface("en5", "100.64.0.1")
+        XCTAssertEqual(
+            PhoneSyncNetwork.tailscaleIPv4(among: [carrier, wifi, interface("utun9", "100.127.255.254")]),
+            "100.127.255.254")
+        XCTAssertEqual(
+            PhoneSyncNetwork.tailscaleIPv4(among: [interface("utun9", "100.127.255.254"), carrier]), "100.127.255.254")
+        XCTAssertEqual(
+            PhoneSyncNetwork.tailscaleIPv4(among: [carrier, wifi]), "100.64.0.1",
+            "without a utun interface the range alone is enough")
+        XCTAssertEqual(
+            PhoneSyncNetwork.tailscaleIPv4(among: [interface("utun2", "100.64.0.7"), interface("utun5", "100.64.0.9")]),
+            "100.64.0.7", "between two, the first one listed")
+
+        // Not connected: an interface that is down, not running, or loopback is ignored.
+        XCTAssertNil(PhoneSyncNetwork.tailscaleIPv4(among: [loopback, wifi]))
+        XCTAssertNil(PhoneSyncNetwork.tailscaleIPv4(among: []))
+        XCTAssertNil(PhoneSyncNetwork.tailscaleIPv4(among: [interface("utun4", "100.101.102.103", flags: 0)]))
+        XCTAssertNil(PhoneSyncNetwork.tailscaleIPv4(among: [interface("utun4", "100.101.102.103", flags: IFF_UP)]))
+        XCTAssertNil(PhoneSyncNetwork.tailscaleIPv4(among: [interface("utun4", "100.101.102.103", flags: IFF_RUNNING)]))
+        XCTAssertNil(PhoneSyncNetwork.tailscaleIPv4(
+            among: [interface("lo0", "100.64.0.1", flags: IFF_UP | IFF_RUNNING | IFF_LOOPBACK)]))
+        XCTAssertEqual(
+            PhoneSyncNetwork.tailscaleIPv4(
+                among: [interface("utun4", "100.101.102.103", flags: IFF_UP), interface("utun6", "100.64.0.9")]),
+            "100.64.0.9", "a utun that is down does not hide one that is up")
+
+        // Other tunnels and other ranges are not Tailscale.
+        for address in ["100.63.255.255", "100.128.0.1", "192.168.1.20", "10.8.0.2", "172.16.0.9"] {
+            XCTAssertNil(PhoneSyncNetwork.tailscaleIPv4(among: [interface("utun3", address)]), address)
+        }
+        XCTAssertEqual(
+            PhoneSyncNetwork.addresses(from: [interface("utun3", "10.8.0.2"), interface("en1", "10.0.0.3"), wifi]),
+            PhoneSyncNetwork.Addresses(lan: ["192.168.1.20", "10.0.0.3"], tailscale: nil),
+            "a VPN's private address is not offered as this Mac's Wi-Fi address")
+
+        // Settings says what the Tailscale address is for only when there is one.
+        let onTailnet = PhoneSyncNetwork.addresses(from: connected)
+        let offTailnet = PhoneSyncNetwork.addresses(from: [loopback, wifi])
+        XCTAssertTrue(PhoneSyncSettingsSection.addressCaption(onTailnet).contains("saves the Tailscale address"))
+        XCTAssertTrue(PhoneSyncSettingsSection.addressCaption(offTailnet).hasPrefix("Turn on Tailscale"))
+        XCTAssertTrue(PhoneSyncSettingsSection.pairingHint(onTailnet).contains("Tailscale"))
+        XCTAssertFalse(PhoneSyncSettingsSection.pairingHint(offTailnet).contains("Tailscale"))
+
+        // The real interfaces of whatever Mac runs the tests: an address in range, or nothing.
+        if let live = PhoneSyncNetwork.tailscaleHost() {
+            XCTAssertTrue(PhoneSyncNetwork.isTailscaleIPv4(live), live)
+        }
+        XCTAssertEqual(PhoneSyncNetwork.addresses().tailscale, PhoneSyncNetwork.tailscaleIPv4(among: PhoneSyncNetwork.interfaces()))
+    }
+
+    func testPairAndSyncReportTheTailscaleHostOnlyWhenThereIsOne() async throws {
+        let rig = makeRig(pin: "480215")
+        let pairBody: [String: Any] = ["pin": "480215", "deviceName": "Raj’s iPhone", "deviceId": "IPHONE-1"]
+        let syncBody: [String: Any] = ["deviceId": "IPHONE-1", "deviceName": "Raj’s iPhone", "since": 0]
+        let onTailnet = PhoneSyncConnectionInfo(localHost: "192.168.1.20", port: 48391, tailscaleHost: "100.101.102.103")
+
+        // POST /v1/pair, Tailscale connected: the bare address, exactly as the iPhone decodes it.
+        rig.engine.pairing.begin()
+        let paired = await rig.engine.respond(to: try request("POST", "/v1/pair", json: pairBody), connection: onTailnet)
+        XCTAssertEqual(paired.status, 200)
+        let pairJSON = try object(paired)
+        XCTAssertEqual(Set(pairJSON.keys), ["token", "macName", "host", "port", "tailscaleHost"])
+        XCTAssertEqual(pairJSON["tailscaleHost"] as? String, "100.101.102.103")
+        XCTAssertEqual(pairJSON["host"] as? String, "192.168.1.20", "the address it paired on is still its own field")
+        XCTAssertEqual(pairJSON["port"] as? Int, 48391)
+        let token = try XCTUnwrap(pairJSON["token"] as? String)
+        XCTAssertEqual(
+            String(decoding: paired.body, as: UTF8.self),
+            #"{"host":"192.168.1.20","macName":"Raj’s MacBook Pro","port":48391,"tailscaleHost":"100.101.102.103","token":"\#(token)"}"#)
+
+        // POST /v1/sync, Tailscale connected.
+        let synced = await rig.engine.respond(
+            to: try request("POST", "/v1/sync", token: token, json: syncBody), connection: onTailnet)
+        XCTAssertEqual(synced.status, 200)
+        XCTAssertEqual(
+            Set(try object(synced).keys),
+            ["dictations", "vocabulary", "snippets", "ambientTurns", "serverTime", "macName", "tailscaleHost"])
+        XCTAssertEqual(try object(synced)["tailscaleHost"] as? String, "100.101.102.103")
+        XCTAssertTrue(String(decoding: synced.body, as: UTF8.self).hasSuffix(#","tailscaleHost":"100.101.102.103","vocabulary":[]}"#))
+        XCTAssertEqual(
+            try JSONDecoder().decode(YapSyncResponse.self, from: synced.body).tailscaleHost, "100.101.102.103")
+
+        // Tailscale off: the key is left out of both replies, never sent as null or "".
+        let offTailnet = PhoneSyncConnectionInfo(localHost: "192.168.1.20", port: 48391, tailscaleHost: nil)
+        let plainSync = await rig.engine.respond(
+            to: try request("POST", "/v1/sync", token: token, json: syncBody), connection: offTailnet)
+        XCTAssertEqual(
+            Set(try object(plainSync).keys), ["dictations", "vocabulary", "snippets", "ambientTurns", "serverTime", "macName"])
+        XCTAssertFalse(String(decoding: plainSync.body, as: UTF8.self).contains("tailscaleHost"))
+        XCTAssertNil(try JSONDecoder().decode(YapSyncResponse.self, from: plainSync.body).tailscaleHost)
+        rig.engine.pairing.begin()
+        let plainPair = await rig.engine.respond(to: try request("POST", "/v1/pair", json: pairBody), connection: offTailnet)
+        XCTAssertEqual(Set(try object(plainPair).keys), ["token", "macName", "host", "port"])
+        XCTAssertFalse(String(decoding: plainPair.body, as: UTF8.self).contains("tailscaleHost"))
+        let again = try XCTUnwrap(try object(plainPair)["token"] as? String)
+
+        // Anything that is not a bare 100.64.0.0/10 address is never passed on.
+        for wrong in ["100.101.102.103:48391", "192.168.1.20", "100.128.0.1", "100.63.255.255", "mac.tailnet.ts.net", ""] {
+            let odd = PhoneSyncConnectionInfo(localHost: "192.168.1.20", port: 48391, tailscaleHost: wrong)
+            let response = await rig.engine.respond(
+                to: try request("POST", "/v1/sync", token: again, json: syncBody), connection: odd)
+            XCTAssertEqual(response.status, 200)
+            XCTAssertFalse(String(decoding: response.body, as: UTF8.self).contains("tailscaleHost"), wrong)
+        }
+
+        // Nobody learns the address without the code or a token, and ping never carries it.
+        rig.engine.pairing.begin()
+        var miss = pairBody
+        miss["pin"] = "000000"
+        for refused in [
+            await rig.engine.respond(to: try request("POST", "/v1/pair", json: miss), connection: onTailnet),
+            await rig.engine.respond(to: try request("POST", "/v1/sync", json: syncBody), connection: onTailnet),
+            await rig.engine.respond(to: try request("GET", "/v1/ping"), connection: onTailnet),
+        ] {
+            XCTAssertFalse(String(decoding: refused.body, as: UTF8.self).contains("100.101.102.103"))
+        }
+    }
+
+    func testTheServerLooksUpTheTailscaleAddressForPairAndSync() async throws {
+        let rig = makeRig(pin: "731904")
+        let pairBody: [String: Any] = ["pin": "731904", "deviceName": "Raj’s iPhone", "deviceId": "IPHONE-1"]
+        let syncBody: [String: Any] = ["deviceId": "IPHONE-1", "deviceName": "Raj’s iPhone", "since": 0]
+
+        // A Mac that is not on Tailscale: neither reply names an address.
+        let offline = YapPhoneSyncServer(
+            engine: rig.engine, preferredPort: 0, advertise: false,
+            addresses: { PhoneSyncNetwork.Addresses(lan: ["192.168.1.20"], tailscale: nil) })
+        offline.start()
+        var offlinePort: UInt16?
+        for _ in 0..<400 where offlinePort == nil {
+            offlinePort = offline.status.isRunning ? offline.status.port : nil
+            if offlinePort == nil { try await Task.sleep(nanoseconds: 15_000_000) }
+        }
+        let plainPort = try XCTUnwrap(offlinePort)
+        rig.engine.pairing.begin()
+        let plainPair = try await http("POST", "/v1/pair", port: plainPort, json: pairBody)
+        XCTAssertEqual(plainPair.status, 200)
+        XCTAssertEqual(Set(plainPair.json.keys), ["token", "macName", "host", "port"])
+        let token = try XCTUnwrap(plainPair.json["token"] as? String)
+        let plainSync = try await http("POST", "/v1/sync", port: plainPort, token: token, json: syncBody)
+        XCTAssertEqual(plainSync.status, 200)
+        XCTAssertNil(plainSync.json["tailscaleHost"])
+        offline.stop()
+
+        // Tailscale comes up: the next sync says so, with no need to pair again.
+        let (server, port) = try await startServer(rig.engine)
+        defer { server.stop() }
+        let synced = try await http("POST", "/v1/sync", port: port, token: token, json: syncBody)
+        XCTAssertEqual(synced.status, 200)
+        XCTAssertEqual(synced.json["tailscaleHost"] as? String, "100.101.102.103")
+        let ping = try await http("GET", "/v1/ping", port: port)
+        XCTAssertNil(ping.json["tailscaleHost"])
+        let unauthenticated = try await http("POST", "/v1/sync", port: port, json: syncBody)
+        XCTAssertEqual(unauthenticated.status, 401)
+        XCTAssertNil(unauthenticated.json["tailscaleHost"])
+    }
+
+    // MARK: - 11. iPhone diagnostic log
+
+    private func logLines(_ url: URL) throws -> [String] {
+        guard FileManager.default.fileExists(atPath: url.path) else { return [] }
+        return String(decoding: try Data(contentsOf: url), as: UTF8.self)
+            .split(separator: "\n", omittingEmptySubsequences: false).dropLast().map(String.init)
+    }
+
+    private func logs(
+        _ rig: Rig, token: String?, _ lines: Any, deviceName: String = "Raj’s iPhone"
+    ) async throws -> PhoneSyncHTTPResponse {
+        await rig.engine.respond(
+            to: try request(
+                "POST", "/v1/logs", token: token, json: ["deviceId": "IPHONE-1", "deviceName": deviceName, "lines": lines]),
+            connection: connection)
+    }
+
+    func testLogLinesAreSanitizedBeforeTheyAreKept() {
+        func clean(_ raw: String) -> String? { PhoneSyncDiagnosticLog.sanitized(raw) }
+        XCTAssertEqual(clean("sync finished in 212 ms"), "sync finished in 212 ms")
+        XCTAssertEqual(clean("  padded  "), "padded")
+        XCTAssertEqual(clean("col1\tcol2"), "col1\tcol2", "a tab is kept")
+
+        // A line break inside a line can never start a line of its own in the file.
+        XCTAssertEqual(clean("first\nsecond"), "first second")
+        XCTAssertEqual(clean("first\r\nsecond\rthird"), "first second third")
+        XCTAssertEqual(clean("a\n\n\r\n\nb"), "a b", "a run of breaks is one space")
+        XCTAssertEqual(clean("a\u{2028}b\u{2029}c\u{85}d\u{0B}e\u{0C}f"), "a b c d e f")
+        XCTAssertEqual(clean("ends with a break\r\n"), "ends with a break")
+        XCTAssertEqual(clean("\n[2026-12-19T10:00:00Z] forged"), "[2026-12-19T10:00:00Z] forged")
+
+        // No other ASCII control character survives: an escape sequence must not reach a terminal.
+        XCTAssertEqual(clean("red\u{1B}[31malert\u{07}\u{00}\u{08}\u{7F}"), "red[31malert")
+        var everyControl = ""
+        for value in (0..<0x20).map(UInt8.init) + [0x7F] { everyControl.unicodeScalars.append(Unicode.Scalar(value)) }
+        XCTAssertEqual(clean("a" + everyControl + "b"), "a\t b", "only the tab stays; the breaks become one space")
+        XCTAssertEqual(clean("c1\u{9B}31m"), "c131m", "the 8-bit control characters go too")
+
+        XCTAssertNil(clean(""))
+        XCTAssertNil(clean("   \t "))
+        XCTAssertNil(clean("\r\n\u{1B}\u{00}"))
+
+        // 1,024 characters at most, cut on a character boundary.
+        XCTAssertEqual(clean(String(repeating: "x", count: 1024))?.count, 1024)
+        XCTAssertEqual(clean(String(repeating: "x", count: 5000))?.count, 1024)
+        XCTAssertEqual(clean(String(repeating: "é", count: 3000)), String(repeating: "é", count: 1024))
+        XCTAssertEqual(clean(String(repeating: "👩‍👩‍👧‍👦", count: 1200)), String(repeating: "👩‍👩‍👧‍👦", count: 1024))
+        let stacked = clean("z" + String(repeating: "\u{0301}", count: 100_000))
+        XCTAssertEqual(stacked?.count, 1)
+        XCTAssertEqual(stacked?.unicodeScalars.count, 1024 * 8, "one character cannot carry an unbounded line")
+    }
+
+    func testLogLinesGetOneTimestampAndTheDeviceName() {
+        func line(_ raw: String, tag: String = "Raj’s iPhone") -> String {
+            PhoneSyncDiagnosticLog.prefixed(raw, timestamp: "2026-12-19T21:20:38Z", tag: tag)
+        }
+        XCTAssertEqual(line("bridge: warm session ended"), "[2026-12-19T21:20:38Z][Raj’s iPhone] bridge: warm session ended")
+
+        // Already timestamped by the iPhone: its own time is kept, and is not there twice.
+        XCTAssertEqual(line("[2026-12-19T21:19:02Z] mic opened"), "[2026-12-19T21:19:02Z][Raj’s iPhone] mic opened")
+        XCTAssertEqual(line("2026-12-19T21:19:02.418Z mic opened"), "[2026-12-19T21:19:02.418Z][Raj’s iPhone] mic opened")
+        XCTAssertEqual(line("2026-12-19 13:19:02.418 mic opened"), "[2026-12-19 13:19:02.418][Raj’s iPhone] mic opened")
+        XCTAssertEqual(line("[2026-12-19T13:19:02-08:00]\tmic opened"), "[2026-12-19T13:19:02-08:00][Raj’s iPhone] mic opened")
+        XCTAssertEqual(line("2026-12-19T21:19:02+0000 x"), "[2026-12-19T21:19:02+0000][Raj’s iPhone] x")
+        XCTAssertEqual(
+            line("[2026-12-19T21:19:02Z][Raj’s iPhone] already whole"), "[2026-12-19T21:19:02Z][Raj’s iPhone] already whole",
+            "a line in the file's own format is written unchanged")
+        XCTAssertEqual(line("[2026-12-19T21:19:02Z][keyboard] tap"), "[2026-12-19T21:19:02Z][Raj’s iPhone] [keyboard] tap")
+        XCTAssertEqual(line("[2026-12-19T21:19:02Z]"), "[2026-12-19T21:19:02Z][Raj’s iPhone]")
+
+        // Not a timestamp at the start: stamped like any other line.
+        for raw in ["[keyboard] tap", "took 2026-12-19T21:19:02Z to land", "2026-12-19 was a Saturday",
+                    "2026-12-19T21:19:02Zebra", "20261219T211902Z x", "[2026-12-19T21:19:02Z mic opened"] {
+            XCTAssertEqual(line(raw), "[2026-12-19T21:20:38Z][Raj’s iPhone] \(raw)", raw)
+        }
+
+        // The name is one bracketed word group, whatever the iPhone calls itself.
+        XCTAssertEqual(PhoneSyncDiagnosticLog.deviceTag("Raj’s iPhone"), "Raj’s iPhone")
+        XCTAssertEqual(PhoneSyncDiagnosticLog.deviceTag("  "), "iPhone")
+        XCTAssertEqual(PhoneSyncDiagnosticLog.deviceTag("evil]\n[2026-01-01T00:00:00Z][Mac"), "evil)(2026-01-01T00:00:00Z)(Mac")
+        XCTAssertEqual(PhoneSyncDiagnosticLog.deviceTag(String(repeating: "n", count: 300)).count, 64)
+    }
+
+    func testSyncWritesDiagnosticLogsToAPrivateFileAndNothingElse() async throws {
+        let rig = makeRig()
+        let token = try await pair(rig)
+        XCTAssertEqual(rig.logURL.lastPathComponent, "iphone.log")
+        XCTAssertEqual(Paths.phoneLog.lastPathComponent, "iphone.log")
+        XCTAssertEqual(
+            Paths.phoneLog.deletingLastPathComponent(), Paths.log.deletingLastPathComponent(),
+            "the real file sits next to yap.log")
+
+        // A sync with no logs makes no file at all.
+        _ = try await sync(rig, token: token, [:])
+        _ = try await sync(rig, token: token, ["diagnosticLogs": [String]()])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: rig.logURL.path))
+
+        let secret = "the quarterly numbers are down eleven percent"
+        let response = try await sync(rig, token: token, [
+            "dictations": [[
+                "id": "D-1", "text": secret, "rawText": secret, "createdAt": t0.timeIntervalSince1970 - 60,
+                "source": "keyboard", "wordCount": 7,
+            ]],
+            "ambientTurns": [["id": "T-1", "speaker": "Raj", "text": "ambient \(secret)", "timestamp": 1.0, "source": "ambient"]],
+            "diagnosticLogs": [
+                "bridge: warm session ended",
+                "[2026-12-19T21:19:02Z] mic opened",
+                "line one\r\nline two",
+                "esc\u{1B}[2Jape\u{07}",
+                "",
+                "   ",
+                String(repeating: "y", count: 3000),
+            ],
+        ])
+        XCTAssertEqual(response.serverTime, t0.timeIntervalSince1970)
+        XCTAssertFalse(
+            String(decoding: try JSONEncoder().encode(response), as: UTF8.self).contains("bridge: warm"),
+            "the lines are kept, not sent back")
+
+        let stamp = PhoneSyncDictations.timestamp(t0)
+        XCTAssertEqual(try logLines(rig.logURL), [
+            "[\(stamp)][Raj’s iPhone] bridge: warm session ended",
+            "[2026-12-19T21:19:02Z][Raj’s iPhone] mic opened",
+            "[\(stamp)][Raj’s iPhone] line one line two",
+            "[\(stamp)][Raj’s iPhone] esc[2Jape",
+            "[\(stamp)][Raj’s iPhone] " + String(repeating: "y", count: 1024),
+        ])
+        XCTAssertEqual(try permissions(rig.logURL), 0o600)
+        let bytes = try Data(contentsOf: rig.logURL)
+        XCTAssertEqual(bytes.last, 0x0A, "every line ends in a newline")
+        XCTAssertFalse(bytes.contains { ($0 < 0x20 && $0 != 0x0A && $0 != 0x09) || $0 == 0x7F })
+
+        // Nothing that was said is in the log, and nothing logged is in history.
+        let written = String(decoding: bytes, as: UTF8.self)
+        XCTAssertFalse(written.contains("quarterly"))
+        XCTAssertEqual(History.entries(from: rig.historyURL).map(\.text), [secret])
+        XCTAssertFalse(
+            String(decoding: try Data(contentsOf: rig.historyURL), as: UTF8.self).contains("bridge: warm"))
+
+        // A second sync appends, under the name this sync gave; a broken entry is dropped alone.
+        rig.clock.now = t0.addingTimeInterval(90)
+        _ = try await sync(rig, token: token, [
+            "deviceName": "Raj’s [new] iPhone", "diagnosticLogs": ["sync ok", 7, ["nested"], "second"],
+        ])
+        let later = PhoneSyncDictations.timestamp(t0.addingTimeInterval(90))
+        XCTAssertEqual(try logLines(rig.logURL).suffix(2), [
+            "[\(later)][Raj’s (new) iPhone] sync ok", "[\(later)][Raj’s (new) iPhone] second",
+        ])
+        XCTAssertEqual(try logLines(rig.logURL).count, 7)
+        XCTAssertEqual(try permissions(rig.logURL), 0o600)
+
+        // `diagnosticLogs` that is not a list is ignored, and the sync still succeeds.
+        _ = try await sync(rig, token: token, ["diagnosticLogs": "one big string"])
+        XCTAssertEqual(try logLines(rig.logURL).count, 7)
+
+        // The same gates as every sync: no token, a revoked token and a web page write nothing.
+        let body: [String: Any] = ["deviceId": "IPHONE-1", "since": 0, "diagnosticLogs": ["should never land"]]
+        let missing = await rig.engine.respond(to: try request("POST", "/v1/sync", json: body), connection: connection)
+        XCTAssertEqual(missing.status, 401)
+        var fromBrowser = try request("POST", "/v1/sync", token: token, json: body)
+        fromBrowser.headers["origin"] = "https://evil.example"
+        let browser = await rig.engine.respond(to: fromBrowser, connection: connection)
+        XCTAssertEqual(browser.status, 403)
+        rig.engine.devices.unpair(deviceId: "IPHONE-1")
+        let revoked = await rig.engine.respond(
+            to: try request("POST", "/v1/sync", token: token, json: body), connection: connection)
+        XCTAssertEqual(revoked.status, 401)
+        XCTAssertFalse(try logLines(rig.logURL).contains { $0.contains("should never land") })
+        XCTAssertEqual(try logLines(rig.logURL).count, 7)
+    }
+
+    func testLogsEndpointNeedsAPairedIPhoneAndWritesSanitizedLines() async throws {
+        let rig = makeRig()
+        let token = try await pair(rig)
+
+        // Unauthorized: 401, and no file.
+        let missing = try await logs(rig, token: nil, ["nope"])
+        XCTAssertEqual(missing.status, 401)
+        XCTAssertEqual(missing.headers["WWW-Authenticate"], "Bearer")
+        XCTAssertEqual(try object(missing) as? [String: String], ["error": "Unauthorized"])
+        for bad in [PhoneSyncCrypto.makeToken(), String(token.dropLast()), token.uppercased(), token + "00", ""] {
+            let response = try await logs(rig, token: bad, ["nope"])
+            XCTAssertEqual(response.status, 401, bad)
+        }
+        var basic = try request("POST", "/v1/logs", json: ["lines": ["nope"]])
+        basic.headers["authorization"] = "Basic \(token)"
+        let wrongScheme = await rig.engine.respond(to: basic, connection: connection)
+        XCTAssertEqual(wrongScheme.status, 401)
+
+        // A web page (`Origin`) is refused even with a good token; other methods are not routes.
+        var fromBrowser = try request("POST", "/v1/logs", token: token, json: ["lines": ["nope"]])
+        fromBrowser.headers["origin"] = "http://192.168.1.20:48391"
+        let browser = await rig.engine.respond(to: fromBrowser, connection: connection)
+        XCTAssertEqual(browser.status, 403)
+        let get = await rig.engine.respond(to: try request("GET", "/v1/logs", token: token), connection: connection)
+        XCTAssertEqual(get.status, 405)
+        XCTAssertEqual(get.headers["Allow"], "POST")
+
+        // Malformed bodies: 400.
+        for body in ["{nope", "{}", #"{"lines":"one string"}"#, #"{"lines":{"0":"x"}}"#, #"["a","b"]"#, ""] {
+            var malformed = try request("POST", "/v1/logs", token: token)
+            malformed.body = Data(body.utf8)
+            let response = await rig.engine.respond(to: malformed, connection: connection)
+            XCTAssertEqual(response.status, 400, body)
+            XCTAssertEqual(try object(response) as? [String: String], ["error": "Invalid JSON body"])
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: rig.logURL.path), "nothing above reached the file")
+
+        // An empty batch is fine and writes nothing.
+        let empty = try await logs(rig, token: token, [String]())
+        XCTAssertEqual(empty.status, 200)
+        XCTAssertEqual(String(decoding: empty.body, as: UTF8.self), #"{"written":0}"#)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: rig.logURL.path))
+
+        let good = try await logs(rig, token: token, [
+            "keyboard: voice bridge ready",
+            "2026-12-19T21:19:02.418Z live activity started",
+            "multi\nline\r\nentry",
+            "\u{1B}]0;title\u{07}hidden",
+            "\t",
+            42,
+            "tab\tseparated",
+        ])
+        XCTAssertEqual(good.status, 200)
+        XCTAssertEqual(String(decoding: good.body, as: UTF8.self), #"{"written":5}"#)
+        let stamp = PhoneSyncDictations.timestamp(t0)
+        XCTAssertEqual(try logLines(rig.logURL), [
+            "[\(stamp)][Raj’s iPhone] keyboard: voice bridge ready",
+            "[2026-12-19T21:19:02.418Z][Raj’s iPhone] live activity started",
+            "[\(stamp)][Raj’s iPhone] multi line entry",
+            "[\(stamp)][Raj’s iPhone] ]0;titlehidden",
+            "[\(stamp)][Raj’s iPhone] tab\tseparated",
+        ])
+        XCTAssertEqual(try permissions(rig.logURL), 0o600)
+
+        // No name in the request: the name it paired with. A hostile name cannot forge a line.
+        let unnamed = await rig.engine.respond(
+            to: try request("POST", "/v1/logs", token: token, json: ["lines": ["no name given"]]), connection: connection)
+        XCTAssertEqual(String(decoding: unnamed.body, as: UTF8.self), #"{"written":1}"#)
+        _ = try await logs(rig, token: token, ["spoofed"], deviceName: "x]\n[2026-01-01T00:00:00Z][Mac] forged")
+        XCTAssertEqual(try logLines(rig.logURL).suffix(2), [
+            "[\(stamp)][Raj’s iPhone] no name given",
+            "[\(stamp)][x)(2026-01-01T00:00:00Z)(Mac) forged] spoofed",
+        ])
+        XCTAssertEqual(try logLines(rig.logURL).count, 7)
+
+        // Logs do not count as a sync, and are not history.
+        XCTAssertNil(rig.engine.devices.devices.first?.lastSyncedAt)
+        XCTAssertTrue(History.entries(from: rig.historyURL).isEmpty)
+
+        // Unpaired: turned away at once.
+        rig.engine.devices.unpair(deviceId: "IPHONE-1")
+        let revoked = try await logs(rig, token: token, ["after unpair"])
+        XCTAssertEqual(revoked.status, 401)
+        XCTAssertEqual(try logLines(rig.logURL).count, 7)
+    }
+
+    func testALogBatchStopsAtFiveHundredLinesAndOneHundredTwentyEightKilobytes() async throws {
+        let rig = makeRig()
+        let token = try await pair(rig)
+        XCTAssertEqual(PhoneSyncProtocol.maxLogLines, 500)
+        XCTAssertEqual(PhoneSyncProtocol.maxLogBatchBytes, 128 * 1024)
+        XCTAssertEqual(PhoneSyncProtocol.maxLogLineLength, 1024)
+
+        // 700 short lines: the first 500 are kept.
+        let many = try await logs(rig, token: token, (0..<700).map { "line \($0)" })
+        XCTAssertEqual(String(decoding: many.body, as: UTF8.self), #"{"written":500}"#)
+        let kept = try logLines(rig.logURL)
+        XCTAssertEqual(kept.count, 500)
+        XCTAssertTrue(kept.first?.hasSuffix("] line 0") == true)
+        XCTAssertTrue(kept.last?.hasSuffix("] line 499") == true)
+
+        // 400 full-length lines are over 128 KB: whole lines up to the limit, never a cut one.
+        try FileManager.default.removeItem(at: rig.logURL)
+        let long = String(repeating: "w", count: 2000)
+        let heavy = try await logs(rig, token: token, Array(repeating: long, count: 400))
+        let written = try XCTUnwrap(try object(heavy)["written"] as? Int)
+        let size = try Data(contentsOf: rig.logURL).count
+        XCTAssertLessThanOrEqual(size, 128 * 1024)
+        let each = "[\(PhoneSyncDictations.timestamp(t0))][Raj’s iPhone] ".utf8.count + 1024 + 1
+        XCTAssertEqual(written, (128 * 1024) / each)
+        XCTAssertEqual(size, written * each)
+        XCTAssertLessThan(written, 400)
+        XCTAssertTrue(try logLines(rig.logURL).allSatisfy { $0.hasSuffix(String(repeating: "w", count: 1024)) && $0.utf8.count == each - 1 })
+
+        // The same limits hold for `diagnosticLogs` in a sync.
+        try FileManager.default.removeItem(at: rig.logURL)
+        _ = try await sync(rig, token: token, ["diagnosticLogs": (0..<700).map { "s \($0)" }])
+        XCTAssertEqual(try logLines(rig.logURL).count, 500)
+        let rendered = PhoneSyncDiagnosticLog.render(Array(repeating: long, count: 400), deviceName: "Raj’s iPhone", now: t0)
+        XCTAssertEqual(rendered.count, written)
+        XCTAssertEqual(rendered.data.count, size)
+    }
+
+    func testTheLogRotatesToOneOlderFileAtItsSizeLimit() async throws {
+        XCTAssertEqual(PhoneSyncProtocol.maxLogFileBytes, 5 * 1024 * 1024)
+        let rig = makeRig(maxLogBytes: 400)
+        let token = try await pair(rig)
+        let rotated = rig.logURL.deletingLastPathComponent().appendingPathComponent("iphone.log.1")
+        XCTAssertEqual(PhoneSyncDiagnosticLog(url: rig.logURL).rotatedURL, rotated)
+        let prefix = "[\(PhoneSyncDictations.timestamp(t0))][Raj’s iPhone] "
+        func batch(_ name: String) -> [String] { (0..<3).map { "\(name) \($0) " + String(repeating: "-", count: 60) } }
+        let batchBytes = batch("a").reduce(0) { $0 + prefix.utf8.count + $1.utf8.count + 1 }
+        XCTAssertTrue((201...399).contains(batchBytes), "one batch fits, two do not: \(batchBytes)")
+
+        // Under the limit: one file, no rotation.
+        _ = try await logs(rig, token: token, batch("a"))
+        XCTAssertEqual(try Data(contentsOf: rig.logURL).count, batchBytes)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: rotated.path))
+
+        // The write that would cross the limit rotates first: the old lines move whole.
+        _ = try await logs(rig, token: token, batch("b"))
+        XCTAssertEqual(try logLines(rotated).map { String($0.dropFirst(prefix.count).prefix(3)) }, ["a 0", "a 1", "a 2"])
+        XCTAssertEqual(try logLines(rig.logURL).map { String($0.dropFirst(prefix.count).prefix(3)) }, ["b 0", "b 1", "b 2"])
+        XCTAssertEqual(try permissions(rig.logURL), 0o600)
+        XCTAssertEqual(try permissions(rotated), 0o600)
+        XCTAssertLessThanOrEqual(try Data(contentsOf: rig.logURL).count, 400)
+
+        // Rotating again replaces `iphone.log.1`: there are only ever two files.
+        _ = try await sync(rig, token: token, ["diagnosticLogs": batch("c")])
+        XCTAssertEqual(try logLines(rotated).map { String($0.dropFirst(prefix.count).prefix(3)) }, ["b 0", "b 1", "b 2"])
+        XCTAssertEqual(try logLines(rig.logURL).map { String($0.dropFirst(prefix.count).prefix(3)) }, ["c 0", "c 1", "c 2"])
+        XCTAssertEqual(
+            try FileManager.default.contentsOfDirectory(atPath: rig.logURL.deletingLastPathComponent().path).sorted(),
+            ["iphone.log", "iphone.log.1"])
+
+        // Exactly at the limit is still inside it.
+        let exact = PhoneSyncDiagnosticLog(url: tmp.appendingPathComponent("exact/iphone.log"), maxBytes: 80)
+        let forty = String(repeating: "e", count: 40 - "[\(PhoneSyncDictations.timestamp(t0))][i] ".utf8.count - 1)
+        XCTAssertEqual(exact.append([forty], deviceName: "i", now: t0), 1)
+        XCTAssertEqual(exact.append([forty], deviceName: "i", now: t0), 1)
+        XCTAssertEqual(try Data(contentsOf: exact.url).count, 80)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: exact.rotatedURL.path))
+        XCTAssertEqual(exact.append(["one more"], deviceName: "i", now: t0), 1)
+        XCTAssertEqual(try Data(contentsOf: exact.rotatedURL).count, 80)
+        XCTAssertEqual(try logLines(exact.url).count, 1)
+
+        // A file that was left readable by others is made private again; a symlink is not followed.
+        try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: exact.url.path)
+        XCTAssertEqual(exact.append(["tighten"], deviceName: "i", now: t0), 1)
+        XCTAssertEqual(try permissions(exact.url), 0o600)
+        let target = tmp.appendingPathComponent("elsewhere.txt")
+        try Data("untouched\n".utf8).write(to: target)
+        let linked = PhoneSyncDiagnosticLog(url: tmp.appendingPathComponent("linked/iphone.log"))
+        try FileManager.default.createDirectory(at: linked.url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(at: linked.url, withDestinationURL: target)
+        XCTAssertEqual(linked.append(["through a link"], deviceName: "i", now: t0), 0)
+        XCTAssertEqual(String(decoding: try Data(contentsOf: target), as: UTF8.self), "untouched\n")
+    }
+
+    func testLoopbackLogsRoundTrip() async throws {
+        let rig = makeRig()
+        let token = try await pair(rig)
+        let (server, port) = try await startServer(rig.engine)
+        defer { server.stop() }
+        let body: [String: Any] = ["deviceId": "IPHONE-1", "deviceName": "Raj’s iPhone", "lines": ["over the wire\r\nfor real"]]
+
+        let unauthenticated = try await http("POST", "/v1/logs", port: port, json: body)
+        XCTAssertEqual(unauthenticated.status, 401)
+        XCTAssertEqual(unauthenticated.headers["www-authenticate"], "Bearer")
+        let forged = try await http("POST", "/v1/logs", port: port, token: PhoneSyncCrypto.makeToken(), json: body)
+        XCTAssertEqual(forged.status, 401)
+        let payload = String(decoding: try JSONSerialization.data(withJSONObject: body), as: UTF8.self)
+        let withOrigin = await raw(Data((
+            "POST /v1/logs HTTP/1.1\r\nHost: x\r\nOrigin: https://evil.example\r\nAuthorization: Bearer \(token)\r\n"
+                + "Content-Length: \(payload.utf8.count)\r\n\r\n" + payload).utf8), port: port)
+        XCTAssertTrue(withOrigin.hasPrefix("HTTP/1.1 403 "), withOrigin)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: rig.logURL.path))
+
+        let kept = try await http("POST", "/v1/logs", port: port, token: token, json: body)
+        XCTAssertEqual(kept.status, 200)
+        XCTAssertEqual(kept.json["written"] as? Int, 1)
+        XCTAssertEqual(Set(kept.json.keys), ["written"])
+        XCTAssertEqual(kept.headers["content-type"], "application/json; charset=utf-8")
+        XCTAssertEqual(try logLines(rig.logURL), ["[\(PhoneSyncDictations.timestamp(t0))][Raj’s iPhone] over the wire for real"])
+
+        var synced = body
+        synced["lines"] = nil
+        synced["since"] = 0
+        synced["diagnosticLogs"] = ["from a sync"]
+        let sync = try await http("POST", "/v1/sync", port: port, token: token, json: synced)
+        XCTAssertEqual(sync.status, 200)
+        XCTAssertNil(sync.json["written"])
+        XCTAssertEqual(try logLines(rig.logURL).last, "[\(PhoneSyncDictations.timestamp(t0))][Raj’s iPhone] from a sync")
+        XCTAssertEqual(try permissions(rig.logURL), 0o600)
     }
 }

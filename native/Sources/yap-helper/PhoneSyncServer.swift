@@ -21,34 +21,65 @@ enum PhoneSyncNetwork {
         return host.hasSuffix(".local") ? String(host.dropLast(6)) : host
     }
 
-    static func addresses() -> Addresses {
-        var result = Addresses()
+    /// One IPv4 address on one network interface, as `getifaddrs()` lists it.
+    struct Interface: Equatable, Sendable {
+        var name: String
+        var octets: [UInt8]
+        var flags: Int32
+
+        /// Up, running and not loopback: an address something else can reach.
+        var isActive: Bool {
+            flags & IFF_UP != 0 && flags & IFF_RUNNING != 0 && flags & IFF_LOOPBACK == 0
+        }
+
+        var address: String { octets.map(String.init).joined(separator: ".") }
+    }
+
+    /// Every IPv4 address this Mac has right now, in the order the system lists them.
+    static func interfaces() -> [Interface] {
         var head: UnsafeMutablePointer<ifaddrs>?
-        guard getifaddrs(&head) == 0, let first = head else { return result }
+        guard getifaddrs(&head) == 0, let first = head else { return [] }
         defer { freeifaddrs(head) }
-        var lan: [(interface: String, address: String)] = []
+        var found: [Interface] = []
         for pointer in sequence(first: first, next: { $0.pointee.ifa_next }) {
             let entry = pointer.pointee
-            let flags = Int32(entry.ifa_flags)
-            guard flags & IFF_UP != 0, flags & IFF_RUNNING != 0, flags & IFF_LOOPBACK == 0,
-                  let raw = entry.ifa_addr, raw.pointee.sa_family == sa_family_t(AF_INET)
-            else { continue }
+            guard let raw = entry.ifa_addr, raw.pointee.sa_family == sa_family_t(AF_INET) else { continue }
             let octets = raw.withMemoryRebound(to: sockaddr_in.self, capacity: 1) {
                 withUnsafeBytes(of: $0.pointee.sin_addr.s_addr) { Array($0) }
             }
             guard octets.count == 4 else { continue }
-            let address = octets.map(String.init).joined(separator: ".")
-            let interface = String(cString: entry.ifa_name)
-            if isCarrierGradeNAT(octets) {
-                if result.tailscale == nil { result.tailscale = address }
-            } else if isPrivateIPv4(octets), interface.hasPrefix("en") || interface.hasPrefix("bridge") {
-                lan.append((interface, address))
-            }
+            found.append(Interface(
+                name: String(cString: entry.ifa_name), octets: octets, flags: Int32(bitPattern: entry.ifa_flags)))
+        }
+        return found
+    }
+
+    static func addresses() -> Addresses {
+        addresses(from: interfaces())
+    }
+
+    static func addresses(from interfaces: [Interface]) -> Addresses {
+        let lan = interfaces.filter {
+            $0.isActive && isPrivateIPv4($0.octets)
+                && ($0.name.hasPrefix("en") || $0.name.hasPrefix("bridge"))
         }
         // `en0` is the built-in Wi-Fi or Ethernet on every Mac.
-        result.lan = lan.sorted { ($0.interface == "en0" ? 0 : 1, $0.interface) < ($1.interface == "en0" ? 0 : 1, $1.interface) }
-            .map(\.address)
-        return result
+        return Addresses(
+            lan: lan.sorted { ($0.name == "en0" ? 0 : 1, $0.name) < ($1.name == "en0" ? 0 : 1, $1.name) }
+                .map(\.address),
+            tailscale: tailscaleIPv4(among: interfaces))
+    }
+
+    /// This Mac's Tailscale IPv4 address, or nil when Tailscale is not connected. Tailscale
+    /// brings up a `utun` interface, so an address there wins over the same range on another.
+    static func tailscaleIPv4(among interfaces: [Interface]) -> String? {
+        let candidates = interfaces.filter { $0.isActive && isTailscaleIPv4($0.octets) }
+        return (candidates.first { $0.name.hasPrefix("utun") } ?? candidates.first)?.address
+    }
+
+    /// The host to send an iPhone as `tailscaleHost`: the address alone, without a port.
+    static func tailscaleHost() -> String? {
+        tailscaleIPv4(among: interfaces())
     }
 
     static func isPrivateIPv4(_ octets: [UInt8]) -> Bool {
@@ -60,9 +91,19 @@ enum PhoneSyncNetwork {
         }
     }
 
-    /// `100.64.0.0/10`, the range Tailscale hands out.
-    static func isCarrierGradeNAT(_ octets: [UInt8]) -> Bool {
-        octets.count == 4 && octets[0] == 100 && (64...127).contains(octets[1])
+    /// `100.64.0.0/10` (RFC 6598), the range Tailscale hands out.
+    static func isTailscaleIPv4(_ octets: [UInt8]) -> Bool {
+        octets.count == 4 && octets[0] == 100 && (octets[1] & 0xC0) == 64
+    }
+
+    /// The same for an address written out, and nothing else: no port, no name.
+    static func isTailscaleIPv4(_ address: String) -> Bool {
+        let parts = address.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count == 4 else { return false }
+        let octets = parts.compactMap { part -> UInt8? in
+            part.count <= 3 && part.utf8.allSatisfy { $0 >= 0x30 && $0 <= 0x39 } ? UInt8(part) : nil
+        }
+        return isTailscaleIPv4(octets)
     }
 
     /// Whether a caller is on this Mac, the local network, or the tailnet. Anything routed in
@@ -71,11 +112,11 @@ enum PhoneSyncNetwork {
         switch host {
         case .ipv4(let address):
             let octets = Array(address.rawValue)
-            return isPrivateIPv4(octets) || isCarrierGradeNAT(octets)
+            return isPrivateIPv4(octets) || isTailscaleIPv4(octets)
         case .ipv6(let address):
             if let mapped = address.asIPv4 {
                 let octets = Array(mapped.rawValue)
-                return isPrivateIPv4(octets) || isCarrierGradeNAT(octets)
+                return isPrivateIPv4(octets) || isTailscaleIPv4(octets)
             }
             let bytes = Array(address.rawValue)
             guard bytes.count == 16 else { return false }
@@ -383,10 +424,11 @@ final class YapPhoneSyncServer: @unchecked Sendable {
             dialed = host
             port = bound.rawValue
         }
-        // Only pairing hands an address back, so only pairing looks the interfaces up.
+        // Only pairing and syncing hand an address back, so only they look the interfaces up.
+        let known = request.path == "/v1/pair" || request.path == "/v1/sync" ? addresses() : nil
         let local = request.path == "/v1/pair"
-            ? PhoneSyncNetwork.pairingHost(dialed: dialed, addresses: addresses()) : nil
-        let info = PhoneSyncConnectionInfo(localHost: local, port: port)
+            ? known.flatMap { PhoneSyncNetwork.pairingHost(dialed: dialed, addresses: $0) } : nil
+        let info = PhoneSyncConnectionInfo(localHost: local, port: port, tailscaleHost: known?.tailscale)
         setDeadline(session, after: Self.responseTimeout) { [weak self, weak session] in
             guard let self, let session else { return }
             self.close(session)

@@ -111,6 +111,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     private let meetingHUD = MeetingHUD()
     private let speakImageController = SpeakImageController()
     private let quickRecapController = QuickRecapController()
+    /// On-demand ASR of audio Ambient has not committed yet; idle until Quick Catch-Up opens.
+    private var quickRecapLiveTail: QuickRecapLiveTailTranscriber?
     private let editObserver = EditObserver()
     private let updater = Updater()
     private var learnedStore = LearnedStore.load()
@@ -940,6 +942,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         }
         store.onForgetAmbientMoment = { [weak self] id in
             self?.ambientSearch?.reset()
+            self?.quickRecapLiveTail?.clearCache()
             self?.ambientController.forgetSession(id: id) { [weak self] _ in
                 self?.store?.reloadMeetings()
             }
@@ -1997,24 +2000,43 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     }
 
     private func configureQuickRecap() {
-        quickRecapController.collectSnapshot = { [weak self] window in
+        let liveTail = QuickRecapLiveTailTranscriber(asr: { [weak self] samples in
+            // Dictation owns the recognizer: a take in progress ends the live pass early.
+            guard let self else { return nil }
+            let transcriber: Transcriber? = await MainActor.run {
+                self.state.modelReady && self.phase.isIdle ? self.transcriber : nil
+            }
+            guard let transcriber else { return nil }
+            return try? await transcriber.transcribeWithWordTimes(samples)
+        })
+        quickRecapLiveTail = liveTail
+        quickRecapController.collectSnapshot = { [weak self] window, onTranscribingLiveAudio in
             guard let self else {
                 return QuickRecapCollector.collect(window: window, meetingsRoot: MeetingStore.rootDirectory)
             }
-            let liveMeeting = await MainActor.run { self.meetingController.liveRecapInput() }
-            let vaultEnabled = await MainActor.run { self.config.ambientEncryptWithSecureEnclave }
             let ambientCtrl = self.ambientController
-            return await Task.detached(priority: .userInitiated) {
-                let liveAmbient = ambientCtrl.liveRecapInput()
-                return QuickRecapCollector.collect(
-                    window: window,
-                    now: Date(),
-                    activeMeeting: liveMeeting,
-                    liveAmbient: liveAmbient,
-                    meetingsRoot: MeetingStore.rootDirectory,
-                    ambientVaultEnabled: vaultEnabled
-                )
-            }.value
+            // A manual meeting streams its own live segments every 1.5 s, so only Ambient has a
+            // tail to catch up on.
+            return await liveTail.snapshot(
+                window: window,
+                liveTail: { ambientCtrl.liveAudioTailForCatchUp(maxTailSeconds: $0) },
+                collectCommitted: {
+                    let liveMeeting = await MainActor.run { self.meetingController.liveRecapInput() }
+                    let vaultEnabled = await MainActor.run { self.config.ambientEncryptWithSecureEnclave }
+                    return await Task.detached(priority: .userInitiated) {
+                        let liveAmbient = ambientCtrl.liveRecapInput()
+                        let snapshot = QuickRecapCollector.collect(
+                            window: window,
+                            now: Date(),
+                            activeMeeting: liveMeeting,
+                            liveAmbient: liveAmbient,
+                            meetingsRoot: MeetingStore.rootDirectory,
+                            ambientVaultEnabled: vaultEnabled
+                        )
+                        return (snapshot, liveAmbient)
+                    }.value
+                },
+                onTranscribing: onTranscribingLiveAudio)
         }
         quickRecapController.onSpeak = { [weak self] text in
             guard let self else { return }
@@ -4580,6 +4602,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
 
     private func forgetAmbient(_ window: AmbientRecordingController.ForgetWindow, completion: ((Int) -> Void)? = nil) {
         ambientSearch?.reset()
+        quickRecapLiveTail?.clearCache()
         ambientController.forget(window) { [weak self] count in
             guard let self else { return }
             self.store?.reloadMeetings()

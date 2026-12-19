@@ -34,18 +34,7 @@ public final class YapQuickRecapEngine: @unchecked Sendable {
         privacyLockEnabled: Bool = false
     ) -> YapCatchUpSummary {
         if privacyLockEnabled {
-            return YapCatchUpSummary(
-                window: window,
-                generatedAt: now,
-                headline: "Privacy Lock active",
-                bullets: [],
-                turnCount: 0,
-                speakerCount: 0,
-                speakers: [],
-                timeSpanDescription: "Last \(window.shortLabel) · Locked",
-                engineDescription: "Protected locally",
-                isPrivacyLocked: true
-            )
+            return lockedSummary(window: window, now: now)
         }
 
         let filtered = filterAndDeduplicate(turns: turns, window: window, now: now)
@@ -64,6 +53,45 @@ public final class YapQuickRecapEngine: @unchecked Sendable {
         )
         writeCache(key, value: summary)
         return summary
+    }
+
+    /// The extractive summary alone: what was said, picked and quoted, never a rewrite by
+    /// the on-device language model that `summarizeAsync` may have left in the cache.
+    ///
+    /// For a surface that is updated in the background as turns come in, such as the Live
+    /// Activity. There the same turns must always read the same, and a bullet that changes
+    /// its wording between two updates is worse than a plain quote.
+    public func summarizeExtractive(
+        turns: [YapTranscriptTurn],
+        window: YapCatchUpWindow,
+        now: Date = Date(),
+        privacyLockEnabled: Bool = false
+    ) -> YapCatchUpSummary {
+        if privacyLockEnabled {
+            return lockedSummary(window: window, now: now)
+        }
+        return buildDeterministicSummary(
+            filtered: filterAndDeduplicate(turns: turns, window: window, now: now),
+            window: window,
+            now: now,
+            engineDescription: "On-device extractive"
+        )
+    }
+
+    /// With Privacy Lock on nothing is read from the turns at all.
+    private func lockedSummary(window: YapCatchUpWindow, now: Date) -> YapCatchUpSummary {
+        YapCatchUpSummary(
+            window: window,
+            generatedAt: now,
+            headline: "Privacy Lock active",
+            bullets: [],
+            turnCount: 0,
+            speakerCount: 0,
+            speakers: [],
+            timeSpanDescription: "Last \(window.shortLabel) · Locked",
+            engineDescription: "Protected locally",
+            isPrivacyLocked: true
+        )
     }
 
     /// Asynchronous summary that tries Apple on-device FoundationModels when supported,

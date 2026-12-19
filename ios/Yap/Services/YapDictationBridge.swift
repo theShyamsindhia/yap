@@ -122,6 +122,17 @@ final class YapAppModel: ObservableObject {
         var isIsland: Bool = false
     }
 
+    /// Everything the Live Activity's Catch-Up depends on. It is worked out again only
+    /// when one of these changes, not on every audio level the model publishes.
+    private struct LiveCatchUpKey: Equatable {
+        var turnCount: Int
+        var latestTurn: UUID?
+        var window: YapCatchUpWindow
+        var privacyLockEnabled: Bool
+        /// Turns drop out of the window as time passes, even when nobody speaks.
+        var minute: Int
+    }
+
     private var context: DictationContext?
     private var ambientDemoTask: Task<Void, Never>?
     private var bridgeTimer: Timer?
@@ -129,6 +140,10 @@ final class YapAppModel: ObservableObject {
     private var lastSessionWrite = Date.distantPast
     private var speechObservation: AnyCancellable?
     private var liveActivityObservation: AnyCancellable?
+    /// Whether the Ambient or Meeting activity shows its latest line or Quick Catch-Up.
+    private var liveActivityPresentation = YapLiveActivityPresentation()
+    /// The Catch-Up the activity is showing, and what it was worked out from.
+    private var liveActivityCatchUp: (key: LiveCatchUpKey, value: YapLiveActivityCatchUp)?
     private var quickPasteTask: Task<Void, Never>?
     private var islandEndTask: Task<Void, Never>?
     private var islandCaptureStarted = false
@@ -1188,7 +1203,7 @@ final class YapAppModel: ObservableObject {
     private func setupLiveActivity() {
         liveActivity.endLeftovers()
         YapLiveActivityActionCenter.shared.handler = { [weak self] action in
-            self?.handleLiveActivityAction(action)
+            await self?.handleLiveActivityAction(action)
         }
         YapLiveActivityActionCenter.shared.dictationToggle = { [weak self] in
             await self?.toggleIslandDictation()
@@ -1202,10 +1217,16 @@ final class YapAppModel: ObservableObject {
             }
     }
 
-    func handleLiveActivityAction(_ action: YapLiveActivityAction) {
+    /// A button on the Live Activity. Runs in the background, with Yap closed. Returns once
+    /// the activity shows the result.
+    func handleLiveActivityAction(_ action: YapLiveActivityAction) async {
         switch action {
         case .catchUp:
-            showCatchUp()
+            showCatchUpInLiveActivity(true)
+        case .liveLine:
+            showCatchUpInLiveActivity(false)
+        case .startMeeting:
+            startMeetingFromAmbient()
         case .markMoment:
             markMoment()
         case .stopSession:
@@ -1216,6 +1237,53 @@ final class YapAppModel: ObservableObject {
             cancelIslandDictation()
         }
         refreshLiveActivity()
+        await liveActivity.settle()
+    }
+
+    /// "Catch-Up" and "Live" on the Ambient or Meeting activity: Quick Catch-Up takes the
+    /// place of the latest line, or gives it back. Nothing is opened.
+    private func showCatchUpInLiveActivity(_ shows: Bool) {
+        liveActivityPresentation.sessionChanged(to: currentLiveSession()?.0.mode)
+        if liveActivityPresentation.setCatchUp(shows) {
+            // Asked for just now: work it out afresh.
+            liveActivityCatchUp = nil
+        }
+    }
+
+    /// Quick Catch-Up for the window chosen in Settings, cut down to what the activity has
+    /// room for. With Privacy Lock on it is the lock text and no summary is made at all.
+    ///
+    /// The extractive summary only. The button is answered from the background and has to
+    /// show something at once, and the bullets are kept up to date as people go on talking:
+    /// the same turns must read the same every time.
+    private func catchUpForLiveActivity(now: Date = Date()) -> YapLiveActivityCatchUp {
+        let key = LiveCatchUpKey(
+            turnCount: turns.count,
+            latestTurn: turns.last?.id,
+            window: settings.defaultCatchUpWindow,
+            privacyLockEnabled: settings.privacyLockEnabled,
+            minute: Int(now.timeIntervalSince1970 / 60)
+        )
+        if let current = liveActivityCatchUp, current.key == key {
+            return current.value
+        }
+        let value: YapLiveActivityCatchUp
+        if key.privacyLockEnabled {
+            value = YapLiveActivityCatchUp(bullets: [], window: key.window, privacyLockEnabled: true)
+        } else {
+            let summary = recapEngine.summarizeExtractive(turns: turns, window: key.window, now: now)
+            value = YapLiveActivityCatchUp(summary, privacyLockEnabled: false)
+        }
+        liveActivityCatchUp = (key, value)
+        return value
+    }
+
+    /// "Meeting" on the Ambient activity: starts recording a meeting. Ambient Listening
+    /// already has the microphone and carries on underneath, so nothing is interrupted;
+    /// the activity shows the meeting from here, and goes back to Ambient when it is stopped.
+    func startMeetingFromAmbient() {
+        guard isAmbientListening, activeMeeting == nil else { return }
+        toggleMeetingRecording()
     }
 
     /// Stops the session the Live Activity is showing: the meeting if one is being recorded,
@@ -1287,11 +1355,20 @@ final class YapAppModel: ObservableObject {
     }
 
     func refreshLiveActivity() {
-        if let (snapshot, bookmarkCount) = currentLiveSession() {
-            liveActivity.show(snapshot, bookmarkCount: bookmarkCount)
-        } else {
+        guard let (snapshot, bookmarkCount) = currentLiveSession() else {
+            liveActivityPresentation.sessionChanged(to: nil)
+            liveActivityCatchUp = nil
             liveActivity.show(nil)
+            return
         }
+        // Catch-Up goes away with the session it was asked for in: a meeting started from
+        // Ambient opens on its own first line.
+        liveActivityPresentation.sessionChanged(to: snapshot.mode)
+        liveActivity.show(
+            snapshot,
+            bookmarkCount: bookmarkCount,
+            catchUp: liveActivityPresentation.showsCatchUp ? catchUpForLiveActivity() : nil
+        )
     }
 
     #if targetEnvironment(simulator)

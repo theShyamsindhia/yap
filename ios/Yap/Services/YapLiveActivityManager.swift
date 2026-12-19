@@ -36,9 +36,14 @@ final class YapLiveActivityManager {
     /// True while an activity is on screen.
     private(set) var isShowing = false
 
-    func show(_ snapshot: YapLiveSessionSnapshot?, bookmarkCount: Int = 0) {
+    /// - Parameter catchUp: set while the activity shows Quick Catch-Up instead of the live line.
+    func show(
+        _ snapshot: YapLiveSessionSnapshot?,
+        bookmarkCount: Int = 0,
+        catchUp: YapLiveActivityCatchUp? = nil
+    ) {
         if let snapshot {
-            enqueue(.show(State(snapshot, bookmarkCount: bookmarkCount)))
+            enqueue(.show(State(snapshot, bookmarkCount: bookmarkCount, catchUp: catchUp)))
         } else {
             enqueue(.end(final: nil, until: nil))
         }

@@ -117,6 +117,59 @@ struct YapSyncAmbientTurn: Codable, Equatable, Sendable {
     var source: String
 }
 
+/// One learned sound-alike correction ("this speaker says `heard` and means `intended`"), as
+/// `/v1/sync` carries it in `learnedCorrections`. Only corrections a device trusts travel, plus
+/// the removal of ones it stopped trusting.
+struct PhoneSyncCorrectionHint: Codable, Equatable, Sendable {
+    var id: String
+    var heard: String
+    var intended: String
+    /// `spelling`, `term`, `termFromWord` or `confusion`. The last two involve an everyday word and
+    /// are only safe to apply when the surrounding words support them. Left out of a removal.
+    var kind: String?
+    /// How sure this Mac is, 0…1. Left out of a removal.
+    var confidence: Double?
+    /// How many times the correction was seen.
+    var count: Int?
+    /// Lowercased words seen just before and just after the fix, for the two contextual kinds.
+    var contextBefore: [String]?
+    var contextAfter: [String]?
+    var updatedAt: Double
+    var deleted: Bool
+
+    init(
+        id: String, heard: String, intended: String, kind: String? = nil, confidence: Double? = nil,
+        count: Int? = nil, contextBefore: [String]? = nil, contextAfter: [String]? = nil, updatedAt: Double,
+        deleted: Bool = false
+    ) {
+        self.id = id
+        self.heard = heard
+        self.intended = intended
+        self.kind = kind
+        self.confidence = confidence
+        self.count = count
+        self.contextBefore = contextBefore
+        self.contextAfter = contextAfter
+        self.updatedAt = updatedAt
+        self.deleted = deleted
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = (try? c.decodeIfPresent(String.self, forKey: .id)) ?? ""
+        heard = (try? c.decodeIfPresent(String.self, forKey: .heard)) ?? ""
+        intended = (try? c.decodeIfPresent(String.self, forKey: .intended)) ?? ""
+        kind = try? c.decodeIfPresent(String.self, forKey: .kind)
+        confidence = try? c.decodeIfPresent(Double.self, forKey: .confidence)
+        count = try? c.decodeIfPresent(Int.self, forKey: .count)
+        contextBefore = try? c.decodeIfPresent([String].self, forKey: .contextBefore)
+        contextAfter = try? c.decodeIfPresent([String].self, forKey: .contextAfter)
+        // An entry without a time is older than anything that has one.
+        updatedAt = (try? c.decodeIfPresent(Double.self, forKey: .updatedAt)) ?? 0
+        deleted = (try? c.decodeIfPresent(Bool.self, forKey: .deleted)) ?? false
+    }
+}
+
 /// `POST /v1/sync` body. One malformed entry is dropped on its own, never the whole request.
 struct YapSyncPayload: Codable, Equatable, Sendable {
     var deviceId: String = ""
@@ -128,9 +181,12 @@ struct YapSyncPayload: Codable, Equatable, Sendable {
     var ambientTurns: [YapSyncAmbientTurn] = []
     /// The iPhone's own diagnostic lines, for `iphone.log`. Never anything that was said.
     var diagnosticLogs: [String]?
+    /// Learned corrections the iPhone holds. Nil from a build that does not sync them.
+    var learnedCorrections: [PhoneSyncCorrectionHint]?
 
     enum CodingKeys: String, CodingKey {
         case deviceId, deviceName, since, dictations, vocabulary, snippets, ambientTurns, diagnosticLogs
+        case learnedCorrections
     }
 
     init() {}
@@ -148,6 +204,10 @@ struct YapSyncPayload: Codable, Equatable, Sendable {
         if c.contains(.diagnosticLogs) {
             let lines: [String] = Self.lossy(c, .diagnosticLogs)
             diagnosticLogs = lines
+        }
+        if c.contains(.learnedCorrections), (try? c.decodeNil(forKey: .learnedCorrections)) != true {
+            let hints: [PhoneSyncCorrectionHint] = Self.lossy(c, .learnedCorrections)
+            learnedCorrections = hints
         }
     }
 
@@ -175,6 +235,9 @@ struct YapSyncResponse: Codable, Equatable, Sendable {
     var macName: String
     /// This Mac's Tailscale address without a port, left out when Tailscale is not connected.
     var tailscaleHost: String?
+    /// Every learned correction this Mac trusts, and the ones it stopped trusting as removals.
+    /// Always there from a Mac that syncs them, empty when it has none.
+    var learnedCorrections: [PhoneSyncCorrectionHint]?
 }
 
 struct YapSyncPing: Codable, Equatable, Sendable {
@@ -773,7 +836,10 @@ struct PhoneSyncTable: Codable, Equatable, Sendable {
 
     /// Records what changed on this Mac since last time: new entries, edits and removals.
     @discardableResult
-    mutating func reconcile(with current: [(key: String, value: String)], now: Double) -> Bool {
+    mutating func reconcile(
+        with current: [(key: String, value: String)], now: Double,
+        makeID: (String) -> String = { _ in UUID().uuidString }
+    ) -> Bool {
         var changed = false
         var present = Set<String>()
         for item in current where !item.key.isEmpty && present.insert(item.key).inserted {
@@ -788,7 +854,7 @@ struct PhoneSyncTable: Codable, Equatable, Sendable {
                 records[index].updatedAt = Self.after(records[index].updatedAt, now)
             } else {
                 records.append(PhoneSyncRecord(
-                    id: UUID().uuidString, key: item.key, value: item.value, updatedAt: now, deleted: false))
+                    id: makeID(item.key), key: item.key, value: item.value, updatedAt: now, deleted: false))
             }
             changed = true
         }
@@ -863,6 +929,27 @@ struct PhoneSyncTable: Codable, Equatable, Sendable {
             }
         }
         return edits
+    }
+
+    /// Removes entries this Mac turned down, so the device that sent them hears they are gone.
+    mutating func retire(keys: Set<String>, now: Double) {
+        for index in records.indices where !records[index].deleted && keys.contains(records[index].key) {
+            records[index].deleted = true
+            records[index].updatedAt = Self.after(records[index].updatedAt, now)
+        }
+    }
+
+    func isLive(key: String) -> Bool {
+        liveIndex(forKey: key) != nil
+    }
+
+    /// The identifier of the entry that holds `key` now.
+    func liveID(forKey key: String) -> String? {
+        liveIndex(forKey: key).map { records[$0].id }
+    }
+
+    func contains(id: String) -> Bool {
+        records.contains { $0.id.lowercased() == id.lowercased() }
     }
 
     /// Forgets removals nobody can still be waiting to hear about.
@@ -977,8 +1064,246 @@ enum PhoneSyncSnippets {
     }
 }
 
+/// Learned corrections live in `learned.json`, which only the app writes. A sync tells the
+/// iPhone which ones this Mac trusts, and takes the iPhone's as sightings of its own.
+enum PhoneSyncCorrections {
+    static let maxWords = 3
+    static let maxSightings = 50
+    static let maxContextWords = 8
+
+    /// What an iPhone knows about a correction beyond the pair itself.
+    struct Sighting: Equatable, Sendable {
+        var count = 1
+        var before: [String] = []
+        var after: [String] = []
+
+        init(_ hint: PhoneSyncCorrectionHint) {
+            count = hint.count ?? 1
+            before = PhoneSyncCorrections.words(hint.contextBefore ?? [])
+            after = PhoneSyncCorrections.words(hint.contextAfter ?? [])
+        }
+    }
+
+    /// Context words fit to keep: lowercased, one word each, no repeats, at most eight.
+    static func words(_ raw: [String]) -> [String] {
+        var kept: [String] = []
+        for word in raw.prefix(64) {
+            let clean = PhoneSyncText.clean(word, limit: 32).lowercased()
+            guard !clean.isEmpty, !clean.contains(" "), !kept.contains(clean) else { continue }
+            kept.append(clean)
+            if kept.count == maxContextWords { break }
+        }
+        return kept
+    }
+
+    /// The words seen around a correction on this Mac, newest sighting first.
+    static func context(of entry: LearnedEntry) -> (before: [String], after: [String]) {
+        var before: [String] = []
+        var after: [String] = []
+        for context in entry.contexts.reversed() {
+            for word in context.left where !before.contains(word) { before.append(word) }
+            for word in context.right where !after.contains(word) { after.append(word) }
+        }
+        return (Array(before.prefix(maxContextWords)), Array(after.prefix(maxContextWords)))
+    }
+
+    /// An iPhone's context words as the sightings this Mac keeps: two words a side each.
+    static func contexts(from sighting: Sighting, now: Date) -> [LearnedEntry.Context] {
+        func pairs(_ words: [String]) -> [[String]] {
+            stride(from: 0, to: words.count, by: 2).map { Array(words[$0..<min($0 + 2, words.count)]) }
+        }
+        let before = pairs(sighting.before)
+        let after = pairs(sighting.after)
+        return (0..<max(before.count, after.count)).map { index in
+            LearnedEntry.Context(
+                left: index < before.count ? before[index] : [], right: index < after.count ? after[index] : [],
+                bundleID: nil, date: now)
+        }
+    }
+
+    private static let arrow: Character = "→"
+
+    /// How `learned.json` names a pair, which both devices can work out for themselves.
+    static func key(heard: String, intended: String) -> String {
+        LearnedEntry.makeID(heard: heard, intended: intended)
+    }
+
+    /// A sync identifier any device derives from the pair, so two never disagree about it.
+    static func stableID(forKey key: String) -> String {
+        PhoneSyncText.stableID("yap.learned.v1", key)
+    }
+
+    /// Reverts outweigh sightings: the user keeps undoing this correction.
+    static func isDemoted(_ entry: LearnedEntry) -> Bool {
+        entry.reverts >= 2 || Double(entry.reverts) > Double(entry.count) / 3
+    }
+
+    /// What this Mac stands behind: every active correction, and one an iPhone sent that is still
+    /// gathering sightings here. A forgotten or reverted one is left out, which removes it.
+    static func items(in store: LearnedStore, table: PhoneSyncTable) -> [(key: String, value: String)] {
+        store.entries.compactMap { entry in
+            guard valid(heard: entry.heard, intended: entry.intended) else { return nil }
+            switch entry.status {
+            case .active: return (entry.id, entry.heard)
+            case .pending: return !isDemoted(entry) && table.isLive(key: entry.id) ? (entry.id, entry.heard) : nil
+            case .muted: return nil
+            }
+        }
+    }
+
+    /// One line without control characters. Anything too long stays too long and is turned
+    /// down whole: half a correction is a different correction.
+    static func cleaned(_ raw: String) -> String {
+        PhoneSyncText.clean(raw, limit: PhoneSyncLimits.correction + 1)
+    }
+
+    private static func valid(heard: String, intended: String) -> Bool {
+        !heard.isEmpty && !intended.isEmpty && heard != intended
+            && heard.count <= PhoneSyncLimits.correction && intended.count <= PhoneSyncLimits.correction
+            && !heard.contains(arrow) && !intended.contains(arrow)
+    }
+
+    /// How this Mac would use a pair, or nil when its own learner would never take it: a change
+    /// of meaning, grammar, a stop-word, plain numbers, or words its matcher cannot find.
+    static func kind(heard: String, intended: String) -> LearnedKind? {
+        guard valid(heard: heard, intended: intended), heard.count >= 2, intended.count >= 2 else { return nil }
+        let removed = EditDiff.tokens(in: heard).map(\.text)
+        let inserted = EditDiff.tokens(in: intended).map(\.text)
+        guard (1...maxWords).contains(removed.count), (1...maxWords).contains(inserted.count),
+              removed.joined(separator: " ") == heard
+        else { return nil }
+        let numeric: (String) -> Bool = { $0.allSatisfy { $0.isNumber || $0 == "." } }
+        guard !numeric(heard), !numeric(intended) else { return nil }
+        let single = removed.count == 1 && inserted.count == 1
+        if single, EditDiff.isMeaningReversal(heard, intended) || EditDiff.isInflectionOnly(heard, intended) {
+            return nil
+        }
+        // A capital on an everyday word is grammar, not a mishearing.
+        if heard.lowercased() == intended.lowercased(), EditDiff.isEverydayIntended(intended) { return nil }
+        if inserted.count == 1, EditDiff.stopWords.contains(intended.lowercased()) { return nil }
+        if removed.count == 1, EditDiff.stopWords.contains(heard.lowercased()),
+           EditDiff.isEverydayIntended(intended) || intended.count < 3
+        {
+            return nil
+        }
+        guard EditDiff.isPlausibleCorrection(wrong: heard, right: intended) else { return nil }
+        return EditDiff.classify(removed: removed, inserted: inserted)
+    }
+
+    static func record(from hint: PhoneSyncCorrectionHint) -> PhoneSyncRecord? {
+        guard hint.updatedAt.isFinite, hint.updatedAt >= 0 else { return nil }
+        let heard = cleaned(hint.heard)
+        let intended = cleaned(hint.intended)
+        let usable = valid(heard: heard, intended: intended)
+        let pairKey = usable ? key(heard: heard, intended: intended) : ""
+        let given = PhoneSyncLimits.identifier(hint.id)
+        if hint.deleted {
+            // A removal is known by its identifier, or failing that by the pair it names.
+            guard let id = given ?? (usable ? stableID(forKey: pairKey) : nil) else { return nil }
+            return PhoneSyncRecord(id: id, key: pairKey, value: heard, updatedAt: hint.updatedAt, deleted: true)
+        }
+        guard usable, kind(heard: heard, intended: intended) != nil else { return nil }
+        return PhoneSyncRecord(
+            id: given ?? stableID(forKey: pairKey), key: pairKey, value: heard, updatedAt: hint.updatedAt,
+            deleted: false)
+    }
+
+    /// The two halves of a key: what was heard, lowercased, and what was meant.
+    static func pair(forKey key: String) -> (heard: String, intended: String)? {
+        guard let split = key.firstIndex(of: arrow) else { return nil }
+        let heard = String(key[..<split])
+        let intended = String(key[key.index(after: split)...])
+        return heard.isEmpty || intended.isEmpty ? nil : (heard, intended)
+    }
+
+    /// 0…1: sightings count for a correction, reverts and untouched keeps against it.
+    static func confidence(_ entry: LearnedEntry) -> Double {
+        let evidence = Double(max(0, entry.count)) + (entry.userPromoted ? 3 : 0)
+        let doubt = 1 + Double(entry.reverts) * 1.5 + (entry.kind.isContextual ? Double(entry.kept) * 0.25 : 0)
+        var score = evidence / (evidence + doubt)
+        if entry.status != .active { score *= 0.5 }
+        return (min(1, max(0, score)) * 100).rounded() / 100
+    }
+
+    static func hint(from record: PhoneSyncRecord, entry: LearnedEntry?) -> PhoneSyncCorrectionHint {
+        let named = pair(forKey: record.key)
+        let heard = record.value.isEmpty ? (named?.heard ?? "") : record.value
+        guard !record.deleted, let entry else {
+            return PhoneSyncCorrectionHint(
+                id: record.id, heard: heard, intended: named?.intended ?? "", updatedAt: record.updatedAt,
+                deleted: true)
+        }
+        // A correction that is safe everywhere needs no context, so none is sent.
+        let around: (before: [String], after: [String]) = entry.kind.isContextual ? context(of: entry) : ([], [])
+        return PhoneSyncCorrectionHint(
+            id: record.id, heard: entry.heard, intended: entry.intended, kind: entry.kind.rawValue,
+            confidence: confidence(entry), count: entry.count,
+            contextBefore: around.before.isEmpty ? nil : around.before,
+            contextAfter: around.after.isEmpty ? nil : around.after, updatedAt: record.updatedAt, deleted: false)
+    }
+
+    /// Takes what an iPhone changed into `store`. Returns the keys this Mac turned down: a pair
+    /// the user forgot here stays forgotten, and one they keep reverting stays off.
+    static func apply(
+        _ edits: [PhoneSyncTable.Edit], sightings: [String: Sighting], to store: inout LearnedStore, now: Date
+    ) -> Set<String> {
+        var declined = Set<String>()
+        for edit in edits {
+            switch edit {
+            case .remove(let key):
+                if let existing = store.entry(id: key), existing.status != .muted { store.forget(id: key) }
+            case .set(let key, let value):
+                guard let named = pair(forKey: key) else {
+                    declined.insert(key)
+                    continue
+                }
+                let sighting = sightings[key]
+                let seen = min(maxSightings, max(1, sighting?.count ?? 1))
+                if let index = store.entries.firstIndex(where: { $0.id == key }) {
+                    var entry = store.entries[index]
+                    guard entry.status != .muted, !isDemoted(entry) else {
+                        declined.insert(key)
+                        continue
+                    }
+                    guard entry.status == .pending else { continue }
+                    entry.count = max(entry.count, seen)
+                    entry.lastSeen = max(entry.lastSeen, now)
+                    if entry.contexts.isEmpty, entry.kind.isContextual, let sighting {
+                        entry.contexts = contexts(from: sighting, now: now)
+                    }
+                    if store.isEligible(entry, userVocabulary: []) { entry.status = .active }
+                    store.entries[index] = entry
+                } else {
+                    let heard = value.lowercased() == named.heard ? value : named.heard
+                    guard let kind = kind(heard: heard, intended: named.intended) else {
+                        declined.insert(key)
+                        continue
+                    }
+                    var entry = LearnedEntry(
+                        heard: heard, intended: named.intended, kind: kind, count: seen,
+                        contexts: kind.isContextual ? sighting.map { contexts(from: $0, now: now) } ?? [] : [],
+                        firstSeen: now, lastSeen: now)
+                    guard entry.id == key else {
+                        declined.insert(key)
+                        continue
+                    }
+                    if store.isEligible(entry, userVocabulary: []) { entry.status = .active }
+                    store.entries.append(entry)
+                }
+            }
+        }
+        guard !edits.isEmpty else { return declined }
+        // The store holds a fixed number of entries, so adding one may push another out.
+        store.prune(now: now)
+        for case .set(let key, _) in edits where store.entry(id: key) == nil { declined.insert(key) }
+        return declined
+    }
+}
+
 enum PhoneSyncLimits {
     static let identifierLength = 128
+    /// The longest `heard` or `intended` of a learned correction, as in Settings.
+    static let correction = 128
     static let phrase = 200
     static let replacement = 4000
     static let expansion = 20_000
@@ -1000,6 +1325,18 @@ struct PhoneSyncState: Codable, Equatable, Sendable {
     var version = 1
     var vocabulary = PhoneSyncTable()
     var snippets = PhoneSyncTable()
+    var learned = PhoneSyncTable()
+
+    init() {}
+
+    /// A file written before learned corrections were synced has no `learned` table.
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        version = try c.decodeIfPresent(Int.self, forKey: .version) ?? 1
+        vocabulary = try c.decodeIfPresent(PhoneSyncTable.self, forKey: .vocabulary) ?? PhoneSyncTable()
+        snippets = try c.decodeIfPresent(PhoneSyncTable.self, forKey: .snippets) ?? PhoneSyncTable()
+        learned = try c.decodeIfPresent(PhoneSyncTable.self, forKey: .learned) ?? PhoneSyncTable()
+    }
 
     static func load(from url: URL) -> PhoneSyncState {
         (try? Data(contentsOf: url)).flatMap { try? JSONDecoder().decode(PhoneSyncState.self, from: $0) }
@@ -1143,9 +1480,25 @@ struct PhoneSyncHTTPRequest: Equatable, Sendable {
 }
 
 struct PhoneSyncHTTPResponse: Equatable, Sendable {
+    static let jsonContentType = "application/json; charset=utf-8"
+
     var status: Int
     var body: Data
     var headers: [String: String] = [:]
+    var contentType = PhoneSyncHTTPResponse.jsonContentType
+    /// Everything is `no-store` except cover art, which the iPhone may keep and revalidate.
+    var cacheControl = "no-store"
+
+    /// Bytes that are not JSON: a cover image, with the validator the iPhone sends back later.
+    static func binary(_ body: Data, contentType: String, etag: String, cacheControl: String) -> PhoneSyncHTTPResponse {
+        PhoneSyncHTTPResponse(
+            status: 200, body: body, headers: ["ETag": etag], contentType: contentType, cacheControl: cacheControl)
+    }
+
+    /// `304 Not Modified`: the copy the caller holds is still the one. Never has a body.
+    static func notModified(etag: String, cacheControl: String) -> PhoneSyncHTTPResponse {
+        PhoneSyncHTTPResponse(status: 304, body: Data(), headers: ["ETag": etag], cacheControl: cacheControl)
+    }
 
     static func json<Value: Encodable>(_ status: Int, _ value: Value, headers: [String: String] = [:])
         -> PhoneSyncHTTPResponse
@@ -1163,6 +1516,7 @@ struct PhoneSyncHTTPResponse: Equatable, Sendable {
     static func reason(_ status: Int) -> String {
         switch status {
         case 200: return "OK"
+        case 304: return "Not Modified"
         case 400: return "Bad Request"
         case 401: return "Unauthorized"
         case 403: return "Forbidden"
@@ -1182,16 +1536,20 @@ struct PhoneSyncHTTPResponse: Equatable, Sendable {
     /// The bytes to put on the wire. Every response closes its connection.
     func serialized() -> Data {
         var head = "HTTP/1.1 \(status) \(Self.reason(status))\r\n"
-        head += "Content-Type: application/json; charset=utf-8\r\n"
-        head += "Content-Length: \(body.count)\r\n"
-        head += "Cache-Control: no-store\r\n"
+        // A 304 describes no body of its own, so it carries neither a type nor a length.
+        let hasBody = status != 304
+        if hasBody {
+            head += "Content-Type: \(contentType)\r\n"
+            head += "Content-Length: \(body.count)\r\n"
+        }
+        head += "Cache-Control: \(cacheControl)\r\n"
         head += "X-Content-Type-Options: nosniff\r\n"
         for (name, value) in headers.sorted(by: { $0.key < $1.key }) {
             head += "\(name): \(value)\r\n"
         }
         head += "Connection: close\r\n\r\n"
         var data = Data(head.utf8)
-        data.append(body)
+        if hasBody { data.append(body) }
         return data
     }
 }
@@ -1335,7 +1693,7 @@ struct PhoneSyncConnectionInfo: Equatable, Sendable {
     var tailscaleHost: String?
 }
 
-/// Answers the five endpoints. Knows nothing about sockets, so tests can drive it directly.
+/// Answers the seven endpoints. Knows nothing about sockets, so tests can drive it directly.
 final class PhoneSyncEngine: @unchecked Sendable {
     struct Host {
         var readConfig: @MainActor () -> Config
@@ -1355,6 +1713,13 @@ final class PhoneSyncEngine: @unchecked Sendable {
         var insertPaste: @MainActor (String, Config) -> Bool = { _, _ in false }
         /// The pause between looks at an app that is still describing itself.
         var pasteSettleDelay: TimeInterval = 0.15
+        /// `learned.json` as the app holds it. Nil means learned corrections are not synced.
+        var readLearned: (@MainActor () -> LearnedStore)? = nil
+        /// Takes the store back after an iPhone changed it.
+        var applyLearned: @MainActor (LearnedStore) -> Void = { _ in }
+        /// Where Vibes and cover art are read from, and what the Ambient Vault withholds. Asked
+        /// once per request; until the app supplies the real thing, all of Ambient is withheld.
+        var vibesEnvironment: () async -> PhoneSyncVibesEnvironment = { PhoneSyncVibesEnvironment() }
     }
 
     let pairing: PhoneSyncPairing
@@ -1369,6 +1734,8 @@ final class PhoneSyncEngine: @unchecked Sendable {
     private var state: PhoneSyncState?
     /// Pastes already typed, oldest first, with the app each went into. Main thread only.
     private var pasted: [(key: String, appName: String?)] = []
+    /// Vibes and cover art, read when an iPhone asks and at no other time.
+    let vibes = PhoneSyncVibesStore()
     private let persistQueue = DispatchQueue(label: "yap.phone-sync.state", qos: .utility)
 
     init(
@@ -1423,8 +1790,25 @@ final class PhoneSyncEngine: @unchecked Sendable {
                 return .error(401, "Unauthorized", headers: ["WWW-Authenticate": "Bearer"])
             }
             return await paste(request, device: device)
+        case "/v1/vibes":
+            guard request.method == "GET" else { return .error(405, "Method not allowed", headers: ["Allow": "GET"]) }
+            guard authenticate(request) != nil else {
+                return .error(401, "Unauthorized", headers: ["WWW-Authenticate": "Bearer"])
+            }
+            return .json(200, await vibes.manifest(
+                environment: await host.vibesEnvironment(), macName: macName, now: host.now()))
         default:
-            return .error(404, "Not found")
+            guard request.path.hasPrefix(PhoneSyncArtwork.pathPrefix) else { return .error(404, "Not found") }
+            guard request.method == "GET" else { return .error(405, "Method not allowed", headers: ["Allow": "GET"]) }
+            // Nothing about an identifier is said to a caller that is not a paired iPhone.
+            guard authenticate(request) != nil else {
+                return .error(401, "Unauthorized", headers: ["WWW-Authenticate": "Bearer"])
+            }
+            let id = String(request.path.dropFirst(PhoneSyncArtwork.pathPrefix.count))
+            guard PhoneSyncArtwork.isWellFormed(id) else { return .error(400, "Invalid artwork id") }
+            return await vibes.artwork(
+                id: id, ifNoneMatch: request.headers["if-none-match"],
+                environment: await host.vibesEnvironment(), now: host.now())
         }
     }
 
@@ -1481,7 +1865,10 @@ final class PhoneSyncEngine: @unchecked Sendable {
         let stamp = now.timeIntervalSince1970
 
         // Vocabulary and snippets: one uninterrupted pass on the main thread, where the config lives.
-        let shared: (config: Config, vocabulary: [YapSyncVocabularyEntry], snippets: [YapSyncSnippet]) =
+        let shared: (
+            config: Config, vocabulary: [YapSyncVocabularyEntry], snippets: [YapSyncSnippet],
+            learned: [PhoneSyncCorrectionHint]?
+        ) =
             await MainActor.run {
                 var config = host.readConfig()
                 var state = self.state ?? PhoneSyncState.load(from: stateURL)
@@ -1502,6 +1889,9 @@ final class PhoneSyncEngine: @unchecked Sendable {
                     PhoneSyncSnippets.apply(snippetEdits, to: &config)
                     if config != previous { host.applyConfig(config) }
                 }
+                let learned = host.readLearned.map { read in
+                    syncLearned(payload.learnedCorrections ?? [], store: read(), config: config, state: &state, now: now)
+                }
                 self.state = state
                 if state != before {
                     let url = stateURL
@@ -1509,7 +1899,7 @@ final class PhoneSyncEngine: @unchecked Sendable {
                 }
                 return (
                     config, state.vocabulary.records.map(PhoneSyncVocabulary.entry),
-                    state.snippets.records.map(PhoneSyncSnippets.snippet)
+                    state.snippets.records.map(PhoneSyncSnippets.snippet), learned
                 )
             }
 
@@ -1537,7 +1927,52 @@ final class PhoneSyncEngine: @unchecked Sendable {
         return YapSyncResponse(
             dictations: outbound, vocabulary: shared.vocabulary, snippets: shared.snippets,
             ambientTurns: Array(turns.suffix(PhoneSyncProtocol.maxAmbientTurns)), serverTime: stamp,
-            macName: macName, tailscaleHost: Self.tailscaleHost(connection))
+            macName: macName, tailscaleHost: Self.tailscaleHost(connection), learnedCorrections: shared.learned)
+    }
+
+    /// Learned corrections, in the same turn of the main thread as vocabulary and snippets: what
+    /// this Mac trusts goes out, what the iPhone trusts comes in as sightings of its own.
+    @MainActor
+    private func syncLearned(
+        _ inbound: [PhoneSyncCorrectionHint], store current: LearnedStore, config: Config,
+        state: inout PhoneSyncState, now: Date
+    ) -> [PhoneSyncCorrectionHint] {
+        let stamp = now.timeIntervalSince1970
+        var store = current
+        state.learned.reconcile(
+            with: PhoneSyncCorrections.items(in: store, table: state.learned), now: stamp,
+            makeID: PhoneSyncCorrections.stableID(forKey:))
+        // With "Learn from my edits" off this Mac takes no new corrections, only removals.
+        let accepted = inbound.prefix(PhoneSyncLimits.entriesPerList)
+            .filter { config.learnFromEdits || $0.deleted }
+        var sightings: [String: PhoneSyncCorrections.Sighting] = [:]
+        for hint in accepted where !hint.deleted {
+            let key = PhoneSyncCorrections.key(
+                heard: PhoneSyncCorrections.cleaned(hint.heard), intended: PhoneSyncCorrections.cleaned(hint.intended))
+            let sighting = PhoneSyncCorrections.Sighting(hint)
+            if sightings[key].map({ sighting.count > $0.count }) ?? true { sightings[key] = sighting }
+        }
+        let table = state.learned
+        let records = accepted.compactMap(PhoneSyncCorrections.record).map { record -> PhoneSyncRecord in
+            // A removal that names a pair under an identifier this Mac never heard of means the
+            // pair, whatever it is called here.
+            guard record.deleted, !record.key.isEmpty, !table.contains(id: record.id),
+                  let known = table.liveID(forKey: record.key)
+            else { return record }
+            var addressed = record
+            addressed.id = known
+            return addressed
+        }
+        let edits = state.learned.merge(records, now: stamp)
+        if !edits.isEmpty {
+            let declined = PhoneSyncCorrections.apply(edits, sightings: sightings, to: &store, now: now)
+            state.learned.retire(keys: declined, now: stamp)
+            if store != current { host.applyLearned(store) }
+        }
+        state.learned.prune(now: stamp)
+        var entries: [String: LearnedEntry] = [:]
+        for entry in store.entries where entry.status != .muted { entries[entry.id] = entry }
+        return state.learned.records.map { PhoneSyncCorrections.hint(from: $0, entry: entries[$0.key]) }
     }
 
     private enum PasteOutcome {

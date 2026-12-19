@@ -1992,7 +1992,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                 }.value
             },
             pasteEnvironment: .live(),
-            insertPaste: { text, config in PhoneSyncPasteTarget.insert(text, config: config) }
+            insertPaste: { text, config in PhoneSyncPasteTarget.insert(text, config: config) },
+            readLearned: { [weak self] in self?.learnedStore ?? LearnedStore() },
+            applyLearned: { [weak self] next in
+                guard let self else { return }
+                self.learnedStore = next
+                self.learnedDidChange()
+            },
+            vibesEnvironment: { [weak self] in
+                // Until the app says otherwise, everything Ambient is withheld.
+                var environment = PhoneSyncVibesEnvironment()
+                guard let self else { return environment }
+                let config = await MainActor.run { self.config }
+                let liveLocked = self.ambientController.liveRecapInput().isVaultLocked
+                environment.ambientVaultLocked = config.ambientEncryptWithSecureEnclave || liveLocked
+                environment.includesDictations = config.history
+                environment.meetingArtwork = config.meetingAlbumArtEnabled
+                environment.ambientArtwork = config.ambientAlbumArtEnabled
+                environment.vibeArtwork = config.vibeAlbumArtEnabled
+                return environment
+            }
         )
         let service = PhoneSyncService(host: host, model: store.phoneSync)
         phoneSync = service

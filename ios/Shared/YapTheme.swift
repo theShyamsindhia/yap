@@ -3,10 +3,14 @@ import UIKit
 
 /// Yap's colors for the host app. Surfaces and text are the system's own adaptive colors,
 /// so every page follows Light, Dark and Increased Contrast like a built-in app.
-/// The brand orange is kept for the one primary control on a screen.
+///
+/// Orange is an accent, never a fill: it marks the selected tab and the selected option
+/// in a list. Buttons, toolbars, progress and icons use `control`, which is the label color.
 public enum YapTheme {
-    /// Signature warm orange `#FF6B2C`. Used for the main dictate control and the app tint only.
+    /// Signature warm orange `#FF6B2C`. Selection marks only.
     public static let accent = Color(red: 1.0, green: 0.420, blue: 0.173)
+    /// Neutral tint for everything you can tap.
+    public static let control = Color(uiColor: .label)
 
     public static let success = Color(uiColor: .systemGreen)
     public static let warning = Color(uiColor: .systemOrange)

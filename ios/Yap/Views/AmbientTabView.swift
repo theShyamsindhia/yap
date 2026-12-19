@@ -22,7 +22,7 @@ struct AmbientTabView: View {
                         } label: {
                             Label("Load Sample Conversation", systemImage: "text.bubble")
                         }
-                        if !model.turns.isEmpty {
+                        if !model.turns.isEmpty || !model.bookmarks.isEmpty {
                             Button(role: .destructive) {
                                 model.clearAmbientTurns()
                             } label: {
@@ -94,6 +94,29 @@ struct AmbientTabView: View {
             .buttonStyle(.plain)
             .accessibilityIdentifier("meeting_toggle_button")
 
+            if model.canMarkMoment {
+                Button {
+                    model.markMoment()
+                } label: {
+                    Label {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Mark This Moment")
+                                .foregroundStyle(YapTheme.textPrimary)
+                            Text("Drops a bookmark you can find in the timeline")
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                        }
+                    } icon: {
+                        Image(systemName: "bookmark")
+                            .foregroundStyle(.secondary)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("ambient_mark_moment_button")
+            }
+
             Toggle(isOn: Binding(
                 get: { model.settings.privacyLockEnabled },
                 set: { newValue in
@@ -161,9 +184,34 @@ struct AmbientTabView: View {
 
     // MARK: - Timeline
 
+    /// Turns and marked moments in one list, newest first.
+    private enum TimelineEntry: Identifiable {
+        case turn(YapTranscriptTurn)
+        case bookmark(YapMomentBookmark)
+
+        var id: UUID {
+            switch self {
+            case .turn(let turn): return turn.id
+            case .bookmark(let bookmark): return bookmark.id
+            }
+        }
+
+        var date: Date {
+            switch self {
+            case .turn(let turn): return turn.timestamp
+            case .bookmark(let bookmark): return bookmark.timestamp
+            }
+        }
+    }
+
+    private var timeline: [TimelineEntry] {
+        (model.turns.map(TimelineEntry.turn) + model.bookmarks.map(TimelineEntry.bookmark))
+            .sorted { $0.date > $1.date }
+    }
+
     @ViewBuilder
     private var timelineSection: some View {
-        if model.turns.isEmpty {
+        if model.turns.isEmpty && model.bookmarks.isEmpty {
             Section {
                 VStack(spacing: 12) {
                     Image(systemName: "waveform")
@@ -186,8 +234,13 @@ struct AmbientTabView: View {
             }
         } else {
             Section {
-                ForEach(model.turns.reversed()) { turn in
-                    turnRow(turn)
+                ForEach(timeline) { entry in
+                    switch entry {
+                    case .turn(let turn):
+                        turnRow(turn)
+                    case .bookmark(let bookmark):
+                        bookmarkRow(bookmark)
+                    }
                 }
             } header: {
                 HStack {
@@ -198,6 +251,23 @@ struct AmbientTabView: View {
                 }
             }
         }
+    }
+
+    private func bookmarkRow(_ bookmark: YapMomentBookmark) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: "bookmark.fill")
+                .imageScale(.small)
+            Text("Marked at \(bookmark.offsetLabel)")
+                .font(.subheadline.weight(.medium))
+                .monospacedDigit()
+            Spacer()
+            Text("\(bookmark.source == .meeting ? "Meeting" : "Ambient") · \(bookmark.timestamp.formatted(date: .omitted, time: .shortened))")
+                .font(.footnote)
+        }
+        .foregroundStyle(.secondary)
+        .padding(.vertical, 1)
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("ambient_bookmark_row")
     }
 
     private func turnRow(_ turn: YapTranscriptTurn) -> some View {

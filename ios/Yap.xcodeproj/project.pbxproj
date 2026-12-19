@@ -33,6 +33,16 @@
 		705A3996EB2EF3FFF7CDA3A7 /* YapCore in Frameworks */ = {isa = PBXBuildFile; productRef = ADD796D0F0394A7862ADC3EF /* YapCore */; };
 		B0F65A758E6B533DBACC9409 /* YapCore in Frameworks */ = {isa = PBXBuildFile; productRef = 68C0586865BCE7590A071224 /* YapCore */; };
 		392F90CB464D84A3E4E31257 /* YapKeyboard.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = 1778EEBD4BB26D36A03803B1 /* YapKeyboard.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
+		0976391099E115FB26859414 /* YapLiveActivityManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5754EFC0A003438F832B1251 /* YapLiveActivityManager.swift */; };
+		893A9E9EFEBFAA2C397F1D4F /* YapBackgroundTaskManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = DB2B529F08EFBCC83035DEF0 /* YapBackgroundTaskManager.swift */; };
+		811A4CB85A20439FD87568E8 /* YapModelStorageManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6E16A7BB6A959EA22BFFCEF3 /* YapModelStorageManager.swift */; };
+		416F50575ADF3F254B48B5F6 /* ModelStorageSection.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2B22CD0E3A62892403A4E22D /* ModelStorageSection.swift */; };
+		422A6F3BB75447CA9DBF4854 /* YapLiveActivityAttributes.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2611EBABD579358E7B00FAAE /* YapLiveActivityAttributes.swift */; };
+		4E6231DE705D2FE9349590A2 /* YapLiveActivityWidget.swift in Sources */ = {isa = PBXBuildFile; fileRef = 03DE064A4E57BDD980A8FD76 /* YapLiveActivityWidget.swift */; };
+		547D9DA7AB64CA81787BB840 /* YapLiveActivityAttributes.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2611EBABD579358E7B00FAAE /* YapLiveActivityAttributes.swift */; };
+		ED57C5081EF62E435C70184B /* YapPhase2Tests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3268679F1D7D4EDF82A91F68 /* YapPhase2Tests.swift */; };
+		C02F257C8267ABE6FD73A8AA /* YapCore in Frameworks */ = {isa = PBXBuildFile; productRef = 23AB6168FC8ED020AEAA0BDC /* YapCore */; };
+		2B45CFA9DF9AA79304C810EA /* YapLiveActivity.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = D1A1DC48E560B4E124754A2E /* YapLiveActivity.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -50,6 +60,13 @@
 			remoteGlobalIDString = AEFD8B6EF12386DC42A3A4E5;
 			remoteInfo = Yap;
 		};
+		A63A6896CD8BA2F87EF3E36B /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = F626B0723B7420F446E9E130 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = 6E3AA17412AEC6008D8CD5AC;
+			remoteInfo = YapLiveActivity;
+		};
 /* End PBXContainerItemProxy section */
 
 /* Begin PBXCopyFilesBuildPhase section */
@@ -60,6 +77,7 @@
 			dstSubfolderSpec = 13;
 			files = (
 				392F90CB464D84A3E4E31257 /* YapKeyboard.appex in Embed Foundation Extensions */,
+				2B45CFA9DF9AA79304C810EA /* YapLiveActivity.appex in Embed Foundation Extensions */,
 			);
 			name = "Embed Foundation Extensions";
 			runOnlyForDeploymentPostprocessing = 0;
@@ -93,6 +111,16 @@
 		9D8F6BCAD6B0A8FD2C9A5271 /* Yap.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Yap.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		1778EEBD4BB26D36A03803B1 /* YapKeyboard.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = YapKeyboard.appex; sourceTree = BUILT_PRODUCTS_DIR; };
 		52809249494931068925CA93 /* YapCoreTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = YapCoreTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+		5754EFC0A003438F832B1251 /* YapLiveActivityManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapLiveActivityManager.swift"; path = "Yap/Services/YapLiveActivityManager.swift"; sourceTree = "<group>"; };
+		DB2B529F08EFBCC83035DEF0 /* YapBackgroundTaskManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapBackgroundTaskManager.swift"; path = "Yap/Services/YapBackgroundTaskManager.swift"; sourceTree = "<group>"; };
+		6E16A7BB6A959EA22BFFCEF3 /* YapModelStorageManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapModelStorageManager.swift"; path = "Yap/Services/YapModelStorageManager.swift"; sourceTree = "<group>"; };
+		2B22CD0E3A62892403A4E22D /* ModelStorageSection.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "ModelStorageSection.swift"; path = "Yap/Views/ModelStorageSection.swift"; sourceTree = "<group>"; };
+		2611EBABD579358E7B00FAAE /* YapLiveActivityAttributes.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapLiveActivityAttributes.swift"; path = "Shared/YapLiveActivityAttributes.swift"; sourceTree = "<group>"; };
+		03DE064A4E57BDD980A8FD76 /* YapLiveActivityWidget.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapLiveActivityWidget.swift"; path = "YapLiveActivity/YapLiveActivityWidget.swift"; sourceTree = "<group>"; };
+		E120531374CE2A1F22FD019C /* YapLiveActivity_Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; name = "YapLiveActivity_Info.plist"; path = "YapLiveActivity/Info.plist"; sourceTree = "<group>"; };
+		755CAA29611E84DA1F1CCA69 /* YapLiveActivity.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; name = "YapLiveActivity.entitlements"; path = "YapLiveActivity/YapLiveActivity.entitlements"; sourceTree = "<group>"; };
+		3268679F1D7D4EDF82A91F68 /* YapPhase2Tests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapPhase2Tests.swift"; path = "YapCore/Tests/YapCoreTests/YapPhase2Tests.swift"; sourceTree = "<group>"; };
+		D1A1DC48E560B4E124754A2E /* YapLiveActivity.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = YapLiveActivity.appex; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -121,6 +149,14 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		B4715F1FE4B53A14A19FF17F /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				C02F257C8267ABE6FD73A8AA /* YapCore in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXFrameworksBuildPhase section */
 
 /* Begin PBXGroup section */
@@ -130,6 +166,7 @@
 				BEC314D91EC525D23A7C8EC4 /* Yap */,
 				44C7E229889FE9D1BB841A79 /* Shared */,
 				37CFF69561F33881AB9C287A /* YapKeyboard */,
+				A2797301B71BA7D17245CB63 /* YapLiveActivity */,
 				89D714559EF5E89DEEDEE9C2 /* YapCoreTests */,
 				00C45FD35CB0F9C5F764F070 /* Products */,
 			);
@@ -151,6 +188,10 @@
 				E98764292EF8FC8A67DA0E2F /* MacSyncView.swift */,
 				4BE63BDD0E4DE9F92C284419 /* QuickDictateView.swift */,
 				E816F3EAF7CA352670648E12 /* SettingsDetailViews.swift */,
+				5754EFC0A003438F832B1251 /* YapLiveActivityManager.swift */,
+				DB2B529F08EFBCC83035DEF0 /* YapBackgroundTaskManager.swift */,
+				6E16A7BB6A959EA22BFFCEF3 /* YapModelStorageManager.swift */,
+				2B22CD0E3A62892403A4E22D /* ModelStorageSection.swift */,
 				8BB92A1617049B1429ED52F4 /* Assets.xcassets */,
 				819E54D4845F6E965029ED54 /* Yap_Info.plist */,
 				5ABAECB9540CE34FFFAA75E3 /* Yap.entitlements */,
@@ -163,6 +204,7 @@
 			children = (
 				7983520F16C604C1A98BFB93 /* YapTheme.swift */,
 				10E9930529EA171AFBB748B6 /* YapKeyboardView.swift */,
+				2611EBABD579358E7B00FAAE /* YapLiveActivityAttributes.swift */,
 			);
 			name = Shared;
 			sourceTree = "<group>";
@@ -177,11 +219,22 @@
 			name = YapKeyboard;
 			sourceTree = "<group>";
 		};
+		A2797301B71BA7D17245CB63 /* YapLiveActivity */ = {
+			isa = PBXGroup;
+			children = (
+				03DE064A4E57BDD980A8FD76 /* YapLiveActivityWidget.swift */,
+				E120531374CE2A1F22FD019C /* YapLiveActivity_Info.plist */,
+				755CAA29611E84DA1F1CCA69 /* YapLiveActivity.entitlements */,
+			);
+			name = YapLiveActivity;
+			sourceTree = "<group>";
+		};
 		89D714559EF5E89DEEDEE9C2 /* YapCoreTests */ = {
 			isa = PBXGroup;
 			children = (
 				8D1E892A61528300E79DB46C /* YapCoreTests.swift */,
 				F9395CDAE8DECB6E46195B65 /* YapSyncAndBridgeTests.swift */,
+				3268679F1D7D4EDF82A91F68 /* YapPhase2Tests.swift */,
 			);
 			name = YapCoreTests;
 			sourceTree = "<group>";
@@ -191,6 +244,7 @@
 			children = (
 				9D8F6BCAD6B0A8FD2C9A5271 /* Yap.app */,
 				1778EEBD4BB26D36A03803B1 /* YapKeyboard.appex */,
+				D1A1DC48E560B4E124754A2E /* YapLiveActivity.appex */,
 				52809249494931068925CA93 /* YapCoreTests.xctest */,
 			);
 			name = Products;
@@ -212,6 +266,7 @@
 			);
 			dependencies = (
 				F7FC3CBC5111816272F54CF3 /* PBXTargetDependency */,
+				8739F21522E36233EECF777B /* PBXTargetDependency */,
 			);
 			name = Yap;
 			packageProductDependencies = (
@@ -240,6 +295,26 @@
 			);
 			productName = YapKeyboard;
 			productReference = 1778EEBD4BB26D36A03803B1 /* YapKeyboard.appex */;
+			productType = "com.apple.product-type.app-extension";
+		};
+		6E3AA17412AEC6008D8CD5AC /* YapLiveActivity */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 1CF002F46F6EE7D61B159C5C /* Build configuration list for PBXNativeTarget "YapLiveActivity" */;
+			buildPhases = (
+				4D1A37D2255DBA104C4B312C /* Sources */,
+				B4715F1FE4B53A14A19FF17F /* Frameworks */,
+				10E99E25B7F4EEB152EE6903 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = YapLiveActivity;
+			packageProductDependencies = (
+				23AB6168FC8ED020AEAA0BDC /* YapCore */,
+			);
+			productName = YapLiveActivity;
+			productReference = D1A1DC48E560B4E124754A2E /* YapLiveActivity.appex */;
 			productType = "com.apple.product-type.app-extension";
 		};
 		F0131422AB164531F4830CB8 /* YapCoreTests */ = {
@@ -279,6 +354,9 @@
 					CABAFA5C4B08C89E886F90F6 = {
 						CreatedOnToolsVersion = 16.0;
 					};
+					6E3AA17412AEC6008D8CD5AC = {
+						CreatedOnToolsVersion = 16.0;
+					};
 					F0131422AB164531F4830CB8 = {
 						CreatedOnToolsVersion = 16.0;
 					};
@@ -303,6 +381,7 @@
 			targets = (
 				AEFD8B6EF12386DC42A3A4E5 /* Yap */,
 				CABAFA5C4B08C89E886F90F6 /* YapKeyboard */,
+				6E3AA17412AEC6008D8CD5AC /* YapLiveActivity */,
 				F0131422AB164531F4830CB8 /* YapCoreTests */,
 			);
 		};
@@ -331,6 +410,13 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		10E99E25B7F4EEB152EE6903 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXResourcesBuildPhase section */
 
 /* Begin PBXSourcesBuildPhase section */
@@ -351,6 +437,11 @@
 				39320D643F2245FCB0038D19 /* MacSyncView.swift in Sources */,
 				520E40771FB77581251E745D /* QuickDictateView.swift in Sources */,
 				2D175B5D8004023127A743D1 /* SettingsDetailViews.swift in Sources */,
+				0976391099E115FB26859414 /* YapLiveActivityManager.swift in Sources */,
+				893A9E9EFEBFAA2C397F1D4F /* YapBackgroundTaskManager.swift in Sources */,
+				811A4CB85A20439FD87568E8 /* YapModelStorageManager.swift in Sources */,
+				416F50575ADF3F254B48B5F6 /* ModelStorageSection.swift in Sources */,
+				422A6F3BB75447CA9DBF4854 /* YapLiveActivityAttributes.swift in Sources */,
 				5CF0940CEF7A149E7C6E3985 /* YapTheme.swift in Sources */,
 				110B2FC0123842C7A307D80C /* YapKeyboardView.swift in Sources */,
 			);
@@ -372,6 +463,16 @@
 			files = (
 				30390BE27C2DC100F484A951 /* YapCoreTests.swift in Sources */,
 				5AD4040C5220E224071F3F90 /* YapSyncAndBridgeTests.swift in Sources */,
+				ED57C5081EF62E435C70184B /* YapPhase2Tests.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		4D1A37D2255DBA104C4B312C /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				4E6231DE705D2FE9349590A2 /* YapLiveActivityWidget.swift in Sources */,
+				547D9DA7AB64CA81787BB840 /* YapLiveActivityAttributes.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -387,6 +488,11 @@
 			isa = PBXTargetDependency;
 			target = AEFD8B6EF12386DC42A3A4E5 /* Yap */;
 			targetProxy = 6FCDAF38C7224873757B1F71 /* PBXContainerItemProxy */;
+		};
+		8739F21522E36233EECF777B /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = 6E3AA17412AEC6008D8CD5AC /* YapLiveActivity */;
+			targetProxy = A63A6896CD8BA2F87EF3E36B /* PBXContainerItemProxy */;
 		};
 /* End PBXTargetDependency section */
 
@@ -447,7 +553,7 @@
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
 				CODE_SIGN_ENTITLEMENTS = Yap/Yap.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 1;
+				CURRENT_PROJECT_VERSION = 2;
 				DEVELOPMENT_TEAM = R9QFK9NM3Y;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = Yap/Info.plist;
@@ -456,7 +562,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 0.1.80;
+				MARKETING_VERSION = 0.1.81;
 				PRODUCT_BUNDLE_IDENTIFIER = "com.yap-dictate.ios";
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_EMIT_LOC_STRINGS = YES;
@@ -472,7 +578,7 @@
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
 				CODE_SIGN_ENTITLEMENTS = Yap/Yap.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 1;
+				CURRENT_PROJECT_VERSION = 2;
 				DEVELOPMENT_TEAM = R9QFK9NM3Y;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = Yap/Info.plist;
@@ -481,7 +587,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 0.1.80;
+				MARKETING_VERSION = 0.1.81;
 				PRODUCT_BUNDLE_IDENTIFIER = "com.yap-dictate.ios";
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_EMIT_LOC_STRINGS = YES;
@@ -496,7 +602,7 @@
 				APPLICATION_EXTENSION_API_ONLY = YES;
 				CODE_SIGN_ENTITLEMENTS = YapKeyboard/YapKeyboard.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 1;
+				CURRENT_PROJECT_VERSION = 2;
 				DEVELOPMENT_TEAM = R9QFK9NM3Y;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = YapKeyboard/Info.plist;
@@ -506,7 +612,7 @@
 					"@executable_path/Frameworks",
 					"@executable_path/../../Frameworks",
 				);
-				MARKETING_VERSION = 0.1.80;
+				MARKETING_VERSION = 0.1.81;
 				PRODUCT_BUNDLE_IDENTIFIER = "com.yap-dictate.ios.keyboard";
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SKIP_INSTALL = YES;
@@ -522,7 +628,7 @@
 				APPLICATION_EXTENSION_API_ONLY = YES;
 				CODE_SIGN_ENTITLEMENTS = YapKeyboard/YapKeyboard.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 1;
+				CURRENT_PROJECT_VERSION = 2;
 				DEVELOPMENT_TEAM = R9QFK9NM3Y;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = YapKeyboard/Info.plist;
@@ -532,7 +638,7 @@
 					"@executable_path/Frameworks",
 					"@executable_path/../../Frameworks",
 				);
-				MARKETING_VERSION = 0.1.80;
+				MARKETING_VERSION = 0.1.81;
 				PRODUCT_BUNDLE_IDENTIFIER = "com.yap-dictate.ios.keyboard";
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SKIP_INSTALL = YES;
@@ -546,7 +652,7 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 1;
+				CURRENT_PROJECT_VERSION = 2;
 				DEVELOPMENT_TEAM = R9QFK9NM3Y;
 				GENERATE_INFOPLIST_FILE = YES;
 				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
@@ -555,7 +661,7 @@
 					"@executable_path/Frameworks",
 					"@loader_path/Frameworks",
 				);
-				MARKETING_VERSION = 0.1.80;
+				MARKETING_VERSION = 0.1.81;
 				PRODUCT_BUNDLE_IDENTIFIER = "com.yap-dictate.ios.tests";
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_VERSION = 5.0;
@@ -567,7 +673,7 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 1;
+				CURRENT_PROJECT_VERSION = 2;
 				DEVELOPMENT_TEAM = R9QFK9NM3Y;
 				GENERATE_INFOPLIST_FILE = YES;
 				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
@@ -576,9 +682,61 @@
 					"@executable_path/Frameworks",
 					"@loader_path/Frameworks",
 				);
-				MARKETING_VERSION = 0.1.80;
+				MARKETING_VERSION = 0.1.81;
 				PRODUCT_BUNDLE_IDENTIFIER = "com.yap-dictate.ios.tests";
 				PRODUCT_NAME = "$(TARGET_NAME)";
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
+		088BD93A2B4CEFA9F3B66CF6 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CODE_SIGN_ENTITLEMENTS = YapLiveActivity/YapLiveActivity.entitlements;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 2;
+				DEVELOPMENT_TEAM = R9QFK9NM3Y;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = YapLiveActivity/Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				MARKETING_VERSION = 0.1.81;
+				PRODUCT_BUNDLE_IDENTIFIER = "com.yap-dictate.ios.widgets";
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SKIP_INSTALL = YES;
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+		CFE5EE1E0BF0B0F716C1B748 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CODE_SIGN_ENTITLEMENTS = YapLiveActivity/YapLiveActivity.entitlements;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 2;
+				DEVELOPMENT_TEAM = R9QFK9NM3Y;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = YapLiveActivity/Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				MARKETING_VERSION = 0.1.81;
+				PRODUCT_BUNDLE_IDENTIFIER = "com.yap-dictate.ios.widgets";
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SKIP_INSTALL = YES;
+				SWIFT_EMIT_LOC_STRINGS = YES;
 				SWIFT_VERSION = 5.0;
 				TARGETED_DEVICE_FAMILY = "1,2";
 			};
@@ -623,6 +781,15 @@
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Release;
 		};
+		1CF002F46F6EE7D61B159C5C /* Build configuration list for PBXNativeTarget "YapLiveActivity" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				088BD93A2B4CEFA9F3B66CF6 /* Debug */,
+				CFE5EE1E0BF0B0F716C1B748 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
 /* End XCConfigurationList section */
 
 /* Begin XCLocalSwiftPackageReference section */
@@ -660,6 +827,11 @@
 			productName = YapCore;
 		};
 		68C0586865BCE7590A071224 /* YapCore */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 2185270D5F04079B87144F3C /* XCLocalSwiftPackageReference "YapCore" */;
+			productName = YapCore;
+		};
+		23AB6168FC8ED020AEAA0BDC /* YapCore */ = {
 			isa = XCSwiftPackageProductDependency;
 			package = 2185270D5F04079B87144F3C /* XCLocalSwiftPackageReference "YapCore" */;
 			productName = YapCore;

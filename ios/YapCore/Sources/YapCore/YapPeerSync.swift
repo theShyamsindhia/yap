@@ -13,6 +13,7 @@ import Security
 //   GET  /v1/ping   → YapSyncPing
 //   POST /v1/pair   YapSyncPairRequest → YapSyncPairResponse (token goes to the Keychain)
 //   POST /v1/sync   YapSyncPayload, `Authorization: Bearer <token>` → YapSyncResponse
+//   POST /v1/paste  YapMacPasteRequest, `Authorization: Bearer <token>` → YapMacPasteResponse
 //
 // All timestamps on the wire are seconds since 1970 as doubles. Merging is idempotent:
 // dictations and ambient turns are unioned by id; vocabulary and snippets are
@@ -273,6 +274,110 @@ public struct YapSyncResponse: Codable, Equatable, Sendable {
         ambientTurns = try c.decodeIfPresent([YapSyncAmbientTurn].self, forKey: .ambientTurns) ?? []
         serverTime = try c.decodeIfPresent(Double.self, forKey: .serverTime) ?? 0
         macName = try c.decodeIfPresent(String.self, forKey: .macName) ?? "Mac"
+    }
+}
+
+// MARK: - Paste Into the Mac
+
+/// Body of `POST /v1/paste`: one finished dictation for the Mac to paste into whatever
+/// field has focus there.
+public struct YapMacPasteRequest: Codable, Equatable, Sendable {
+    /// Uppercase UUID of the dictation, the same id it has in history and in `/v1/sync`.
+    public var id: String
+    public var text: String
+    public var rawText: String
+    /// `actionButton`, `keyboard` or `app`.
+    public var source: String
+    public var deviceName: String
+
+    public init(id: String, text: String, rawText: String, source: String, deviceName: String) {
+        self.id = id
+        self.text = text
+        self.rawText = rawText
+        self.source = source
+        self.deviceName = deviceName
+    }
+
+    public init(
+        id: UUID,
+        text: String,
+        rawText: String,
+        source: YapDictationSource = .actionButton,
+        deviceName: String
+    ) {
+        self.init(
+            id: YapSyncID.string(from: id),
+            text: text,
+            rawText: rawText,
+            source: source.syncValue,
+            deviceName: deviceName
+        )
+    }
+}
+
+/// `200 OK` body of `POST /v1/paste`.
+public struct YapMacPasteResponse: Codable, Equatable, Sendable {
+    public var pasted: Bool
+    /// Why nothing was pasted, for example `noFocusedInput`.
+    public var reason: String?
+    /// The app that received the text.
+    public var appName: String?
+    public var macName: String?
+
+    public init(pasted: Bool, reason: String? = nil, appName: String? = nil, macName: String? = nil) {
+        self.pasted = pasted
+        self.reason = reason
+        self.appName = appName
+        self.macName = macName
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        pasted = try c.decodeIfPresent(Bool.self, forKey: .pasted) ?? false
+        reason = try c.decodeIfPresent(String.self, forKey: .reason)
+        appName = try c.decodeIfPresent(String.self, forKey: .appName)
+        macName = try c.decodeIfPresent(String.self, forKey: .macName)
+    }
+}
+
+/// How an attempt to paste into the Mac ended. None of these is an error to show: the text
+/// is already on the iPhone's clipboard either way.
+public enum YapMacPasteOutcome: Equatable, Sendable {
+    case pasted(appName: String?, macName: String?)
+    /// The Mac answered but did not paste (nothing focused, endpoint missing, pairing revoked).
+    case notPasted(reason: String?)
+    /// No address answered in time. The usual case away from the Mac.
+    case unreachable
+
+    public var didPaste: Bool {
+        if case .pasted = self { return true }
+        return false
+    }
+}
+
+/// The confirmation shown after an Action Button dictation.
+public struct YapPasteFeedback: Equatable, Sendable {
+    public var title: String
+    public var subtitle: String?
+    public var didPasteOnMac: Bool
+
+    public static let clipboardTitle = "Copied to Clipboard"
+
+    public init(outcome: YapMacPasteOutcome?) {
+        if case let .pasted(appName, macName)? = outcome {
+            title = "Pasted into \(Self.name(appName)) on \(Self.name(macName))"
+            subtitle = "Also copied to clipboard"
+            didPasteOnMac = true
+        } else {
+            title = Self.clipboardTitle
+            subtitle = nil
+            didPasteOnMac = false
+        }
+    }
+
+    private static func name(_ value: String?) -> String {
+        let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return trimmed.isEmpty ? "Mac" : trimmed
     }
 }
 
@@ -983,6 +1088,26 @@ public enum YapPeerSyncError: Error, Equatable, LocalizedError, Sendable {
 /// Sends one request and returns one response. Replaceable in tests.
 public protocol YapSyncTransport: Sendable {
     func send(_ request: YapHTTPRequest, to endpoint: YapSyncEndpoint, timeout: TimeInterval) async throws -> YapHTTPResponse
+
+    /// As above, but gives up with `.unreachable` when no connection is up after
+    /// `connectTimeout`. `.timedOut` then always means the request was sent and went unanswered.
+    func send(
+        _ request: YapHTTPRequest,
+        to endpoint: YapSyncEndpoint,
+        timeout: TimeInterval,
+        connectTimeout: TimeInterval
+    ) async throws -> YapHTTPResponse
+}
+
+public extension YapSyncTransport {
+    func send(
+        _ request: YapHTTPRequest,
+        to endpoint: YapSyncEndpoint,
+        timeout: TimeInterval,
+        connectTimeout: TimeInterval
+    ) async throws -> YapHTTPResponse {
+        try await send(request, to: endpoint, timeout: timeout)
+    }
 }
 
 public final class YapPeerSyncClient: Sendable {
@@ -1059,6 +1184,87 @@ public final class YapPeerSyncClient: Sendable {
         return decoded
     }
 
+    /// Time allowed for the whole paste, across every address.
+    public static let pasteBudget: TimeInterval = 1.2
+
+    /// One `POST /v1/paste` to one address.
+    public func paste(
+        _ endpoint: YapSyncEndpoint,
+        token: String,
+        request: YapMacPasteRequest,
+        timeout: TimeInterval = YapPeerSyncClient.pasteBudget,
+        connectTimeout: TimeInterval? = nil
+    ) async throws -> YapMacPasteResponse {
+        let response = try await transport.send(
+            Self.pasteHTTPRequest(token: token, request: request),
+            to: endpoint,
+            timeout: timeout,
+            connectTimeout: connectTimeout ?? timeout
+        )
+        try Self.check(response)
+        guard let decoded = try? JSONDecoder().decode(YapMacPasteResponse.self, from: response.body) else {
+            throw YapPeerSyncError.badResponse
+        }
+        return decoded
+    }
+
+    public static func pasteHTTPRequest(token: String, request: YapMacPasteRequest) throws -> YapHTTPRequest {
+        YapHTTPRequest(
+            method: "POST",
+            path: "/v1/paste",
+            headers: ["Authorization": "Bearer \(token)"],
+            body: try JSONEncoder().encode(request)
+        )
+    }
+
+    /// Pastes into the Mac through the first address that answers, within `budget` seconds
+    /// in total. Addresses are tried one at a time: an address that cannot be connected to
+    /// gives way to the next, but once a request has been sent no other address is tried,
+    /// so the Mac never receives the same paste twice.
+    public func pasteToMac(
+        candidates: [YapSyncEndpoint],
+        token: String,
+        request: YapMacPasteRequest,
+        budget: TimeInterval = YapPeerSyncClient.pasteBudget,
+        now: @Sendable () -> Date = { Date() }
+    ) async -> YapMacPasteOutcome {
+        let deadline = now().addingTimeInterval(budget)
+        for (index, candidate) in candidates.enumerated() {
+            let remaining = deadline.timeIntervalSince(now())
+            guard remaining > 0.05 else { break }
+            let addressesLeft = candidates.count - index
+            do {
+                let response = try await paste(
+                    candidate,
+                    token: token,
+                    request: request,
+                    timeout: remaining,
+                    connectTimeout: remaining / Double(addressesLeft)
+                )
+                return response.pasted
+                    ? .pasted(appName: response.appName, macName: response.macName)
+                    : .notPasted(reason: response.reason)
+            } catch let error as YapPeerSyncError {
+                switch error {
+                case .unreachable, .invalidEndpoint:
+                    continue
+                case .timedOut:
+                    // Sent but unanswered: the Mac may still paste it, so do not send it again.
+                    return .unreachable
+                case .unauthorized:
+                    return .notPasted(reason: "unauthorized")
+                case .server(let status, let message):
+                    return .notPasted(reason: message ?? (status == 404 ? "unsupported" : "server"))
+                default:
+                    return .notPasted(reason: nil)
+                }
+            } catch {
+                return .unreachable
+            }
+        }
+        return .unreachable
+    }
+
     private static func check(_ response: YapHTTPResponse) throws {
         guard !(200..<300).contains(response.status) else { return }
         let message = errorMessage(in: response.body)
@@ -1107,11 +1313,25 @@ public final class YapNetworkTransport: YapSyncTransport {
         to endpoint: YapSyncEndpoint,
         timeout: TimeInterval
     ) async throws -> YapHTTPResponse {
+        try await send(request, to: endpoint, timeout: timeout, connectTimeout: timeout)
+    }
+
+    public func send(
+        _ request: YapHTTPRequest,
+        to endpoint: YapSyncEndpoint,
+        timeout: TimeInterval,
+        connectTimeout: TimeInterval
+    ) async throws -> YapHTTPResponse {
         guard let target = Self.nwEndpoint(for: endpoint) else {
             throw YapPeerSyncError.invalidEndpoint
         }
         let payload = request.serialized(hostHeader: endpoint.hostHeader)
-        let exchange = Exchange(target: target, payload: payload, timeout: timeout)
+        let exchange = Exchange(
+            target: target,
+            payload: payload,
+            timeout: timeout,
+            connectTimeout: min(timeout, connectTimeout)
+        )
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 exchange.start(continuation)
@@ -1126,16 +1346,20 @@ public final class YapNetworkTransport: YapSyncTransport {
         private let connection: NWConnection
         private let payload: Data
         private let timeout: TimeInterval
+        private let connectTimeout: TimeInterval
         private let queue = DispatchQueue(label: "com.yap-dictate.sync.exchange")
         private var buffer = Data()
         private var continuation: CheckedContinuation<YapHTTPResponse, Error>?
         private var finished = false
         private var lastWaitingReason: String?
+        /// The connection came up and the request was handed to it.
+        private var didSend = false
 
-        init(target: NWEndpoint, payload: Data, timeout: TimeInterval) {
+        init(target: NWEndpoint, payload: Data, timeout: TimeInterval, connectTimeout: TimeInterval) {
             self.connection = NWConnection(to: target, using: .tcp)
             self.payload = payload
             self.timeout = timeout
+            self.connectTimeout = connectTimeout
         }
 
         func start(_ continuation: CheckedContinuation<YapHTTPResponse, Error>) {
@@ -1155,14 +1379,25 @@ public final class YapNetworkTransport: YapSyncTransport {
             queue.asyncAfter(deadline: .now() + timeout) { [weak self] in
                 self?.timeOut()
             }
+            if connectTimeout < timeout {
+                queue.asyncAfter(deadline: .now() + connectTimeout) { [weak self] in
+                    self?.connectTimedOut()
+                }
+            }
         }
 
         private func timeOut() {
-            if let reason = lastWaitingReason {
+            if let reason = lastWaitingReason, !didSend {
                 complete(.failure(YapPeerSyncError.unreachable(reason)))
             } else {
                 complete(.failure(YapPeerSyncError.timedOut))
             }
+        }
+
+        /// Still not connected: nothing was sent, so the caller may safely try another address.
+        private func connectTimedOut() {
+            guard !didSend else { return }
+            complete(.failure(YapPeerSyncError.unreachable(lastWaitingReason ?? "No connection in time.")))
         }
 
         func finish(_ result: Result<YapHTTPResponse, Error>) {
@@ -1172,6 +1407,7 @@ public final class YapNetworkTransport: YapSyncTransport {
         private func handle(_ state: NWConnection.State) {
             switch state {
             case .ready:
+                didSend = true
                 connection.send(content: payload, completion: .contentProcessed { [weak self] error in
                     guard let self else { return }
                     if let error {

@@ -84,10 +84,12 @@ struct MacSyncView: View {
         }
 
         Section {
-            Button("Sync Now") {
+            Button {
                 Task {
                     await sync.syncNow(full: true)
                 }
+            } label: {
+                Label("Sync Now", systemImage: "arrow.triangle.2.circlepath")
             }
             .disabled(sync.activity == .syncing)
             .accessibilityIdentifier("mac_sync_now")
@@ -98,6 +100,18 @@ struct MacSyncView: View {
             ))
         } footer: {
             Text("Dictations, vocabulary, snippets and ambient turns sync after each dictation, after edits, and when you open Yap. Data goes straight to your Mac over your own network.")
+        }
+
+        Section {
+            Toggle("Auto-Paste to Mac", isOn: Binding(
+                get: { model.settings.autoPasteToMacEnabled },
+                set: { model.settings.autoPasteToMacEnabled = $0; model.saveSettings() }
+            ))
+            .accessibilityIdentifier("mac_sync_auto_paste")
+        } header: {
+            Text("Action Button")
+        } footer: {
+            Text("When you dictate with the Action Button, Yap pastes the text into whatever you're typing in on \(sync.state.macName ?? "your Mac"). It's always copied to this iPhone's clipboard too, and when your Mac isn't in reach that's all that happens.")
         }
 
         Section {
@@ -169,6 +183,8 @@ struct MacSyncView: View {
                                 .foregroundStyle(YapTheme.textPrimary)
                             Spacer()
                             Text("Pair")
+                                .fontWeight(.medium)
+                                .foregroundStyle(YapTheme.textPrimary)
                         }
                     }
                     .disabled(isChecking)
@@ -193,7 +209,7 @@ struct MacSyncView: View {
                 connectManually()
             } label: {
                 HStack {
-                    Text("Connect")
+                    Label("Connect", systemImage: "link")
                     if isChecking {
                         Spacer()
                         ProgressView()

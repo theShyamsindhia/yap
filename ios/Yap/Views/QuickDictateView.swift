@@ -1,9 +1,11 @@
 import SwiftUI
 import YapCore
 
-/// The Action Button sheet: listen, clean up, copy. Nothing else on screen.
+/// The Action Button sheet: listen, clean up, copy, and paste into the paired Mac when it
+/// is in reach. Nothing else on screen.
 struct QuickDictateView: View {
     @EnvironmentObject private var model: YapAppModel
+    @EnvironmentObject private var sync: YapSyncManager
 
     var body: some View {
         VStack(spacing: 0) {
@@ -17,6 +19,10 @@ struct QuickDictateView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color(uiColor: .systemBackground).ignoresSafeArea())
         .animation(.snappy(duration: 0.25), value: model.quickDictate)
+    }
+
+    private var listeningPrompt: String {
+        model.pastesToMac ? "Say what you want to paste on your Mac." : "Say what you want to copy."
     }
 
     @ViewBuilder
@@ -41,7 +47,7 @@ struct QuickDictateView: View {
                         .font(.subheadline.weight(.medium))
                         .foregroundStyle(.secondary)
                 }
-                Text(model.livePartialText.isEmpty ? "Say what you want to copy." : model.livePartialText)
+                Text(model.livePartialText.isEmpty ? listeningPrompt : model.livePartialText)
                     .font(.title3)
                     .foregroundStyle(model.livePartialText.isEmpty ? .secondary : .primary)
                     .multilineTextAlignment(.center)
@@ -61,17 +67,7 @@ struct QuickDictateView: View {
 
         case .copied(let text):
             VStack(spacing: 22) {
-                Label {
-                    Text("Copied to Clipboard")
-                } icon: {
-                    Image(systemName: "checkmark.circle.fill")
-                        .foregroundStyle(YapTheme.success)
-                }
-                .font(.headline)
-                    .padding(.horizontal, 18)
-                    .padding(.vertical, 11)
-                    .background(Color(uiColor: .secondarySystemBackground), in: Capsule())
-                    .accessibilityIdentifier("quick_dictate_copied_pill")
+                deliveryStatus
 
                 ScrollView {
                     Text(text)
@@ -103,21 +99,67 @@ struct QuickDictateView: View {
         }
     }
 
+    /// Where the text went. Reaching the Mac is a bonus: when it can't be reached this is
+    /// the same quiet "Copied to Clipboard" as without a Mac, never an error.
+    private var deliveryStatus: some View {
+        let feedback: YapPasteFeedback
+        let isSending: Bool
+        switch model.quickDelivery {
+        case .sendingToMac:
+            feedback = YapPasteFeedback(outcome: nil)
+            isSending = true
+        case .done(let done):
+            feedback = done
+            isSending = false
+        }
+
+        return VStack(spacing: 8) {
+            HStack(spacing: 8) {
+                Image(systemName: feedback.didPasteOnMac ? "macbook.and.iphone" : "checkmark.circle.fill")
+                    .foregroundStyle(feedback.didPasteOnMac ? YapTheme.textPrimary : YapTheme.success)
+                Text(feedback.title)
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .font(.headline)
+            .padding(.horizontal, 18)
+            .padding(.vertical, 11)
+            .background(Color(uiColor: .secondarySystemBackground), in: Capsule())
+            .accessibilityElement(children: .combine)
+            .accessibilityIdentifier("quick_dictate_copied_pill")
+
+            Group {
+                if isSending {
+                    HStack(spacing: 6) {
+                        ProgressView()
+                            .controlSize(.mini)
+                        Text("Sending to \(sync.state.macName ?? "your Mac")…")
+                    }
+                } else if let subtitle = feedback.subtitle {
+                    Text(subtitle)
+                } else {
+                    // Keeps the layout still when the Mac's answer arrives.
+                    Text(" ")
+                }
+            }
+            .font(.footnote)
+            .foregroundStyle(.secondary)
+            .frame(height: 18)
+            .accessibilityIdentifier("quick_dictate_delivery_detail")
+        }
+        .padding(.horizontal, 24)
+        .animation(.snappy(duration: 0.2), value: model.quickDelivery)
+    }
+
     @ViewBuilder
     private var actions: some View {
         switch model.quickDictate {
         case .listening, .none:
             VStack(spacing: 12) {
-                Button {
+                Button("Done") {
                     model.finishQuickDictate()
-                } label: {
-                    Text("Done")
-                        .font(.headline)
-                        .frame(maxWidth: .infinity)
-                        .frame(height: 30)
                 }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.large)
+                .buttonStyle(YapPrimaryButtonStyle())
                 .accessibilityIdentifier("quick_dictate_done")
 
                 Button("Cancel") {
@@ -142,21 +184,15 @@ struct QuickDictateView: View {
                         YapHaptics.success()
                     } label: {
                         Label("Copy Again", systemImage: "doc.on.doc")
-                            .frame(maxWidth: .infinity)
-                            .frame(height: 30)
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.large)
+                    .buttonStyle(YapSecondaryButtonStyle())
 
                     Button {
                         model.beginQuickDictate()
                     } label: {
                         Label("Dictate Again", systemImage: "mic")
-                            .frame(maxWidth: .infinity)
-                            .frame(height: 30)
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.large)
+                    .buttonStyle(YapSecondaryButtonStyle())
                     .accessibilityIdentifier("quick_dictate_again")
                 }
                 doneButton
@@ -168,27 +204,18 @@ struct QuickDictateView: View {
                     model.beginQuickDictate()
                 } label: {
                     Label("Try Again", systemImage: "mic")
-                        .frame(maxWidth: .infinity)
-                        .frame(height: 30)
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.large)
+                .buttonStyle(YapSecondaryButtonStyle())
                 doneButton
             }
         }
     }
 
     private var doneButton: some View {
-        Button {
+        Button("Done") {
             model.dismissQuickDictate()
-        } label: {
-            Text("Done")
-                .font(.headline)
-                .frame(maxWidth: .infinity)
-                .frame(height: 30)
         }
-        .buttonStyle(.borderedProminent)
-        .controlSize(.large)
+        .buttonStyle(YapPrimaryButtonStyle())
         .accessibilityIdentifier("quick_dictate_close")
     }
 }

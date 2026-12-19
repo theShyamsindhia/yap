@@ -178,6 +178,45 @@ final class YapSyncManager: ObservableObject {
         activity = .idle
     }
 
+    // MARK: - Paste Into the Mac
+
+    /// Sends one finished dictation to the paired Mac to be pasted into whatever field has
+    /// focus there (`POST /v1/paste`). Takes at most 1.2 seconds across the Mac's known
+    /// addresses: the one that last worked, the Bonjour service or host it paired with,
+    /// the address the Mac reported, and the Tailscale host from Settings.
+    ///
+    /// Never throws and never records a sync error: away from the Mac this simply returns
+    /// `.unreachable` and the text stays on the clipboard.
+    func pasteToMac(
+        id: UUID,
+        text: String,
+        rawText: String,
+        source: YapDictationSource = .actionButton
+    ) async -> YapMacPasteOutcome {
+        guard state.isPaired, let token = tokens.loadToken() else { return .unreachable }
+        let candidates = state.endpointCandidates(extra: YapSyncEndpoint.parse(extraHost()))
+        guard !candidates.isEmpty else { return .unreachable }
+
+        let outcome = await client.pasteToMac(
+            candidates: candidates,
+            token: token,
+            request: YapMacPasteRequest(
+                id: id,
+                text: text,
+                rawText: rawText,
+                source: source,
+                deviceName: deviceName
+            )
+        )
+        if case .pasted(_, let macName) = outcome, let macName, !macName.isEmpty, macName != state.macName {
+            var next = store.loadSyncState()
+            next.macName = macName
+            store.saveSyncState(next)
+            state = next
+        }
+        return outcome
+    }
+
     // MARK: - Sync
 
     /// Coalesces bursts of changes into one sync a moment later.

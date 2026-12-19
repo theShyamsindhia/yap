@@ -81,8 +81,10 @@ struct DictateTabView: View {
             }
             .padding(.vertical, 2)
 
-            Button("Turn Off") {
+            Button {
                 model.stopVoiceBridge()
+            } label: {
+                Label("Turn Off", systemImage: "power")
             }
             .accessibilityIdentifier("home_bridge_stop")
         }
@@ -100,20 +102,12 @@ struct DictateTabView: View {
 
     private var dictateSection: some View {
         Section {
-            VStack(spacing: 14) {
+            VStack(spacing: 10) {
                 Button {
                     YapHaptics.medium()
                     model.toggleDictation(source: .app)
                 } label: {
-                    ZStack {
-                        Circle()
-                            .fill(isAppDictation ? YapTheme.recording : YapTheme.accent)
-                            .frame(width: 88, height: 88)
-                        Image(systemName: isAppDictation ? "stop.fill" : "mic.fill")
-                            .font(.system(size: 32, weight: .semibold))
-                            .foregroundStyle(.white)
-                            .contentTransition(.symbolEffect(.replace))
-                    }
+                    YapDictateOrb(isListening: isAppDictation)
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(isAppDictation ? "Stop Dictation" : "Dictate")
@@ -123,14 +117,22 @@ struct DictateTabView: View {
                     level: model.audioLevel,
                     isActive: isAppDictation,
                     barCount: 17,
-                    tint: YapTheme.textSecondary,
+                    tint: YapTheme.textPrimary,
                     maxBarHeight: 22
                 )
                 .opacity(isAppDictation ? 1 : 0)
 
                 VStack(spacing: 3) {
-                    Text(isAppDictation ? "Listening" : "Tap to Dictate")
-                        .font(.headline)
+                    HStack(spacing: 7) {
+                        if isAppDictation {
+                            Circle()
+                                .fill(YapTheme.recording)
+                                .frame(width: 8, height: 8)
+                                .transition(.scale.combined(with: .opacity))
+                        }
+                        Text(isAppDictation ? "Listening" : "Tap to Dictate")
+                            .font(.headline)
+                    }
                     Text(engineCaption)
                         .font(.footnote)
                         .foregroundStyle(.secondary)
@@ -138,7 +140,12 @@ struct DictateTabView: View {
                 }
             }
             .frame(maxWidth: .infinity)
-            .padding(.vertical, 14)
+            .padding(.top, 10)
+            .padding(.bottom, 6)
+            .animation(.snappy(duration: 0.2), value: isAppDictation)
+            // The control sits straight on the page, like the record area in Voice Memos.
+            .listRowBackground(Color.clear)
+            .listRowInsets(EdgeInsets())
         }
     }
 
@@ -232,8 +239,10 @@ struct DictateTabView: View {
                 Text("Nothing was said in the last \(model.selectedCatchUpWindow.displayTitle).")
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
-                Button("Load Sample Conversation") {
+                Button {
                     model.seedSampleConversation()
+                } label: {
+                    Label("Load Sample Conversation", systemImage: "text.bubble")
                 }
             } else {
                 VStack(alignment: .leading, spacing: 8) {
@@ -312,7 +321,7 @@ struct DictateTabView: View {
                         } label: {
                             Label("Copy", systemImage: "doc.on.doc")
                         }
-                        .tint(.blue)
+                        .tint(Color(uiColor: .systemGray))
                     }
                     .contextMenu {
                         Button {
@@ -342,6 +351,48 @@ struct DictateTabView: View {
             if toast == message {
                 toast = nil
             }
+        }
+    }
+}
+
+/// The main dictate control: a clear Liquid Glass disc with a plain microphone. While
+/// listening the glyph becomes the red stop square iOS uses for recording; the disc itself
+/// never takes on a color.
+struct YapDictateOrb: View {
+    let isListening: Bool
+    var diameter: CGFloat = 92
+
+    var body: some View {
+        ZStack {
+            surface
+            if isListening {
+                RoundedRectangle(cornerRadius: diameter * 0.075, style: .continuous)
+                    .fill(YapTheme.recording)
+                    .frame(width: diameter * 0.3, height: diameter * 0.3)
+                    .transition(.scale(scale: 0.6).combined(with: .opacity))
+            } else {
+                Image(systemName: "mic.fill")
+                    .font(.system(size: diameter * 0.36, weight: .medium))
+                    .foregroundStyle(YapTheme.textPrimary)
+                    .transition(.scale(scale: 0.6).combined(with: .opacity))
+            }
+        }
+        .frame(width: diameter, height: diameter)
+        .contentShape(Circle())
+        .animation(.snappy(duration: 0.2), value: isListening)
+    }
+
+    @ViewBuilder
+    private var surface: some View {
+        if #available(iOS 26.0, *) {
+            Circle()
+                .fill(Color(uiColor: .tertiarySystemFill))
+                .glassEffect(.regular.interactive(), in: .circle)
+        } else {
+            Circle()
+                .fill(.ultraThinMaterial)
+                .overlay(Circle().strokeBorder(YapTheme.border.opacity(0.5), lineWidth: 0.5))
+                .shadow(color: .black.opacity(0.08), radius: 10, y: 4)
         }
     }
 }

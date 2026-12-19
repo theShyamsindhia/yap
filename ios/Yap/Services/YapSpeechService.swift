@@ -15,14 +15,14 @@ enum ParakeetModelStatus: Equatable {
     var label: String {
         switch self {
         case .notDownloaded:
-            return "Ready to download (~600 MB)"
+            return "Not downloaded"
         case .downloading(let progress, let message):
             let pct = Int(max(0, min(100, progress * 100)))
             return "\(message) (\(pct)%)"
         case .ready:
-            return "Cached on-device (ANE)"
+            return "On this iPhone"
         case .failed(let reason):
-            return "Fallback active · \(reason)"
+            return reason
         }
     }
 
@@ -62,6 +62,11 @@ actor ParakeetLocalEngine {
         let asr = AsrManager(config: .default)
         try await asr.loadModels(models)
         self.manager = asr
+    }
+
+    /// Lets go of the loaded models, so their files can be deleted.
+    func unload() {
+        manager = nil
     }
 
     func transcribe(samples: [Float]) async throws -> String {
@@ -354,18 +359,38 @@ final class YapSpeechService: NSObject, ObservableObject {
         parakeetStatus = cached ? .ready : .notDownloaded
     }
 
-    func warmUpParakeet() async {
-        parakeetStatus = .downloading(progress: 0.05, message: "Preparing Parakeet")
+    /// Downloads Parakeet if needed and loads it. Returns `false` when it failed or the
+    /// surrounding task was cancelled; a cancelled download can be resumed later.
+    @discardableResult
+    func warmUpParakeet(onProgress: (@MainActor (Double, String) -> Void)? = nil) async -> Bool {
+        parakeetStatus = .downloading(progress: 0.02, message: "Preparing Parakeet")
         do {
             try await parakeetEngine.prepare { [weak self] progress, message in
                 Task { @MainActor [weak self] in
-                    self?.parakeetStatus = .downloading(progress: progress, message: message)
+                    // Ignore a callback that arrives after the download finished or was cancelled.
+                    guard let self, case .downloading = self.parakeetStatus else { return }
+                    self.parakeetStatus = .downloading(progress: progress, message: message)
+                    onProgress?(progress, message)
                 }
             }
+            try Task.checkCancellation()
             parakeetStatus = .ready
+            return true
         } catch {
-            parakeetStatus = .failed("On-device fallback ready")
+            if Task.isCancelled || error is CancellationError {
+                await parakeetEngine.unload()
+                await refreshParakeetStatus()
+            } else {
+                parakeetStatus = .failed("Couldn't download Parakeet")
+            }
+            return false
         }
+    }
+
+    /// Unloads Parakeet before its cached weights are deleted.
+    func releaseParakeet() async {
+        await parakeetEngine.unload()
+        parakeetStatus = .notDownloaded
     }
 
     // MARK: - Permissions

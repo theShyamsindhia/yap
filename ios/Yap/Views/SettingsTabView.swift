@@ -10,7 +10,7 @@ struct SettingsTabView: View {
             Form {
                 connectionsSection
                 voiceBridgeSection
-                speechSection
+                ModelStorageSection(storage: model.modelStorage)
                 formattingSection
                 catchUpSection
                 personalSection
@@ -43,7 +43,7 @@ struct SettingsTabView: View {
                 ActionButtonSetupView()
             } label: {
                 LabeledContent {
-                    Text("Dictate & Copy")
+                    Text(model.pastesToMac ? "Dictate & Paste" : "Dictate & Copy")
                 } label: {
                     YapRowLabel("Action Button", systemImage: "button.horizontal.top.press")
                 }
@@ -100,12 +100,17 @@ struct SettingsTabView: View {
             .accessibilityIdentifier("settings_auto_copy")
 
             if model.bridgeWarmUntil != nil {
-                Button("Turn Off Voice Bridge", role: .destructive) {
+                Button(role: .destructive) {
                     model.stopVoiceBridge()
+                } label: {
+                    Label("Turn Off Voice Bridge", systemImage: "power")
                 }
+                .accessibilityIdentifier("settings_bridge_stop")
             } else {
-                Button("Turn On Voice Bridge") {
+                Button {
                     model.startVoiceBridge()
+                } label: {
+                    Label("Turn On Voice Bridge", systemImage: "power")
                 }
                 .accessibilityIdentifier("settings_bridge_start")
             }
@@ -120,55 +125,6 @@ struct SettingsTabView: View {
         guard let until = model.bridgeWarmUntil else { return "Off" }
         guard model.isVoiceBridgeWarm else { return "Paused" }
         return "On until \(until.formatted(date: .omitted, time: .shortened))"
-    }
-
-    // MARK: - Speech
-
-    private var speechSection: some View {
-        Section {
-            Picker("Engine", selection: Binding(
-                get: { model.settings.speechEngine },
-                set: { model.settings.speechEngine = $0; model.saveSettings() }
-            )) {
-                Text("Parakeet").tag(YapSpeechEngine.parakeetLocal)
-                Text("Apple Speech").tag(YapSpeechEngine.appleOnDevice)
-            }
-
-            HStack {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Parakeet Model")
-                    Text(model.speechService.parakeetStatus.label)
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                }
-                Spacer()
-                parakeetAccessory
-            }
-        } header: {
-            Text("Speech")
-        } footer: {
-            Text("Both engines run on this iPhone. Until Parakeet is downloaded, Yap uses Apple's on-device recognizer.")
-        }
-    }
-
-    @ViewBuilder
-    private var parakeetAccessory: some View {
-        switch model.speechService.parakeetStatus {
-        case .ready:
-            Image(systemName: "checkmark.circle.fill")
-                .foregroundStyle(YapTheme.success)
-                .accessibilityLabel("Downloaded")
-        case .downloading:
-            ProgressView()
-        case .notDownloaded, .failed:
-            Button("Download") {
-                Task {
-                    await model.speechService.warmUpParakeet()
-                }
-            }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
-        }
     }
 
     // MARK: - Formatting

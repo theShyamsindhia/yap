@@ -46,11 +46,12 @@ final class YapIntentRouter {
 }
 
 /// "Dictate & Copy with Yap": assign it to the Action Button, press, talk, and the cleaned-up
-/// text is on the clipboard and in Yap's history. Pressing again while listening finishes early.
+/// text is on the clipboard and in Yap's history, and pasted into the focused field on the
+/// paired Mac when Auto-Paste to Mac is on. Pressing again while listening finishes early.
 struct YapQuickDictateIntent: AppIntent {
     static let title: LocalizedStringResource = "Dictate & Copy with Yap"
     static let description = IntentDescription(
-        "Listens on-device, cleans up what you said, copies it to the clipboard and saves it to Yap's history.",
+        "Listens on-device, cleans up what you said, copies it to the clipboard, saves it to Yap's history, and pastes it on your paired Mac when it's in reach.",
         categoryName: "Dictation"
     )
     /// Recording has to start in the foreground, so Yap opens straight into its listening sheet.

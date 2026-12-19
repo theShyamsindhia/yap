@@ -56,6 +56,17 @@ struct PhoneSyncSettingsSection: View {
                 }
             }
 
+            if enabled, snapshot.pairing == nil, snapshot.isRunning, let port = snapshot.port,
+               snapshot.addresses.preferred != nil
+            {
+                LabeledContent {
+                    PhoneSyncAddressList(addresses: snapshot.addresses, port: port, alignment: .trailing)
+                } label: {
+                    Text("This Mac’s address")
+                    Text(Self.addressCaption(snapshot.addresses))
+                }
+            }
+
             if snapshot.devices.isEmpty {
                 LabeledContent("Paired iPhones") {
                     Text("None yet").foregroundStyle(.secondary)
@@ -113,6 +124,20 @@ struct PhoneSyncSettingsSection: View {
             parts.append("Recent conversation turns stay on this Mac while the Ambient Vault is on.")
         }
         return parts.joined(separator: " ")
+    }
+
+    /// What the addresses are for, under "This Mac’s address".
+    static func addressCaption(_ addresses: PhoneSyncNetwork.Addresses) -> String {
+        addresses.tailscale == nil
+            ? "Turn on Tailscale on this Mac to sync away from this Wi-Fi."
+            : "Your iPhone saves the Tailscale address to reach this Mac away from this Wi-Fi."
+    }
+
+    /// The line under the addresses while a pairing code is showing.
+    static func pairingHint(_ addresses: PhoneSyncNetwork.Addresses) -> String {
+        addresses.tailscale == nil
+            ? "Your iPhone finds this Mac by itself on the same Wi-Fi."
+            : "Your iPhone finds this Mac by itself on the same Wi-Fi, and saves the Tailscale address for when you’re away."
     }
 
     static func lastSynced(_ device: PhoneSyncDevice, now: Date) -> String {
@@ -174,13 +199,8 @@ private struct PhoneSyncPairingCard: View {
 
             VStack(alignment: .leading, spacing: 6) {
                 if let port = snapshot.port {
-                    if let lan = snapshot.addresses.lan.first {
-                        PhoneSyncAddressChip(label: "Wi-Fi", symbol: "wifi", address: "\(lan):\(port)")
-                    }
-                    if let tailscale = snapshot.addresses.tailscale {
-                        PhoneSyncAddressChip(label: "Tailscale", symbol: "network", address: "\(tailscale):\(port)")
-                    }
-                    if snapshot.addresses.lan.isEmpty && snapshot.addresses.tailscale == nil {
+                    PhoneSyncAddressList(addresses: snapshot.addresses, port: port, alignment: .leading)
+                    if snapshot.addresses.preferred == nil {
                         Text("This Mac isn’t on a network yet.")
                             .font(.system(size: 11))
                             .foregroundStyle(.secondary)
@@ -190,7 +210,7 @@ private struct PhoneSyncPairingCard: View {
                         .font(.system(size: 11))
                         .foregroundStyle(.secondary)
                 }
-                Text("Your iPhone finds this Mac by itself on the same Wi-Fi. Away from home, type the Tailscale address.")
+                Text(PhoneSyncSettingsSection.pairingHint(snapshot.addresses))
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -205,6 +225,24 @@ private struct PhoneSyncPairingCard: View {
     static func countdown(_ seconds: Int) -> String {
         guard seconds > 0 else { return "Expired" }
         return String(format: "Expires in %d:%02d", seconds / 60, seconds % 60)
+    }
+}
+
+/// Where an iPhone reaches this Mac: on this Wi-Fi, and over Tailscale when that is connected.
+private struct PhoneSyncAddressList: View {
+    let addresses: PhoneSyncNetwork.Addresses
+    let port: UInt16
+    let alignment: HorizontalAlignment
+
+    var body: some View {
+        VStack(alignment: alignment, spacing: 6) {
+            if let lan = addresses.lan.first {
+                PhoneSyncAddressChip(label: "Wi-Fi", symbol: "wifi", address: "\(lan):\(port)")
+            }
+            if let tailscale = addresses.tailscale {
+                PhoneSyncAddressChip(label: "Tailscale", symbol: "network", address: "\(tailscale):\(port)")
+            }
+        }
     }
 }
 

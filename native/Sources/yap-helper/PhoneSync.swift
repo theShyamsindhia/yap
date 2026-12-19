@@ -21,6 +21,12 @@ enum PhoneSyncProtocol {
     static let pasteSettleAttempts = 4
     /// Pastes remembered by identifier, so a request sent twice is typed once.
     static let rememberedPastes = 64
+    /// The most diagnostic lines one request may add to `iphone.log`, and the most bytes.
+    static let maxLogLines = 500
+    static let maxLogBatchBytes = 128 * 1024
+    static let maxLogLineLength = 1024
+    /// `iphone.log` moves to `iphone.log.1` rather than grow past this.
+    static let maxLogFileBytes: UInt64 = 5 * 1024 * 1024
 }
 
 struct YapSyncDictation: Codable, Equatable, Sendable {
@@ -120,9 +126,11 @@ struct YapSyncPayload: Codable, Equatable, Sendable {
     var vocabulary: [YapSyncVocabularyEntry] = []
     var snippets: [YapSyncSnippet] = []
     var ambientTurns: [YapSyncAmbientTurn] = []
+    /// The iPhone's own diagnostic lines, for `iphone.log`. Never anything that was said.
+    var diagnosticLogs: [String]?
 
     enum CodingKeys: String, CodingKey {
-        case deviceId, deviceName, since, dictations, vocabulary, snippets, ambientTurns
+        case deviceId, deviceName, since, dictations, vocabulary, snippets, ambientTurns, diagnosticLogs
     }
 
     init() {}
@@ -137,19 +145,24 @@ struct YapSyncPayload: Codable, Equatable, Sendable {
         vocabulary = Self.lossy(c, .vocabulary)
         snippets = Self.lossy(c, .snippets)
         ambientTurns = Self.lossy(c, .ambientTurns)
-    }
-
-    private struct Lossy<Element: Decodable>: Decodable {
-        let element: Element?
-        init(from decoder: Decoder) throws {
-            element = try? Element(from: decoder)
+        if c.contains(.diagnosticLogs) {
+            let lines: [String] = Self.lossy(c, .diagnosticLogs)
+            diagnosticLogs = lines
         }
     }
 
     private static func lossy<Element: Decodable>(
         _ container: KeyedDecodingContainer<CodingKeys>, _ key: CodingKeys
     ) -> [Element] {
-        ((try? container.decodeIfPresent([Lossy<Element>].self, forKey: key)) ?? []).compactMap(\.element)
+        ((try? container.decodeIfPresent([PhoneSyncLossy<Element>].self, forKey: key)) ?? []).compactMap(\.element)
+    }
+}
+
+/// One entry of a list that decodes to nil instead of failing the list it is in.
+private struct PhoneSyncLossy<Element: Decodable>: Decodable {
+    let element: Element?
+    init(from decoder: Decoder) throws {
+        element = try? Element(from: decoder)
     }
 }
 
@@ -160,6 +173,8 @@ struct YapSyncResponse: Codable, Equatable, Sendable {
     var ambientTurns: [YapSyncAmbientTurn]
     var serverTime: Double
     var macName: String
+    /// This Mac's Tailscale address without a port, left out when Tailscale is not connected.
+    var tailscaleHost: String?
 }
 
 struct YapSyncPing: Codable, Equatable, Sendable {
@@ -180,6 +195,34 @@ struct YapSyncPairResponse: Codable, Equatable, Sendable {
     var macName: String
     var host: String
     var port: Int
+    /// This Mac's Tailscale address without a port, left out when Tailscale is not connected.
+    var tailscaleHost: String?
+}
+
+/// `POST /v1/logs` body: diagnostic lines from a paired iPhone, for `iphone.log`.
+struct PhoneSyncLogsRequest: Codable, Equatable, Sendable {
+    var deviceId: String
+    var deviceName: String
+    var lines: [String]
+
+    init(deviceId: String = "", deviceName: String = "", lines: [String]) {
+        self.deviceId = deviceId
+        self.deviceName = deviceName
+        self.lines = lines
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        deviceId = (try? c.decodeIfPresent(String.self, forKey: .deviceId)) ?? ""
+        deviceName = (try? c.decodeIfPresent(String.self, forKey: .deviceName)) ?? ""
+        // `lines` has to be a list. An entry in it that is not text is dropped on its own.
+        lines = try c.decode([PhoneSyncLossy<String>].self, forKey: .lines).compactMap(\.element)
+    }
+}
+
+/// `POST /v1/logs` reply: how many lines went into `iphone.log`.
+struct PhoneSyncLogsResponse: Codable, Equatable, Sendable {
+    var written: Int
 }
 
 struct YapSyncError: Codable, Equatable, Sendable {
@@ -378,6 +421,140 @@ enum PhoneSyncFiles {
             return false
         }
         return true
+    }
+}
+
+// MARK: - iPhone diagnostic log
+
+/// `iphone.log`: diagnostic lines from paired iPhones, next to `yap.log`. Opened for each write
+/// and closed again, so between syncs it holds nothing open and does no work.
+final class PhoneSyncDiagnosticLog: @unchecked Sendable {
+    let url: URL
+    private let maxBytes: UInt64
+    private let lock = NSLock()
+
+    init(url: URL = Paths.phoneLog, maxBytes: UInt64 = PhoneSyncProtocol.maxLogFileBytes) {
+        self.url = url
+        self.maxBytes = maxBytes
+    }
+
+    /// Where the previous `iphone.log` goes when the file is full.
+    var rotatedURL: URL {
+        url.deletingLastPathComponent().appendingPathComponent(url.lastPathComponent + ".1")
+    }
+
+    /// Appends what is fit to keep of `lines` and returns how many lines that was.
+    @discardableResult
+    func append(_ lines: [String], deviceName: String, now: Date) -> Int {
+        let batch = Self.render(lines, deviceName: deviceName, now: now)
+        guard batch.count > 0 else { return 0 }
+        lock.lock()
+        defer { lock.unlock() }
+        return write(batch.data) ? batch.count : 0
+    }
+
+    private func write(_ data: Data) -> Bool {
+        let fm = FileManager.default
+        try? fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        // Rotate before the write that would take the file past its limit.
+        if let size = (try? fm.attributesOfItem(atPath: url.path))?[.size] as? NSNumber,
+           size.uint64Value > 0, size.uint64Value + UInt64(data.count) > maxBytes
+        {
+            guard rename(url.path, rotatedURL.path) == 0 else { return false }
+        }
+        // Never through a symlink, and private from the moment the file exists.
+        let descriptor = open(url.path, O_WRONLY | O_APPEND | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard descriptor >= 0 else { return false }
+        let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+        defer { try? handle.close() }
+        var info = stat()
+        guard fstat(descriptor, &info) == 0, info.st_mode & S_IFMT == S_IFREG, fchmod(descriptor, 0o600) == 0 else {
+            return false
+        }
+        do {
+            try handle.write(contentsOf: data)
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    // MARK: Lines
+
+    /// The file's bytes for a batch: at most 500 lines and 128 KB, each ending in a newline.
+    static func render(_ lines: [String], deviceName: String, now: Date) -> (data: Data, count: Int) {
+        let stamp = PhoneSyncDictations.timestamp(now)
+        let tag = deviceTag(deviceName)
+        var data = Data()
+        var count = 0
+        for raw in lines.prefix(PhoneSyncProtocol.maxLogLines) {
+            guard let line = sanitized(raw) else { continue }
+            let entry = Data((prefixed(line, timestamp: stamp, tag: tag) + "\n").utf8)
+            guard data.count + entry.count <= PhoneSyncProtocol.maxLogBatchBytes else { break }
+            data.append(entry)
+            count += 1
+        }
+        return (data, count)
+    }
+
+    /// One line of the iPhone's, made safe to keep: a line break inside it becomes a space, no
+    /// control characters apart from tab (an escape sequence must never reach a terminal that
+    /// shows the file), no blank edges, at most 1,024 characters. Nil when nothing is left.
+    static func sanitized(_ raw: String) -> String? {
+        var scalars = String.UnicodeScalarView()
+        var pendingBreak = false
+        // Reading stops here, so a character built from thousands of marks cannot make a line huge.
+        for scalar in raw.unicodeScalars.prefix(PhoneSyncProtocol.maxLogLineLength * 8) {
+            switch scalar {
+            case "\n", "\r", "\u{0B}", "\u{0C}", "\u{85}", "\u{2028}", "\u{2029}":
+                pendingBreak = true
+            case "\t":
+                scalars.append(scalar)
+            default:
+                guard scalar.properties.generalCategory != .control else { continue }
+                if pendingBreak {
+                    scalars.append(" ")
+                    pendingBreak = false
+                }
+                scalars.append(scalar)
+            }
+        }
+        let line = String(String(scalars).trimmingCharacters(in: .whitespaces).prefix(PhoneSyncProtocol.maxLogLineLength))
+            .trimmingCharacters(in: .whitespaces)
+        return line.isEmpty ? nil : line
+    }
+
+    /// The name between the brackets: one line, no brackets of its own, "iPhone" when unnamed.
+    static func deviceTag(_ deviceName: String) -> String {
+        let name = PhoneSyncText.clean(deviceName, limit: PhoneSyncLimits.deviceName)
+            .replacingOccurrences(of: "[", with: "(").replacingOccurrences(of: "]", with: ")")
+        return name.isEmpty ? "iPhone" : name
+    }
+
+    private static let leadingTimestamp: NSRegularExpression? = {
+        let stamp = #"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:[.,]\d{1,9})?(?:Z|[+-]\d{2}:?\d{2})?"#
+        return try? NSRegularExpression(pattern: "^(?:\\[(\(stamp))\\]|(\(stamp))(?![0-9A-Za-z]))[ \\t]*")
+    }()
+
+    /// `[<timestamp>][<device>] <line>`. A line that already opens with its own timestamp, in
+    /// brackets or not, keeps that one, so the time is the iPhone's and is never there twice.
+    static func prefixed(_ line: String, timestamp: String, tag: String) -> String {
+        var stamp = timestamp
+        var rest = Substring(line)
+        let whole = NSRange(line.startIndex..., in: line)
+        if let match = leadingTimestamp?.firstMatch(in: line, range: whole), let end = Range(match.range, in: line) {
+            let group = match.range(at: 1).location != NSNotFound ? match.range(at: 1) : match.range(at: 2)
+            if let found = Range(group, in: line) {
+                stamp = String(line[found])
+                rest = line[end.upperBound...]
+            }
+        }
+        // An iPhone that names itself the same way is not named twice.
+        let own = "[\(tag)]"
+        if rest.hasPrefix(own) {
+            rest = rest.dropFirst(own.count).drop { $0 == " " || $0 == "\t" }
+        }
+        return rest.isEmpty ? "[\(stamp)]\(own)" : "[\(stamp)]\(own) \(rest)"
     }
 }
 
@@ -1150,13 +1327,15 @@ struct PhoneSyncHTTPAccumulator {
 
 // MARK: - Engine
 
-/// What reached the server: the address the iPhone dialed (so pairing can hand it back).
+/// What reached the server: the address the iPhone dialed (so pairing can hand it back), and
+/// this Mac's Tailscale address when it has one (pairing and syncing both report it).
 struct PhoneSyncConnectionInfo: Equatable, Sendable {
     var localHost: String?
     var port: UInt16
+    var tailscaleHost: String?
 }
 
-/// Answers the four endpoints. Knows nothing about sockets, so tests can drive it directly.
+/// Answers the five endpoints. Knows nothing about sockets, so tests can drive it directly.
 final class PhoneSyncEngine: @unchecked Sendable {
     struct Host {
         var readConfig: @MainActor () -> Config
@@ -1185,6 +1364,7 @@ final class PhoneSyncEngine: @unchecked Sendable {
 
     private let host: Host
     private let stateURL: URL
+    private let diagnosticLog: PhoneSyncDiagnosticLog
     /// Main thread only.
     private var state: PhoneSyncState?
     /// Pastes already typed, oldest first, with the app each went into. Main thread only.
@@ -1195,11 +1375,13 @@ final class PhoneSyncEngine: @unchecked Sendable {
         host: Host,
         devices: PhoneSyncDeviceStore = PhoneSyncDeviceStore(),
         stateURL: URL = Paths.support.appendingPathComponent("phone-sync-state.json"),
-        pairing: PhoneSyncPairing? = nil
+        pairing: PhoneSyncPairing? = nil,
+        diagnosticLog: PhoneSyncDiagnosticLog = PhoneSyncDiagnosticLog()
     ) {
         self.host = host
         self.devices = devices
         self.stateURL = stateURL
+        self.diagnosticLog = diagnosticLog
         self.pairing = pairing ?? PhoneSyncPairing(now: host.now)
     }
 
@@ -1224,7 +1406,17 @@ final class PhoneSyncEngine: @unchecked Sendable {
             guard let payload = try? JSONDecoder().decode(YapSyncPayload.self, from: request.body) else {
                 return .error(400, "Invalid JSON body")
             }
-            return .json(200, await sync(payload, device: device))
+            return .json(200, await sync(payload, device: device, connection: connection))
+        case "/v1/logs":
+            guard request.method == "POST" else { return .error(405, "Method not allowed", headers: ["Allow": "POST"]) }
+            guard let device = authenticate(request) else {
+                return .error(401, "Unauthorized", headers: ["WWW-Authenticate": "Bearer"])
+            }
+            guard let body = try? JSONDecoder().decode(PhoneSyncLogsRequest.self, from: request.body) else {
+                return .error(400, "Invalid JSON body")
+            }
+            return .json(200, PhoneSyncLogsResponse(
+                written: keepDiagnosticLogs(body.lines, deviceName: body.deviceName, device: device)))
         case "/v1/paste":
             guard request.method == "POST" else { return .error(405, "Method not allowed", headers: ["Allow": "POST"]) }
             guard let device = authenticate(request) else {
@@ -1263,10 +1455,28 @@ final class PhoneSyncEngine: @unchecked Sendable {
         onChange?()
         return .json(200, YapSyncPairResponse(
             token: token, macName: macName, host: connection.localHost ?? host.fallbackHost() ?? "",
-            port: Int(connection.port)))
+            port: Int(connection.port), tailscaleHost: Self.tailscaleHost(connection)))
     }
 
-    private func sync(_ payload: YapSyncPayload, device: PhoneSyncDevice) async -> YapSyncResponse {
+    /// The Tailscale address to report, and only ever a bare `100.64.0.0/10` address.
+    private static func tailscaleHost(_ connection: PhoneSyncConnectionInfo) -> String? {
+        connection.tailscaleHost.flatMap { PhoneSyncNetwork.isTailscaleIPv4($0) ? $0 : nil }
+    }
+
+    /// Adds an iPhone's diagnostic lines to `iphone.log`, under the name it gave or the one it
+    /// paired with. `yap.log` only ever hears how many there were.
+    private func keepDiagnosticLogs(_ lines: [String], deviceName: String, device: PhoneSyncDevice) -> Int {
+        guard !lines.isEmpty else { return 0 }
+        let given = PhoneSyncText.clean(deviceName, limit: PhoneSyncLimits.deviceName)
+        let written = diagnosticLog.append(
+            lines, deviceName: given.isEmpty ? device.deviceName : given, now: host.now())
+        if written > 0 { Log.info("phone sync: kept \(written) iPhone log lines") }
+        return written
+    }
+
+    private func sync(
+        _ payload: YapSyncPayload, device: PhoneSyncDevice, connection: PhoneSyncConnectionInfo
+    ) async -> YapSyncResponse {
         let now = host.now()
         let stamp = now.timeIntervalSince1970
 
@@ -1320,11 +1530,14 @@ final class PhoneSyncEngine: @unchecked Sendable {
         let turns = await host.recentTurns(now)
         let name = PhoneSyncText.clean(payload.deviceName, limit: PhoneSyncLimits.deviceName)
         devices.markSynced(deviceId: device.deviceId, deviceName: name.isEmpty ? nil : name, at: now)
+        if let lines = payload.diagnosticLogs {
+            _ = keepDiagnosticLogs(lines, deviceName: payload.deviceName, device: device)
+        }
         onChange?()
         return YapSyncResponse(
             dictations: outbound, vocabulary: shared.vocabulary, snippets: shared.snippets,
             ambientTurns: Array(turns.suffix(PhoneSyncProtocol.maxAmbientTurns)), serverTime: stamp,
-            macName: macName)
+            macName: macName, tailscaleHost: Self.tailscaleHost(connection))
     }
 
     private enum PasteOutcome {

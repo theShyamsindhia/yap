@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.83 · Dec 20, 2026
+
+- **Vibes & Album Art Sync for iPhone:** Adds `GET /v1/vibes` and ETag-cached `GET /v1/artwork/<id>` endpoints to `YapPhoneSyncServer`, syncing Day and Meeting Vibes, moods, sound tags, trends, persona, and Mac-generated album art covers to your paired iPhone with strict `AmbientVault` lock redaction.
+- **Learned Correction Sync (`learnedCorrections`):** Adds last-write-wins sync of learned sound-alike corrections in `POST /v1/sync` for iPhone dictation correction parity.
+
 ## 0.1.82 · Dec 20, 2026
 
 - **Quick Catch-Up Live Ambient Audio Tail:** Non-destructive on-demand fast ASR-only pass over uncommitted and finalizing Ambient audio so `5 / 10 / 15 min` Catch-Up always reflects what was just said up to the current second, with zero idle CPU or battery cost while honoring Privacy Mute, Ambient Vault, and muted peers.

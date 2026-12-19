@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.81 · Dec 20, 2026
+
+- **Automatic Mac ↔ iPhone Sync & Action Button Auto-Paste:** Local-first Bonjour (`_yap-sync._tcp`) + Tailscale sync server (`YapPhoneSyncServer`) with 6-digit PIN pairing, Bearer token auth, bidirectional sync of Dictation History, Personal Vocabulary, Snippets (with a new macOS Snippets editor in **Settings → Vocabulary**), and recent Ambient/Catch-Up turns (respecting `AmbientVault` lock), plus `POST /v1/paste` so iPhone Action Button dictations paste directly into the Mac's focused non-password text field.
+- **Yap for iOS `0.1.81 (2)`:** Native iOS 27 keyboard & app redesign, fixed iOS 18+/27 voice bridge + warm background session, Hold-to-Dictate + Globe auto-listen, Action Button `"Dictate & Copy with Yap"` + Mac Auto-Paste, Model Storage & Tiers (`Core`/`Smart`/`Studio`), Interactive Dynamic Island & Lock Screen Live Activities (`YapLiveActivity`), and `BGContinuedProcessingTask` background model downloads & session finalization.
+
 ## 0.1.80 · Dec 19, 2026
 
 - **Quick Catch-Up (`5 / 10 / 15 min` Summary Keybind & Panel):** Configurable global shortcut in **Settings → Shortcuts** (supports single press, double/triple tap, and mouse clicks) + default `5 / 10 / 15 min` lookback picker. Opens a floating non-activating Catch-Up panel from any app summarizing recent active Meeting and Ambient turns locally (`yap-mlx` + instant extractive fallback), with live `5m / 10m / 15m` switching, collapsible transcript, Copy, Read Aloud (Phonon/Caramel-2), Open in Yap, and full `AmbientVault` / Touch ID privacy lock enforcement.

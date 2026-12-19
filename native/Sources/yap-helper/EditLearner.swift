@@ -655,7 +655,7 @@ enum EditDiff {
         "before|after", "min|max", "first|last", "left|right", "light|dark", "old|new",
     ]
 
-    private static func isMeaningReversal(_ a: String, _ b: String) -> Bool {
+    static func isMeaningReversal(_ a: String, _ b: String) -> Bool {
         let la = a.lowercased(), lb = b.lowercased()
         return antonymPairs.contains("\(la)|\(lb)") || antonymPairs.contains("\(lb)|\(la)")
     }

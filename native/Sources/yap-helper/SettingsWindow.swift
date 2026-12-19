@@ -1939,6 +1939,41 @@ final class AppStore: ObservableObject {
     var meetingBookmarkHotkeyDisplay: String? { Self.optionalHotkeyDisplay(config.meetingBookmarkHotkey) }
     var meetingNoteHotkeyDisplay: String? { Self.optionalHotkeyDisplay(config.meetingNoteHotkey) }
     var speakImageHotkeyDisplay: String? { Self.optionalHotkeyDisplay(config.speakImageHotkey) }
+    var recapHotkeyDisplay: String? { Self.optionalHotkeyDisplay(config.recapHotkey) }
+
+    func setRecapHotkey(_ spec: String) {
+        let trimmed = spec.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            clearRecapHotkey()
+            return
+        }
+        do {
+            let parsed = try HotkeySpec.parse(trimmed)
+            if config.hotkeys.contains(where: { HotkeySpec.same($0, parsed.description) }) {
+                hotkeyError = "\(parsed.displayName) is already used for dictation. Pick a different shortcut."
+                return
+            }
+            if let conflict = auxHotkeyConflict(parsed.description, ignoring: \.recapHotkey) {
+                hotkeyError = "\(parsed.displayName) is already used for \(conflict). Pick a different shortcut."
+                return
+            }
+            hotkeyError = nil
+            updateConfig { $0.recapHotkey = parsed.description }
+        } catch {
+            hotkeyError = "\(error)"
+        }
+    }
+
+    func clearRecapHotkey() {
+        hotkeyError = nil
+        updateConfig { $0.recapHotkey = nil }
+    }
+
+    func setRecapWindowMinutes(_ minutes: Int) {
+        let clamped = Config.clampedRecapWindowMinutes(minutes)
+        guard config.recapWindowMinutes != clamped else { return }
+        updateConfig { $0.recapWindowMinutes = clamped }
+    }
 
     func setSpeakImageHotkey(_ spec: String) {
         let trimmed = spec.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1975,13 +2010,22 @@ final class AppStore: ObservableObject {
 
     /// The other single-action shortcut already using exactly `spec` (same keys and tap count).
     /// `1×` and `2×` on one key are allowed to coexist.
-    private func auxHotkeyConflict(_ spec: String, ignoring field: WritableKeyPath<Config, String?>) -> String? {
+    func auxHotkeyConflict(_ spec: String, ignoring field: WritableKeyPath<Config, String?>) -> String? {
+        Self.auxHotkeyConflict(spec, in: config, ignoring: field)
+    }
+
+    static func auxHotkeyConflict(
+        _ spec: String,
+        in config: Config,
+        ignoring field: WritableKeyPath<Config, String?>? = nil
+    ) -> String? {
         let named: [(WritableKeyPath<Config, String?>, String)] = [
             (\.meetingHotkey, "the meeting toggle"),
             (\.readClipboardHotkey, "reading the clipboard"),
             (\.meetingBookmarkHotkey, "instant bookmarks"),
             (\.meetingNoteHotkey, "bookmark + note"),
             (\.speakImageHotkey, "Speak-an-Image"),
+            (\.recapHotkey, "Quick Catch-Up"),
         ]
         for (key, label) in named where key != field {
             if let existing = config[keyPath: key], HotkeySpec.same(existing, spec) { return label }
@@ -6230,6 +6274,36 @@ private struct SettingsView: View {
             } label: {
                 Text("Speak an image")
                 Text("Speak a visual idea and render a 512×512 local FLUX.2-Klein image")
+            }
+
+            LabeledContent {
+                VStack(alignment: .trailing, spacing: 6) {
+                    HotkeyKeysField(
+                        keys: store.recapHotkeyDisplay.map { [$0] } ?? [],
+                        rawSpecs: store.config.recapHotkey.map { [$0] } ?? [],
+                        canAdd: store.recapHotkeyDisplay == nil,
+                        allowEmpty: true,
+                        emptyAddLabel: "Set shortcut…",
+                        onSuspend: { store.onSuspendHotkey?($0) },
+                        onRecorded: { spec, _ in store.setRecapHotkey(spec) },
+                        onRemove: { _ in store.clearRecapHotkey() }
+                    )
+                    Picker("Default window", selection: Binding(
+                        get: { Config.clampedRecapWindowMinutes(store.config.recapWindowMinutes) },
+                        set: { store.setRecapWindowMinutes($0) }
+                    )) {
+                        ForEach(Config.allowedRecapWindows, id: \.self) { minutes in
+                            Text("\(minutes) min").tag(minutes)
+                        }
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.segmented)
+                    .controlSize(.small)
+                    .frame(width: 174)
+                }
+            } label: {
+                Text("Quick Catch-Up")
+                Text("Summarize what happened in Ambient or your active meeting over the last 5, 10, or 15 minutes. Supports single or double tap/click.")
             }
         } header: {
             Text("Hotkey")

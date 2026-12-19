@@ -683,6 +683,8 @@ final class MeetingController: @unchecked Sendable {
     private(set) var elapsedSeconds: Double = 0
     private(set) var systemAudioWarning = false
     private(set) var liveSegments: [MeetingSegment] = []
+    private(set) var liveSessionStartedAt: Date?
+    private(set) var liveSessionBaseSeconds: Double = 0
     private(set) var activeSessionID: String?
     private(set) var activeTitle: String = ""
     private(set) var activeCaptureMode: MeetingCaptureMode = .dualChannel
@@ -713,6 +715,19 @@ final class MeetingController: @unchecked Sendable {
 
     /// Precise meeting clock (paused time excluded) for pinning moments; not the 1 Hz UI value.
     var currentSessionSeconds: Double { isRecording ? recorder.elapsedSeconds : elapsedSeconds }
+
+    /// Snapshot of the actively recording meeting for Quick Catch-Up (5 / 10 / 15 min summary).
+    func liveRecapInput() -> LiveMeetingRecapInput? {
+        guard isRecording, let sessionId = activeSessionID else { return nil }
+        return LiveMeetingRecapInput(
+            sessionId: sessionId,
+            title: activeTitle,
+            startedAt: liveSessionStartedAt ?? Date().addingTimeInterval(-currentSessionSeconds),
+            baseSeconds: liveSessionBaseSeconds,
+            currentSessionSeconds: currentSessionSeconds,
+            segments: liveSegments
+        )
+    }
 
     // MARK: Collaborative rooms
 
@@ -787,6 +802,8 @@ final class MeetingController: @unchecked Sendable {
         isPaused = false
         activeSoloPauseEvent = nil
         isResumedSession = false
+        liveSessionStartedAt = Date().addingTimeInterval(-preRollSec)
+        liveSessionBaseSeconds = 0
         activeSessionID = started.id
         activeTitle = started.title
         activeCaptureMode = recorder.activeCaptureMode
@@ -844,6 +861,8 @@ final class MeetingController: @unchecked Sendable {
         isPaused = false
         activeSoloPauseEvent = nil
         isResumedSession = true
+        liveSessionStartedAt = Date()
+        liveSessionBaseSeconds = resumed.baseSeconds
         activeSessionID = resumed.id
         activeTitle = resumed.title
         activeCaptureMode = recorder.activeCaptureMode
@@ -1158,6 +1177,8 @@ final class MeetingController: @unchecked Sendable {
         isRecording = false
         isPaused = false
         isResumedSession = false
+        liveSessionStartedAt = nil
+        liveSessionBaseSeconds = 0
         activeSessionID = nil
         systemAudioWarning = false
         elapsedSeconds = stopped.durationSeconds

@@ -302,6 +302,20 @@ struct Config: Codable, Equatable {
     var meetingNoteHotkey: String? = "double:right_command"
     /// Optional global shortcut for Speak-an-Image (`⌥⇧I` by default, `FLUX.2-Klein-4B-4bit`).
     var speakImageHotkey: String? = "option+shift+i"
+    /// Optional global shortcut for Quick Catch-Up (5 / 10 / 15 min summary floating panel).
+    /// Supports any `HotkeySpec` (single chord, single/double/triple modifier tap, or mouse click).
+    var recapHotkey: String? = nil
+    /// Default lookback window in minutes for Quick Catch-Up (`5`, `10`, or `15`; defaults to `5`).
+    var recapWindowMinutes: Int = 5
+
+    static let allowedRecapWindows: [Int] = [5, 10, 15]
+
+    /// Normalizes a Quick Catch-Up lookback duration to one of the supported presets (`5`, `10`, `15`).
+    static func clampedRecapWindowMinutes(_ minutes: Int) -> Int {
+        if minutes <= 7 { return 5 }
+        if minutes <= 12 { return 10 }
+        return 15
+    }
     /// Auto-generate per-day `512×512` square album art in Ambient Timeline when `FLUX.2-Klein-4B-4bit` is installed.
     var ambientAlbumArtEnabled = true
     /// Auto-generate per-meeting `512×512` square cover art when `FLUX.2-Klein-4B-4bit` is installed.
@@ -472,6 +486,9 @@ struct Config: Codable, Equatable {
         meetingBookmarkHotkey = optionalHotkey(.meetingBookmarkHotkey, default: meetingBookmarkHotkey)
         meetingNoteHotkey = optionalHotkey(.meetingNoteHotkey, default: meetingNoteHotkey)
         speakImageHotkey = optionalHotkey(.speakImageHotkey, default: speakImageHotkey)
+        recapHotkey = optionalHotkey(.recapHotkey, default: recapHotkey)
+        recapWindowMinutes = Self.clampedRecapWindowMinutes(
+            decode(Int.self, forKey: .recapWindowMinutes, default: recapWindowMinutes))
         ambientAlbumArtEnabled = decode(Bool.self, forKey: .ambientAlbumArtEnabled, default: ambientAlbumArtEnabled)
         meetingAlbumArtEnabled = decode(Bool.self, forKey: .meetingAlbumArtEnabled, default: meetingAlbumArtEnabled)
         vibeAlbumArtEnabled = decode(Bool.self, forKey: .vibeAlbumArtEnabled, default: vibeAlbumArtEnabled)
@@ -666,6 +683,7 @@ struct Config: Codable, Equatable {
         if meetingBookmarkHotkey == nil { object["meetingBookmarkHotkey"] = NSNull() }
         if meetingNoteHotkey == nil { object["meetingNoteHotkey"] = NSNull() }
         if speakImageHotkey == nil { object["speakImageHotkey"] = NSNull() }
+        if recapHotkey == nil { object["recapHotkey"] = NSNull() }
         Self.writeJSONDictionary(object, to: url)
     }
 

@@ -7,8 +7,10 @@ import YapCore
 // import FluidAudio or CoreML: the extension has to stay small.
 
 /// The Live Activity shown while Ambient Listening, a meeting recording or the keyboard
-/// voice bridge is running.
+/// voice bridge is running, and for an Action Button dictation from start to result.
 struct YapLiveActivityAttributes: ActivityAttributes {
+    typealias Mode = YapLiveSessionMode
+
     struct ContentState: Codable, Hashable {
         var mode: YapLiveSessionMode
         var startedAt: Date
@@ -21,6 +23,15 @@ struct YapLiveActivityAttributes: ActivityAttributes {
         var isPrivacyLocked: Bool
         /// Moments marked during this session.
         var bookmarkCount: Int
+        /// Where a dictation went. Only set in `.completed`.
+        var completion: YapDictationCompletion?
+        /// The Catch-Up button was pressed: Quick Catch-Up takes the place of the live line.
+        var showingCatchUp: Bool
+        /// The window the bullets cover: 5, 10 or 15. Zero while the live line is showing.
+        var catchUpWindowMinutes: Int
+        /// At most three short lines (`YapLiveActivityCatchUp`), so the whole state stays far
+        /// below ActivityKit's 4 KB. With Privacy Lock on this is the lock text alone.
+        var catchUpBullets: [String]
 
         init(
             mode: YapLiveSessionMode,
@@ -31,7 +42,11 @@ struct YapLiveActivityAttributes: ActivityAttributes {
             latestSnippet: String? = nil,
             isListening: Bool = true,
             isPrivacyLocked: Bool = false,
-            bookmarkCount: Int = 0
+            bookmarkCount: Int = 0,
+            completion: YapDictationCompletion? = nil,
+            showingCatchUp: Bool = false,
+            catchUpWindowMinutes: Int = 0,
+            catchUpBullets: [String] = []
         ) {
             self.mode = mode
             self.startedAt = startedAt
@@ -42,12 +57,25 @@ struct YapLiveActivityAttributes: ActivityAttributes {
             self.isListening = isListening
             self.isPrivacyLocked = isPrivacyLocked
             self.bookmarkCount = bookmarkCount
+            self.completion = completion
+            self.showingCatchUp = showingCatchUp
+            self.catchUpWindowMinutes = catchUpWindowMinutes
+            self.catchUpBullets = catchUpBullets
         }
 
         /// Builds the state ActivityKit stores. The spoken line goes through
-        /// `YapLiveActivityLine` first, so with Privacy Lock on no words reach the system.
-        init(_ snapshot: YapLiveSessionSnapshot, bookmarkCount: Int = 0) {
+        /// `YapLiveActivityLine` first, so with Privacy Lock on no words reach the system;
+        /// the same goes for the Catch-Up bullets.
+        ///
+        /// - Parameter catchUp: set while Quick Catch-Up is showing in place of the live line.
+        init(
+            _ snapshot: YapLiveSessionSnapshot,
+            bookmarkCount: Int = 0,
+            catchUp: YapLiveActivityCatchUp? = nil
+        ) {
             let line = YapLiveActivityLine(snapshot)
+            // Only a session that collects turns has a Catch-Up.
+            let shown = snapshot.mode.capturesTurns ? catchUp?.redacted(if: line.isRedacted) : nil
             self.init(
                 mode: snapshot.mode,
                 startedAt: snapshot.startedAt,
@@ -57,24 +85,100 @@ struct YapLiveActivityAttributes: ActivityAttributes {
                 latestSnippet: line.snippet,
                 isListening: snapshot.isListening,
                 isPrivacyLocked: line.isRedacted,
-                bookmarkCount: bookmarkCount
+                bookmarkCount: bookmarkCount,
+                completion: snapshot.completion,
+                showingCatchUp: shown != nil,
+                catchUpWindowMinutes: shown?.windowMinutes ?? 0,
+                catchUpBullets: shown?.bullets ?? []
             )
+        }
+
+        /// What Catch-Up shows as one line instead of bullets: the lock text, or that
+        /// nothing was heard. `nil` when the live line or the bullets are showing.
+        var catchUpNotice: String? {
+            guard showingCatchUp else { return nil }
+            if isPrivacyLocked {
+                return YapLiveActivityLine.privacyLockText
+            }
+            let empty = YapLiveActivityCatchUp.emptyText(windowMinutes: catchUpWindowMinutes)
+            return (catchUpBullets.isEmpty || catchUpBullets == [empty]) ? empty : nil
+        }
+
+        /// Catch-Up has bullets to show. Never true with Privacy Lock on.
+        var showsCatchUpBullets: Bool {
+            showingCatchUp && catchUpNotice == nil
         }
 
         /// What the body line shows.
         var bodyText: String {
-            YapLiveActivityLine(speaker: latestSpeaker, text: latestSnippet, privacyLockEnabled: isPrivacyLocked)
-                .displayText(mode: mode, isPaused: isPaused)
+            if let catchUpNotice {
+                return catchUpNotice
+            }
+            if mode == .dictating, !isListening, !isPrivacyLocked {
+                // Stopped; the words are being cleaned up and delivered.
+                return latestSnippet ?? "Cleaning up…"
+            }
+            if mode == .completed, completion?.isSuccess == false {
+                return completion?.detail ?? ""
+            }
+            return YapLiveActivityLine(
+                speaker: latestSpeaker,
+                text: latestSnippet,
+                privacyLockEnabled: isPrivacyLocked,
+                keepsTail: mode == .dictating
+            )
+            .displayText(mode: mode, isPaused: isPaused)
         }
 
-        /// The red dot is only shown while audio is actually being taken in.
+        /// The header: the mode's name, or what is happening to a dictation.
+        var titleText: String {
+            switch mode {
+            case .dictating:
+                return isListening ? mode.displayName : "Cleaning Up"
+            case .completed:
+                return completion?.title ?? mode.displayName
+            case .ambient, .meeting, .voiceBridge:
+                return mode.displayName
+            }
+        }
+
+        var titleSymbolName: String {
+            mode == .completed ? (completion?.symbolName ?? mode.symbolName) : mode.symbolName
+        }
+
+        /// The red dot is only shown while a capture is actually taking audio in. The keyboard
+        /// voice bridge never shows it: standing by must not look like Ambient recording.
         var showsLiveDot: Bool {
-            isListening && !isPaused
+            isListening && !isPaused && mode != .voiceBridge
         }
     }
 
     /// Identifies the app launch that started the activity.
     var launchId: String
+}
+
+extension YapLiveActivityAttributes.ContentState {
+    /// An activity can outlive the build that started it (an update installed while a
+    /// session is running). The fields added since then are read as "not showing", so the
+    /// new widget can still draw it and its Stop button still works.
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(
+            mode: try values.decode(YapLiveSessionMode.self, forKey: .mode),
+            startedAt: try values.decode(Date.self, forKey: .startedAt),
+            isPaused: try values.decode(Bool.self, forKey: .isPaused),
+            turnCount: try values.decode(Int.self, forKey: .turnCount),
+            latestSpeaker: try values.decodeIfPresent(String.self, forKey: .latestSpeaker),
+            latestSnippet: try values.decodeIfPresent(String.self, forKey: .latestSnippet),
+            isListening: try values.decode(Bool.self, forKey: .isListening),
+            isPrivacyLocked: try values.decode(Bool.self, forKey: .isPrivacyLocked),
+            bookmarkCount: try values.decode(Int.self, forKey: .bookmarkCount),
+            completion: try values.decodeIfPresent(YapDictationCompletion.self, forKey: .completion),
+            showingCatchUp: try values.decodeIfPresent(Bool.self, forKey: .showingCatchUp) ?? false,
+            catchUpWindowMinutes: try values.decodeIfPresent(Int.self, forKey: .catchUpWindowMinutes) ?? 0,
+            catchUpBullets: try values.decodeIfPresent([String].self, forKey: .catchUpBullets) ?? []
+        )
+    }
 }
 
 // MARK: - Buttons
@@ -85,14 +189,22 @@ struct YapLiveActivityAttributes: ActivityAttributes {
 final class YapLiveActivityActionCenter {
     static let shared = YapLiveActivityActionCenter()
 
-    /// Installed by the app once its model exists.
-    var handler: ((YapLiveActivityAction) -> Void)?
+    /// Installed by the app once its model exists. Returns once the Live Activity shows
+    /// the result, so a button's effect is on screen by the time its intent finishes.
+    var handler: ((YapLiveActivityAction) async -> Void)?
+    /// Starts a Dynamic Island dictation, or finishes the one that is running. Returns once
+    /// the microphone and the Live Activity are up, which is what lets iOS keep recording.
+    var dictationToggle: (() async -> Void)?
 
     private init() {}
 
+    func toggleDictation() async {
+        await dictationToggle?()
+    }
+
     func perform(_ action: YapLiveActivityAction) async {
         if let handler {
-            handler(action)
+            await handler(action)
             return
         }
         // Yap was relaunched in the background just for this button, so no session is
@@ -100,11 +212,12 @@ final class YapLiveActivityActionCenter {
         switch action {
         case .markMoment:
             YapSharedStore.shared.appendBookmark(YapMomentBookmark())
-        case .stopSession:
+        case .stopSession, .finishDictation, .cancelDictation:
             for activity in Activity<YapLiveActivityAttributes>.activities {
                 await activity.end(nil, dismissalPolicy: .immediate)
             }
-        case .catchUp:
+        case .catchUp, .liveLine, .startMeeting:
+            // These need the session, and it is gone.
             break
         }
     }
@@ -123,6 +236,53 @@ struct YapMarkMomentIntent: LiveActivityIntent {
     }
 }
 
+/// "Catch-Up": shows Quick Catch-Up for the last 5, 10 or 15 minutes right in the Live
+/// Activity, in place of the live line. The same button then reads "Live" and goes back.
+/// Yap stays closed.
+struct YapRefreshCatchUpLiveIntent: LiveActivityIntent {
+    static let title: LocalizedStringResource = "Show Catch-Up"
+    static let description = IntentDescription("Shows a short Catch-Up of the conversation Yap is capturing in place of the latest line, or switches back.")
+    static let isDiscoverable: Bool = false
+    /// Never brings Yap forward: the bullets appear where the button was pressed.
+    static let openAppWhenRun: Bool = false
+
+    /// `false` is the "Live" button. Saying which one was pressed, instead of flipping
+    /// what is showing, keeps a double tap from undoing itself.
+    @Parameter(title: "Show Catch-Up", default: true)
+    var showsCatchUp: Bool
+
+    init() {}
+
+    init(showsCatchUp: Bool) {
+        self.showsCatchUp = showsCatchUp
+    }
+
+    @MainActor
+    func perform() async throws -> some IntentResult {
+        await YapLiveActivityActionCenter.shared.perform(showsCatchUp ? .catchUp : .liveLine)
+        return .result()
+    }
+}
+
+/// "Meeting" on an Ambient session: starts recording a meeting without opening Yap. The
+/// microphone is already running for Ambient Listening and simply carries on.
+struct YapStartMeetingLiveIntent: LiveActivityIntent {
+    static let title: LocalizedStringResource = "Start Meeting Recording"
+    static let description = IntentDescription("Starts recording a meeting from the Ambient Listening session Yap is running.")
+    static let isDiscoverable: Bool = false
+    static let openAppWhenRun: Bool = false
+
+    @MainActor
+    func perform() async throws -> some IntentResult {
+        await YapLiveActivityActionCenter.shared.perform(.startMeeting)
+        return .result()
+    }
+}
+
+/// Keeps the recording going in the background while its Live Activity is showing.
+@available(iOS 18.0, *)
+extension YapStartMeetingLiveIntent: AudioRecordingIntent {}
+
 /// "Stop": ends the session the Live Activity is showing.
 struct YapStopSessionIntent: LiveActivityIntent {
     static let title: LocalizedStringResource = "Stop Yap Session"
@@ -132,6 +292,67 @@ struct YapStopSessionIntent: LiveActivityIntent {
     @MainActor
     func perform() async throws -> some IntentResult {
         await YapLiveActivityActionCenter.shared.perform(.stopSession)
+        return .result()
+    }
+}
+
+// MARK: - Dictation in the Dynamic Island
+
+/// "Dictate & Copy with Yap": the Action Button, the Yap Dictate control and the Shortcuts
+/// action. The first press starts recording in the background with only the Dynamic Island
+/// showing; a second press (or Done, or a pause) cleans the text up, copies it, saves it to
+/// history and pastes it on the paired Mac.
+///
+/// App Store Connect rejects a build (ITMS-90626) when an App Intent's title or description
+/// names an Apple product or feature such as the Mac or the Dynamic Island, so these say
+/// "your paired computer" and "a Live Activity".
+///
+/// Compiled into the widget extension as well, because the control there names it as its
+/// action. iOS runs `perform()` in the Yap app process: that is what `LiveActivityIntent`
+/// and `AudioRecordingIntent` (below) ask for.
+struct YapQuickDictateIntent: LiveActivityIntent {
+    static let title: LocalizedStringResource = "Dictate & Copy with Yap"
+    static let description = IntentDescription(
+        "Listens in a Live Activity without opening Yap, cleans up what you said, copies it to the clipboard, saves it to Yap's history, and pastes it on your paired computer when it's in reach. Run it again to finish.",
+        categoryName: "Dictation"
+    )
+    /// Never brings Yap forward: whatever app is on screen stays there.
+    static let openAppWhenRun: Bool = false
+
+    @MainActor
+    func perform() async throws -> some IntentResult {
+        await YapLiveActivityActionCenter.shared.toggleDictation()
+        return .result()
+    }
+}
+
+/// Lets the intent start the microphone while Yap is in the background. iOS keeps the
+/// recording going for as long as the Live Activity started in `perform()` is showing.
+@available(iOS 18.0, *)
+extension YapQuickDictateIntent: AudioRecordingIntent {}
+
+/// "Done" on the dictation Live Activity.
+struct FinishDictationLiveIntent: LiveActivityIntent {
+    static let title: LocalizedStringResource = "Finish Dictation"
+    static let description = IntentDescription("Finishes the dictation Yap is recording and copies the text.")
+    static let isDiscoverable: Bool = false
+
+    @MainActor
+    func perform() async throws -> some IntentResult {
+        await YapLiveActivityActionCenter.shared.perform(.finishDictation)
+        return .result()
+    }
+}
+
+/// "Cancel" on the dictation Live Activity: nothing is kept.
+struct CancelDictationLiveIntent: LiveActivityIntent {
+    static let title: LocalizedStringResource = "Cancel Dictation"
+    static let description = IntentDescription("Stops the dictation Yap is recording and discards it.")
+    static let isDiscoverable: Bool = false
+
+    @MainActor
+    func perform() async throws -> some IntentResult {
+        await YapLiveActivityActionCenter.shared.perform(.cancelDictation)
         return .result()
     }
 }

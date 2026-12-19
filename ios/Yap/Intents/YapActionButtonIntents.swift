@@ -2,8 +2,12 @@ import AppIntents
 import Foundation
 import YapCore
 
-/// Hands App Intents over to the running app. `openAppWhenRun` brings Yap forward first,
-/// so by the time `perform()` runs the app model can take the microphone.
+/// Hands the App Intents that open Yap over to the running app. `openAppWhenRun` brings Yap
+/// forward first, so by the time `perform()` runs the app model can take the microphone.
+///
+/// `YapQuickDictateIntent`, the one that records from the Dynamic Island without opening
+/// Yap, lives in `Shared/YapLiveActivityAttributes.swift`: the Yap Dictate control in the
+/// widget extension needs it too.
 @MainActor
 final class YapIntentRouter {
     static let shared = YapIntentRouter()
@@ -45,16 +49,14 @@ final class YapIntentRouter {
     }
 }
 
-/// "Dictate & Copy with Yap": assign it to the Action Button, press, talk, and the cleaned-up
-/// text is on the clipboard and in Yap's history, and pasted into the focused field on the
-/// paired Mac when Auto-Paste to Mac is on. Pressing again while listening finishes early.
-struct YapQuickDictateIntent: AppIntent {
-    static let title: LocalizedStringResource = "Dictate & Copy with Yap"
+/// "Open Yap Dictation Screen": the same dictation, for anyone who would rather see Yap's
+/// full-screen listening sheet than the Dynamic Island.
+struct YapOpenDictationScreenIntent: AppIntent {
+    static let title: LocalizedStringResource = "Open Yap Dictation Screen"
     static let description = IntentDescription(
-        "Listens on-device, cleans up what you said, copies it to the clipboard, saves it to Yap's history, and pastes it on your paired computer when it's in reach.",
+        "Opens Yap and starts listening on its dictation screen. The cleaned-up text is copied, saved to history, and pasted on your paired computer when it's in reach.",
         categoryName: "Dictation"
     )
-    /// Recording has to start in the foreground, so Yap opens straight into its listening sheet.
     static let openAppWhenRun: Bool = true
 
     @MainActor
@@ -104,7 +106,7 @@ struct YapQuickCatchUpIntent: AppIntent {
     }
 }
 
-/// Makes both intents show up without any setup: in Shortcuts, Spotlight, Siri, and under
+/// Makes the intents show up without any setup: in Shortcuts, Spotlight, Siri, and under
 /// Settings → Action Button → Shortcut.
 struct YapAppShortcuts: AppShortcutsProvider {
     static var appShortcuts: [AppShortcut] {
@@ -115,7 +117,16 @@ struct YapAppShortcuts: AppShortcutsProvider {
                 "Quick Dictate with \(.applicationName)",
                 "Dictate and copy with \(.applicationName)"
             ],
-            shortTitle: "Quick Dictate",
+            shortTitle: "Dictate & Copy",
+            systemImageName: "waveform"
+        )
+        AppShortcut(
+            intent: YapOpenDictationScreenIntent(),
+            phrases: [
+                "Open \(.applicationName) dictation screen",
+                "Open \(.applicationName) dictation"
+            ],
+            shortTitle: "Dictation Screen",
             systemImageName: "mic.fill"
         )
         AppShortcut(

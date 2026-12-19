@@ -1,7 +1,8 @@
 import SwiftUI
 import YapCore
 
-/// The Action Button sheet: listen, clean up, copy, and paste into the paired Mac when it
+/// The full-screen dictation sheet ("Open Yap Dictation Screen", and the Action Button while Yap
+/// is already on screen): listen, clean up, copy, and paste into the paired Mac when it
 /// is in reach. Nothing else on screen.
 struct QuickDictateView: View {
     @EnvironmentObject private var model: YapAppModel

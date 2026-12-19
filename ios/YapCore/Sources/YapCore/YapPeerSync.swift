@@ -78,12 +78,21 @@ public struct YapSyncPairResponse: Codable, Equatable, Sendable {
     public var macName: String
     public var host: String?
     public var port: Int?
+    /// The Mac's Tailscale address, when it has one. Reaches the Mac away from its Wi-Fi.
+    public var tailscaleHost: String?
 
-    public init(token: String, macName: String, host: String? = nil, port: Int? = nil) {
+    public init(
+        token: String,
+        macName: String,
+        host: String? = nil,
+        port: Int? = nil,
+        tailscaleHost: String? = nil
+    ) {
         self.token = token
         self.macName = macName
         self.host = host
         self.port = port
+        self.tailscaleHost = tailscaleHost
     }
 
     public init(from decoder: Decoder) throws {
@@ -92,6 +101,7 @@ public struct YapSyncPairResponse: Codable, Equatable, Sendable {
         macName = try c.decodeIfPresent(String.self, forKey: .macName) ?? "Mac"
         host = try c.decodeIfPresent(String.self, forKey: .host)
         port = try c.decodeIfPresent(Int.self, forKey: .port)
+        tailscaleHost = try c.decodeIfPresent(String.self, forKey: .tailscaleHost)
     }
 }
 
@@ -240,6 +250,8 @@ public struct YapSyncResponse: Codable, Equatable, Sendable {
     public var ambientTurns: [YapSyncAmbientTurn]
     public var serverTime: Double
     public var macName: String
+    /// The Mac's Tailscale address, when it has one. Reaches the Mac away from its Wi-Fi.
+    public var tailscaleHost: String?
 
     public init(
         deviceId: String = "",
@@ -250,7 +262,8 @@ public struct YapSyncResponse: Codable, Equatable, Sendable {
         snippets: [YapSyncSnippet] = [],
         ambientTurns: [YapSyncAmbientTurn] = [],
         serverTime: Double,
-        macName: String
+        macName: String,
+        tailscaleHost: String? = nil
     ) {
         self.deviceId = deviceId
         self.deviceName = deviceName
@@ -261,6 +274,7 @@ public struct YapSyncResponse: Codable, Equatable, Sendable {
         self.ambientTurns = ambientTurns
         self.serverTime = serverTime
         self.macName = macName
+        self.tailscaleHost = tailscaleHost
     }
 
     public init(from decoder: Decoder) throws {
@@ -274,6 +288,7 @@ public struct YapSyncResponse: Codable, Equatable, Sendable {
         ambientTurns = try c.decodeIfPresent([YapSyncAmbientTurn].self, forKey: .ambientTurns) ?? []
         serverTime = try c.decodeIfPresent(Double.self, forKey: .serverTime) ?? 0
         macName = try c.decodeIfPresent(String.self, forKey: .macName) ?? "Mac"
+        tailscaleHost = try c.decodeIfPresent(String.self, forKey: .tailscaleHost)
     }
 }
 
@@ -851,6 +866,9 @@ public struct YapSyncState: Codable, Equatable, Sendable {
     public var lastErrorMessage: String?
     /// Dictations deleted on this iPhone, so a sync does not bring them back.
     public var deletedDictationIds: [UUID]
+    /// The "Away From This Wi-Fi" host Yap last filled in from the Mac's own report. While the
+    /// saved host still matches it, a newer report may replace it; anything else was typed.
+    public var autoFilledTailscaleHost: String?
 
     public static let deletedLimit = 400
 
@@ -865,7 +883,8 @@ public struct YapSyncState: Codable, Equatable, Sendable {
         lastServerTime: Double = 0,
         lastPushedAt: Double? = nil,
         lastErrorMessage: String? = nil,
-        deletedDictationIds: [UUID] = []
+        deletedDictationIds: [UUID] = [],
+        autoFilledTailscaleHost: String? = nil
     ) {
         self.deviceId = deviceId
         self.endpoint = endpoint
@@ -878,6 +897,7 @@ public struct YapSyncState: Codable, Equatable, Sendable {
         self.lastPushedAt = lastPushedAt
         self.lastErrorMessage = lastErrorMessage
         self.deletedDictationIds = deletedDictationIds
+        self.autoFilledTailscaleHost = autoFilledTailscaleHost
     }
 
     public mutating func rememberDeletedDictation(_ id: UUID) {
@@ -907,6 +927,47 @@ public struct YapSyncState: Codable, Equatable, Sendable {
         lastServerTime = 0
         lastPushedAt = nil
         lastErrorMessage = nil
+    }
+
+    /// The port the Mac's sync server answers on, for an address that arrives without one.
+    public var knownPort: Int {
+        for candidate in [fallbackEndpoint, lastWorkingEndpoint, endpoint] {
+            if let candidate, candidate.kind == .host { return candidate.port }
+        }
+        return YapPeerSyncConstants.defaultPort
+    }
+}
+
+// MARK: - Tailscale Auto-Fill
+
+/// Fills in the "Away From This Wi-Fi" host in Settings from the Tailscale address the Mac
+/// reports when pairing and on every sync, so it does not have to be typed.
+public enum YapTailscaleAutoFill {
+    /// Saves `reported` as the extra host when that field is empty or still holds the value
+    /// Yap filled in earlier. A host the person typed themselves is left alone.
+    ///
+    /// - Parameter port: the port to use when `reported` does not carry one.
+    /// - Returns: `true` when `settings` changed and should be saved.
+    @discardableResult
+    public static func apply(
+        reported: String?,
+        port: Int = YapPeerSyncConstants.defaultPort,
+        settings: inout YapSettings,
+        state: inout YapSyncState
+    ) -> Bool {
+        guard let reported, let endpoint = YapSyncEndpoint.parse(reported, defaultPort: port) else {
+            return false
+        }
+        let saved = settings.macCompanionHost.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard saved.isEmpty || saved == state.autoFilledTailscaleHost else { return false }
+
+        state.autoFilledTailscaleHost = endpoint.name
+        guard settings.macCompanionHost != endpoint.name || settings.macCompanionPort != endpoint.port else {
+            return false
+        }
+        settings.macCompanionHost = endpoint.name
+        settings.macCompanionPort = endpoint.port
+        return true
     }
 }
 

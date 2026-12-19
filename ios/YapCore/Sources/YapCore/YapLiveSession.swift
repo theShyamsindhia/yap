@@ -8,12 +8,18 @@ public enum YapLiveSessionMode: String, Codable, CaseIterable, Sendable {
     case ambient
     case meeting
     case voiceBridge
+    /// An Action Button dictation running in the Dynamic Island, without Yap on screen.
+    case dictating
+    /// The few seconds after such a dictation, showing where the text went.
+    case completed
 
     public var displayName: String {
         switch self {
         case .ambient: return "Ambient"
         case .meeting: return "Meeting"
         case .voiceBridge: return "Voice Ready"
+        case .dictating: return "Dictating"
+        case .completed: return "Dictated"
         }
     }
 
@@ -22,12 +28,110 @@ public enum YapLiveSessionMode: String, Codable, CaseIterable, Sendable {
         case .ambient: return "waveform"
         case .meeting: return "person.2.wave.2"
         case .voiceBridge: return "keyboard"
+        case .dictating: return "waveform"
+        case .completed: return "checkmark"
         }
     }
 
     /// Ambient and Meeting sessions collect turns that can be bookmarked and summarized.
     public var capturesTurns: Bool {
-        self != .voiceBridge
+        self == .ambient || self == .meeting
+    }
+
+    /// The Action Button dictation and its result, as opposed to a long-running session.
+    public var isDictation: Bool {
+        self == .dictating || self == .completed
+    }
+
+    /// Ambient Listening can be turned into a meeting recording from its Live Activity.
+    /// A meeting already is one, and nothing else is a conversation.
+    public var offersMeetingStart: Bool {
+        self == .ambient
+    }
+}
+
+/// How long each part of a Dynamic Island dictation lasts.
+public enum YapIslandDictationTiming {
+    /// Quiet after speech that ends the dictation by itself.
+    public static let autoStopSilence: TimeInterval = 2.2
+    /// Nobody spoke at all: give up instead of holding the microphone.
+    public static let giveUpIfSilent: TimeInterval = 8
+    /// How long the result stays in the Dynamic Island.
+    public static let completedDisplay: TimeInterval = 3
+    /// How much longer the ended activity stays on the Lock Screen after that.
+    public static let lockScreenLinger: TimeInterval = 4
+}
+
+/// Where a Dynamic Island dictation ended up. Carries no spoken words, so it is shown
+/// as is under Privacy Lock.
+public struct YapDictationCompletion: Codable, Hashable, Sendable {
+    public enum Kind: String, Codable, Sendable {
+        case pastedOnMac
+        case copied
+        case nothingHeard
+        case failed
+    }
+
+    public var kind: Kind
+    /// "Pasted into Notes on Raj's MacBook", "Copied to Clipboard · 14 words".
+    public var title: String
+    public var detail: String
+    public var wordCount: Int
+
+    public static let nothingHeardTitle = "Didn't Catch That"
+
+    /// A dictation that produced text. `outcome` is the paired Mac's answer, `nil` when
+    /// nothing was sent to a Mac.
+    public init(outcome: YapMacPasteOutcome?, text: String) {
+        let words = YapLiveActivityFormat.wordCount(text)
+        let feedback = YapPasteFeedback(outcome: outcome)
+        wordCount = words
+        if feedback.didPasteOnMac {
+            kind = .pastedOnMac
+            title = feedback.title
+            detail = "Also copied to clipboard · \(YapLiveActivityFormat.wordCountLabel(words))"
+        } else {
+            kind = .copied
+            title = "\(YapPasteFeedback.clipboardTitle) · \(YapLiveActivityFormat.wordCountLabel(words))"
+            detail = "Saved to Yap history"
+        }
+    }
+
+    private init(kind: Kind, title: String, detail: String) {
+        self.kind = kind
+        self.title = title
+        self.detail = detail
+        self.wordCount = 0
+    }
+
+    public static let nothingHeard = YapDictationCompletion(
+        kind: .nothingHeard,
+        title: nothingHeardTitle,
+        detail: "Yap didn't hear anything to copy"
+    )
+
+    /// The microphone could not be used. `message` comes from Yap, never from speech.
+    public static func failed(_ message: String) -> YapDictationCompletion {
+        let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
+        return YapDictationCompletion(
+            kind: .failed,
+            title: "Couldn't Dictate",
+            detail: trimmed.isEmpty ? "Open Yap to try again" : trimmed
+        )
+    }
+
+    /// Text reached the clipboard (and maybe the Mac).
+    public var isSuccess: Bool {
+        kind == .pastedOnMac || kind == .copied
+    }
+
+    public var symbolName: String {
+        switch kind {
+        case .pastedOnMac: return "macbook.and.iphone"
+        case .copied: return "checkmark.circle.fill"
+        case .nothingHeard: return "mic.slash"
+        case .failed: return "exclamationmark.triangle"
+        }
     }
 }
 
@@ -41,6 +145,8 @@ public struct YapLiveSessionSnapshot: Equatable, Sendable {
     public var latestSpeaker: String?
     public var latestText: String?
     public var privacyLockEnabled: Bool
+    /// Set in `.completed`: where the dictation went.
+    public var completion: YapDictationCompletion?
 
     public init(
         mode: YapLiveSessionMode,
@@ -50,7 +156,8 @@ public struct YapLiveSessionSnapshot: Equatable, Sendable {
         turnCount: Int = 0,
         latestSpeaker: String? = nil,
         latestText: String? = nil,
-        privacyLockEnabled: Bool = false
+        privacyLockEnabled: Bool = false,
+        completion: YapDictationCompletion? = nil
     ) {
         self.mode = mode
         self.startedAt = startedAt
@@ -60,6 +167,43 @@ public struct YapLiveSessionSnapshot: Equatable, Sendable {
         self.latestSpeaker = latestSpeaker
         self.latestText = latestText
         self.privacyLockEnabled = privacyLockEnabled
+        self.completion = completion
+    }
+
+    /// A dictation running in the Dynamic Island. `partialText` is what has been heard so
+    /// far; once `isListening` is false the words are being cleaned up and delivered.
+    public static func dictating(
+        startedAt: Date,
+        partialText: String,
+        isListening: Bool = true,
+        privacyLockEnabled: Bool = false
+    ) -> YapLiveSessionSnapshot {
+        YapLiveSessionSnapshot(
+            mode: .dictating,
+            startedAt: startedAt,
+            isListening: isListening,
+            turnCount: YapLiveActivityFormat.wordCount(partialText),
+            latestText: partialText,
+            privacyLockEnabled: privacyLockEnabled
+        )
+    }
+
+    /// The result of a Dynamic Island dictation.
+    public static func completed(
+        startedAt: Date,
+        text: String,
+        completion: YapDictationCompletion,
+        privacyLockEnabled: Bool = false
+    ) -> YapLiveSessionSnapshot {
+        YapLiveSessionSnapshot(
+            mode: .completed,
+            startedAt: startedAt,
+            isListening: false,
+            turnCount: completion.wordCount,
+            latestText: text,
+            privacyLockEnabled: privacyLockEnabled,
+            completion: completion
+        )
     }
 }
 
@@ -73,8 +217,13 @@ public struct YapLiveActivityLine: Equatable, Sendable {
     public static let privacyLockText = "Privacy Lock enabled"
     /// Keeps the activity's content state well inside ActivityKit's 4 KB limit.
     public static let maximumSnippetLength = 140
+    /// What fits on the two lines a dictation in progress gets, so its newest words are
+    /// always the ones in view.
+    public static let maximumDictationSnippetLength = 72
 
-    public init(speaker: String?, text: String?, privacyLockEnabled: Bool) {
+    /// - Parameter keepsTail: when the text is too long, keep its end instead of its start.
+    ///   A dictation in progress shows the words just spoken.
+    public init(speaker: String?, text: String?, privacyLockEnabled: Bool, keepsTail: Bool = false) {
         guard !privacyLockEnabled else {
             self.speaker = nil
             self.snippet = Self.privacyLockText
@@ -83,7 +232,7 @@ public struct YapLiveActivityLine: Equatable, Sendable {
         }
         let trimmedSpeaker = speaker?.trimmingCharacters(in: .whitespacesAndNewlines)
         self.speaker = (trimmedSpeaker?.isEmpty ?? true) ? nil : trimmedSpeaker
-        self.snippet = Self.clip(text)
+        self.snippet = keepsTail ? Self.clipTail(text) : Self.clip(text)
         self.isRedacted = false
     }
 
@@ -91,21 +240,35 @@ public struct YapLiveActivityLine: Equatable, Sendable {
         self.init(
             speaker: snapshot.latestSpeaker,
             text: snapshot.latestText,
-            privacyLockEnabled: snapshot.privacyLockEnabled
+            privacyLockEnabled: snapshot.privacyLockEnabled,
+            keepsTail: snapshot.mode == .dictating
         )
     }
 
     /// One line, whitespace collapsed, cut at a word boundary with an ellipsis.
-    static func clip(_ text: String?) -> String? {
+    static func clip(_ text: String?, limit: Int = maximumSnippetLength) -> String? {
         guard let text else { return nil }
         let collapsed = text
             .split(whereSeparator: { $0.isWhitespace || $0.isNewline })
             .joined(separator: " ")
         guard !collapsed.isEmpty else { return nil }
-        guard collapsed.count > maximumSnippetLength else { return collapsed }
-        let head = collapsed.prefix(maximumSnippetLength - 1)
+        guard collapsed.count > limit else { return collapsed }
+        let head = collapsed.prefix(max(0, limit - 1))
         let cut = head.lastIndex(of: " ").map { head[..<$0] } ?? head
         return String(cut).trimmingCharacters(in: .punctuationCharacters.union(.whitespaces)) + "…"
+    }
+
+    /// The end of the text: whitespace collapsed, started at a word boundary after an ellipsis.
+    static func clipTail(_ text: String?) -> String? {
+        guard let text else { return nil }
+        let collapsed = text
+            .split(whereSeparator: { $0.isWhitespace || $0.isNewline })
+            .joined(separator: " ")
+        guard !collapsed.isEmpty else { return nil }
+        guard collapsed.count > maximumDictationSnippetLength else { return collapsed }
+        let tail = collapsed.suffix(maximumDictationSnippetLength - 1)
+        let cut = tail.firstIndex(of: " ").map { tail[tail.index(after: $0)...] } ?? tail
+        return "…" + String(cut)
     }
 
     /// "Alex: Privacy Lock zeroes out…", "Privacy Lock enabled", or the idle line for the mode.
@@ -126,7 +289,115 @@ public struct YapLiveActivityLine: Equatable, Sendable {
         case .ambient: return "Listening for conversation"
         case .meeting: return "Recording this meeting"
         case .voiceBridge: return "Yap Keyboard can dictate in any app"
+        case .dictating: return "Listening…"
+        case .completed: return "Saved to Yap history"
         }
+    }
+}
+
+/// Quick Catch-Up as the Live Activity shows it: a few short lines in place of the live
+/// transcript line, without opening Yap. Like `YapLiveActivityLine`, it is built by the host
+/// app *before* anything is handed to ActivityKit, so with Privacy Lock on no summary ever
+/// leaves the app.
+public struct YapLiveActivityCatchUp: Equatable, Sendable {
+    /// What the Lock Screen and the expanded Dynamic Island have room for.
+    public static let maximumBullets = 3
+    /// Two lines of small text on an iPhone.
+    public static let maximumBulletLength = 95
+    /// A bullet's size in ActivityKit's 4 KB content state, whatever script it is written in.
+    static let maximumBulletBytes = 4 * maximumBulletLength
+
+    public var windowMinutes: Int
+    /// What to show, in order: the summary's bullets, or one line saying why there are none.
+    public var bullets: [String]
+    public var isRedacted: Bool
+
+    /// - Parameter bullets: a summary's bullets, oldest first. When there are more than fit,
+    ///   the newest are kept.
+    public init(bullets: [String], window: YapCatchUpWindow, privacyLockEnabled: Bool) {
+        windowMinutes = window.minutes
+        guard !privacyLockEnabled else {
+            self.bullets = [YapLiveActivityLine.privacyLockText]
+            isRedacted = true
+            return
+        }
+        let compact = bullets.compactMap(Self.compact)
+        self.bullets = compact.isEmpty
+            ? [Self.emptyText(windowMinutes: window.minutes)]
+            : Array(compact.suffix(Self.maximumBullets))
+        isRedacted = false
+    }
+
+    public init(_ summary: YapCatchUpSummary, privacyLockEnabled: Bool) {
+        self.init(
+            bullets: summary.bullets,
+            window: summary.window,
+            privacyLockEnabled: privacyLockEnabled || summary.isPrivacyLocked
+        )
+    }
+
+    /// "Nothing heard in the last 10m".
+    public static func emptyText(windowMinutes: Int) -> String {
+        "Nothing heard in the last \(windowMinutes)m"
+    }
+
+    /// One line instead of bullets: the lock text, or that nothing was heard.
+    public var notice: String? {
+        if isRedacted {
+            return YapLiveActivityLine.privacyLockText
+        }
+        let empty = Self.emptyText(windowMinutes: windowMinutes)
+        return bullets == [empty] ? empty : nil
+    }
+
+    /// The same Catch-Up, with its bullets taken out if Privacy Lock is on. Applied once
+    /// more as the activity's state is built, in case the lock was switched on in between.
+    public func redacted(if privacyLockEnabled: Bool) -> YapLiveActivityCatchUp {
+        guard privacyLockEnabled, !isRedacted else { return self }
+        var locked = self
+        locked.bullets = [YapLiveActivityLine.privacyLockText]
+        locked.isRedacted = true
+        return locked
+    }
+
+    /// One bullet: a single line, cut at a word boundary with an ellipsis. `nil` if blank.
+    static func compact(_ bullet: String) -> String? {
+        guard var line = YapLiveActivityLine.clip(bullet, limit: maximumBulletLength) else { return nil }
+        guard line.utf8.count > maximumBulletBytes else { return line }
+        // Characters built from very many code points. Speech never produces these.
+        while !line.isEmpty, line.utf8.count > maximumBulletBytes - 3 {
+            line.removeLast()
+        }
+        return line.isEmpty ? nil : line + "…"
+    }
+}
+
+/// Which of its two bodies an Ambient or Meeting Live Activity is showing: the latest
+/// line, or Quick Catch-Up. The activity's own Catch-Up button switches between them.
+public struct YapLiveActivityPresentation: Equatable, Sendable {
+    /// The session on show; `nil` when there is no activity.
+    public private(set) var mode: YapLiveSessionMode?
+    public private(set) var showsCatchUp = false
+
+    public init() {}
+
+    /// Called with the session the activity now shows. Catch-Up belongs to the session it
+    /// was asked for in: a different one (Ambient turned into a meeting, a dictation taking
+    /// over, the session ending) starts on its live line.
+    public mutating func sessionChanged(to mode: YapLiveSessionMode?) {
+        guard mode != self.mode else { return }
+        self.mode = mode
+        showsCatchUp = false
+    }
+
+    /// "Catch-Up" asks for `true`, "Live" for `false`. Each button says what it wants
+    /// instead of flipping whatever is there, so a second tap made while the first is still
+    /// on its way changes nothing. Only sessions that collect turns have a Catch-Up.
+    /// Returns whether Catch-Up is showing afterwards.
+    @discardableResult
+    public mutating func setCatchUp(_ shows: Bool) -> Bool {
+        showsCatchUp = shows && mode?.capturesTurns == true
+        return showsCatchUp
     }
 }
 
@@ -140,23 +411,44 @@ public enum YapLiveActivityFormat {
         }
     }
 
-    /// The count next to the timer: turns for Ambient and Meeting, dictations for the voice bridge.
+    /// The count under the latest line: turns for Ambient and Meeting, dictations for the voice bridge.
     public static func countLabel(_ count: Int, mode: YapLiveSessionMode) -> String {
-        guard mode == .voiceBridge else { return turnCount(count) }
-        switch count {
-        case ..<1: return "Ready"
-        case 1: return "1 dictation"
-        default: return "\(count) dictations"
+        switch mode {
+        case .ambient, .meeting:
+            return turnCount(count)
+        case .dictating, .completed:
+            return wordCountLabel(count)
+        case .voiceBridge:
+            switch count {
+            case ..<1: return "No dictations yet"
+            case 1: return "1 dictation"
+            default: return "\(count) dictations"
+            }
         }
     }
 
-    /// Which session the Live Activity shows when several are running. A meeting is the
-    /// most specific, then Ambient, then the keyboard voice bridge.
+    /// Words in a piece of dictated text.
+    public static func wordCount(_ text: String) -> Int {
+        text.split(whereSeparator: { $0.isWhitespace || $0.isNewline }).count
+    }
+
+    /// "0 words", "1 word", "14 words".
+    public static func wordCountLabel(_ count: Int) -> String {
+        count == 1 ? "1 word" : "\(max(0, count)) words"
+    }
+
+    /// Which session the Live Activity shows when several are running. A Dynamic Island
+    /// dictation and its result come first: they are what the user just asked for. Then a
+    /// meeting, then Ambient, then the keyboard voice bridge.
     public static func activeMode(
+        isDictating: Bool = false,
+        hasDictationResult: Bool = false,
         isMeetingActive: Bool,
         isAmbientListening: Bool,
         isVoiceBridgeOn: Bool
     ) -> YapLiveSessionMode? {
+        if isDictating { return .dictating }
+        if hasDictationResult { return .completed }
         if isMeetingActive { return .meeting }
         if isAmbientListening { return .ambient }
         if isVoiceBridgeOn { return .voiceBridge }
@@ -164,11 +456,22 @@ public enum YapLiveActivityFormat {
     }
 }
 
-/// The deep links behind the Live Activity's buttons.
+/// The Live Activity's buttons. Most have a deep link that does the same from outside it;
+/// `liveLine` and `startMeeting` are buttons only, and Yap does not answer their links.
 public enum YapLiveActivityAction: String, CaseIterable, Sendable {
+    /// On an Ambient or Meeting activity: shows Quick Catch-Up in place of the live line,
+    /// without opening Yap. As a link (`yap://catchup`): opens Quick Catch-Up in Yap.
     case catchUp = "catchup"
+    /// "Live": back from Catch-Up to the latest line.
+    case liveLine = "live-line"
+    /// "Meeting" on an Ambient session: starts recording a meeting.
+    case startMeeting = "start-meeting"
     case markMoment = "mark-moment"
     case stopSession = "stop-session"
+    /// "Done" on a Dynamic Island dictation.
+    case finishDictation = "finish-dictation"
+    /// "Cancel" on a Dynamic Island dictation: throws the audio away.
+    case cancelDictation = "cancel-dictation"
 
     public var url: URL {
         URL(string: "yap://\(rawValue)")!
@@ -177,6 +480,96 @@ public enum YapLiveActivityAction: String, CaseIterable, Sendable {
     public init?(url: URL) {
         guard url.scheme?.lowercased() == "yap", let host = url.host?.lowercased() else { return nil }
         self.init(rawValue: host)
+    }
+
+    /// The word on the button. Short on purpose: an Ambient session has four in a row.
+    public var buttonTitle: String {
+        switch self {
+        case .catchUp: return "Catch-Up"
+        case .liveLine: return "Live"
+        case .startMeeting: return "Meeting"
+        case .markMoment: return "Mark"
+        case .stopSession: return "Stop"
+        case .finishDictation: return "Done"
+        case .cancelDictation: return "Cancel"
+        }
+    }
+
+    public var symbolName: String {
+        switch self {
+        case .catchUp: return "sparkles"
+        case .liveLine: return "waveform"
+        case .startMeeting: return "record.circle"
+        case .markMoment: return "bookmark"
+        case .stopSession: return "stop.fill"
+        case .finishDictation: return "checkmark"
+        case .cancelDictation: return "xmark"
+        }
+    }
+
+    /// What VoiceOver says, where the word on the button is not enough.
+    public var accessibilityLabel: String {
+        switch self {
+        case .catchUp: return "Show Catch-Up"
+        case .liveLine: return "Show latest line"
+        case .startMeeting: return "Record meeting"
+        case .markMoment: return "Mark this moment"
+        case .stopSession, .finishDictation, .cancelDictation: return buttonTitle
+        }
+    }
+
+    /// The buttons a Live Activity shows, in order.
+    ///
+    /// Ambient gets all four: Catch-Up, Meeting, Mark, Stop. A meeting has no Meeting
+    /// button. While Catch-Up is showing, its button reads "Live" and leads back.
+    public static func buttons(for mode: YapLiveSessionMode, showingCatchUp: Bool = false) -> [YapLiveActivityAction] {
+        switch mode {
+        case .ambient, .meeting:
+            var buttons: [YapLiveActivityAction] = [showingCatchUp ? .liveLine : .catchUp]
+            if mode.offersMeetingStart {
+                buttons.append(.startMeeting)
+            }
+            return buttons + [.markMoment, .stopSession]
+        case .voiceBridge:
+            // No conversation of its own to summarize: Catch-Up opens Yap.
+            return [.catchUp, .stopSession]
+        case .dictating:
+            return [.finishDictation, .cancelDictation]
+        case .completed:
+            return []
+        }
+    }
+
+    /// How wide each button in a row is.
+    ///
+    /// Equal widths when every label fits one with `minimumInset` to spare on each side:
+    /// two or three buttons do. Four on an iPhone do not ("Catch-Up" needs more than a
+    /// quarter of the row), so the room left over is shared out equally instead and the
+    /// short labels give way to the long ones. Nothing is ever narrower than its label
+    /// unless the row itself is too narrow for all of them.
+    ///
+    /// - Parameters:
+    ///   - labelWidths: what each button's symbol and word measure.
+    ///   - available: the row's width, without the gaps between buttons.
+    public static func buttonWidths(
+        labelWidths: [Double],
+        available: Double,
+        minimumInset: Double = 8
+    ) -> [Double] {
+        guard !labelWidths.isEmpty, available > 0 else {
+            return labelWidths.map { _ in 0 }
+        }
+        let count = Double(labelWidths.count)
+        let equal = available / count
+        if labelWidths.allSatisfy({ $0 + 2 * minimumInset <= equal }) {
+            return labelWidths.map { _ in equal }
+        }
+        let total = labelWidths.reduce(0, +)
+        if total <= available {
+            let share = (available - total) / count
+            return labelWidths.map { $0 + share }
+        }
+        return labelWidths.map { $0 * available / total }
     }
 }
 

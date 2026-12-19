@@ -262,6 +262,20 @@ struct SealedAudioSlice: Sendable {
     }
 }
 
+/// The audio of a slice that is still open, on the zero-anchored episode clock (16 kHz samples).
+struct UncommittedAudioTail: Sendable {
+    let episodeIndex: Int
+    let startSample: Int64
+    let endSample: Int64
+    /// Leading samples the previous rolling slice already holds (its overlap tail).
+    let overlapPrefixSamples: Int64
+    let primarySamples: [Float]
+    let secondaryMicSamples: [Float]?
+
+    var episodeRelativeStartSeconds: Double { Double(startSample) / SealedAudioSlice.sampleRate }
+    var episodeRelativeEndSeconds: Double { Double(endSample) / SealedAudioSlice.sampleRate }
+}
+
 struct AmbientVADMetrics: Codable, Equatable, Sendable {
     var totalWallSeconds: Double = 0
     var stage1AwakeSeconds: Double = 0
@@ -500,6 +514,42 @@ final class AmbientSliceStateMachine {
             return seal(trigger: .rollingHard, keepRollingTail: true)
         }
         return nil
+    }
+
+    /// A copy of the open (unsealed) slice's audio for Quick Catch-Up, newest `maxSeconds` only.
+    /// Strictly read-only: nothing is sealed, cleared or advanced, so the next `ingest` / `finish`
+    /// behaves exactly as if this was never called. Nil while idle (the pre-roll is not speech).
+    func peekUncommittedAudioTail(maxSeconds: Double? = nil) -> UncommittedAudioTail? {
+        guard state == .active, !bufPrimary.isEmpty else { return nil }
+        var chunks = bufPrimary[...]
+        var micChunks = bufMic[...]
+        let dual = isDualChannel && bufMic.count == bufPrimary.count
+        var skippedSamples: Int64 = 0
+        if let maxSeconds {
+            let keep = max(1, Int((max(0, maxSeconds) / chunkDuration).rounded(.up)))
+            if chunks.count > keep {
+                let dropped = chunks.count - keep
+                skippedSamples = Int64(chunks.prefix(dropped).reduce(0) { $0 + $1.count })
+                chunks = chunks.dropFirst(dropped)
+                if dual { micChunks = micChunks.dropFirst(dropped) }
+            }
+        }
+        var primary = flatten(Array(chunks))
+        var secondary: [Float]? = dual ? flatten(Array(micChunks)) : nil
+        if let s = secondary, s.count != primary.count {
+            let n = min(primary.count, s.count)
+            primary = Array(primary.prefix(n))
+            secondary = Array(s.prefix(n))
+        }
+        guard !primary.isEmpty else { return nil }
+        let start = max(0, sliceStartSample - episodeStartSample) + skippedSamples
+        return UncommittedAudioTail(
+            episodeIndex: currentEpisodeIndex,
+            startSample: start,
+            endSample: start + Int64(primary.count),
+            overlapPrefixSamples: max(0, sliceOverlapPrefixSamples - skippedSamples),
+            primarySamples: primary,
+            secondaryMicSamples: secondary)
     }
 
     /// Flushes any active slice at EOF, sleep, or manual stop.

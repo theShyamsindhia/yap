@@ -761,6 +761,34 @@ actor Transcriber {
         try await transcribe(samples, plan: nil).text
     }
 
+    /// Plain ASR with word times (seconds from the start of `samples`), for Quick Catch-Up's
+    /// live tail. Models without token timings return the text and no words. Nil when a
+    /// streaming take holds the recognizer, or could take it over halfway through this call.
+    func transcribeWithWordTimes(_ samples: [Float]) async throws -> QuickRecapLiveASRResult? {
+        guard activeStreamingGeneration == nil, streaming == nil || lab != nil else { return nil }
+        guard let tdt else {
+            return QuickRecapLiveASRResult(text: try await transcribe(samples, plan: nil).text)
+        }
+        try Task.checkCancellation()
+        let duration = Double(samples.count) / 16_000
+        var padded = samples
+        if padded.count < Transcriber.minimumSamples {
+            padded.append(contentsOf: [Float](repeating: 0, count: Transcriber.minimumSamples - padded.count))
+        }
+        var state = TdtDecoderState.make(decoderLayers: await tdt.decoderLayerCount)
+        let result = try await tdt.transcribe(padded, decoderState: &state)
+        try Task.checkCancellation()
+        lastInferenceAt = Date()
+        let words = buildWordTimings(from: result.tokenTimings ?? []).compactMap { timing -> QuickRecapLiveASRWord? in
+            let text = timing.word.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !text.isEmpty else { return nil }
+            let start = min(duration, max(0, timing.startTime))
+            return QuickRecapLiveASRWord(text: text, start: start, end: min(duration, max(start, timing.endTime)))
+        }
+        return QuickRecapLiveASRResult(
+            text: result.text.trimmingCharacters(in: .whitespacesAndNewlines), words: words)
+    }
+
     /// Transcribes 16 kHz mono audio. With a vocabulary plan, words that look like a misheard
     /// term are checked against the audio and replaced when it agrees.
     func transcribe(_ samples: [Float], plan: VocabularyPlan?, names: IsolatedName? = nil, locateWord: Bool = false) async throws -> Transcript {

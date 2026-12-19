@@ -376,6 +376,8 @@ final class AmbientRecordingController: @unchecked Sendable {
     static let workerSuspendWatchdogSeconds: Double = 90
     private var pendingFinalizeSlices: [PendingSliceJob] = []
     private var isDrainingFinalizeQueue = false
+    /// The job the finalizer is working on right now (already removed from the queue above).
+    private var inFlightFinalizeJob: PendingSliceJob?
     private var scratchDrain: [Float] = []
     private var scratchMic16: [Float] = []
     private var scratchSys16: [Float] = []
@@ -2360,6 +2362,7 @@ final class AmbientRecordingController: @unchecked Sendable {
         guard !shouldDeferFinalization() else { return }
         isDrainingFinalizeQueue = true
         let job = pendingFinalizeSlices.removeFirst()
+        inFlightFinalizeJob = job
         publishSnapshotLocked()
 
         let queue = finalizeQueueOverride
@@ -2373,6 +2376,7 @@ final class AmbientRecordingController: @unchecked Sendable {
             let elapsed = Date().timeIntervalSince(started)
             self.workQueue.async {
                 self.isDrainingFinalizeQueue = false
+                self.inFlightFinalizeJob = nil
                 self.logSliceBacklogIfSlowLocked(job, started: started, elapsed: elapsed)
                 // A Forget that killed the worker mid-slice is not a transcription failure.
                 let resolved = self.isForgotten(job.episodeToken) ? .forgotten : outcome
@@ -2859,6 +2863,111 @@ final class AmbientRecordingController: @unchecked Sendable {
             return read()
         }
         return workQueue.sync(execute: read)
+    }
+
+    /// The audio Ambient has captured but not yet committed to a transcript, oldest first: the
+    /// slice being finalized, the slices queued behind it, and the slice still open. Quick
+    /// Catch-Up transcribes it on demand, because a commit can trail the room by several minutes.
+    ///
+    /// Read-only: nothing is sealed, flushed or dequeued, so capture and finalization carry on
+    /// untouched. Nil when Ambient is off, privacy-muted or vault-encrypted, while a nearby peer
+    /// is muted (they can only be told apart after diarization), and when the tail is silence.
+    func liveAudioTailForCatchUp(maxTailSeconds: Double = 360, now: Date = Date()) -> LiveAmbientAudioTail? {
+        let read: () -> LiveAmbientAudioTail? = { [self] in
+            liveAudioTailLocked(maxTailSeconds: maxTailSeconds, now: now)
+        }
+        if DispatchQueue.getSpecific(key: Self.workQueueKey) != nil {
+            return read()
+        }
+        return workQueue.sync(execute: read)
+    }
+
+    private func liveAudioTailLocked(maxTailSeconds: Double, now: Date) -> LiveAmbientAudioTail? {
+        // Privacy guards first: no audio leaves the pipeline in any of these states.
+        let vaultLocked = config.ambientEncryptWithSecureEnclave && vaultBackend.isAvailable
+        guard isEnabled, !privacyMuted, !vaultLocked, maxTailSeconds > 0 else { return nil }
+        guard mutedPeerRegistry.activeMutedPeers().isEmpty else { return nil }
+
+        let rate = SealedAudioSlice.sampleRate
+        let earliest = now.addingTimeInterval(-maxTailSeconds)
+        // Transcripts store `createdAt` to the second; use the same clock so live and committed
+        // turns of one episode line up exactly.
+        let iso = ISO8601DateFormatter()
+        func clock(_ date: Date) -> Date { iso.date(from: iso.string(from: date)) ?? date }
+
+        var chunks: [LiveAudioTailChunk] = []
+        /// Appends `[startSample, ...)` minus whatever is already covered or older than the cap.
+        func append(
+            mic: [Float], system: [Float]?, startSample: Int64, coveredUntil: Int64,
+            excluded: [(start: Double, end: Double)], sessionId: String?, createdAt: Date, isOpenSlice: Bool
+        ) {
+            let capSample = Int64((earliest.timeIntervalSince(createdAt) * rate).rounded())
+            let from = max(startSample, coveredUntil, capSample)
+            let skip = Int(from - startSample)
+            guard skip < mic.count else { return }
+            var micOut = skip == 0 ? mic : Array(mic[skip...])
+            var sysOut = system.flatMap { $0.count == mic.count ? (skip == 0 ? $0 : Array($0[skip...])) : nil }
+            // Hold-to-talk dictation and Yap's own speech never reach a transcript.
+            let local = excluded.compactMap { span -> (start: Double, end: Double)? in
+                let lo = max(0, span.start - Double(from) / rate)
+                let hi = min(Double(micOut.count) / rate, span.end - Double(from) / rate)
+                return hi > lo ? (lo, hi) : nil
+            }
+            if !local.isEmpty {
+                AmbientSliceScrubber.zeroAudioSpans(&micOut, spans: local)
+                if sysOut != nil { AmbientSliceScrubber.zeroAudioSpans(&sysOut!, spans: local) }
+            }
+            chunks.append(LiveAudioTailChunk(
+                sessionId: sessionId, episodeCreatedAt: createdAt, startSample: from,
+                micSamples: micOut, systemSamples: sysOut, isOpenSlice: isOpenSlice))
+        }
+
+        // Per episode: the episode-relative sample everything before which is already accounted
+        // for (committed, or handed out by an earlier chunk, e.g. a rolling slice's overlap).
+        var covered: [UUID: Int64] = [:]
+        func coveredUntil(_ ep: EpisodeState) -> Int64 {
+            covered[ep.token] ?? Int64((ep.durationSeconds * rate).rounded())
+        }
+
+        let jobs = (inFlightFinalizeJob.map { [$0] } ?? []) + pendingFinalizeSlices
+        for job in jobs {
+            guard !isForgotten(job.episodeToken), let ep = episodes[job.episodeToken] else { continue }
+            let start = job.slice.episodeRelativeStartSample
+            let end = start + Int64(job.slice.primarySamples.count)
+            let already = coveredUntil(ep)
+            covered[ep.token] = max(already, end)
+            // Sealed while a peer was muted: only the diarized pass may touch this audio.
+            guard !job.mutedWhenSealed, end > already else { continue }
+            let relStart = Double(start) / rate
+            let spans = job.excludedSpans.compactMap { pair -> (start: Double, end: Double)? in
+                pair.count == 2 && pair[1] > pair[0] ? (relStart + pair[0], relStart + pair[1]) : nil
+            }
+            append(
+                mic: job.slice.primarySamples, system: job.slice.secondaryMicSamples, startSample: start,
+                coveredUntil: already, excluded: spans, sessionId: ep.sessionId,
+                createdAt: clock(ep.createdAt), isOpenSlice: false)
+        }
+
+        if let open = stateMachine.peekUncommittedAudioTail(maxSeconds: maxTailSeconds) {
+            // An open slice with no episode yet (a break moved it into a fresh one) starts its own clock.
+            let ep = activeEpisodeIndex == nil || activeEpisodeIndex == open.episodeIndex ? activeEpisode : nil
+            append(
+                mic: open.primarySamples, system: open.secondaryMicSamples, startSample: open.startSample,
+                coveredUntil: ep.map(coveredUntil) ?? 0, excluded: ep?.excludedSpans ?? [],
+                sessionId: ep?.sessionId,
+                createdAt: clock(ep?.createdAt ?? now.addingTimeInterval(-stateMachine.episodeElapsedSeconds)),
+                isOpenSlice: true)
+        }
+
+        guard let newest = chunks.last else { return nil }
+        let heard = chunks.reduce(0.0) { total, chunk in
+            total + max(
+                QuickRecapLiveTail.nonSilentSeconds(chunk.micSamples),
+                chunk.systemSamples.map(QuickRecapLiveTail.nonSilentSeconds) ?? 0)
+        }
+        guard heard >= QuickRecapLiveTail.minimumNonSilentSeconds else { return nil }
+        return LiveAmbientAudioTail(
+            sessionId: newest.sessionId, episodeCreatedAt: newest.episodeCreatedAt, chunks: chunks)
     }
 
     /// workQueue: the in-memory episode document (stitcher + user edits), episode-relative times.

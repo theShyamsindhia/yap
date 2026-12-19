@@ -17,18 +17,21 @@ public enum YapLiveSessionMode: String, Codable, CaseIterable, Sendable {
         switch self {
         case .ambient: return "Ambient"
         case .meeting: return "Meeting"
-        case .voiceBridge: return "Voice Ready"
+        case .voiceBridge: return "Yap Keyboard"
         case .dictating: return "Dictating"
         case .completed: return "Dictated"
         }
     }
 
+    /// One symbol per mode, no two alike: in the compact and minimal Dynamic Island it is
+    /// all there is to say which session is running. A dictation is a microphone, so it
+    /// cannot be taken for Ambient Listening's waveform.
     public var symbolName: String {
         switch self {
         case .ambient: return "waveform"
         case .meeting: return "person.2.wave.2"
         case .voiceBridge: return "keyboard"
-        case .dictating: return "waveform"
+        case .dictating: return "mic.fill"
         case .completed: return "checkmark"
         }
     }
@@ -240,7 +243,8 @@ public struct YapLiveActivityLine: Equatable, Sendable {
         self.init(
             speaker: snapshot.latestSpeaker,
             text: snapshot.latestText,
-            privacyLockEnabled: snapshot.privacyLockEnabled,
+            // The keyboard voice bridge's activity has nothing to hide, so it is never locked.
+            privacyLockEnabled: snapshot.privacyLockEnabled && YapPrivacyLock.appliesToLiveActivity(snapshot.mode),
             keepsTail: snapshot.mode == .dictating
         )
     }
@@ -288,7 +292,7 @@ public struct YapLiveActivityLine: Equatable, Sendable {
         switch mode {
         case .ambient: return "Listening for conversation"
         case .meeting: return "Recording this meeting"
-        case .voiceBridge: return "Yap Keyboard can dictate in any app"
+        case .voiceBridge: return "Dictate in any app without opening Yap"
         case .dictating: return "Listening…"
         case .completed: return "Saved to Yap history"
         }
@@ -507,6 +511,16 @@ public enum YapLiveActivityAction: String, CaseIterable, Sendable {
         }
     }
 
+    /// The word on the button for `mode`. Stopping the keyboard voice bridge is "Turn Off":
+    /// nothing is being recorded there to stop.
+    public func title(for mode: YapLiveSessionMode) -> String {
+        (self == .stopSession && mode == .voiceBridge) ? "Turn Off" : buttonTitle
+    }
+
+    public func symbolName(for mode: YapLiveSessionMode) -> String {
+        (self == .stopSession && mode == .voiceBridge) ? "power" : symbolName
+    }
+
     /// What VoiceOver says, where the word on the button is not enough.
     public var accessibilityLabel: String {
         switch self {
@@ -521,7 +535,8 @@ public enum YapLiveActivityAction: String, CaseIterable, Sendable {
     /// The buttons a Live Activity shows, in order.
     ///
     /// Ambient gets all four: Catch-Up, Meeting, Mark, Stop. A meeting has no Meeting
-    /// button. While Catch-Up is showing, its button reads "Live" and leads back.
+    /// button. While Catch-Up is showing, its button reads "Live" and leads back. The
+    /// keyboard voice bridge has one: Turn Off.
     public static func buttons(for mode: YapLiveSessionMode, showingCatchUp: Bool = false) -> [YapLiveActivityAction] {
         switch mode {
         case .ambient, .meeting:
@@ -531,8 +546,8 @@ public enum YapLiveActivityAction: String, CaseIterable, Sendable {
             }
             return buttons + [.markMoment, .stopSession]
         case .voiceBridge:
-            // No conversation of its own to summarize: Catch-Up opens Yap.
-            return [.catchUp, .stopSession]
+            // Standing by, with no conversation of its own: all there is to do is turn it off.
+            return [.stopSession]
         case .dictating:
             return [.finishDictation, .cancelDictation]
         case .completed:

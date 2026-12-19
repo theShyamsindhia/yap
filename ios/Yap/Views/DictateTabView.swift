@@ -8,30 +8,20 @@ struct DictateTabView: View {
     var body: some View {
         NavigationStack {
             List {
-                if model.bridgeWarmUntil != nil {
-                    voiceBridgeSection
+                if model.showsReturnToAppHint {
+                    returnToAppSection
                 }
 
                 dictateSection
 
                 if let banner = model.dictationStatusBanner {
-                    Section {
-                        Label(banner, systemImage: "exclamationmark.circle")
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
-                            .swipeActions {
-                                Button("Dismiss") {
-                                    model.dictationStatusBanner = nil
-                                }
-                            }
-                    }
+                    bannerSection(banner)
                 }
 
-                if hasOutput {
-                    transcriptSection
+                if isLive {
+                    liveSection
                 }
 
-                catchUpSection
                 recentSection
             }
             .listStyle(.insetGrouped)
@@ -58,44 +48,29 @@ struct DictateTabView: View {
         model.isDictating
     }
 
-    private var hasOutput: Bool {
-        (isAppDictation && !model.livePartialText.isEmpty) || !model.currentFormattedText.isEmpty
+    /// Words are coming in. A finished dictation is not repeated up here: it is the first
+    /// row under Recent.
+    private var isLive: Bool {
+        isAppDictation && !model.livePartialText.isEmpty
     }
 
-    // MARK: - Keyboard Voice Bridge
+    // MARK: - Opened By Yap Keyboard
 
-    private var voiceBridgeSection: some View {
+    /// Shown only while Yap is on screen because the keyboard woke it. The voice bridge's
+    /// own switch and settings are on the Keyboard tab.
+    private var returnToAppSection: some View {
         Section {
-            Label {
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(model.showsReturnToAppHint ? "Listening — go back to your app" : "Keyboard voice bridge is on")
-                        .font(.body.weight(.medium))
-                    Text(bridgeDetail)
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-            } icon: {
-                Image(systemName: "dot.radiowaves.left.and.right")
-                    .foregroundStyle(model.isVoiceBridgeWarm ? YapTheme.success : YapTheme.textSecondary)
+            HStack(spacing: 8) {
+                Circle()
+                    .fill(YapTheme.recording)
+                    .frame(width: 8, height: 8)
+                    .accessibilityHidden(true)
+                Text("Listening — return to your app")
+                    .font(.body.weight(.medium))
             }
-            .padding(.vertical, 2)
-
-            Button {
-                model.stopVoiceBridge()
-            } label: {
-                Label("Turn Off", systemImage: "power")
-            }
-            .accessibilityIdentifier("home_bridge_stop")
+            .accessibilityElement(children: .combine)
+            .accessibilityIdentifier("home_return_to_app")
         }
-    }
-
-    private var bridgeDetail: String {
-        let until = model.bridgeWarmUntil.map { $0.formatted(date: .omitted, time: .shortened) } ?? ""
-        if model.showsReturnToAppHint {
-            return "Tap the back arrow at the top left of the screen. Yap Keyboard keeps dictating there without opening Yap again until \(until)."
-        }
-        return "Yap Keyboard can dictate without opening Yap until \(until). iOS shows the microphone indicator while this is on; audio is discarded unless you are dictating."
     }
 
     // MARK: - Dictate
@@ -113,30 +88,39 @@ struct DictateTabView: View {
                 .accessibilityLabel(isAppDictation ? "Stop Dictation" : "Dictate")
                 .accessibilityIdentifier("home_dictate_orb")
 
-                YapWaveformView(
-                    level: model.audioLevel,
-                    isActive: isAppDictation,
-                    barCount: 17,
-                    tint: YapTheme.textPrimary,
-                    maxBarHeight: 22
-                )
-                .opacity(isAppDictation ? 1 : 0)
+                VStack(spacing: 4) {
+                    // One slot: the prompt while idle, the waveform while listening. They
+                    // trade places, so there is no empty band waiting for the waveform.
+                    ZStack {
+                        if isAppDictation {
+                            YapWaveformView(
+                                level: model.audioLevel,
+                                isActive: true,
+                                barCount: 17,
+                                tint: YapTheme.textPrimary,
+                                maxBarHeight: 22
+                            )
+                            .transition(.opacity)
+                        } else {
+                            Text("Tap to Dictate")
+                                .font(.headline)
+                                .transition(.opacity)
+                        }
+                    }
+                    .frame(height: 24)
 
-                VStack(spacing: 3) {
-                    HStack(spacing: 7) {
+                    HStack(spacing: 6) {
                         if isAppDictation {
                             Circle()
                                 .fill(YapTheme.recording)
-                                .frame(width: 8, height: 8)
+                                .frame(width: 7, height: 7)
                                 .transition(.scale.combined(with: .opacity))
                         }
-                        Text(isAppDictation ? "Listening" : "Tap to Dictate")
-                            .font(.headline)
+                        Text(isAppDictation ? "Listening" : engineCaption)
                     }
-                    Text(engineCaption)
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                        .multilineTextAlignment(.center)
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .accessibilityIdentifier("home_dictate_caption")
                 }
             }
             .frame(maxWidth: .infinity)
@@ -149,138 +133,49 @@ struct DictateTabView: View {
         }
     }
 
+    /// The engine a dictation would really use right now, not the one that was chosen:
+    /// Parakeet only once its model is on this iPhone.
     private var engineCaption: String {
-        if model.speechService.isRunningOnSimulator {
-            return "\(model.settings.speechEngine.shortName) · Simulator plays a scripted phrase"
-        }
-        return "\(model.settings.speechEngine.shortName) · On this iPhone only"
-    }
-
-    // MARK: - Transcript
-
-    private var transcriptSection: some View {
-        let isLive = isAppDictation && !model.livePartialText.isEmpty
-        let text = isLive ? model.livePartialText : model.currentFormattedText
-        let wasCleaned = !isLive && !model.currentRawText.isEmpty && model.currentRawText != model.currentFormattedText
-
-        return Section {
-            Text(text)
-                .font(.body)
-                .foregroundStyle(isLive ? .secondary : .primary)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .textSelection(.enabled)
-                .accessibilityIdentifier("home_transcript_text")
-
-            if !isLive {
-                HStack(spacing: 10) {
-                    Button {
-                        model.copyToClipboard(text)
-                        show("Copied")
-                    } label: {
-                        actionLabel("Copy", systemImage: "doc.on.doc")
-                    }
-                    .buttonStyle(.bordered)
-
-                    ShareLink(item: text) {
-                        actionLabel("Share", systemImage: "square.and.arrow.up")
-                    }
-                    .buttonStyle(.bordered)
-
-                    Spacer()
-
-                    Button("Clear") {
-                        model.clearCurrentOutput()
-                    }
-                    .buttonStyle(.borderless)
-                    .foregroundStyle(.secondary)
-                }
-                .font(.subheadline)
-            }
-        } header: {
-            Text(isLive ? "Listening" : "Last Dictation")
-        } footer: {
-            if wasCleaned {
-                Text("Fillers and restarts were cleaned up on this iPhone.")
-            }
+        switch model.effectiveSpeechEngine {
+        case .parakeetLocal: return "Parakeet · On device"
+        case .appleOnDevice: return "Apple Speech · On device"
         }
     }
 
-    /// A compact icon-and-title label. A plain `Label` inside a list row reserves the row's
-    /// icon column, which is too wide for a small bordered button.
-    private func actionLabel(_ title: String, systemImage: String) -> some View {
-        HStack(spacing: 6) {
-            Image(systemName: systemImage)
-            Text(title)
-        }
-        .fixedSize()
-    }
+    // MARK: - Error Banner
 
-    // MARK: - Quick Catch-Up
-
-    private var catchUpSection: some View {
-        let summary = model.catchUpSummary
-        return Section {
-            Picker("Window", selection: Binding(
-                get: { model.selectedCatchUpWindow },
-                set: { model.setCatchUpWindow($0) }
-            )) {
-                ForEach(YapCatchUpWindow.allCases) { window in
-                    Text(window.displayTitle).tag(window)
-                }
-            }
-            .pickerStyle(.segmented)
-            .accessibilityIdentifier("home_catchup_picker")
-
-            if summary.isPrivacyLocked {
-                Label("Privacy Lock is on. Summaries are hidden.", systemImage: "lock.fill")
+    private func bannerSection(_ banner: String) -> some View {
+        Section {
+            HStack(alignment: .firstTextBaseline, spacing: 10) {
+                Label(banner, systemImage: "exclamationmark.circle")
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
-            } else if summary.isEmpty {
-                Text("Nothing was said in the last \(model.selectedCatchUpWindow.displayTitle).")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 Button {
-                    model.seedSampleConversation()
+                    model.dictationStatusBanner = nil
                 } label: {
-                    Label("Load Sample Conversation", systemImage: "text.bubble")
-                }
-            } else {
-                VStack(alignment: .leading, spacing: 8) {
-                    Text(summary.headline)
-                        .font(.subheadline.weight(.semibold))
-                    ForEach(Array(summary.bullets.enumerated()), id: \.offset) { _, bullet in
-                        HStack(alignment: .firstTextBaseline, spacing: 8) {
-                            Text("•")
-                                .foregroundStyle(.secondary)
-                            Text(bullet)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-                        .font(.subheadline)
-                    }
-                    Text(summary.timeSpanDescription)
-                        .font(.footnote)
+                    Image(systemName: "xmark")
+                        .font(.footnote.weight(.semibold))
                         .foregroundStyle(.secondary)
+                        .frame(width: 28, height: 28)
+                        .contentShape(Rectangle())
                 }
-                .padding(.vertical, 2)
-
-                Button {
-                    model.copyToClipboard(summary.shareableText)
-                    show("Copied")
-                } label: {
-                    Label("Copy Summary", systemImage: "doc.on.doc")
-                }
-
-                Button {
-                    model.toggleReadAloudCatchUp()
-                } label: {
-                    Label(
-                        model.speechService.isSpeakingCatchUp ? "Stop Reading" : "Read Aloud",
-                        systemImage: model.speechService.isSpeakingCatchUp ? "stop.circle" : "speaker.wave.2"
-                    )
-                }
+                .buttonStyle(.borderless)
+                .accessibilityLabel("Dismiss")
+                .accessibilityIdentifier("home_banner_dismiss")
             }
-        } header: {
-            Text("Quick Catch-Up")
+        }
+    }
+
+    // MARK: - Live Transcript
+
+    private var liveSection: some View {
+        Section {
+            Text(model.livePartialText)
+                .font(.body)
+                .foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .accessibilityIdentifier("home_transcript_text")
         }
     }
 
@@ -294,19 +189,23 @@ struct DictateTabView: View {
                     .foregroundStyle(.secondary)
             } else {
                 ForEach(model.history.prefix(30)) { item in
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(item.formattedText)
-                            .font(.body)
-                            .lineLimit(4)
-                        HStack(spacing: 5) {
-                            Image(systemName: item.source.symbolName)
-                                .imageScale(.small)
-                            Text("\(item.source.displayLabel) · \(item.createdAt.formatted(date: .omitted, time: .shortened)) · \(item.wordCount) words")
+                    NavigationLink {
+                        DictationDetailView(item: item)
+                    } label: {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(item.formattedText)
+                                .font(.body)
+                                .lineLimit(4)
+                            HStack(spacing: 5) {
+                                Image(systemName: item.source.symbolName)
+                                    .imageScale(.small)
+                                Text("\(item.source.displayLabel) · \(item.createdAt.formatted(date: .omitted, time: .shortened)) · \(item.wordCount) words")
+                            }
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
                         }
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
+                        .padding(.vertical, 2)
                     }
-                    .padding(.vertical, 2)
                     .swipeActions(edge: .trailing) {
                         Button(role: .destructive) {
                             model.deleteHistoryItem(item)
@@ -352,6 +251,77 @@ struct DictateTabView: View {
                 toast = nil
             }
         }
+    }
+}
+
+/// One dictation in full: all of its text, selectable, with Copy and Share.
+struct DictationDetailView: View {
+    let item: YapDictationItem
+
+    @EnvironmentObject private var model: YapAppModel
+    @Environment(\.dismiss) private var dismiss
+    @State private var copied = false
+
+    private var wasCleaned: Bool {
+        !item.rawText.isEmpty && item.rawText != item.formattedText
+    }
+
+    var body: some View {
+        List {
+            Section {
+                Text(item.formattedText)
+                    .font(.body)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .accessibilityIdentifier("dictation_detail_text")
+            } footer: {
+                Text(details)
+            }
+
+            Section {
+                Button {
+                    model.copyToClipboard(item.formattedText)
+                    copied = true
+                } label: {
+                    Label(copied ? "Copied" : "Copy", systemImage: copied ? "checkmark" : "doc.on.doc")
+                }
+                .accessibilityIdentifier("dictation_detail_copy")
+
+                ShareLink(item: item.formattedText) {
+                    Label("Share", systemImage: "square.and.arrow.up")
+                }
+            }
+
+            if wasCleaned {
+                Section {
+                    Text(item.rawText)
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                } header: {
+                    Text("As Spoken")
+                } footer: {
+                    Text("Fillers and restarts were cleaned up on this iPhone.")
+                }
+            }
+
+            Section {
+                Button("Delete Dictation", role: .destructive) {
+                    model.deleteHistoryItem(item)
+                    dismiss()
+                }
+            }
+        }
+        .listStyle(.insetGrouped)
+        .navigationTitle("Dictation")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+
+    /// "Keyboard · Today at 3:11 PM · 14 words".
+    private var details: String {
+        let when = item.createdAt.formatted(date: .abbreviated, time: .shortened)
+        return "\(item.source.displayLabel) · \(when) · \(item.wordCount) words"
     }
 }
 

@@ -113,6 +113,13 @@ public enum YapModelTier: String, Codable, CaseIterable, Identifiable, Comparabl
         self = engine == .appleOnDevice ? .core : .smart
     }
 
+    /// The tier dictation is really running on: the one that was chosen, unless its packs
+    /// are not all on this iPhone yet. Choosing Studio does not make it Studio until the
+    /// download has finished.
+    public static func active(selected: YapModelTier, installed: YapModelTier) -> YapModelTier {
+        min(selected, installed)
+    }
+
     // MARK: Recommendation
 
     /// Free space kept clear on top of a download, so installing never fills the disk.
@@ -205,6 +212,55 @@ public struct YapModelTierPlan: Equatable, Sendable {
 
     public var isInstalled: Bool {
         missing.isEmpty
+    }
+}
+
+// MARK: - Removing Downloads
+
+/// A group of downloaded packs that can be removed on its own.
+public enum YapModelRemoval: String, CaseIterable, Identifiable, Sendable {
+    /// Speaker separation and voice detection: what Studio adds to Smart.
+    case studioExtras
+    /// Parakeet speech recognition.
+    case parakeet
+
+    public var id: String { rawValue }
+
+    public var components: [YapModelComponent] {
+        switch self {
+        case .studioExtras: return [.speakers, .voiceActivity]
+        case .parakeet: return [.parakeet]
+        }
+    }
+
+    public var name: String {
+        switch self {
+        case .studioExtras: return "Studio Extras"
+        case .parakeet: return "Parakeet"
+        }
+    }
+
+    /// The highest tier that still works once this is gone.
+    public var tierAfterRemoval: YapModelTier {
+        switch self {
+        case .studioExtras: return .smart
+        case .parakeet: return .core
+        }
+    }
+
+    public func bytes(in installedBytes: [YapModelComponent: Int64]) -> Int64 {
+        components.reduce(0) { $0 + max(0, installedBytes[$1] ?? 0) }
+    }
+
+    /// "Remove Studio Extras · 15 MB", "Remove Parakeet · 493 MB".
+    public func title(installedBytes: [YapModelComponent: Int64]) -> String {
+        "Remove \(name) · \(YapByteSize.format(bytes(in: installedBytes)))"
+    }
+
+    /// What can be removed right now, given what is on disk: anything that would show as
+    /// at least 1 MB, the remains of an unfinished download included.
+    public static func available(installedBytes: [YapModelComponent: Int64]) -> [YapModelRemoval] {
+        allCases.filter { $0.bytes(in: installedBytes) >= YapByteSize.megabyte / 2 }
     }
 }
 

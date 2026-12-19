@@ -111,7 +111,10 @@ final class YapLiveActivityManager {
         }
 
         guard let current = activity else {
-            guard !dismissedByUser, isAvailable else { return }
+            guard !dismissedByUser, isAvailable else {
+                yapLog(.island, "activity.not_started", ["dismissed": dismissedByUser, "allowed": isAvailable])
+                return
+            }
             // A finished dictation may still be lingering on the Lock Screen.
             await endOthers(keeping: nil)
             do {
@@ -122,7 +125,12 @@ final class YapLiveActivityManager {
                 )
                 shown = state
                 isShowing = true
+                yapLog(.island, "activity.start", ["mode": state.mode.rawValue])
             } catch {
+                yapLog(.island, "activity.start_failed", [
+                    "mode": state.mode.rawValue,
+                    "code": YapDiagnosticLog.code(for: error)
+                ])
                 // Not allowed right now (Low Power Mode limits, too many activities, or the
                 // app is in the background outside an App Intent). Whatever is running
                 // carries on without it.
@@ -132,6 +140,16 @@ final class YapLiveActivityManager {
         }
 
         guard state != shown else { return }
+        // Only what changed about the session is worth a line, not every new word or level.
+        if state.mode != shown?.mode || state.isPaused != shown?.isPaused
+            || state.showingCatchUp != shown?.showingCatchUp || state.isPrivacyLocked != shown?.isPrivacyLocked {
+            yapLog(.island, "activity.update", [
+                "mode": state.mode.rawValue,
+                "paused": state.isPaused,
+                "catch_up": state.showingCatchUp,
+                "locked": state.isPrivacyLocked
+            ])
+        }
         await current.update(ActivityContent(state: state, staleDate: nil))
         shown = state
     }
@@ -142,6 +160,7 @@ final class YapLiveActivityManager {
         shown = nil
         guard let current = activity else { return }
         activity = nil
+        yapLog(.island, "activity.stop", ["lingers": final != nil])
         if let final, let until, until > Date() {
             await current.end(ActivityContent(state: final, staleDate: nil), dismissalPolicy: .after(until))
         } else {

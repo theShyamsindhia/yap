@@ -61,13 +61,31 @@ final class YapModelStorageManager: ObservableObject {
         )
     }
 
-    func bar(selected tier: YapModelTier) -> YapStorageBar {
+    /// The tier being downloaded right now, if any.
+    var installingTier: YapModelTier? {
+        if case .installing(let tier, _, _) = activity { return tier }
+        return nil
+    }
+
+    /// The storage bar. What is still to come is only shown for a download that is running:
+    /// choosing a tier no longer reserves anything.
+    var bar: YapStorageBar {
         YapStorageBar(
             modelBytes: reading.modelBytes,
-            pendingBytes: plan(for: tier).downloadBytes,
+            pendingBytes: installingTier.map { plan(for: $0).downloadBytes } ?? 0,
             freeBytes: reading.freeBytes,
             totalBytes: reading.totalBytes
         )
+    }
+
+    /// Bytes on disk for the packs of `tier`.
+    func installedBytes(for tier: YapModelTier) -> Int64 {
+        tier.components.reduce(Int64(0)) { $0 + (reading.componentBytes[$1] ?? 0) }
+    }
+
+    /// What can be removed right now.
+    var removals: [YapModelRemoval] {
+        YapModelRemoval.available(installedBytes: reading.componentBytes)
     }
 
     /// The highest tier whose packs are all on disk.
@@ -295,26 +313,28 @@ final class YapModelStorageManager: ObservableObject {
         }
     }
 
-    // MARK: - Trim / Reclaim Space
+    // MARK: - Removing Downloads
 
-    /// Deletes the cached weights `tier` does not need. Nothing else is removed.
-    func trim(to tier: YapModelTier) async {
+    /// Deletes the cached weights of one group of packs. Nothing else is removed.
+    func remove(_ removal: YapModelRemoval) async {
         guard activity == .idle else { return }
         activity = .trimming
         notice = nil
 
-        let doomed = tier.componentsAbove
+        let doomed = removal.components
         if doomed.contains(.parakeet) {
             // Core ML keeps the files open while the model is loaded.
             await speech.releaseParakeet()
         }
-        let removeEverything = tier == .core
+        // With nothing of Yap's left afterwards, clear the model cache folders outright, so
+        // the remains of an unfinished download go too.
+        let remaining = Set(reading.componentBytes.filter { $0.value > 0 }.keys).subtracting(doomed)
+        let removeEverything = remaining.isEmpty
         await Task.detached(priority: .utility) {
             for component in doomed {
                 try? FileManager.default.removeItem(at: Self.directory(for: component))
             }
             if removeEverything {
-                // Core keeps no weights at all, so clear the model cache folders outright.
                 for root in Self.cacheRoots() where Self.isModelCacheRoot(root) {
                     try? FileManager.default.removeItem(at: root)
                 }

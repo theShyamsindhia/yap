@@ -413,6 +413,8 @@ public struct YapSettings: Codable, Equatable, Sendable {
     public var autoPasteToMacEnabled: Bool
     /// Which on-device model packs Yap keeps on this iPhone. Drives `speechEngine`.
     public var modelTier: YapModelTier
+    /// Send diagnostic events (never transcripts) to the paired Mac's `iphone.log` with each sync.
+    public var syncDiagnosticLogsToMac: Bool
     /// Includes tombstones. Use `activeVocabulary` for anything user-facing.
     public var vocabulary: [YapVocabularyEntry]
     /// Includes tombstones. Use `activeSnippets` for anything user-facing.
@@ -435,6 +437,7 @@ public struct YapSettings: Codable, Equatable, Sendable {
         bridgeKeepWarmMinutes: Int = 15,
         autoPasteToMacEnabled: Bool = true,
         modelTier: YapModelTier? = nil,
+        syncDiagnosticLogsToMac: Bool = true,
         vocabulary: [YapVocabularyEntry] = YapSettings.defaultVocabulary,
         snippets: [YapSnippet] = YapSettings.defaultSnippets
     ) {
@@ -452,6 +455,7 @@ public struct YapSettings: Codable, Equatable, Sendable {
         self.bridgeKeepWarmMinutes = bridgeKeepWarmMinutes
         self.autoPasteToMacEnabled = autoPasteToMacEnabled
         self.modelTier = modelTier ?? YapModelTier(engine: speechEngine)
+        self.syncDiagnosticLogsToMac = syncDiagnosticLogsToMac
         self.vocabulary = vocabulary
         self.snippets = snippets
     }
@@ -478,6 +482,7 @@ public struct YapSettings: Codable, Equatable, Sendable {
         autoPasteToMacEnabled = try c.decodeIfPresent(Bool.self, forKey: .autoPasteToMacEnabled) ?? d.autoPasteToMacEnabled
         // Settings saved before tiers existed keep the engine the user had picked.
         modelTier = try c.decodeIfPresent(YapModelTier.self, forKey: .modelTier) ?? YapModelTier(engine: speechEngine)
+        syncDiagnosticLogsToMac = try c.decodeIfPresent(Bool.self, forKey: .syncDiagnosticLogsToMac) ?? d.syncDiagnosticLogsToMac
         vocabulary = try c.decodeIfPresent([YapVocabularyEntry].self, forKey: .vocabulary) ?? d.vocabulary
         snippets = try c.decodeIfPresent([YapSnippet].self, forKey: .snippets) ?? d.snippets
     }
@@ -716,13 +721,21 @@ public enum YapBridgeLogic {
         return now.timeIntervalSince(requestedAt) >= timeout
     }
 
+    /// Whether Yap Keyboard starts listening by itself as it appears.
+    ///
+    /// - Parameters:
+    ///   - isQwerty: the letter keys are showing. Someone who switched to typing gets to type.
+    ///   - hostIsCapturing: Yap is already taking a dictation (in the app, from the Action
+    ///     Button). A second one would cut it off.
     public static func shouldAutoListen(
         hasFullAccess: Bool,
         autoListenEnabled: Bool,
         isWarm: Bool,
-        isBusy: Bool
+        isBusy: Bool,
+        isQwerty: Bool = false,
+        hostIsCapturing: Bool = false
     ) -> Bool {
-        hasFullAccess && autoListenEnabled && isWarm && !isBusy
+        hasFullAccess && autoListenEnabled && isWarm && !isBusy && !isQwerty && !hostIsCapturing
     }
 
     public static func isStale(
@@ -740,10 +753,19 @@ public struct YapKeyboardPendingRequest: Codable, Equatable, Sendable {
     public var id: UUID
     public var startedAt: TimeInterval
     public var trigger: YapDictationTrigger
+    /// The field the dictation was asked for in, so its text is never inserted into another
+    /// one. `nil` for a request saved by a build that did not record it.
+    public var anchor: YapDocumentAnchor?
 
-    public init(id: UUID = UUID(), startedAt: Date = Date(), trigger: YapDictationTrigger = .tap) {
+    public init(
+        id: UUID = UUID(),
+        startedAt: Date = Date(),
+        trigger: YapDictationTrigger = .tap,
+        anchor: YapDocumentAnchor? = nil
+    ) {
         self.id = id
         self.startedAt = startedAt.timeIntervalSince1970
         self.trigger = trigger
+        self.anchor = anchor
     }
 }

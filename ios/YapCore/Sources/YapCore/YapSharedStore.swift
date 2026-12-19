@@ -102,6 +102,7 @@ public final class YapSharedStore: @unchecked Sendable {
         case keyboardRequest = "yap.shared.keyboardRequest.v1"
         case syncState = "yap.shared.syncState.v1"
         case bookmarks = "yap.shared.bookmarks.v1"
+        case keyboardSetup = "yap.shared.keyboardSetup.v1"
     }
 
     public let appGroupID: String
@@ -208,8 +209,26 @@ public final class YapSharedStore: @unchecked Sendable {
         saveTurns(turns)
     }
 
+    /// Removes everything from the timeline, and remembers what was removed so a later
+    /// sync with the Mac does not bring it back.
     public func clearTurns() {
+        let removed = loadTurns().map(\.id)
         saveTurns([])
+        rememberDeletedTurns(removed)
+    }
+
+    public func deleteTurn(id: UUID) {
+        var turns = loadTurns()
+        turns.removeAll { $0.id == id }
+        saveTurns(turns)
+        rememberDeletedTurns([id])
+    }
+
+    private func rememberDeletedTurns(_ ids: [UUID]) {
+        guard !ids.isEmpty else { return }
+        var sync = loadSyncState()
+        sync.rememberDeletedTurns(ids)
+        saveSyncState(sync)
     }
 
     // MARK: - Meetings
@@ -285,6 +304,23 @@ public final class YapSharedStore: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         removeUnlocked(for: .keyboardRequest)
+    }
+
+    // MARK: - Keyboard Setup
+
+    /// What Yap Keyboard last reported about itself; `nil` until it has been seen once.
+    public func loadKeyboardSetupStatus() -> YapKeyboardSetupStatus? {
+        load(YapKeyboardSetupStatus.self, for: .keyboardSetup)
+    }
+
+    /// Called by Yap Keyboard each time it appears. Only a change in Full Access is
+    /// announced; the time it was last seen is just written down.
+    public func saveKeyboardSetupStatus(_ status: YapKeyboardSetupStatus) {
+        let previous = loadKeyboardSetupStatus()
+        save(status, for: .keyboardSetup, mirrorToDefaults: false)
+        if previous?.hasFullAccess != status.hasFullAccess {
+            notifier?.post(.storeUpdated)
+        }
     }
 
     // MARK: - Warm Voice Bridge Heartbeat
@@ -418,6 +454,12 @@ public final class YapSharedStore: @unchecked Sendable {
         if bookmarks.count > Self.bookmarkLimit {
             bookmarks.removeFirst(bookmarks.count - Self.bookmarkLimit)
         }
+        save(bookmarks, for: .bookmarks, mirrorToDefaults: false)
+    }
+
+    public func deleteBookmark(id: UUID) {
+        var bookmarks = loadBookmarks()
+        bookmarks.removeAll { $0.id == id }
         save(bookmarks, for: .bookmarks, mirrorToDefaults: false)
     }
 

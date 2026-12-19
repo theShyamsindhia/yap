@@ -1,65 +1,112 @@
 import SwiftUI
 import YapCore
 
-/// Settings → Model Storage & Tiers. The iPhone counterpart of the Mac's section of the
-/// same name: a storage bar, a recommendation for this device, three tiers to choose from,
-/// and Install / Upgrade / Trim for the chosen one.
-struct ModelStorageSection: View {
+/// The one row Settings shows for speech models: which tier is in use and how much room it
+/// takes, "Smart · 498 MB". Everything else is a push away, in `SpeechModelsView`.
+struct SpeechModelsRow: View {
     @EnvironmentObject private var model: YapAppModel
     @ObservedObject var storage: YapModelStorageManager
 
-    @State private var trimTarget: YapModelTier?
-
-    private var selected: YapModelTier {
-        model.settings.modelTier
-    }
-
     var body: some View {
-        Section {
-            storageRow
-
-            ForEach(YapModelTier.allCases) { tier in
-                tierRow(tier)
+        NavigationLink {
+            SpeechModelsView(storage: storage)
+        } label: {
+            LabeledContent {
+                Text(summary)
+                    .monospacedDigit()
+            } label: {
+                YapRowLabel("Speech Models", systemImage: "cpu")
             }
-
-            actionRows
-        } header: {
-            Text("Model Storage & Tiers")
-        } footer: {
-            Text("Models run on this iPhone only. Until a tier has finished downloading, dictation uses Apple's on-device speech. Trimming removes downloaded model files and nothing else: your dictations, vocabulary, snippets and Ambient turns stay.")
         }
+        .accessibilityIdentifier("settings_speech_models")
         .task {
             await storage.refresh()
         }
-        .confirmationDialog(
-            trimTitle,
-            isPresented: Binding(
-                get: { trimTarget != nil },
-                set: { if !$0 { trimTarget = nil } }
-            ),
-            titleVisibility: .visible
-        ) {
-            Button("Remove Model Files", role: .destructive) {
-                guard let target = trimTarget else { return }
-                Task {
-                    await storage.trim(to: target)
-                }
-            }
-        } message: {
-            Text("Only downloaded model files are removed. You can download them again at any time.")
-        }
     }
 
-    private var trimTitle: String {
-        guard let target = trimTarget else { return "" }
-        let bytes = YapByteSize.format(storage.plan(for: target).reclaimableBytes)
-        return "Reclaim \(bytes)?"
+    private var summary: String {
+        if let installing = storage.installingTier {
+            return "Downloading \(installing.displayName)…"
+        }
+        guard storage.reading.hasMeasured else {
+            return model.settings.modelTier.displayName
+        }
+        let tier = model.activeModelTier
+        guard tier != .core else { return "\(tier.displayName) · Built In" }
+        return "\(tier.displayName) · \(YapByteSize.format(storage.installedBytes(for: tier)))"
+    }
+}
+
+/// Settings → Speech Models: how much room the models take, the three tiers, and what can
+/// be removed again.
+///
+/// The checkmark is on the tier dictation is really running on. Choosing a tier that is not
+/// on this iPhone yet starts its download right there on its row, and the checkmark only
+/// moves once that has finished.
+struct SpeechModelsView: View {
+    @EnvironmentObject private var model: YapAppModel
+    @ObservedObject var storage: YapModelStorageManager
+
+    @State private var confirmingRemoval: YapModelRemoval?
+
+    private var activeTier: YapModelTier {
+        model.activeModelTier
+    }
+
+    var body: some View {
+        Form {
+            Section {
+                storageRow
+            }
+
+            Section {
+                ForEach(YapModelTier.allCases) { tier in
+                    tierRow(tier)
+                }
+            } header: {
+                Text("Tier")
+            } footer: {
+                VStack(alignment: .leading, spacing: 6) {
+                    if let notice = storage.notice {
+                        Text(notice)
+                            .foregroundStyle(YapTheme.danger)
+                            .accessibilityIdentifier("model_storage_notice")
+                    }
+                    Text("Models run on this iPhone only. Dictation keeps using the tier with the checkmark until another one has finished downloading.")
+                }
+            }
+
+            if storage.activity == .trimming {
+                Section {
+                    HStack(spacing: 10) {
+                        ProgressView()
+                        Text("Removing model files…")
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            } else if storage.reading.hasMeasured, storage.installingTier == nil, !storage.removals.isEmpty {
+                Section {
+                    ForEach(storage.removals) { removal in
+                        removalButton(removal)
+                    }
+                } header: {
+                    Text("Downloaded")
+                } footer: {
+                    Text("Only downloaded model files are removed. Your dictations, vocabulary, snippets and Ambient turns stay.")
+                }
+            }
+        }
+        .navigationTitle("Speech Models")
+        .navigationBarTitleDisplayMode(.inline)
+        .task {
+            await storage.refresh()
+        }
     }
 
     // MARK: - Storage Bar
 
     private var storageRow: some View {
-        let bar = storage.bar(selected: selected)
+        let bar = storage.bar
         return VStack(alignment: .leading, spacing: 10) {
             YapStorageBarView(bar: bar)
                 .frame(height: 10)
@@ -90,15 +137,17 @@ struct ModelStorageSection: View {
     }
 
     private func barSummary(_ bar: YapStorageBar) -> String {
-        "\(YapByteSize.format(bar.bytes(for: .models))) of Yap models, \(YapByteSize.format(storage.reading.freeBytes)) free"
+        "\(YapByteSize.format(bar.bytes(for: .models))) of Yap models, \(YapByteSize.format(bar.bytes(for: .other))) other, \(YapByteSize.format(storage.reading.freeBytes)) free"
     }
 
+    /// Every color in the bar is named here, the large gray part included.
     @ViewBuilder
     private func legendItems(_ bar: YapStorageBar) -> some View {
-        legend(.models, "Models", bar.bytes(for: .models))
+        legend(.models, "Yap Models", bar.bytes(for: .models))
         if bar.bytes(for: .pending) > 0 {
-            legend(.pending, "To Download", bar.bytes(for: .pending))
+            legend(.pending, "Downloading", bar.bytes(for: .pending))
         }
+        legend(.other, "Other", bar.bytes(for: .other))
         legend(.free, "Free", bar.bytes(for: .free) + bar.bytes(for: .pending))
     }
 
@@ -116,20 +165,38 @@ struct ModelStorageSection: View {
 
     // MARK: - Tier Rows
 
+    @ViewBuilder
     private func tierRow(_ tier: YapModelTier) -> some View {
-        let isSelected = tier == selected
+        let isActive = storage.reading.hasMeasured ? tier == activeTier : tier == .core
+        let isInstalled = tier == .core || (storage.reading.hasMeasured && storage.plan(for: tier).isInstalled)
+
+        if isInstalled, !isActive {
+            // On this iPhone already: tapping the row switches to it.
+            Button {
+                YapHaptics.light()
+                model.selectModelTier(tier)
+            } label: {
+                tierLabel(tier, isActive: false)
+            }
+            .disabled(storage.isBusy)
+            .accessibilityIdentifier("model_tier_\(tier.rawValue)")
+        } else {
+            tierLabel(tier, isActive: isActive)
+                .accessibilityElement(children: .contain)
+                .accessibilityIdentifier("model_tier_\(tier.rawValue)")
+        }
+    }
+
+    private func tierLabel(_ tier: YapModelTier, isActive: Bool) -> some View {
         let isRecommended = storage.reading.hasMeasured && storage.recommendation.tier == tier
-        return Button {
-            guard !isSelected else { return }
-            YapHaptics.light()
-            model.selectModelTier(tier)
-        } label: {
+        return VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .top, spacing: 12) {
                 VStack(alignment: .leading, spacing: 3) {
                     HStack(spacing: 8) {
                         Text(tier.displayName)
                             .font(.body.weight(.medium))
                             .foregroundStyle(YapTheme.textPrimary)
+                            .accessibilityLabel(isActive ? "\(tier.displayName), in use" : tier.displayName)
                         if isRecommended {
                             Text("Recommended")
                                 .font(.caption2.weight(.medium))
@@ -143,136 +210,141 @@ struct ModelStorageSection: View {
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
-                    Text(status(for: tier))
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                        .monospacedDigit()
+                    if let status = status(for: tier) {
+                        Text(status)
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                            .monospacedDigit()
+                    }
                 }
                 Spacer(minLength: 8)
-                // The one orange mark on the page: which tier is in use.
+                // The one orange mark on the page: the tier that is in use.
                 Image(systemName: "checkmark")
                     .font(.body.weight(.semibold))
                     .foregroundStyle(YapTheme.accent)
-                    .opacity(isSelected ? 1 : 0)
+                    .opacity(isActive ? 1 : 0)
                     .padding(.top, 2)
+                    .accessibilityHidden(true)
             }
-            .padding(.vertical, 2)
-            .contentShape(Rectangle())
+
+            tierAction(tier)
         }
-        .buttonStyle(.plain)
-        .disabled(storage.isBusy)
-        .accessibilityElement(children: .combine)
-        .accessibilityAddTraits(isSelected ? [.isSelected, .isButton] : .isButton)
-        .accessibilityIdentifier("model_tier_\(tier.rawValue)")
+        .padding(.vertical, 2)
+        .contentShape(Rectangle())
     }
 
-    private func status(for tier: YapModelTier) -> String {
-        guard tier != .core else { return "Built in · no download" }
+    /// "Installed · 493 MB" for what is on disk; nothing for a tier whose row carries a
+    /// Download button or a progress bar that says it already.
+    private func status(for tier: YapModelTier) -> String? {
+        guard tier != .core else { return "Built in · No download" }
         guard storage.reading.hasMeasured else { return tier.sizeLabel }
-        let plan = storage.plan(for: tier)
-        if plan.isInstalled {
-            let bytes = tier.components.reduce(Int64(0)) { $0 + (storage.reading.componentBytes[$1] ?? 0) }
-            return "Installed · \(YapByteSize.format(bytes))"
-        }
-        if plan.downloadBytes < tier.approxBytes {
-            return "\(tier.sizeLabel) · \(YapByteSize.format(plan.downloadBytes)) to go"
-        }
-        return tier.sizeLabel
+        guard storage.plan(for: tier).isInstalled else { return nil }
+        return "Installed · \(YapByteSize.format(storage.installedBytes(for: tier)))"
     }
 
-    // MARK: - Install / Upgrade / Trim
-
+    /// Download, or its progress with Cancel, right on the row it belongs to.
     @ViewBuilder
-    private var actionRows: some View {
-        let plan = storage.plan(for: selected)
-
-        switch storage.activity {
-        case .installing(let tier, let progress, let message):
-            VStack(alignment: .leading, spacing: 8) {
-                HStack {
-                    Text("Installing \(tier.displayName)")
-                        .font(.body.weight(.medium))
-                    Spacer()
-                    Text("\(Int((progress * 100).rounded()))%")
-                        .monospacedDigit()
-                        .foregroundStyle(.secondary)
-                }
-                ProgressView(value: progress)
-                Text(message)
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-            }
-            .padding(.vertical, 4)
-            .accessibilityElement(children: .combine)
-            .accessibilityIdentifier("model_install_progress")
-
-            Button(role: .cancel) {
-                storage.cancelInstall()
-            } label: {
-                Label("Cancel Download", systemImage: "xmark.circle")
-            }
-            .accessibilityIdentifier("model_install_cancel")
-
-        case .trimming:
-            HStack(spacing: 10) {
-                ProgressView()
-                Text("Removing model files…")
-                    .foregroundStyle(.secondary)
-            }
-
-        case .idle:
-            if storage.reading.hasMeasured, !plan.isInstalled {
-                Button {
-                    Task {
-                        await storage.install(selected)
-                    }
-                } label: {
-                    LabeledContent {
-                        Text(YapByteSize.format(plan.downloadBytes))
-                    } label: {
-                        Label(installTitle, systemImage: "arrow.down.circle")
-                    }
-                }
-                .accessibilityIdentifier("model_install_button")
-            }
-
-            if storage.reading.hasMeasured, plan.reclaimableBytes > 0 {
-                Button {
-                    trimTarget = selected
-                } label: {
-                    LabeledContent {
-                        Text("Reclaim \(YapByteSize.format(plan.reclaimableBytes))")
-                    } label: {
-                        Label(trimTitleLabel, systemImage: "arrow.down.right.and.arrow.up.left")
-                    }
-                }
-                .accessibilityIdentifier("model_trim_button")
-            }
-
-            if let notice = storage.notice {
-                Label {
-                    Text(notice)
+    private func tierAction(_ tier: YapModelTier) -> some View {
+        if case .installing(let installing, let progress, let message) = storage.activity, installing == tier {
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 4) {
+                    ProgressView(value: progress)
+                    Text("\(Int((progress * 100).rounded()))% · \(message)")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                } icon: {
-                    Image(systemName: "exclamationmark.circle")
-                        .foregroundStyle(.secondary)
+                        .monospacedDigit()
+                        .lineLimit(1)
                 }
-                .accessibilityIdentifier("model_storage_notice")
+                .accessibilityElement(children: .combine)
+                .accessibilityIdentifier("model_install_progress")
+
+                Button("Cancel") {
+                    storage.cancelInstall()
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .accessibilityIdentifier("model_install_cancel")
+            }
+        } else if tier != .core, storage.reading.hasMeasured, !storage.plan(for: tier).isInstalled {
+            Button {
+                download(tier)
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "arrow.down.circle")
+                    Text("Download · \(downloadSize(tier))")
+                        .monospacedDigit()
+                }
+                .fixedSize()
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .disabled(storage.isBusy)
+            .accessibilityIdentifier("model_download_\(tier.rawValue)")
+        }
+    }
+
+    private func downloadSize(_ tier: YapModelTier) -> String {
+        "~\(YapByteSize.format(storage.plan(for: tier).downloadBytes))"
+    }
+
+    /// Downloads `tier`, and switches to it once everything it needs is on this iPhone.
+    private func download(_ tier: YapModelTier) {
+        YapHaptics.light()
+        Task {
+            await storage.install(tier)
+            if storage.plan(for: tier).isInstalled {
+                model.selectModelTier(tier)
+                YapHaptics.success()
             }
         }
     }
 
-    /// "Install Smart" from nothing; "Upgrade to Studio" when a lower tier is already there.
-    private var installTitle: String {
-        storage.installedTier > .core && selected > storage.installedTier
-            ? "Upgrade to \(selected.displayName)"
-            : "Install \(selected.displayName)"
+    // MARK: - Removing Downloads
+
+    private func removalButton(_ removal: YapModelRemoval) -> some View {
+        Button(role: .destructive) {
+            confirmingRemoval = removal
+        } label: {
+            Text(removal.title(installedBytes: storage.reading.componentBytes))
+                .monospacedDigit()
+        }
+        .disabled(storage.isBusy)
+        .accessibilityIdentifier("model_remove_\(removal.rawValue)")
+        // Attached to the button itself, so the dialog comes out of what was tapped.
+        .confirmationDialog(
+            "Remove \(removal.name)?",
+            isPresented: Binding(
+                get: { confirmingRemoval == removal },
+                set: { if !$0, confirmingRemoval == removal { confirmingRemoval = nil } }
+            ),
+            titleVisibility: .visible
+        ) {
+            Button("Remove", role: .destructive) {
+                remove(removal)
+            }
+        } message: {
+            Text(removalMessage(removal))
+        }
     }
 
-    private var trimTitleLabel: String {
-        selected == .core ? "Remove Downloaded Models" : "Trim to \(selected.displayName)"
+    private func removalMessage(_ removal: YapModelRemoval) -> String {
+        switch removal {
+        case .studioExtras:
+            return "Speaker separation and voice detection are removed. Dictation keeps using Parakeet. You can download them again at any time."
+        case .parakeet:
+            return "Dictation goes back to Apple's on-device speech. You can download Parakeet again at any time."
+        }
+    }
+
+    private func remove(_ removal: YapModelRemoval) {
+        Task {
+            await storage.remove(removal)
+            // The tier that was chosen may need what was just removed.
+            let highest = removal.tierAfterRemoval
+            if model.settings.modelTier > highest {
+                model.selectModelTier(highest)
+            }
+        }
     }
 }
 

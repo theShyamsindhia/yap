@@ -45,6 +45,7 @@
 		ED57C5081EF62E435C70184B /* YapPhase2Tests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3268679F1D7D4EDF82A91F68 /* YapPhase2Tests.swift */; };
 		EB05C4D69F7B8CAD2E3F4A5B /* YapIslandDictationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = FC16D5E7A08C9DBE3F4A5B6C /* YapIslandDictationTests.swift */; };
 		A7C3E91F4D2B6058C1E7F3A9 /* YapTailscaleAutoFillTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B8D4FA205E3C7169D2F804BA /* YapTailscaleAutoFillTests.swift */; };
+		C4B8E2A17F3D5069A1B2C3D4 /* YapBuild4Tests.swift in Sources */ = {isa = PBXBuildFile; fileRef = D5C9F3B2804E617AB2C3D4E5 /* YapBuild4Tests.swift */; };
 		C02F257C8267ABE6FD73A8AA /* YapCore in Frameworks */ = {isa = PBXBuildFile; productRef = 23AB6168FC8ED020AEAA0BDC /* YapCore */; };
 		2B45CFA9DF9AA79304C810EA /* YapLiveActivity.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = D1A1DC48E560B4E124754A2E /* YapLiveActivity.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 /* End PBXBuildFile section */
@@ -128,6 +129,7 @@
 		3268679F1D7D4EDF82A91F68 /* YapPhase2Tests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapPhase2Tests.swift"; path = "YapCore/Tests/YapCoreTests/YapPhase2Tests.swift"; sourceTree = "<group>"; };
 		FC16D5E7A08C9DBE3F4A5B6C /* YapIslandDictationTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapIslandDictationTests.swift"; path = "YapCore/Tests/YapCoreTests/YapIslandDictationTests.swift"; sourceTree = "<group>"; };
 		B8D4FA205E3C7169D2F804BA /* YapTailscaleAutoFillTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapTailscaleAutoFillTests.swift"; path = "YapCore/Tests/YapCoreTests/YapTailscaleAutoFillTests.swift"; sourceTree = "<group>"; };
+		D5C9F3B2804E617AB2C3D4E5 /* YapBuild4Tests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapBuild4Tests.swift"; path = "YapCore/Tests/YapCoreTests/YapBuild4Tests.swift"; sourceTree = "<group>"; };
 		D1A1DC48E560B4E124754A2E /* YapLiveActivity.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = YapLiveActivity.appex; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
 
@@ -247,6 +249,7 @@
 				3268679F1D7D4EDF82A91F68 /* YapPhase2Tests.swift */,
 				FC16D5E7A08C9DBE3F4A5B6C /* YapIslandDictationTests.swift */,
 				B8D4FA205E3C7169D2F804BA /* YapTailscaleAutoFillTests.swift */,
+				D5C9F3B2804E617AB2C3D4E5 /* YapBuild4Tests.swift */,
 			);
 			name = YapCoreTests;
 			sourceTree = "<group>";
@@ -479,6 +482,7 @@
 				ED57C5081EF62E435C70184B /* YapPhase2Tests.swift in Sources */,
 				EB05C4D69F7B8CAD2E3F4A5B /* YapIslandDictationTests.swift in Sources */,
 				A7C3E91F4D2B6058C1E7F3A9 /* YapTailscaleAutoFillTests.swift in Sources */,
+				C4B8E2A17F3D5069A1B2C3D4 /* YapBuild4Tests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -569,7 +573,7 @@
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
 				CODE_SIGN_ENTITLEMENTS = Yap/Yap.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 3;
+				CURRENT_PROJECT_VERSION = 4;
 				DEVELOPMENT_TEAM = R9QFK9NM3Y;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = Yap/Info.plist;
@@ -578,7 +582,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 0.1.82;
+				MARKETING_VERSION = 0.1.83;
 				PRODUCT_BUNDLE_IDENTIFIER = "com.yap-dictate.ios";
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_EMIT_LOC_STRINGS = YES;
@@ -594,7 +598,7 @@
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
 				CODE_SIGN_ENTITLEMENTS = Yap/Yap.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 3;
+				CURRENT_PROJECT_VERSION = 4;
 				DEVELOPMENT_TEAM = R9QFK9NM3Y;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = Yap/Info.plist;
@@ -603,7 +607,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 0.1.82;
+				MARKETING_VERSION = 0.1.83;
 				PRODUCT_BUNDLE_IDENTIFIER = "com.yap-dictate.ios";
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_EMIT_LOC_STRINGS = YES;
@@ -618,7 +622,7 @@
 				APPLICATION_EXTENSION_API_ONLY = YES;
 				CODE_SIGN_ENTITLEMENTS = YapKeyboard/YapKeyboard.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 3;
+				CURRENT_PROJECT_VERSION = 4;
 				DEVELOPMENT_TEAM = R9QFK9NM3Y;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = YapKeyboard/Info.plist;
@@ -628,7 +632,7 @@
 					"@executable_path/Frameworks",
 					"@executable_path/../../Frameworks",
 				);
-				MARKETING_VERSION = 0.1.82;
+				MARKETING_VERSION = 0.1.83;
 				PRODUCT_BUNDLE_IDENTIFIER = "com.yap-dictate.ios.keyboard";
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SKIP_INSTALL = YES;
@@ -644,7 +648,7 @@
 				APPLICATION_EXTENSION_API_ONLY = YES;
 				CODE_SIGN_ENTITLEMENTS = YapKeyboard/YapKeyboard.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 3;
+				CURRENT_PROJECT_VERSION = 4;
 				DEVELOPMENT_TEAM = R9QFK9NM3Y;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = YapKeyboard/Info.plist;
@@ -654,7 +658,7 @@
 					"@executable_path/Frameworks",
 					"@executable_path/../../Frameworks",
 				);
-				MARKETING_VERSION = 0.1.82;
+				MARKETING_VERSION = 0.1.83;
 				PRODUCT_BUNDLE_IDENTIFIER = "com.yap-dictate.ios.keyboard";
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SKIP_INSTALL = YES;
@@ -668,7 +672,7 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 3;
+				CURRENT_PROJECT_VERSION = 4;
 				DEVELOPMENT_TEAM = R9QFK9NM3Y;
 				GENERATE_INFOPLIST_FILE = YES;
 				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
@@ -677,7 +681,7 @@
 					"@executable_path/Frameworks",
 					"@loader_path/Frameworks",
 				);
-				MARKETING_VERSION = 0.1.82;
+				MARKETING_VERSION = 0.1.83;
 				PRODUCT_BUNDLE_IDENTIFIER = "com.yap-dictate.ios.tests";
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_VERSION = 5.0;
@@ -689,7 +693,7 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 3;
+				CURRENT_PROJECT_VERSION = 4;
 				DEVELOPMENT_TEAM = R9QFK9NM3Y;
 				GENERATE_INFOPLIST_FILE = YES;
 				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
@@ -698,7 +702,7 @@
 					"@executable_path/Frameworks",
 					"@loader_path/Frameworks",
 				);
-				MARKETING_VERSION = 0.1.82;
+				MARKETING_VERSION = 0.1.83;
 				PRODUCT_BUNDLE_IDENTIFIER = "com.yap-dictate.ios.tests";
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_VERSION = 5.0;
@@ -712,7 +716,7 @@
 				APPLICATION_EXTENSION_API_ONLY = YES;
 				CODE_SIGN_ENTITLEMENTS = YapLiveActivity/YapLiveActivity.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 3;
+				CURRENT_PROJECT_VERSION = 4;
 				DEVELOPMENT_TEAM = R9QFK9NM3Y;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = YapLiveActivity/Info.plist;
@@ -722,7 +726,7 @@
 					"@executable_path/Frameworks",
 					"@executable_path/../../Frameworks",
 				);
-				MARKETING_VERSION = 0.1.82;
+				MARKETING_VERSION = 0.1.83;
 				PRODUCT_BUNDLE_IDENTIFIER = "com.yap-dictate.ios.widgets";
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SKIP_INSTALL = YES;
@@ -738,7 +742,7 @@
 				APPLICATION_EXTENSION_API_ONLY = YES;
 				CODE_SIGN_ENTITLEMENTS = YapLiveActivity/YapLiveActivity.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 3;
+				CURRENT_PROJECT_VERSION = 4;
 				DEVELOPMENT_TEAM = R9QFK9NM3Y;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = YapLiveActivity/Info.plist;
@@ -748,7 +752,7 @@
 					"@executable_path/Frameworks",
 					"@executable_path/../../Frameworks",
 				);
-				MARKETING_VERSION = 0.1.82;
+				MARKETING_VERSION = 0.1.83;
 				PRODUCT_BUNDLE_IDENTIFIER = "com.yap-dictate.ios.widgets";
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SKIP_INSTALL = YES;

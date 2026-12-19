@@ -199,10 +199,12 @@ final class YapLiveActivityActionCenter {
     private init() {}
 
     func toggleDictation() async {
+        yapLog(.island, "intent.dictate", ["has_app": dictationToggle != nil])
         await dictationToggle?()
     }
 
     func perform(_ action: YapLiveActivityAction) async {
+        yapLog(.island, "intent.action", ["name": action.rawValue, "has_app": handler != nil])
         if let handler {
             await handler(action)
             return

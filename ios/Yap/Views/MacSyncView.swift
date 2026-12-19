@@ -11,6 +11,7 @@ struct MacSyncView: View {
     @State private var connectError: String?
     @State private var pairingTarget: PairingTarget?
     @State private var isConfirmingUnpair = false
+    @State private var extraHostSave: Task<Void, Never>?
 
     struct PairingTarget: Identifiable {
         let endpoint: YapSyncEndpoint
@@ -30,9 +31,18 @@ struct MacSyncView: View {
         }
         .navigationTitle("Mac Sync")
         .navigationBarTitleDisplayMode(.inline)
+        .refreshable {
+            if sync.isPaired {
+                await sync.syncNow(full: true)
+            } else {
+                // Look again for Macs on this network.
+                sync.stopBrowsing()
+                sync.startBrowsing()
+            }
+        }
         .onAppear {
             if manualHost.isEmpty {
-                manualHost = model.settings.macCompanionHost
+                manualHost = savedExtraHost
             }
             if !sync.isPaired {
                 sync.startBrowsing()
@@ -40,12 +50,18 @@ struct MacSyncView: View {
         }
         .onDisappear {
             sync.stopBrowsing()
+            // Leaving the screen keeps what was typed, without a Done on the keyboard.
+            extraHostSave?.cancel()
+            if sync.isPaired {
+                saveExtraHost(isFinal: true)
+            }
         }
         .onChange(of: model.settings.macCompanionHost) { old, new in
             // The Mac reported its Tailscale address and Yap filled it in. Show it, unless
             // something else is being typed into the field right now.
-            if manualHost.isEmpty || manualHost == old {
-                manualHost = new
+            let previous = YapExtraHostDraft.display(host: old, port: model.settings.macCompanionPort)
+            if manualHost.isEmpty || manualHost == old || manualHost == previous {
+                manualHost = savedExtraHost
             }
         }
         .onChange(of: sync.isPaired) { _, paired in
@@ -58,7 +74,8 @@ struct MacSyncView: View {
         .sheet(item: $pairingTarget) { target in
             PairingSheet(target: target)
                 .environmentObject(sync)
-                .presentationDetents([.medium])
+                // Medium leaves the Mac's PIN prompt in mind; large is there for big text.
+                .presentationDetents([.medium, .large])
         }
     }
 
@@ -68,22 +85,34 @@ struct MacSyncView: View {
     private var pairedSections: some View {
         Section {
             LabeledContent("Mac", value: sync.state.macName ?? "Mac")
-            if let endpoint = sync.state.endpoint {
-                LabeledContent("Address", value: endpoint.displayName)
-            }
-            LabeledContent("Status") {
-                HStack(spacing: 8) {
+
+            // Status and the button that changes it, in one row.
+            Button {
+                Task {
+                    await sync.syncNow(full: true)
+                }
+            } label: {
+                HStack(spacing: 12) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Sync Now")
+                        TimelineView(.periodic(from: .now, by: 20)) { context in
+                            Text(statusText(now: context.date))
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    Spacer()
                     if sync.activity == .syncing {
                         ProgressView()
                             .tint(YapTheme.textSecondary)
-                            .controlSize(.small)
-                    }
-                    TimelineView(.periodic(from: .now, by: 20)) { context in
-                        Text(statusText(now: context.date))
+                    } else {
+                        Image(systemName: "arrow.triangle.2.circlepath")
+                            .foregroundStyle(.secondary)
                     }
                 }
             }
-            .accessibilityIdentifier("mac_sync_status")
+            .disabled(sync.activity == .syncing)
+            .accessibilityIdentifier("mac_sync_now")
         } footer: {
             if case .failed(let message) = sync.activity {
                 Text(message)
@@ -91,16 +120,6 @@ struct MacSyncView: View {
         }
 
         Section {
-            Button {
-                Task {
-                    await sync.syncNow(full: true)
-                }
-            } label: {
-                Label("Sync Now", systemImage: "arrow.triangle.2.circlepath")
-            }
-            .disabled(sync.activity == .syncing)
-            .accessibilityIdentifier("mac_sync_now")
-
             Toggle("Sync Automatically", isOn: Binding(
                 get: { model.settings.autoSyncEnabled },
                 set: { model.settings.autoSyncEnabled = $0; model.saveSettings() }
@@ -110,15 +129,13 @@ struct MacSyncView: View {
         }
 
         Section {
-            Toggle("Auto-Paste to Mac", isOn: Binding(
-                get: { model.settings.autoPasteToMacEnabled },
-                set: { model.settings.autoPasteToMacEnabled = $0; model.saveSettings() }
+            Toggle("Sync Diagnostic Logs", isOn: Binding(
+                get: { model.settings.syncDiagnosticLogsToMac },
+                set: { model.settings.syncDiagnosticLogsToMac = $0; model.saveSettings() }
             ))
-            .accessibilityIdentifier("mac_sync_auto_paste")
-        } header: {
-            Text("Action Button")
+            .accessibilityIdentifier("mac_sync_diagnostic_logs")
         } footer: {
-            Text("When you dictate with the Action Button, Yap pastes the text into whatever you're typing in on \(sync.state.macName ?? "your Mac"). It's always copied to this iPhone's clipboard too, and when your Mac isn't in reach that's all that happens.")
+            Text("Sends diagnostic events (no transcripts) to ~/Library/Logs/yap/iphone.log on your Mac.")
         }
 
         Section {
@@ -127,12 +144,22 @@ struct MacSyncView: View {
                 .autocorrectionDisabled()
                 .keyboardType(.URL)
                 .submitLabel(.done)
-                .onSubmit(saveExtraHost)
+                .onSubmit {
+                    extraHostSave?.cancel()
+                    saveExtraHost(isFinal: true)
+                }
+                .onChange(of: manualHost) { _, _ in
+                    scheduleExtraHostSave()
+                }
                 .accessibilityIdentifier("mac_sync_extra_host_field")
         } header: {
             Text("Away From This Wi-Fi")
         } footer: {
-            Text("Optional. Your Mac's Tailscale name or address, used when it can't be found on the local network. Yap fills this in when your Mac is on Tailscale.")
+            if isExtraHostDraftInvalid {
+                Text("That doesn't look like an address yet. \(savedExtraHost.isEmpty ? "Nothing is saved." : "Still using \(savedExtraHost).")")
+            } else {
+                Text("Optional. Your Mac's Tailscale name or address, used when it can't be found on the local network. Yap fills this in when your Mac is on Tailscale.")
+            }
         }
 
         Section {
@@ -245,14 +272,53 @@ struct MacSyncView: View {
         }
     }
 
-    private func saveExtraHost() {
-        let parsed = YapSyncEndpoint.parse(manualHost)
-        model.settings.macCompanionHost = parsed?.name ?? ""
-        model.settings.macCompanionPort = parsed?.port ?? YapPeerSyncConstants.defaultPort
-        model.saveSettings()
-        if parsed != nil {
-            Task {
-                await sync.syncNow(full: false)
+    // MARK: - Away From This Wi-Fi
+
+    /// The saved extra host as the field shows it, with its port when that is a custom one.
+    private var savedExtraHost: String {
+        YapExtraHostDraft.display(host: model.settings.macCompanionHost, port: model.settings.macCompanionPort)
+    }
+
+    /// Something is typed that is not an address. It is not saved, and nothing is cleared.
+    private var isExtraHostDraftInvalid: Bool {
+        let draft = manualHost.trimmingCharacters(in: .whitespacesAndNewlines)
+        return !draft.isEmpty && YapSyncEndpoint.parse(draft) == nil
+    }
+
+    /// Saves a moment after typing stops, so there is no Save button to forget.
+    private func scheduleExtraHostSave() {
+        extraHostSave?.cancel()
+        extraHostSave = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(800))
+            guard !Task.isCancelled else { return }
+            saveExtraHost(isFinal: false)
+        }
+    }
+
+    /// - Parameter isFinal: the field was submitted or the screen was left. Only then does
+    ///   an emptied field clear the saved host, and only then is the new address tried.
+    private func saveExtraHost(isFinal: Bool) {
+        let resolution = YapExtraHostDraft.resolve(
+            draft: manualHost,
+            savedHost: model.settings.macCompanionHost,
+            savedPort: model.settings.macCompanionPort,
+            isFinal: isFinal
+        )
+        switch resolution {
+        case .keep:
+            return
+        case .clear:
+            model.settings.macCompanionHost = ""
+            model.settings.macCompanionPort = YapPeerSyncConstants.defaultPort
+            model.saveSettings()
+        case .save(let host, let port):
+            model.settings.macCompanionHost = host
+            model.settings.macCompanionPort = port
+            model.saveSettings()
+            if isFinal {
+                Task {
+                    await sync.syncNow(full: false)
+                }
             }
         }
     }
@@ -355,7 +421,9 @@ private struct PairingSheet: View {
                 }
             }
             .onAppear {
-                isPinFocused = true
+                // Bring the number pad up only when the Mac is showing a PIN to type in.
+                // Otherwise the instructions under the field are what needs reading first.
+                isPinFocused = target.pairingActive
             }
         }
     }

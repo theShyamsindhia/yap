@@ -90,6 +90,12 @@ final class YapAppModel: ObservableObject {
     @Published private(set) var bridgeWarmUntil: Date?
     /// Yap was opened by the keyboard and the user should head back to their app.
     @Published var showsReturnToAppHint: Bool = false
+    /// The switch is on and the microphone is still coming up.
+    @Published private(set) var isVoiceBridgeStarting: Bool = false
+    /// Why the voice bridge could not be turned on, shown under its switch.
+    @Published var voiceBridgeMessage: String? = nil
+    /// Whether Yap Keyboard has been added and given Full Access.
+    @Published private(set) var keyboardSetup: YapKeyboardSetupState = .notAdded
 
     // Action Button Quick Dictate
     @Published var quickDictate: YapQuickDictateState? = nil
@@ -153,6 +159,10 @@ final class YapAppModel: ObservableObject {
     private var ambientEndedAt: Date?
     private var lastEndedMeeting: YapMeetingSession?
     private var bridgeStartedAt: Date?
+    private var bridgeTicks = 0
+    /// Numbers Catch-Up summaries, so one that comes back after Privacy Lock was switched
+    /// on, or the window changed, is dropped.
+    private var summaryTickets = YapSummaryTickets()
 
     init(store: YapSharedStore = .shared) {
         self.store = store
@@ -202,6 +212,16 @@ final class YapAppModel: ObservableObject {
         }
         setupDarwinObservers()
         setupLiveActivity()
+        refreshKeyboardSetup()
+
+        let info = Bundle.main.infoDictionary
+        yapLog(.app, "launch", [
+            "version": info?["CFBundleShortVersionString"] as? String,
+            "build": info?["CFBundleVersion"] as? String,
+            "os": UIDevice.current.systemVersion,
+            "app_group": store.isUsingAppGroupContainer,
+            "paired": sync.isPaired
+        ])
     }
 
     deinit {
@@ -213,6 +233,11 @@ final class YapAppModel: ObservableObject {
     // MARK: - App Lifecycle
 
     func sceneDidBecomeActive() {
+        yapLog(.app, "scene.active", [
+            "bridge_on": bridgeWarmUntil != nil,
+            "engine_hot": speechService.isEngineHot,
+            "ambient": isAmbientListening
+        ])
         reloadFromStore()
         // Bring the microphone engine back if iOS took it while Yap was in the background.
         let bridgeIsDue = bridgeWarmUntil.map { Date() < $0 } ?? false
@@ -228,14 +253,49 @@ final class YapAppModel: ObservableObject {
     }
 
     func reloadFromStore() {
-        let loaded = store.loadSettings()
-        if loaded != settings {
-            settings = loaded
-        }
+        adoptStoredSettings()
         turns = store.loadTurns()
         history = store.loadHistory()
         bookmarks = store.loadBookmarks()
+        refreshKeyboardSetup()
         refreshCatchUp()
+    }
+
+    /// Takes over settings another process saved: Yap Keyboard changes the Catch-Up window.
+    private func adoptStoredSettings() {
+        let loaded = store.loadSettings()
+        guard loaded != settings else { return }
+        let wasLocked = settings.privacyLockEnabled
+        settings = loaded
+        if selectedCatchUpWindow != loaded.defaultCatchUpWindow {
+            selectedCatchUpWindow = loaded.defaultCatchUpWindow
+            liveActivityCatchUp = nil
+        }
+        applyPrivacyLockEffects(YapPrivacyLock.effects(wasEnabled: wasLocked, isEnabled: loaded.privacyLockEnabled))
+    }
+
+    // MARK: - Yap Keyboard Setup
+
+    private static let keyboardBundleID = (Bundle.main.bundleIdentifier ?? "com.yap-dictate.ios") + ".keyboard"
+
+    /// Whether Yap Keyboard is switched on in Settings → Keyboards. iOS keeps the list of
+    /// enabled keyboards in the global defaults; `nil` when it is not there.
+    private static var isKeyboardEnabledInSettings: Bool? {
+        guard let keyboards = UserDefaults.standard.object(forKey: "AppleKeyboards") as? [String] else {
+            return nil
+        }
+        return keyboards.contains(keyboardBundleID)
+    }
+
+    func refreshKeyboardSetup() {
+        let state = YapKeyboardSetupLogic.state(
+            isEnabledInSettings: Self.isKeyboardEnabledInSettings,
+            status: store.loadKeyboardSetupStatus()
+        )
+        if state != keyboardSetup {
+            keyboardSetup = state
+            yapLog(.app, "keyboard.setup", ["state": String(describing: state)])
+        }
     }
 
     // MARK: - Deep Links
@@ -250,6 +310,7 @@ final class YapAppModel: ObservableObject {
         func value(_ name: String) -> String? {
             query.first(where: { $0.name == name })?.value
         }
+        yapLog(.app, "deeplink", ["host": host, "source": value("source")])
 
         switch host {
         case "dictate":
@@ -358,6 +419,13 @@ final class YapAppModel: ObservableObject {
         livePartialText = ""
         audioLevel = 0.2
         dictationStatusBanner = nil
+        yapLog(isIsland ? .island : .app, "dictation.start", [
+            "source": source.rawValue,
+            "trigger": trigger.rawValue,
+            "request": requestId,
+            "sandbox": isSandbox,
+            "engine_hot": speechService.isEngineHot
+        ])
 
         if requestId != nil {
             publishSession(status: .listening, requestId: requestId)
@@ -421,6 +489,7 @@ final class YapAppModel: ObservableObject {
 
     func stopDictation() {
         guard isDictating else { return }
+        yapLog(.app, "dictation.stop", ["request": context?.requestId])
         if let requestId = context?.requestId {
             publishSession(status: .processing, requestId: requestId, partial: livePartialText)
         }
@@ -435,6 +504,7 @@ final class YapAppModel: ObservableObject {
         guard isDictating else { return }
         speechService.cancelDictation()
         let requestId = context?.requestId
+        yapLog(.app, "dictation.cancel", ["request": requestId])
         context = nil
         showsReturnToAppHint = false
         isDictating = false
@@ -460,6 +530,15 @@ final class YapAppModel: ObservableObject {
             vocabulary: settings.activeVocabulary,
             snippets: settings.activeSnippets
         )
+
+        yapLog(context.isIsland ? .island : .app, "dictation.finish", [
+            "source": context.source.rawValue,
+            "request": context.requestId,
+            "engine": usedEngine.rawValue,
+            "ms": Int(duration * 1000),
+            "words": YapLiveActivityFormat.wordCount(formatted),
+            "empty": formatted.isEmpty
+        ])
 
         guard !formatted.isEmpty else {
             if let requestId = context.requestId {
@@ -537,6 +616,7 @@ final class YapAppModel: ObservableObject {
         audioLevel = 0
         livePartialText = ""
         dictationStatusBanner = message
+        yapLog(.app, "dictation.fail", ["source": failed?.source.rawValue, "request": failed?.requestId])
         if let requestId = failed?.requestId {
             publishSession(status: .error, requestId: requestId, error: message)
         }
@@ -681,6 +761,7 @@ final class YapAppModel: ObservableObject {
         let began = context?.startedAt ?? startedAt
         islandDictation = .listening(startedAt: began)
         YapHaptics.medium()
+        yapLog(.island, "dictation.listening", ["auto_stops": autoStops])
 
         refreshLiveActivity()
         await liveActivity.settle()
@@ -758,6 +839,7 @@ final class YapAppModel: ObservableObject {
     private func showIslandResult(startedAt: Date, text: String, completion: YapDictationCompletion) {
         holdIslandBackgroundTime()
         islandDictation = .completed(startedAt: startedAt, text: text, completion: completion)
+        yapLog(.island, "dictation.result", ["kind": completion.kind.rawValue, "words": completion.wordCount])
         if completion.isSuccess {
             YapHaptics.success()
         } else {
@@ -861,16 +943,29 @@ final class YapAppModel: ObservableObject {
         if bridgeWarmUntil == nil {
             bridgeStartedAt = Date()
         }
+        voiceBridgeMessage = nil
         bridgeWarmUntil = Date().addingTimeInterval(keepWarmInterval)
+        yapLog(.app, "bridge.start", ["minutes": settings.bridgeKeepWarmMinutes])
+        isVoiceBridgeStarting = true
         Task { @MainActor in
             let started = await self.speechService.beginKeepingWarm()
+            self.isVoiceBridgeStarting = false
             guard started else {
                 self.bridgeWarmUntil = nil
                 self.bridgeStartedAt = nil
                 self.store.clearBridgeStatus()
-                self.dictationStatusBanner = "Yap needs microphone access to dictate from the keyboard."
+                let message = "Yap needs microphone access to dictate from the keyboard."
+                self.dictationStatusBanner = message
+                self.voiceBridgeMessage = message
+                yapLog(.app, "bridge.start_failed")
                 return
             }
+            // Turned off again while the microphone prompt was up.
+            guard self.bridgeWarmUntil != nil else {
+                self.speechService.stopKeepingWarm()
+                return
+            }
+            self.bridgeTicks = 0
             self.bridgeTick()
             self.scheduleBridgeHeartbeat()
         }
@@ -889,6 +984,11 @@ final class YapAppModel: ObservableObject {
     }
 
     func stopVoiceBridge() {
+        if bridgeWarmUntil != nil {
+            yapLog(.app, "bridge.stop", [
+                "seconds": bridgeStartedAt.map { Int(Date().timeIntervalSince($0)) }
+            ])
+        }
         bridgeTimer?.invalidate()
         bridgeTimer = nil
         bridgeWarmUntil = nil
@@ -908,8 +1008,18 @@ final class YapAppModel: ObservableObject {
         guard let until = bridgeWarmUntil else { return }
         let now = Date()
         if now >= until, !isDictating {
+            yapLog(.app, "bridge.timeout")
             stopVoiceBridge()
             return
+        }
+        bridgeTicks += 1
+        // One line a minute: enough to see in the log when the heartbeat stopped.
+        if bridgeTicks % 30 == 1 {
+            yapLog(.app, "bridge.heartbeat", [
+                "engine_hot": speechService.isEngineHot,
+                "remaining_s": Int(until.timeIntervalSince(now)),
+                "capturing": isDictating
+            ])
         }
         guard speechService.isEngineHot else {
             // The engine is gone; say so, so the keyboard offers a wake instead of waiting.
@@ -924,6 +1034,7 @@ final class YapAppModel: ObservableObject {
     }
 
     private func bridgeDidCool() {
+        yapLog(.app, "bridge.engine_lost", ["bridge_on": bridgeWarmUntil != nil])
         store.clearBridgeStatus()
     }
 
@@ -934,6 +1045,7 @@ final class YapAppModel: ObservableObject {
         settings.ambientListeningEnabled = isAmbientListening
         saveSettings()
 
+        yapLog(.app, "ambient.toggle", ["on": isAmbientListening])
         if isAmbientListening {
             ambientStartedAt = Date()
             ambientEndedAt = nil
@@ -949,6 +1061,7 @@ final class YapAppModel: ObservableObject {
     }
 
     func toggleMeetingRecording() {
+        yapLog(.app, "meeting.toggle", ["on": activeMeeting == nil])
         if var meeting = activeMeeting {
             meeting.isActive = false
             meeting.endedAt = Date()
@@ -1065,7 +1178,9 @@ final class YapAppModel: ObservableObject {
         // The store keeps a rolling window of the most recent turns.
         store.appendTurn(turn)
         turns = store.loadTurns()
-        // The quick summary only; the on-device model runs when Catch-Up is opened.
+        // The quick summary only; the on-device model runs when Catch-Up is opened. A
+        // summary still on its way was made without this turn.
+        summaryTickets.invalidate()
         catchUpSummary = recapEngine.summarize(
             turns: turns,
             window: selectedCatchUpWindow,
@@ -1075,6 +1190,9 @@ final class YapAppModel: ObservableObject {
     }
     #endif
 
+    #if DEBUG
+    /// Replaces the timeline with a scripted conversation. Debug builds only: it overwrites
+    /// whatever was captured, so it must never ship.
     func seedSampleConversation() {
         let sample = YapSharedStore.makeSampleConversation(now: Date())
         store.saveTurns(sample)
@@ -1083,6 +1201,7 @@ final class YapAppModel: ObservableObject {
         refreshCatchUp()
         YapHaptics.success()
     }
+    #endif
 
     func appendQuickAmbientNote(speaker: String, text: String, tags: [YapSoundTag] = [.focus]) {
         let formatted = formatter.format(
@@ -1114,6 +1233,18 @@ final class YapAppModel: ObservableObject {
         bookmarks = []
         recapEngine.clearCache()
         refreshCatchUp()
+    }
+
+    func deleteTurn(_ turn: YapTranscriptTurn) {
+        store.deleteTurn(id: turn.id)
+        turns = store.loadTurns()
+        recapEngine.clearCache()
+        refreshCatchUp()
+    }
+
+    func deleteBookmark(_ bookmark: YapMomentBookmark) {
+        store.deleteBookmark(id: bookmark.id)
+        bookmarks = store.loadBookmarks()
     }
 
     // MARK: - Marked Moments
@@ -1179,13 +1310,14 @@ final class YapAppModel: ObservableObject {
                 progress.report(0.15, message: "Saving \(turnCount) turns")
                 let window = self.selectedCatchUpWindow
                 let locked = self.settings.privacyLockEnabled
+                let ticket = self.summaryTickets.issue()
                 let summary = await self.recapEngine.summarizeAsync(
                     turns: self.turns,
                     window: window,
                     privacyLockEnabled: locked
                 )
                 if Task.isCancelled { return false }
-                if self.selectedCatchUpWindow == window, self.settings.privacyLockEnabled == locked {
+                if self.summaryTickets.isCurrent(ticket) {
                     self.catchUpSummary = summary
                 }
                 progress.report(0.7, message: "Syncing with your Mac")
@@ -1341,14 +1473,16 @@ final class YapAppModel: ObservableObject {
         case .voiceBridge:
             let start = bridgeStartedAt ?? Date()
             let dictations = history.filter { $0.source == .keyboard && $0.createdAt >= start }.count
-            // What was dictated is never shown here; only that the bridge is ready.
+            // What was dictated is never shown here, only that Yap Keyboard is ready. There
+            // is nothing for Privacy Lock to hide, so this activity is never marked locked.
             let snapshot = YapLiveSessionSnapshot(
                 mode: .voiceBridge,
                 startedAt: start,
-                isPaused: !speechService.isEngineHot,
+                // Still coming up is not paused.
+                isPaused: !speechService.isEngineHot && !isVoiceBridgeStarting,
                 isListening: isDictating && activeDictationSource == .keyboard,
                 turnCount: dictations,
-                privacyLockEnabled: locked
+                privacyLockEnabled: false
             )
             return (snapshot, 0)
         }
@@ -1392,39 +1526,80 @@ final class YapAppModel: ObservableObject {
 
     // MARK: - Quick Catch-Up (5m / 10m / 15m)
 
+    /// Switches the Catch-Up window, wherever it was switched: the Ambient sheet, Yap
+    /// Keyboard's drawer or a link. The choice is remembered and used everywhere.
     func setCatchUpWindow(_ window: YapCatchUpWindow) {
-        selectedCatchUpWindow = window
-        refreshCatchUp()
+        setDefaultCatchUpWindow(window)
     }
 
     func refreshCatchUp() {
+        // A summary asked for earlier is out of date from here on.
+        let ticket = summaryTickets.issue()
+
         // Immediate deterministic update for snappy UI.
         catchUpSummary = recapEngine.summarize(
             turns: turns,
             window: selectedCatchUpWindow,
             privacyLockEnabled: settings.privacyLockEnabled
         )
+        // Nothing to improve on while locked.
+        guard !settings.privacyLockEnabled else { return }
 
         // Opportunistic async upgrade via on-device FoundationModels when supported.
         let snapshotTurns = turns
         let snapshotWindow = selectedCatchUpWindow
-        let locked = settings.privacyLockEnabled
         Task {
             let upgraded = await recapEngine.summarizeAsync(
                 turns: snapshotTurns,
                 window: snapshotWindow,
-                privacyLockEnabled: locked
+                privacyLockEnabled: false
             )
             await MainActor.run {
-                if self.selectedCatchUpWindow == snapshotWindow && self.settings.privacyLockEnabled == locked {
-                    self.catchUpSummary = upgraded
-                }
+                // Dropped if Privacy Lock went on, the window changed or a turn arrived meanwhile.
+                guard self.summaryTickets.isCurrent(ticket), !self.settings.privacyLockEnabled else { return }
+                self.catchUpSummary = upgraded
             }
         }
     }
 
     func toggleReadAloudCatchUp() {
+        if speechService.isSpeakingCatchUp {
+            speechService.stopReadAloud()
+            return
+        }
+        // A locked summary is not read out either.
+        guard !settings.privacyLockEnabled, !catchUpSummary.isPrivacyLocked else { return }
         speechService.toggleReadAloud(text: catchUpSummary.shareableText)
+    }
+
+    // MARK: - Privacy Lock
+
+    /// The one way Privacy Lock is switched. Turning it on takes effect at once: a summary
+    /// being read aloud stops, summaries still being worked out are dropped, and Live
+    /// Activities are redrawn without what was said.
+    func setPrivacyLockEnabled(_ enabled: Bool) {
+        let effects = YapPrivacyLock.effects(wasEnabled: settings.privacyLockEnabled, isEnabled: enabled)
+        guard effects.changed else { return }
+        settings.privacyLockEnabled = enabled
+        store.saveSettings(settings)
+        applyPrivacyLockEffects(effects)
+        yapLog(.app, "privacy_lock", ["on": enabled])
+    }
+
+    private func applyPrivacyLockEffects(_ effects: YapPrivacyLockEffects) {
+        guard effects.changed else { return }
+        if effects.stopsReadAloud {
+            speechService.stopReadAloud()
+        }
+        if effects.discardsPendingSummaries {
+            summaryTickets.invalidate()
+            recapEngine.clearCache()
+            liveActivityCatchUp = nil
+        }
+        refreshCatchUp()
+        if effects.refreshesLiveActivities {
+            refreshLiveActivity()
+        }
     }
 
     // MARK: - Settings, Vocabulary & Snippets
@@ -1441,10 +1616,29 @@ final class YapAppModel: ObservableObject {
         saveSettings()
     }
 
+    /// Remembers the Catch-Up window for Yap, Yap Keyboard and the Live Activity.
     func setDefaultCatchUpWindow(_ window: YapCatchUpWindow) {
+        guard settings.defaultCatchUpWindow != window || selectedCatchUpWindow != window else {
+            refreshCatchUp()
+            return
+        }
         settings.defaultCatchUpWindow = window
         selectedCatchUpWindow = window
+        liveActivityCatchUp = nil
         saveSettings()
+    }
+
+    /// The engine a dictation started now would really use: Parakeet only once its model is
+    /// on this iPhone, Apple's on-device recognizer until then.
+    var effectiveSpeechEngine: YapSpeechEngine {
+        settings.speechEngine == .parakeetLocal && speechService.parakeetStatus.isReady
+            ? .parakeetLocal
+            : .appleOnDevice
+    }
+
+    /// The tier that is really in use, whatever was chosen: see `YapModelTier.active`.
+    var activeModelTier: YapModelTier {
+        YapModelTier.active(selected: settings.modelTier, installed: modelStorage.installedTier)
     }
 
     func setKeepWarmMinutes(_ minutes: Int) {
@@ -1504,18 +1698,28 @@ final class YapAppModel: ObservableObject {
     private func setupDarwinObservers() {
         observe(.commandPosted) { $0.processPendingKeyboardCommand() }
         observe(.storeUpdated) { model in
+            model.adoptStoredSettings()
             model.turns = model.store.loadTurns()
             model.history = model.store.loadHistory()
             model.bookmarks = model.store.loadBookmarks()
+            model.refreshKeyboardSetup()
         }
     }
 
     private func processPendingKeyboardCommand() {
         guard let command = store.consumePendingKeyboardCommand() else { return }
+        yapLog(.app, "keyboard.command", [
+            "action": command.action.rawValue,
+            "request": command.requestId,
+            "age_ms": Int(Date().timeIntervalSince(command.timestamp) * 1000)
+        ])
         switch command.action {
         case .startDictation:
             // A command that sat unread while Yap was suspended must not start the mic later.
-            guard !YapBridgeLogic.isStale(command) else { return }
+            guard !YapBridgeLogic.isStale(command) else {
+                yapLog(.app, "keyboard.command_stale", ["request": command.requestId])
+                return
+            }
             startDictation(
                 source: .keyboard,
                 requestId: command.requestId ?? UUID(),

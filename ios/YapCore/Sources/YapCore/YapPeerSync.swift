@@ -219,6 +219,10 @@ public struct YapSyncPayload: Codable, Equatable, Sendable {
     public var vocabulary: [YapSyncVocabularyEntry]
     public var snippets: [YapSyncSnippet]
     public var ambientTurns: [YapSyncAmbientTurn]
+    /// New lines of the iPhone's diagnostic log (`YapDiagnosticLog`), oldest first. The Mac
+    /// appends them to `~/Library/Logs/yap/iphone.log`. Events only, never anything said.
+    /// Left out of the body when there are none.
+    public var diagnosticLogs: [String]
 
     public init(
         deviceId: String,
@@ -227,7 +231,8 @@ public struct YapSyncPayload: Codable, Equatable, Sendable {
         dictations: [YapSyncDictation] = [],
         vocabulary: [YapSyncVocabularyEntry] = [],
         snippets: [YapSyncSnippet] = [],
-        ambientTurns: [YapSyncAmbientTurn] = []
+        ambientTurns: [YapSyncAmbientTurn] = [],
+        diagnosticLogs: [String] = []
     ) {
         self.deviceId = deviceId
         self.deviceName = deviceName
@@ -236,6 +241,65 @@ public struct YapSyncPayload: Codable, Equatable, Sendable {
         self.vocabulary = vocabulary
         self.snippets = snippets
         self.ambientTurns = ambientTurns
+        self.diagnosticLogs = diagnosticLogs
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case deviceId, deviceName, since, dictations, vocabulary, snippets, ambientTurns, diagnosticLogs
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        deviceId = try c.decode(String.self, forKey: .deviceId)
+        deviceName = try c.decode(String.self, forKey: .deviceName)
+        since = try c.decode(Double.self, forKey: .since)
+        dictations = try c.decodeIfPresent([YapSyncDictation].self, forKey: .dictations) ?? []
+        vocabulary = try c.decodeIfPresent([YapSyncVocabularyEntry].self, forKey: .vocabulary) ?? []
+        snippets = try c.decodeIfPresent([YapSyncSnippet].self, forKey: .snippets) ?? []
+        ambientTurns = try c.decodeIfPresent([YapSyncAmbientTurn].self, forKey: .ambientTurns) ?? []
+        diagnosticLogs = try c.decodeIfPresent([String].self, forKey: .diagnosticLogs) ?? []
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(deviceId, forKey: .deviceId)
+        try c.encode(deviceName, forKey: .deviceName)
+        try c.encode(since, forKey: .since)
+        try c.encode(dictations, forKey: .dictations)
+        try c.encode(vocabulary, forKey: .vocabulary)
+        try c.encode(snippets, forKey: .snippets)
+        try c.encode(ambientTurns, forKey: .ambientTurns)
+        if !diagnosticLogs.isEmpty {
+            try c.encode(diagnosticLogs, forKey: .diagnosticLogs)
+        }
+    }
+}
+
+/// Body of `POST /v1/logs`: diagnostic log lines on their own, for a backlog that did not
+/// fit into one sync. The Mac calls the list `lines` here, and `diagnosticLogs` in `/v1/sync`.
+public struct YapDiagnosticLogUpload: Codable, Equatable, Sendable {
+    public var deviceId: String
+    public var deviceName: String
+    public var lines: [String]
+
+    public init(deviceId: String, deviceName: String, lines: [String]) {
+        self.deviceId = deviceId
+        self.deviceName = deviceName
+        self.lines = lines
+    }
+}
+
+/// `200 OK` body of `POST /v1/logs`: how many lines the Mac added to `iphone.log`.
+public struct YapDiagnosticLogUploadResponse: Codable, Equatable, Sendable {
+    public var written: Int
+
+    public init(written: Int) {
+        self.written = written
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        written = try c.decodeIfPresent(Int.self, forKey: .written) ?? 0
     }
 }
 
@@ -584,7 +648,8 @@ public enum YapSyncMerger {
         deviceName: String,
         since: Double,
         snapshot: YapSyncSnapshot,
-        changedAfter: Date? = nil
+        changedAfter: Date? = nil,
+        diagnosticLogs: [String] = []
     ) -> YapSyncPayload {
         let dictations = snapshot.history.filter { item in
             guard let changedAfter else { return true }
@@ -601,7 +666,8 @@ public enum YapSyncMerger {
             dictations: dictations.map(YapSyncDictation.init),
             vocabulary: snapshot.vocabulary.map(YapSyncVocabularyEntry.init),
             snippets: snapshot.snippets.map(YapSyncSnippet.init),
-            ambientTurns: turns.map(YapSyncAmbientTurn.init)
+            ambientTurns: turns.map(YapSyncAmbientTurn.init),
+            diagnosticLogs: diagnosticLogs
         )
     }
 
@@ -609,13 +675,14 @@ public enum YapSyncMerger {
     public static func merge(
         local: YapSyncSnapshot,
         remote: YapSyncResponse,
-        deletedDictationIds: Set<UUID> = []
+        deletedDictationIds: Set<UUID> = [],
+        deletedTurnIds: Set<UUID> = []
     ) -> YapSyncSnapshot {
         YapSyncSnapshot(
             history: mergeHistory(local.history, remote.dictations, deleted: deletedDictationIds),
             vocabulary: mergeVocabulary(local.vocabulary, remote.vocabulary),
             snippets: mergeSnippets(local.snippets, remote.snippets),
-            turns: mergeTurns(local.turns, remote.ambientTurns)
+            turns: mergeTurns(local.turns, remote.ambientTurns, deleted: deletedTurnIds)
         )
     }
 
@@ -642,10 +709,12 @@ public enum YapSyncMerger {
         return Array(sorted.prefix(historyLimit))
     }
 
-    /// Union by id, oldest first, matching how `YapSharedStore` keeps turns.
+    /// Union by id, oldest first, matching how `YapSharedStore` keeps turns. A turn deleted
+    /// on this iPhone is not taken back from the Mac.
     public static func mergeTurns(
         _ local: [YapTranscriptTurn],
-        _ remote: [YapSyncAmbientTurn]
+        _ remote: [YapSyncAmbientTurn],
+        deleted: Set<UUID> = []
     ) -> [YapTranscriptTurn] {
         var byId: [UUID: YapTranscriptTurn] = [:]
         for turn in local {
@@ -653,7 +722,7 @@ public enum YapSyncMerger {
         }
         for wire in remote {
             let turn = wire.localTurn
-            guard byId[turn.id] == nil else { continue }
+            guard byId[turn.id] == nil, !deleted.contains(turn.id) else { continue }
             byId[turn.id] = turn
         }
         let sorted = byId.values.sorted {
@@ -869,8 +938,13 @@ public struct YapSyncState: Codable, Equatable, Sendable {
     /// The "Away From This Wi-Fi" host Yap last filled in from the Mac's own report. While the
     /// saved host still matches it, a newer report may replace it; anything else was typed.
     public var autoFilledTailscaleHost: String?
+    /// Ambient and meeting turns deleted on this iPhone, so a sync does not bring them back.
+    /// Optional so that a state saved by an earlier build still decodes.
+    public var deletedTurnIds: [UUID]?
 
     public static let deletedLimit = 400
+    /// The timeline holds up to 500 turns, and Clear Timeline deletes them all at once.
+    public static let deletedTurnLimit = 1_000
 
     public init(
         deviceId: String = UUID().uuidString,
@@ -906,6 +980,16 @@ public struct YapSyncState: Codable, Equatable, Sendable {
         if deletedDictationIds.count > Self.deletedLimit {
             deletedDictationIds.removeFirst(deletedDictationIds.count - Self.deletedLimit)
         }
+    }
+
+    public mutating func rememberDeletedTurns(_ ids: [UUID]) {
+        var known = deletedTurnIds ?? []
+        var seen = Set(known)
+        known.append(contentsOf: ids.filter { seen.insert($0).inserted })
+        if known.count > Self.deletedTurnLimit {
+            known.removeFirst(known.count - Self.deletedTurnLimit)
+        }
+        deletedTurnIds = known
     }
 
     /// Addresses to try, most promising first: the one that worked last time, the one paired
@@ -1121,6 +1205,21 @@ public enum YapPeerSyncError: Error, Equatable, LocalizedError, Sendable {
     case pairingNotActive
     case server(status: Int, message: String?)
 
+    /// A short code for the diagnostic log: `unreachable`, `timeout`, `http_401`.
+    public var diagnosticCode: String {
+        switch self {
+        case .invalidEndpoint: return "invalid_endpoint"
+        case .notPaired: return "not_paired"
+        case .unreachable: return "unreachable"
+        case .timedOut: return "timeout"
+        case .badResponse: return "bad_response"
+        case .notYap: return "not_yap"
+        case .unauthorized: return "http_401"
+        case .pairingNotActive: return "pairing_not_active"
+        case .server(let status, _): return "http_\(status)"
+        }
+    }
+
     public var errorDescription: String? {
         switch self {
         case .invalidEndpoint:
@@ -1227,6 +1326,16 @@ public final class YapPeerSyncClient: Sendable {
         token: String,
         payload: YapSyncPayload
     ) async throws -> YapSyncResponse {
+        try await syncReturningStatus(endpoint, token: token, payload: payload).response
+    }
+
+    /// `sync`, with the HTTP status the Mac answered with. Diagnostic log lines sent in the
+    /// payload count as delivered only on a `200`.
+    public func syncReturningStatus(
+        _ endpoint: YapSyncEndpoint,
+        token: String,
+        payload: YapSyncPayload
+    ) async throws -> (response: YapSyncResponse, status: Int) {
         let body = try JSONEncoder().encode(payload)
         let response = try await transport.send(
             YapHTTPRequest(
@@ -1242,7 +1351,37 @@ public final class YapPeerSyncClient: Sendable {
         guard let decoded = try? JSONDecoder().decode(YapSyncResponse.self, from: response.body) else {
             throw YapPeerSyncError.badResponse
         }
-        return decoded
+        return (decoded, response.status)
+    }
+
+    /// Sends diagnostic log lines on their own (`POST /v1/logs`). Throws unless the Mac
+    /// answers `200`, so the caller only moves its cursor once the lines have landed.
+    /// Returns how many lines the Mac wrote.
+    @discardableResult
+    public func uploadLogs(
+        _ endpoint: YapSyncEndpoint,
+        token: String,
+        upload: YapDiagnosticLogUpload
+    ) async throws -> Int {
+        let response = try await transport.send(
+            try Self.logsHTTPRequest(token: token, upload: upload),
+            to: endpoint,
+            timeout: timeout
+        )
+        try Self.check(response)
+        guard response.status == 200 else {
+            throw YapPeerSyncError.server(status: response.status, message: nil)
+        }
+        return (try? JSONDecoder().decode(YapDiagnosticLogUploadResponse.self, from: response.body))?.written ?? 0
+    }
+
+    public static func logsHTTPRequest(token: String, upload: YapDiagnosticLogUpload) throws -> YapHTTPRequest {
+        YapHTTPRequest(
+            method: "POST",
+            path: "/v1/logs",
+            headers: ["Authorization": "Bearer \(token)"],
+            body: try JSONEncoder().encode(upload)
+        )
     }
 
     /// Time allowed for the whole paste, across every address.

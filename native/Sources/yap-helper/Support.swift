@@ -363,6 +363,9 @@ struct Config: Codable, Equatable {
     /// vocabulary, snippets and recent turns over Wi-Fi or Tailscale. Off until the user turns it
     /// on or pairs an iPhone.
     var phoneSyncEnabled = false
+    /// iPhone Sync: let a paired iPhone type an Action Button dictation into the text input that
+    /// has keyboard focus on this Mac. Only matters while `phoneSyncEnabled` is on.
+    var phoneSyncAutoPasteEnabled = true
     /// Opt-in Always-On Ambient recording (VAD-gated episodes, AirPods HFP protected, local-only).
     var ambientEnabled = false
     // Independent opt-ins. Disabling the assistant revokes send & computer-control permissions.
@@ -467,6 +470,7 @@ struct Config: Codable, Equatable {
         replacements = decode([String: String].self, forKey: .replacements, default: replacements)
         snippets = decode([String: String].self, forKey: .snippets, default: snippets)
         phoneSyncEnabled = decode(Bool.self, forKey: .phoneSyncEnabled, default: false)
+        phoneSyncAutoPasteEnabled = decode(Bool.self, forKey: .phoneSyncAutoPasteEnabled, default: true)
         voiceCommandsEnabled = decode(Bool.self, forKey: .voiceCommandsEnabled, default: voiceCommandsEnabled)
         voiceCommands = decode([VoiceCommandRule].self, forKey: .voiceCommands, default: voiceCommands)
         meetingCaptureAuto = decode(Bool.self, forKey: .meetingCaptureAuto, default: meetingCaptureAuto)

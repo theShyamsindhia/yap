@@ -1987,7 +1987,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                         now: now, activeMeeting: liveMeeting, liveAmbient: ambientCtrl.liveRecapInput(),
                         ambientVaultEnabled: vaultEnabled)
                 }.value
-            }
+            },
+            pasteEnvironment: .live(),
+            insertPaste: { text, config in PhoneSyncPasteTarget.insert(text, config: config) }
         )
         let service = PhoneSyncService(host: host, model: store.phoneSync)
         phoneSync = service

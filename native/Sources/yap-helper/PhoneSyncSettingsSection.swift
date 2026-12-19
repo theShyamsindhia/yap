@@ -25,6 +25,16 @@ struct PhoneSyncSettingsSection: View {
                 Text("Keeps dictations, vocabulary and snippets in step, and sends your iPhone the last 30 minutes of Ambient and meeting turns. Directly over Wi-Fi or Tailscale, never through a server.")
             }
 
+            if enabled {
+                Toggle(isOn: Binding(
+                    get: { store.config.phoneSyncAutoPasteEnabled },
+                    set: { on in store.updateConfig { $0.phoneSyncAutoPasteEnabled = on } }
+                )) {
+                    Text("Allow iPhone Action Button auto-paste")
+                    Text("A dictation made with the Action Button is typed into the text field you’re in on this Mac. Never into a password field or a password manager, and never while this Mac is locked.")
+                }
+            }
+
             if let code = snapshot.pairing, enabled {
                 PhoneSyncPairingCard(
                     code: code, snapshot: snapshot,
@@ -95,6 +105,9 @@ struct PhoneSyncSettingsSection: View {
         var parts = ["Listening on port \(port)."]
         if !snapshot.advertising {
             parts.append("Local Network access is off, so your iPhone needs this Mac’s address to connect.")
+        }
+        if store.config.phoneSyncAutoPasteEnabled && !store.state.accessibility {
+            parts.append("Auto-paste needs Accessibility access for Yap.")
         }
         if store.config.ambientEncryptWithSecureEnclave {
             parts.append("Recent conversation turns stay on this Mac while the Ambient Vault is on.")

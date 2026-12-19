@@ -17,6 +17,10 @@ enum PhoneSyncProtocol {
     static let maxAmbientTurns = 100
     static let ambientWindow: TimeInterval = 30 * 60
     static let maxDevices = 12
+    /// How many times a paste looks for an input in an app that is still describing itself.
+    static let pasteSettleAttempts = 4
+    /// Pastes remembered by identifier, so a request sent twice is typed once.
+    static let rememberedPastes = 64
 }
 
 struct YapSyncDictation: Codable, Equatable, Sendable {
@@ -182,6 +186,63 @@ struct YapSyncError: Codable, Equatable, Sendable {
     var error: String
 }
 
+/// `POST /v1/paste` body: one Action Button dictation to type into this Mac.
+struct PhoneSyncPasteRequest: Codable, Equatable, Sendable {
+    var id: String
+    var text: String
+    var rawText: String?
+    var source: String
+    var deviceName: String
+
+    init(id: String, text: String, rawText: String? = nil, source: String = "actionButton", deviceName: String = "") {
+        self.id = id
+        self.text = text
+        self.rawText = rawText
+        self.source = source
+        self.deviceName = deviceName
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        text = try c.decode(String.self, forKey: .text)
+        rawText = try? c.decodeIfPresent(String.self, forKey: .rawText)
+        source = (try? c.decodeIfPresent(String.self, forKey: .source)) ?? "actionButton"
+        deviceName = (try? c.decodeIfPresent(String.self, forKey: .deviceName)) ?? ""
+    }
+}
+
+/// Why a paste was not typed. The iPhone keeps the text on its clipboard instead.
+enum PhoneSyncPasteDecline: String, Codable, CaseIterable, Sendable {
+    /// "Allow iPhone Action Button auto-paste" is off.
+    case disabled
+    case screenLocked
+    /// Yap has no Accessibility access, so it can neither look at the focused field nor type.
+    case noAccessibility
+    case passwordManager
+    case secureField
+    case noFocusedInput
+    case insertFailed
+}
+
+/// `POST /v1/paste` reply, always 200: declining is an answer, not an error.
+struct PhoneSyncPasteResponse: Codable, Equatable, Sendable {
+    var pasted: Bool
+    var reason: PhoneSyncPasteDecline?
+    /// The app the text went into.
+    var appName: String?
+    var macName: String
+
+    /// Writes `reason` and `appName` as `null` rather than leaving them out.
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(pasted, forKey: .pasted)
+        try c.encode(reason, forKey: .reason)
+        try c.encode(appName, forKey: .appName)
+        try c.encode(macName, forKey: .macName)
+    }
+}
+
 // MARK: - Small helpers
 
 enum PhoneSyncText {
@@ -228,6 +289,25 @@ enum PhoneSyncText {
 
     static func sameID(_ a: String, _ b: String) -> Bool {
         a.caseInsensitiveCompare(b) == .orderedSame
+    }
+
+    /// Text fit to type into another app: no control characters apart from newline and tab (an
+    /// escape sequence must never reach a terminal), Unix line endings, no blank edges.
+    static func pasteable(_ raw: String) -> String {
+        var scalars = String.UnicodeScalarView()
+        var afterReturn = false
+        for scalar in raw.unicodeScalars {
+            let wasReturn = afterReturn
+            afterReturn = scalar == "\r"
+            if scalar == "\r" {
+                scalars.append("\n")
+            } else if scalar == "\n" {
+                if !wasReturn { scalars.append(scalar) }
+            } else if scalar == "\t" || scalar.properties.generalCategory != .control {
+                scalars.append(scalar)
+            }
+        }
+        return String(scalars).trimmingCharacters(in: .whitespacesAndNewlines)
     }
 }
 
@@ -830,6 +910,22 @@ enum PhoneSyncDictations {
         }
         return entries
     }
+
+    /// The history line for a dictation that was pasted here the moment it was made. It carries
+    /// the iPhone's identifier, so the same dictation arriving in a later sync is not added again.
+    static func pasted(
+        id: String, text: String, rawText: String?, source: String, from device: PhoneSyncDevice,
+        deviceName: String, appBundleID: String?, now: Date
+    ) -> HistoryEntry {
+        let raw = rawText.map { String($0.trimmingCharacters(in: .whitespacesAndNewlines).prefix(PhoneSyncLimits.dictationText)) } ?? ""
+        let cleaned = PhoneSyncText.clean(deviceName, limit: PhoneSyncLimits.deviceName)
+        let name = cleaned.isEmpty ? device.deviceName : cleaned
+        return HistoryEntry(
+            at: timestamp(now), text: text, raw: raw.isEmpty || raw == text ? nil : raw,
+            audioSeconds: nil, transcribeMs: nil, delivery: "Pasted from \(name.isEmpty ? "iPhone" : name)",
+            appBundleID: appBundleID, syncId: id, syncDevice: device.deviceId,
+            syncSource: iPhoneSources.contains(source) ? source : "actionButton")
+    }
 }
 
 // MARK: - Recent turns
@@ -1060,7 +1156,7 @@ struct PhoneSyncConnectionInfo: Equatable, Sendable {
     var port: UInt16
 }
 
-/// Answers the three endpoints. Knows nothing about sockets, so tests can drive it directly.
+/// Answers the four endpoints. Knows nothing about sockets, so tests can drive it directly.
 final class PhoneSyncEngine: @unchecked Sendable {
     struct Host {
         var readConfig: @MainActor () -> Config
@@ -1073,6 +1169,13 @@ final class PhoneSyncEngine: @unchecked Sendable {
         var macName: () -> String = { PhoneSyncNetwork.macName }
         var fallbackHost: () -> String? = { PhoneSyncNetwork.addresses().preferred }
         var now: () -> Date = Date.init
+        /// What has keyboard focus on this Mac. Until the app supplies the real thing there is
+        /// nowhere to paste, so an engine built without it can never type.
+        var pasteEnvironment: PhoneSyncPasteEnvironment = .nowhere
+        /// Types text into the focused input. True when it went in.
+        var insertPaste: @MainActor (String, Config) -> Bool = { _, _ in false }
+        /// The pause between looks at an app that is still describing itself.
+        var pasteSettleDelay: TimeInterval = 0.15
     }
 
     let pairing: PhoneSyncPairing
@@ -1084,6 +1187,8 @@ final class PhoneSyncEngine: @unchecked Sendable {
     private let stateURL: URL
     /// Main thread only.
     private var state: PhoneSyncState?
+    /// Pastes already typed, oldest first, with the app each went into. Main thread only.
+    private var pasted: [(key: String, appName: String?)] = []
     private let persistQueue = DispatchQueue(label: "yap.phone-sync.state", qos: .utility)
 
     init(
@@ -1120,6 +1225,12 @@ final class PhoneSyncEngine: @unchecked Sendable {
                 return .error(400, "Invalid JSON body")
             }
             return .json(200, await sync(payload, device: device))
+        case "/v1/paste":
+            guard request.method == "POST" else { return .error(405, "Method not allowed", headers: ["Allow": "POST"]) }
+            guard let device = authenticate(request) else {
+                return .error(401, "Unauthorized", headers: ["WWW-Authenticate": "Bearer"])
+            }
+            return await paste(request, device: device)
         default:
             return .error(404, "Not found")
         }
@@ -1214,6 +1325,72 @@ final class PhoneSyncEngine: @unchecked Sendable {
             dictations: outbound, vocabulary: shared.vocabulary, snippets: shared.snippets,
             ambientTurns: Array(turns.suffix(PhoneSyncProtocol.maxAmbientTurns)), serverTime: stamp,
             macName: macName)
+    }
+
+    private enum PasteOutcome {
+        case pasted(PhoneSyncPasteApp, keepHistory: Bool)
+        /// The same request came twice: typed the first time, not again.
+        case repeated(appName: String?)
+        case declined(PhoneSyncPasteDecline)
+        case settling
+    }
+
+    /// Types an Action Button dictation into the input that has keyboard focus, or says why not.
+    private func paste(_ request: PhoneSyncHTTPRequest, device: PhoneSyncDevice) async -> PhoneSyncHTTPResponse {
+        guard let body = try? JSONDecoder().decode(PhoneSyncPasteRequest.self, from: request.body) else {
+            return .error(400, "Invalid JSON body")
+        }
+        guard let id = PhoneSyncLimits.identifier(body.id) else { return .error(400, "Invalid id") }
+        guard body.text.count <= PhoneSyncLimits.dictationText else { return .error(400, "Text is too long") }
+        let text = PhoneSyncText.pasteable(body.text)
+        guard !text.isEmpty else { return .error(400, "Text is empty") }
+
+        let key = device.deviceId.lowercased() + "\u{1F}" + id.lowercased()
+        var outcome = PasteOutcome.settling
+        for attempt in 1...PhoneSyncProtocol.pasteSettleAttempts {
+            // Looking and typing happen in one turn of the main thread, so focus cannot move
+            // to another field in between.
+            outcome = await MainActor.run {
+                if let earlier = pasted.first(where: { $0.key == key }) { return .repeated(appName: earlier.appName) }
+                let config = host.readConfig()
+                switch PhoneSyncPasteTarget.verdict(
+                    enabled: config.phoneSyncAutoPasteEnabled, environment: host.pasteEnvironment)
+                {
+                case .decline(let reason): return .declined(reason)
+                case .settling: return .settling
+                case .paste(let app):
+                    guard host.insertPaste(text, config) else { return .declined(.insertFailed) }
+                    pasted.append((key, app.name))
+                    if pasted.count > PhoneSyncProtocol.rememberedPastes { pasted.removeFirst() }
+                    return .pasted(app, keepHistory: config.history)
+                }
+            }
+            guard case .settling = outcome, attempt < PhoneSyncProtocol.pasteSettleAttempts else { break }
+            try? await Task.sleep(nanoseconds: UInt64(max(0, host.pasteSettleDelay) * 1_000_000_000))
+        }
+
+        switch outcome {
+        case .pasted(let app, let keepHistory):
+            Log.info("phone sync: pasted \(text.count) chars from an iPhone into \(app.bundleID ?? "an app")")
+            if keepHistory {
+                let entry = PhoneSyncDictations.pasted(
+                    id: id, text: text, rawText: body.rawText, source: body.source, from: device,
+                    deviceName: body.deviceName, appBundleID: app.bundleID, now: host.now())
+                if History.importSynced([entry], to: host.historyURL) > 0 {
+                    await MainActor.run { host.historyChanged() }
+                }
+            }
+            return .json(200, PhoneSyncPasteResponse(pasted: true, reason: nil, appName: app.name, macName: macName))
+        case .repeated(let appName):
+            return .json(200, PhoneSyncPasteResponse(pasted: true, reason: nil, appName: appName, macName: macName))
+        case .declined(let reason):
+            Log.info("phone sync: paste declined (\(reason.rawValue))")
+            return .json(200, PhoneSyncPasteResponse(pasted: false, reason: reason, appName: nil, macName: macName))
+        case .settling:
+            Log.info("phone sync: paste declined (\(PhoneSyncPasteDecline.noFocusedInput.rawValue))")
+            return .json(200, PhoneSyncPasteResponse(
+                pasted: false, reason: .noFocusedInput, appName: nil, macName: macName))
+        }
     }
 
     /// Waits for pending state writes. Tests only.

@@ -15,6 +15,8 @@ enum QuickRecapOpenTarget: Equatable, Sendable {
 final class QuickRecapPanelModel: ObservableObject {
     @Published var window: QuickRecapWindow = .five
     @Published var isLoading: Bool = false
+    /// Set while audio that Ambient has not committed yet is being transcribed for this load.
+    @Published var isTranscribingLiveAudio: Bool = false
     @Published var result: QuickRecapResult? = nil
     @Published var showTranscript: Bool = false
     @Published var isPinned: Bool = false
@@ -45,7 +47,9 @@ final class QuickRecapController {
 
     /// Supplies live inputs and scans recent sessions for the given lookback window.
     /// Called on the main actor; heavy disk I/O should happen inside an async task returned by the closure.
-    var collectSnapshot: ((QuickRecapWindow) async -> QuickRecapActivitySnapshot)?
+    /// The second argument is called (from any thread) once uncommitted live audio has to be
+    /// transcribed first, so the panel can say what it is waiting for.
+    var collectSnapshot: ((QuickRecapWindow, @escaping @Sendable () -> Void) async -> QuickRecapActivitySnapshot)?
     var onSpeak: ((String) -> Void)?
     var onStopSpeaking: (() -> Void)?
     var isSpeaking: (() -> Bool)?
@@ -104,6 +108,7 @@ final class QuickRecapController {
         removeEventMonitors()
         panel?.orderOut(nil)
         model.isLoading = false
+        model.isTranscribingLiveAudio = false
         model.copiedFeedback = false
         model.showTranscript = false
         hasPositionedOnce = false
@@ -155,6 +160,7 @@ final class QuickRecapController {
         loadGeneration &+= 1
         let generation = loadGeneration
         model.isLoading = true
+        model.isTranscribingLiveAudio = false
         model.result = nil
         resizeAndPositionPanel(anchorTop: hasPositionedOnce)
 
@@ -164,8 +170,14 @@ final class QuickRecapController {
         }
 
         loadTask = Task { @MainActor [weak self] in
-            let snapshot = await collectSnapshot(window)
+            let snapshot = await collectSnapshot(window) { [weak self] in
+                DispatchQueue.main.async {
+                    guard let self, self.loadGeneration == generation, self.model.isLoading else { return }
+                    self.model.isTranscribingLiveAudio = true
+                }
+            }
             guard let self, !Task.isCancelled, self.loadGeneration == generation else { return }
+            self.model.isTranscribingLiveAudio = false
 
             // Fast-path cached, empty, or locked states immediately with zero spinner linger.
             if snapshot.turns.isEmpty || self.summarizer.cachedSummary(for: snapshot.cacheKey) != nil {
@@ -490,7 +502,11 @@ struct QuickRecapPanelView: View {
             HStack(spacing: 10) {
                 ProgressView()
                     .controlSize(.small)
-                Text("Summarizing the last \(model.window.longLabel)…")
+                Text(
+                    model.isTranscribingLiveAudio
+                        ? "Catching up on live audio…"
+                        : "Summarizing the last \(model.window.longLabel)…"
+                )
                     .font(.system(size: 12.5))
                     .foregroundStyle(.secondary)
                 Spacer(minLength: 0)

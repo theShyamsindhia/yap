@@ -59,7 +59,7 @@ struct AmbientTabView: View {
                 Label {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Ambient Listening")
-                        Text(model.isAmbientListening ? "Listening" : "Keeps a rolling record of what's said")
+                        Text(ambientDetail)
                             .font(.footnote)
                             .foregroundStyle(.secondary)
                     }
@@ -137,8 +137,20 @@ struct AmbientTabView: View {
                 }
             }
         } footer: {
-            Text("Audio is processed on this iPhone and is never uploaded.")
+            VStack(alignment: .leading, spacing: 6) {
+                if let message = model.ambientStatusMessage {
+                    Label(message, systemImage: "exclamationmark.triangle")
+                        .foregroundStyle(YapTheme.danger)
+                        .accessibilityIdentifier("ambient_status_message")
+                }
+                Text("Audio is processed on this iPhone and is never uploaded.")
+            }
         }
+    }
+
+    private var ambientDetail: String {
+        guard model.isAmbientListening else { return "Keeps a rolling record of what's said" }
+        return model.speechService.isAmbientCapturePaused ? "Paused while the microphone is in use" : "Listening"
     }
 
     // MARK: - Quick Catch-Up

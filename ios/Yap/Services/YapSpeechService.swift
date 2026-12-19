@@ -250,8 +250,28 @@ private final class YapCaptureBox: @unchecked Sendable {
     }
 }
 
-/// On-device dictation (FluidAudio Parakeet, or Apple's on-device recognizer) plus the warm
-/// microphone engine behind the keyboard voice bridge.
+/// Why Ambient Listening or a meeting recording could not start taking in audio.
+enum YapAmbientCaptureFailure: Equatable {
+    case microphoneDenied
+    /// Parakeet is not downloaded and Apple's on-device recognizer is not allowed or not available.
+    case noRecognizer
+    case microphoneUnavailable
+
+    var message: String {
+        switch self {
+        case .microphoneDenied:
+            return "Microphone access is off. Turn it on in Settings → Yap."
+        case .noRecognizer:
+            return "Download Parakeet in Settings, or allow Speech Recognition, so Yap can transcribe on this iPhone."
+        case .microphoneUnavailable:
+            return "The microphone isn't available right now."
+        }
+    }
+}
+
+/// On-device dictation (FluidAudio Parakeet, or Apple's on-device recognizer), the warm
+/// microphone engine behind the keyboard voice bridge, and the continuous capture behind
+/// Ambient Listening and meeting recordings.
 ///
 /// iOS refuses to *start* a mixable recording from the background, so a keyboard in another
 /// app can only get audio from Yap if Yap's audio engine is already running. While the bridge
@@ -270,12 +290,17 @@ final class YapSpeechService: NSObject, ObservableObject {
     /// Keep the engine running between dictations. Set by the voice bridge.
     private(set) var keepsEngineWarm = false
 
+    /// Ambient Listening or a meeting recording is taking in the microphone.
+    @Published private(set) var isAmbientCapturing = false
+
     private struct ActiveDictation {
         let id = UUID()
         var engine: YapSpeechEngine
         var onPartial: @MainActor (String, Double) -> Void
         var onComplete: @MainActor (String, YapSpeechEngine) -> Void
         var onError: @MainActor (String) -> Void
+        var onCaptureStarted: (@MainActor () -> Void)?
+        var onFinishing: (@MainActor () -> Void)?
         var autoStopAfterSilence: TimeInterval?
         var giveUpIfSilentFor: TimeInterval?
         var startedAt = Date()
@@ -292,6 +317,8 @@ final class YapSpeechService: NSObject, ObservableObject {
     private let synthesizer = AVSpeechSynthesizer()
     private let audioEngine = AVAudioEngine()
     private let box = YapCaptureBox()
+    private let ambientBox = YapAmbientCaptureBox()
+    private var ambientTask: Task<Void, Never>?
     private var tapInstalled = false
 
     private var active: ActiveDictation?
@@ -433,23 +460,18 @@ final class YapSpeechService: NSObject, ObservableObject {
             mode: .measurement,
             options: [.defaultToSpeaker, .allowBluetoothHFP, .mixWithOthers]
         )
+        // Without this iOS mutes haptics for as long as the microphone is open.
+        try? session.setAllowHapticsAndSystemSoundsDuringRecording(true)
         try session.setActive(true, options: [])
     }
 
-    /// Used by Ambient and Meetings, which only need the session, not the dictation tap.
-    func configureAudioSessionForDictation() {
-        guard !isRunningOnSimulator else { return }
-        try? configureSession()
-    }
-
-    func deactivateAudioSession() {
-        guard !keepsEngineWarm, active == nil, !isEngineHot else { return }
-        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
-    }
-
-    private nonisolated static func makeTap(for box: YapCaptureBox) -> AVAudioNodeTapBlock {
+    private nonisolated static func makeTap(
+        for box: YapCaptureBox,
+        ambient: YapAmbientCaptureBox
+    ) -> AVAudioNodeTapBlock {
         { buffer, _ in
             box.process(buffer)
+            ambient.process(buffer)
         }
     }
 
@@ -486,10 +508,15 @@ final class YapSpeechService: NSObject, ObservableObject {
         guard format.sampleRate > 0, format.channelCount > 0 else {
             throw EngineError.noInput
         }
-        guard box.configure(inputFormat: format) else {
+        guard box.configure(inputFormat: format), ambientBox.configure(inputFormat: format) else {
             throw EngineError.converter
         }
-        input.installTap(onBus: 0, bufferSize: 1024, format: format, block: Self.makeTap(for: box))
+        input.installTap(
+            onBus: 0,
+            bufferSize: 1024,
+            format: format,
+            block: Self.makeTap(for: box, ambient: ambientBox)
+        )
         tapInstalled = true
 
         audioEngine.prepare()
@@ -520,7 +547,7 @@ final class YapSpeechService: NSObject, ObservableObject {
     }
 
     private func releaseEngineIfIdle() {
-        guard !keepsEngineWarm, active == nil else { return }
+        guard !keepsEngineWarm, !isAmbientCapturing, active == nil else { return }
         stopEngine()
     }
 
@@ -542,7 +569,7 @@ final class YapSpeechService: NSObject, ObservableObject {
     /// Tries to bring a lost engine back, for example when Yap returns to the foreground.
     @discardableResult
     func reviveEngineIfNeeded() -> Bool {
-        guard keepsEngineWarm else { return false }
+        guard keepsEngineWarm || isAmbientCapturing else { return false }
         do {
             try ensureEngineRunning()
             return true
@@ -601,7 +628,7 @@ final class YapSpeechService: NSObject, ObservableObject {
     @objc private nonisolated func handleEngineConfigurationChange(_ notification: Notification) {
         Task { @MainActor in
             // The route changed (AirPods, CarPlay…): the engine stopped and its format may differ.
-            guard self.keepsEngineWarm || self.active != nil else { return }
+            guard self.keepsEngineWarm || self.isAmbientCapturing || self.active != nil else { return }
             guard !self.audioEngine.isRunning else { return }
             if self.active != nil {
                 self.stopDictation()
@@ -628,10 +655,91 @@ final class YapSpeechService: NSObject, ObservableObject {
         if active != nil {
             stopDictation()
         }
+        // The same goes for a sentence Ambient or a meeting was in the middle of.
+        ambientBox.flush()
         isEngineHot = false
         if wasHot {
             onEngineLost?()
         }
+    }
+
+    // MARK: - Ambient & Meeting Capture
+
+    /// Ambient or a meeting is on, but iOS has taken the microphone (a call, another app).
+    var isAmbientCapturePaused: Bool {
+        isAmbientCapturing && !isEngineHot
+    }
+
+    private func canUseParakeet(_ preferred: YapSpeechEngine) -> Bool {
+        preferred == .parakeetLocal && parakeetStatus.isReady
+    }
+
+    /// Starts the continuous capture behind Ambient Listening and meeting recordings: the
+    /// microphone runs through an energy-based voice activity detector, and each finished
+    /// utterance is transcribed on this iPhone and handed to `onTurn` in the order it was said.
+    ///
+    /// Has to be called while Yap is in the foreground; after that the `audio` background
+    /// mode keeps it going with the screen locked. Returns `nil` once audio is being taken in.
+    func startAmbientCapture(
+        preferredEngine: @escaping @MainActor () -> YapSpeechEngine,
+        onTurn: @escaping @MainActor (_ text: String, _ saidAt: Date) -> Void
+    ) async -> YapAmbientCaptureFailure? {
+        if isAmbientCapturing { return nil }
+        guard await requestMicrophoneAccess() else { return .microphoneDenied }
+
+        // Apple's recognizer is the fallback, so ask for it now: iOS cannot show the
+        // prompt later, when an utterance needs it in the background.
+        if !canUseParakeet(preferredEngine()) {
+            _ = await Self.requestSpeechAuthorization()
+            guard YapUtteranceRecognizer.isAvailable || canUseParakeet(preferredEngine()) else {
+                return .noRecognizer
+            }
+        }
+        if isAmbientCapturing { return nil }
+
+        isAmbientCapturing = true
+        do {
+            try ensureEngineRunning()
+        } catch {
+            isAmbientCapturing = false
+            releaseEngineIfIdle()
+            return .microphoneUnavailable
+        }
+
+        let utterances = ambientBox.begin()
+        ambientBox.setSuspended(active != nil)
+        ambientTask = Task { @MainActor [weak self] in
+            // One at a time, so turns reach the timeline in the order they were said. The
+            // loop ends by itself after `stopAmbientCapture()`, once the last words are in.
+            for await captured in utterances {
+                guard let self else { return }
+                let text = await self.transcribe(captured.utterance, preferred: preferredEngine())
+                if let text, !text.isEmpty {
+                    onTurn(text, captured.startedAt)
+                }
+            }
+        }
+        return nil
+    }
+
+    func stopAmbientCapture() {
+        guard isAmbientCapturing else { return }
+        isAmbientCapturing = false
+        // Hands over whatever was being said and ends the stream `ambientTask` is reading.
+        ambientBox.end()
+        ambientTask = nil
+        releaseEngineIfIdle()
+    }
+
+    /// Parakeet when its model is on this iPhone, otherwise (or if it fails) Apple's
+    /// recognizer, on-device only.
+    private func transcribe(_ utterance: YapUtterance, preferred: YapSpeechEngine) async -> String? {
+        if canUseParakeet(preferred) {
+            if let text = try? await parakeetEngine.transcribe(samples: utterance.samples), !text.isEmpty {
+                return text
+            }
+        }
+        return await YapUtteranceRecognizer.transcribe(utterance)
     }
 
     // MARK: - Dictation Lifecycle
@@ -643,6 +751,8 @@ final class YapSpeechService: NSObject, ObservableObject {
         preferredEngine: YapSpeechEngine,
         autoStopAfterSilence: TimeInterval? = nil,
         giveUpIfSilentFor: TimeInterval? = nil,
+        onCaptureStarted: (@MainActor () -> Void)? = nil,
+        onFinishing: (@MainActor () -> Void)? = nil,
         onPartial: @escaping @MainActor (String, Double) -> Void,
         onComplete: @escaping @MainActor (String, YapSpeechEngine) -> Void,
         onError: @escaping @MainActor (String) -> Void
@@ -654,6 +764,8 @@ final class YapSpeechService: NSObject, ObservableObject {
             onPartial: onPartial,
             onComplete: onComplete,
             onError: onError,
+            onCaptureStarted: onCaptureStarted,
+            onFinishing: onFinishing,
             autoStopAfterSilence: autoStopAfterSilence,
             giveUpIfSilentFor: giveUpIfSilentFor
         )
@@ -664,6 +776,7 @@ final class YapSpeechService: NSObject, ObservableObject {
             isEngineHot = true
             startSimulatorDemoStream(id: id)
             startLevelTimer()
+            onCaptureStarted?()
             return
         }
 
@@ -698,7 +811,10 @@ final class YapSpeechService: NSObject, ObservableObject {
                 self.active?.engine = .appleOnDevice
                 guard self.startAppleRecognition(id: id) else { return }
             }
+            // These words are a dictation, not part of the conversation being captured.
+            self.ambientBox.setSuspended(true)
             self.startLevelTimer()
+            onCaptureStarted?()
         }
     }
 
@@ -710,6 +826,7 @@ final class YapSpeechService: NSObject, ObservableObject {
         stopLevelTimer()
         partialTask?.cancel()
         partialTask = nil
+        dictation.onFinishing?()
 
         if isRunningOnSimulator {
             demoTask?.cancel()
@@ -762,6 +879,7 @@ final class YapSpeechService: NSObject, ObservableObject {
         recognitionTask = nil
         recognitionRequest = nil
         active = nil
+        ambientBox.setSuspended(false)
     }
 
     private func complete(id: UUID, text: String, engine: YapSpeechEngine) {

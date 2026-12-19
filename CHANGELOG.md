@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.82 · Dec 20, 2026
+
+- **Quick Catch-Up Live Ambient Audio Tail:** Non-destructive on-demand fast ASR-only pass over uncommitted and finalizing Ambient audio so `5 / 10 / 15 min` Catch-Up always reflects what was just said up to the current second, with zero idle CPU or battery cost while honoring Privacy Mute, Ambient Vault, and muted peers.
+- **iPhone Sync Tailscale Auto-Fill & Diagnostic Logs:** Automatically returns the Mac's Tailscale `100.x.x.x` address in `/v1/pair` and `/v1/sync` so iOS auto-fills *"Away From This Wi-Fi"*, displays both Wi-Fi and Tailscale addresses in Settings, and ingests paired iPhone diagnostic logs into `~/Library/Logs/yap/iphone.log` (5 MB rotation, metadata-only, zero transcripts).
+- **Yap for iOS `0.1.82 (3)`:** Zero-app-open Dynamic Island Action Button dictation (`AudioRecordingIntent` + `Yap Dictate` ControlWidget), inline Live Activity Catch-Up bullets and Start Meeting control, quiet `Voice Ready` badge, real hardware Ambient/Meeting VAD capture, and automatic Tailscale host fill.
+
 ## 0.1.81 · Dec 20, 2026
 
 - **Automatic Mac ↔ iPhone Sync & Action Button Auto-Paste:** Local-first Bonjour (`_yap-sync._tcp`) + Tailscale sync server (`YapPhoneSyncServer`) with 6-digit PIN pairing, Bearer token auth, bidirectional sync of Dictation History, Personal Vocabulary, Snippets (with a new macOS Snippets editor in **Settings → Vocabulary**), and recent Ambient/Catch-Up turns (respecting `AmbientVault` lock), plus `POST /v1/paste` so iPhone Action Button dictations paste directly into the Mac's focused non-password text field.

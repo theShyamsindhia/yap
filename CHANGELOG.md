@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.79 · Dec 19, 2026
+
+- **Caramel-2 installer progress & cancel support:** Shows live stage status (`Setting up Python 3.12 runtime`, `Installing local MLX audio packages`, `Downloading Caramel-2 · MB / 2.4 GB · speed`, `Verifying checksums`, `Warming up`), a determinate progress bar during weight downloads, a working **Cancel** button (cleans up the entire subprocess group while keeping partial downloads for instant **Resume**), and real error messages if an install fails.
+
 ## 0.1.78 · Dec 18, 2026
 
 - **LYLA Computer Control (Beta)** adds opt-in voice computer control, off by default under **Settings → LYLA assistant · Beta**. It pairs a local-first `<5 ms` T0 voice router (scrolling, editing and browser chords, window tiling, chained commands, repeat, app launch, Shortcuts, and `raycast://`) with push-based `AXLiveCache` UI and menu targeting that rejects ambiguous or stale targets.

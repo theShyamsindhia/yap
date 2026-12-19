@@ -9,7 +9,9 @@ final class YapCoreTests: XCTestCase {
         let formatter = YapTextFormatter()
         let raw = "um, I really like coffee, you know, uh it helps me focus"
         let result = formatter.format(raw)
-        XCTAssertEqual(result, "I really like coffee, it helps me focus.")
+        // "like" the verb stays. So does "you know": as on the Mac, the rules leave it for
+        // the neural tagger, which can tell a filler from "you know where it is".
+        XCTAssertEqual(result, "I really like coffee, you know it helps me focus.")
     }
 
     func testFormatterCleansHesitantLikeAndStutters() {

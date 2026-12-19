@@ -103,6 +103,7 @@ public final class YapSharedStore: @unchecked Sendable {
         case syncState = "yap.shared.syncState.v1"
         case bookmarks = "yap.shared.bookmarks.v1"
         case keyboardSetup = "yap.shared.keyboardSetup.v1"
+        case learnedCorrections = "yap.shared.learnedCorrections.v1"
     }
 
     public let appGroupID: String
@@ -253,6 +254,35 @@ public final class YapSharedStore: @unchecked Sendable {
         notifier?.post(.storeUpdated)
     }
 
+    // MARK: - Learned Corrections
+
+    public static let learnedCorrectionLimit = 500
+
+    /// Sound-alikes learned for this speaker, tombstones included. Use
+    /// `YapLearnedCorrections.apply` to put them to work.
+    public func loadLearnedCorrections() -> [YapLearnedCorrection] {
+        load([YapLearnedCorrection].self, for: .learnedCorrections) ?? []
+    }
+
+    /// Replaces the list. One entry per `heard → intended` pair is kept: the newest.
+    public func saveLearnedCorrections(_ corrections: [YapLearnedCorrection]) {
+        var newest: [String: YapLearnedCorrection] = [:]
+        for correction in corrections {
+            if let existing = newest[correction.id], existing.updatedAt >= correction.updatedAt { continue }
+            newest[correction.id] = correction
+        }
+        let ordered = newest.values.sorted {
+            if $0.updatedAt != $1.updatedAt { return $0.updatedAt > $1.updatedAt }
+            return $0.id < $1.id
+        }
+        save(Array(ordered.prefix(Self.learnedCorrectionLimit)), for: .learnedCorrections, mirrorToDefaults: false)
+    }
+
+    /// Adds or updates one correction; the newer of the two wins.
+    public func upsertLearnedCorrection(_ correction: YapLearnedCorrection) {
+        saveLearnedCorrections(loadLearnedCorrections() + [correction])
+    }
+
     // MARK: - Keyboard IPC Bridge
 
     public func loadKeyboardSession() -> YapKeyboardSessionState {
@@ -389,7 +419,8 @@ public final class YapSharedStore: @unchecked Sendable {
                 source: .meeting,
                 sessionId: sessionId,
                 soundTags: [.decision],
-                moodTag: .focused
+                moodTag: .focused,
+                moodConfidence: 0.72
             ),
             YapTranscriptTurn(
                 speaker: "Alex",
@@ -397,8 +428,9 @@ public final class YapSharedStore: @unchecked Sendable {
                 timestamp: now.addingTimeInterval(-11.5 * 60),
                 source: .meeting,
                 sessionId: sessionId,
-                soundTags: [.focus],
-                moodTag: .upbeat
+                soundTags: [.focus, .laughter],
+                moodTag: .upbeat,
+                moodConfidence: 0.81
             ),
             YapTranscriptTurn(
                 speaker: "You",
@@ -407,7 +439,8 @@ public final class YapSharedStore: @unchecked Sendable {
                 source: .meeting,
                 sessionId: sessionId,
                 soundTags: [.actionItem],
-                moodTag: .focused
+                moodTag: .energetic,
+                moodConfidence: 0.64
             ),
             YapTranscriptTurn(
                 speaker: "Maya",
@@ -415,8 +448,9 @@ public final class YapSharedStore: @unchecked Sendable {
                 timestamp: now.addingTimeInterval(-6.5 * 60),
                 source: .meeting,
                 sessionId: sessionId,
-                soundTags: [.question],
-                moodTag: .calm
+                soundTags: [.question, .typing],
+                moodTag: .calm,
+                moodConfidence: 0.55
             ),
             YapTranscriptTurn(
                 speaker: "Alex",
@@ -424,8 +458,9 @@ public final class YapSharedStore: @unchecked Sendable {
                 timestamp: now.addingTimeInterval(-3.5 * 60),
                 source: .ambient,
                 sessionId: sessionId,
-                soundTags: [.decision],
-                moodTag: .upbeat
+                soundTags: [.decision, .doorbell],
+                moodTag: .upbeat,
+                moodConfidence: 0.6
             ),
             YapTranscriptTurn(
                 speaker: "You",
@@ -434,7 +469,8 @@ public final class YapSharedStore: @unchecked Sendable {
                 source: .ambient,
                 sessionId: sessionId,
                 soundTags: [.actionItem],
-                moodTag: .focused
+                moodTag: .focused,
+                moodConfidence: 0.7
             )
         ]
     }

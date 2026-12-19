@@ -714,7 +714,8 @@ final class YapSpeechService: NSObject, ObservableObject {
     /// mode keeps it going with the screen locked. Returns `nil` once audio is being taken in.
     func startAmbientCapture(
         preferredEngine: @escaping @MainActor () -> YapSpeechEngine,
-        onTurn: @escaping @MainActor (_ text: String, _ saidAt: Date) -> Void
+        onTurn: @escaping @MainActor (_ text: String, _ saidAt: Date, _ acoustics: YapTurnAcoustics) -> Void,
+        onSound: @escaping @MainActor (_ sounds: [YapDetectedSound], _ heardAt: Date) -> Void
     ) async -> YapAmbientCaptureFailure? {
         if isAmbientCapturing { return nil }
         guard await requestMicrophoneAccess() else {
@@ -741,7 +742,11 @@ final class YapSpeechService: NSObject, ObservableObject {
             releaseEngineIfIdle()
             return .microphoneUnavailable
         }
-        yapLog(.audio, "ambient.capture_started", ["parakeet": canUseParakeet(preferredEngine())])
+        yapLog(.audio, "ambient.capture_started", [
+            "parakeet": canUseParakeet(preferredEngine()),
+            "sound_tagger": YapSoundEventDetector.shared.isAvailable
+        ])
+        YapNeuralPipeline.prewarmForConversation()
 
         let utterances = ambientBox.begin()
         ambientBox.setSuspended(active != nil)
@@ -750,13 +755,47 @@ final class YapSpeechService: NSObject, ObservableObject {
             // loop ends by itself after `stopAmbientCapture()`, once the last words are in.
             for await captured in utterances {
                 guard let self else { return }
+                // The sound tagger listens to the same audio while the words are recognized.
+                async let heard = Self.detectSounds(in: captured.utterance)
                 let text = await self.transcribe(captured.utterance, preferred: preferredEngine())
+                let sounds = await heard
                 if let text, !text.isEmpty {
-                    onTurn(text, captured.startedAt)
+                    let prosody = await Self.measureProsody(of: captured.utterance, text: text)
+                    onTurn(text, captured.startedAt, YapTurnAcoustics(sounds: sounds, prosody: prosody))
+                } else if !sounds.isEmpty {
+                    // A doorbell with nobody talking is still worth knowing about.
+                    onSound(sounds, captured.startedAt)
                 }
             }
         }
         return nil
+    }
+
+    /// Runs the sound tagger on one utterance, off the main thread. Empty when the model is
+    /// not in this build.
+    private nonisolated static func detectSounds(in utterance: YapUtterance) async -> [YapDetectedSound] {
+        guard YapSoundEventDetector.shared.isAvailable else { return [] }
+        let startedAt = CFAbsoluteTimeGetCurrent()
+        let sounds = YapSoundEventDetector.shared.detect(samples16k: utterance.samples)
+        if !sounds.isEmpty {
+            // Which sounds and how long it took. Never the audio.
+            yapLog(.audio, "sound_tagger.heard", [
+                "count": sounds.count,
+                "top": sounds.first?.tag.rawValue,
+                "ms": Int((CFAbsoluteTimeGetCurrent() - startedAt) * 1000)
+            ])
+        }
+        return sounds
+    }
+
+    /// How loud, how even and how fast the utterance was, for the mood analyzer.
+    private nonisolated static func measureProsody(of utterance: YapUtterance, text: String) async -> YapProsody? {
+        YapProsody.measure(
+            samples: utterance.samples,
+            sampleRate: utterance.sampleRate,
+            speechDuration: utterance.speechDuration,
+            wordCount: text.split(whereSeparator: { $0.isWhitespace }).count
+        )
     }
 
     func stopAmbientCapture() {
@@ -767,6 +806,7 @@ final class YapSpeechService: NSObject, ObservableObject {
         ambientBox.end()
         ambientTask = nil
         releaseEngineIfIdle()
+        YapNeuralPipeline.releaseConversationModels()
     }
 
     /// Parakeet when its model is on this iPhone, otherwise (or if it fails) Apple's
@@ -1058,6 +1098,8 @@ final class YapSpeechService: NSObject, ObservableObject {
 
         let request = SFSpeechAudioBufferRecognitionRequest()
         request.shouldReportPartialResults = true
+        // Punctuated like Parakeet's output, which is what the formatting stages expect.
+        request.addsPunctuation = true
         if recognizer.supportsOnDeviceRecognition {
             request.requiresOnDeviceRecognition = true
         }

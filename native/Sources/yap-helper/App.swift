@@ -77,6 +77,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     private var voiceSampleAutoStopWork: DispatchWorkItem?
     /// Nearby Macs: Voice ID sync now, multi-mic rooms later. Idle unless Nearby is on.
     private let collab = CollabService()
+    /// iPhone Sync (`_yap-sync._tcp`); nothing listens until `phoneSyncEnabled` is on.
+    private var phoneSync: PhoneSyncService?
     /// Local event hooks (`~/.config/yap/hooks.json`). Only this daemon emits hook events.
     private let hookEngine = HookEngine()
     private let lylaEngine = HookEngine(
@@ -597,6 +599,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         hookEngine.waitUntilIdle(timeout: 0.5)
         learnedPersistence.flush()
         collab.shutdown()
+        phoneSync?.shutdown()
         meetingIPCServer?.stop()
         lylaAssistant?.reset()
         ambientSearch?.stop()
@@ -1020,6 +1023,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         configureAmbientSearch()
         collab.attach(store: store)
         applyCollabConfig()
+        configurePhoneSync(store: store)
 
         windowController = SettingsWindowController(store: store) { [weak self] isOpen in
             NSApp.setActivationPolicy(isOpen ? .regular : .accessory)
@@ -1351,6 +1355,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             || previous.broadcastAmbientPresence != normalized.broadcastAmbientPresence
         {
             applyCollabConfig()
+        }
+
+        if previous.phoneSyncEnabled != normalized.phoneSyncEnabled {
+            phoneSync?.apply(enabled: normalized.phoneSyncEnabled)
         }
 
         if previous.paused != normalized.paused {
@@ -1961,6 +1969,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         guard !config.paused else { return }
         if case .recording = phase { return }
         speakImageController.trigger()
+    }
+
+    /// Builds iPhone Sync and starts its server when the user has it on.
+    private func configurePhoneSync(store: AppStore) {
+        let host = PhoneSyncEngine.Host(
+            readConfig: { [weak self] in self?.config ?? Config() },
+            applyConfig: { [weak self] next in self?.applyConfig(next) },
+            historyChanged: { [weak self] in self?.store?.reloadHistory() },
+            recentTurns: { [weak self] now in
+                guard let self else { return [] }
+                let liveMeeting = await MainActor.run { self.meetingController.liveRecapInput() }
+                let vaultEnabled = await MainActor.run { self.config.ambientEncryptWithSecureEnclave }
+                let ambientCtrl = self.ambientController
+                return await Task.detached(priority: .utility) {
+                    PhoneSyncTurns.recent(
+                        now: now, activeMeeting: liveMeeting, liveAmbient: ambientCtrl.liveRecapInput(),
+                        ambientVaultEnabled: vaultEnabled)
+                }.value
+            }
+        )
+        let service = PhoneSyncService(host: host, model: store.phoneSync)
+        phoneSync = service
+        service.apply(enabled: config.phoneSyncEnabled)
     }
 
     private func configureQuickRecap() {
@@ -3421,8 +3452,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     private var cachedReplacements = DictationReplacements([:])
 
     private func applyReplacements(to text: String) -> String {
-        if cachedReplacements.source != config.replacements {
-            cachedReplacements = DictationReplacements(config.replacements)
+        let wanted = config.effectiveReplacements
+        if cachedReplacements.source != wanted {
+            cachedReplacements = DictationReplacements(wanted)
         }
         return cachedReplacements.apply(to: text)
     }

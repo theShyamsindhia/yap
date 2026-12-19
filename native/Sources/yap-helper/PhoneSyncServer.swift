@@ -1,0 +1,530 @@
+import Foundation
+import Network
+import SystemConfiguration
+
+// MARK: - Addresses
+
+enum PhoneSyncNetwork {
+    struct Addresses: Equatable, Sendable {
+        /// Private IPv4 addresses on Wi-Fi or Ethernet, the default route's first.
+        var lan: [String] = []
+        /// This Mac's Tailscale address (`100.64.0.0/10`), when Tailscale is up.
+        var tailscale: String?
+
+        var preferred: String? { lan.first ?? tailscale }
+    }
+
+    /// The name in System Settings ▸ General ▸ Sharing.
+    static var macName: String {
+        if let name = SCDynamicStoreCopyComputerName(nil, nil) as String?, !name.isEmpty { return name }
+        let host = ProcessInfo.processInfo.hostName
+        return host.hasSuffix(".local") ? String(host.dropLast(6)) : host
+    }
+
+    static func addresses() -> Addresses {
+        var result = Addresses()
+        var head: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&head) == 0, let first = head else { return result }
+        defer { freeifaddrs(head) }
+        var lan: [(interface: String, address: String)] = []
+        for pointer in sequence(first: first, next: { $0.pointee.ifa_next }) {
+            let entry = pointer.pointee
+            let flags = Int32(entry.ifa_flags)
+            guard flags & IFF_UP != 0, flags & IFF_RUNNING != 0, flags & IFF_LOOPBACK == 0,
+                  let raw = entry.ifa_addr, raw.pointee.sa_family == sa_family_t(AF_INET)
+            else { continue }
+            let octets = raw.withMemoryRebound(to: sockaddr_in.self, capacity: 1) {
+                withUnsafeBytes(of: $0.pointee.sin_addr.s_addr) { Array($0) }
+            }
+            guard octets.count == 4 else { continue }
+            let address = octets.map(String.init).joined(separator: ".")
+            let interface = String(cString: entry.ifa_name)
+            if isCarrierGradeNAT(octets) {
+                if result.tailscale == nil { result.tailscale = address }
+            } else if isPrivateIPv4(octets), interface.hasPrefix("en") || interface.hasPrefix("bridge") {
+                lan.append((interface, address))
+            }
+        }
+        // `en0` is the built-in Wi-Fi or Ethernet on every Mac.
+        result.lan = lan.sorted { ($0.interface == "en0" ? 0 : 1, $0.interface) < ($1.interface == "en0" ? 0 : 1, $1.interface) }
+            .map(\.address)
+        return result
+    }
+
+    static func isPrivateIPv4(_ octets: [UInt8]) -> Bool {
+        guard octets.count == 4 else { return false }
+        switch (octets[0], octets[1]) {
+        case (10, _), (192, 168), (169, 254), (127, _): return true
+        case (172, 16...31): return true
+        default: return false
+        }
+    }
+
+    /// `100.64.0.0/10`, the range Tailscale hands out.
+    static func isCarrierGradeNAT(_ octets: [UInt8]) -> Bool {
+        octets.count == 4 && octets[0] == 100 && (64...127).contains(octets[1])
+    }
+
+    /// Whether a caller is on this Mac, the local network, or the tailnet. Anything routed in
+    /// from the wider internet is not.
+    static func isLocalPeer(_ host: NWEndpoint.Host) -> Bool {
+        switch host {
+        case .ipv4(let address):
+            let octets = Array(address.rawValue)
+            return isPrivateIPv4(octets) || isCarrierGradeNAT(octets)
+        case .ipv6(let address):
+            if let mapped = address.asIPv4 {
+                let octets = Array(mapped.rawValue)
+                return isPrivateIPv4(octets) || isCarrierGradeNAT(octets)
+            }
+            let bytes = Array(address.rawValue)
+            guard bytes.count == 16 else { return false }
+            if address == .loopback { return true }
+            if bytes[0] == 0xFE && (bytes[1] & 0xC0) == 0x80 { return true }  // fe80::/10 link-local
+            return (bytes[0] & 0xFE) == 0xFC  // fc00::/7 unique local (Tailscale's fd7a:…)
+        case .name:
+            return false
+        @unknown default:
+            return false
+        }
+    }
+
+    /// The address to hand a newly paired iPhone, given the one it dialed. An IPv4 address it
+    /// reached is the best there is. Bonjour usually connects over IPv6 link-local, which is no
+    /// use once saved, so that becomes this Mac's Wi-Fi address (or Tailscale's, on the tailnet).
+    static func pairingHost(dialed: NWEndpoint.Host?, addresses: Addresses) -> String? {
+        guard let dialed else { return addresses.preferred }
+        switch dialed {
+        case .ipv4(let address):
+            return address == .loopback ? addresses.preferred ?? text(for: dialed) : text(for: dialed)
+        case .ipv6(let address):
+            if let mapped = address.asIPv4 { return pairingHost(dialed: .ipv4(mapped), addresses: addresses) }
+            let bytes = Array(address.rawValue)
+            let uniqueLocal = bytes.count == 16 && (bytes[0] & 0xFE) == 0xFC
+            if uniqueLocal { return addresses.tailscale ?? addresses.preferred ?? text(for: dialed) }
+            return addresses.preferred ?? text(for: dialed)
+        default:
+            return addresses.preferred ?? text(for: dialed)
+        }
+    }
+
+    /// A printable address without the `%en0` scope suffix.
+    static func text(for host: NWEndpoint.Host) -> String? {
+        switch host {
+        case .ipv4(let address):
+            return Self.strippingScope("\(address)")
+        case .ipv6(let address):
+            if let mapped = address.asIPv4 { return Self.strippingScope("\(mapped)") }
+            return Self.strippingScope("\(address)")
+        case .name(let name, _):
+            return name
+        @unknown default:
+            return nil
+        }
+    }
+
+    private static func strippingScope(_ text: String) -> String {
+        String(text.prefix { $0 != "%" })
+    }
+}
+
+// MARK: - Server
+
+/// The iPhone Sync HTTP server: one `NWListener`, advertised over Bonjour as `_yap-sync._tcp`.
+/// Entirely event driven, so with no iPhone talking to it, it does nothing at all.
+final class YapPhoneSyncServer: @unchecked Sendable {
+    struct Status: Equatable, Sendable {
+        var isRunning = false
+        var port: UInt16?
+        /// Bonjour is announcing the service (false when Local Network access is off).
+        var advertising = false
+        var error: String?
+    }
+
+    static let maxConnections = 8
+    /// How long a caller has to send its whole request.
+    static let requestTimeout: TimeInterval = 15
+    /// How long answering and sending the reply may take.
+    static let responseTimeout: TimeInterval = 30
+
+    /// Called on the server's queue whenever `status` changes.
+    var onStatus: ((Status) -> Void)?
+
+    private let engine: PhoneSyncEngine
+    private let preferredPort: UInt16
+    private let advertise: Bool
+    private let serviceName: String?
+    private let requestTimeout: TimeInterval
+    private let addresses: () -> PhoneSyncNetwork.Addresses
+    private let queue = DispatchQueue(label: "yap.phone-sync.server", qos: .utility)
+    private let statusLock = NSLock()
+    private var currentStatus = Status()
+
+    // Queue-confined.
+    private var wanted = false
+    private var listener: NWListener?
+    /// A listener that was told to stop and has not let go of its port yet.
+    private var closing: NWListener?
+    private var sessions: [ObjectIdentifier: Session] = [:]
+
+    /// Touched only on `queue`.
+    private final class Session: @unchecked Sendable {
+        let connection: NWConnection
+        var accumulator = PhoneSyncHTTPAccumulator()
+        var deadline: DispatchWorkItem?
+        var answering = false
+        var closed = false
+
+        init(_ connection: NWConnection) {
+            self.connection = connection
+        }
+    }
+
+    init(
+        engine: PhoneSyncEngine,
+        preferredPort: UInt16 = PhoneSyncProtocol.defaultPort,
+        advertise: Bool = true,
+        serviceName: String? = nil,
+        requestTimeout: TimeInterval = YapPhoneSyncServer.requestTimeout,
+        addresses: @escaping () -> PhoneSyncNetwork.Addresses = PhoneSyncNetwork.addresses
+    ) {
+        self.engine = engine
+        self.preferredPort = preferredPort
+        self.advertise = advertise
+        self.serviceName = serviceName
+        self.requestTimeout = requestTimeout
+        self.addresses = addresses
+    }
+
+    var status: Status {
+        statusLock.lock()
+        defer { statusLock.unlock() }
+        return currentStatus
+    }
+
+    func start() {
+        queue.async { [self] in
+            guard !wanted else { return }
+            wanted = true
+            // Turned off and straight back on: wait for the old listener to free the port, so
+            // iPhone Sync comes back on the port it had.
+            if closing == nil { open(port: preferredPort, advertise: advertise) }
+        }
+    }
+
+    func stop() {
+        queue.async { [self] in
+            guard wanted else { return }
+            wanted = false
+            if let old = listener {
+                listener = nil
+                closing = old
+                old.stateUpdateHandler = { [weak self, weak old] state in
+                    guard case .cancelled = state, let self, let old, self.closing === old else { return }
+                    self.closing = nil
+                    if self.wanted, self.listener == nil { self.open(port: self.preferredPort, advertise: self.advertise) }
+                }
+                old.cancel()
+            }
+            for session in Array(sessions.values) { close(session) }
+            publish(Status())
+        }
+    }
+
+    // MARK: Listener
+
+    private func open(port: UInt16, advertise: Bool) {
+        guard wanted, listener == nil else { return }
+        let parameters = NWParameters.tcp
+        parameters.includePeerToPeer = false
+        let listener: NWListener
+        do {
+            if port == 0 {
+                listener = try NWListener(using: parameters)
+            } else if let fixed = NWEndpoint.Port(rawValue: port) {
+                listener = try NWListener(using: parameters, on: fixed)
+            } else {
+                listener = try NWListener(using: parameters)
+            }
+        } catch {
+            retry(afterFailureOn: port, advertise: advertise, error: error.localizedDescription)
+            return
+        }
+        if advertise {
+            var record = NWTXTRecord()
+            record["v"] = PhoneSyncProtocol.version
+            listener.service = NWListener.Service(
+                name: PhoneSyncText.truncated(serviceName ?? engine.macName, utf8Bytes: 63),
+                type: PhoneSyncProtocol.serviceType, domain: nil,
+                txtRecord: record)
+        }
+        listener.newConnectionHandler = { [weak self] connection in
+            self?.accept(connection)
+        }
+        listener.stateUpdateHandler = { [weak self, weak listener] state in
+            guard let self, let listener, self.listener === listener else { return }
+            switch state {
+            case .ready:
+                let bound = listener.port?.rawValue
+                Log.info("phone sync: listening on port \(bound.map(String.init) ?? "?")\(advertise ? "" : " (not advertised)")")
+                self.publish(Status(isRunning: true, port: bound, advertising: advertise, error: nil))
+            case .waiting(let error), .failed(let error):
+                var inUse = false
+                if case .posix(let code) = error { inUse = code == .EADDRINUSE }
+                if advertise, case .dns = error {
+                    // Bonjour refused (Local Network access is off): still serve by address.
+                    self.replace(listener) { [weak self] in self?.open(port: port, advertise: false) }
+                } else if case .waiting = state, !inUse {
+                    // Waiting on the network: the listener comes up by itself when it can.
+                    self.publish(Status(isRunning: false, port: nil, advertising: false, error: error.localizedDescription))
+                } else {
+                    self.replace(listener) { [weak self] in
+                        self?.retry(afterFailureOn: port, advertise: advertise, error: error.localizedDescription)
+                    }
+                }
+            default:
+                break
+            }
+        }
+        self.listener = listener
+        listener.start(queue: queue)
+    }
+
+    /// Cancels `old` and runs `next` once its port is free again.
+    private func replace(_ old: NWListener, then next: @escaping () -> Void) {
+        listener = nil
+        old.stateUpdateHandler = { state in
+            if case .cancelled = state { next() }
+        }
+        old.cancel()
+    }
+
+    /// The preferred port is taken: fall back to whichever port the system hands out.
+    private func retry(afterFailureOn port: UInt16, advertise: Bool, error: String) {
+        if port != 0 {
+            Log.info("phone sync: port \(port) is unavailable (\(error)); using another")
+            open(port: 0, advertise: advertise)
+        } else {
+            Log.info("phone sync: could not start (\(error))")
+            publish(Status(isRunning: false, port: nil, advertising: false, error: error))
+        }
+    }
+
+    private func publish(_ status: Status) {
+        statusLock.lock()
+        let changed = currentStatus != status
+        currentStatus = status
+        statusLock.unlock()
+        if changed { onStatus?(status) }
+    }
+
+    // MARK: Connections
+
+    private func accept(_ connection: NWConnection) {
+        guard wanted, sessions.count < Self.maxConnections,
+              case .hostPort(let remote, _) = connection.endpoint, PhoneSyncNetwork.isLocalPeer(remote)
+        else {
+            connection.cancel()
+            return
+        }
+        let session = Session(connection)
+        sessions[ObjectIdentifier(session)] = session
+        connection.stateUpdateHandler = { [weak self, weak session] state in
+            guard let self, let session else { return }
+            switch state {
+            case .ready:
+                self.receive(session)
+            case .failed, .cancelled:
+                self.close(session)
+            default:
+                break
+            }
+        }
+        setDeadline(session, after: requestTimeout) { [weak self, weak session] in
+            guard let self, let session, !session.answering else { return }
+            self.send(.error(408, "Request timed out"), on: session)
+        }
+        connection.start(queue: queue)
+    }
+
+    private func setDeadline(_ session: Session, after seconds: TimeInterval, _ action: @escaping () -> Void) {
+        session.deadline?.cancel()
+        let item = DispatchWorkItem(block: action)
+        session.deadline = item
+        queue.asyncAfter(deadline: .now() + seconds, execute: item)
+    }
+
+    private func receive(_ session: Session) {
+        session.connection.receive(minimumIncompleteLength: 1, maximumLength: 64 * 1024) {
+            [weak self, weak session] data, _, isComplete, error in
+            guard let self, let session, !session.closed, !session.answering else { return }
+            var result = PhoneSyncHTTPAccumulator.Result.incomplete
+            if let data, !data.isEmpty { result = session.accumulator.append(data) }
+            switch result {
+            case .request(let request):
+                self.answer(request, on: session)
+            case .failure(let status, let message):
+                self.send(.error(status, message), on: session)
+            case .incomplete:
+                if isComplete || error != nil {
+                    self.close(session)
+                } else {
+                    self.receive(session)
+                }
+            }
+        }
+    }
+
+    private func answer(_ request: PhoneSyncHTTPRequest, on session: Session) {
+        session.answering = true
+        var dialed: NWEndpoint.Host?
+        var port = status.port ?? preferredPort
+        if case .hostPort(let host, let bound)? = session.connection.currentPath?.localEndpoint {
+            dialed = host
+            port = bound.rawValue
+        }
+        // Only pairing hands an address back, so only pairing looks the interfaces up.
+        let local = request.path == "/v1/pair"
+            ? PhoneSyncNetwork.pairingHost(dialed: dialed, addresses: addresses()) : nil
+        let info = PhoneSyncConnectionInfo(localHost: local, port: port)
+        setDeadline(session, after: Self.responseTimeout) { [weak self, weak session] in
+            guard let self, let session else { return }
+            self.close(session)
+        }
+        let engine = engine
+        Task.detached(priority: .utility) { [weak self, weak session] in
+            let response = await engine.respond(to: request, connection: info)
+            self?.queue.async {
+                guard let self, let session, !session.closed else { return }
+                self.send(response, on: session, keepDeadline: true)
+            }
+        }
+    }
+
+    private func send(_ response: PhoneSyncHTTPResponse, on session: Session, keepDeadline: Bool = false) {
+        guard !session.closed else { return }
+        session.answering = true
+        if !keepDeadline {
+            setDeadline(session, after: Self.responseTimeout) { [weak self, weak session] in
+                guard let self, let session else { return }
+                self.close(session)
+            }
+        }
+        session.connection.send(
+            content: response.serialized(), contentContext: .finalMessage, isComplete: true,
+            completion: .contentProcessed { [weak self, weak session] _ in
+                guard let self, let session else { return }
+                self.close(session)
+            })
+    }
+
+    private func close(_ session: Session) {
+        guard !session.closed else { return }
+        session.closed = true
+        session.deadline?.cancel()
+        session.deadline = nil
+        session.connection.stateUpdateHandler = nil
+        session.connection.cancel()
+        sessions.removeValue(forKey: ObjectIdentifier(session))
+    }
+}
+
+// MARK: - App glue
+
+/// What Settings shows.
+struct PhoneSyncSnapshot: Equatable, Sendable {
+    var isRunning = false
+    var port: UInt16?
+    var advertising = false
+    var error: String?
+    var macName = ""
+    var addresses = PhoneSyncNetwork.Addresses()
+    var pairing: PhoneSyncPairingCode?
+    var devices: [PhoneSyncDevice] = []
+}
+
+/// Observed only by the iPhone Sync section, so a sync never redraws the rest of Settings.
+final class PhoneSyncModel: ObservableObject {
+    @Published var snapshot = PhoneSyncSnapshot()
+    var onStartPairing: (() -> Void)?
+    var onCancelPairing: (() -> Void)?
+    var onUnpair: ((String) -> Void)?
+    var onRefresh: (() -> Void)?
+}
+
+/// Owns the engine and the server for the app. Main thread, except where noted.
+final class PhoneSyncService {
+    let engine: PhoneSyncEngine
+    private let server: YapPhoneSyncServer
+    private weak var model: PhoneSyncModel?
+    private var enabled = false
+    private var expiry: DispatchWorkItem?
+    private let work = DispatchQueue(label: "yap.phone-sync.service", qos: .utility)
+
+    init(host: PhoneSyncEngine.Host, model: PhoneSyncModel) {
+        engine = PhoneSyncEngine(host: host)
+        server = YapPhoneSyncServer(engine: engine)
+        self.model = model
+        engine.onChange = { [weak self] in self?.refresh() }
+        server.onStatus = { [weak self] _ in self?.refresh() }
+        model.onStartPairing = { [weak self] in self?.startPairing() }
+        model.onCancelPairing = { [weak self] in self?.cancelPairing() }
+        model.onUnpair = { [weak self] deviceId in self?.unpair(deviceId) }
+        model.onRefresh = { [weak self] in self?.refresh() }
+        refresh()
+    }
+
+    func apply(enabled: Bool) {
+        guard enabled != self.enabled else { return }
+        self.enabled = enabled
+        if enabled {
+            server.start()
+        } else {
+            engine.pairing.cancel()
+            expiry?.cancel()
+            server.stop()
+        }
+        refresh()
+    }
+
+    func shutdown() {
+        server.stop()
+    }
+
+    /// Shows a new code. The caller turns iPhone Sync on first.
+    func startPairing() {
+        let code = engine.pairing.begin()
+        expiry?.cancel()
+        let item = DispatchWorkItem { [weak self] in self?.refresh() }
+        expiry = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + max(0, code.expiresAt.timeIntervalSinceNow) + 0.2, execute: item)
+        refresh()
+    }
+
+    func cancelPairing() {
+        engine.pairing.cancel()
+        expiry?.cancel()
+        refresh()
+    }
+
+    func unpair(_ deviceId: String) {
+        engine.devices.unpair(deviceId: deviceId)
+        refresh()
+    }
+
+    /// Any thread. Gathers the snapshot off the main thread, then publishes it.
+    func refresh() {
+        work.async { [weak self] in
+            guard let self else { return }
+            let status = self.server.status
+            let snapshot = PhoneSyncSnapshot(
+                isRunning: status.isRunning, port: status.port, advertising: status.advertising,
+                error: status.error, macName: self.engine.macName, addresses: PhoneSyncNetwork.addresses(),
+                pairing: self.engine.pairing.current, devices: self.engine.devices.devices)
+            DispatchQueue.main.async { [weak self] in
+                guard let model = self?.model, model.snapshot != snapshot else { return }
+                model.snapshot = snapshot
+            }
+        }
+    }
+}

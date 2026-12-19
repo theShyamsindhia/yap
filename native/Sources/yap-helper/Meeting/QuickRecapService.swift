@@ -245,6 +245,71 @@ enum QuickRecapCollector {
         isSessionEncrypted: (URL) -> Bool = { AmbientVault.isSessionEncrypted(in: $0) }
     ) -> QuickRecapActivitySnapshot {
         let windowStart = now.addingTimeInterval(-window.seconds)
+        let collected = collectTurns(
+            windowSeconds: window.seconds, now: now, activeMeeting: activeMeeting, liveAmbient: liveAmbient,
+            meetingsRoot: meetingsRoot, ambientVaultEnabled: ambientVaultEnabled,
+            isSessionEncrypted: isSessionEncrypted)
+        let allTurns = collected.turns
+        let lockedAmbientCount = collected.lockedAmbientCount
+
+        // 5. Compute stats, source classification, and primary jump target.
+        let hasLiveMeetingTurns = allTurns.contains(where: \.isLiveMeeting)
+        let hasAnyMeetingTurns = allTurns.contains(where: { !$0.isAmbient })
+        let hasAmbientTurns = allTurns.contains(where: \.isAmbient)
+
+        let sourceKind: QuickRecapSourceKind
+        if hasAnyMeetingTurns && hasAmbientTurns {
+            sourceKind = .mixed
+        } else if hasLiveMeetingTurns {
+            sourceKind = .activeMeeting
+        } else if hasAnyMeetingTurns {
+            sourceKind = .recentMeeting
+        } else if hasAmbientTurns {
+            sourceKind = .ambient
+        } else {
+            sourceKind = .none
+        }
+
+        let distinctSpeakers = Set(
+            allTurns
+                .map { $0.speakerLabel.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+                .filter { !$0.isEmpty }
+        )
+
+        let primaryTurn: QuickRecapTurn? =
+            allTurns.last(where: \.isLiveMeeting)
+            ?? allTurns.last
+
+        return QuickRecapActivitySnapshot(
+            window: window,
+            collectedAt: now,
+            windowStart: windowStart,
+            turns: allTurns,
+            sourceKind: sourceKind,
+            speakerCount: distinctSpeakers.count,
+            primarySessionId: primaryTurn?.sessionId ?? activeMeeting?.sessionId,
+            primarySessionIsAmbient: primaryTurn?.isAmbient ?? (activeMeeting == nil),
+            primarySessionJumpSeconds: primaryTurn?.sessionOffsetSeconds,
+            hasLockedAmbientSessions: lockedAmbientCount > 0,
+            lockedAmbientSessionCount: lockedAmbientCount,
+            ambientIsEnabled: liveAmbient?.isEnabled ?? false,
+            meetingIsRecording: activeMeeting != nil
+        )
+    }
+
+    /// The turns of the last `windowSeconds`, oldest first, across the live meeting, the live
+    /// Ambient episode and saved sessions, and how many Ambient sessions in that span stayed
+    /// locked. Vault-encrypted sessions are counted, never read.
+    static func collectTurns(
+        windowSeconds: TimeInterval,
+        now: Date = Date(),
+        activeMeeting: LiveMeetingRecapInput? = nil,
+        liveAmbient: LiveAmbientRecapInput? = nil,
+        meetingsRoot: URL = MeetingStore.rootDirectory,
+        ambientVaultEnabled: Bool = false,
+        isSessionEncrypted: (URL) -> Bool = { AmbientVault.isSessionEncrypted(in: $0) }
+    ) -> (turns: [QuickRecapTurn], lockedAmbientCount: Int) {
+        let windowStart = now.addingTimeInterval(-windowSeconds)
         let upperSlack = now.addingTimeInterval(30)
 
         var meetingTurns: [QuickRecapTurn] = []
@@ -384,49 +449,7 @@ enum QuickRecapCollector {
             return lhs.id < rhs.id
         }
 
-        // 5. Compute stats, source classification, and primary jump target.
-        let hasLiveMeetingTurns = allTurns.contains(where: \.isLiveMeeting)
-        let hasAnyMeetingTurns = allTurns.contains(where: { !$0.isAmbient })
-        let hasAmbientTurns = allTurns.contains(where: \.isAmbient)
-
-        let sourceKind: QuickRecapSourceKind
-        if hasAnyMeetingTurns && hasAmbientTurns {
-            sourceKind = .mixed
-        } else if hasLiveMeetingTurns {
-            sourceKind = .activeMeeting
-        } else if hasAnyMeetingTurns {
-            sourceKind = .recentMeeting
-        } else if hasAmbientTurns {
-            sourceKind = .ambient
-        } else {
-            sourceKind = .none
-        }
-
-        let distinctSpeakers = Set(
-            allTurns
-                .map { $0.speakerLabel.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
-                .filter { !$0.isEmpty }
-        )
-
-        let primaryTurn: QuickRecapTurn? =
-            allTurns.last(where: \.isLiveMeeting)
-            ?? allTurns.last
-
-        return QuickRecapActivitySnapshot(
-            window: window,
-            collectedAt: now,
-            windowStart: windowStart,
-            turns: allTurns,
-            sourceKind: sourceKind,
-            speakerCount: distinctSpeakers.count,
-            primarySessionId: primaryTurn?.sessionId ?? activeMeeting?.sessionId,
-            primarySessionIsAmbient: primaryTurn?.isAmbient ?? (activeMeeting == nil),
-            primarySessionJumpSeconds: primaryTurn?.sessionOffsetSeconds,
-            hasLockedAmbientSessions: lockedAmbientCount > 0,
-            lockedAmbientSessionCount: lockedAmbientCount,
-            ambientIsEnabled: liveAmbient?.isEnabled ?? false,
-            meetingIsRecording: activeMeeting != nil
-        )
+        return (allTurns, lockedAmbientCount)
     }
 
     // MARK: - Helpers

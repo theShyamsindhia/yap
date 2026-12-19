@@ -736,7 +736,7 @@ final class YapPhase2Tests: XCTestCase {
         XCTAssertEqual(YapLiveActivityFormat.turnCount(1), "1 turn")
         XCTAssertEqual(YapLiveActivityFormat.turnCount(12), "12 turns")
         XCTAssertEqual(YapLiveActivityFormat.countLabel(4, mode: .meeting), "4 turns")
-        XCTAssertEqual(YapLiveActivityFormat.countLabel(0, mode: .voiceBridge), "Ready")
+        XCTAssertEqual(YapLiveActivityFormat.countLabel(0, mode: .voiceBridge), "No dictations yet")
         XCTAssertEqual(YapLiveActivityFormat.countLabel(1, mode: .voiceBridge), "1 dictation")
         XCTAssertEqual(YapLiveActivityFormat.countLabel(3, mode: .voiceBridge), "3 dictations")
 

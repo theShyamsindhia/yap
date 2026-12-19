@@ -161,11 +161,30 @@ final class YapSyncManager: ObservableObject {
         next.lastPushedAt = nil
         next.lastSyncedAt = nil
         next.lastErrorMessage = nil
+        let filledExtraHost = autoFillExtraHost(
+            from: response.tailscaleHost,
+            port: response.port ?? next.knownPort,
+            state: &next
+        )
         store.saveSyncState(next)
         state = next
         activity = .idle
+        if filledExtraHost {
+            onDataMerged?()
+        }
 
         await syncNow(full: true)
+    }
+
+    /// Fills in the "Away From This Wi-Fi" host from the Tailscale address the Mac reported,
+    /// unless the person typed their own. Returns `true` when Settings changed.
+    private func autoFillExtraHost(from reported: String?, port: Int, state: inout YapSyncState) -> Bool {
+        var settings = store.loadSettings()
+        guard YapTailscaleAutoFill.apply(reported: reported, port: port, settings: &settings, state: &state) else {
+            return false
+        }
+        store.saveSettings(settings)
+        return true
     }
 
     func unpair() {
@@ -342,6 +361,9 @@ final class YapSyncManager: ObservableObject {
             settings.vocabulary = merged.vocabulary
             settings.snippets = merged.snippets
             store.saveSettings(settings)
+            changed = true
+        }
+        if autoFillExtraHost(from: response.tailscaleHost, port: next.knownPort, state: &next) {
             changed = true
         }
 

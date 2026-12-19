@@ -3,538 +3,344 @@ import YapCore
 
 struct DictateTabView: View {
     @EnvironmentObject private var model: YapAppModel
-    @State private var isCatchUpExpanded: Bool = true
-    @State private var copiedToast: String? = nil
+    @State private var toast: String? = nil
 
     var body: some View {
         NavigationStack {
-            ScrollView {
-                VStack(spacing: 16) {
-                    brandHeader
-                    headerStrip
-                    quickCatchUpCard
-                    dictateOrbCard
-
-                    if !model.livePartialText.isEmpty || !model.currentFormattedText.isEmpty {
-                        outputPreviewCard
-                    }
-
-                    recentHistorySection
+            List {
+                if model.bridgeWarmUntil != nil {
+                    voiceBridgeSection
                 }
-                .padding(.horizontal, 16)
-                .padding(.top, 10)
-                .padding(.bottom, 28)
+
+                dictateSection
+
+                if let banner = model.dictationStatusBanner {
+                    Section {
+                        Label(banner, systemImage: "exclamationmark.circle")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                            .swipeActions {
+                                Button("Dismiss") {
+                                    model.dictationStatusBanner = nil
+                                }
+                            }
+                    }
+                }
+
+                if hasOutput {
+                    transcriptSection
+                }
+
+                catchUpSection
+                recentSection
             }
-            .background(YapTheme.background.ignoresSafeArea())
-            .toolbar(.hidden, for: .navigationBar)
+            .listStyle(.insetGrouped)
+            .navigationTitle("Dictate")
+            .navigationBarTitleDisplayMode(.large)
             .overlay(alignment: .top) {
-                if let toast = copiedToast {
+                if let toast {
                     Text(toast)
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.white)
+                        .font(.footnote.weight(.medium))
                         .padding(.horizontal, 14)
                         .padding(.vertical, 8)
-                        .background(YapTheme.textPrimary, in: Capsule())
-                        .padding(.top, 8)
+                        .background(.regularMaterial, in: Capsule())
+                        .padding(.top, 6)
                         .transition(.move(edge: .top).combined(with: .opacity))
                 }
             }
-            .animation(.snappy(duration: 0.2), value: copiedToast)
+            .animation(.snappy(duration: 0.2), value: toast)
         }
     }
 
-    // MARK: - Editorial Brand Header
-
-    private var brandHeader: some View {
-        HStack(spacing: 10) {
-            ZStack {
-                RoundedRectangle(cornerRadius: 10)
-                    .fill(YapTheme.accentGradient)
-                    .frame(width: 34, height: 34)
-                Image(systemName: "waveform")
-                    .font(.subheadline.weight(.bold))
-                    .foregroundStyle(.white)
-            }
-            VStack(alignment: .leading, spacing: 0) {
-                Text("Yap")
-                    .font(.system(.title2, design: .serif, weight: .bold))
-                    .foregroundStyle(YapTheme.textPrimary)
-                Text("Private voice, locally formatted")
-                    .font(.caption2)
-                    .foregroundStyle(YapTheme.textSecondary)
-            }
-
-            Spacer()
-
-            HStack(spacing: 6) {
-                Circle()
-                    .fill(YapTheme.success)
-                    .frame(width: 7, height: 7)
-                Text("On-Device")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(YapTheme.textPrimary)
-            }
-            .padding(.horizontal, 11)
-            .padding(.vertical, 6)
-            .background(YapTheme.surface, in: Capsule())
-            .overlay(Capsule().stroke(YapTheme.border, lineWidth: 1))
-        }
+    /// True for any dictation in progress, including one Yap Keyboard started by waking the app,
+    /// so the main control always offers a way to finish it.
+    private var isAppDictation: Bool {
+        model.isDictating
     }
 
-    // MARK: - Header Status Strip
+    private var hasOutput: Bool {
+        (isAppDictation && !model.livePartialText.isEmpty) || !model.currentFormattedText.isEmpty
+    }
 
-    @ViewBuilder
-    private var headerStrip: some View {
-        if let banner = model.dictationStatusBanner {
-            HStack(spacing: 8) {
-                Image(systemName: "keyboard.badge.ellipsis")
-                    .foregroundStyle(YapTheme.accent)
-                Text(banner)
-                    .font(.caption)
-                    .foregroundStyle(YapTheme.textPrimary)
-                    .fixedSize(horizontal: false, vertical: true)
-                Spacer()
-                Button {
-                    model.dictationStatusBanner = nil
-                } label: {
-                    Image(systemName: "xmark")
-                        .font(.caption2.weight(.bold))
-                        .foregroundStyle(YapTheme.textSecondary)
+    // MARK: - Keyboard Voice Bridge
+
+    private var voiceBridgeSection: some View {
+        Section {
+            Label {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(model.showsReturnToAppHint ? "Listening — go back to your app" : "Keyboard voice bridge is on")
+                        .font(.body.weight(.medium))
+                    Text(bridgeDetail)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
+            } icon: {
+                Image(systemName: "dot.radiowaves.left.and.right")
+                    .foregroundStyle(model.isVoiceBridgeWarm ? YapTheme.success : YapTheme.textSecondary)
             }
-            .padding(12)
-            .background(YapTheme.accentSoft, in: RoundedRectangle(cornerRadius: 12))
+            .padding(.vertical, 2)
+
+            Button("Turn Off") {
+                model.stopVoiceBridge()
+            }
+            .accessibilityIdentifier("home_bridge_stop")
         }
     }
 
-    // MARK: - Quick Catch-Up Card (5m / 10m / 15m)
+    private var bridgeDetail: String {
+        let until = model.bridgeWarmUntil.map { $0.formatted(date: .omitted, time: .shortened) } ?? ""
+        if model.showsReturnToAppHint {
+            return "Tap the back arrow at the top left of the screen. Yap Keyboard keeps dictating there without opening Yap again until \(until)."
+        }
+        return "Yap Keyboard can dictate without opening Yap until \(until). iOS shows the microphone indicator while this is on; audio is discarded unless you are dictating."
+    }
 
-    private var quickCatchUpCard: some View {
-        let summary = model.catchUpSummary
-        return VStack(alignment: .leading, spacing: 12) {
-            HStack(spacing: 8) {
+    // MARK: - Dictate
+
+    private var dictateSection: some View {
+        Section {
+            VStack(spacing: 14) {
                 Button {
-                    withAnimation(.snappy(duration: 0.22)) {
-                        isCatchUpExpanded.toggle()
-                    }
+                    YapHaptics.medium()
+                    model.toggleDictation(source: .app)
                 } label: {
-                    HStack(spacing: 7) {
-                        Image(systemName: "sparkles")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(YapTheme.accent)
-                        Text("Quick Catch-Up")
-                            .font(.subheadline.weight(.bold))
-                            .foregroundStyle(YapTheme.textPrimary)
-                        Image(systemName: isCatchUpExpanded ? "chevron.up" : "chevron.down")
-                            .font(.caption2.weight(.bold))
-                            .foregroundStyle(YapTheme.textSecondary)
+                    ZStack {
+                        Circle()
+                            .fill(isAppDictation ? YapTheme.recording : YapTheme.accent)
+                            .frame(width: 88, height: 88)
+                        Image(systemName: isAppDictation ? "stop.fill" : "mic.fill")
+                            .font(.system(size: 32, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .contentTransition(.symbolEffect(.replace))
                     }
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel(isAppDictation ? "Stop Dictation" : "Dictate")
+                .accessibilityIdentifier("home_dictate_orb")
 
-                Spacer(minLength: 4)
-
-                // 5m · 10m · 15m segmented pills
-                HStack(spacing: 4) {
-                    ForEach(YapCatchUpWindow.allCases) { window in
-                        Button {
-                            YapHaptics.light()
-                            model.setCatchUpWindow(window)
-                        } label: {
-                            Text(window.shortLabel)
-                                .font(.caption.weight(.bold).monospacedDigit())
-                                .foregroundStyle(model.selectedCatchUpWindow == window ? .white : YapTheme.textSecondary)
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 5)
-                                .background(
-                                    model.selectedCatchUpWindow == window ? YapTheme.accent : YapTheme.surfaceElevated,
-                                    in: Capsule()
-                                )
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityIdentifier("home_catchup_\(window.shortLabel)")
-                    }
-                }
-            }
-
-            if isCatchUpExpanded {
-                if summary.isPrivacyLocked {
-                    HStack(spacing: 10) {
-                        Image(systemName: "lock.shield.fill")
-                            .font(.title3)
-                            .foregroundStyle(YapTheme.warning)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("Privacy Lock Active")
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(YapTheme.textPrimary)
-                            Text("Catch-Up summaries are hidden until unlocked in Ambient or Settings.")
-                                .font(.caption)
-                                .foregroundStyle(YapTheme.textSecondary)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-                    }
-                    .padding(10)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(YapTheme.surfaceElevated, in: RoundedRectangle(cornerRadius: 12))
-                } else if summary.isEmpty {
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text("No Ambient or Meeting turns captured in the last \(model.selectedCatchUpWindow.displayTitle).")
-                            .font(.footnote)
-                            .foregroundStyle(YapTheme.textSecondary)
-                            .fixedSize(horizontal: false, vertical: true)
-
-                        HStack(spacing: 8) {
-                            Button {
-                                model.seedSampleConversation()
-                            } label: {
-                                Label("Load Sample", systemImage: "sparkles.rectangle.stack")
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(.white)
-                                    .padding(.horizontal, 12)
-                                    .padding(.vertical, 7)
-                                    .background(YapTheme.accent, in: Capsule())
-                            }
-                            .buttonStyle(.plain)
-
-                            Button {
-                                model.selectedTab = .ambient
-                            } label: {
-                                Label("Open Ambient", systemImage: "waveform.and.mic")
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(YapTheme.textPrimary)
-                                    .padding(.horizontal, 12)
-                                    .padding(.vertical, 7)
-                                    .background(YapTheme.surfaceElevated, in: Capsule())
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
-                } else {
-                    VStack(alignment: .leading, spacing: 8) {
-                        HStack {
-                            Text(summary.headline)
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(YapTheme.accent)
-                            Spacer()
-                            Text(summary.timeSpanDescription)
-                                .font(.caption2.monospacedDigit())
-                                .foregroundStyle(YapTheme.textSecondary)
-                        }
-
-                        VStack(alignment: .leading, spacing: 6) {
-                            ForEach(Array(summary.bullets.enumerated()), id: \.offset) { _, bullet in
-                                HStack(alignment: .top, spacing: 7) {
-                                    Circle()
-                                        .fill(YapTheme.accent)
-                                        .frame(width: 5, height: 5)
-                                        .padding(.top, 6)
-                                    Text(bullet)
-                                        .font(.subheadline)
-                                        .foregroundStyle(YapTheme.textPrimary)
-                                        .fixedSize(horizontal: false, vertical: true)
-                                }
-                            }
-                        }
-
-                        Divider()
-
-                        HStack(spacing: 10) {
-                            Button {
-                                model.copyToClipboard(summary.shareableText)
-                                showToast("Copied \(summary.window.shortLabel) Catch-Up")
-                            } label: {
-                                Label("Copy", systemImage: "doc.on.doc")
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(YapTheme.textPrimary)
-                                    .padding(.horizontal, 10)
-                                    .padding(.vertical, 6)
-                                    .background(YapTheme.surfaceElevated, in: Capsule())
-                            }
-                            .buttonStyle(.plain)
-
-                            Button {
-                                model.toggleReadAloudCatchUp()
-                            } label: {
-                                Label(
-                                    model.speechService.isSpeakingCatchUp ? "Stop" : "Read Aloud",
-                                    systemImage: model.speechService.isSpeakingCatchUp ? "speaker.slash.fill" : "speaker.wave.2.fill"
-                                )
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(model.speechService.isSpeakingCatchUp ? .white : YapTheme.textPrimary)
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 6)
-                                .background(
-                                    model.speechService.isSpeakingCatchUp ? YapTheme.accent : YapTheme.surfaceElevated,
-                                    in: Capsule()
-                                )
-                            }
-                            .buttonStyle(.plain)
-
-                            Spacer()
-
-                            Button {
-                                model.selectedTab = .ambient
-                            } label: {
-                                HStack(spacing: 3) {
-                                    Text("Ambient")
-                                    Image(systemName: "arrow.right")
-                                }
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(YapTheme.accent)
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
-                }
-            }
-        }
-        .padding(14)
-        .background(YapTheme.surface, in: RoundedRectangle(cornerRadius: 18))
-        .overlay(RoundedRectangle(cornerRadius: 18).stroke(YapTheme.border, lineWidth: 1))
-    }
-
-    // MARK: - Tactile Dictate Orb Card
-
-    private var dictateOrbCard: some View {
-        VStack(spacing: 16) {
-            HStack {
-                Label(model.settings.speechEngine.shortName, systemImage: "cpu")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(YapTheme.textSecondary)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 5)
-                    .background(YapTheme.surfaceElevated, in: Capsule())
-
-                Spacer()
-
-                if model.speechService.isRunningOnSimulator {
-                    Text("Simulator Live Harness")
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(YapTheme.accent)
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 4)
-                        .background(YapTheme.accentSoft, in: Capsule())
-                }
-            }
-
-            Button {
-                YapHaptics.medium()
-                model.toggleDictation(source: .app)
-            } label: {
-                ZStack {
-                    if model.isDictating {
-                        Circle()
-                            .fill(YapTheme.accent.opacity(0.18))
-                            .frame(width: 148, height: 148)
-                    }
-                    Circle()
-                        .fill(YapTheme.accentGradient)
-                        .frame(width: 112, height: 112)
-                        .shadow(color: YapTheme.accent.opacity(model.isDictating ? 0.42 : 0.24), radius: 18, y: 8)
-
-                    VStack(spacing: 5) {
-                        Image(systemName: model.isDictating ? "stop.fill" : "mic.fill")
-                            .font(.system(size: 32, weight: .bold))
-                            .foregroundStyle(.white)
-                        Text(model.isDictating ? "STOP" : "DICTATE")
-                            .font(.caption2.weight(.heavy))
-                            .tracking(1.0)
-                            .foregroundStyle(.white.opacity(0.92))
-                    }
-                }
-            }
-            .buttonStyle(.plain)
-            .accessibilityElement(children: .ignore)
-            .accessibilityLabel(model.isDictating ? "Stop Dictation" : "Dictate")
-            .accessibilityAddTraits(.isButton)
-            .accessibilityIdentifier("home_dictate_orb")
-
-            VStack(spacing: 8) {
                 YapWaveformView(
                     level: model.audioLevel,
-                    isActive: model.isDictating,
-                    barCount: 15,
-                    tint: YapTheme.accent,
-                    maxBarHeight: 26
+                    isActive: isAppDictation,
+                    barCount: 17,
+                    tint: YapTheme.textSecondary,
+                    maxBarHeight: 22
                 )
+                .opacity(isAppDictation ? 1 : 0)
 
-                Text(model.isDictating ? "Listening locally… tap orb to finish" : "Tap to dictate with instant filler & self-repair cleanup")
-                    .font(.footnote)
-                    .foregroundStyle(YapTheme.textSecondary)
-                    .multilineTextAlignment(.center)
+                VStack(spacing: 3) {
+                    Text(isAppDictation ? "Listening" : "Tap to Dictate")
+                        .font(.headline)
+                    Text(engineCaption)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                }
             }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 14)
         }
-        .padding(18)
-        .frame(maxWidth: .infinity)
-        .background(YapTheme.surface, in: RoundedRectangle(cornerRadius: 22))
-        .overlay(RoundedRectangle(cornerRadius: 22).stroke(YapTheme.border, lineWidth: 1))
     }
 
-    // MARK: - Live / Formatted Output Preview
+    private var engineCaption: String {
+        if model.speechService.isRunningOnSimulator {
+            return "\(model.settings.speechEngine.shortName) · Simulator plays a scripted phrase"
+        }
+        return "\(model.settings.speechEngine.shortName) · On this iPhone only"
+    }
 
-    private var outputPreviewCard: some View {
-        let isLive = model.isDictating && !model.livePartialText.isEmpty
-        let displayedText = isLive ? model.livePartialText : model.currentFormattedText
+    // MARK: - Transcript
+
+    private var transcriptSection: some View {
+        let isLive = isAppDictation && !model.livePartialText.isEmpty
+        let text = isLive ? model.livePartialText : model.currentFormattedText
         let wasCleaned = !isLive && !model.currentRawText.isEmpty && model.currentRawText != model.currentFormattedText
 
-        return VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Text(isLive ? "Live Transcript" : "Formatted Output")
-                    .font(.caption.weight(.bold))
-                    .foregroundStyle(YapTheme.accent)
-
-                if wasCleaned {
-                    Text("Cleaned locally")
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(YapTheme.success)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 3)
-                        .background(YapTheme.success.opacity(0.14), in: Capsule())
-                }
-
-                Spacer()
-
-                if !isLive {
-                    Button("Clear") {
-                        model.clearCurrentOutput()
-                    }
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(YapTheme.textSecondary)
-                }
-            }
-
-            Text(displayedText)
+        return Section {
+            Text(text)
                 .font(.body)
-                .foregroundStyle(YapTheme.textPrimary)
+                .foregroundStyle(isLive ? .secondary : .primary)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .fixedSize(horizontal: false, vertical: true)
+                .textSelection(.enabled)
+                .accessibilityIdentifier("home_transcript_text")
 
-            if !isLive && !displayedText.isEmpty {
+            if !isLive {
                 HStack(spacing: 10) {
                     Button {
-                        model.copyToClipboard(displayedText)
-                        showToast("Copied to clipboard")
+                        model.copyToClipboard(text)
+                        show("Copied")
                     } label: {
-                        Label("Copy", systemImage: "doc.on.doc")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 7)
-                            .background(YapTheme.accent, in: Capsule())
+                        actionLabel("Copy", systemImage: "doc.on.doc")
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(.bordered)
 
-                    ShareLink(item: displayedText) {
-                        Label("Share", systemImage: "square.and.arrow.up")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(YapTheme.textPrimary)
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 7)
-                            .background(YapTheme.surfaceElevated, in: Capsule())
+                    ShareLink(item: text) {
+                        actionLabel("Share", systemImage: "square.and.arrow.up")
                     }
+                    .buttonStyle(.bordered)
 
                     Spacer()
 
-                    Text("\(displayedText.split(whereSeparator: { $0.isWhitespace }).count) words")
-                        .font(.caption2.monospacedDigit())
-                        .foregroundStyle(YapTheme.textSecondary)
+                    Button("Clear") {
+                        model.clearCurrentOutput()
+                    }
+                    .buttonStyle(.borderless)
+                    .foregroundStyle(.secondary)
                 }
+                .font(.subheadline)
+            }
+        } header: {
+            Text(isLive ? "Listening" : "Last Dictation")
+        } footer: {
+            if wasCleaned {
+                Text("Fillers and restarts were cleaned up on this iPhone.")
             }
         }
-        .padding(14)
-        .background(YapTheme.surface, in: RoundedRectangle(cornerRadius: 16))
-        .overlay(RoundedRectangle(cornerRadius: 16).stroke(YapTheme.accent.opacity(0.35), lineWidth: 1))
     }
 
-    // MARK: - Recent History
+    /// A compact icon-and-title label. A plain `Label` inside a list row reserves the row's
+    /// icon column, which is too wide for a small bordered button.
+    private func actionLabel(_ title: String, systemImage: String) -> some View {
+        HStack(spacing: 6) {
+            Image(systemName: systemImage)
+            Text(title)
+        }
+        .fixedSize()
+    }
 
-    private var recentHistorySection: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Text("Recent Dictations")
-                    .font(.headline)
-                    .foregroundStyle(YapTheme.textPrimary)
-                Spacer()
-                Text("\(model.history.count)")
-                    .font(.caption.weight(.bold).monospacedDigit())
-                    .foregroundStyle(YapTheme.textSecondary)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 3)
-                    .background(YapTheme.surfaceElevated, in: Capsule())
-            }
+    // MARK: - Quick Catch-Up
 
-            if model.history.isEmpty {
-                HStack(spacing: 10) {
-                    Image(systemName: "text.bubble")
-                        .foregroundStyle(YapTheme.textSecondary)
-                    Text("Your recent dictations from the app and Yap Keyboard will appear here.")
-                        .font(.footnote)
-                        .foregroundStyle(YapTheme.textSecondary)
-                        .fixedSize(horizontal: false, vertical: true)
+    private var catchUpSection: some View {
+        let summary = model.catchUpSummary
+        return Section {
+            Picker("Window", selection: Binding(
+                get: { model.selectedCatchUpWindow },
+                set: { model.setCatchUpWindow($0) }
+            )) {
+                ForEach(YapCatchUpWindow.allCases) { window in
+                    Text(window.displayTitle).tag(window)
                 }
-                .padding(14)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(YapTheme.surface, in: RoundedRectangle(cornerRadius: 14))
-                .overlay(RoundedRectangle(cornerRadius: 14).stroke(YapTheme.border, lineWidth: 1))
+            }
+            .pickerStyle(.segmented)
+            .accessibilityIdentifier("home_catchup_picker")
+
+            if summary.isPrivacyLocked {
+                Label("Privacy Lock is on. Summaries are hidden.", systemImage: "lock.fill")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+            } else if summary.isEmpty {
+                Text("Nothing was said in the last \(model.selectedCatchUpWindow.displayTitle).")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                Button("Load Sample Conversation") {
+                    model.seedSampleConversation()
+                }
             } else {
-                ForEach(model.history.prefix(8)) { item in
-                    VStack(alignment: .leading, spacing: 8) {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text(summary.headline)
+                        .font(.subheadline.weight(.semibold))
+                    ForEach(Array(summary.bullets.enumerated()), id: \.offset) { _, bullet in
+                        HStack(alignment: .firstTextBaseline, spacing: 8) {
+                            Text("•")
+                                .foregroundStyle(.secondary)
+                            Text(bullet)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        .font(.subheadline)
+                    }
+                    Text(summary.timeSpanDescription)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.vertical, 2)
+
+                Button {
+                    model.copyToClipboard(summary.shareableText)
+                    show("Copied")
+                } label: {
+                    Label("Copy Summary", systemImage: "doc.on.doc")
+                }
+
+                Button {
+                    model.toggleReadAloudCatchUp()
+                } label: {
+                    Label(
+                        model.speechService.isSpeakingCatchUp ? "Stop Reading" : "Read Aloud",
+                        systemImage: model.speechService.isSpeakingCatchUp ? "stop.circle" : "speaker.wave.2"
+                    )
+                }
+            }
+        } header: {
+            Text("Quick Catch-Up")
+        }
+    }
+
+    // MARK: - Recent
+
+    private var recentSection: some View {
+        Section {
+            if model.history.isEmpty {
+                Text("Dictations from Yap, Yap Keyboard, the Action Button and your Mac appear here.")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+            } else {
+                ForEach(model.history.prefix(30)) { item in
+                    VStack(alignment: .leading, spacing: 4) {
                         Text(item.formattedText)
-                            .font(.subheadline)
-                            .foregroundStyle(YapTheme.textPrimary)
-                            .fixedSize(horizontal: false, vertical: true)
-
-                        HStack(spacing: 8) {
-                            Text(item.createdAt, style: .time)
-                                .font(.caption2.monospacedDigit())
-                                .foregroundStyle(YapTheme.textSecondary)
-                            Text("·")
-                                .foregroundStyle(YapTheme.textSecondary)
-                            Text("\(item.wordCount) words")
-                                .font(.caption2.monospacedDigit())
-                                .foregroundStyle(YapTheme.textSecondary)
-                            Text("·")
-                                .foregroundStyle(YapTheme.textSecondary)
-                            Text(item.source == .keyboard ? "Keyboard" : item.engineUsed.shortName)
-                                .font(.caption2.weight(.semibold))
-                                .foregroundStyle(YapTheme.accent)
-
-                            Spacer()
-
-                            Button {
-                                model.copyToClipboard(item.formattedText)
-                                showToast("Copied")
-                            } label: {
-                                Image(systemName: "doc.on.doc")
-                                    .font(.caption)
-                                    .foregroundStyle(YapTheme.textSecondary)
-                            }
-                            .buttonStyle(.plain)
-
-                            Button {
-                                model.deleteHistoryItem(item)
-                            } label: {
-                                Image(systemName: "trash")
-                                    .font(.caption)
-                                    .foregroundStyle(YapTheme.textSecondary)
-                            }
-                            .buttonStyle(.plain)
+                            .font(.body)
+                            .lineLimit(4)
+                        HStack(spacing: 5) {
+                            Image(systemName: item.source.symbolName)
+                                .imageScale(.small)
+                            Text("\(item.source.displayLabel) · \(item.createdAt.formatted(date: .omitted, time: .shortened)) · \(item.wordCount) words")
+                        }
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                    }
+                    .padding(.vertical, 2)
+                    .swipeActions(edge: .trailing) {
+                        Button(role: .destructive) {
+                            model.deleteHistoryItem(item)
+                        } label: {
+                            Label("Delete", systemImage: "trash")
                         }
                     }
-                    .padding(12)
-                    .background(YapTheme.surface, in: RoundedRectangle(cornerRadius: 14))
-                    .overlay(RoundedRectangle(cornerRadius: 14).stroke(YapTheme.border, lineWidth: 1))
+                    .swipeActions(edge: .leading) {
+                        Button {
+                            model.copyToClipboard(item.formattedText)
+                            show("Copied")
+                        } label: {
+                            Label("Copy", systemImage: "doc.on.doc")
+                        }
+                        .tint(.blue)
+                    }
+                    .contextMenu {
+                        Button {
+                            model.copyToClipboard(item.formattedText)
+                            show("Copied")
+                        } label: {
+                            Label("Copy", systemImage: "doc.on.doc")
+                        }
+                        ShareLink(item: item.formattedText)
+                        Button(role: .destructive) {
+                            model.deleteHistoryItem(item)
+                        } label: {
+                            Label("Delete", systemImage: "trash")
+                        }
+                    }
                 }
             }
+        } header: {
+            Text("Recent")
         }
     }
 
-    private func showToast(_ message: String) {
-        copiedToast = message
+    private func show(_ message: String) {
+        toast = message
         Task { @MainActor in
-            try? await Task.sleep(for: .seconds(1.8))
-            if copiedToast == message {
-                copiedToast = nil
+            try? await Task.sleep(for: .seconds(1.6))
+            if toast == message {
+                toast = nil
             }
         }
     }

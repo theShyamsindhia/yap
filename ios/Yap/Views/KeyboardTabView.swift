@@ -4,10 +4,12 @@ import YapCore
 
 struct KeyboardTabView: View {
     @EnvironmentObject private var model: YapAppModel
+    @Environment(\.colorScheme) private var colorScheme
+
     @State private var sandboxText: String = ""
     @State private var undoStack: [String] = []
-    @State private var showSetupChecklist: Bool = true
-    @FocusState private var isEditorFocused: Bool
+    @State private var keyboardHeight: CGFloat = YapKeyboardMetrics.voiceDeckHeight
+    @State private var note: String? = nil
 
     private var wordCount: Int {
         sandboxText.split(whereSeparator: { $0.isWhitespace || $0.isNewline }).count
@@ -15,220 +17,209 @@ struct KeyboardTabView: View {
 
     var body: some View {
         NavigationStack {
-            VStack(spacing: 0) {
-                ScrollView {
-                    VStack(spacing: 14) {
-                        setupChecklistCard
-                        sandboxEditorCard
-                    }
-                    .padding(.horizontal, 16)
-                    .padding(.top, 8)
-                    .padding(.bottom, 12)
-                }
-                .scrollDismissesKeyboard(.interactively)
-
-                Divider()
-
-                // Live interactive YapKeyboardView (exact same component hosted by YapKeyboard.appex)
-                YapKeyboardView(
-                    sessionState: model.keyboardSession,
-                    hasFullAccess: true,
-                    needsInputModeSwitchKey: true,
-                    canUndo: !undoStack.isEmpty,
-                    snippets: model.settings.snippets,
-                    turns: model.turns,
-                    privacyLockEnabled: model.settings.privacyLockEnabled,
-                    defaultCatchUpWindow: model.settings.defaultCatchUpWindow,
-                    onDictateTap: {
-                        isEditorFocused = false
-                        model.toggleDictation(source: .keyboard) { dictated in
-                            insertIntoSandbox(dictated + " ")
-                        }
-                    },
-                    onInsertText: { text in
-                        isEditorFocused = false
-                        insertIntoSandbox(text)
-                    },
-                    onDeleteBackward: {
-                        isEditorFocused = false
-                        deleteLastCharacter()
-                    },
-                    onDeleteWord: {
-                        isEditorFocused = false
-                        deleteLastWord()
-                    },
-                    onNewLine: {
-                        isEditorFocused = false
-                        insertIntoSandbox("\n")
-                    },
-                    onUndo: {
-                        isEditorFocused = false
-                        performUndo()
-                    },
-                    onNextKeyboard: {
-                        isEditorFocused = false
-                        YapHaptics.light()
-                    },
-                    onOpenSettings: {
-                        isEditorFocused = false
-                        openSystemSettings()
-                    }
-                )
+            List {
+                sandboxSection
+                setupSection
             }
-            .background(YapTheme.background.ignoresSafeArea())
-            .navigationTitle("Yap Keyboard")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    if isEditorFocused {
-                        Button("Done") {
-                            isEditorFocused = false
-                        }
-                        .font(.caption.weight(.bold))
-                        .foregroundStyle(YapTheme.accent)
+            .listStyle(.insetGrouped)
+            .navigationTitle("Keyboard")
+            .navigationBarTitleDisplayMode(.large)
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                keyboardPanel
+            }
+        }
+    }
+
+    // MARK: - Try It
+
+    private var sandboxSection: some View {
+        Section {
+            ScrollView {
+                // Read-only on purpose: the system keyboard would cover the one being tried out.
+                Group {
+                    if sandboxText.isEmpty {
+                        Text("Hold the mic and talk, or tap it for hands-free.")
+                            .foregroundStyle(.tertiary)
                     } else {
-                        Button {
-                            withAnimation(.snappy(duration: 0.2)) {
-                                showSetupChecklist.toggle()
-                            }
-                        } label: {
-                            Text(showSetupChecklist ? "Hide Setup" : "Setup Steps")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(YapTheme.accent)
-                        }
+                        Text(sandboxText)
+                            .foregroundStyle(.primary)
                     }
                 }
+                .font(.body)
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
-        }
-    }
+            .frame(minHeight: 72, maxHeight: 120)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("Sandbox text")
+            .accessibilityValue(sandboxText)
+            .accessibilityIdentifier("keyboard_sandbox_editor")
 
-    // MARK: - Setup Checklist
-
-    @ViewBuilder
-    private var setupChecklistCard: some View {
-        if showSetupChecklist {
-            VStack(alignment: .leading, spacing: 10) {
+            if !sandboxText.isEmpty {
                 HStack {
-                    Label("Enable Yap Keyboard", systemImage: "keyboard.fill")
-                        .font(.subheadline.weight(.bold))
-                        .foregroundStyle(YapTheme.textPrimary)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.85)
+                    Text("\(wordCount) words")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .monospacedDigit()
                     Spacer()
-                    Text("<25 MB RAM")
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(YapTheme.success)
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 3)
-                        .background(YapTheme.success.opacity(0.14), in: Capsule())
-                }
-
-                checklistRow(
-                    step: "1",
-                    title: "Add Yap Keyboard",
-                    detail: "Settings → General → Keyboard → Keyboards → Add New Keyboard → Yap"
-                )
-                checklistRow(
-                    step: "2",
-                    title: "Enable Allow Full Access",
-                    detail: "Required so Yap Keyboard can connect to the local on-device voice bridge & shared Catch-Up."
-                )
-
-                Button {
-                    openSystemSettings()
-                } label: {
-                    Label("Open iOS Settings", systemImage: "gearshape.fill")
-                        .font(.caption.weight(.bold))
-                        .foregroundStyle(.white)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 9)
-                        .background(YapTheme.accent, in: RoundedRectangle(cornerRadius: 10))
-                }
-                .buttonStyle(.plain)
-                .accessibilityIdentifier("keyboard_open_settings_button")
-            }
-            .padding(12)
-            .background(YapTheme.surface, in: RoundedRectangle(cornerRadius: 16))
-            .overlay(RoundedRectangle(cornerRadius: 16).stroke(YapTheme.border, lineWidth: 1))
-        }
-    }
-
-    private func checklistRow(step: String, title: String, detail: String) -> some View {
-        HStack(alignment: .top, spacing: 9) {
-            Text(step)
-                .font(.caption2.weight(.heavy))
-                .foregroundStyle(.white)
-                .frame(width: 20, height: 20)
-                .background(YapTheme.accent, in: Circle())
-                .padding(.top, 1)
-
-            VStack(alignment: .leading, spacing: 1) {
-                Text(title)
-                    .font(.caption.weight(.bold))
-                    .foregroundStyle(YapTheme.textPrimary)
-                Text(detail)
-                    .font(.caption2)
-                    .foregroundStyle(YapTheme.textSecondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-        }
-    }
-
-    // MARK: - Live Keyboard Sandbox TextEditor
-
-    private var sandboxEditorCard: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Label("Live Keyboard Sandbox", systemImage: "text.cursor")
-                    .font(.caption.weight(.bold))
-                    .foregroundStyle(YapTheme.accent)
-                Spacer()
-                Text("\(wordCount) words")
-                    .font(.caption2.monospacedDigit())
-                    .foregroundStyle(YapTheme.textSecondary)
-                if !sandboxText.isEmpty {
                     Button("Copy") {
                         model.copyToClipboard(sandboxText)
+                        flash("Copied")
                     }
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(YapTheme.accent)
-
+                    .buttonStyle(.borderless)
                     Button("Clear") {
                         pushUndoSnapshot()
                         sandboxText = ""
                     }
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(YapTheme.textSecondary)
+                    .buttonStyle(.borderless)
+                    .padding(.leading, 12)
                 }
+                .font(.subheadline)
             }
-
-            ZStack(alignment: .topLeading) {
-                if sandboxText.isEmpty {
-                    Text("Test the live Yap Keyboard below — tap Dictate, open Catch-Up to insert a 5m/10m/15m summary, tap Snippets, or switch to ABC QWERTY.")
-                        .font(.subheadline)
-                        .foregroundStyle(YapTheme.textSecondary.opacity(0.75))
-                        .padding(.top, 8)
-                        .padding(.leading, 5)
-                        .allowsHitTesting(false)
-                }
-
-                TextEditor(text: $sandboxText)
-                    .font(.body)
-                    .foregroundStyle(YapTheme.textPrimary)
-                    .scrollContentBackground(.hidden)
-                    .focused($isEditorFocused)
-                    .frame(minHeight: 112, maxHeight: 170)
-                    .accessibilityIdentifier("keyboard_sandbox_editor")
-            }
-            .padding(8)
-            .background(YapTheme.surfaceElevated.opacity(0.65), in: RoundedRectangle(cornerRadius: 12))
+        } header: {
+            Text("Try It")
+        } footer: {
+            Text("This is the same keyboard that appears in other apps.")
         }
-        .padding(12)
-        .background(YapTheme.surface, in: RoundedRectangle(cornerRadius: 16))
-        .overlay(RoundedRectangle(cornerRadius: 16).stroke(YapTheme.border, lineWidth: 1))
+    }
+
+    // MARK: - Set Up
+
+    private var setupSection: some View {
+        Section {
+            Label {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Add Yap Keyboard")
+                    Text("Settings → General → Keyboard → Keyboards → Add New Keyboard → Yap")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+            } icon: {
+                Image(systemName: "1.circle")
+                    .foregroundStyle(.secondary)
+            }
+
+            Label {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Allow Full Access")
+                    Text("Lets the keyboard reach Yap for on-device dictation. Nothing you type leaves your iPhone.")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+            } icon: {
+                Image(systemName: "2.circle")
+                    .foregroundStyle(.secondary)
+            }
+
+            Label {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Switch with the Globe key")
+                    Text("The first dictation opens Yap for a moment. After that you stay in your app.")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+            } icon: {
+                Image(systemName: "3.circle")
+                    .foregroundStyle(.secondary)
+            }
+
+            Button("Open Settings") {
+                openSystemSettings()
+            }
+            .accessibilityIdentifier("keyboard_open_settings_button")
+        } header: {
+            Text("Set Up")
+        }
+    }
+
+    // MARK: - Live Keyboard
+
+    private var keyboardPanel: some View {
+        let palette = YapKeyboardPalette.resolve(colorScheme)
+        return YapKeyboardView(
+            phase: model.sandboxPhase,
+            liveText: model.livePartialText,
+            audioLevel: model.audioLevel,
+            note: note,
+            lastResult: model.sandboxLastResult,
+            needsInputModeSwitchKey: false,
+            canUndo: !undoStack.isEmpty,
+            snippets: model.settings.activeSnippets,
+            turns: model.turns,
+            privacyLockEnabled: model.settings.privacyLockEnabled,
+            defaultCatchUpWindow: model.settings.defaultCatchUpWindow,
+            paintsBackdrop: false,
+            actions: YapKeyboardActions(
+                onVoiceTap: {
+                    if model.sandboxPhase.isListening {
+                        model.stopDictation()
+                    } else {
+                        startSandboxDictation(.tap)
+                    }
+                },
+                onVoiceHoldBegan: {
+                    if model.sandboxPhase.isListening {
+                        model.stopDictation()
+                    } else {
+                        startSandboxDictation(.hold)
+                    }
+                },
+                onVoiceHoldEnded: {
+                    if model.sandboxPhase == .listening(hold: true) {
+                        model.stopDictation()
+                    }
+                },
+                onInsertText: { insertIntoSandbox($0) },
+                onDeleteBackward: { deleteLastCharacter() },
+                onDeleteWord: { deleteLastWord() },
+                onNewLine: { insertIntoSandbox("\n") },
+                onUndo: { performUndo() },
+                onCopyLast: {
+                    if let last = model.sandboxLastResult {
+                        model.copyToClipboard(last)
+                        flash("Copied")
+                    }
+                },
+                onPasteLast: {
+                    if let last = model.sandboxLastResult {
+                        insertIntoSandbox(last + " ")
+                        flash("Inserted")
+                    }
+                },
+                onNextKeyboard: nil,
+                onLayoutChange: { isQwerty, drawerOpen in
+                    withAnimation(.snappy(duration: 0.2)) {
+                        keyboardHeight = YapKeyboardMetrics.height(isQwerty: isQwerty, drawerOpen: drawerOpen)
+                    }
+                }
+            )
+        )
+        .frame(height: keyboardHeight)
+        .padding(.bottom, 10)
+        .background(
+            UnevenRoundedRectangle(topLeadingRadius: 26, topTrailingRadius: 26, style: .continuous)
+                .fill(palette.backdrop)
+                .ignoresSafeArea(edges: .bottom)
+        )
+    }
+
+    private func startSandboxDictation(_ trigger: YapDictationTrigger) {
+        model.sandboxStart(trigger: trigger) { dictated in
+            insertIntoSandbox(dictated + " ")
+            flash(model.settings.autoCopyDictations ? "Inserted · Copied" : "Inserted")
+        }
     }
 
     // MARK: - Sandbox Text Helpers
+
+    private func flash(_ message: String) {
+        note = message
+        Task { @MainActor in
+            try? await Task.sleep(for: .seconds(2.2))
+            if note == message {
+                note = nil
+            }
+        }
+    }
 
     private func pushUndoSnapshot() {
         undoStack.append(sandboxText)

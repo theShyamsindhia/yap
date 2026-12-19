@@ -21,6 +21,12 @@
 		3FB179A599A03AAC51F6846A /* YapKeyboardView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 10E9930529EA171AFBB748B6 /* YapKeyboardView.swift */; };
 		54D6705E7D5ACEA76FA023A9 /* KeyboardViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1DE6F9AD3E7183D0165D1D53 /* KeyboardViewController.swift */; };
 		30390BE27C2DC100F484A951 /* YapCoreTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8D1E892A61528300E79DB46C /* YapCoreTests.swift */; };
+		316BB36EE886677C30C2B7C0 /* YapSyncManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7004E8EAC00E785DB07FA246 /* YapSyncManager.swift */; };
+		CDAFC9337E02AF0297A0681C /* YapActionButtonIntents.swift in Sources */ = {isa = PBXBuildFile; fileRef = 81F58E839CE7395556316901 /* YapActionButtonIntents.swift */; };
+		39320D643F2245FCB0038D19 /* MacSyncView.swift in Sources */ = {isa = PBXBuildFile; fileRef = E98764292EF8FC8A67DA0E2F /* MacSyncView.swift */; };
+		520E40771FB77581251E745D /* QuickDictateView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4BE63BDD0E4DE9F92C284419 /* QuickDictateView.swift */; };
+		2D175B5D8004023127A743D1 /* SettingsDetailViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = E816F3EAF7CA352670648E12 /* SettingsDetailViews.swift */; };
+		5AD4040C5220E224071F3F90 /* YapSyncAndBridgeTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = F9395CDAE8DECB6E46195B65 /* YapSyncAndBridgeTests.swift */; };
 		7112A00CFEAA01EA7140DA25 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 8BB92A1617049B1429ED52F4 /* Assets.xcassets */; };
 		86F2B0DE78F579BEB34ABF36 /* YapCore in Frameworks */ = {isa = PBXBuildFile; productRef = 70FE0AA812CF05A2FA756D96 /* YapCore */; };
 		236A7CCE6D4FEBF74A474AA7 /* FluidAudio in Frameworks */ = {isa = PBXBuildFile; productRef = 8F23D00137E3F364E4BEBC4C /* FluidAudio */; };
@@ -73,6 +79,12 @@
 		10E9930529EA171AFBB748B6 /* YapKeyboardView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapKeyboardView.swift"; path = "Shared/YapKeyboardView.swift"; sourceTree = "<group>"; };
 		1DE6F9AD3E7183D0165D1D53 /* KeyboardViewController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "KeyboardViewController.swift"; path = "YapKeyboard/KeyboardViewController.swift"; sourceTree = "<group>"; };
 		8D1E892A61528300E79DB46C /* YapCoreTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapCoreTests.swift"; path = "YapCore/Tests/YapCoreTests/YapCoreTests.swift"; sourceTree = "<group>"; };
+		7004E8EAC00E785DB07FA246 /* YapSyncManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapSyncManager.swift"; path = "Yap/Services/YapSyncManager.swift"; sourceTree = "<group>"; };
+		81F58E839CE7395556316901 /* YapActionButtonIntents.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapActionButtonIntents.swift"; path = "Yap/Intents/YapActionButtonIntents.swift"; sourceTree = "<group>"; };
+		E98764292EF8FC8A67DA0E2F /* MacSyncView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "MacSyncView.swift"; path = "Yap/Views/MacSyncView.swift"; sourceTree = "<group>"; };
+		4BE63BDD0E4DE9F92C284419 /* QuickDictateView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "QuickDictateView.swift"; path = "Yap/Views/QuickDictateView.swift"; sourceTree = "<group>"; };
+		E816F3EAF7CA352670648E12 /* SettingsDetailViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "SettingsDetailViews.swift"; path = "Yap/Views/SettingsDetailViews.swift"; sourceTree = "<group>"; };
+		F9395CDAE8DECB6E46195B65 /* YapSyncAndBridgeTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapSyncAndBridgeTests.swift"; path = "YapCore/Tests/YapCoreTests/YapSyncAndBridgeTests.swift"; sourceTree = "<group>"; };
 		8BB92A1617049B1429ED52F4 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; name = "Assets.xcassets"; path = "Yap/Assets.xcassets"; sourceTree = "<group>"; };
 		819E54D4845F6E965029ED54 /* Yap_Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; name = "Yap_Info.plist"; path = "Yap/Info.plist"; sourceTree = "<group>"; };
 		5ABAECB9540CE34FFFAA75E3 /* Yap.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; name = "Yap.entitlements"; path = "Yap/Yap.entitlements"; sourceTree = "<group>"; };
@@ -134,6 +146,11 @@
 				918C007882A2A0AF4B3720C1 /* AmbientTabView.swift */,
 				15B407CED48E7338643B8C1C /* KeyboardTabView.swift */,
 				E1EA75000C4D03D2F52BC44A /* SettingsTabView.swift */,
+				7004E8EAC00E785DB07FA246 /* YapSyncManager.swift */,
+				81F58E839CE7395556316901 /* YapActionButtonIntents.swift */,
+				E98764292EF8FC8A67DA0E2F /* MacSyncView.swift */,
+				4BE63BDD0E4DE9F92C284419 /* QuickDictateView.swift */,
+				E816F3EAF7CA352670648E12 /* SettingsDetailViews.swift */,
 				8BB92A1617049B1429ED52F4 /* Assets.xcassets */,
 				819E54D4845F6E965029ED54 /* Yap_Info.plist */,
 				5ABAECB9540CE34FFFAA75E3 /* Yap.entitlements */,
@@ -164,6 +181,7 @@
 			isa = PBXGroup;
 			children = (
 				8D1E892A61528300E79DB46C /* YapCoreTests.swift */,
+				F9395CDAE8DECB6E46195B65 /* YapSyncAndBridgeTests.swift */,
 			);
 			name = YapCoreTests;
 			sourceTree = "<group>";
@@ -328,6 +346,11 @@
 				44C340D28F0D2AD739A4EBAC /* AmbientTabView.swift in Sources */,
 				BE9691A724AF88D18A2EBC23 /* KeyboardTabView.swift in Sources */,
 				0A76513161BF191886A5E2B9 /* SettingsTabView.swift in Sources */,
+				316BB36EE886677C30C2B7C0 /* YapSyncManager.swift in Sources */,
+				CDAFC9337E02AF0297A0681C /* YapActionButtonIntents.swift in Sources */,
+				39320D643F2245FCB0038D19 /* MacSyncView.swift in Sources */,
+				520E40771FB77581251E745D /* QuickDictateView.swift in Sources */,
+				2D175B5D8004023127A743D1 /* SettingsDetailViews.swift in Sources */,
 				5CF0940CEF7A149E7C6E3985 /* YapTheme.swift in Sources */,
 				110B2FC0123842C7A307D80C /* YapKeyboardView.swift in Sources */,
 			);
@@ -348,6 +371,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				30390BE27C2DC100F484A951 /* YapCoreTests.swift in Sources */,
+				5AD4040C5220E224071F3F90 /* YapSyncAndBridgeTests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

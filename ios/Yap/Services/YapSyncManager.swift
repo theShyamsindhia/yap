@@ -1,0 +1,344 @@
+import Foundation
+import Network
+import UIKit
+import YapCore
+
+/// A Mac running Yap Sync, found over Bonjour.
+struct YapDiscoveredMac: Identifiable, Hashable {
+    let name: String
+    let endpoint: YapSyncEndpoint
+
+    var id: String { name }
+}
+
+/// Automatic Mac ↔ iPhone sync: Bonjour discovery, PIN pairing, and merging dictations,
+/// vocabulary, snippets and ambient turns with the paired Mac.
+@MainActor
+final class YapSyncManager: ObservableObject {
+    enum Activity: Equatable {
+        case idle
+        case syncing
+        case failed(String)
+    }
+
+    @Published private(set) var state: YapSyncState
+    @Published private(set) var activity: Activity = .idle
+    @Published private(set) var discovered: [YapDiscoveredMac] = []
+    @Published private(set) var isBrowsing = false
+    @Published private(set) var browseError: String?
+
+    /// Called after a sync changed local data, so the app can reload it.
+    var onDataMerged: (() -> Void)?
+    /// Whether automatic sync is switched on in Settings.
+    var isAutoSyncEnabled: () -> Bool = { true }
+    /// An extra host for reaching the Mac away from its Wi-Fi, usually its Tailscale name.
+    var extraHost: () -> String = { "" }
+
+    private let store: YapSharedStore
+    private let client: YapPeerSyncClient
+    private let tokens: YapSyncTokenStoring
+    private var browser: NWBrowser?
+    private var pendingAutoSync: Task<Void, Never>?
+    private var isSyncing = false
+    private var syncAgainWhenDone = false
+
+    init(
+        store: YapSharedStore,
+        client: YapPeerSyncClient = YapPeerSyncClient(),
+        tokens: YapSyncTokenStoring = YapKeychainTokenStore()
+    ) {
+        self.store = store
+        self.client = client
+        self.tokens = tokens
+        var loaded = store.loadSyncState()
+        // A pairing without its Keychain token (restored backup, new phone) cannot sync.
+        if loaded.isPaired, tokens.loadToken() == nil {
+            loaded.isPaired = false
+            loaded.lastErrorMessage = "Pair again to keep syncing."
+            store.saveSyncState(loaded)
+        }
+        self.state = loaded
+    }
+
+    var isPaired: Bool {
+        state.isPaired
+    }
+
+    var deviceName: String {
+        UIDevice.current.name
+    }
+
+    // MARK: - Discovery
+
+    func startBrowsing() {
+        guard browser == nil else { return }
+        let parameters = NWParameters()
+        parameters.includePeerToPeer = true
+        let browser = NWBrowser(
+            for: .bonjour(type: YapPeerSyncConstants.bonjourServiceType, domain: nil),
+            using: parameters
+        )
+        browser.browseResultsChangedHandler = { [weak self] results, _ in
+            let macs = results.compactMap { result -> YapDiscoveredMac? in
+                guard case let .service(name, _, domain, _) = result.endpoint else { return nil }
+                return YapDiscoveredMac(
+                    name: name,
+                    endpoint: YapSyncEndpoint(bonjourName: name, domain: domain.isEmpty ? "local." : domain)
+                )
+            }
+            Task { @MainActor [weak self] in
+                self?.discovered = macs.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+            }
+        }
+        browser.stateUpdateHandler = { [weak self] newState in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                switch newState {
+                case .ready:
+                    self.isBrowsing = true
+                    self.browseError = nil
+                case .waiting(let error), .failed(let error):
+                    self.isBrowsing = false
+                    self.browseError = Self.describeBrowse(error)
+                case .cancelled:
+                    self.isBrowsing = false
+                default:
+                    break
+                }
+            }
+        }
+        browser.start(queue: .main)
+        self.browser = browser
+    }
+
+    func stopBrowsing() {
+        browser?.cancel()
+        browser = nil
+        isBrowsing = false
+        discovered = []
+    }
+
+    private static func describeBrowse(_ error: NWError) -> String {
+        // -65570 is kDNSServiceErr_PolicyDenied: Local Network access was refused.
+        if case .dns(let code) = error, code == -65570 {
+            return "Allow Local Network for Yap in Settings to find your Mac on Wi-Fi."
+        }
+        return "Can't look for Macs on this network right now."
+    }
+
+    // MARK: - Pairing
+
+    /// Checks that `endpoint` is a Mac running Yap Sync.
+    func probe(_ endpoint: YapSyncEndpoint) async throws -> YapSyncPing {
+        try await client.ping(endpoint)
+    }
+
+    func pair(with endpoint: YapSyncEndpoint, pin: String) async throws {
+        let response = try await client.pair(
+            endpoint,
+            pin: pin,
+            deviceName: deviceName,
+            deviceId: state.deviceId
+        )
+        guard tokens.saveToken(response.token) else {
+            throw YapPeerSyncError.server(status: 0, message: "Couldn't save the pairing in the Keychain.")
+        }
+
+        var next = store.loadSyncState()
+        // Keep the address that was actually used to pair: a Bonjour name survives the Mac
+        // changing IP, and a typed Tailscale name works away from home. The address the Mac
+        // reports for itself is kept as a second route.
+        let reported: YapSyncEndpoint? = {
+            guard let host = response.host, !host.isEmpty else { return nil }
+            return YapSyncEndpoint(host: host, port: response.port ?? YapPeerSyncConstants.defaultPort)
+        }()
+        next.endpoint = endpoint
+        next.fallbackEndpoint = (reported == endpoint) ? nil : reported
+        next.lastWorkingEndpoint = endpoint
+        next.macName = response.macName
+        next.isPaired = true
+        next.lastServerTime = 0
+        next.lastPushedAt = nil
+        next.lastSyncedAt = nil
+        next.lastErrorMessage = nil
+        store.saveSyncState(next)
+        state = next
+        activity = .idle
+
+        await syncNow(full: true)
+    }
+
+    func unpair() {
+        pendingAutoSync?.cancel()
+        tokens.deleteToken()
+        var next = store.loadSyncState()
+        next.resetPairing()
+        store.saveSyncState(next)
+        state = next
+        activity = .idle
+    }
+
+    // MARK: - Sync
+
+    /// Coalesces bursts of changes into one sync a moment later.
+    func requestAutoSync(after delay: TimeInterval = 1.5) {
+        guard state.isPaired, isAutoSyncEnabled() else { return }
+        pendingAutoSync?.cancel()
+        pendingAutoSync = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(Int(delay * 1000)))
+            guard !Task.isCancelled else { return }
+            await self?.syncNow(full: false)
+        }
+    }
+
+    /// - Parameter full: send every local record and ask the Mac for everything ("Sync Now").
+    func syncNow(full: Bool) async {
+        guard state.isPaired, state.endpoint != nil else { return }
+        guard let token = tokens.loadToken() else {
+            markNeedsPairing("Pair again to keep syncing.")
+            return
+        }
+        if isSyncing {
+            syncAgainWhenDone = true
+            return
+        }
+        isSyncing = true
+        activity = .syncing
+        defer {
+            isSyncing = false
+            if syncAgainWhenDone {
+                syncAgainWhenDone = false
+                requestAutoSync(after: 0.5)
+            }
+        }
+
+        // Keep running if Yap is sent to the background mid-request.
+        let background = UIApplication.shared.beginBackgroundTask(withName: "YapSync")
+        defer {
+            if background != .invalid {
+                UIApplication.shared.endBackgroundTask(background)
+            }
+        }
+
+        let builtAt = Date()
+        let cursor = store.loadSyncState()
+        let changedAfter: Date? = full
+            ? nil
+            : cursor.lastPushedAt.map { Date(timeIntervalSince1970: $0 - 60) }
+        let payload = YapSyncMerger.makePayload(
+            deviceId: cursor.deviceId,
+            deviceName: deviceName,
+            since: full ? 0 : cursor.lastServerTime,
+            snapshot: localSnapshot(),
+            changedAfter: changedAfter
+        )
+
+        do {
+            // Try each known address in turn; only a connection failure moves on to the next.
+            let candidates = cursor.endpointCandidates(extra: YapSyncEndpoint.parse(extraHost()))
+            var response: YapSyncResponse?
+            var reached: YapSyncEndpoint?
+            var lastError: YapPeerSyncError = .unreachable("")
+            for candidate in candidates {
+                do {
+                    response = try await client.sync(candidate, token: token, payload: payload)
+                    reached = candidate
+                    break
+                } catch let error as YapPeerSyncError where Self.isConnectivity(error) {
+                    lastError = error
+                }
+            }
+            guard let response, let reached else { throw lastError }
+            apply(response, builtAt: builtAt, reached: reached)
+        } catch let error as YapPeerSyncError {
+            if error == .unauthorized {
+                tokens.deleteToken()
+                markNeedsPairing("Your Mac no longer recognises this iPhone. Pair again.")
+            } else {
+                record(failure: error.errorDescription ?? "Sync failed.")
+            }
+        } catch {
+            record(failure: "Sync failed.")
+        }
+    }
+
+    private static func isConnectivity(_ error: YapPeerSyncError) -> Bool {
+        switch error {
+        case .unreachable, .timedOut, .invalidEndpoint: return true
+        default: return false
+        }
+    }
+
+    private func localSnapshot() -> YapSyncSnapshot {
+        let settings = store.loadSettings()
+        return YapSyncSnapshot(
+            history: store.loadHistory(),
+            vocabulary: settings.vocabulary,
+            snippets: settings.snippets,
+            turns: store.loadTurns()
+        )
+    }
+
+    private func apply(_ response: YapSyncResponse, builtAt: Date, reached: YapSyncEndpoint) {
+        // Read local data again: a dictation may have landed while the request was in flight.
+        let local = localSnapshot()
+        var next = store.loadSyncState()
+        let merged = YapSyncMerger.merge(
+            local: local,
+            remote: response,
+            deletedDictationIds: Set(next.deletedDictationIds)
+        )
+
+        var changed = false
+        if merged.history != local.history {
+            store.saveHistory(merged.history)
+            changed = true
+        }
+        if merged.turns != local.turns {
+            store.saveTurns(merged.turns)
+            changed = true
+        }
+        if merged.vocabulary != local.vocabulary || merged.snippets != local.snippets {
+            var settings = store.loadSettings()
+            settings.vocabulary = merged.vocabulary
+            settings.snippets = merged.snippets
+            store.saveSettings(settings)
+            changed = true
+        }
+
+        if response.serverTime > 0 {
+            next.lastServerTime = response.serverTime
+        }
+        next.lastPushedAt = builtAt.timeIntervalSince1970
+        next.lastSyncedAt = Date().timeIntervalSince1970
+        next.lastErrorMessage = nil
+        next.lastWorkingEndpoint = reached
+        if !response.macName.isEmpty {
+            next.macName = response.macName
+        }
+        store.saveSyncState(next)
+        state = next
+        activity = .idle
+
+        if changed {
+            onDataMerged?()
+        }
+    }
+
+    private func record(failure message: String) {
+        var next = store.loadSyncState()
+        next.lastErrorMessage = message
+        store.saveSyncState(next)
+        state = next
+        activity = .failed(message)
+    }
+
+    private func markNeedsPairing(_ message: String) {
+        var next = store.loadSyncState()
+        next.isPaired = false
+        next.lastErrorMessage = message
+        store.saveSyncState(next)
+        state = next
+        activity = .failed(message)
+    }
+}

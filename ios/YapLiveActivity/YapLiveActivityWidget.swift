@@ -5,14 +5,18 @@ import WidgetKit
 import YapCore
 
 @main
-struct YapLiveActivityBundle: WidgetBundle {
+struct YapLiveActivityWidgetBundle: WidgetBundle {
     var body: some Widget {
         YapLiveActivityWidget()
+        if #available(iOS 18.0, *) {
+            YapDictateControl()
+        }
     }
 }
 
 /// Yap in the Dynamic Island and on the Lock Screen while Ambient Listening, a meeting
-/// recording or the keyboard voice bridge is running.
+/// recording or the keyboard voice bridge is running, and for an Action Button dictation
+/// from the first word to "Pasted into Notes".
 ///
 /// Monochrome throughout. The only color is the red dot, and it is only there while audio
 /// is being taken in.
@@ -31,46 +35,66 @@ struct YapLiveActivityWidget: Widget {
             return DynamicIsland {
                 DynamicIslandExpandedRegion(.leading) {
                     HStack(spacing: 6) {
-                        Image(systemName: state.mode.symbolName)
+                        Image(systemName: state.mode == .completed ? state.titleSymbolName : state.mode.symbolName)
                             .font(.subheadline.weight(.semibold))
-                        Text(state.mode.displayName)
+                        // A result's title is a sentence; it goes in the wide region below.
+                        Text(state.mode == .completed ? "Yap" : state.titleText)
                             .font(.subheadline.weight(.semibold))
                             .lineLimit(1)
-                        YapLiveDot(isVisible: state.showsLiveDot)
+                        YapLiveDot(isVisible: state.showsLiveDot, pulses: state.mode == .dictating)
                     }
                     .foregroundStyle(.white)
                     .padding(.leading, 4)
                 }
                 DynamicIslandExpandedRegion(.trailing) {
-                    YapLiveTimer(state: state)
+                    YapLiveTrailing(state: state)
                         .font(.subheadline.weight(.medium))
                         .foregroundStyle(.white.opacity(0.9))
-                        .frame(maxWidth: 72, alignment: .trailing)
+                        .frame(maxWidth: 80, alignment: .trailing)
                         .padding(.trailing, 4)
                 }
                 DynamicIslandExpandedRegion(.bottom) {
                     VStack(alignment: .leading, spacing: 10) {
-                        YapLiveBody(state: state)
-                        YapLiveButtons(state: state)
+                        if state.mode == .completed {
+                            YapDictationResult(state: state)
+                        } else {
+                            YapLiveBody(state: state)
+                            YapLiveButtons(state: state)
+                        }
                     }
                     .padding(.horizontal, 4)
                     .padding(.top, 2)
                 }
             } compactLeading: {
                 HStack(spacing: 4) {
-                    Image(systemName: "waveform")
+                    if state.mode == .dictating {
+                        // Recording: the dot leads, as it does in Voice Memos.
+                        YapLiveDot(isVisible: state.showsLiveDot, pulses: true)
+                    }
+                    Image(systemName: state.mode == .completed ? state.titleSymbolName : "waveform")
                         .font(.footnote.weight(.semibold))
                         .foregroundStyle(.white)
-                    YapLiveDot(isVisible: state.showsLiveDot)
+                    if state.mode != .dictating, state.mode != .completed {
+                        YapLiveDot(isVisible: state.showsLiveDot)
+                    }
                 }
                 .padding(.leading, 2)
             } compactTrailing: {
-                if state.isPaused {
+                switch state.mode {
+                case .completed:
+                    Image(systemName: state.completion?.isSuccess == false ? "xmark" : "checkmark")
+                        .font(.footnote.weight(.bold))
+                        .foregroundStyle(.white.opacity(0.9))
+                case .dictating where !state.isListening:
+                    Image(systemName: "ellipsis")
+                        .font(.footnote.weight(.bold))
+                        .foregroundStyle(.white.opacity(0.8))
+                case _ where state.isPaused:
                     Text("\(state.turnCount)")
                         .font(.footnote.weight(.medium))
                         .monospacedDigit()
                         .foregroundStyle(.white.opacity(0.8))
-                } else {
+                default:
                     YapLiveTimer(state: state)
                         .font(.footnote.weight(.medium))
                         .foregroundStyle(.white.opacity(0.9))
@@ -78,7 +102,7 @@ struct YapLiveActivityWidget: Widget {
                         .minimumScaleFactor(0.8)
                 }
             } minimal: {
-                Image(systemName: "waveform")
+                Image(systemName: state.mode == .completed ? "checkmark" : "waveform")
                     .font(.footnote.weight(.semibold))
                     .foregroundStyle(.white)
             }
@@ -97,21 +121,25 @@ private struct YapLockScreenActivityView: View {
         // The Lock Screen gives a Live Activity at most 160 points of height; these
         // spacings leave room for a two-line quote.
         VStack(alignment: .leading, spacing: 9) {
-            HStack(spacing: 7) {
-                Image(systemName: state.mode.symbolName)
-                    .font(.subheadline.weight(.semibold))
-                Text(state.mode.displayName)
-                    .font(.subheadline.weight(.semibold))
-                YapLiveDot(isVisible: state.showsLiveDot)
-                Spacer(minLength: 8)
-                YapLiveTimer(state: state)
-                    .font(.subheadline.weight(.medium))
-                    .frame(maxWidth: 80, alignment: .trailing)
-            }
-            .foregroundStyle(.white)
+            if state.mode == .completed {
+                YapDictationResult(state: state)
+            } else {
+                HStack(spacing: 7) {
+                    Image(systemName: state.mode.symbolName)
+                        .font(.subheadline.weight(.semibold))
+                    Text(state.titleText)
+                        .font(.subheadline.weight(.semibold))
+                    YapLiveDot(isVisible: state.showsLiveDot, pulses: state.mode == .dictating)
+                    Spacer(minLength: 8)
+                    YapLiveTrailing(state: state)
+                        .font(.subheadline.weight(.medium))
+                        .frame(maxWidth: 80, alignment: .trailing)
+                }
+                .foregroundStyle(.white)
 
-            YapLiveBody(state: state)
-            YapLiveButtons(state: state)
+                YapLiveBody(state: state)
+                YapLiveButtons(state: state)
+            }
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 12)
@@ -123,14 +151,90 @@ private struct YapLockScreenActivityView: View {
 /// The small red recording dot. Keeps its space when hidden so nothing shifts.
 private struct YapLiveDot: View {
     let isVisible: Bool
+    /// A dictation's dot breathes while the microphone is open.
+    var pulses = false
 
     var body: some View {
-        Circle()
-            .fill(Color.red)
-            .frame(width: 6, height: 6)
-            .opacity(isVisible ? 1 : 0)
-            .accessibilityLabel(isVisible ? "Listening" : "")
-            .accessibilityHidden(!isVisible)
+        Group {
+            if pulses {
+                Image(systemName: "circle.fill")
+                    .resizable()
+                    .scaledToFit()
+                    .foregroundStyle(Color.red)
+                    .symbolEffect(.pulse, options: .repeating, isActive: isVisible)
+            } else {
+                Circle()
+                    .fill(Color.red)
+            }
+        }
+        .frame(width: 6, height: 6)
+        .opacity(isVisible ? 1 : 0)
+        .accessibilityLabel(isVisible ? "Listening" : "")
+        .accessibilityHidden(!isVisible)
+    }
+}
+
+/// What sits opposite the title: the running time, or nothing once a dictation has stopped.
+private struct YapLiveTrailing: View {
+    let state: YapLiveActivityAttributes.ContentState
+
+    var body: some View {
+        if state.mode == .dictating, !state.isListening {
+            // A Live Activity cannot spin a progress ring; this is on screen for a second.
+            Image(systemName: "ellipsis")
+                .accessibilityLabel("Working")
+        } else {
+            YapLiveTimer(state: state)
+        }
+    }
+}
+
+/// Where a dictation went: "Pasted into Notes on Raj's MacBook Pro", what was said, and
+/// the small print. Shown for a few seconds, with nothing to tap.
+private struct YapDictationResult: View {
+    let state: YapLiveActivityAttributes.ContentState
+
+    private var showsText: Bool {
+        state.completion?.isSuccess == true
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            HStack(alignment: .firstTextBaseline, spacing: 7) {
+                Image(systemName: state.titleSymbolName)
+                    .font(.subheadline.weight(.semibold))
+                Text(state.titleText)
+                    .font(.subheadline.weight(.semibold))
+                    .lineLimit(2)
+                    .minimumScaleFactor(0.85)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .foregroundStyle(.white)
+
+            if showsText {
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    if state.isPrivacyLocked {
+                        Image(systemName: "lock.fill")
+                            .font(.footnote)
+                            .foregroundStyle(.white.opacity(0.7))
+                    }
+                    Text(state.bodyText)
+                        .font(.subheadline)
+                        .foregroundStyle(.white.opacity(state.isPrivacyLocked ? 0.7 : 0.9))
+                        .lineLimit(2)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+
+            if let detail = state.completion?.detail {
+                Text(detail)
+                    .font(.caption)
+                    .monospacedDigit()
+                    .foregroundStyle(.white.opacity(0.55))
+                    .lineLimit(2)
+            }
+        }
+        .accessibilityElement(children: .combine)
     }
 }
 
@@ -191,11 +295,37 @@ private struct YapLiveBody: View {
     }
 }
 
-/// Catch-Up opens Yap; Mark and Stop run in place, from the Lock Screen too.
+/// Catch-Up opens Yap; Mark and Stop run in place, from the Lock Screen too. A dictation
+/// has Done and Cancel instead.
 private struct YapLiveButtons: View {
     let state: YapLiveActivityAttributes.ContentState
 
     var body: some View {
+        if state.mode == .dictating {
+            dictationButtons
+        } else {
+            sessionButtons
+        }
+    }
+
+    private var dictationButtons: some View {
+        HStack(spacing: 8) {
+            Button(intent: FinishDictationLiveIntent()) {
+                YapLivePill(title: "Done", systemImage: "checkmark", isProminent: true)
+            }
+            .buttonStyle(.plain)
+
+            Button(intent: CancelDictationLiveIntent()) {
+                YapLivePill(title: "Cancel", systemImage: "xmark")
+            }
+            .buttonStyle(.plain)
+        }
+        // Nothing left to decide once the words are being cleaned up.
+        .opacity(state.isListening ? 1 : 0.4)
+        .disabled(!state.isListening)
+    }
+
+    private var sessionButtons: some View {
         HStack(spacing: 8) {
             Link(destination: YapLiveActivityAction.catchUp.url) {
                 YapLivePill(title: "Catch-Up", systemImage: "sparkles")
@@ -220,20 +350,22 @@ private struct YapLivePill: View {
     let title: String
     let systemImage: String
     var symbolColor: Color = .white
+    /// The one main action: a white capsule with dark text.
+    var isProminent = false
 
     var body: some View {
         HStack(spacing: 5) {
             Image(systemName: systemImage)
                 .imageScale(.small)
-                .foregroundStyle(symbolColor)
+                .foregroundStyle(isProminent ? Color.black : symbolColor)
             Text(title)
                 .lineLimit(1)
         }
         .font(.footnote.weight(.semibold))
-        .foregroundStyle(.white)
+        .foregroundStyle(isProminent ? Color.black : Color.white)
         .frame(maxWidth: .infinity)
         .frame(height: 32)
-        .background(Color.white.opacity(0.14), in: Capsule())
+        .background(Color.white.opacity(isProminent ? 0.92 : 0.14), in: Capsule())
         .contentShape(Capsule())
     }
 }

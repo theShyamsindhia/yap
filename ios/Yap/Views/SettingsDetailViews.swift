@@ -5,7 +5,7 @@ import YapCore
 
 // MARK: - Action Button
 
-/// Settings → Action Button: how to assign "Dictate & Copy with Yap", and a way to try it.
+/// Settings → Action Button: how to assign Yap Dictate, what it does, and a way to try it.
 struct ActionButtonSetupView: View {
     @EnvironmentObject private var model: YapAppModel
 
@@ -13,8 +13,8 @@ struct ActionButtonSetupView: View {
         Form {
             Section {
                 step("1.circle", "Open Settings → Action Button")
-                step("2.circle", "Swipe to Shortcut, then tap Choose a Shortcut")
-                step("3.circle", "Pick Yap → Quick Dictate")
+                step("2.circle", "Swipe to Controls, then tap Choose a Control")
+                step("3.circle", "Search for Yap and pick Yap Dictate")
 
                 Button {
                     if let url = URL(string: UIApplication.openSettingsURLString) {
@@ -26,12 +26,13 @@ struct ActionButtonSetupView: View {
             } header: {
                 Text("Set Up")
             } footer: {
-                Text("No Action Button? Add Quick Dictate to Control Center, the Lock Screen or Back Tap from the Shortcuts app.")
+                Text("Prefer Shortcuts? Swipe to Shortcut instead and pick Yap → Dictate & Copy. It does the same thing.")
             }
 
             Section {
                 YapRowLabel("Press the Action Button and talk", systemImage: "mic")
-                YapRowLabel("Yap stops after a short pause, or press again", systemImage: "pause.circle")
+                YapRowLabel("Yap records in the Dynamic Island and stays closed", systemImage: "waveform")
+                YapRowLabel("It stops after a short pause, or press again", systemImage: "pause.circle")
                 YapRowLabel("Cleaned-up text is copied to the clipboard", systemImage: "doc.on.clipboard")
                 YapRowLabel(
                     model.pastesToMac
@@ -43,7 +44,16 @@ struct ActionButtonSetupView: View {
             } header: {
                 Text("What It Does")
             } footer: {
-                Text("Pasting on your Mac is controlled by Auto-Paste to Mac in Settings → Mac Sync.")
+                Text("The app you're in stays on screen: WhatsApp, Safari, the Lock Screen. Tap the Dynamic Island for Done and Cancel. Pasting on your Mac is controlled by Auto-Paste to Mac in Settings → Mac Sync.")
+            }
+
+            Section {
+                YapRowLabel("Control Center: add a control, then Yap Dictate", systemImage: "switch.2")
+                YapRowLabel("Lock Screen: customize, then a bottom corner", systemImage: "lock.iphone")
+            } header: {
+                Text("More Places")
+            } footer: {
+                Text("Yap Dictate works the same from Control Center and the Lock Screen, so it's there without an Action Button too.")
             }
 
             Section {

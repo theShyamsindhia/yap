@@ -8,12 +8,18 @@ public enum YapLiveSessionMode: String, Codable, CaseIterable, Sendable {
     case ambient
     case meeting
     case voiceBridge
+    /// An Action Button dictation running in the Dynamic Island, without Yap on screen.
+    case dictating
+    /// The few seconds after such a dictation, showing where the text went.
+    case completed
 
     public var displayName: String {
         switch self {
         case .ambient: return "Ambient"
         case .meeting: return "Meeting"
         case .voiceBridge: return "Voice Ready"
+        case .dictating: return "Dictating"
+        case .completed: return "Dictated"
         }
     }
 
@@ -22,12 +28,104 @@ public enum YapLiveSessionMode: String, Codable, CaseIterable, Sendable {
         case .ambient: return "waveform"
         case .meeting: return "person.2.wave.2"
         case .voiceBridge: return "keyboard"
+        case .dictating: return "waveform"
+        case .completed: return "checkmark"
         }
     }
 
     /// Ambient and Meeting sessions collect turns that can be bookmarked and summarized.
     public var capturesTurns: Bool {
-        self != .voiceBridge
+        self == .ambient || self == .meeting
+    }
+
+    /// The Action Button dictation and its result, as opposed to a long-running session.
+    public var isDictation: Bool {
+        self == .dictating || self == .completed
+    }
+}
+
+/// How long each part of a Dynamic Island dictation lasts.
+public enum YapIslandDictationTiming {
+    /// Quiet after speech that ends the dictation by itself.
+    public static let autoStopSilence: TimeInterval = 2.2
+    /// Nobody spoke at all: give up instead of holding the microphone.
+    public static let giveUpIfSilent: TimeInterval = 8
+    /// How long the result stays in the Dynamic Island.
+    public static let completedDisplay: TimeInterval = 3
+    /// How much longer the ended activity stays on the Lock Screen after that.
+    public static let lockScreenLinger: TimeInterval = 4
+}
+
+/// Where a Dynamic Island dictation ended up. Carries no spoken words, so it is shown
+/// as is under Privacy Lock.
+public struct YapDictationCompletion: Codable, Hashable, Sendable {
+    public enum Kind: String, Codable, Sendable {
+        case pastedOnMac
+        case copied
+        case nothingHeard
+        case failed
+    }
+
+    public var kind: Kind
+    /// "Pasted into Notes on Raj's MacBook", "Copied to Clipboard · 14 words".
+    public var title: String
+    public var detail: String
+    public var wordCount: Int
+
+    public static let nothingHeardTitle = "Didn't Catch That"
+
+    /// A dictation that produced text. `outcome` is the paired Mac's answer, `nil` when
+    /// nothing was sent to a Mac.
+    public init(outcome: YapMacPasteOutcome?, text: String) {
+        let words = YapLiveActivityFormat.wordCount(text)
+        let feedback = YapPasteFeedback(outcome: outcome)
+        wordCount = words
+        if feedback.didPasteOnMac {
+            kind = .pastedOnMac
+            title = feedback.title
+            detail = "Also copied to clipboard · \(YapLiveActivityFormat.wordCountLabel(words))"
+        } else {
+            kind = .copied
+            title = "\(YapPasteFeedback.clipboardTitle) · \(YapLiveActivityFormat.wordCountLabel(words))"
+            detail = "Saved to Yap history"
+        }
+    }
+
+    private init(kind: Kind, title: String, detail: String) {
+        self.kind = kind
+        self.title = title
+        self.detail = detail
+        self.wordCount = 0
+    }
+
+    public static let nothingHeard = YapDictationCompletion(
+        kind: .nothingHeard,
+        title: nothingHeardTitle,
+        detail: "Yap didn't hear anything to copy"
+    )
+
+    /// The microphone could not be used. `message` comes from Yap, never from speech.
+    public static func failed(_ message: String) -> YapDictationCompletion {
+        let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
+        return YapDictationCompletion(
+            kind: .failed,
+            title: "Couldn't Dictate",
+            detail: trimmed.isEmpty ? "Open Yap to try again" : trimmed
+        )
+    }
+
+    /// Text reached the clipboard (and maybe the Mac).
+    public var isSuccess: Bool {
+        kind == .pastedOnMac || kind == .copied
+    }
+
+    public var symbolName: String {
+        switch kind {
+        case .pastedOnMac: return "macbook.and.iphone"
+        case .copied: return "checkmark.circle.fill"
+        case .nothingHeard: return "mic.slash"
+        case .failed: return "exclamationmark.triangle"
+        }
     }
 }
 
@@ -41,6 +139,8 @@ public struct YapLiveSessionSnapshot: Equatable, Sendable {
     public var latestSpeaker: String?
     public var latestText: String?
     public var privacyLockEnabled: Bool
+    /// Set in `.completed`: where the dictation went.
+    public var completion: YapDictationCompletion?
 
     public init(
         mode: YapLiveSessionMode,
@@ -50,7 +150,8 @@ public struct YapLiveSessionSnapshot: Equatable, Sendable {
         turnCount: Int = 0,
         latestSpeaker: String? = nil,
         latestText: String? = nil,
-        privacyLockEnabled: Bool = false
+        privacyLockEnabled: Bool = false,
+        completion: YapDictationCompletion? = nil
     ) {
         self.mode = mode
         self.startedAt = startedAt
@@ -60,6 +161,43 @@ public struct YapLiveSessionSnapshot: Equatable, Sendable {
         self.latestSpeaker = latestSpeaker
         self.latestText = latestText
         self.privacyLockEnabled = privacyLockEnabled
+        self.completion = completion
+    }
+
+    /// A dictation running in the Dynamic Island. `partialText` is what has been heard so
+    /// far; once `isListening` is false the words are being cleaned up and delivered.
+    public static func dictating(
+        startedAt: Date,
+        partialText: String,
+        isListening: Bool = true,
+        privacyLockEnabled: Bool = false
+    ) -> YapLiveSessionSnapshot {
+        YapLiveSessionSnapshot(
+            mode: .dictating,
+            startedAt: startedAt,
+            isListening: isListening,
+            turnCount: YapLiveActivityFormat.wordCount(partialText),
+            latestText: partialText,
+            privacyLockEnabled: privacyLockEnabled
+        )
+    }
+
+    /// The result of a Dynamic Island dictation.
+    public static func completed(
+        startedAt: Date,
+        text: String,
+        completion: YapDictationCompletion,
+        privacyLockEnabled: Bool = false
+    ) -> YapLiveSessionSnapshot {
+        YapLiveSessionSnapshot(
+            mode: .completed,
+            startedAt: startedAt,
+            isListening: false,
+            turnCount: completion.wordCount,
+            latestText: text,
+            privacyLockEnabled: privacyLockEnabled,
+            completion: completion
+        )
     }
 }
 
@@ -73,8 +211,13 @@ public struct YapLiveActivityLine: Equatable, Sendable {
     public static let privacyLockText = "Privacy Lock enabled"
     /// Keeps the activity's content state well inside ActivityKit's 4 KB limit.
     public static let maximumSnippetLength = 140
+    /// What fits on the two lines a dictation in progress gets, so its newest words are
+    /// always the ones in view.
+    public static let maximumDictationSnippetLength = 72
 
-    public init(speaker: String?, text: String?, privacyLockEnabled: Bool) {
+    /// - Parameter keepsTail: when the text is too long, keep its end instead of its start.
+    ///   A dictation in progress shows the words just spoken.
+    public init(speaker: String?, text: String?, privacyLockEnabled: Bool, keepsTail: Bool = false) {
         guard !privacyLockEnabled else {
             self.speaker = nil
             self.snippet = Self.privacyLockText
@@ -83,7 +226,7 @@ public struct YapLiveActivityLine: Equatable, Sendable {
         }
         let trimmedSpeaker = speaker?.trimmingCharacters(in: .whitespacesAndNewlines)
         self.speaker = (trimmedSpeaker?.isEmpty ?? true) ? nil : trimmedSpeaker
-        self.snippet = Self.clip(text)
+        self.snippet = keepsTail ? Self.clipTail(text) : Self.clip(text)
         self.isRedacted = false
     }
 
@@ -91,7 +234,8 @@ public struct YapLiveActivityLine: Equatable, Sendable {
         self.init(
             speaker: snapshot.latestSpeaker,
             text: snapshot.latestText,
-            privacyLockEnabled: snapshot.privacyLockEnabled
+            privacyLockEnabled: snapshot.privacyLockEnabled,
+            keepsTail: snapshot.mode == .dictating
         )
     }
 
@@ -106,6 +250,19 @@ public struct YapLiveActivityLine: Equatable, Sendable {
         let head = collapsed.prefix(maximumSnippetLength - 1)
         let cut = head.lastIndex(of: " ").map { head[..<$0] } ?? head
         return String(cut).trimmingCharacters(in: .punctuationCharacters.union(.whitespaces)) + "…"
+    }
+
+    /// The end of the text: whitespace collapsed, started at a word boundary after an ellipsis.
+    static func clipTail(_ text: String?) -> String? {
+        guard let text else { return nil }
+        let collapsed = text
+            .split(whereSeparator: { $0.isWhitespace || $0.isNewline })
+            .joined(separator: " ")
+        guard !collapsed.isEmpty else { return nil }
+        guard collapsed.count > maximumDictationSnippetLength else { return collapsed }
+        let tail = collapsed.suffix(maximumDictationSnippetLength - 1)
+        let cut = tail.firstIndex(of: " ").map { tail[tail.index(after: $0)...] } ?? tail
+        return "…" + String(cut)
     }
 
     /// "Alex: Privacy Lock zeroes out…", "Privacy Lock enabled", or the idle line for the mode.
@@ -126,6 +283,8 @@ public struct YapLiveActivityLine: Equatable, Sendable {
         case .ambient: return "Listening for conversation"
         case .meeting: return "Recording this meeting"
         case .voiceBridge: return "Yap Keyboard can dictate in any app"
+        case .dictating: return "Listening…"
+        case .completed: return "Saved to Yap history"
         }
     }
 }
@@ -142,21 +301,42 @@ public enum YapLiveActivityFormat {
 
     /// The count next to the timer: turns for Ambient and Meeting, dictations for the voice bridge.
     public static func countLabel(_ count: Int, mode: YapLiveSessionMode) -> String {
-        guard mode == .voiceBridge else { return turnCount(count) }
-        switch count {
-        case ..<1: return "Ready"
-        case 1: return "1 dictation"
-        default: return "\(count) dictations"
+        switch mode {
+        case .ambient, .meeting:
+            return turnCount(count)
+        case .dictating, .completed:
+            return wordCountLabel(count)
+        case .voiceBridge:
+            switch count {
+            case ..<1: return "Ready"
+            case 1: return "1 dictation"
+            default: return "\(count) dictations"
+            }
         }
     }
 
-    /// Which session the Live Activity shows when several are running. A meeting is the
-    /// most specific, then Ambient, then the keyboard voice bridge.
+    /// Words in a piece of dictated text.
+    public static func wordCount(_ text: String) -> Int {
+        text.split(whereSeparator: { $0.isWhitespace || $0.isNewline }).count
+    }
+
+    /// "0 words", "1 word", "14 words".
+    public static func wordCountLabel(_ count: Int) -> String {
+        count == 1 ? "1 word" : "\(max(0, count)) words"
+    }
+
+    /// Which session the Live Activity shows when several are running. A Dynamic Island
+    /// dictation and its result come first: they are what the user just asked for. Then a
+    /// meeting, then Ambient, then the keyboard voice bridge.
     public static func activeMode(
+        isDictating: Bool = false,
+        hasDictationResult: Bool = false,
         isMeetingActive: Bool,
         isAmbientListening: Bool,
         isVoiceBridgeOn: Bool
     ) -> YapLiveSessionMode? {
+        if isDictating { return .dictating }
+        if hasDictationResult { return .completed }
         if isMeetingActive { return .meeting }
         if isAmbientListening { return .ambient }
         if isVoiceBridgeOn { return .voiceBridge }
@@ -169,6 +349,10 @@ public enum YapLiveActivityAction: String, CaseIterable, Sendable {
     case catchUp = "catchup"
     case markMoment = "mark-moment"
     case stopSession = "stop-session"
+    /// "Done" on a Dynamic Island dictation.
+    case finishDictation = "finish-dictation"
+    /// "Cancel" on a Dynamic Island dictation: throws the audio away.
+    case cancelDictation = "cancel-dictation"
 
     public var url: URL {
         URL(string: "yap://\(rawValue)")!

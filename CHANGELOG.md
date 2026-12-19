@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.80 · Dec 19, 2026
+
+- **Quick Catch-Up (`5 / 10 / 15 min` Summary Keybind & Panel):** Configurable global shortcut in **Settings → Shortcuts** (supports single press, double/triple tap, and mouse clicks) + default `5 / 10 / 15 min` lookback picker. Opens a floating non-activating Catch-Up panel from any app summarizing recent active Meeting and Ambient turns locally (`yap-mlx` + instant extractive fallback), with live `5m / 10m / 15m` switching, collapsible transcript, Copy, Read Aloud (Phonon/Caramel-2), Open in Yap, and full `AmbientVault` / Touch ID privacy lock enforcement.
+- **Yap for iOS (`ios/`):** Initial native iOS app + lightweight custom dictation keyboard extension (`YapKeyboard.appex`) with on-device `FluidAudio 0.18.7` Parakeet ASR (and Apple On-Device Speech fallback), local filler/self-repair formatting, Ambient & Meetings, and in-keyboard `5 / 10 / 15 min` Quick Catch-Up.
+
 ## 0.1.79 · Dec 19, 2026
 
 - **Caramel-2 installer progress & cancel support:** Shows live stage status (`Setting up Python 3.12 runtime`, `Installing local MLX audio packages`, `Downloading Caramel-2 · MB / 2.4 GB · speed`, `Verifying checksums`, `Warming up`), a determinate progress bar during weight downloads, a working **Cancel** button (cleans up the entire subprocess group while keeping partial downloads for instant **Resume**), and real error messages if an install fails.

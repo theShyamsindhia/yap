@@ -1,0 +1,774 @@
+import AppKit
+import SwiftUI
+
+// MARK: - Navigation Target
+
+enum QuickRecapOpenTarget: Equatable, Sendable {
+    case lockedAmbient
+    case activeMeeting
+    case meeting(id: String, jumpSeconds: Double?)
+    case ambient(id: String?, jumpSeconds: Double?)
+}
+
+// MARK: - Observable State
+
+final class QuickRecapPanelModel: ObservableObject {
+    @Published var window: QuickRecapWindow = .five
+    @Published var isLoading: Bool = false
+    @Published var result: QuickRecapResult? = nil
+    @Published var showTranscript: Bool = false
+    @Published var isPinned: Bool = false
+    @Published var copiedFeedback: Bool = false
+    @Published var isReadingAloud: Bool = false
+
+    var onSelectWindow: ((QuickRecapWindow) -> Void)?
+    var onCopy: (() -> Void)?
+    var onToggleReadAloud: (() -> Void)?
+    var onOpenInYap: (() -> Void)?
+    var onDismiss: (() -> Void)?
+    var onTogglePin: (() -> Void)?
+    var onToggleTranscript: (() -> Void)?
+}
+
+// MARK: - Non-Activating Key-Capable Floating Panel
+
+private final class QuickRecapFloatingPanel: NSPanel {
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { false }
+}
+
+// MARK: - Controller
+
+final class QuickRecapController {
+    let model = QuickRecapPanelModel()
+    let summarizer: QuickRecapSummarizer
+
+    /// Supplies live inputs and scans recent sessions for the given lookback window.
+    /// Called on the main actor; heavy disk I/O should happen inside an async task returned by the closure.
+    var collectSnapshot: ((QuickRecapWindow) async -> QuickRecapActivitySnapshot)?
+    var onSpeak: ((String) -> Void)?
+    var onStopSpeaking: (() -> Void)?
+    var isSpeaking: (() -> Bool)?
+    var onOpenInYap: ((QuickRecapOpenTarget) -> Void)?
+
+    private var panel: QuickRecapFloatingPanel?
+    private var hostingView: FirstClickHostingView<QuickRecapPanelView>?
+    private var clickOutsideMonitor: Any?
+    private var localKeyMonitor: Any?
+    private var loadTask: Task<Void, Never>?
+    private var loadGeneration: UInt64 = 0
+    private var copiedResetWork: DispatchWorkItem?
+    private var hasPositionedOnce = false
+
+    private static let panelWidth: CGFloat = 424
+
+    init(summarizer: QuickRecapSummarizer = QuickRecapSummarizer()) {
+        self.summarizer = summarizer
+        wireModelCallbacks()
+    }
+
+    var isVisible: Bool {
+        panel?.isVisible ?? false
+    }
+
+    func toggle(defaultWindow: QuickRecapWindow) {
+        if isVisible {
+            hide()
+        } else {
+            show(window: defaultWindow)
+        }
+    }
+
+    func show(window: QuickRecapWindow) {
+        model.window = window
+        model.showTranscript = false
+        model.copiedFeedback = false
+        model.isReadingAloud = isSpeaking?() ?? false
+        copiedResetWork?.cancel()
+        copiedResetWork = nil
+
+        let p = ensurePanel()
+        hasPositionedOnce = false
+        p.orderFrontRegardless()
+        resizeAndPositionPanel(anchorTop: false)
+        installEventMonitors()
+        load(window: window)
+    }
+
+    func hide() {
+        loadTask?.cancel()
+        loadTask = nil
+        loadGeneration &+= 1
+        copiedResetWork?.cancel()
+        copiedResetWork = nil
+        removeEventMonitors()
+        panel?.orderOut(nil)
+        model.isLoading = false
+        model.copiedFeedback = false
+        model.showTranscript = false
+        hasPositionedOnce = false
+    }
+
+    func refreshSpeakingState(_ speaking: Bool) {
+        if !speaking || isVisible {
+            model.isReadingAloud = speaking
+        }
+    }
+
+    // MARK: - Private Wiring
+
+    private func wireModelCallbacks() {
+        model.onSelectWindow = { [weak self] nextWindow in
+            guard let self else { return }
+            self.model.window = nextWindow
+            self.model.copiedFeedback = false
+            self.copiedResetWork?.cancel()
+            self.load(window: nextWindow)
+        }
+        model.onCopy = { [weak self] in
+            self?.copySummaryToPasteboard()
+        }
+        model.onToggleReadAloud = { [weak self] in
+            self?.toggleReadAloud()
+        }
+        model.onOpenInYap = { [weak self] in
+            self?.openInYap()
+        }
+        model.onDismiss = { [weak self] in
+            self?.hide()
+        }
+        model.onTogglePin = { [weak self] in
+            guard let self else { return }
+            self.model.isPinned.toggle()
+        }
+        model.onToggleTranscript = { [weak self] in
+            guard let self else { return }
+            self.model.showTranscript.toggle()
+            DispatchQueue.main.async { [weak self] in
+                self?.resizeAndPositionPanel(anchorTop: true)
+            }
+        }
+    }
+
+    private func load(window: QuickRecapWindow) {
+        loadTask?.cancel()
+        loadGeneration &+= 1
+        let generation = loadGeneration
+        model.isLoading = true
+        model.result = nil
+        resizeAndPositionPanel(anchorTop: hasPositionedOnce)
+
+        guard let collectSnapshot else {
+            model.isLoading = false
+            return
+        }
+
+        loadTask = Task { @MainActor [weak self] in
+            let snapshot = await collectSnapshot(window)
+            guard let self, !Task.isCancelled, self.loadGeneration == generation else { return }
+
+            // Fast-path cached, empty, or locked states immediately with zero spinner linger.
+            if snapshot.turns.isEmpty || self.summarizer.cachedSummary(for: snapshot.cacheKey) != nil {
+                let quickResult = await self.summarizer.summarize(snapshot, allowCache: true)
+                guard !Task.isCancelled, self.loadGeneration == generation else { return }
+                self.model.result = quickResult
+                self.model.isLoading = false
+                self.resizeAndPositionPanel(anchorTop: true)
+                return
+            }
+
+            let summarized = await self.summarizer.summarize(snapshot, allowCache: true)
+            guard !Task.isCancelled, self.loadGeneration == generation else { return }
+            self.model.result = summarized
+            self.model.isLoading = false
+            self.resizeAndPositionPanel(anchorTop: true)
+        }
+    }
+
+    private func copySummaryToPasteboard() {
+        guard let result = model.result, case .ready(let summary) = result.state else { return }
+        let markdown = summary.markdownForCopy(snapshot: result.snapshot)
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.setString(markdown, forType: .string)
+
+        model.copiedFeedback = true
+        copiedResetWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            self?.model.copiedFeedback = false
+            self?.copiedResetWork = nil
+        }
+        copiedResetWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.6, execute: work)
+    }
+
+    private func toggleReadAloud() {
+        if isSpeaking?() == true {
+            onStopSpeaking?()
+            model.isReadingAloud = false
+            return
+        }
+        guard let result = model.result, case .ready(let summary) = result.state else { return }
+        let speech = summary.plainTextForSpeech
+        guard !speech.isEmpty else { return }
+        model.isReadingAloud = true
+        onSpeak?(speech)
+    }
+
+    private func openInYap() {
+        guard let result = model.result else {
+            onOpenInYap?(.ambient(id: nil, jumpSeconds: nil))
+            hide()
+            return
+        }
+        let target: QuickRecapOpenTarget
+        switch result.state {
+        case .locked:
+            target = .lockedAmbient
+        case .empty(_, let meetingRecording):
+            target = meetingRecording ? .activeMeeting : .ambient(id: nil, jumpSeconds: nil)
+        case .ready:
+            let snap = result.snapshot
+            if snap.sourceKind == .activeMeeting || (snap.meetingIsRecording && !snap.primarySessionIsAmbient) {
+                target = .activeMeeting
+            } else if let sid = snap.primarySessionId, !snap.primarySessionIsAmbient {
+                target = .meeting(id: sid, jumpSeconds: snap.primarySessionJumpSeconds)
+            } else {
+                target = .ambient(id: snap.primarySessionId, jumpSeconds: snap.primarySessionJumpSeconds)
+            }
+        }
+        onOpenInYap?(target)
+        hide()
+    }
+
+    // MARK: - Panel Lifecycle & Positioning
+
+    private func ensurePanel() -> QuickRecapFloatingPanel {
+        if let existing = panel { return existing }
+        let host = FirstClickHostingView(rootView: QuickRecapPanelView(model: model))
+        let p = QuickRecapFloatingPanel(
+            contentRect: NSRect(x: 0, y: 0, width: Self.panelWidth, height: 220),
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        p.isOpaque = false
+        p.backgroundColor = .clear
+        p.hasShadow = true
+        p.level = .floating
+        p.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary, .transient]
+        p.isMovableByWindowBackground = true
+        p.hidesOnDeactivate = false
+        p.contentView = host
+        self.hostingView = host
+        self.panel = p
+        return p
+    }
+
+    private func activeScreen() -> NSScreen? {
+        let mouse = NSEvent.mouseLocation
+        return NSScreen.screens.first(where: { NSMouseInRect(mouse, $0.frame, false) })
+            ?? NSScreen.main
+            ?? NSScreen.screens.first
+    }
+
+    private func resizeAndPositionPanel(anchorTop: Bool) {
+        guard let panel, let host = hostingView else { return }
+        host.layoutSubtreeIfNeeded()
+        let screen = panel.screen ?? activeScreen()
+        guard let visible = screen?.visibleFrame else { return }
+
+        let maxHeight = max(240, visible.height - 64)
+        let fitting = host.fittingSize
+        let width = Self.panelWidth
+        let height = min(max(132, ceil(fitting.height)), maxHeight)
+
+        let targetFrame: NSRect
+        if anchorTop && hasPositionedOnce {
+            let current = panel.frame
+            let topY = min(visible.maxY - 14, max(current.maxY, visible.minY + height + 14))
+            var x = current.minX
+            x = min(max(x, visible.minX + 12), visible.maxX - width - 12)
+            let y = max(visible.minY + 14, topY - height)
+            targetFrame = NSRect(x: round(x), y: round(y), width: width, height: height)
+        } else {
+            // Position near top-center / slightly upper-center on the active screen.
+            let x = visible.midX - width / 2
+            let topY = visible.maxY - 56
+            let y = max(visible.minY + 18, topY - height)
+            targetFrame = NSRect(x: round(x), y: round(y), width: width, height: height)
+            hasPositionedOnce = true
+        }
+        panel.setFrame(targetFrame, display: true)
+    }
+
+    private func installEventMonitors() {
+        removeEventMonitors()
+        clickOutsideMonitor = NSEvent.addGlobalMonitorForEvents(
+            matching: [.leftMouseDown, .rightMouseDown]
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, let panel = self.panel, panel.isVisible, !self.model.isPinned else { return }
+                let loc = NSEvent.mouseLocation
+                if !panel.frame.contains(loc) {
+                    self.hide()
+                }
+            }
+        }
+        localKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            if event.keyCode == 53 { // Escape
+                self?.hide()
+                return nil
+            }
+            return event
+        }
+    }
+
+    private func removeEventMonitors() {
+        if let m = clickOutsideMonitor {
+            NSEvent.removeMonitor(m)
+            clickOutsideMonitor = nil
+        }
+        if let m = localKeyMonitor {
+            NSEvent.removeMonitor(m)
+            localKeyMonitor = nil
+        }
+    }
+}
+
+// MARK: - SwiftUI Floating Card View
+
+struct QuickRecapPanelView: View {
+    @ObservedObject var model: QuickRecapPanelModel
+    @Environment(\.colorScheme) private var scheme
+
+    private static let turnTimeFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateStyle = .none
+        f.timeStyle = .short
+        return f
+    }()
+
+    private var subtitleText: String {
+        if model.isLoading {
+            return "Last \(model.window.longLabel)"
+        }
+        return model.result?.snapshot.subtitle ?? "Last \(model.window.longLabel)"
+    }
+
+    var body: some View {
+        let cardShape = RoundedRectangle(cornerRadius: 16, style: .continuous)
+        VStack(alignment: .leading, spacing: 0) {
+            headerSection
+            Divider().opacity(0.45)
+            bodySection
+            if let result = model.result, case .ready = result.state {
+                Divider().opacity(0.45)
+                footerSection
+            }
+        }
+        .frame(width: 424, alignment: .leading)
+        .background {
+            ZStack {
+                QuickRecapMaterialBackground()
+                Surface.windowTint(scheme).opacity(scheme == .dark ? 0.52 : 0.45)
+            }
+            .clipShape(cardShape)
+        }
+        .overlay(
+            cardShape.strokeBorder(Surface.hairline(scheme), lineWidth: 0.75)
+                .allowsHitTesting(false)
+        )
+        .clipShape(cardShape)
+    }
+
+    // MARK: Header
+
+    private var headerSection: some View {
+        HStack(alignment: .center, spacing: 10) {
+            HStack(spacing: 8) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(Palette.accent.opacity(scheme == .dark ? 0.20 : 0.14))
+                    Image(systemName: "clock.arrow.circlepath")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(Palette.accent)
+                }
+                .frame(width: 28, height: 28)
+
+                VStack(alignment: .leading, spacing: 1.5) {
+                    Text("Catch-Up")
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .foregroundStyle(.primary)
+                    Text(subtitleText)
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+            }
+
+            Spacer(minLength: 6)
+
+            windowSwitcher
+
+            HStack(spacing: 4) {
+                Button {
+                    model.onTogglePin?()
+                } label: {
+                    Image(systemName: model.isPinned ? "pin.fill" : "pin")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(model.isPinned ? Palette.accent : .secondary)
+                        .frame(width: 24, height: 24)
+                        .background(
+                            (model.isPinned ? Palette.accent.opacity(0.15) : Surface.wash(scheme)),
+                            in: Circle()
+                        )
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .help(model.isPinned ? "Unpin panel (dismiss on click outside)" : "Pin panel open")
+                .accessibilityLabel(model.isPinned ? "Unpin Catch-Up panel" : "Pin Catch-Up panel")
+
+                Button {
+                    model.onDismiss?()
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 24, height: 24)
+                        .background(Surface.wash(scheme), in: Circle())
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .help("Close (Esc)")
+                .accessibilityLabel("Close Catch-Up")
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 12)
+    }
+
+    private var windowSwitcher: some View {
+        HStack(spacing: 2) {
+            ForEach(QuickRecapWindow.allCases) { option in
+                let selected = model.window == option
+                Button {
+                    guard model.window != option else { return }
+                    model.onSelectWindow?(option)
+                } label: {
+                    Text(option.shortLabel)
+                        .font(.system(size: 11, weight: selected ? .semibold : .medium))
+                        .foregroundStyle(selected ? (scheme == .dark ? .white : .primary) : .secondary)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .fill(selected ? Surface.control(scheme, hovering: true) : Color.clear)
+                        )
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Last \(option.longLabel)")
+            }
+        }
+        .padding(2)
+        .background(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(Surface.stage(scheme))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .strokeBorder(Surface.faintHairline(scheme), lineWidth: 0.5)
+        )
+    }
+
+    // MARK: Body
+
+    @ViewBuilder
+    private var bodySection: some View {
+        if model.isLoading {
+            HStack(spacing: 10) {
+                ProgressView()
+                    .controlSize(.small)
+                Text("Summarizing the last \(model.window.longLabel)…")
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(.secondary)
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 22)
+        } else if let result = model.result {
+            switch result.state {
+            case .locked(let count):
+                lockedBody(lockedCount: count)
+            case .empty(let ambientEnabled, let meetingRecording):
+                emptyBody(ambientEnabled: ambientEnabled, meetingRecording: meetingRecording)
+            case .ready(let summary):
+                readyBody(snapshot: result.snapshot, summary: summary)
+            }
+        } else {
+            emptyBody(ambientEnabled: false, meetingRecording: false)
+        }
+    }
+
+    private func lockedBody(lockedCount: Int) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .top, spacing: 10) {
+                Image(systemName: "lock.shield.fill")
+                    .font(.system(size: 18))
+                    .foregroundStyle(Palette.accent)
+                    .padding(.top, 1)
+
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("Ambient Vault is locked")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(.primary)
+                    Text(
+                        lockedCount == 1
+                            ? "1 recent Ambient moment is encrypted with your Secure Enclave. Unlock with Touch ID in Yap to read it."
+                            : "\(lockedCount) recent Ambient moments are encrypted with your Secure Enclave. Unlock with Touch ID in Yap to read them."
+                    )
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+
+            HStack {
+                Spacer()
+                Button {
+                    model.onOpenInYap?()
+                } label: {
+                    Label("Open & Unlock in Yap", systemImage: "touchid")
+                        .font(.system(size: 12, weight: .medium))
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .background(Palette.accent, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        .foregroundStyle(Color.white)
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(16)
+    }
+
+    private func emptyBody(ambientEnabled: Bool, meetingRecording: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .top, spacing: 10) {
+                Image(systemName: "waveform.slash")
+                    .font(.system(size: 16))
+                    .foregroundStyle(.secondary)
+                    .padding(.top, 2)
+
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("Nothing heard in the last \(model.window.longLabel)")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(.primary)
+
+                    if !ambientEnabled && !meetingRecording {
+                        Text("Ambient mode and meeting recording are both off. Turn on Ambient or start a meeting to capture live context.")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    } else {
+                        Text("No speech was transcribed in this window yet.")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+
+            let widerWindows = QuickRecapWindow.allCases.filter { $0.rawValue > model.window.rawValue }
+            if !widerWindows.isEmpty {
+                HStack(spacing: 6) {
+                    Text("Look back further:")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.tertiary)
+                    ForEach(widerWindows) { wider in
+                        Button("Try \(wider.shortLabel)") {
+                            model.onSelectWindow?(wider)
+                        }
+                        .font(.system(size: 11, weight: .medium))
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4)
+                        .background(Surface.control(scheme), in: Capsule())
+                        .overlay(Capsule().strokeBorder(Surface.hairline(scheme), lineWidth: 0.5))
+                        .buttonStyle(.plain)
+                    }
+                    Spacer(minLength: 0)
+                }
+            }
+        }
+        .padding(16)
+    }
+
+    private func readyBody(snapshot: QuickRecapActivitySnapshot, summary: QuickRecapSummary) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            // Summary bullets (selectable & copyable)
+            VStack(alignment: .leading, spacing: 7) {
+                ForEach(Array(summary.bullets.enumerated()), id: \.offset) { _, bullet in
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        Circle()
+                            .fill(Palette.accent)
+                            .frame(width: 5, height: 5)
+                            .offset(y: -2)
+                        Text(bullet)
+                            .font(.system(size: 12.5))
+                            .foregroundStyle(.primary)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .textSelection(.enabled)
+                    }
+                }
+            }
+
+            // Subtle provenance + optional locked-ambient notice
+            HStack(spacing: 6) {
+                Image(systemName: summary.usedLocalLLM ? "sparkles" : "list.bullet.rectangle")
+                    .font(.system(size: 9.5))
+                if summary.usedLocalLLM {
+                    Text(summary.modelLabel.map { "On-device AI · \($0)" } ?? "On-device AI")
+                } else {
+                    Text("Key highlights · instant fallback")
+                }
+                if snapshot.hasLockedAmbientSessions {
+                    Text("·")
+                    Image(systemName: "lock.fill").font(.system(size: 9))
+                    Text("Locked Ambient excluded")
+                }
+                Spacer(minLength: 0)
+            }
+            .font(.system(size: 10.5))
+            .foregroundStyle(.tertiary)
+
+            // Collapsible recent transcript
+            VStack(alignment: .leading, spacing: 6) {
+                Button {
+                    model.onToggleTranscript?()
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: model.showTranscript ? "chevron.down" : "chevron.right")
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .frame(width: 10)
+                        Text("Recent transcript (\(snapshot.turns.count))")
+                            .font(.system(size: 11.5, weight: .medium))
+                        Spacer(minLength: 0)
+                    }
+                    .foregroundStyle(.secondary)
+                    .padding(.vertical, 3)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+
+                if model.showTranscript {
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 6) {
+                            ForEach(snapshot.turns) { turn in
+                                HStack(alignment: .firstTextBaseline, spacing: 7) {
+                                    Text(Self.turnTimeFormatter.string(from: turn.timestamp))
+                                        .font(.system(size: 10, design: .monospaced))
+                                        .foregroundStyle(.tertiary)
+                                        .frame(width: 52, alignment: .leading)
+                                    Text("\(turn.speakerLabel):")
+                                        .font(.system(size: 11, weight: .semibold))
+                                        .foregroundStyle(.secondary)
+                                    Text(turn.text)
+                                        .font(.system(size: 11.5))
+                                        .foregroundStyle(.primary.opacity(0.9))
+                                        .fixedSize(horizontal: false, vertical: true)
+                                        .textSelection(.enabled)
+                                }
+                            }
+                        }
+                        .padding(8)
+                    }
+                    .frame(maxHeight: 176)
+                    .background(
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .fill(Surface.stage(scheme))
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .strokeBorder(Surface.faintHairline(scheme), lineWidth: 0.5)
+                    )
+                }
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 13)
+    }
+
+    // MARK: Footer
+
+    private var footerSection: some View {
+        HStack(spacing: 8) {
+            Button {
+                model.onCopy?()
+            } label: {
+                Label(
+                    model.copiedFeedback ? "Copied" : "Copy",
+                    systemImage: model.copiedFeedback ? "checkmark" : "doc.on.doc"
+                )
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundStyle(model.copiedFeedback ? Color.green : .primary)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(Surface.control(scheme), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .strokeBorder(Surface.hairline(scheme), lineWidth: 0.5)
+                )
+            }
+            .buttonStyle(.plain)
+
+            Button {
+                model.onToggleReadAloud?()
+            } label: {
+                Label(
+                    model.isReadingAloud ? "Stop" : "Read Aloud",
+                    systemImage: model.isReadingAloud ? "stop.fill" : "speaker.wave.2"
+                )
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundStyle(model.isReadingAloud ? Palette.accent : .primary)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(Surface.control(scheme), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .strokeBorder(
+                            model.isReadingAloud ? Palette.accent.opacity(0.45) : Surface.hairline(scheme),
+                            lineWidth: 0.5
+                        )
+                )
+            }
+            .buttonStyle(.plain)
+
+            Spacer(minLength: 0)
+
+            Button {
+                model.onOpenInYap?()
+            } label: {
+                Label("Open in Yap", systemImage: "arrow.up.right")
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(Palette.accent)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(Palette.accent.opacity(scheme == .dark ? 0.16 : 0.11), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+    }
+}
+
+private struct QuickRecapMaterialBackground: NSViewRepresentable {
+    func makeNSView(context: Context) -> NSVisualEffectView {
+        let view = NSVisualEffectView()
+        view.material = .hudWindow
+        view.blendingMode = .behindWindow
+        view.state = .active
+        return view
+    }
+
+    func updateNSView(_ nsView: NSVisualEffectView, context: Context) {}
+}

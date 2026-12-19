@@ -2826,6 +2826,41 @@ final class AmbientRecordingController: @unchecked Sendable {
         )
     }
 
+    /// Snapshot of the live in-memory Ambient episode for Quick Catch-Up.
+    /// Strictly refuses to expose plaintext when Ambient Vault / Touch ID encryption is active.
+    func liveRecapInput() -> LiveAmbientRecapInput {
+        let read: () -> LiveAmbientRecapInput = { [self] in
+            let vaultLocked = config.ambientEncryptWithSecureEnclave && vaultBackend.isAvailable
+            if privacyMuted {
+                return LiveAmbientRecapInput(
+                    isEnabled: isEnabled,
+                    isVaultLocked: vaultLocked,
+                    hasActiveLockedEpisode: false,
+                    activeDocument: nil
+                )
+            }
+            if vaultLocked {
+                return LiveAmbientRecapInput(
+                    isEnabled: isEnabled,
+                    isVaultLocked: true,
+                    hasActiveLockedEpisode: activeEpisode != nil,
+                    activeDocument: nil
+                )
+            }
+            let doc = activeEpisode.flatMap { buildSnapshotLocked($0) }
+            return LiveAmbientRecapInput(
+                isEnabled: isEnabled,
+                isVaultLocked: false,
+                hasActiveLockedEpisode: false,
+                activeDocument: doc
+            )
+        }
+        if DispatchQueue.getSpecific(key: Self.workQueueKey) != nil {
+            return read()
+        }
+        return workQueue.sync(execute: read)
+    }
+
     /// workQueue: the in-memory episode document (stitcher + user edits), episode-relative times.
     private func buildSnapshotLocked(_ ep: EpisodeState) -> MeetingTranscriptDocument? {
         guard let sid = ep.sessionId else { return nil }

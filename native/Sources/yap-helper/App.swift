@@ -108,6 +108,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     private let hud = HUD()
     private let meetingHUD = MeetingHUD()
     private let speakImageController = SpeakImageController()
+    private let quickRecapController = QuickRecapController()
     private let editObserver = EditObserver()
     private let updater = Updater()
     private var learnedStore = LearnedStore.load()
@@ -246,14 +247,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         let readClipboardSpec = parseReadClipboardHotkey(
             config.readClipboardHotkey, against: specs, meetingSpec: meetingSpec)
         let speakImageSpec = parseOptionalHotkey(config.speakImageHotkey, name: "speakImageHotkey")
+        let recapSpec = parseOptionalHotkey(config.recapHotkey, name: "recapHotkey")
         hotkey = makeHotkeyMonitor(
             specs: specs, meetingSpec: meetingSpec, readClipboardSpec: readClipboardSpec,
             meetingBookmarkSpec: parseOptionalHotkey(config.meetingBookmarkHotkey, name: "meetingBookmarkHotkey"),
             meetingNoteSpec: parseOptionalHotkey(config.meetingNoteHotkey, name: "meetingNoteHotkey"),
-            speakImageSpec: speakImageSpec)
+            speakImageSpec: speakImageSpec,
+            recapSpec: recapSpec)
         if let display = speakImageSpec?.displayName {
             speakImageController.updateShortcutDisplay(display)
         }
+        configureQuickRecap()
 
         let model = ModelID(rawValue: config.model) ?? .v2
         if model.rawValue != config.model {
@@ -431,6 +435,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         }
         speaker.onStateChange = { [weak self] speaking in
             guard let self else { return }
+            self.quickRecapController.refreshSpeakingState(speaking)
             self.syncTTSSpan()
             self.lylaAssistant?.playbackChanged()
             self.syncAmbientDictationFlag()
@@ -1245,12 +1250,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     private func makeHotkeyMonitor(
         specs: [HotkeySpec], meetingSpec: HotkeySpec? = nil, readClipboardSpec: HotkeySpec? = nil,
         meetingBookmarkSpec: HotkeySpec? = nil, meetingNoteSpec: HotkeySpec? = nil,
-        speakImageSpec: HotkeySpec? = nil
+        speakImageSpec: HotkeySpec? = nil, recapSpec: HotkeySpec? = nil
     ) -> HotkeyMonitor {
         let monitor = HotkeyMonitor(
             specs: specs, meetingSpec: meetingSpec, readClipboardSpec: readClipboardSpec,
             meetingBookmarkSpec: meetingBookmarkSpec, meetingNoteSpec: meetingNoteSpec,
-            speakImageSpec: speakImageSpec)
+            speakImageSpec: speakImageSpec, recapSpec: recapSpec)
         // Read inside the event tap (main run loop): a plain Bool, so it costs nothing.
         monitor.isMeetingActive = { [weak self] in self?.meetingController.isRecording ?? false }
         monitor.onMeetingBookmark = { [weak self] in
@@ -1261,6 +1266,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         }
         monitor.onSpeakImageToggle = { [weak self] in
             DispatchQueue.main.async { self?.toggleSpeakImageFromHotkey() }
+        }
+        monitor.onRecapToggle = { [weak self] in
+            DispatchQueue.main.async { self?.toggleQuickRecapFromHotkey() }
         }
         // These fire inside the event tap, which macOS disables if it is slow to return,
         // so the real work is deferred. Escape has to answer synchronously to be swallowed.
@@ -1372,6 +1380,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             || previous.meetingBookmarkHotkey != normalized.meetingBookmarkHotkey
             || previous.meetingNoteHotkey != normalized.meetingNoteHotkey
             || previous.speakImageHotkey != normalized.speakImageHotkey
+            || previous.recapHotkey != normalized.recapHotkey
         {
             let specs = parseHotkeys(normalized.hotkeys)
             setHotkeyState(specs)
@@ -1379,13 +1388,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             let readClipboardSpec = parseReadClipboardHotkey(
                 normalized.readClipboardHotkey, against: specs, meetingSpec: meetingSpec)
             let speakImageSpec = parseOptionalHotkey(normalized.speakImageHotkey, name: "speakImageHotkey")
+            let recapSpec = parseOptionalHotkey(normalized.recapHotkey, name: "recapHotkey")
             let wasRunning = hotkey.isRunning
             hotkey.stop()
             hotkey = makeHotkeyMonitor(
                 specs: specs, meetingSpec: meetingSpec, readClipboardSpec: readClipboardSpec,
                 meetingBookmarkSpec: parseOptionalHotkey(normalized.meetingBookmarkHotkey, name: "meetingBookmarkHotkey"),
                 meetingNoteSpec: parseOptionalHotkey(normalized.meetingNoteHotkey, name: "meetingNoteHotkey"),
-                speakImageSpec: speakImageSpec)
+                speakImageSpec: speakImageSpec,
+                recapSpec: recapSpec)
             if let display = speakImageSpec?.displayName {
                 speakImageController.updateShortcutDisplay(display)
             }
@@ -1394,7 +1405,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                 state.hotkeyActive = state.accessibility && hotkey.start()
             }
             Log.info(
-                "hotkeys changed to \(state.hotkeys.joined(separator: ", ")) (meeting: \(meetingSpec?.description ?? "none"), readClipboard: \(readClipboardSpec?.description ?? "none"))"
+                "hotkeys changed to \(state.hotkeys.joined(separator: ", ")) (meeting: \(meetingSpec?.description ?? "none"), readClipboard: \(readClipboardSpec?.description ?? "none"), recap: \(recapSpec?.description ?? "none"))"
             )
         }
 
@@ -1952,9 +1963,75 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         speakImageController.trigger()
     }
 
+    private func configureQuickRecap() {
+        quickRecapController.collectSnapshot = { [weak self] window in
+            guard let self else {
+                return QuickRecapCollector.collect(window: window, meetingsRoot: MeetingStore.rootDirectory)
+            }
+            let liveMeeting = await MainActor.run { self.meetingController.liveRecapInput() }
+            let vaultEnabled = await MainActor.run { self.config.ambientEncryptWithSecureEnclave }
+            let ambientCtrl = self.ambientController
+            return await Task.detached(priority: .userInitiated) {
+                let liveAmbient = ambientCtrl.liveRecapInput()
+                return QuickRecapCollector.collect(
+                    window: window,
+                    now: Date(),
+                    activeMeeting: liveMeeting,
+                    liveAmbient: liveAmbient,
+                    meetingsRoot: MeetingStore.rootDirectory,
+                    ambientVaultEnabled: vaultEnabled
+                )
+            }.value
+        }
+        quickRecapController.onSpeak = { [weak self] text in
+            guard let self else { return }
+            self.speaker.speak(text, mode: .verbatim, voice: SpeakOptions.fromConfig(self.config))
+        }
+        quickRecapController.onStopSpeaking = { [weak self] in
+            self?.speaker.stop()
+        }
+        quickRecapController.isSpeaking = { [weak self] in
+            self?.speaker.isSpeaking ?? false
+        }
+        quickRecapController.onOpenInYap = { [weak self] target in
+            guard let self else { return }
+            switch target {
+            case .lockedAmbient:
+                self.windowController?.show(tab: .ambient)
+            case .activeMeeting:
+                self.store?.viewingLiveMeeting = true
+                self.windowController?.show(tab: .home)
+            case .meeting(let id, let seconds):
+                if let seconds {
+                    self.store?.prepareMeetingJump(id: id, at: seconds)
+                }
+                self.store?.openMeetingDetail(id: id)
+                self.windowController?.show(tab: .home)
+            case .ambient(let id, let seconds):
+                if let id {
+                    self.store?.openAmbientMoment(id: id, at: seconds, focused: true)
+                }
+                self.windowController?.show(tab: .ambient)
+            }
+        }
+    }
+
+    private func toggleQuickRecapFromHotkey() {
+        guard !config.paused else { return }
+        if case .recording = phase { return }
+        let defaultWindow = QuickRecapWindow(clampedMinutes: config.recapWindowMinutes)
+        quickRecapController.toggle(defaultWindow: defaultWindow)
+    }
+
     /// Called synchronously inside the HID event tap so Escape can be swallowed without blocking
     /// the tap on AVAudioEngine teardown or preparation.
     private func escapePressed() -> Bool {
+        if quickRecapController.isVisible {
+            DispatchQueue.main.async { [weak self] in
+                self?.quickRecapController.hide()
+            }
+            return true
+        }
         if speakImageController.isActive {
             DispatchQueue.main.async { [weak self] in
                 _ = self?.speakImageController.dismissIfActive()

@@ -1,0 +1,640 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 56;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		6F935DAFFC2D846A2ECE81E1 /* YapApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8844AE2460F22C7EBAA34B70 /* YapApp.swift */; };
+		14A420AA2E5396F89D1A1043 /* YapSpeechService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5B290776BB67AA97F5E7B6EA /* YapSpeechService.swift */; };
+		192ECECCB13E1BE4C68C6227 /* YapDictationBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1A58ED16AAF38FF9CD8E09DC /* YapDictationBridge.swift */; };
+		384C0BBAACA845A7E9CE0440 /* YapRootView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4ACDAE81C2D41C9AC3E71816 /* YapRootView.swift */; };
+		AB984602D4A90DA12D48CD0E /* DictateTabView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8002CFD2DB59202856A5626E /* DictateTabView.swift */; };
+		44C340D28F0D2AD739A4EBAC /* AmbientTabView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 918C007882A2A0AF4B3720C1 /* AmbientTabView.swift */; };
+		BE9691A724AF88D18A2EBC23 /* KeyboardTabView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 15B407CED48E7338643B8C1C /* KeyboardTabView.swift */; };
+		0A76513161BF191886A5E2B9 /* SettingsTabView.swift in Sources */ = {isa = PBXBuildFile; fileRef = E1EA75000C4D03D2F52BC44A /* SettingsTabView.swift */; };
+		5CF0940CEF7A149E7C6E3985 /* YapTheme.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7983520F16C604C1A98BFB93 /* YapTheme.swift */; };
+		04383B76C82DAD7C0C86BC27 /* YapTheme.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7983520F16C604C1A98BFB93 /* YapTheme.swift */; };
+		110B2FC0123842C7A307D80C /* YapKeyboardView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 10E9930529EA171AFBB748B6 /* YapKeyboardView.swift */; };
+		3FB179A599A03AAC51F6846A /* YapKeyboardView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 10E9930529EA171AFBB748B6 /* YapKeyboardView.swift */; };
+		54D6705E7D5ACEA76FA023A9 /* KeyboardViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1DE6F9AD3E7183D0165D1D53 /* KeyboardViewController.swift */; };
+		30390BE27C2DC100F484A951 /* YapCoreTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8D1E892A61528300E79DB46C /* YapCoreTests.swift */; };
+		7112A00CFEAA01EA7140DA25 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 8BB92A1617049B1429ED52F4 /* Assets.xcassets */; };
+		86F2B0DE78F579BEB34ABF36 /* YapCore in Frameworks */ = {isa = PBXBuildFile; productRef = 70FE0AA812CF05A2FA756D96 /* YapCore */; };
+		236A7CCE6D4FEBF74A474AA7 /* FluidAudio in Frameworks */ = {isa = PBXBuildFile; productRef = 8F23D00137E3F364E4BEBC4C /* FluidAudio */; };
+		705A3996EB2EF3FFF7CDA3A7 /* YapCore in Frameworks */ = {isa = PBXBuildFile; productRef = ADD796D0F0394A7862ADC3EF /* YapCore */; };
+		B0F65A758E6B533DBACC9409 /* YapCore in Frameworks */ = {isa = PBXBuildFile; productRef = 68C0586865BCE7590A071224 /* YapCore */; };
+		392F90CB464D84A3E4E31257 /* YapKeyboard.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = 1778EEBD4BB26D36A03803B1 /* YapKeyboard.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
+/* End PBXBuildFile section */
+
+/* Begin PBXContainerItemProxy section */
+		4CFC7F6D529C33FADFE39E3B /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = F626B0723B7420F446E9E130 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = CABAFA5C4B08C89E886F90F6;
+			remoteInfo = YapKeyboard;
+		};
+		6FCDAF38C7224873757B1F71 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = F626B0723B7420F446E9E130 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = AEFD8B6EF12386DC42A3A4E5;
+			remoteInfo = Yap;
+		};
+/* End PBXContainerItemProxy section */
+
+/* Begin PBXCopyFilesBuildPhase section */
+		354DE1AFDDAA7FBB961D5290 /* Embed Foundation Extensions */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = "";
+			dstSubfolderSpec = 13;
+			files = (
+				392F90CB464D84A3E4E31257 /* YapKeyboard.appex in Embed Foundation Extensions */,
+			);
+			name = "Embed Foundation Extensions";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXCopyFilesBuildPhase section */
+
+/* Begin PBXFileReference section */
+		8844AE2460F22C7EBAA34B70 /* YapApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapApp.swift"; path = "Yap/YapApp.swift"; sourceTree = "<group>"; };
+		5B290776BB67AA97F5E7B6EA /* YapSpeechService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapSpeechService.swift"; path = "Yap/Services/YapSpeechService.swift"; sourceTree = "<group>"; };
+		1A58ED16AAF38FF9CD8E09DC /* YapDictationBridge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapDictationBridge.swift"; path = "Yap/Services/YapDictationBridge.swift"; sourceTree = "<group>"; };
+		4ACDAE81C2D41C9AC3E71816 /* YapRootView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapRootView.swift"; path = "Yap/Views/YapRootView.swift"; sourceTree = "<group>"; };
+		8002CFD2DB59202856A5626E /* DictateTabView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "DictateTabView.swift"; path = "Yap/Views/DictateTabView.swift"; sourceTree = "<group>"; };
+		918C007882A2A0AF4B3720C1 /* AmbientTabView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "AmbientTabView.swift"; path = "Yap/Views/AmbientTabView.swift"; sourceTree = "<group>"; };
+		15B407CED48E7338643B8C1C /* KeyboardTabView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "KeyboardTabView.swift"; path = "Yap/Views/KeyboardTabView.swift"; sourceTree = "<group>"; };
+		E1EA75000C4D03D2F52BC44A /* SettingsTabView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "SettingsTabView.swift"; path = "Yap/Views/SettingsTabView.swift"; sourceTree = "<group>"; };
+		7983520F16C604C1A98BFB93 /* YapTheme.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapTheme.swift"; path = "Shared/YapTheme.swift"; sourceTree = "<group>"; };
+		10E9930529EA171AFBB748B6 /* YapKeyboardView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapKeyboardView.swift"; path = "Shared/YapKeyboardView.swift"; sourceTree = "<group>"; };
+		1DE6F9AD3E7183D0165D1D53 /* KeyboardViewController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "KeyboardViewController.swift"; path = "YapKeyboard/KeyboardViewController.swift"; sourceTree = "<group>"; };
+		8D1E892A61528300E79DB46C /* YapCoreTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapCoreTests.swift"; path = "YapCore/Tests/YapCoreTests/YapCoreTests.swift"; sourceTree = "<group>"; };
+		8BB92A1617049B1429ED52F4 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; name = "Assets.xcassets"; path = "Yap/Assets.xcassets"; sourceTree = "<group>"; };
+		819E54D4845F6E965029ED54 /* Yap_Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; name = "Yap_Info.plist"; path = "Yap/Info.plist"; sourceTree = "<group>"; };
+		5ABAECB9540CE34FFFAA75E3 /* Yap.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; name = "Yap.entitlements"; path = "Yap/Yap.entitlements"; sourceTree = "<group>"; };
+		EED6F7912712C31E16DC03B2 /* YapKeyboard_Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; name = "YapKeyboard_Info.plist"; path = "YapKeyboard/Info.plist"; sourceTree = "<group>"; };
+		B0A335B1E95BEC37D416E42B /* YapKeyboard.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; name = "YapKeyboard.entitlements"; path = "YapKeyboard/YapKeyboard.entitlements"; sourceTree = "<group>"; };
+		9D8F6BCAD6B0A8FD2C9A5271 /* Yap.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Yap.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		1778EEBD4BB26D36A03803B1 /* YapKeyboard.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = YapKeyboard.appex; sourceTree = BUILT_PRODUCTS_DIR; };
+		52809249494931068925CA93 /* YapCoreTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = YapCoreTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+/* End PBXFileReference section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		F001BC2AF9EB5498B3360756 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				86F2B0DE78F579BEB34ABF36 /* YapCore in Frameworks */,
+				236A7CCE6D4FEBF74A474AA7 /* FluidAudio in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		3355F9DDF4C213E17EBE00C3 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				705A3996EB2EF3FFF7CDA3A7 /* YapCore in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		D6B208DB47DA230159E08E40 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				B0F65A758E6B533DBACC9409 /* YapCore in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		ADCF10F76EBF2A74473E9DC4 = {
+			isa = PBXGroup;
+			children = (
+				BEC314D91EC525D23A7C8EC4 /* Yap */,
+				44C7E229889FE9D1BB841A79 /* Shared */,
+				37CFF69561F33881AB9C287A /* YapKeyboard */,
+				89D714559EF5E89DEEDEE9C2 /* YapCoreTests */,
+				00C45FD35CB0F9C5F764F070 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		BEC314D91EC525D23A7C8EC4 /* Yap */ = {
+			isa = PBXGroup;
+			children = (
+				8844AE2460F22C7EBAA34B70 /* YapApp.swift */,
+				5B290776BB67AA97F5E7B6EA /* YapSpeechService.swift */,
+				1A58ED16AAF38FF9CD8E09DC /* YapDictationBridge.swift */,
+				4ACDAE81C2D41C9AC3E71816 /* YapRootView.swift */,
+				8002CFD2DB59202856A5626E /* DictateTabView.swift */,
+				918C007882A2A0AF4B3720C1 /* AmbientTabView.swift */,
+				15B407CED48E7338643B8C1C /* KeyboardTabView.swift */,
+				E1EA75000C4D03D2F52BC44A /* SettingsTabView.swift */,
+				8BB92A1617049B1429ED52F4 /* Assets.xcassets */,
+				819E54D4845F6E965029ED54 /* Yap_Info.plist */,
+				5ABAECB9540CE34FFFAA75E3 /* Yap.entitlements */,
+			);
+			name = Yap;
+			sourceTree = "<group>";
+		};
+		44C7E229889FE9D1BB841A79 /* Shared */ = {
+			isa = PBXGroup;
+			children = (
+				7983520F16C604C1A98BFB93 /* YapTheme.swift */,
+				10E9930529EA171AFBB748B6 /* YapKeyboardView.swift */,
+			);
+			name = Shared;
+			sourceTree = "<group>";
+		};
+		37CFF69561F33881AB9C287A /* YapKeyboard */ = {
+			isa = PBXGroup;
+			children = (
+				1DE6F9AD3E7183D0165D1D53 /* KeyboardViewController.swift */,
+				EED6F7912712C31E16DC03B2 /* YapKeyboard_Info.plist */,
+				B0A335B1E95BEC37D416E42B /* YapKeyboard.entitlements */,
+			);
+			name = YapKeyboard;
+			sourceTree = "<group>";
+		};
+		89D714559EF5E89DEEDEE9C2 /* YapCoreTests */ = {
+			isa = PBXGroup;
+			children = (
+				8D1E892A61528300E79DB46C /* YapCoreTests.swift */,
+			);
+			name = YapCoreTests;
+			sourceTree = "<group>";
+		};
+		00C45FD35CB0F9C5F764F070 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				9D8F6BCAD6B0A8FD2C9A5271 /* Yap.app */,
+				1778EEBD4BB26D36A03803B1 /* YapKeyboard.appex */,
+				52809249494931068925CA93 /* YapCoreTests.xctest */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		AEFD8B6EF12386DC42A3A4E5 /* Yap */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 23746EFE221170E24101FE05 /* Build configuration list for PBXNativeTarget "Yap" */;
+			buildPhases = (
+				8682261519D15BD64A9E5D31 /* Sources */,
+				F001BC2AF9EB5498B3360756 /* Frameworks */,
+				E28FAD8F60ECDED9B4AD087A /* Resources */,
+				354DE1AFDDAA7FBB961D5290 /* Embed Foundation Extensions */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				F7FC3CBC5111816272F54CF3 /* PBXTargetDependency */,
+			);
+			name = Yap;
+			packageProductDependencies = (
+				70FE0AA812CF05A2FA756D96 /* YapCore */,
+				8F23D00137E3F364E4BEBC4C /* FluidAudio */,
+			);
+			productName = Yap;
+			productReference = 9D8F6BCAD6B0A8FD2C9A5271 /* Yap.app */;
+			productType = "com.apple.product-type.application";
+		};
+		CABAFA5C4B08C89E886F90F6 /* YapKeyboard */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 545CC144E330E79184701390 /* Build configuration list for PBXNativeTarget "YapKeyboard" */;
+			buildPhases = (
+				1354BA372DBE8B8AD46CFAE6 /* Sources */,
+				3355F9DDF4C213E17EBE00C3 /* Frameworks */,
+				B97E5F390B4166A2F7342444 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = YapKeyboard;
+			packageProductDependencies = (
+				ADD796D0F0394A7862ADC3EF /* YapCore */,
+			);
+			productName = YapKeyboard;
+			productReference = 1778EEBD4BB26D36A03803B1 /* YapKeyboard.appex */;
+			productType = "com.apple.product-type.app-extension";
+		};
+		F0131422AB164531F4830CB8 /* YapCoreTests */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 48751F087EE6031B0313610C /* Build configuration list for PBXNativeTarget "YapCoreTests" */;
+			buildPhases = (
+				29BEEA3D856852A8CC3247ED /* Sources */,
+				D6B208DB47DA230159E08E40 /* Frameworks */,
+				96B4702EF39C73C4DCF44E6C /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				BDDB9F9BD33825941736C19A /* PBXTargetDependency */,
+			);
+			name = YapCoreTests;
+			packageProductDependencies = (
+				68C0586865BCE7590A071224 /* YapCore */,
+			);
+			productName = YapCoreTests;
+			productReference = 52809249494931068925CA93 /* YapCoreTests.xctest */;
+			productType = "com.apple.product-type.bundle.unit-test";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		F626B0723B7420F446E9E130 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = 1;
+				LastSwiftUpdateCheck = 1600;
+				LastUpgradeCheck = 1600;
+				TargetAttributes = {
+					AEFD8B6EF12386DC42A3A4E5 = {
+						CreatedOnToolsVersion = 16.0;
+					};
+					CABAFA5C4B08C89E886F90F6 = {
+						CreatedOnToolsVersion = 16.0;
+					};
+					F0131422AB164531F4830CB8 = {
+						CreatedOnToolsVersion = 16.0;
+					};
+				};
+			};
+			buildConfigurationList = 3D29D9F3A882C4202964FB56 /* Build configuration list for PBXProject "Yap" */;
+			compatibilityVersion = "Xcode 14.0";
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				en,
+				Base,
+			);
+			mainGroup = ADCF10F76EBF2A74473E9DC4;
+			packageReferences = (
+				2185270D5F04079B87144F3C /* XCLocalSwiftPackageReference "YapCore" */,
+				703907AC3BAD440EF96453C9 /* XCRemoteSwiftPackageReference "FluidAudio" */,
+			);
+			productRefGroup = 00C45FD35CB0F9C5F764F070 /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				AEFD8B6EF12386DC42A3A4E5 /* Yap */,
+				CABAFA5C4B08C89E886F90F6 /* YapKeyboard */,
+				F0131422AB164531F4830CB8 /* YapCoreTests */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		E28FAD8F60ECDED9B4AD087A /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				7112A00CFEAA01EA7140DA25 /* Assets.xcassets in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		B97E5F390B4166A2F7342444 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		96B4702EF39C73C4DCF44E6C /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		8682261519D15BD64A9E5D31 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				6F935DAFFC2D846A2ECE81E1 /* YapApp.swift in Sources */,
+				14A420AA2E5396F89D1A1043 /* YapSpeechService.swift in Sources */,
+				192ECECCB13E1BE4C68C6227 /* YapDictationBridge.swift in Sources */,
+				384C0BBAACA845A7E9CE0440 /* YapRootView.swift in Sources */,
+				AB984602D4A90DA12D48CD0E /* DictateTabView.swift in Sources */,
+				44C340D28F0D2AD739A4EBAC /* AmbientTabView.swift in Sources */,
+				BE9691A724AF88D18A2EBC23 /* KeyboardTabView.swift in Sources */,
+				0A76513161BF191886A5E2B9 /* SettingsTabView.swift in Sources */,
+				5CF0940CEF7A149E7C6E3985 /* YapTheme.swift in Sources */,
+				110B2FC0123842C7A307D80C /* YapKeyboardView.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		1354BA372DBE8B8AD46CFAE6 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				04383B76C82DAD7C0C86BC27 /* YapTheme.swift in Sources */,
+				3FB179A599A03AAC51F6846A /* YapKeyboardView.swift in Sources */,
+				54D6705E7D5ACEA76FA023A9 /* KeyboardViewController.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		29BEEA3D856852A8CC3247ED /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				30390BE27C2DC100F484A951 /* YapCoreTests.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin PBXTargetDependency section */
+		F7FC3CBC5111816272F54CF3 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = CABAFA5C4B08C89E886F90F6 /* YapKeyboard */;
+			targetProxy = 4CFC7F6D529C33FADFE39E3B /* PBXContainerItemProxy */;
+		};
+		BDDB9F9BD33825941736C19A /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = AEFD8B6EF12386DC42A3A4E5 /* Yap */;
+			targetProxy = 6FCDAF38C7224873757B1F71 /* PBXContainerItemProxy */;
+		};
+/* End PBXTargetDependency section */
+
+/* Begin XCBuildConfiguration section */
+		855D4B0C75ECD556474FD8F5 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				ASSETCATALOG_COMPILER_GENERATE_SWIFT_ASSET_SYMBOL_EXTENSIONS = YES;
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CODE_SIGN_STYLE = Automatic;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_TESTABILITY = YES;
+				GCC_OPTIMIZATION_LEVEL = 0;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
+				ONLY_ACTIVE_ARCH = YES;
+				SDKROOT = iphoneos;
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SUPPORTS_MACCATALYST = NO;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "DEBUG $(inherited)";
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+		4E74312DBBD620AE1CB5D771 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				ASSETCATALOG_COMPILER_GENERATE_SWIFT_ASSET_SYMBOL_EXTENSIONS = YES;
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CODE_SIGN_STYLE = Automatic;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				ENABLE_NS_ASSERTIONS = NO;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				SDKROOT = iphoneos;
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SUPPORTS_MACCATALYST = NO;
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				VALIDATE_PRODUCT = YES;
+			};
+			name = Release;
+		};
+		967DE5DAE8F9C3546488D3FD /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
+				CODE_SIGN_ENTITLEMENTS = Yap/Yap.entitlements;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = Yap/Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				MARKETING_VERSION = 0.1.78;
+				PRODUCT_BUNDLE_IDENTIFIER = "com.yap-dictate.ios";
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+		70A5F3AAC43D0790B57ED51A /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
+				CODE_SIGN_ENTITLEMENTS = Yap/Yap.entitlements;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = Yap/Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				MARKETING_VERSION = 0.1.78;
+				PRODUCT_BUNDLE_IDENTIFIER = "com.yap-dictate.ios";
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
+		23BBC9381A2125D438F9CBBC /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CODE_SIGN_ENTITLEMENTS = YapKeyboard/YapKeyboard.entitlements;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = YapKeyboard/Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				MARKETING_VERSION = 0.1.78;
+				PRODUCT_BUNDLE_IDENTIFIER = "com.yap-dictate.ios.keyboard";
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SKIP_INSTALL = YES;
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+		9EFA30F4862F17D5FC362C0C /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CODE_SIGN_ENTITLEMENTS = YapKeyboard/YapKeyboard.entitlements;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = YapKeyboard/Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				MARKETING_VERSION = 0.1.78;
+				PRODUCT_BUNDLE_IDENTIFIER = "com.yap-dictate.ios.keyboard";
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SKIP_INSTALL = YES;
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
+		616BE68C55EDB13288068B2F /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				GENERATE_INFOPLIST_FILE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@loader_path/Frameworks",
+				);
+				MARKETING_VERSION = 0.1.78;
+				PRODUCT_BUNDLE_IDENTIFIER = "com.yap-dictate.ios.tests";
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+		E78E6D81968C56020FDC7FF2 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				GENERATE_INFOPLIST_FILE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@loader_path/Frameworks",
+				);
+				MARKETING_VERSION = 0.1.78;
+				PRODUCT_BUNDLE_IDENTIFIER = "com.yap-dictate.ios.tests";
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		3D29D9F3A882C4202964FB56 /* Build configuration list for PBXProject "Yap" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				855D4B0C75ECD556474FD8F5 /* Debug */,
+				4E74312DBBD620AE1CB5D771 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		23746EFE221170E24101FE05 /* Build configuration list for PBXNativeTarget "Yap" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				967DE5DAE8F9C3546488D3FD /* Debug */,
+				70A5F3AAC43D0790B57ED51A /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		545CC144E330E79184701390 /* Build configuration list for PBXNativeTarget "YapKeyboard" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				23BBC9381A2125D438F9CBBC /* Debug */,
+				9EFA30F4862F17D5FC362C0C /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		48751F087EE6031B0313610C /* Build configuration list for PBXNativeTarget "YapCoreTests" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				616BE68C55EDB13288068B2F /* Debug */,
+				E78E6D81968C56020FDC7FF2 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+/* End XCConfigurationList section */
+
+/* Begin XCLocalSwiftPackageReference section */
+		2185270D5F04079B87144F3C /* XCLocalSwiftPackageReference "YapCore" */ = {
+			isa = XCLocalSwiftPackageReference;
+			relativePath = YapCore;
+		};
+/* End XCLocalSwiftPackageReference section */
+
+/* Begin XCRemoteSwiftPackageReference section */
+		703907AC3BAD440EF96453C9 /* XCRemoteSwiftPackageReference "FluidAudio" */ = {
+			isa = XCRemoteSwiftPackageReference;
+			repositoryURL = "https://github.com/FluidInference/FluidAudio.git";
+			requirement = {
+				kind = upToNextMajorVersion;
+				minimumVersion = 0.18.7;
+			};
+		};
+/* End XCRemoteSwiftPackageReference section */
+
+/* Begin XCSwiftPackageProductDependency section */
+		70FE0AA812CF05A2FA756D96 /* YapCore */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 2185270D5F04079B87144F3C /* XCLocalSwiftPackageReference "YapCore" */;
+			productName = YapCore;
+		};
+		8F23D00137E3F364E4BEBC4C /* FluidAudio */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 703907AC3BAD440EF96453C9 /* XCRemoteSwiftPackageReference "FluidAudio" */;
+			productName = FluidAudio;
+		};
+		ADD796D0F0394A7862ADC3EF /* YapCore */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 2185270D5F04079B87144F3C /* XCLocalSwiftPackageReference "YapCore" */;
+			productName = YapCore;
+		};
+		68C0586865BCE7590A071224 /* YapCore */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 2185270D5F04079B87144F3C /* XCLocalSwiftPackageReference "YapCore" */;
+			productName = YapCore;
+		};
+/* End XCSwiftPackageProductDependency section */
+	};
+	rootObject = F626B0723B7420F446E9E130 /* Project object */;
+}

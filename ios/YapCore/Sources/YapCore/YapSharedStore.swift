@@ -1,0 +1,358 @@
+import Foundation
+import CoreFoundation
+
+/// Darwin notification names used for real-time cross-process IPC between
+/// the Yap host app and the YapKeyboard extension.
+public enum YapDarwinNotification: String, CaseIterable, Sendable {
+    case sessionUpdated = "com.yap-dictate.ios.darwin.sessionUpdated"
+    case commandPosted = "com.yap-dictate.ios.darwin.commandPosted"
+    case storeUpdated = "com.yap-dictate.ios.darwin.storeUpdated"
+
+    public var cfName: CFNotificationName {
+        CFNotificationName(rawValue as CFString)
+    }
+}
+
+/// Manages Darwin notifications safely across host app and keyboard extension.
+public final class YapDarwinNotifier: @unchecked Sendable {
+    public static let shared = YapDarwinNotifier()
+
+    private let lock = NSLock()
+    private var callbacks: [String: [UUID: @Sendable () -> Void]] = [:]
+    private var registeredNames: Set<String> = []
+
+    private init() {}
+
+    public func post(_ notification: YapDarwinNotification) {
+        let center = CFNotificationCenterGetDarwinNotifyCenter()
+        CFNotificationCenterPostNotification(center, notification.cfName, nil, nil, true)
+    }
+
+    @discardableResult
+    public func observe(
+        _ notification: YapDarwinNotification,
+        handler: @escaping @Sendable () -> Void
+    ) -> UUID {
+        let token = UUID()
+        let name = notification.rawValue
+
+        lock.lock()
+        var map = callbacks[name] ?? [:]
+        map[token] = handler
+        callbacks[name] = map
+        let needsRegistration = !registeredNames.contains(name)
+        if needsRegistration {
+            registeredNames.insert(name)
+        }
+        lock.unlock()
+
+        if needsRegistration {
+            let center = CFNotificationCenterGetDarwinNotifyCenter()
+            let observer = Unmanaged.passUnretained(self).toOpaque()
+            CFNotificationCenterAddObserver(
+                center,
+                observer,
+                { _, observer, name, _, _ in
+                    guard let observer, let cfName = name else { return }
+                    let notifier = Unmanaged<YapDarwinNotifier>.fromOpaque(observer).takeUnretainedValue()
+                    notifier.dispatch(name: cfName.rawValue as String)
+                },
+                notification.rawValue as CFString,
+                nil,
+                .deliverImmediately
+            )
+        }
+        return token
+    }
+
+    public func removeObserver(_ token: UUID, for notification: YapDarwinNotification) {
+        lock.lock()
+        callbacks[notification.rawValue]?.removeValue(forKey: token)
+        lock.unlock()
+    }
+
+    private func dispatch(name: String) {
+        lock.lock()
+        let handlers = Array((callbacks[name] ?? [:]).values)
+        lock.unlock()
+        for handler in handlers {
+            handler()
+        }
+    }
+}
+
+/// App Group (`group.com.yap-dictate.app`) shared storage with graceful fallback to
+/// standard `UserDefaults` and a local container directory when running unsigned on
+/// iOS Simulator or unit tests without provisioning entitlements.
+public final class YapSharedStore: @unchecked Sendable {
+    public static let defaultAppGroupID = "group.com.yap-dictate.app"
+
+    public static let shared = YapSharedStore()
+
+    private enum Key: String {
+        case history = "yap.shared.history.v1"
+        case turns = "yap.shared.turns.v1"
+        case meetings = "yap.shared.meetings.v1"
+        case settings = "yap.shared.settings.v1"
+        case keyboardSession = "yap.shared.keyboardSession.v1"
+        case pendingCommand = "yap.shared.pendingCommand.v1"
+    }
+
+    public let appGroupID: String
+    public let isUsingAppGroupContainer: Bool
+    public let containerURL: URL
+
+    private let defaults: UserDefaults
+    private let fileManager: FileManager
+    private let encoder: JSONEncoder
+    private let decoder: JSONDecoder
+    private let lock = NSLock()
+    private let notifier: YapDarwinNotifier?
+
+    public init(
+        appGroupID: String = YapSharedStore.defaultAppGroupID,
+        customContainerURL: URL? = nil,
+        customDefaults: UserDefaults? = nil,
+        enableDarwinNotifications: Bool = true
+    ) {
+        self.appGroupID = appGroupID
+        self.fileManager = FileManager.default
+        self.notifier = enableDarwinNotifications ? .shared : nil
+
+        let enc = JSONEncoder()
+        enc.dateEncodingStrategy = .iso8601
+        enc.outputFormatting = [.prettyPrinted, .sortedKeys]
+        self.encoder = enc
+
+        let dec = JSONDecoder()
+        dec.dateDecodingStrategy = .iso8601
+        self.decoder = dec
+
+        if let customContainerURL {
+            self.containerURL = customContainerURL
+            self.isUsingAppGroupContainer = false
+        } else if let groupURL = FileManager.default.containerURL(
+            forSecurityApplicationGroupIdentifier: appGroupID
+        ) {
+            self.containerURL = groupURL.appendingPathComponent("YapShared", isDirectory: true)
+            self.isUsingAppGroupContainer = true
+        } else {
+            let appSupport = FileManager.default.urls(
+                for: .applicationSupportDirectory,
+                in: .userDomainMask
+            ).first ?? FileManager.default.temporaryDirectory
+            self.containerURL = appSupport.appendingPathComponent("YapSharedFallback", isDirectory: true)
+            self.isUsingAppGroupContainer = false
+        }
+
+        if let customDefaults {
+            self.defaults = customDefaults
+        } else if self.isUsingAppGroupContainer, let suiteDefaults = UserDefaults(suiteName: appGroupID) {
+            self.defaults = suiteDefaults
+        } else {
+            self.defaults = .standard
+        }
+
+        try? fileManager.createDirectory(at: containerURL, withIntermediateDirectories: true)
+    }
+
+    // MARK: - Dictation History
+
+    public func loadHistory() -> [YapDictationItem] {
+        load([YapDictationItem].self, for: .history) ?? []
+    }
+
+    public func saveHistory(_ items: [YapDictationItem]) {
+        save(Array(items.prefix(200)), for: .history)
+        notifier?.post(.storeUpdated)
+    }
+
+    public func appendDictation(_ item: YapDictationItem) {
+        var items = loadHistory()
+        items.insert(item, at: 0)
+        saveHistory(items)
+    }
+
+    public func deleteDictation(id: UUID) {
+        var items = loadHistory()
+        items.removeAll { $0.id == id }
+        saveHistory(items)
+    }
+
+    // MARK: - Ambient & Meeting Turns
+
+    public func loadTurns() -> [YapTranscriptTurn] {
+        load([YapTranscriptTurn].self, for: .turns) ?? []
+    }
+
+    public func saveTurns(_ turns: [YapTranscriptTurn]) {
+        let sorted = turns.sorted { $0.timestamp < $1.timestamp }
+        save(Array(sorted.suffix(500)), for: .turns)
+        notifier?.post(.storeUpdated)
+    }
+
+    public func appendTurn(_ turn: YapTranscriptTurn) {
+        var turns = loadTurns()
+        turns.append(turn)
+        saveTurns(turns)
+    }
+
+    public func clearTurns() {
+        saveTurns([])
+    }
+
+    // MARK: - Meetings
+
+    public func loadMeetings() -> [YapMeetingSession] {
+        load([YapMeetingSession].self, for: .meetings) ?? []
+    }
+
+    public func saveMeetings(_ meetings: [YapMeetingSession]) {
+        save(meetings, for: .meetings)
+        notifier?.post(.storeUpdated)
+    }
+
+    // MARK: - Settings
+
+    public func loadSettings() -> YapSettings {
+        load(YapSettings.self, for: .settings) ?? YapSettings()
+    }
+
+    public func saveSettings(_ settings: YapSettings) {
+        save(settings, for: .settings)
+        notifier?.post(.storeUpdated)
+    }
+
+    // MARK: - Keyboard IPC Bridge
+
+    public func loadKeyboardSession() -> YapKeyboardSessionState {
+        load(YapKeyboardSessionState.self, for: .keyboardSession) ?? YapKeyboardSessionState()
+    }
+
+    public func saveKeyboardSession(_ state: YapKeyboardSessionState) {
+        var stamped = state
+        stamped.updatedAt = Date()
+        save(stamped, for: .keyboardSession)
+        notifier?.post(.sessionUpdated)
+    }
+
+    public func postKeyboardCommand(_ command: YapKeyboardCommand) {
+        save(command, for: .pendingCommand)
+        notifier?.post(.commandPosted)
+    }
+
+    public func loadPendingKeyboardCommand() -> YapKeyboardCommand? {
+        load(YapKeyboardCommand.self, for: .pendingCommand)
+    }
+
+    public func consumePendingKeyboardCommand() -> YapKeyboardCommand? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let cmd = loadUnlocked(YapKeyboardCommand.self, for: .pendingCommand) else {
+            return nil
+        }
+        removeUnlocked(for: .pendingCommand)
+        return cmd
+    }
+
+    // MARK: - Sample Conversation Seeder (Simulator / Demo Helper)
+
+    public static func makeSampleConversation(now: Date = Date()) -> [YapTranscriptTurn] {
+        let sessionId = UUID()
+        return [
+            YapTranscriptTurn(
+                speaker: "Maya",
+                text: "Let's lock the iOS TestFlight scope for Friday so we ship a rock-solid local keyboard first.",
+                timestamp: now.addingTimeInterval(-13 * 60),
+                source: .meeting,
+                sessionId: sessionId,
+                soundTags: [.decision],
+                moodTag: .focused
+            ),
+            YapTranscriptTurn(
+                speaker: "Alex",
+                text: "Parakeet via FluidAudio is running completely offline in the host app while the keyboard stays under 25 MB.",
+                timestamp: now.addingTimeInterval(-11.5 * 60),
+                source: .meeting,
+                sessionId: sessionId,
+                soundTags: [.focus],
+                moodTag: .upbeat
+            ),
+            YapTranscriptTurn(
+                speaker: "You",
+                text: "Awesome — we should verify the 5, 10, and 15 minute Quick Catch-Up strip right inside the keyboard tray.",
+                timestamp: now.addingTimeInterval(-8.5 * 60),
+                source: .meeting,
+                sessionId: sessionId,
+                soundTags: [.actionItem],
+                moodTag: .focused
+            ),
+            YapTranscriptTurn(
+                speaker: "Maya",
+                text: "Did we double-check that Privacy Lock hides Catch-Up summaries on both Home and Keyboard?",
+                timestamp: now.addingTimeInterval(-6.5 * 60),
+                source: .meeting,
+                sessionId: sessionId,
+                soundTags: [.question],
+                moodTag: .calm
+            ),
+            YapTranscriptTurn(
+                speaker: "Alex",
+                text: "Yes, Privacy Lock zeroes out the summary payload before anything reaches the UI.",
+                timestamp: now.addingTimeInterval(-3.5 * 60),
+                source: .ambient,
+                sessionId: sessionId,
+                soundTags: [.decision],
+                moodTag: .upbeat
+            ),
+            YapTranscriptTurn(
+                speaker: "You",
+                text: "Next step: I will run a full Simulator pass on iPhone 18 Pro and share screenshots with the team.",
+                timestamp: now.addingTimeInterval(-1.2 * 60),
+                source: .ambient,
+                sessionId: sessionId,
+                soundTags: [.actionItem],
+                moodTag: .focused
+            )
+        ]
+    }
+
+    // MARK: - Low-Level Persistence
+
+    private func fileURL(for key: Key) -> URL {
+        containerURL.appendingPathComponent("\(key.rawValue).json")
+    }
+
+    private func save<T: Encodable>(_ value: T, for key: Key) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let data = try? encoder.encode(value) else { return }
+        try? fileManager.createDirectory(at: containerURL, withIntermediateDirectories: true)
+        try? data.write(to: fileURL(for: key), options: .atomic)
+        defaults.set(data, forKey: key.rawValue)
+    }
+
+    private func load<T: Decodable>(_ type: T.Type, for key: Key) -> T? {
+        lock.lock()
+        defer { lock.unlock() }
+        return loadUnlocked(type, for: key)
+    }
+
+    private func loadUnlocked<T: Decodable>(_ type: T.Type, for key: Key) -> T? {
+        let url = fileURL(for: key)
+        if let data = try? Data(contentsOf: url),
+           let decoded = try? decoder.decode(type, from: data) {
+            return decoded
+        }
+        if let data = defaults.data(forKey: key.rawValue),
+           let decoded = try? decoder.decode(type, from: data) {
+            return decoded
+        }
+        return nil
+    }
+
+    private func removeUnlocked(for key: Key) {
+        try? fileManager.removeItem(at: fileURL(for: key))
+        defaults.removeObject(forKey: key.rawValue)
+    }
+}

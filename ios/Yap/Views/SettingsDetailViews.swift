@@ -16,10 +16,12 @@ struct ActionButtonSetupView: View {
                 step("2.circle", "Swipe to Shortcut, then tap Choose a Shortcut")
                 step("3.circle", "Pick Yap → Quick Dictate")
 
-                Button("Open Settings") {
+                Button {
                     if let url = URL(string: UIApplication.openSettingsURLString) {
                         UIApplication.shared.open(url)
                     }
+                } label: {
+                    Label("Open Settings", systemImage: "arrow.up.forward.app")
                 }
             } header: {
                 Text("Set Up")
@@ -31,9 +33,17 @@ struct ActionButtonSetupView: View {
                 YapRowLabel("Press the Action Button and talk", systemImage: "mic")
                 YapRowLabel("Yap stops after a short pause, or press again", systemImage: "pause.circle")
                 YapRowLabel("Cleaned-up text is copied to the clipboard", systemImage: "doc.on.clipboard")
+                YapRowLabel(
+                    model.pastesToMac
+                        ? "It's pasted into what you're typing in on your Mac"
+                        : "With a paired Mac, it's pasted there too",
+                    systemImage: "macbook.and.iphone"
+                )
                 YapRowLabel("It's saved to history and synced to your Mac", systemImage: "clock.arrow.circlepath")
             } header: {
                 Text("What It Does")
+            } footer: {
+                Text("Pasting on your Mac is controlled by Auto-Paste to Mac in Settings → Mac Sync.")
             }
 
             Section {
@@ -81,10 +91,12 @@ struct VocabularySettingsView: View {
                 TextField("Write", text: $replacement)
                     .autocorrectionDisabled()
                     .accessibilityIdentifier("vocab_replacement_field")
-                Button("Add") {
+                Button {
                     model.addVocabulary(spoken: spoken, replacement: replacement)
                     spoken = ""
                     replacement = ""
+                } label: {
+                    Label("Add", systemImage: "plus")
                 }
                 .disabled(!canAdd)
                 .accessibilityIdentifier("vocab_add_button")
@@ -143,11 +155,13 @@ struct SnippetsSettingsView: View {
                     .textInputAutocapitalization(.never)
                 TextField("Insert", text: $expansion, axis: .vertical)
                     .lineLimit(1...4)
-                Button("Add") {
+                Button {
                     model.addSnippet(label: label, trigger: trigger, expansion: expansion)
                     label = ""
                     trigger = ""
                     expansion = ""
+                } label: {
+                    Label("Add", systemImage: "plus")
                 }
                 .disabled(!canAdd)
             } header: {

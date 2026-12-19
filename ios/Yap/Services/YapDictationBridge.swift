@@ -20,6 +20,15 @@ enum YapQuickDictateState: Equatable {
     case failed(String)
 }
 
+/// Where an Action Button dictation ended up, shown under the copied text.
+enum YapQuickDelivery: Equatable {
+    /// Waiting (at most 1.2 s) to hear whether the paired Mac pasted it.
+    case sendingToMac
+    case done(YapPasteFeedback)
+
+    static let clipboardOnly = YapQuickDelivery.done(YapPasteFeedback(outcome: nil))
+}
+
 /// Central app state and the host side of the keyboard voice bridge
 /// (`yap://dictate`, Darwin notifications and the App Group heartbeat).
 @MainActor
@@ -58,6 +67,10 @@ final class YapAppModel: ObservableObject {
 
     // Action Button Quick Dictate
     @Published var quickDictate: YapQuickDictateState? = nil
+    @Published private(set) var quickDelivery: YapQuickDelivery = .clipboardOnly
+
+    // Marked Moments (Ambient & Meetings)
+    @Published private(set) var bookmarks: [YapMomentBookmark] = []
 
     // Keyboard Sandbox
     @Published var sandboxLastResult: String? = nil
@@ -67,6 +80,8 @@ final class YapAppModel: ObservableObject {
     let recapEngine = YapQuickRecapEngine()
     let speechService = YapSpeechService()
     let sync: YapSyncManager
+    let modelStorage: YapModelStorageManager
+    let liveActivity = YapLiveActivityManager()
 
     private struct DictationContext {
         var source: YapDictationSource
@@ -83,16 +98,22 @@ final class YapAppModel: ObservableObject {
     private var observerTokens: [(UUID, YapDarwinNotification)] = []
     private var lastSessionWrite = Date.distantPast
     private var speechObservation: AnyCancellable?
+    private var liveActivityObservation: AnyCancellable?
+    private var quickPasteTask: Task<Void, Never>?
+    private var ambientStartedAt: Date?
+    private var bridgeStartedAt: Date?
 
     init(store: YapSharedStore = .shared) {
         self.store = store
         self.sync = YapSyncManager(store: store)
+        self.modelStorage = YapModelStorageManager(speech: speechService, tasks: .shared)
         let loadedSettings = store.loadSettings()
         let loadedTurns = store.loadTurns()
         self.settings = loadedSettings
         self.history = store.loadHistory()
         self.turns = loadedTurns
         self.meetings = store.loadMeetings()
+        self.bookmarks = store.loadBookmarks()
         self.selectedCatchUpWindow = loadedSettings.defaultCatchUpWindow
         self.catchUpSummary = recapEngine.summarize(
             turns: loadedTurns,
@@ -129,6 +150,7 @@ final class YapAppModel: ObservableObject {
             self?.reloadFromStore()
         }
         setupDarwinObservers()
+        setupLiveActivity()
     }
 
     deinit {
@@ -148,6 +170,9 @@ final class YapAppModel: ObservableObject {
             }
         }
         sync.requestAutoSync(after: 0.4)
+        Task { @MainActor in
+            await self.modelStorage.refresh()
+        }
     }
 
     func reloadFromStore() {
@@ -157,10 +182,13 @@ final class YapAppModel: ObservableObject {
         }
         turns = store.loadTurns()
         history = store.loadHistory()
+        bookmarks = store.loadBookmarks()
         refreshCatchUp()
     }
 
-    // MARK: - Deep Links (`yap://dictate`, `yap://catchup`, `yap://keyboard`, `yap://quick-dictate`)
+    // MARK: - Deep Links
+    // `yap://dictate`, `yap://quick-dictate`, `yap://catchup`, `yap://keyboard`, and from the
+    // Live Activity: `yap://mark-moment`, `yap://stop-session`, `yap://live-session`.
 
     func handleIncomingURL(_ url: URL) {
         guard url.scheme?.lowercased() == "yap" else { return }
@@ -192,6 +220,14 @@ final class YapAppModel: ObservableObject {
             showCatchUp()
         case "keyboard":
             selectedTab = .keyboard
+        case YapLiveActivityAction.markMoment.rawValue:
+            selectedTab = .ambient
+            markMoment()
+        case YapLiveActivityAction.stopSession.rawValue:
+            stopLiveSession()
+        case "live-session":
+            // Tapping the Live Activity itself: show the session it belongs to.
+            selectedTab = (activeMeeting != nil || isAmbientListening) ? .ambient : .dictate
         default:
             break
         }
@@ -382,8 +418,10 @@ final class YapAppModel: ObservableObject {
 
         switch context.source {
         case .actionButton:
+            // The clipboard and history always get the text; the Mac is extra.
             UIPasteboard.general.string = formatted
             quickDictate = .copied(formatted)
+            deliverToMac(item)
         case .app where settings.autoCopyDictations:
             UIPasteboard.general.string = formatted
         default:
@@ -460,6 +498,8 @@ final class YapAppModel: ObservableObject {
             stopDictation()
             return
         }
+        quickPasteTask?.cancel()
+        quickDelivery = .clipboardOnly
         quickDictate = .listening
         YapHaptics.medium()
         startDictation(source: .actionButton)
@@ -474,7 +514,40 @@ final class YapAppModel: ObservableObject {
         if isDictating, context?.source == .actionButton {
             cancelDictation()
         }
+        quickPasteTask?.cancel()
         quickDictate = nil
+    }
+
+    /// Whether an Action Button dictation is also sent to the paired Mac.
+    var pastesToMac: Bool {
+        sync.isPaired && settings.autoPasteToMacEnabled
+    }
+
+    /// Asks the paired Mac to paste the dictation into its focused field, alongside the
+    /// clipboard copy that has already happened. Away from the Mac this ends quietly as
+    /// "Copied to Clipboard".
+    private func deliverToMac(_ item: YapDictationItem) {
+        quickPasteTask?.cancel()
+        guard pastesToMac else {
+            quickDelivery = .clipboardOnly
+            return
+        }
+        quickDelivery = .sendingToMac
+        quickPasteTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            let outcome = await self.sync.pasteToMac(
+                id: item.id,
+                text: item.formattedText,
+                rawText: item.rawText,
+                source: .actionButton
+            )
+            // A newer dictation, or closing the sheet, replaces this result.
+            guard !Task.isCancelled, self.quickDictate == .copied(item.formattedText) else { return }
+            self.quickDelivery = .done(YapPasteFeedback(outcome: outcome))
+            if outcome.didPaste {
+                YapHaptics.success()
+            }
+        }
     }
 
     // MARK: - Keyboard Sandbox
@@ -503,11 +576,15 @@ final class YapAppModel: ObservableObject {
     /// Opens the microphone engine and starts stamping the heartbeat the keyboard looks for.
     /// Has to begin while Yap is in the foreground; from then on it survives in the background.
     func startVoiceBridge() {
+        if bridgeWarmUntil == nil {
+            bridgeStartedAt = Date()
+        }
         bridgeWarmUntil = Date().addingTimeInterval(keepWarmInterval)
         Task { @MainActor in
             let started = await self.speechService.beginKeepingWarm()
             guard started else {
                 self.bridgeWarmUntil = nil
+                self.bridgeStartedAt = nil
                 self.store.clearBridgeStatus()
                 self.dictationStatusBanner = "Yap needs microphone access to dictate from the keyboard."
                 return
@@ -533,6 +610,7 @@ final class YapAppModel: ObservableObject {
         bridgeTimer?.invalidate()
         bridgeTimer = nil
         bridgeWarmUntil = nil
+        bridgeStartedAt = nil
         showsReturnToAppHint = false
         speechService.stopKeepingWarm()
         store.clearBridgeStatus()
@@ -575,14 +653,18 @@ final class YapAppModel: ObservableObject {
         saveSettings()
 
         if isAmbientListening {
+            ambientStartedAt = Date()
             speechService.configureAudioSessionForDictation()
             startSimulatorAmbientFeedIfNeeded()
         } else {
-            ambientDemoTask?.cancel()
-            ambientDemoTask = nil
+            let startedAt = ambientStartedAt
+            ambientStartedAt = nil
             if activeMeeting == nil {
+                ambientDemoTask?.cancel()
+                ambientDemoTask = nil
                 speechService.deactivateAudioSession()
             }
+            finalizeSession(named: "Ambient Session", startedAt: startedAt)
         }
     }
 
@@ -597,12 +679,12 @@ final class YapAppModel: ObservableObject {
             }
             activeMeeting = nil
             store.saveMeetings(meetings)
-            ambientDemoTask?.cancel()
-            ambientDemoTask = nil
             if !isAmbientListening {
+                ambientDemoTask?.cancel()
+                ambientDemoTask = nil
                 speechService.deactivateAudioSession()
             }
-            sync.requestAutoSync()
+            finalizeSession(named: "Meeting", startedAt: meeting.startedAt)
         } else {
             let formatter = DateFormatter()
             formatter.timeStyle = .short
@@ -654,9 +736,189 @@ final class YapAppModel: ObservableObject {
 
     func clearAmbientTurns() {
         store.clearTurns()
+        store.clearBookmarks()
         turns = []
+        bookmarks = []
         recapEngine.clearCache()
         refreshCatchUp()
+    }
+
+    // MARK: - Marked Moments
+
+    /// Bookmarks this moment in the running Ambient or Meeting session. Called from the
+    /// Ambient tab and from the Live Activity's Mark button.
+    @discardableResult
+    func markMoment() -> YapMomentBookmark? {
+        let now = Date()
+        let bookmark: YapMomentBookmark
+        if let meeting = activeMeeting {
+            bookmark = YapMomentBookmark(
+                timestamp: now,
+                source: .meeting,
+                sessionId: meeting.id,
+                offsetSeconds: now.timeIntervalSince(meeting.startedAt)
+            )
+        } else if isAmbientListening {
+            bookmark = YapMomentBookmark(
+                timestamp: now,
+                source: .ambient,
+                offsetSeconds: now.timeIntervalSince(ambientStartedAt ?? now)
+            )
+        } else {
+            return nil
+        }
+        store.appendBookmark(bookmark)
+        bookmarks = store.loadBookmarks()
+        YapHaptics.light()
+        return bookmark
+    }
+
+    var canMarkMoment: Bool {
+        activeMeeting != nil || isAmbientListening
+    }
+
+    // MARK: - Finishing a Session
+
+    /// A session this long is worth a continued background task when it ends, so the
+    /// summary and the sync to the Mac finish even if the phone is locked straight away.
+    private static let longSessionDuration: TimeInterval = 5 * 60
+    private static let longSessionTurnCount = 25
+
+    private func finalizeSession(named name: String, startedAt: Date?) {
+        let start = startedAt ?? Date()
+        let duration = Date().timeIntervalSince(start)
+        let turnCount = turns.filter { $0.timestamp >= start }.count
+        let isLong = duration >= Self.longSessionDuration || turnCount >= Self.longSessionTurnCount
+
+        guard isLong else {
+            refreshCatchUp()
+            sync.requestAutoSync()
+            return
+        }
+
+        Task { @MainActor [weak self] in
+            _ = await YapBackgroundTaskManager.shared.run(
+                .sessionFinalize,
+                title: "Finishing \(name)",
+                subtitle: "Summarizing on this iPhone"
+            ) { progress in
+                guard let self else { return false }
+                progress.report(0.15, message: "Saving \(turnCount) turns")
+                let window = self.selectedCatchUpWindow
+                let locked = self.settings.privacyLockEnabled
+                let summary = await self.recapEngine.summarizeAsync(
+                    turns: self.turns,
+                    window: window,
+                    privacyLockEnabled: locked
+                )
+                if Task.isCancelled { return false }
+                if self.selectedCatchUpWindow == window, self.settings.privacyLockEnabled == locked {
+                    self.catchUpSummary = summary
+                }
+                progress.report(0.7, message: "Syncing with your Mac")
+                if self.settings.autoSyncEnabled {
+                    await self.sync.syncNow(full: false)
+                }
+                progress.report(1, message: "Done")
+                return !Task.isCancelled
+            }
+        }
+    }
+
+    // MARK: - Live Activity (Dynamic Island & Lock Screen)
+
+    private func setupLiveActivity() {
+        liveActivity.endLeftovers()
+        YapLiveActivityActionCenter.shared.handler = { [weak self] action in
+            self?.handleLiveActivityAction(action)
+        }
+        // Anything that changes what the activity shows publishes through this object:
+        // a session starting or stopping, a new turn, Privacy Lock, the engine going away.
+        liveActivityObservation = objectWillChange
+            .throttle(for: .milliseconds(350), scheduler: RunLoop.main, latest: true)
+            .sink { [weak self] _ in
+                self?.refreshLiveActivity()
+            }
+    }
+
+    func handleLiveActivityAction(_ action: YapLiveActivityAction) {
+        switch action {
+        case .catchUp:
+            showCatchUp()
+        case .markMoment:
+            markMoment()
+        case .stopSession:
+            stopLiveSession()
+        }
+        refreshLiveActivity()
+    }
+
+    /// Stops the session the Live Activity is showing: the meeting if one is being recorded,
+    /// otherwise Ambient Listening, otherwise the keyboard voice bridge.
+    func stopLiveSession() {
+        if activeMeeting != nil {
+            toggleMeetingRecording()
+        } else if isAmbientListening {
+            toggleAmbientListening()
+        } else if bridgeWarmUntil != nil {
+            stopVoiceBridge()
+        }
+    }
+
+    private func currentLiveSession() -> (YapLiveSessionSnapshot, bookmarks: Int)? {
+        guard let mode = YapLiveActivityFormat.activeMode(
+            isMeetingActive: activeMeeting != nil,
+            isAmbientListening: isAmbientListening,
+            isVoiceBridgeOn: bridgeWarmUntil != nil
+        ) else { return nil }
+
+        let locked = settings.privacyLockEnabled
+        switch mode {
+        case .meeting, .ambient:
+            let start: Date
+            let sessionTurns: [YapTranscriptTurn]
+            if mode == .meeting, let meeting = activeMeeting {
+                start = meeting.startedAt
+                sessionTurns = turns.filter { $0.sessionId == meeting.id }
+            } else {
+                start = ambientStartedAt ?? Date()
+                sessionTurns = turns.filter { $0.timestamp >= start }
+            }
+            let latest = sessionTurns.last
+            let snapshot = YapLiveSessionSnapshot(
+                mode: mode,
+                startedAt: start,
+                isPaused: false,
+                isListening: true,
+                turnCount: sessionTurns.count,
+                latestSpeaker: latest?.speaker,
+                latestText: latest?.text,
+                privacyLockEnabled: locked
+            )
+            return (snapshot, bookmarks.filter { $0.timestamp >= start }.count)
+
+        case .voiceBridge:
+            let start = bridgeStartedAt ?? Date()
+            let dictations = history.filter { $0.source == .keyboard && $0.createdAt >= start }.count
+            // What was dictated is never shown here; only that the bridge is ready.
+            let snapshot = YapLiveSessionSnapshot(
+                mode: .voiceBridge,
+                startedAt: start,
+                isPaused: !speechService.isEngineHot,
+                isListening: isDictating && activeDictationSource == .keyboard,
+                turnCount: dictations,
+                privacyLockEnabled: locked
+            )
+            return (snapshot, 0)
+        }
+    }
+
+    func refreshLiveActivity() {
+        if let (snapshot, bookmarkCount) = currentLiveSession() {
+            liveActivity.show(snapshot, bookmarkCount: bookmarkCount)
+        } else {
+            liveActivity.show(nil)
+        }
     }
 
     private func startSimulatorAmbientFeedIfNeeded() {
@@ -719,6 +981,13 @@ final class YapAppModel: ObservableObject {
     func saveSettings() {
         store.saveSettings(settings)
         refreshCatchUp()
+    }
+
+    /// Switches model tier, and with it the speech engine dictation uses.
+    func selectModelTier(_ tier: YapModelTier) {
+        guard settings.modelTier != tier else { return }
+        settings.selectModelTier(tier)
+        saveSettings()
     }
 
     func setDefaultCatchUpWindow(_ window: YapCatchUpWindow) {
@@ -786,6 +1055,7 @@ final class YapAppModel: ObservableObject {
         observe(.storeUpdated) { model in
             model.turns = model.store.loadTurns()
             model.history = model.store.loadHistory()
+            model.bookmarks = model.store.loadBookmarks()
         }
     }
 

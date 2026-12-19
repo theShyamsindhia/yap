@@ -409,6 +409,10 @@ public struct YapSettings: Codable, Equatable, Sendable {
     public var autoCopyDictations: Bool
     /// How long Yap keeps the microphone bridge warm after it was last used.
     public var bridgeKeepWarmMinutes: Int
+    /// Paste an Action Button dictation into the focused field on the paired Mac.
+    public var autoPasteToMacEnabled: Bool
+    /// Which on-device model packs Yap keeps on this iPhone. Drives `speechEngine`.
+    public var modelTier: YapModelTier
     /// Includes tombstones. Use `activeVocabulary` for anything user-facing.
     public var vocabulary: [YapVocabularyEntry]
     /// Includes tombstones. Use `activeSnippets` for anything user-facing.
@@ -429,6 +433,8 @@ public struct YapSettings: Codable, Equatable, Sendable {
         autoListenOnKeyboardAppear: Bool = true,
         autoCopyDictations: Bool = false,
         bridgeKeepWarmMinutes: Int = 15,
+        autoPasteToMacEnabled: Bool = true,
+        modelTier: YapModelTier? = nil,
         vocabulary: [YapVocabularyEntry] = YapSettings.defaultVocabulary,
         snippets: [YapSnippet] = YapSettings.defaultSnippets
     ) {
@@ -444,6 +450,8 @@ public struct YapSettings: Codable, Equatable, Sendable {
         self.autoListenOnKeyboardAppear = autoListenOnKeyboardAppear
         self.autoCopyDictations = autoCopyDictations
         self.bridgeKeepWarmMinutes = bridgeKeepWarmMinutes
+        self.autoPasteToMacEnabled = autoPasteToMacEnabled
+        self.modelTier = modelTier ?? YapModelTier(engine: speechEngine)
         self.vocabulary = vocabulary
         self.snippets = snippets
     }
@@ -467,12 +475,21 @@ public struct YapSettings: Codable, Equatable, Sendable {
         autoListenOnKeyboardAppear = try c.decodeIfPresent(Bool.self, forKey: .autoListenOnKeyboardAppear) ?? d.autoListenOnKeyboardAppear
         autoCopyDictations = try c.decodeIfPresent(Bool.self, forKey: .autoCopyDictations) ?? d.autoCopyDictations
         bridgeKeepWarmMinutes = try c.decodeIfPresent(Int.self, forKey: .bridgeKeepWarmMinutes) ?? d.bridgeKeepWarmMinutes
+        autoPasteToMacEnabled = try c.decodeIfPresent(Bool.self, forKey: .autoPasteToMacEnabled) ?? d.autoPasteToMacEnabled
+        // Settings saved before tiers existed keep the engine the user had picked.
+        modelTier = try c.decodeIfPresent(YapModelTier.self, forKey: .modelTier) ?? YapModelTier(engine: speechEngine)
         vocabulary = try c.decodeIfPresent([YapVocabularyEntry].self, forKey: .vocabulary) ?? d.vocabulary
         snippets = try c.decodeIfPresent([YapSnippet].self, forKey: .snippets) ?? d.snippets
     }
 
     public var activeVocabulary: [YapVocabularyEntry] {
         vocabulary.filter { !$0.isDeleted }
+    }
+
+    /// Switches tier and the speech engine that goes with it.
+    public mutating func selectModelTier(_ tier: YapModelTier) {
+        modelTier = tier
+        speechEngine = tier.speechEngine
     }
 
     public var activeSnippets: [YapSnippet] {

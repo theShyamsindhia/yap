@@ -101,6 +101,7 @@ public final class YapSharedStore: @unchecked Sendable {
         case bridgeStatus = "yap.shared.bridgeStatus.v1"
         case keyboardRequest = "yap.shared.keyboardRequest.v1"
         case syncState = "yap.shared.syncState.v1"
+        case bookmarks = "yap.shared.bookmarks.v1"
     }
 
     public let appGroupID: String
@@ -400,6 +401,30 @@ public final class YapSharedStore: @unchecked Sendable {
                 moodTag: .focused
             )
         ]
+    }
+
+    // MARK: - Marked Moments
+
+    public static let bookmarkLimit = 200
+
+    /// Oldest first, like turns.
+    public func loadBookmarks() -> [YapMomentBookmark] {
+        load([YapMomentBookmark].self, for: .bookmarks) ?? []
+    }
+
+    public func appendBookmark(_ bookmark: YapMomentBookmark) {
+        var bookmarks = loadBookmarks()
+        bookmarks.append(bookmark)
+        if bookmarks.count > Self.bookmarkLimit {
+            bookmarks.removeFirst(bookmarks.count - Self.bookmarkLimit)
+        }
+        save(bookmarks, for: .bookmarks, mirrorToDefaults: false)
+    }
+
+    public func clearBookmarks() {
+        lock.lock()
+        removeUnlocked(for: .bookmarks)
+        lock.unlock()
     }
 
     // MARK: - Low-Level Persistence

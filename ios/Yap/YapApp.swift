@@ -5,6 +5,11 @@ struct YapApp: App {
     @StateObject private var model = YapAppModel()
     @Environment(\.scenePhase) private var scenePhase
 
+    init() {
+        // Background task handlers have to be registered before launch finishes.
+        YapBackgroundTaskManager.shared.registerHandlers()
+    }
+
     var body: some Scene {
         WindowGroup {
             YapRootView()

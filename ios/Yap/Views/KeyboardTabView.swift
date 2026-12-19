@@ -65,13 +65,14 @@ struct KeyboardTabView: View {
                         model.copyToClipboard(sandboxText)
                         flash("Copied")
                     }
-                    .buttonStyle(.borderless)
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
                     Button("Clear") {
                         pushUndoSnapshot()
                         sandboxText = ""
                     }
-                    .buttonStyle(.borderless)
-                    .padding(.leading, 12)
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
                 }
                 .font(.subheadline)
             }
@@ -122,8 +123,10 @@ struct KeyboardTabView: View {
                     .foregroundStyle(.secondary)
             }
 
-            Button("Open Settings") {
+            Button {
                 openSystemSettings()
+            } label: {
+                Label("Open Settings", systemImage: "arrow.up.forward.app")
             }
             .accessibilityIdentifier("keyboard_open_settings_button")
         } header: {

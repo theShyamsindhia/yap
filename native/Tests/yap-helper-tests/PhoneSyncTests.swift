@@ -35,9 +35,65 @@ final class PhoneSyncTests: XCTestCase {
         var turns: [YapSyncAmbientTurn] = []
     }
 
+    /// Stands in for this Mac's screen, keyboard focus and keyboard, so a paste in a test never
+    /// reaches a real app. Main thread only.
+    private final class FakeMac: @unchecked Sendable {
+        var unlocked = true
+        var trusted = true
+        var front: PhoneSyncPasteApp? = PhoneSyncPasteApp(
+            name: "Cursor", bundleID: "com.todesktop.230313mzl4w4u92", pid: 4242)
+        var element: PhoneSyncPasteElement? = PhoneSyncPasteElement(role: "AXTextArea", inWebEngine: true)
+        /// What the next looks at the focused element find, before `element` again.
+        var upcoming: [PhoneSyncPasteElement] = []
+        var insertSucceeds = true
+        /// Every question the engine put, in order.
+        var asked: [String] = []
+        var typed: [String] = []
+
+        var environment: PhoneSyncPasteEnvironment {
+            PhoneSyncPasteEnvironment(
+                sessionUnlocked: {
+                    self.asked.append("session")
+                    return self.unlocked
+                },
+                accessibilityTrusted: {
+                    self.asked.append("trust")
+                    return self.trusted
+                },
+                frontmostApp: {
+                    self.asked.append("front")
+                    return self.front
+                },
+                focusedElement: { _ in
+                    self.asked.append("element")
+                    return self.upcoming.isEmpty ? self.element : self.upcoming.removeFirst()
+                })
+        }
+    }
+
+    /// Every status a server published, in order.
+    private final class StatusLog: @unchecked Sendable {
+        private let lock = NSLock()
+        private var statuses: [YapPhoneSyncServer.Status] = []
+
+        func append(_ status: YapPhoneSyncServer.Status) {
+            lock.lock()
+            statuses.append(status)
+            lock.unlock()
+        }
+
+        /// The server went down and is up again.
+        var restarted: Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return statuses.contains { !$0.isRunning } && statuses.last?.isRunning == true
+        }
+    }
+
     private struct Rig {
         let engine: PhoneSyncEngine
         let app: FakeApp
+        let mac: FakeMac
         let clock: Clock
         let devicesURL: URL
         let stateURL: URL
@@ -49,6 +105,7 @@ final class PhoneSyncTests: XCTestCase {
         recentTurns: ((Date) async -> [YapSyncAmbientTurn])? = nil
     ) -> Rig {
         let app = FakeApp()
+        let mac = FakeMac()
         let clock = Clock(t0)
         let dir = tmp.appendingPathComponent(name, isDirectory: true)
         let devicesURL = dir.appendingPathComponent("phone-sync-devices.json")
@@ -65,13 +122,20 @@ final class PhoneSyncTests: XCTestCase {
             recentTurns: recentTurns ?? { _ in app.turns },
             macName: { "Raj’s MacBook Pro" },
             fallbackHost: { "192.168.1.20" },
-            now: { clock.now }
+            now: { clock.now },
+            pasteEnvironment: mac.environment,
+            insertPaste: { text, _ in
+                guard mac.insertSucceeds else { return false }
+                mac.typed.append(text)
+                return true
+            },
+            pasteSettleDelay: 0
         )
         let pairing = pin.map { fixed in PhoneSyncPairing(now: { clock.now }, makePIN: { fixed }) }
         let engine = PhoneSyncEngine(
             host: host, devices: PhoneSyncDeviceStore(url: devicesURL), stateURL: stateURL, pairing: pairing)
         return Rig(
-            engine: engine, app: app, clock: clock, devicesURL: devicesURL, stateURL: stateURL,
+            engine: engine, app: app, mac: mac, clock: clock, devicesURL: devicesURL, stateURL: stateURL,
             historyURL: historyURL)
     }
 
@@ -666,11 +730,16 @@ final class PhoneSyncTests: XCTestCase {
         let (server, bound) = try await startServer(rig.engine, preferredPort: port)
         defer { server.stop() }
         XCTAssertEqual(bound, port)
+        // `stop` and `start` only queue their work, so the status can still read "running" from
+        // before the first stop. Wait for the server to be seen going down and coming back.
+        let statuses = StatusLog()
+        server.onStatus = { statuses.append($0) }
         for _ in 0..<5 {
             server.stop()
             server.start()
         }
-        for _ in 0..<400 where !server.status.isRunning { try await Task.sleep(nanoseconds: 10_000_000) }
+        for _ in 0..<400 where !statuses.restarted { try await Task.sleep(nanoseconds: 10_000_000) }
+        XCTAssertTrue(statuses.restarted)
         XCTAssertEqual(server.status.port, port, "no drift to another port after a quick off and on")
         let ping = try await http("GET", "/v1/ping", port: port)
         XCTAssertEqual(ping.status, 200)
@@ -1155,16 +1224,19 @@ final class PhoneSyncTests: XCTestCase {
     func testConfigDefaultsAndSnippetsApplyToDictation() throws {
         let legacy = try JSONDecoder().decode(Config.self, from: Data("{}".utf8))
         XCTAssertFalse(legacy.phoneSyncEnabled, "iPhone Sync is off until the user turns it on")
+        XCTAssertTrue(legacy.phoneSyncAutoPasteEnabled, "auto-paste is allowed unless the user turns it off")
         XCTAssertTrue(legacy.snippets.isEmpty)
 
         var config = Config()
         config.phoneSyncEnabled = true
+        config.phoneSyncAutoPasteEnabled = false
         config.snippets = ["my address": "12 Lake Road", "sig": "from snippets"]
         config.replacements = ["sig": "from replacements"]
         let url = tmp.appendingPathComponent("config.json")
         config.save(to: url)
         let loaded = Config.load(from: url)
         XCTAssertTrue(loaded.phoneSyncEnabled)
+        XCTAssertFalse(loaded.phoneSyncAutoPasteEnabled)
         XCTAssertEqual(loaded.snippets, config.snippets)
 
         XCTAssertEqual(loaded.effectiveReplacements, ["my address": "12 Lake Road", "sig": "from replacements"])
@@ -1261,7 +1333,7 @@ final class PhoneSyncTests: XCTestCase {
             config.phoneSyncEnabled = enabled
             let store = AppStore(config: config, state: DaemonState())
             store.phoneSync.snapshot = snapshot
-            let size = CGSize(width: 580, height: 430)
+            let size = CGSize(width: 580, height: 520)
             let window = NSWindow(
                 contentRect: NSRect(origin: .zero, size: size), styleMask: [.borderless], backing: .buffered, defer: false)
             window.appearance = NSAppearance(named: appearance)
@@ -1282,5 +1354,480 @@ final class PhoneSyncTests: XCTestCase {
             XCTAssertGreaterThan(png.count, 5_000, "\(name) rendered something")
             try png.write(to: directory.appendingPathComponent("iphone-sync-\(name).png"))
         }
+    }
+
+    // MARK: - 9. Action Button paste
+
+    private let pasteBody: [String: Any] = [
+        "id": "A-1", "text": "Ship it on Thursday", "rawText": "ship it on thursday", "source": "actionButton",
+        "deviceName": "Raj’s iPhone",
+    ]
+
+    private func paste(_ rig: Rig, token: String?, _ changes: [String: Any] = [:]) async throws -> PhoneSyncHTTPResponse {
+        var body = pasteBody
+        body.merge(changes) { _, new in new }
+        return await rig.engine.respond(
+            to: try request("POST", "/v1/paste", token: token, json: body), connection: connection)
+    }
+
+    func testPasteNeedsAPairedIPhoneAndAWellFormedRequest() async throws {
+        let rig = makeRig()
+        let token = try await pair(rig)
+
+        let missing = try await paste(rig, token: nil)
+        XCTAssertEqual(missing.status, 401)
+        XCTAssertEqual(missing.headers["WWW-Authenticate"], "Bearer")
+        XCTAssertEqual(try object(missing) as? [String: String], ["error": "Unauthorized"])
+        for bad in [PhoneSyncCrypto.makeToken(), String(token.dropLast()), token.uppercased(), ""] {
+            let response = try await paste(rig, token: bad)
+            XCTAssertEqual(response.status, 401, bad)
+        }
+
+        // A web page cannot make this Mac type, even with a token it somehow got hold of.
+        var fromBrowser = try request("POST", "/v1/paste", token: token, json: pasteBody)
+        fromBrowser.headers["origin"] = "https://evil.example"
+        let browser = await rig.engine.respond(to: fromBrowser, connection: connection)
+        XCTAssertEqual(browser.status, 403)
+
+        let wrongMethod = await rig.engine.respond(
+            to: try request("GET", "/v1/paste", token: token), connection: connection)
+        XCTAssertEqual(wrongMethod.status, 405)
+        XCTAssertEqual(wrongMethod.headers["Allow"], "POST")
+
+        for (name, changes) in [
+            ("empty", ["text": ""]), ("spaces", ["text": "  \n\t "]), ("only control characters", ["text": "\u{1B}\u{07}"]),
+            ("no id", ["id": ""]), ("id with a newline", ["id": "A\n1"]),
+            ("id too long", ["id": String(repeating: "a", count: 129)]),
+            ("too long", ["text": String(repeating: "a", count: PhoneSyncLimits.dictationText + 1)]),
+            ("text is not a string", ["text": 7]),
+        ] as [(String, [String: Any])] {
+            let response = try await paste(rig, token: token, changes)
+            XCTAssertEqual(response.status, 400, name)
+            XCTAssertNotNil(try object(response)["error"] as? String, name)
+        }
+        let garbage = await rig.engine.respond(
+            to: PhoneSyncHTTPRequest(
+                method: "POST", path: "/v1/paste", headers: ["authorization": "Bearer \(token)"],
+                body: Data("{nope".utf8)),
+            connection: connection)
+        XCTAssertEqual(garbage.status, 400)
+        var missingText = pasteBody
+        missingText.removeValue(forKey: "text")
+        let noText = await rig.engine.respond(
+            to: try request("POST", "/v1/paste", token: token, json: missingText), connection: connection)
+        XCTAssertEqual(noText.status, 400)
+
+        // None of the above so much as looked at the Mac, let alone typed.
+        XCTAssertEqual(rig.mac.asked, [])
+        XCTAssertEqual(rig.mac.typed, [])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: rig.historyURL.path))
+
+        // An unpaired iPhone can no longer paste.
+        let ok = try await paste(rig, token: token)
+        XCTAssertEqual(ok.status, 200)
+        XCTAssertEqual(rig.mac.typed.count, 1)
+        rig.engine.devices.unpair(deviceId: "IPHONE-1")
+        let revoked = try await paste(rig, token: token, ["id": "A-2"])
+        XCTAssertEqual(revoked.status, 401)
+        XCTAssertEqual(rig.mac.typed.count, 1)
+    }
+
+    func testPasteDeclinesInOrderAndNeverTypes() async throws {
+        let rig = makeRig()
+        let token = try await pair(rig)
+        let onePassword = PhoneSyncPasteApp(name: "1Password", bundleID: "com.1password.1password", pid: 77)
+        let field = PhoneSyncPasteElement(role: "AXTextField")
+
+        // (name, expected reason, the questions put to the Mac, how the Mac is set up)
+        let cases: [(String, PhoneSyncPasteDecline, [String], (Rig) -> Void)] = [
+            ("switched off in Settings", .disabled, [], { $0.app.config.phoneSyncAutoPasteEnabled = false }),
+            ("locked", .screenLocked, ["session"], { $0.mac.unlocked = false }),
+            ("no Accessibility access", .noAccessibility, ["session", "trust"], { $0.mac.trusted = false }),
+            ("1Password in front", .passwordManager, ["session", "trust", "front"], { $0.mac.front = onePassword }),
+            ("Passwords in front", .passwordManager, ["session", "trust", "front"], {
+                $0.mac.front = PhoneSyncPasteApp(name: "Passwords", bundleID: "com.apple.Passwords", pid: 78)
+            }),
+            ("a password prompt from the system", .passwordManager, ["session", "trust", "front"], {
+                $0.mac.front = PhoneSyncPasteApp(name: "SecurityAgent", bundleID: "com.apple.SecurityAgent", pid: 79)
+            }),
+            ("1Password's quick-access panel over Cursor", .passwordManager, ["session", "trust", "front", "element"], {
+                var floating = field
+                floating.owner = onePassword
+                $0.mac.element = floating
+            }),
+            ("a native password field", .secureField, ["session", "trust", "front", "element"], {
+                $0.mac.element = PhoneSyncPasteElement(role: "AXSecureTextField")
+            }),
+            ("a web password field", .secureField, ["session", "trust", "front", "element"], {
+                $0.mac.element = PhoneSyncPasteElement(role: "AXTextField", subrole: "AXSecureTextField")
+            }),
+            ("secure keyboard entry", .secureField, ["session", "trust", "front", "element"], {
+                var secure = field
+                secure.secureInput = true
+                $0.mac.element = secure
+            }),
+            ("nothing has focus", .noFocusedInput, ["session", "trust", "front", "element"], { $0.mac.element = nil }),
+            ("no app in front", .noFocusedInput, ["session", "trust", "front"], { $0.mac.front = nil }),
+            ("an element that cannot be read", .noFocusedInput, ["session", "trust", "front", "element"], {
+                $0.mac.element = PhoneSyncPasteElement(selectedTextSettable: true)
+            }),
+            ("a button", .noFocusedInput, ["session", "trust", "front", "element"], {
+                $0.mac.element = PhoneSyncPasteElement(role: "AXButton")
+            }),
+            ("the desktop", .noFocusedInput, ["session", "trust", "front", "element"], {
+                $0.mac.front = PhoneSyncPasteApp(name: "Finder", bundleID: "com.apple.finder", pid: 80)
+                $0.mac.element = PhoneSyncPasteElement(role: "AXScrollArea")
+            }),
+            ("the paste did not go in", .insertFailed, ["session", "trust", "front", "element"], {
+                $0.mac.insertSucceeds = false
+            }),
+        ]
+
+        var seen = Set<PhoneSyncPasteDecline>()
+        for (index, (name, reason, questions, arrange)) in cases.enumerated() {
+            rig.app.config = Config()
+            let mac = rig.mac
+            (mac.unlocked, mac.trusted, mac.insertSucceeds, mac.asked) = (true, true, true, [])
+            mac.front = PhoneSyncPasteApp(name: "Cursor", bundleID: "com.todesktop.230313mzl4w4u92", pid: 4242)
+            mac.element = PhoneSyncPasteElement(role: "AXTextArea", inWebEngine: true)
+            arrange(rig)
+
+            let response = try await paste(rig, token: token, ["id": "DECLINED-\(index)"])
+            XCTAssertEqual(response.status, 200, "\(name): declining is still 200, so the iPhone falls back quietly")
+            let json = try object(response)
+            XCTAssertEqual(Set(json.keys), ["pasted", "reason", "appName", "macName"], name)
+            XCTAssertEqual(json["pasted"] as? Bool, false, name)
+            XCTAssertEqual(json["reason"] as? String, reason.rawValue, name)
+            XCTAssertTrue(json["appName"] is NSNull, name)
+            XCTAssertEqual(json["macName"] as? String, "Raj’s MacBook Pro", name)
+            XCTAssertEqual(mac.asked, questions, "\(name): later checks are not made once one fails")
+            XCTAssertEqual(mac.typed, [], name)
+            seen.insert(reason)
+        }
+        XCTAssertEqual(seen, Set(PhoneSyncPasteDecline.allCases), "every reason on the wire is covered")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: rig.historyURL.path), "a declined paste leaves no history")
+        XCTAssertEqual(rig.app.historyReloads, 0)
+
+        // A paste that failed is not remembered as done: the same dictation can go in next time.
+        rig.app.config = Config()
+        rig.mac.insertSucceeds = true
+        let retried = try await paste(rig, token: token, ["id": "DECLINED-\(cases.count - 1)"])
+        XCTAssertEqual(try object(retried)["pasted"] as? Bool, true)
+        XCTAssertEqual(rig.mac.typed, ["Ship it on Thursday"])
+    }
+
+    func testPasteTypesOnceAndKeepsOneHistoryEntry() async throws {
+        let rig = makeRig()
+        try writeHistory([macEntry("Mac note", secondsAfterT0: -600)], to: rig.historyURL)
+        let token = try await pair(rig)
+
+        let response = try await paste(rig, token: token, ["text": "  Ship it on Thursday\r\n"])
+        XCTAssertEqual(response.status, 200)
+        let json = try object(response)
+        XCTAssertEqual(Set(json.keys), ["pasted", "reason", "appName", "macName"])
+        XCTAssertEqual(json["pasted"] as? Bool, true)
+        XCTAssertTrue(json["reason"] is NSNull)
+        XCTAssertEqual(json["appName"] as? String, "Cursor")
+        XCTAssertEqual(json["macName"] as? String, "Raj’s MacBook Pro")
+        XCTAssertTrue(String(decoding: response.body, as: UTF8.self).contains("\"reason\":null"))
+        XCTAssertEqual(rig.mac.typed, ["Ship it on Thursday"])
+        XCTAssertEqual(rig.mac.asked, ["session", "trust", "front", "element"])
+
+        // It is in history at once, marked as coming from the iPhone's Action Button.
+        var history = History.entries(from: rig.historyURL)
+        XCTAssertEqual(history.map(\.text), ["Ship it on Thursday", "Mac note"])
+        let entry = try XCTUnwrap(history.first)
+        XCTAssertEqual(entry.syncId, "A-1")
+        XCTAssertEqual(entry.syncDevice, "IPHONE-1")
+        XCTAssertEqual(entry.syncSource, "actionButton")
+        XCTAssertEqual(entry.raw, "ship it on thursday")
+        XCTAssertEqual(entry.delivery, "Pasted from Raj’s iPhone")
+        XCTAssertEqual(entry.appBundleID, "com.todesktop.230313mzl4w4u92")
+        XCTAssertEqual(entry.date, t0)
+        XCTAssertEqual(rig.app.historyReloads, 1)
+        XCTAssertEqual(try permissions(rig.historyURL) & 0o077, 0)
+        XCTAssertNil(rig.engine.devices.devices.first?.lastSyncedAt, "a paste is not a sync")
+
+        // The iPhone never heard the answer and asks again: nothing is typed a second time,
+        // whatever now has focus.
+        rig.mac.front = PhoneSyncPasteApp(name: "Notes", bundleID: "com.apple.Notes", pid: 9)
+        rig.mac.asked = []
+        for id in ["A-1", "a-1"] {
+            let again = try await paste(rig, token: token, ["id": id])
+            XCTAssertEqual(try object(again)["pasted"] as? Bool, true)
+            XCTAssertEqual(try object(again)["appName"] as? String, "Cursor")
+        }
+        XCTAssertEqual(rig.mac.typed, ["Ship it on Thursday"])
+        XCTAssertEqual(rig.mac.asked, [])
+        XCTAssertEqual(History.entries(from: rig.historyURL).count, 2)
+        XCTAssertEqual(rig.app.historyReloads, 1)
+
+        // The next sync carries the same dictation: still one entry, and it is not sent back.
+        rig.clock.now = t0.addingTimeInterval(30)
+        let synced = try await sync(rig, token: token, [
+            "dictations": [[
+                "id": "A-1", "text": "Ship it on Thursday", "rawText": "ship it on thursday",
+                "createdAt": t0.timeIntervalSince1970 - 2, "source": "actionButton", "wordCount": 4,
+            ]]
+        ])
+        history = History.entries(from: rig.historyURL)
+        XCTAssertEqual(history.map(\.text), ["Ship it on Thursday", "Mac note"])
+        XCTAssertEqual(history.filter { $0.syncId?.lowercased() == "a-1" }.count, 1)
+        XCTAssertEqual(rig.app.historyReloads, 1)
+        XCTAssertEqual(synced.dictations.map(\.text), ["Mac note"])
+
+        // Another paired device does get it, under the iPhone's identifier.
+        let other = try await pair(rig, deviceId: "IPAD-9", name: "Raj’s iPad")
+        let fanOut = try await sync(rig, token: other, ["deviceId": "IPAD-9", "deviceName": "Raj’s iPad"])
+        XCTAssertEqual(fanOut.dictations.first { $0.id == "A-1" }?.source, "actionButton")
+
+        // A second dictation is typed into whatever has focus now. The same identifier from a
+        // different device is a different dictation.
+        let second = try await paste(rig, token: token, ["id": "A-2", "text": "And one more", "rawText": "And one more", "deviceName": ""])
+        XCTAssertEqual(try object(second)["appName"] as? String, "Notes")
+        let fromPad = try await paste(rig, token: other, ["id": "A-1", "text": "From the iPad", "source": "siri"])
+        XCTAssertEqual(try object(fromPad)["pasted"] as? Bool, true)
+        XCTAssertEqual(rig.mac.typed, ["Ship it on Thursday", "And one more", "From the iPad"])
+        let newest = History.entries(from: rig.historyURL).first { $0.syncId == "A-2" }
+        XCTAssertEqual(newest?.delivery, "Pasted from Raj’s iPhone", "without a name in the request, the paired one is used")
+        XCTAssertNil(newest?.raw, "raw is kept only when it differs")
+    }
+
+    func testPasteWithHistoryOffTypesButKeepsNothing() async throws {
+        let rig = makeRig()
+        rig.app.config.history = false
+        let token = try await pair(rig)
+        let response = try await paste(rig, token: token)
+        XCTAssertEqual(try object(response)["pasted"] as? Bool, true)
+        XCTAssertEqual(rig.mac.typed, ["Ship it on Thursday"])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: rig.historyURL.path))
+        XCTAssertEqual(rig.app.historyReloads, 0)
+    }
+
+    func testPasteWaitsBrieflyForAnAppThatIsStillDescribingItself() async throws {
+        let rig = makeRig()
+        let token = try await pair(rig)
+        let blank = PhoneSyncPasteElement(role: "AXWindow", inWebEngine: true, settling: true)
+
+        // The composer shows up on the third look.
+        rig.mac.upcoming = [blank, blank]
+        let found = try await paste(rig, token: token)
+        XCTAssertEqual(try object(found)["pasted"] as? Bool, true)
+        XCTAssertEqual(rig.mac.asked.filter { $0 == "element" }.count, 3)
+        XCTAssertEqual(rig.mac.typed.count, 1)
+
+        // It never does: a bounded number of looks, then a clean decline.
+        rig.mac.asked = []
+        rig.mac.element = blank
+        let never = try await paste(rig, token: token, ["id": "A-2"])
+        XCTAssertEqual(never.status, 200)
+        XCTAssertEqual(try object(never)["reason"] as? String, "noFocusedInput")
+        XCTAssertEqual(rig.mac.asked.filter { $0 == "element" }.count, PhoneSyncProtocol.pasteSettleAttempts)
+
+        // An app that has settled is asked once. So is one whose focus is a password field,
+        // settling or not.
+        rig.mac.asked = []
+        rig.mac.element = PhoneSyncPasteElement(role: "AXWindow", inWebEngine: true)
+        _ = try await paste(rig, token: token, ["id": "A-3"])
+        XCTAssertEqual(rig.mac.asked.filter { $0 == "element" }.count, 1)
+        rig.mac.asked = []
+        rig.mac.element = PhoneSyncPasteElement(role: "AXTextField", subrole: "AXSecureTextField", settling: true)
+        let secure = try await paste(rig, token: token, ["id": "A-4"])
+        XCTAssertEqual(try object(secure)["reason"] as? String, "secureField")
+        XCTAssertEqual(rig.mac.asked.filter { $0 == "element" }.count, 1)
+        XCTAssertEqual(rig.mac.typed.count, 1)
+    }
+
+    func testOnlyEditableTextInputsCountAsAPasteTarget() {
+        func editable(_ element: PhoneSyncPasteElement) -> Bool { PhoneSyncPasteTarget.isEditableInput(element) }
+
+        for role in ["AXTextField", "AXTextArea", "AXComboBox", "AXSearchField"] {
+            XCTAssertTrue(editable(PhoneSyncPasteElement(role: role)), role)
+            XCTAssertFalse(editable(PhoneSyncPasteElement(role: role, enabled: false)), "\(role), disabled")
+        }
+        // A terminal or custom view that takes typed text says so through `AXSelectedText`.
+        XCTAssertTrue(editable(PhoneSyncPasteElement(role: "AXGroup", selectedTextSettable: true)))
+        XCTAssertFalse(editable(PhoneSyncPasteElement(role: "AXGroup", enabled: false, selectedTextSettable: true)))
+
+        // Web content: a settable selection and either `AXEditable` or a character count.
+        XCTAssertTrue(editable(PhoneSyncPasteElement(role: "AXWebArea", selectedTextRangeSettable: true, editable: true)))
+        XCTAssertTrue(editable(PhoneSyncPasteElement(
+            role: "AXWebArea", selectedTextRangeSettable: true, hasCharacterCount: true)))
+        XCTAssertFalse(editable(PhoneSyncPasteElement(role: "AXWebArea")), "a page that is only being read")
+        XCTAssertFalse(editable(PhoneSyncPasteElement(role: "AXWebArea", selectedTextRangeSettable: true)))
+        XCTAssertFalse(editable(PhoneSyncPasteElement(role: "AXWebArea", editable: true, hasCharacterCount: true)))
+        // A bare container only counts inside a Chromium or Electron app.
+        let container = PhoneSyncPasteElement(role: "AXGroup", selectedTextRangeSettable: true, editable: true)
+        XCTAssertFalse(editable(container))
+        var inElectron = container
+        inElectron.inWebEngine = true
+        XCTAssertTrue(editable(inElectron))
+        XCTAssertFalse(editable(PhoneSyncPasteElement(role: "AXGroup", inWebEngine: true)))
+        XCTAssertFalse(editable(PhoneSyncPasteElement(
+            role: "AXWindow", selectedTextRangeSettable: true, editable: true, inWebEngine: true)))
+
+        // Buttons, menus, scroll bars and the like never match, whatever they claim.
+        for role in ["AXButton", "AXMenuButton", "AXPopUpButton", "AXCheckBox", "AXRadioButton", "AXMenu",
+                     "AXMenuItem", "AXMenuBar", "AXMenuBarItem", "AXScrollBar", "AXSlider", "AXImage",
+                     "AXStaticText", "AXLink", "AXList", "AXOutline", "AXTable", "AXRow", "AXToolbar"] {
+            XCTAssertFalse(editable(PhoneSyncPasteElement(role: role)), role)
+            XCTAssertFalse(editable(PhoneSyncPasteElement(
+                role: role, selectedTextSettable: true, selectedTextRangeSettable: true, editable: true,
+                hasCharacterCount: true, inWebEngine: true)), "\(role), claiming to be editable")
+        }
+        for role in ["AXScrollArea", "AXWindow", "AXApplication", "AXUnknown", "AXLayoutArea", "AXSplitGroup", ""] {
+            XCTAssertFalse(editable(PhoneSyncPasteElement(role: role)), role)
+        }
+        XCTAssertFalse(editable(PhoneSyncPasteElement()), "no role at all")
+        // An element that could not be read might be a password field, so it never counts.
+        XCTAssertFalse(editable(PhoneSyncPasteElement(selectedTextSettable: true)))
+        XCTAssertFalse(editable(PhoneSyncPasteElement(
+            role: "", selectedTextSettable: true, selectedTextRangeSettable: true, editable: true, inWebEngine: true)))
+
+        XCTAssertTrue(PhoneSyncPasteTarget.isSecure(PhoneSyncPasteElement(role: "AXSecureTextField")))
+        XCTAssertTrue(PhoneSyncPasteTarget.isSecure(PhoneSyncPasteElement(role: "AXTextField", subrole: "AXSecureTextField")))
+        XCTAssertFalse(PhoneSyncPasteTarget.isSecure(PhoneSyncPasteElement(role: "AXTextField", subrole: "AXSearchField")))
+
+        for bundle in ["com.1password.1password", "com.1password.1password.helper", "com.agilebits.onepassword7",
+                       "com.bitwarden.desktop", "com.apple.Passwords", "com.apple.keychainaccess",
+                       "com.dashlane.Dashlane", "org.keepassxc.keepassxc", "COM.BITWARDEN.DESKTOP"] {
+            XCTAssertTrue(LylaControlPrivacy.isPasswordManager(bundleID: bundle), bundle)
+        }
+        for bundle in ["com.todesktop.230313mzl4w4u92", "com.apple.Notes", "com.1password.1passwordx", ""] {
+            XCTAssertFalse(LylaControlPrivacy.isPasswordManager(bundleID: bundle), bundle)
+        }
+        XCTAssertFalse(LylaControlPrivacy.isPasswordManager(bundleID: nil))
+    }
+
+    @MainActor
+    func testPasteGoesToTheAppThatOwnsTheFocusedField() {
+        let cursor = PhoneSyncPasteApp(name: "Cursor", bundleID: "com.todesktop.230313mzl4w4u92", pid: 4242)
+        func verdict(_ element: PhoneSyncPasteElement?) -> PhoneSyncPasteTarget.Verdict {
+            PhoneSyncPasteTarget.verdict(enabled: true, environment: PhoneSyncPasteEnvironment(
+                sessionUnlocked: { true }, accessibilityTrusted: { true }, frontmostApp: { cursor },
+                focusedElement: { _ in element }))
+        }
+        XCTAssertEqual(verdict(PhoneSyncPasteElement(role: "AXTextArea")), .paste(cursor))
+
+        // Spotlight floating over Cursor: the text goes to Spotlight, and the reply says so.
+        let spotlight = PhoneSyncPasteApp(name: "Spotlight", bundleID: "com.apple.Spotlight", pid: 600)
+        XCTAssertEqual(verdict(PhoneSyncPasteElement(owner: spotlight, role: "AXTextField")), .paste(spotlight))
+
+        // A renderer process working for the frontmost app is not named.
+        let helper = PhoneSyncPasteApp(name: nil, bundleID: "com.apple.WebKit.WebContent", pid: 601)
+        XCTAssertEqual(verdict(PhoneSyncPasteElement(owner: helper, role: "AXTextArea")), .paste(cursor))
+
+        // A password manager's helper owning the field is still a password manager.
+        let vault = PhoneSyncPasteApp(name: nil, bundleID: "com.1password.1password.helper", pid: 602)
+        XCTAssertEqual(verdict(PhoneSyncPasteElement(owner: vault, role: "AXTextField")), .decline(.passwordManager))
+
+        // An engine nobody wired to a Mac declines everything and never types.
+        XCTAssertEqual(PhoneSyncPasteTarget.verdict(enabled: true, environment: .nowhere), .decline(.screenLocked))
+        XCTAssertEqual(PhoneSyncPasteTarget.verdict(enabled: false, environment: .nowhere), .decline(.disabled))
+    }
+
+    func testSessionLockAndSecureInputChecks() {
+        XCTAssertTrue(PhoneSyncPasteTarget.sessionUnlocked(["kCGSSessionOnConsoleKey": true]))
+        XCTAssertTrue(PhoneSyncPasteTarget.sessionUnlocked([
+            "kCGSSessionOnConsoleKey": NSNumber(value: true), "CGSSessionScreenIsLocked": NSNumber(value: false),
+        ]))
+        XCTAssertFalse(PhoneSyncPasteTarget.sessionUnlocked([
+            "kCGSSessionOnConsoleKey": true, "CGSSessionScreenIsLocked": true,
+        ]))
+        XCTAssertFalse(PhoneSyncPasteTarget.sessionUnlocked([
+            "kCGSSessionOnConsoleKey": true, "CGSSessionScreenIsLocked": NSNumber(value: 1),
+        ]))
+        XCTAssertFalse(PhoneSyncPasteTarget.sessionUnlocked(["kCGSSessionOnConsoleKey": false]), "switched to another user")
+        XCTAssertFalse(PhoneSyncPasteTarget.sessionUnlocked([:]))
+        XCTAssertFalse(PhoneSyncPasteTarget.sessionUnlocked(nil), "no session at all, as over SSH")
+
+        let held: [String: Any] = ["kCGSSessionSecureInputPID": NSNumber(value: 4242)]
+        XCTAssertTrue(PhoneSyncPasteTarget.holdsSecureInput([4242], session: held, secureInputEnabled: true))
+        XCTAssertTrue(PhoneSyncPasteTarget.holdsSecureInput([9, 4242], session: held, secureInputEnabled: true))
+        XCTAssertFalse(
+            PhoneSyncPasteTarget.holdsSecureInput([9], session: held, secureInputEnabled: true),
+            "another app that left secure entry on does not block the field in front")
+        XCTAssertFalse(PhoneSyncPasteTarget.holdsSecureInput([4242], session: held, secureInputEnabled: false))
+        XCTAssertFalse(PhoneSyncPasteTarget.holdsSecureInput([4242], session: [:], secureInputEnabled: true))
+        XCTAssertFalse(PhoneSyncPasteTarget.holdsSecureInput([4242], session: nil, secureInputEnabled: true))
+    }
+
+    func testPasteTextIsCleanedAndTheWireFormatMatchesTheSpec() throws {
+        XCTAssertEqual(PhoneSyncText.pasteable("  Hello there \n"), "Hello there")
+        XCTAssertEqual(PhoneSyncText.pasteable("one\r\ntwo\rthree\nfour"), "one\ntwo\nthree\nfour")
+        XCTAssertEqual(PhoneSyncText.pasteable("a\tb"), "a\tb")
+        XCTAssertEqual(
+            PhoneSyncText.pasteable("rm -rf\u{1B}[2J \u{07}now\u{00}\u{7F}"), "rm -rf[2J now",
+            "escape and other control characters never reach a terminal")
+        XCTAssertEqual(PhoneSyncText.pasteable("Family 👨‍👩‍👧 café"), "Family 👨‍👩‍👧 café", "joined emoji and accents survive")
+        XCTAssertEqual(PhoneSyncText.pasteable(" \r\n\t "), "")
+
+        let request = try JSONDecoder().decode(PhoneSyncPasteRequest.self, from: Data("""
+        { "id": "uuid", "text": "formatted text to paste", "rawText": "optional raw text", "source": "actionButton", "deviceName": "Raj's iPhone" }
+        """.utf8))
+        XCTAssertEqual(request, PhoneSyncPasteRequest(
+            id: "uuid", text: "formatted text to paste", rawText: "optional raw text", source: "actionButton",
+            deviceName: "Raj's iPhone"))
+        let minimal = try JSONDecoder().decode(PhoneSyncPasteRequest.self, from: Data(#"{"id":"x","text":"hi"}"#.utf8))
+        XCTAssertEqual(minimal, PhoneSyncPasteRequest(id: "x", text: "hi"))
+        XCTAssertEqual(minimal.source, "actionButton")
+        XCTAssertNil(minimal.rawText)
+        XCTAssertThrowsError(try JSONDecoder().decode(PhoneSyncPasteRequest.self, from: Data(#"{"id":"x"}"#.utf8)))
+
+        let pasted = PhoneSyncHTTPResponse.json(200, PhoneSyncPasteResponse(
+            pasted: true, reason: nil, appName: "Cursor", macName: "Raj's MacBook Pro"))
+        XCTAssertEqual(
+            String(decoding: pasted.body, as: UTF8.self),
+            #"{"appName":"Cursor","macName":"Raj's MacBook Pro","pasted":true,"reason":null}"#)
+        let declined = PhoneSyncHTTPResponse.json(200, PhoneSyncPasteResponse(
+            pasted: false, reason: .secureField, appName: nil, macName: "Raj's MacBook Pro"))
+        XCTAssertEqual(
+            String(decoding: declined.body, as: UTF8.self),
+            #"{"appName":null,"macName":"Raj's MacBook Pro","pasted":false,"reason":"secureField"}"#)
+        XCTAssertEqual(
+            try JSONDecoder().decode(PhoneSyncPasteResponse.self, from: declined.body),
+            PhoneSyncPasteResponse(pasted: false, reason: .secureField, appName: nil, macName: "Raj's MacBook Pro"))
+        XCTAssertEqual(
+            Set(PhoneSyncPasteDecline.allCases.map(\.rawValue)),
+            ["disabled", "screenLocked", "noAccessibility", "passwordManager", "secureField", "noFocusedInput", "insertFailed"])
+    }
+
+    func testLoopbackPasteRoundTrip() async throws {
+        let rig = makeRig()
+        let token = try await pair(rig)
+        let (server, port) = try await startServer(rig.engine)
+        defer { server.stop() }
+
+        let unauthenticated = try await http("POST", "/v1/paste", port: port, json: pasteBody)
+        XCTAssertEqual(unauthenticated.status, 401)
+        let forged = try await http("POST", "/v1/paste", port: port, token: PhoneSyncCrypto.makeToken(), json: pasteBody)
+        XCTAssertEqual(forged.status, 401)
+        var empty = pasteBody
+        empty["text"] = "   "
+        let blank = try await http("POST", "/v1/paste", port: port, token: token, json: empty)
+        XCTAssertEqual(blank.status, 400)
+        let withOrigin = await raw(Data((
+            "POST /v1/paste HTTP/1.1\r\nHost: x\r\nOrigin: https://evil.example\r\nAuthorization: Bearer \(token)\r\n"
+                + "Content-Length: 2\r\n\r\n{}").utf8), port: port)
+        XCTAssertTrue(withOrigin.hasPrefix("HTTP/1.1 403 "), withOrigin)
+        XCTAssertEqual(rig.mac.typed, [])
+
+        let pasted = try await http("POST", "/v1/paste", port: port, token: token, json: pasteBody)
+        XCTAssertEqual(pasted.status, 200)
+        XCTAssertEqual(pasted.json["pasted"] as? Bool, true)
+        XCTAssertTrue(pasted.json["reason"] is NSNull)
+        XCTAssertEqual(pasted.json["appName"] as? String, "Cursor")
+        XCTAssertEqual(pasted.json["macName"] as? String, "Raj’s MacBook Pro")
+        XCTAssertEqual(pasted.headers["content-type"], "application/json; charset=utf-8")
+        XCTAssertEqual(rig.mac.typed, ["Ship it on Thursday"])
+
+        rig.mac.unlocked = false
+        var next = pasteBody
+        next["id"] = "A-2"
+        let locked = try await http("POST", "/v1/paste", port: port, token: token, json: next)
+        XCTAssertEqual(locked.status, 200)
+        XCTAssertEqual(locked.json["pasted"] as? Bool, false)
+        XCTAssertEqual(locked.json["reason"] as? String, "screenLocked")
+        XCTAssertEqual(rig.mac.typed.count, 1)
     }
 }

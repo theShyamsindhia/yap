@@ -582,6 +582,11 @@ enum LylaControlPrivacy {
         "org.keepassxc.keepassxc",
     ]
 
+    /// Whether an app is a password manager or one of the system's own credential prompts.
+    static func isPasswordManager(bundleID: String?) -> Bool {
+        isExcludedApp(bundleID: bundleID)
+    }
+
     static func isExcludedApp(bundleID: String?, extraExcluded: [String] = []) -> Bool {
         guard let raw = bundleID?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !raw.isEmpty else {
             return false

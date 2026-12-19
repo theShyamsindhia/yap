@@ -15,7 +15,8 @@ struct YapDictateControl: ControlWidget {
     var body: some ControlWidgetConfiguration {
         StaticControlConfiguration(kind: Self.kind) {
             ControlWidgetButton(action: YapQuickDictateIntent()) {
-                Label("Yap Dictate", systemImage: "waveform")
+                // The microphone a dictation shows in the Dynamic Island once this is pressed.
+                Label("Yap Dictate", systemImage: "mic.fill")
             }
         }
         .displayName("Yap Dictate")

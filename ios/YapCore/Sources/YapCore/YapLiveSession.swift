@@ -23,12 +23,15 @@ public enum YapLiveSessionMode: String, Codable, CaseIterable, Sendable {
         }
     }
 
+    /// One symbol per mode, no two alike: in the compact and minimal Dynamic Island it is
+    /// all there is to say which session is running. A dictation is a microphone, so it
+    /// cannot be taken for Ambient Listening's waveform.
     public var symbolName: String {
         switch self {
         case .ambient: return "waveform"
         case .meeting: return "person.2.wave.2"
         case .voiceBridge: return "keyboard"
-        case .dictating: return "waveform"
+        case .dictating: return "mic.fill"
         case .completed: return "checkmark"
         }
     }

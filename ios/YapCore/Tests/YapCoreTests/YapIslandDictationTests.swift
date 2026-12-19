@@ -151,9 +151,28 @@ final class YapIslandDictationTests: XCTestCase {
 
     // MARK: - Modes, Actions, Timing
 
+    /// The compact and minimal Dynamic Island show the symbol and nothing else, so it is
+    /// what tells a dictation from Ambient Listening, a meeting and the voice bridge.
+    func testEveryModeHasItsOwnSymbol() {
+        XCTAssertEqual(YapLiveSessionMode.dictating.symbolName, "mic.fill")
+        XCTAssertEqual(YapLiveSessionMode.ambient.symbolName, "waveform")
+        XCTAssertEqual(YapLiveSessionMode.meeting.symbolName, "person.2.wave.2")
+        XCTAssertEqual(YapLiveSessionMode.voiceBridge.symbolName, "keyboard")
+        XCTAssertEqual(YapLiveSessionMode.completed.symbolName, "checkmark")
+
+        XCTAssertNotEqual(YapLiveSessionMode.dictating.symbolName, YapLiveSessionMode.ambient.symbolName)
+        XCTAssertNotEqual(YapLiveSessionMode.dictating.symbolName, YapLiveSessionMode.meeting.symbolName)
+
+        let modes: [YapLiveSessionMode] = [.dictating, .ambient, .meeting, .voiceBridge, .completed]
+        XCTAssertEqual(Set(modes), Set(YapLiveSessionMode.allCases), "A new mode needs a symbol of its own")
+        let symbols = YapLiveSessionMode.allCases.map(\.symbolName)
+        XCTAssertFalse(symbols.contains(where: \.isEmpty))
+        XCTAssertEqual(Set(symbols).count, symbols.count, "Two modes share a symbol: \(symbols)")
+    }
+
     func testDictationModesOutrankRunningSessions() {
         XCTAssertEqual(YapLiveSessionMode.dictating.displayName, "Dictating")
-        XCTAssertEqual(YapLiveSessionMode.dictating.symbolName, "waveform")
+        XCTAssertEqual(YapLiveSessionMode.dictating.symbolName, "mic.fill")
         XCTAssertEqual(YapLiveSessionMode.completed.symbolName, "checkmark")
         XCTAssertTrue(YapLiveSessionMode.dictating.isDictation)
         XCTAssertTrue(YapLiveSessionMode.completed.isDictation)

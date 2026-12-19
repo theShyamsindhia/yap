@@ -42,6 +42,12 @@ public enum YapLiveSessionMode: String, Codable, CaseIterable, Sendable {
     public var isDictation: Bool {
         self == .dictating || self == .completed
     }
+
+    /// Ambient Listening can be turned into a meeting recording from its Live Activity.
+    /// A meeting already is one, and nothing else is a conversation.
+    public var offersMeetingStart: Bool {
+        self == .ambient
+    }
 }
 
 /// How long each part of a Dynamic Island dictation lasts.
@@ -240,14 +246,14 @@ public struct YapLiveActivityLine: Equatable, Sendable {
     }
 
     /// One line, whitespace collapsed, cut at a word boundary with an ellipsis.
-    static func clip(_ text: String?) -> String? {
+    static func clip(_ text: String?, limit: Int = maximumSnippetLength) -> String? {
         guard let text else { return nil }
         let collapsed = text
             .split(whereSeparator: { $0.isWhitespace || $0.isNewline })
             .joined(separator: " ")
         guard !collapsed.isEmpty else { return nil }
-        guard collapsed.count > maximumSnippetLength else { return collapsed }
-        let head = collapsed.prefix(maximumSnippetLength - 1)
+        guard collapsed.count > limit else { return collapsed }
+        let head = collapsed.prefix(max(0, limit - 1))
         let cut = head.lastIndex(of: " ").map { head[..<$0] } ?? head
         return String(cut).trimmingCharacters(in: .punctuationCharacters.union(.whitespaces)) + "…"
     }
@@ -286,6 +292,112 @@ public struct YapLiveActivityLine: Equatable, Sendable {
         case .dictating: return "Listening…"
         case .completed: return "Saved to Yap history"
         }
+    }
+}
+
+/// Quick Catch-Up as the Live Activity shows it: a few short lines in place of the live
+/// transcript line, without opening Yap. Like `YapLiveActivityLine`, it is built by the host
+/// app *before* anything is handed to ActivityKit, so with Privacy Lock on no summary ever
+/// leaves the app.
+public struct YapLiveActivityCatchUp: Equatable, Sendable {
+    /// What the Lock Screen and the expanded Dynamic Island have room for.
+    public static let maximumBullets = 3
+    /// Two lines of small text on an iPhone.
+    public static let maximumBulletLength = 95
+    /// A bullet's size in ActivityKit's 4 KB content state, whatever script it is written in.
+    static let maximumBulletBytes = 4 * maximumBulletLength
+
+    public var windowMinutes: Int
+    /// What to show, in order: the summary's bullets, or one line saying why there are none.
+    public var bullets: [String]
+    public var isRedacted: Bool
+
+    /// - Parameter bullets: a summary's bullets, oldest first. When there are more than fit,
+    ///   the newest are kept.
+    public init(bullets: [String], window: YapCatchUpWindow, privacyLockEnabled: Bool) {
+        windowMinutes = window.minutes
+        guard !privacyLockEnabled else {
+            self.bullets = [YapLiveActivityLine.privacyLockText]
+            isRedacted = true
+            return
+        }
+        let compact = bullets.compactMap(Self.compact)
+        self.bullets = compact.isEmpty
+            ? [Self.emptyText(windowMinutes: window.minutes)]
+            : Array(compact.suffix(Self.maximumBullets))
+        isRedacted = false
+    }
+
+    public init(_ summary: YapCatchUpSummary, privacyLockEnabled: Bool) {
+        self.init(
+            bullets: summary.bullets,
+            window: summary.window,
+            privacyLockEnabled: privacyLockEnabled || summary.isPrivacyLocked
+        )
+    }
+
+    /// "Nothing heard in the last 10m".
+    public static func emptyText(windowMinutes: Int) -> String {
+        "Nothing heard in the last \(windowMinutes)m"
+    }
+
+    /// One line instead of bullets: the lock text, or that nothing was heard.
+    public var notice: String? {
+        if isRedacted {
+            return YapLiveActivityLine.privacyLockText
+        }
+        let empty = Self.emptyText(windowMinutes: windowMinutes)
+        return bullets == [empty] ? empty : nil
+    }
+
+    /// The same Catch-Up, with its bullets taken out if Privacy Lock is on. Applied once
+    /// more as the activity's state is built, in case the lock was switched on in between.
+    public func redacted(if privacyLockEnabled: Bool) -> YapLiveActivityCatchUp {
+        guard privacyLockEnabled, !isRedacted else { return self }
+        var locked = self
+        locked.bullets = [YapLiveActivityLine.privacyLockText]
+        locked.isRedacted = true
+        return locked
+    }
+
+    /// One bullet: a single line, cut at a word boundary with an ellipsis. `nil` if blank.
+    static func compact(_ bullet: String) -> String? {
+        guard var line = YapLiveActivityLine.clip(bullet, limit: maximumBulletLength) else { return nil }
+        guard line.utf8.count > maximumBulletBytes else { return line }
+        // Characters built from very many code points. Speech never produces these.
+        while !line.isEmpty, line.utf8.count > maximumBulletBytes - 3 {
+            line.removeLast()
+        }
+        return line.isEmpty ? nil : line + "…"
+    }
+}
+
+/// Which of its two bodies an Ambient or Meeting Live Activity is showing: the latest
+/// line, or Quick Catch-Up. The activity's own Catch-Up button switches between them.
+public struct YapLiveActivityPresentation: Equatable, Sendable {
+    /// The session on show; `nil` when there is no activity.
+    public private(set) var mode: YapLiveSessionMode?
+    public private(set) var showsCatchUp = false
+
+    public init() {}
+
+    /// Called with the session the activity now shows. Catch-Up belongs to the session it
+    /// was asked for in: a different one (Ambient turned into a meeting, a dictation taking
+    /// over, the session ending) starts on its live line.
+    public mutating func sessionChanged(to mode: YapLiveSessionMode?) {
+        guard mode != self.mode else { return }
+        self.mode = mode
+        showsCatchUp = false
+    }
+
+    /// "Catch-Up" asks for `true`, "Live" for `false`. Each button says what it wants
+    /// instead of flipping whatever is there, so a second tap made while the first is still
+    /// on its way changes nothing. Only sessions that collect turns have a Catch-Up.
+    /// Returns whether Catch-Up is showing afterwards.
+    @discardableResult
+    public mutating func setCatchUp(_ shows: Bool) -> Bool {
+        showsCatchUp = shows && mode?.capturesTurns == true
+        return showsCatchUp
     }
 }
 
@@ -344,9 +456,16 @@ public enum YapLiveActivityFormat {
     }
 }
 
-/// The deep links behind the Live Activity's buttons.
+/// The Live Activity's buttons. Most have a deep link that does the same from outside it;
+/// `liveLine` and `startMeeting` are buttons only, and Yap does not answer their links.
 public enum YapLiveActivityAction: String, CaseIterable, Sendable {
+    /// On an Ambient or Meeting activity: shows Quick Catch-Up in place of the live line,
+    /// without opening Yap. As a link (`yap://catchup`): opens Quick Catch-Up in Yap.
     case catchUp = "catchup"
+    /// "Live": back from Catch-Up to the latest line.
+    case liveLine = "live-line"
+    /// "Meeting" on an Ambient session: starts recording a meeting.
+    case startMeeting = "start-meeting"
     case markMoment = "mark-moment"
     case stopSession = "stop-session"
     /// "Done" on a Dynamic Island dictation.
@@ -361,6 +480,96 @@ public enum YapLiveActivityAction: String, CaseIterable, Sendable {
     public init?(url: URL) {
         guard url.scheme?.lowercased() == "yap", let host = url.host?.lowercased() else { return nil }
         self.init(rawValue: host)
+    }
+
+    /// The word on the button. Short on purpose: an Ambient session has four in a row.
+    public var buttonTitle: String {
+        switch self {
+        case .catchUp: return "Catch-Up"
+        case .liveLine: return "Live"
+        case .startMeeting: return "Meeting"
+        case .markMoment: return "Mark"
+        case .stopSession: return "Stop"
+        case .finishDictation: return "Done"
+        case .cancelDictation: return "Cancel"
+        }
+    }
+
+    public var symbolName: String {
+        switch self {
+        case .catchUp: return "sparkles"
+        case .liveLine: return "waveform"
+        case .startMeeting: return "record.circle"
+        case .markMoment: return "bookmark"
+        case .stopSession: return "stop.fill"
+        case .finishDictation: return "checkmark"
+        case .cancelDictation: return "xmark"
+        }
+    }
+
+    /// What VoiceOver says, where the word on the button is not enough.
+    public var accessibilityLabel: String {
+        switch self {
+        case .catchUp: return "Show Catch-Up"
+        case .liveLine: return "Show latest line"
+        case .startMeeting: return "Record meeting"
+        case .markMoment: return "Mark this moment"
+        case .stopSession, .finishDictation, .cancelDictation: return buttonTitle
+        }
+    }
+
+    /// The buttons a Live Activity shows, in order.
+    ///
+    /// Ambient gets all four: Catch-Up, Meeting, Mark, Stop. A meeting has no Meeting
+    /// button. While Catch-Up is showing, its button reads "Live" and leads back.
+    public static func buttons(for mode: YapLiveSessionMode, showingCatchUp: Bool = false) -> [YapLiveActivityAction] {
+        switch mode {
+        case .ambient, .meeting:
+            var buttons: [YapLiveActivityAction] = [showingCatchUp ? .liveLine : .catchUp]
+            if mode.offersMeetingStart {
+                buttons.append(.startMeeting)
+            }
+            return buttons + [.markMoment, .stopSession]
+        case .voiceBridge:
+            // No conversation of its own to summarize: Catch-Up opens Yap.
+            return [.catchUp, .stopSession]
+        case .dictating:
+            return [.finishDictation, .cancelDictation]
+        case .completed:
+            return []
+        }
+    }
+
+    /// How wide each button in a row is.
+    ///
+    /// Equal widths when every label fits one with `minimumInset` to spare on each side:
+    /// two or three buttons do. Four on an iPhone do not ("Catch-Up" needs more than a
+    /// quarter of the row), so the room left over is shared out equally instead and the
+    /// short labels give way to the long ones. Nothing is ever narrower than its label
+    /// unless the row itself is too narrow for all of them.
+    ///
+    /// - Parameters:
+    ///   - labelWidths: what each button's symbol and word measure.
+    ///   - available: the row's width, without the gaps between buttons.
+    public static func buttonWidths(
+        labelWidths: [Double],
+        available: Double,
+        minimumInset: Double = 8
+    ) -> [Double] {
+        guard !labelWidths.isEmpty, available > 0 else {
+            return labelWidths.map { _ in 0 }
+        }
+        let count = Double(labelWidths.count)
+        let equal = available / count
+        if labelWidths.allSatisfy({ $0 + 2 * minimumInset <= equal }) {
+            return labelWidths.map { _ in equal }
+        }
+        let total = labelWidths.reduce(0, +)
+        if total <= available {
+            let share = (available - total) / count
+            return labelWidths.map { $0 + share }
+        }
+        return labelWidths.map { $0 * available / total }
     }
 }
 

@@ -22,15 +22,18 @@ struct YapLiveActivityWidgetBundle: WidgetBundle {
 /// capture is taking audio in. The keyboard voice bridge is standing by, not recording, so
 /// it gets neither the dot nor a running clock: just a still "Ready".
 struct YapLiveActivityWidget: Widget {
-    /// Tapping the activity itself opens Yap on the session it shows.
-    private static let openURL = URL(string: "yap://live-session")
+    /// Tapping the activity itself opens Yap on the session it shows, or on the whole
+    /// Quick Catch-Up while its bullets are showing.
+    private static func openURL(for state: YapLiveActivityAttributes.ContentState) -> URL? {
+        state.showingCatchUp ? YapLiveActivityAction.catchUp.url : URL(string: "yap://live-session")
+    }
 
     var body: some WidgetConfiguration {
         ActivityConfiguration(for: YapLiveActivityAttributes.self) { context in
             YapLockScreenActivityView(state: context.state)
                 .activityBackgroundTint(Color.black.opacity(0.5))
                 .activitySystemActionForegroundColor(.white)
-                .widgetURL(Self.openURL)
+                .widgetURL(Self.openURL(for: context.state))
         } dynamicIsland: { context in
             let state = context.state
             return DynamicIsland {
@@ -59,7 +62,9 @@ struct YapLiveActivityWidget: Widget {
                         if state.mode == .completed {
                             YapDictationResult(state: state)
                         } else {
-                            YapLiveBody(state: state)
+                            // About as tall as the latest line it stands in for: three
+                            // bullets of one line each, or one of two.
+                            YapLiveBody(state: state, catchUpHeight: 56)
                             YapLiveButtons(state: state)
                         }
                     }
@@ -111,7 +116,7 @@ struct YapLiveActivityWidget: Widget {
                     .font(.footnote.weight(.semibold))
                     .foregroundStyle(.white)
             }
-            .widgetURL(Self.openURL)
+            .widgetURL(Self.openURL(for: state))
             .keylineTint(.white.opacity(0.35))
         }
     }
@@ -124,8 +129,8 @@ private struct YapLockScreenActivityView: View {
 
     var body: some View {
         // The Lock Screen gives a Live Activity at most 160 points of height; these
-        // spacings leave room for a two-line quote.
-        VStack(alignment: .leading, spacing: 9) {
+        // spacings leave room for a two-line quote, or for four lines of Catch-Up.
+        VStack(alignment: .leading, spacing: state.showsCatchUpBullets ? 8 : 9) {
             if state.mode == .completed {
                 YapDictationResult(state: state)
             } else {
@@ -135,6 +140,14 @@ private struct YapLockScreenActivityView: View {
                     Text(state.titleText)
                         .font(.subheadline.weight(.semibold))
                     YapLiveDot(isVisible: state.showsLiveDot, pulses: state.mode == .dictating)
+                    if state.showingCatchUp {
+                        // What the lines below are, and how far back they reach.
+                        Text("Catch-Up · \(state.catchUpWindowMinutes)m")
+                            .font(.footnote.weight(.medium))
+                            .foregroundStyle(.white.opacity(0.6))
+                            .lineLimit(1)
+                            .accessibilityLabel("Catch-Up, last \(state.catchUpWindowMinutes) minutes")
+                    }
                     Spacer(minLength: 8)
                     YapLiveTrailing(state: state, standbyText: "Keyboard ready")
                         .font(.subheadline.weight(.medium))
@@ -147,7 +160,8 @@ private struct YapLockScreenActivityView: View {
             }
         }
         .padding(.horizontal, 16)
-        .padding(.vertical, 12)
+        // Catch-Up gives up a little margin for a fourth line of text.
+        .padding(.vertical, state.showsCatchUpBullets ? 10 : 12)
     }
 }
 
@@ -279,12 +293,77 @@ private struct YapLiveTimer: View {
     }
 }
 
-/// The latest line and the session's counts. With Privacy Lock on the line is the lock
-/// text: the host app never puts spoken words into a locked activity.
-private struct YapLiveBody: View {
-    let state: YapLiveActivityAttributes.ContentState
+/// Quick Catch-Up in the activity: up to three short lines. Each gets two lines of text
+/// when they all fit in `maximumHeight`, and one line ending in an ellipsis when they do
+/// not, so nothing is ever cut off halfway through a line.
+private struct YapCatchUpBullets: View {
+    let bullets: [String]
+    let maximumHeight: CGFloat
 
     var body: some View {
+        YapHeightCap(maximum: maximumHeight) {
+            ViewThatFits(in: .vertical) {
+                list(linesEach: 2)
+                list(linesEach: 1)
+            }
+        }
+    }
+
+    private func list(linesEach: Int) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            ForEach(Array(bullets.enumerated()), id: \.offset) { _, bullet in
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Text("•")
+                        .foregroundStyle(.white.opacity(0.45))
+                        .accessibilityHidden(true)
+                    Text(bullet)
+                        .foregroundStyle(.white.opacity(0.95))
+                        .lineLimit(linesEach)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+        }
+        .font(.footnote)
+    }
+}
+
+/// Offers its content `maximum` points of height and then takes only what the content
+/// uses. A plain `frame(maxHeight:)` would stretch to the maximum and leave a gap.
+private struct YapHeightCap: Layout {
+    let maximum: CGFloat
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        guard let content = subviews.first else { return .zero }
+        let size = content.sizeThatFits(ProposedViewSize(width: proposal.width, height: maximum))
+        return CGSize(width: proposal.width ?? size.width, height: min(size.height, maximum))
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        subviews.first?.place(
+            at: bounds.origin,
+            proposal: ProposedViewSize(width: bounds.width, height: maximum)
+        )
+    }
+}
+
+/// The latest line and the session's counts, or Quick Catch-Up once its button was
+/// pressed. With Privacy Lock on either one is the lock text: the host app never puts
+/// spoken words into a locked activity.
+private struct YapLiveBody: View {
+    let state: YapLiveActivityAttributes.ContentState
+    /// How tall the Catch-Up bullets may be. The Lock Screen leaves 72 points for them
+    /// under its 160-point limit: two bullets of two lines each (71 points), or three of one.
+    var catchUpHeight: CGFloat = 72
+
+    var body: some View {
+        if state.showsCatchUpBullets {
+            YapCatchUpBullets(bullets: state.catchUpBullets, maximumHeight: catchUpHeight)
+        } else {
+            latestLine
+        }
+    }
+
+    private var latestLine: some View {
         VStack(alignment: .leading, spacing: 3) {
             HStack(alignment: .firstTextBaseline, spacing: 6) {
                 if state.isPrivacyLocked {
@@ -294,7 +373,7 @@ private struct YapLiveBody: View {
                 }
                 Text(state.bodyText)
                     .font(.subheadline)
-                    .foregroundStyle(.white.opacity(state.latestSnippet == nil || state.isPrivacyLocked ? 0.7 : 1))
+                    .foregroundStyle(.white.opacity(isQuietLine ? 0.7 : 1))
                     .lineLimit(2)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
@@ -316,68 +395,142 @@ private struct YapLiveBody: View {
             .foregroundStyle(.white.opacity(0.55))
         }
     }
+
+    /// Yap's own words, not something that was said.
+    private var isQuietLine: Bool {
+        state.latestSnippet == nil || state.isPrivacyLocked || state.catchUpNotice != nil
+    }
 }
 
-/// Catch-Up opens Yap; Mark and Stop run in place, from the Lock Screen too. A dictation
-/// has Done and Cancel instead.
+/// Every button runs in place, from the Lock Screen too, and Yap stays closed: Catch-Up
+/// swaps the latest line for the summary, Meeting starts a recording, Mark and Stop do what
+/// they say. A dictation has Done and Cancel instead.
 private struct YapLiveButtons: View {
     let state: YapLiveActivityAttributes.ContentState
 
+    private var actions: [YapLiveActivityAction] {
+        YapLiveActivityAction.buttons(for: state.mode, showingCatchUp: state.showingCatchUp)
+    }
+
+    /// Nothing left to decide once a dictation's words are being cleaned up.
+    private var isSettled: Bool {
+        state.mode == .dictating && !state.isListening
+    }
+
     var body: some View {
-        if state.mode == .dictating {
-            dictationButtons
-        } else {
-            sessionButtons
+        YapPillRow(spacing: 6) {
+            ForEach(actions, id: \.self) { action in
+                button(for: action)
+                    .accessibilityLabel(action.accessibilityLabel)
+            }
         }
+        .frame(height: YapLivePill.height)
+        .opacity(isSettled ? 0.4 : 1)
+        .disabled(isSettled)
     }
 
-    private var dictationButtons: some View {
-        HStack(spacing: 8) {
-            Button(intent: FinishDictationLiveIntent()) {
-                YapLivePill(title: "Done", systemImage: "checkmark", isProminent: true)
+    @ViewBuilder
+    private func button(for action: YapLiveActivityAction) -> some View {
+        switch action {
+        case .catchUp where !state.mode.capturesTurns:
+            // The keyboard voice bridge has no conversation of its own: open Yap's.
+            Link(destination: action.url) {
+                YapLivePill(action)
+            }
+        case .catchUp:
+            Button(intent: YapRefreshCatchUpLiveIntent(showsCatchUp: true)) {
+                YapLivePill(action)
             }
             .buttonStyle(.plain)
-
-            Button(intent: CancelDictationLiveIntent()) {
-                YapLivePill(title: "Cancel", systemImage: "xmark")
+        case .liveLine:
+            Button(intent: YapRefreshCatchUpLiveIntent(showsCatchUp: false)) {
+                YapLivePill(action)
             }
             .buttonStyle(.plain)
-        }
-        // Nothing left to decide once the words are being cleaned up.
-        .opacity(state.isListening ? 1 : 0.4)
-        .disabled(!state.isListening)
-    }
-
-    private var sessionButtons: some View {
-        HStack(spacing: 8) {
-            Link(destination: YapLiveActivityAction.catchUp.url) {
-                YapLivePill(title: "Catch-Up", systemImage: "sparkles")
+        case .startMeeting:
+            Button(intent: YapStartMeetingLiveIntent()) {
+                YapLivePill(action)
             }
-
-            if state.mode.capturesTurns {
-                Button(intent: YapMarkMomentIntent()) {
-                    YapLivePill(title: "Mark", systemImage: "bookmark")
-                }
-                .buttonStyle(.plain)
+            .buttonStyle(.plain)
+        case .markMoment:
+            Button(intent: YapMarkMomentIntent()) {
+                YapLivePill(action)
             }
-
+            .buttonStyle(.plain)
+        case .stopSession:
             Button(intent: YapStopSessionIntent()) {
-                YapLivePill(title: "Stop", systemImage: "stop.fill", symbolColor: .red)
+                YapLivePill(action, symbolColor: .red)
             }
             .buttonStyle(.plain)
+        case .finishDictation:
+            Button(intent: FinishDictationLiveIntent()) {
+                YapLivePill(action, isProminent: true)
+            }
+            .buttonStyle(.plain)
+        case .cancelDictation:
+            Button(intent: CancelDictationLiveIntent()) {
+                YapLivePill(action)
+            }
+            .buttonStyle(.plain)
+        }
+    }
+}
+
+/// Lays the buttons out in one row that fills the width. How wide each one is comes from
+/// `YapLiveActivityAction.buttonWidths`: equal when the labels allow it, by label when
+/// there are four.
+private struct YapPillRow: Layout {
+    var spacing: CGFloat = 6
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let labels = subviews.map { $0.sizeThatFits(.unspecified) }
+        let gaps = spacing * CGFloat(max(0, subviews.count - 1))
+        let natural = labels.reduce(0) { $0 + $1.width } + gaps
+        return CGSize(
+            width: proposal.width ?? natural,
+            height: proposal.height ?? (labels.map(\.height).max() ?? 0)
+        )
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        guard !subviews.isEmpty else { return }
+        let gaps = spacing * CGFloat(subviews.count - 1)
+        let widths = YapLiveActivityAction.buttonWidths(
+            labelWidths: subviews.map { Double($0.sizeThatFits(.unspecified).width) },
+            available: Double(max(0, bounds.width - gaps)),
+            minimumInset: Double(YapLivePill.minimumInset)
+        )
+        var x = bounds.minX
+        for (subview, width) in zip(subviews, widths) {
+            subview.place(
+                at: CGPoint(x: x, y: bounds.minY),
+                proposal: ProposedViewSize(width: CGFloat(width), height: bounds.height)
+            )
+            x += CGFloat(width) + spacing
         }
     }
 }
 
 private struct YapLivePill: View {
+    static let height: CGFloat = 32
+    /// The least room a label keeps on each side inside its capsule.
+    static let minimumInset: CGFloat = 8
+
     let title: String
     let systemImage: String
     var symbolColor: Color = .white
     /// The one main action: a white capsule with dark text.
     var isProminent = false
 
+    init(_ action: YapLiveActivityAction, symbolColor: Color = .white, isProminent: Bool = false) {
+        self.title = action.buttonTitle
+        self.systemImage = action.symbolName
+        self.symbolColor = symbolColor
+        self.isProminent = isProminent
+    }
+
     var body: some View {
-        HStack(spacing: 5) {
+        HStack(spacing: 4) {
             Image(systemName: systemImage)
                 .imageScale(.small)
                 .foregroundStyle(isProminent ? Color.black : symbolColor)
@@ -387,7 +540,7 @@ private struct YapLivePill: View {
         .font(.footnote.weight(.semibold))
         .foregroundStyle(isProminent ? Color.black : Color.white)
         .frame(maxWidth: .infinity)
-        .frame(height: 32)
+        .frame(height: Self.height)
         .background(Color.white.opacity(isProminent ? 0.92 : 0.14), in: Capsule())
         .contentShape(Capsule())
     }

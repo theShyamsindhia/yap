@@ -51,7 +51,7 @@ final class YapIntentRouter {
 struct YapQuickDictateIntent: AppIntent {
     static let title: LocalizedStringResource = "Dictate & Copy with Yap"
     static let description = IntentDescription(
-        "Listens on-device, cleans up what you said, copies it to the clipboard, saves it to Yap's history, and pastes it on your paired Mac when it's in reach.",
+        "Listens on-device, cleans up what you said, copies it to the clipboard, saves it to Yap's history, and pastes it on your paired computer when it's in reach.",
         categoryName: "Dictation"
     )
     /// Recording has to start in the foreground, so Yap opens straight into its listening sheet.

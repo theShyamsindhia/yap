@@ -1,7 +1,9 @@
 import CryptoKit
 import Foundation
+import ImageIO
 import Network
 import SwiftUI
+import UniformTypeIdentifiers
 import XCTest
 
 @testable import yap_helper
@@ -33,6 +35,14 @@ final class PhoneSyncTests: XCTestCase {
         var applyCount = 0
         var historyReloads = 0
         var turns: [YapSyncAmbientTurn] = []
+        /// Stands in for `learned.json` as the app holds it.
+        var learned = LearnedStore()
+        var learnedApplies = 0
+    }
+
+    /// Where a rig reads Vibes and cover art from. Set before the request that reads it.
+    private final class VibesBox: @unchecked Sendable {
+        var environment = PhoneSyncVibesEnvironment()
     }
 
     /// Stands in for this Mac's screen, keyboard focus and keyboard, so a paste in a test never
@@ -100,13 +110,17 @@ final class PhoneSyncTests: XCTestCase {
         let historyURL: URL
         /// Stands in for `~/Library/Logs/yap/iphone.log`, so no test writes to the real one.
         let logURL: URL
+        let vibes: VibesBox
     }
 
     private func makeRig(
         name: String = "rig", pin: String? = nil, maxLogBytes: UInt64 = PhoneSyncProtocol.maxLogFileBytes,
-        recentTurns: ((Date) async -> [YapSyncAmbientTurn])? = nil
+        syncsLearned: Bool = false, recentTurns: ((Date) async -> [YapSyncAmbientTurn])? = nil
     ) -> Rig {
         let app = FakeApp()
+        let vibes = VibesBox()
+        // Never this Mac's real meetings and covers: an empty folder of the test's own.
+        vibes.environment = vibesEnvironment("\(name)-vibes")
         let mac = FakeMac()
         let clock = Clock(t0)
         let dir = tmp.appendingPathComponent(name, isDirectory: true)
@@ -114,7 +128,7 @@ final class PhoneSyncTests: XCTestCase {
         let stateURL = dir.appendingPathComponent("phone-sync-state.json")
         let historyURL = dir.appendingPathComponent("history.jsonl")
         let logURL = dir.appendingPathComponent("Logs/yap/iphone.log")
-        let host = PhoneSyncEngine.Host(
+        var host = PhoneSyncEngine.Host(
             readConfig: { app.config },
             applyConfig: { next in
                 app.config = next
@@ -132,15 +146,39 @@ final class PhoneSyncTests: XCTestCase {
                 mac.typed.append(text)
                 return true
             },
-            pasteSettleDelay: 0
+            pasteSettleDelay: 0,
+            applyLearned: { next in
+                app.learned = next
+                app.learnedApplies += 1
+            },
+            vibesEnvironment: { vibes.environment }
         )
+        if syncsLearned { host.readLearned = { app.learned } }
         let pairing = pin.map { fixed in PhoneSyncPairing(now: { clock.now }, makePIN: { fixed }) }
         let engine = PhoneSyncEngine(
             host: host, devices: PhoneSyncDeviceStore(url: devicesURL), stateURL: stateURL, pairing: pairing,
             diagnosticLog: PhoneSyncDiagnosticLog(url: logURL, maxBytes: maxLogBytes))
         return Rig(
             engine: engine, app: app, mac: mac, clock: clock, devicesURL: devicesURL, stateURL: stateURL,
-            historyURL: historyURL, logURL: logURL)
+            historyURL: historyURL, logURL: logURL, vibes: vibes)
+    }
+
+    /// Folders of the test's own for everything Vibes reads, vault off. The Mac is in India, so
+    /// its days start five and a half hours before UTC's.
+    private func vibesEnvironment(_ name: String) -> PhoneSyncVibesEnvironment {
+        let base = tmp.appendingPathComponent(name, isDirectory: true)
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(identifier: "Asia/Kolkata")!
+        var environment = PhoneSyncVibesEnvironment()
+        environment.meetingsRoot = base.appendingPathComponent("Meetings", isDirectory: true)
+        environment.historyURL = base.appendingPathComponent("history.jsonl")
+        environment.homeCovers = base.appendingPathComponent("home/covers", isDirectory: true)
+        environment.ambientCovers = base.appendingPathComponent("ambient/covers", isDirectory: true)
+        environment.vibeCovers = base.appendingPathComponent("vibes/covers", isDirectory: true)
+        environment.personaURL = base.appendingPathComponent("vibe-persona.json")
+        environment.ambientVaultLocked = false
+        environment.calendar = calendar
+        return environment
     }
 
     private let connection = PhoneSyncConnectionInfo(localHost: "192.168.1.20", port: 48391)
@@ -2424,5 +2462,1484 @@ final class PhoneSyncTests: XCTestCase {
         XCTAssertNil(sync.json["written"])
         XCTAssertEqual(try logLines(rig.logURL).last, "[\(PhoneSyncDictations.timestamp(t0))][Raj’s iPhone] from a sync")
         XCTAssertEqual(try permissions(rig.logURL), 0o600)
+    }
+
+    // MARK: - 12. Learned corrections
+
+    private func learnedRig(_ name: String = "learned") -> Rig {
+        makeRig(name: name, syncsLearned: true)
+    }
+
+    /// The `learnedCorrections` of a sync reply, as the JSON the iPhone decodes.
+    private func corrections(_ rig: Rig, token: String, _ payload: [String: Any] = [:]) async throws -> [[String: Any]] {
+        var body: [String: Any] = ["deviceId": "IPHONE-1", "deviceName": "Raj’s iPhone", "since": 0]
+        body.merge(payload) { _, new in new }
+        let response = await rig.engine.respond(
+            to: try request("POST", "/v1/sync", token: token, json: body), connection: connection)
+        XCTAssertEqual(response.status, 200, String(decoding: response.body, as: UTF8.self))
+        return try XCTUnwrap(try object(response)["learnedCorrections"] as? [[String: Any]])
+    }
+
+    func testLearnedCorrectionsGoToTheIPhoneWithKindAndConfidence() async throws {
+        let rig = learnedRig()
+        rig.app.learned = LearnedStore(entries: [
+            LearnedEntry(heard: "Ania", intended: "Anya", kind: .term, status: .active, count: 3),
+            LearnedEntry(
+                heard: "cloud", intended: "Claude", kind: .termFromWord, status: .active, count: 2, kept: 4,
+                contexts: [LearnedEntry.Context(left: ["ask"], right: ["code"], bundleID: "com.apple.Notes", date: t0)]),
+            // Not trusted yet, and forgotten: neither leaves this Mac.
+            LearnedEntry(heard: "Tanya", intended: "Tania", kind: .term, status: .pending, count: 0),
+            LearnedEntry(heard: "broad", intended: "prod", kind: .confusion, status: .muted, count: 5),
+        ])
+        let token = try await pair(rig)
+
+        let sent = try await corrections(rig, token: token)
+        XCTAssertEqual(sent.count, 2)
+        XCTAssertEqual(
+            Set(sent[0].keys), ["id", "heard", "intended", "kind", "confidence", "count", "updatedAt", "deleted"])
+        XCTAssertEqual(sent[0]["id"] as? String, PhoneSyncCorrections.stableID(forKey: "ania→Anya"))
+        XCTAssertEqual(sent[0]["heard"] as? String, "Ania")
+        XCTAssertEqual(sent[0]["intended"] as? String, "Anya")
+        XCTAssertEqual(sent[0]["kind"] as? String, "term")
+        XCTAssertEqual(sent[0]["confidence"] as? Double, 0.75)
+        XCTAssertEqual(sent[0]["count"] as? Int, 3)
+        XCTAssertEqual(sent[0]["updatedAt"] as? Double, t0.timeIntervalSince1970)
+        XCTAssertEqual(sent[0]["deleted"] as? Bool, false)
+
+        // A correction that involves an everyday word says which words it was seen next to, and
+        // is less sure of itself the more often the word was left alone.
+        XCTAssertEqual(
+            Set(sent[1].keys),
+            [
+                "id", "heard", "intended", "kind", "confidence", "count", "contextBefore", "contextAfter", "updatedAt",
+                "deleted",
+            ])
+        XCTAssertEqual(sent[1]["kind"] as? String, "termFromWord")
+        XCTAssertEqual(sent[1]["confidence"] as? Double, 0.5)
+        XCTAssertEqual(sent[1]["contextBefore"] as? [String], ["ask"])
+        XCTAssertEqual(sent[1]["contextAfter"] as? [String], ["code"])
+        let body = String(describing: sent)
+        XCTAssertFalse(body.contains("com.apple.Notes"), "which app a correction was made in stays on this Mac")
+        XCTAssertFalse(body.contains("Tania"))
+        XCTAssertFalse(body.contains("prod"))
+
+        // Sending is all that happened: `learned.json` was not touched, and the table is kept.
+        XCTAssertEqual(rig.app.learnedApplies, 0)
+        rig.engine.flush()
+        XCTAssertEqual(PhoneSyncState.load(from: rig.stateURL).learned.records.map(\.key), ["ania→Anya", "cloud→Claude"])
+        XCTAssertEqual(try permissions(rig.stateURL), 0o600)
+
+        // The same sync again says the same thing, with the same identifiers and times.
+        rig.clock.now = t0.addingTimeInterval(600)
+        let again = try await corrections(rig, token: token)
+        XCTAssertEqual(again.map { $0["id"] as? String }, sent.map { $0["id"] as? String })
+        XCTAssertEqual(again.map { $0["updatedAt"] as? Double }, sent.map { $0["updatedAt"] as? Double })
+    }
+
+    func testAnOlderIPhoneThatOmitsLearnedCorrectionsStillSyncs() async throws {
+        // A state file from before learned corrections were synced has no `learned` table.
+        let rig = learnedRig()
+        try FileManager.default.createDirectory(
+            at: rig.stateURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let old: [String: Any] = [
+            "version": 1,
+            "vocabulary": ["records": [[
+                "id": "V-KEEP", "key": "t:Kubernetes", "value": "Kubernetes",
+                "updatedAt": t0.timeIntervalSince1970 - 900, "deleted": false,
+            ]]],
+            "snippets": ["records": []],
+        ]
+        try JSONSerialization.data(withJSONObject: old).write(to: rig.stateURL)
+        XCTAssertEqual(PhoneSyncState.load(from: rig.stateURL).vocabulary.records.map(\.id), ["V-KEEP"])
+
+        rig.app.config.vocabulary = ["Kubernetes"]
+        rig.app.config.snippets = ["sig": "Best, Raj"]
+        rig.app.learned = LearnedStore(entries: [
+            LearnedEntry(heard: "Ania", intended: "Anya", kind: .term, status: .active, count: 1),
+        ])
+        let token = try await pair(rig)
+
+        // The body an older build sends: no `learnedCorrections` key at all.
+        let response = await rig.engine.respond(
+            to: try request(
+                "POST", "/v1/sync", token: token,
+                json: [
+                    "deviceId": "IPHONE-1", "deviceName": "Raj’s iPhone", "since": 0,
+                    "vocabulary": [[
+                        "id": "V-PHONE", "spoken": "gonna", "replacement": "going to",
+                        "updatedAt": t0.timeIntervalSince1970 - 60, "deleted": false,
+                    ]],
+                    "snippets": [[
+                        "id": "S-PHONE", "trigger": "addr", "expansion": "12 MG Road",
+                        "updatedAt": t0.timeIntervalSince1970 - 60, "deleted": false,
+                    ]],
+                ]),
+            connection: connection)
+        XCTAssertEqual(response.status, 200)
+        let reply = try JSONDecoder().decode(YapSyncResponse.self, from: response.body)
+        XCTAssertEqual(Set(reply.vocabulary.map(\.id)), ["V-KEEP", "V-PHONE"], "the old table was read, not reset")
+        XCTAssertEqual(Set(reply.snippets.map(\.trigger)), ["sig", "addr"])
+        XCTAssertEqual(rig.app.config.replacements, ["gonna": "going to"])
+        XCTAssertEqual(rig.app.config.snippets, ["sig": "Best, Raj", "addr": "12 MG Road"])
+        // It gets this Mac's corrections anyway (a decoder that does not know the key skips it),
+        // and nothing it left out is taken as a removal.
+        XCTAssertEqual(reply.learnedCorrections?.map(\.intended), ["Anya"])
+        XCTAssertEqual(reply.learnedCorrections?.first?.deleted, false)
+        XCTAssertEqual(rig.app.learnedApplies, 0)
+        XCTAssertEqual(rig.app.learned.entries.map(\.status), [.active])
+
+        // What an older iPhone decodes the reply into: every key it knows is still there.
+        struct OldReply: Decodable {
+            var dictations: [YapSyncDictation]
+            var vocabulary: [YapSyncVocabularyEntry]
+            var snippets: [YapSyncSnippet]
+            var ambientTurns: [YapSyncAmbientTurn]
+            var serverTime: Double
+            var macName: String
+        }
+        XCTAssertEqual(try JSONDecoder().decode(OldReply.self, from: response.body).vocabulary.count, 2)
+
+        // A Mac whose app does not hand over `learned.json` leaves the key out altogether.
+        let plain = makeRig(name: "plain")
+        let plainToken = try await pair(plain)
+        let bare = await plain.engine.respond(
+            to: try request("POST", "/v1/sync", token: plainToken, json: [
+                "deviceId": "IPHONE-1", "since": 0,
+                "learnedCorrections": [["id": "L-1", "heard": "Ania", "intended": "Anya", "updatedAt": 5]],
+            ]),
+            connection: connection)
+        XCTAssertEqual(bare.status, 200)
+        XCTAssertNil(try object(bare)["learnedCorrections"])
+        XCTAssertEqual(plain.app.learnedApplies, 0)
+
+        // The payload decodes with the key missing, null, or holding things that are not hints.
+        for body in [
+            #"{"deviceId":"IPHONE-1","since":0}"#,
+            #"{"deviceId":"IPHONE-1","since":0,"learnedCorrections":null}"#,
+        ] {
+            XCTAssertNil(try JSONDecoder().decode(YapSyncPayload.self, from: Data(body.utf8)).learnedCorrections, body)
+        }
+        let mixed = #"{"learnedCorrections":["nope",7,{"heard":"Ania","intended":"Anya"},{"id":"L-2","heard":"clawd","intended":"Claude","confidence":0.9,"updatedAt":12.5,"deleted":true}]}"#
+        let hints = try XCTUnwrap(try JSONDecoder().decode(YapSyncPayload.self, from: Data(mixed.utf8)).learnedCorrections)
+        XCTAssertEqual(hints.map(\.heard), ["Ania", "clawd"])
+        XCTAssertEqual(hints[0], PhoneSyncCorrectionHint(id: "", heard: "Ania", intended: "Anya", updatedAt: 0))
+        XCTAssertEqual(hints[1].confidence, 0.9)
+        XCTAssertTrue(hints[1].deleted)
+    }
+
+    func testLearnedCorrectionsFromTheIPhoneBecomeCorrectionsOnThisMac() async throws {
+        let rig = learnedRig()
+        rig.app.config.replacements = ["gonna": "going to"]
+        let token = try await pair(rig)
+        let stamp = t0.timeIntervalSince1970
+
+        let payload: [String: Any] = [
+            "learnedCorrections": [
+                ["id": "L-1", "heard": "super base", "intended": "Supabase", "count": 2, "updatedAt": stamp - 30, "deleted": false],
+                // No identifier: this Mac names it after the pair, as the iPhone can too.
+                ["heard": "Ania", "intended": "Anya", "updatedAt": stamp - 20],
+            ],
+            "vocabulary": [[
+                "id": "V-1", "spoken": "Yap", "replacement": "Yap", "updatedAt": stamp - 10, "deleted": false,
+            ]],
+            "snippets": [[
+                "id": "S-1", "trigger": "addr", "expansion": "12 MG Road", "updatedAt": stamp - 10, "deleted": false,
+            ]],
+        ]
+        let sent = try await corrections(rig, token: token, payload)
+
+        // Both are in `learned.json`, classified by this Mac's own rules and switched on.
+        XCTAssertEqual(rig.app.learnedApplies, 1)
+        XCTAssertEqual(rig.app.learned.entries.map(\.id), ["super base→Supabase", "ania→Anya"])
+        let supabase = try XCTUnwrap(rig.app.learned.entry(id: "super base→Supabase"))
+        XCTAssertEqual(supabase.kind, .spelling)
+        XCTAssertEqual(supabase.status, .active)
+        XCTAssertEqual(supabase.count, 2)
+        XCTAssertEqual(supabase.firstSeen, t0)
+        XCTAssertEqual(rig.app.learned.entry(id: "ania→Anya")?.heard, "Ania", "the casing the iPhone heard is kept")
+        XCTAssertEqual(rig.app.learned.entry(id: "ania→Anya")?.kind, .term)
+        // And they work: the next dictation on this Mac is corrected.
+        XCTAssertEqual(
+            LearnedRules(entries: rig.app.learned.entries).apply(to: "ask Ania about super base").text,
+            "ask Anya about Supabase")
+
+        // The iPhone hears them back under the identifiers and times it gave.
+        XCTAssertEqual(sent.map { $0["id"] as? String }, ["L-1", PhoneSyncCorrections.stableID(forKey: "ania→Anya")])
+        XCTAssertEqual(sent.map { $0["updatedAt"] as? Double }, [stamp - 30, stamp - 20])
+        XCTAssertEqual(sent.map { $0["kind"] as? String }, ["spelling", "term"])
+        XCTAssertEqual(sent.map { $0["deleted"] as? Bool }, [false, false])
+
+        // Vocabulary and snippets went through in the same request.
+        XCTAssertEqual(rig.app.config.vocabulary, ["Yap"])
+        XCTAssertEqual(rig.app.config.snippets, ["addr": "12 MG Road"])
+        XCTAssertEqual(rig.app.config.replacements, ["gonna": "going to"])
+        XCTAssertEqual(rig.app.applyCount, 1)
+
+        // The same request again changes nothing anywhere.
+        rig.clock.now = t0.addingTimeInterval(120)
+        let again = try await corrections(rig, token: token, payload)
+        XCTAssertEqual(rig.app.learnedApplies, 1)
+        XCTAssertEqual(rig.app.applyCount, 1)
+        XCTAssertEqual(again.map { $0["id"] as? String }, sent.map { $0["id"] as? String })
+        XCTAssertEqual(again.map { $0["updatedAt"] as? Double }, sent.map { $0["updatedAt"] as? Double })
+        XCTAssertEqual(rig.app.learned.entry(id: "super base→Supabase")?.count, 2)
+
+        // A second iPhone is told about them without having sent anything.
+        let other = try await pair(rig, deviceId: "IPHONE-2", name: "Pooja’s iPhone")
+        let told = try await corrections(rig, token: other, ["deviceId": "IPHONE-2"])
+        XCTAssertEqual(told.map { $0["intended"] as? String }, ["Supabase", "Anya"])
+
+        // A sound-alike of two everyday words needs two sightings here, so one from the iPhone is
+        // kept, watched, and reported as not yet sure.
+        let confusion = try await corrections(rig, token: token, [
+            "learnedCorrections": [["id": "L-3", "heard": "broad", "intended": "prod", "updatedAt": stamp + 200]],
+        ])
+        let prod = try XCTUnwrap(rig.app.learned.entry(id: "broad→prod"))
+        XCTAssertEqual(prod.kind, .confusion)
+        XCTAssertEqual(prod.status, .pending)
+        let reported = try XCTUnwrap(confusion.first { $0["id"] as? String == "L-3" })
+        XCTAssertEqual(reported["deleted"] as? Bool, false)
+        XCTAssertEqual(reported["confidence"] as? Double, 0.25)
+        let later = try await corrections(rig, token: token)
+        XCTAssertEqual(later.first { $0["id"] as? String == "L-3" }?["deleted"] as? Bool, false, "and it is not dropped next time")
+
+        // One that depends on the words around it brings those words with it, tidied up.
+        let contextual = try await corrections(rig, token: token, [
+            "learnedCorrections": [[
+                "id": "L-4", "heard": "cloud", "intended": "Claude", "count": 4, "updatedAt": stamp + 300,
+                "contextBefore": ["Ask", "use", "ask", "two words", "", "with"], "contextAfter": ["code"],
+            ]],
+        ])
+        let claude = try XCTUnwrap(rig.app.learned.entry(id: "cloud→Claude"))
+        XCTAssertEqual(claude.kind, .termFromWord)
+        XCTAssertEqual(claude.status, .active)
+        XCTAssertEqual(claude.count, 4)
+        XCTAssertEqual(claude.contexts.map(\.left), [["ask", "use"], ["with"]])
+        XCTAssertEqual(claude.contexts.map(\.right), [["code"], []])
+        XCTAssertNil(claude.contexts.first?.bundleID)
+        let echoed = try XCTUnwrap(contextual.first { $0["id"] as? String == "L-4" })
+        XCTAssertEqual(echoed["contextBefore"] as? [String], ["with", "ask", "use"])
+        XCTAssertEqual(echoed["contextAfter"] as? [String], ["code"])
+        // The context is there for the Mac to weigh, and a word that sounds alike elsewhere is left alone.
+        XCTAssertEqual(
+            LearnedRules(entries: rig.app.learned.entries).apply(to: "the cloud looked grey today").text,
+            "the cloud looked grey today")
+    }
+
+    func testForgettingALearnedCorrectionTravelsBothWays() async throws {
+        let rig = learnedRig()
+        rig.app.learned = LearnedStore(entries: [
+            LearnedEntry(heard: "Ania", intended: "Anya", kind: .term, status: .active, count: 3),
+            LearnedEntry(heard: "clawd", intended: "Claude", kind: .term, status: .active, count: 2),
+        ])
+        let token = try await pair(rig)
+        let first = try await corrections(rig, token: token)
+        let anya = try XCTUnwrap(first[0]["id"] as? String)
+        let claude = try XCTUnwrap(first[1]["id"] as? String)
+
+        // Forgotten on this Mac: the iPhone is told to remove it, and nothing else about it.
+        rig.app.learned.forget(id: "clawd→Claude")
+        rig.clock.now = t0.addingTimeInterval(60)
+        let afterForget = try await corrections(rig, token: token)
+        let gone = try XCTUnwrap(afterForget.first { $0["id"] as? String == claude })
+        XCTAssertEqual(Set(gone.keys), ["id", "heard", "intended", "updatedAt", "deleted"])
+        XCTAssertEqual(gone["deleted"] as? Bool, true)
+        XCTAssertEqual(gone["heard"] as? String, "clawd")
+        XCTAssertEqual(gone["intended"] as? String, "Claude")
+        XCTAssertEqual(gone["updatedAt"] as? Double, t0.timeIntervalSince1970 + 60)
+        XCTAssertEqual(afterForget.first { $0["id"] as? String == anya }?["deleted"] as? Bool, false)
+
+        // Removed on the iPhone: forgotten here, for good.
+        rig.clock.now = t0.addingTimeInterval(300)
+        let removal: [String: Any] = [
+            "id": anya, "heard": "Ania", "intended": "Anya", "updatedAt": t0.timeIntervalSince1970 + 200, "deleted": true,
+        ]
+        let afterRemoval = try await corrections(rig, token: token, ["learnedCorrections": [removal]])
+        XCTAssertEqual(rig.app.learnedApplies, 1)
+        XCTAssertEqual(rig.app.learned.entry(id: "ania→Anya")?.status, .muted)
+        XCTAssertTrue(LearnedRules(entries: rig.app.learned.entries).isEmpty)
+        XCTAssertEqual(afterRemoval.map { $0["deleted"] as? Bool }, [true, true])
+
+        // An older removal of something still wanted here does not win.
+        rig.app.learned = LearnedStore(entries: [
+            LearnedEntry(heard: "gith hub", intended: "GitHub", kind: .spelling, status: .active, count: 1),
+        ])
+        rig.clock.now = t0.addingTimeInterval(400)
+        let listed = try await corrections(rig, token: token)
+        let github = try XCTUnwrap(listed.first { $0["intended"] as? String == "GitHub" }?["id"] as? String)
+        _ = try await corrections(rig, token: token, [
+            "learnedCorrections": [[
+                "id": github, "heard": "gith hub", "intended": "GitHub",
+                "updatedAt": t0.timeIntervalSince1970 + 100, "deleted": true,
+            ]],
+        ])
+        XCTAssertEqual(rig.app.learned.entry(id: "gith hub→GitHub")?.status, .active)
+
+        // A removal known only by the pair it names still finds the entry.
+        rig.clock.now = t0.addingTimeInterval(500)
+        _ = try await corrections(rig, token: token, [
+            "learnedCorrections": [[
+                "heard": "gith hub", "intended": "GitHub", "updatedAt": t0.timeIntervalSince1970 + 450, "deleted": true,
+            ]],
+        ])
+        XCTAssertEqual(rig.app.learned.entry(id: "gith hub→GitHub")?.status, .muted)
+
+        // So does one that names the pair under an identifier this Mac never heard of, even when
+        // the entry here goes by a name another iPhone gave it.
+        rig.clock.now = t0.addingTimeInterval(600)
+        _ = try await corrections(rig, token: token, [
+            "learnedCorrections": [["id": "FIRST-NAME", "heard": "super base", "intended": "Supabase", "updatedAt": t0.timeIntervalSince1970 + 550]],
+        ])
+        XCTAssertEqual(rig.app.learned.entry(id: "super base→Supabase")?.status, .active)
+        rig.clock.now = t0.addingTimeInterval(700)
+        let renamed = try await corrections(rig, token: token, [
+            "learnedCorrections": [[
+                "id": "OTHER-NAME", "heard": "Super Base", "intended": "Supabase",
+                "updatedAt": t0.timeIntervalSince1970 + 650, "deleted": true,
+            ]],
+        ])
+        XCTAssertEqual(rig.app.learned.entry(id: "super base→Supabase")?.status, .muted)
+        XCTAssertEqual(renamed.first { $0["id"] as? String == "FIRST-NAME" }?["deleted"] as? Bool, true)
+        XCTAssertNil(renamed.first { $0["id"] as? String == "OTHER-NAME" })
+    }
+
+    func testThisMacTurnsDownCorrectionsItWouldNeverLearn() async throws {
+        let rig = learnedRig()
+        // Forgotten here earlier: never learned again, whoever asks.
+        rig.app.learned = LearnedStore(entries: [
+            LearnedEntry(heard: "cloud", intended: "Claude", kind: .termFromWord, status: .muted, count: 4),
+        ])
+        let token = try await pair(rig)
+        let stamp = t0.timeIntervalSince1970
+
+        let sent = try await corrections(rig, token: token, [
+            "learnedCorrections": [
+                ["id": "BAD-1", "heard": "enable", "intended": "disable", "updatedAt": stamp],  // changes the meaning
+                ["id": "BAD-2", "heard": "15", "intended": "16", "updatedAt": stamp],  // numbers
+                ["id": "BAD-3", "heard": "then", "intended": "the", "updatedAt": stamp],  // a stop-word
+                ["id": "BAD-4", "heard": "files", "intended": "file", "updatedAt": stamp],  // grammar
+                ["id": "BAD-5", "heard": "Anya", "intended": "Anya", "updatedAt": stamp],  // nothing to correct
+                ["id": "BAD-6", "heard": "banana", "intended": "Kubernetes", "updatedAt": stamp],  // not a sound-alike
+                ["id": "BAD-7", "heard": "a→b", "intended": "Claude", "updatedAt": stamp],
+                ["id": "BAD-8", "heard": String(repeating: "ania ", count: 20), "intended": "Anya", "updatedAt": stamp],
+                ["id": "BAD-11", "heard": "Ania", "intended": String(repeating: "Anya", count: 40), "updatedAt": stamp],
+                ["id": "BAD-9", "heard": "Ania", "intended": "Anya", "updatedAt": -1],
+                ["id": "BAD-10", "heard": "", "intended": "", "updatedAt": stamp],
+                ["id": "MUTED", "heard": "cloud", "intended": "Claude", "updatedAt": stamp + 50],
+                ["id": "GOOD", "heard": "clawd", "intended": "Claude", "updatedAt": stamp],
+            ],
+        ])
+        XCTAssertEqual(rig.app.learned.entries.map(\.id), ["cloud→Claude", "clawd→Claude"])
+        XCTAssertEqual(rig.app.learned.entry(id: "cloud→Claude")?.status, .muted)
+        XCTAssertEqual(rig.app.learned.entry(id: "clawd→Claude")?.status, .active)
+        // The one it will not take back is answered with a removal, so the iPhone stops offering it.
+        XCTAssertEqual(Set(sent.compactMap { $0["id"] as? String }), ["MUTED", "GOOD"])
+        XCTAssertEqual(sent.first { $0["id"] as? String == "MUTED" }?["deleted"] as? Bool, true)
+        XCTAssertEqual(sent.first { $0["id"] as? String == "GOOD" }?["deleted"] as? Bool, false)
+
+        // With "Learn from my edits" off this Mac takes no new corrections, only removals.
+        rig.app.config.learnFromEdits = false
+        rig.clock.now = t0.addingTimeInterval(100)
+        _ = try await corrections(rig, token: token, [
+            "learnedCorrections": [
+                ["id": "NEW", "heard": "Ania", "intended": "Anya", "updatedAt": stamp + 90],
+                ["id": "GOOD", "heard": "clawd", "intended": "Claude", "updatedAt": stamp + 90, "deleted": true],
+            ],
+        ])
+        XCTAssertNil(rig.app.learned.entry(id: "ania→Anya"))
+        XCTAssertEqual(rig.app.learned.entry(id: "clawd→Claude")?.status, .muted)
+
+        // The pairs this Mac's own learner accepts and refuses, straight from its rules.
+        XCTAssertEqual(PhoneSyncCorrections.kind(heard: "Ania", intended: "Anya"), .term)
+        XCTAssertEqual(PhoneSyncCorrections.kind(heard: "super base", intended: "Supabase"), .spelling)
+        XCTAssertEqual(PhoneSyncCorrections.kind(heard: "cloud", intended: "Claude"), .termFromWord)
+        XCTAssertEqual(PhoneSyncCorrections.kind(heard: "broad", intended: "prod"), .confusion)
+        XCTAssertNil(PhoneSyncCorrections.kind(heard: "start", intended: "stop"))
+        XCTAssertNil(PhoneSyncCorrections.kind(heard: "deploy", intended: "Deploy"))
+        XCTAssertNil(PhoneSyncCorrections.kind(heard: "one two three four", intended: "Claude"))
+    }
+
+    func testBothDevicesLearningTheSamePairKeepOneEntry() async throws {
+        let rig = learnedRig()
+        rig.app.learned = LearnedStore(entries: [
+            LearnedEntry(heard: "Ania", intended: "Anya", kind: .term, status: .active, count: 3),
+        ])
+        let token = try await pair(rig)
+        let mine = PhoneSyncCorrections.stableID(forKey: "ania→Anya")
+        XCTAssertEqual(mine, PhoneSyncText.stableID("yap.learned.v1", "ania→Anya"))
+        XCTAssertEqual(PhoneSyncCorrections.key(heard: "ANIA", intended: "Anya"), "ania→Anya")
+        let first = try await corrections(rig, token: token)
+        XCTAssertEqual(first.map { $0["id"] as? String }, [mine])
+
+        // The iPhone learned it too and named it after the pair: one entry, nothing to do.
+        rig.clock.now = t0.addingTimeInterval(60)
+        let same = try await corrections(rig, token: token, [
+            "learnedCorrections": [["id": mine, "heard": "ania", "intended": "Anya", "updatedAt": t0.timeIntervalSince1970 - 5]],
+        ])
+        XCTAssertEqual(same.count, 1)
+        XCTAssertEqual(same[0]["heard"] as? String, "Ania")
+
+        // Or it made up a name of its own: this Mac's entry stands and the iPhone's copy is retired.
+        let twin = try await corrections(rig, token: token, [
+            "learnedCorrections": [["id": "PHONE-7", "heard": "Ania", "intended": "Anya", "updatedAt": t0.timeIntervalSince1970 - 500]],
+        ])
+        XCTAssertEqual(twin.count, 2)
+        XCTAssertEqual(twin.first { $0["id"] as? String == mine }?["deleted"] as? Bool, false)
+        XCTAssertEqual(twin.first { $0["id"] as? String == "PHONE-7" }?["deleted"] as? Bool, true)
+        XCTAssertEqual(rig.app.learned.entries.count, 1)
+        XCTAssertEqual(rig.app.learned.entries.first?.count, 3)
+        XCTAssertEqual(rig.app.learnedApplies, 0)
+    }
+
+    // MARK: - 13. Vibes
+
+    /// A PNG of one colour, or of noise that no encoder can make small.
+    private func png(width: Int = 96, height: Int = 48, rgb: (UInt8, UInt8, UInt8) = (40, 90, 200), noisy: Bool = false) throws -> Data {
+        var pixels = [UInt8](repeating: 255, count: width * height * 4)
+        var state: UInt64 = 0x9E37_79B9_7F4A_7C15
+        pixels.withUnsafeMutableBufferPointer { buffer in
+            for index in 0..<(width * height) {
+                var color = rgb
+                if noisy {
+                    state = state &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407
+                    color = (UInt8(truncatingIfNeeded: state >> 24), UInt8(truncatingIfNeeded: state >> 32), UInt8(truncatingIfNeeded: state >> 40))
+                }
+                buffer[index * 4] = color.0
+                buffer[index * 4 + 1] = color.1
+                buffer[index * 4 + 2] = color.2
+            }
+        }
+        let provider = try XCTUnwrap(CGDataProvider(data: Data(pixels) as CFData))
+        let image = try XCTUnwrap(CGImage(
+            width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: width * 4,
+            space: try XCTUnwrap(CGColorSpace(name: CGColorSpace.sRGB)),
+            bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue), provider: provider,
+            decode: nil, shouldInterpolate: false, intent: .defaultIntent))
+        let output = NSMutableData()
+        let destination = try XCTUnwrap(
+            CGImageDestinationCreateWithData(output, UTType.png.identifier as CFString, 1, nil))
+        CGImageDestinationAddImage(destination, image, nil)
+        XCTAssertTrue(CGImageDestinationFinalize(destination))
+        return output as Data
+    }
+
+    private func pixelSize(_ data: Data) throws -> (width: Int, height: Int) {
+        let source = try XCTUnwrap(CGImageSourceCreateWithData(data as CFData, nil))
+        let properties = try XCTUnwrap(CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any])
+        return (
+            try XCTUnwrap(properties[kCGImagePropertyPixelWidth] as? Int),
+            try XCTUnwrap(properties[kCGImagePropertyPixelHeight] as? Int)
+        )
+    }
+
+    private func write(_ data: Data, to url: URL) throws {
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try data.write(to: url)
+    }
+
+    /// A finished session whose turns carry moods, ten seconds apart and eight seconds long.
+    @discardableResult
+    private func writeVibeSession(
+        id: String, title: String, startedSecondsAgo: TimeInterval, isAmbient: Bool = false,
+        turns: [(you: Bool, text: String, mood: String?)], sounds: [String] = [], in root: URL
+    ) throws -> URL {
+        let start = t0.addingTimeInterval(-startedSecondsAgo)
+        let doc = MeetingTranscriptDocument(
+            id: id, title: title, createdAt: iso(start),
+            endedAt: iso(start.addingTimeInterval(Double(turns.count) * 10)), status: .completed,
+            captureMode: .singleMic, languageMode: .auto,
+            speakers: [
+                MeetingSpeaker(id: "S0", displayName: "Pooja", isYou: false),
+                MeetingSpeaker(id: "S1", displayName: "Raj", isYou: true),
+            ],
+            segments: turns.enumerated().map { index, turn in
+                MeetingSegment(
+                    speakerId: turn.you ? "S1" : "S0", speakerLabel: turn.you ? "Raj" : "Pooja",
+                    start: Double(index) * 10, end: Double(index) * 10 + 8, text: turn.text, channel: .mixed,
+                    emotion: turn.mood, emotionScore: turn.mood == nil ? nil : 0.9)
+            },
+            soundEvents: sounds.enumerated().map { index, label in
+                MeetingSoundEvent(label: label, category: "reaction", start: Double(index), end: Double(index) + 1, confidence: 0.9)
+            },
+            metrics: MeetingQualityMetadata(durationSeconds: Double(turns.count) * 10),
+            isPinned: false, isAmbient: isAmbient)
+        let dir = root.appendingPathComponent(id, isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        try MeetingStore.saveTranscript(doc, in: dir)
+        return dir
+    }
+
+    private struct VibesFixture {
+        var environment: PhoneSyncVibesEnvironment
+        var standup: URL
+        var ambient: URL
+        var standupCover: Data
+        var homeCover: URL
+        var ambientDayCover: URL
+        var vibeCover: URL
+    }
+
+    /// Two days of a Mac's life: a meeting and four dictations today, an Ambient moment
+    /// yesterday, a meeting from last month, and every kind of cover there is.
+    private func makeVibesFixture(_ environment: PhoneSyncVibesEnvironment) throws -> VibesFixture {
+        let root = environment.meetingsRoot
+        let standup = try writeVibeSession(
+            id: "mtg-standup", title: "Sprint planning", startedSecondsAgo: 3600,
+            turns: [
+                (true, "Let's ship the sync endpoint this week", "happy"),
+                (false, "I can take the artwork cache", "neutral"),
+                (true, "Great, that unblocks the iPhone build", "happy"),
+                (false, "The deadline worries me though", "angry"),
+                (false, "We'll manage", nil),
+            ],
+            sounds: ["Laughter", "Applause", "laughter"], in: root)
+        let ambient = try writeVibeSession(
+            id: "amb-walk", title: "Coffee with Pooja", startedSecondsAgo: 34 * 3600, isAmbient: true,
+            turns: [(false, "The old house felt so quiet", "sad"), (true, "It did, I miss it", "neutral")],
+            sounds: ["Music"], in: root)
+        try writeVibeSession(
+            id: "mtg-old", title: "Quarterly review", startedSecondsAgo: 40 * 86400,
+            turns: [(true, "Old news from last month entirely", "happy")], in: root)
+
+        // The meeting's cover, with the colours and caption the Mac saved beside it.
+        let standupCover = try png(rgb: (51, 102, 204))
+        let standupCoverURL = LocalImageGenerator.meetingCoverURL(meetingDirectory: standup)
+        try write(standupCover, to: standupCoverURL)
+        let palette = CoverColorPalette(
+            dominant: .init(r: 0.2, g: 0.4, b: 0.8), secondary: .init(r: 0.8, g: 0.2, b: 0.4),
+            accent: .init(r: 1, g: 0.8, b: 0))
+        try write(try JSONEncoder().encode(palette), to: CoverColorPalette.sidecarURL(for: standupCoverURL))
+        CoverImageMetadata.save(
+            CoverImageMetadata(line: "Four voices, one plan", motifKey: "m", dominantHue: 0.6, paletteNames: ["blue"], updatedAt: t0),
+            forImageAt: standupCoverURL)
+        // What the brief and the pinned moments say about it.
+        let brief = MeetingBrief(
+            summary: "We agreed to ship the sync endpoint this week.", decisions: ["Pooja owns the artwork cache"])
+        try write(
+            try JSONEncoder().encode(MeetingAgentSurface(panels: [MeetingBriefGenerator.panel(from: brief)])),
+            to: MeetingAgentPanelStore.panelsURL(in: standup))
+        MeetingStore.saveMoments([MeetingMoment(timestampSeconds: 12, userNote: "Ship by Friday")], in: standup)
+        // The Ambient moment has a cover and nothing beside it.
+        try write(try png(rgb: (200, 120, 40)), to: LocalImageGenerator.meetingCoverURL(meetingDirectory: ambient))
+
+        try writeHistory(
+            [
+                HistoryEntry(
+                    at: PhoneSyncDictations.timestamp(t0.addingTimeInterval(-600)), text: "Ship the phone sync build today please",
+                    raw: nil, audioSeconds: 6, transcribeMs: 40, delivery: "pasted", emotion: "happy", emotionScore: 0.9),
+                HistoryEntry(
+                    at: PhoneSyncDictations.timestamp(t0.addingTimeInterval(-500)), text: "Remind me to review the artwork cache",
+                    raw: nil, audioSeconds: 5, transcribeMs: 40, delivery: "pasted", emotion: "happy", emotionScore: 0.8),
+                HistoryEntry(
+                    at: PhoneSyncDictations.timestamp(t0.addingTimeInterval(-400)), text: "Add a note about the release",
+                    raw: nil, audioSeconds: 4, transcribeMs: 40, delivery: "pasted", emotion: "neutral", emotionScore: 0.9),
+                // A "neutral" the tagger was not sure of is a dictation, but not a mood.
+                HistoryEntry(
+                    at: PhoneSyncDictations.timestamp(t0.addingTimeInterval(-300)), text: "Okay sounds fine",
+                    raw: nil, audioSeconds: 3, transcribeMs: 40, delivery: "pasted", emotion: "neutral", emotionScore: 0.2),
+                // Someone else at the keyboard is not the user's voice.
+                HistoryEntry(
+                    at: PhoneSyncDictations.timestamp(t0.addingTimeInterval(-200)), text: "Someone else dictating angrily",
+                    raw: nil, audioSeconds: 9, transcribeMs: 40, delivery: "pasted", emotion: "angry", emotionScore: 0.9,
+                    speaker: "Pooja", isYou: false),
+            ],
+            to: environment.historyURL)
+
+        // Today's Home cover, yesterday's Ambient cover.
+        var home = HomeDayCoverManifest(dayKey: "2027-01-15")
+        let homeCover = HomeDayCoverEvolution.versionImageURL(dayKey: "2027-01-15", version: 1, directory: environment.homeCovers)
+        try write(try png(rgb: (240, 180, 60)), to: homeCover)
+        HomeDayCoverEvolution.recordVersion(
+            version: 1, fileName: homeCover.lastPathComponent, aesthetic: .default, wordsToday: 400, hour: 8,
+            reason: "milestone", captionLine: "A bright, busy morning", automatic: true, now: t0, in: &home)
+        HomeDayCoverEvolution.saveManifest(home, directory: environment.homeCovers)
+
+        var day = AmbientDayCoverManifest(dayKey: "2027-01-14")
+        let ambientDayCover = AmbientDayCoverEvolution.versionImageURL(
+            dayKey: "2027-01-14", version: 1, directory: environment.ambientCovers)
+        try write(try png(rgb: (60, 70, 90)), to: ambientDayCover)
+        day.versions = [CoverVersionEntry(
+            version: 1, fileName: ambientDayCover.lastPathComponent, line: "Rain on the window", motifKey: "rain",
+            dominantHue: 0.6, momentCount: 1, updatedAt: t0)]
+        day.activeVersion = 1
+        AmbientDayCoverEvolution.saveManifest(day, directory: environment.ambientCovers)
+
+        // The Voice Vibe persona and the cover painted for it.
+        VibePersonaGenerator.save(
+            VibePersona(title: "Rapid-Fire Builder", tagline: "You ship in crisp bursts.", fingerprint: "v2|x", generatedAt: iso(t0)),
+            to: environment.personaURL)
+        let vibeCover = environment.vibeCovers.appendingPathComponent("vibe-self-v3-abc123.png")
+        try write(try png(rgb: (120, 40, 160)), to: vibeCover)
+        try write(
+            try JSONSerialization.data(withJSONObject: [
+                "archetypeTitle": "Rapid-Fire Builder", "chillScore": 78, "fileName": vibeCover.lastPathComponent,
+                "line": "Sparks over a calm sea",
+            ]),
+            to: environment.vibeCovers.appendingPathComponent("vibe-self-v3-manifest.json"))
+        return VibesFixture(
+            environment: environment, standup: standup, ambient: ambient, standupCover: standupCover,
+            homeCover: homeCover, ambientDayCover: ambientDayCover, vibeCover: vibeCover)
+    }
+
+    private func get(
+        _ rig: Rig, _ path: String, token: String?, headers: [String: String] = [:]
+    ) async throws -> PhoneSyncHTTPResponse {
+        var request = try request("GET", path, token: token)
+        for (name, value) in headers { request.headers[name] = value }
+        return await rig.engine.respond(to: request, connection: connection)
+    }
+
+    private func vibes(_ rig: Rig, token: String) async throws -> PhoneSyncVibesManifest {
+        let response = try await get(rig, "/v1/vibes", token: token)
+        XCTAssertEqual(response.status, 200, String(decoding: response.body, as: UTF8.self))
+        return try JSONDecoder().decode(PhoneSyncVibesManifest.self, from: response.body)
+    }
+
+    private func isArtworkID(_ id: String?) -> Bool {
+        guard let id else { return false }
+        return id.count == 32 && id.allSatisfy { "0123456789abcdef".contains($0) }
+    }
+
+    func testVibesManifestHasDaysMeetingsMoodsSoundsPalettesAndArtwork() async throws {
+        let rig = makeRig()
+        let fixture = try makeVibesFixture(rig.vibes.environment)
+        let token = try await pair(rig)
+
+        let response = try await get(rig, "/v1/vibes", token: token)
+        XCTAssertEqual(response.status, 200)
+        XCTAssertEqual(response.contentType, "application/json; charset=utf-8")
+        XCTAssertEqual(response.cacheControl, "no-store")
+        let json = try object(response)
+        XCTAssertEqual(
+            Set(json.keys),
+            ["version", "generatedAt", "macName", "timeZone", "ambientLocked", "isPartial", "persona", "days", "meetings", "trends"])
+        let manifest = try JSONDecoder().decode(PhoneSyncVibesManifest.self, from: response.body)
+        XCTAssertEqual(manifest.version, 1)
+        XCTAssertEqual(manifest.generatedAt, "2027-01-15T08:00:00Z")
+        XCTAssertEqual(manifest.macName, "Raj’s MacBook Pro")
+        XCTAssertEqual(manifest.timeZone, "Asia/Kolkata")
+        XCTAssertFalse(manifest.ambientLocked)
+        XCTAssertFalse(manifest.isPartial)
+
+        // Days: newest first, and only the days something happened on.
+        XCTAssertEqual(manifest.days.map(\.date), ["2027-01-15", "2027-01-14"])
+        let today = manifest.days[0]
+        XCTAssertEqual(today.title, "Friday, Jan 15")
+        XCTAssertEqual(today.dictationCount, 4, "someone else's dictation is not counted")
+        XCTAssertEqual(today.meetingCount, 1)
+        XCTAssertEqual(today.ambientCount, 0)
+        XCTAssertEqual(today.lockedCount, 0)
+        XCTAssertEqual(today.turnCount, 5)
+        XCTAssertEqual(today.wordCount, 49)
+        XCTAssertEqual(today.speakingMinutes, 0.6, "16 s in the meeting and 18 s of dictation")
+        XCTAssertEqual(today.listeningMinutes, 0.4)
+        // Your own voice: two upbeat turns in the meeting, two upbeat dictations and a calm one.
+        XCTAssertEqual(today.dominantMood, "happy")
+        XCTAssertEqual(today.dominantMoodLabel, "Upbeat")
+        XCTAssertEqual(today.chillScore, 73)
+        XCTAssertEqual(today.moods.map(\.mood), ["happy", "neutral"])
+        XCTAssertEqual(today.moods.map(\.count), [4, 1])
+        XCTAssertEqual(today.moods.map(\.label), ["Upbeat", "Calm"])
+        XCTAssertEqual(today.moods.map(\.fraction), [0.952, 0.048], "a calm dictation counts for a fifth")
+        XCTAssertEqual(today.conversationMoods.map(\.mood), ["happy", "neutral", "angry"])
+        XCTAssertEqual(today.conversationMoods.map(\.count), [2, 1, 1])
+        XCTAssertEqual(
+            today.topSounds,
+            [
+                PhoneSyncVibeSound(label: "Laughter", category: "reaction", count: 2),
+                PhoneSyncVibeSound(label: "Applause", category: "reaction", count: 1),
+            ])
+        XCTAssertEqual(today.archetype?.title, "Upbeat Catalyst")
+        XCTAssertFalse(try XCTUnwrap(today.archetype?.summary).isEmpty)
+        XCTAssertEqual(today.caption, "A bright, busy morning")
+        XCTAssertEqual(today.artworkSource, "home")
+        XCTAssertTrue(isArtworkID(today.artworkId))
+        XCTAssertTrue(isArtworkID(today.artworkEtag))
+        XCTAssertNotNil(today.palette)
+
+        let yesterday = manifest.days[1]
+        XCTAssertEqual(yesterday.title, "Thursday, Jan 14")
+        XCTAssertEqual(yesterday.ambientCount, 1)
+        XCTAssertEqual(yesterday.meetingCount, 0)
+        XCTAssertEqual(yesterday.dictationCount, 0)
+        XCTAssertEqual(yesterday.dominantMood, "neutral")
+        XCTAssertEqual(yesterday.chillScore, 100)
+        XCTAssertEqual(yesterday.conversationMoods.map(\.mood), ["neutral", "sad"])
+        XCTAssertEqual(yesterday.topSounds.map(\.label), ["Music"])
+        XCTAssertNil(yesterday.archetype, "one mood tag is not a pattern")
+        XCTAssertEqual(yesterday.caption, "Rain on the window")
+        XCTAssertEqual(yesterday.artworkSource, "ambient")
+        XCTAssertTrue(isArtworkID(yesterday.artworkId))
+
+        // Meetings: newest first, the old one included.
+        XCTAssertEqual(manifest.meetings.map(\.id), ["mtg-standup", "amb-walk", "mtg-old"])
+        let standup = manifest.meetings[0]
+        XCTAssertEqual(standup.title, "Sprint planning")
+        XCTAssertEqual(standup.createdAt, "2027-01-15T07:00:00Z")
+        XCTAssertEqual(standup.date, "2027-01-15")
+        XCTAssertEqual(standup.durationSeconds, 50)
+        XCTAssertFalse(standup.isAmbient)
+        XCTAssertFalse(standup.isLocked)
+        XCTAssertEqual(standup.dominantMood, "happy")
+        XCTAssertEqual(standup.chillScore, 61)
+        XCTAssertEqual(standup.moods.map(\.mood), ["happy", "neutral", "angry"])
+        XCTAssertEqual(standup.moods.map(\.fraction), [0.5, 0.25, 0.25])
+        XCTAssertEqual(
+            standup.moodTimeline,
+            [
+                PhoneSyncVibeMoodSample(t: 0, mood: "happy"), PhoneSyncVibeMoodSample(t: 10, mood: "neutral"),
+                PhoneSyncVibeMoodSample(t: 20, mood: "happy"), PhoneSyncVibeMoodSample(t: 30, mood: "angry"),
+            ])
+        XCTAssertEqual(standup.sounds.map(\.label), ["Laughter", "Applause"])
+        XCTAssertEqual(standup.sounds.map(\.count), [2, 1])
+        XCTAssertEqual(standup.speakerCount, 2)
+        XCTAssertEqual(standup.turnCount, 5)
+        XCTAssertEqual(standup.wordCount, 26)
+        XCTAssertEqual(standup.speakingSeconds, 16)
+        XCTAssertEqual(standup.listeningSeconds, 24)
+        XCTAssertEqual(standup.summary, "We agreed to ship the sync endpoint this week.")
+        XCTAssertEqual(standup.highlights, ["Pooja owns the artwork cache", "Ship by Friday"])
+        XCTAssertEqual(standup.caption, "Four voices, one plan")
+        XCTAssertEqual(standup.palette?.dominant.hex, "#3366CC")
+        XCTAssertEqual(standup.palette?.secondary.hex, "#CC3366")
+        XCTAssertEqual(standup.palette?.accent.hex, "#FFCC00")
+        XCTAssertEqual(standup.palette?.dominant.r, 0.2)
+        XCTAssertEqual(standup.palette?.dominant.b, 0.8)
+        XCTAssertEqual(standup.artworkId, PhoneSyncArtwork.id(kind: "meeting", key: "mtg-standup"))
+        XCTAssertTrue(isArtworkID(standup.artworkEtag))
+
+        let walk = manifest.meetings[1]
+        XCTAssertTrue(walk.isAmbient)
+        XCTAssertFalse(walk.isLocked)
+        XCTAssertEqual(walk.createdAt, "2027-01-13T22:00:00Z")
+        XCTAssertEqual(walk.date, "2027-01-14", "half past three in the morning on the 14th, where this Mac is")
+        XCTAssertEqual(walk.title, "Coffee with Pooja")
+        XCTAssertEqual(walk.sounds.map(\.label), ["Music"])
+        XCTAssertNil(walk.summary)
+        XCTAssertEqual(walk.highlights, [])
+        // No colours were saved beside this cover: they are read off the image, and nothing is
+        // written back to the Mac's cover folders by an iPhone asking.
+        let extracted = try XCTUnwrap(walk.palette?.dominant.hex)
+        XCTAssertNotNil(extracted.range(of: "^#[0-9A-F]{6}$", options: .regularExpression), extracted)
+        XCTAssertTrue(isArtworkID(walk.artworkId))
+        XCTAssertFalse(FileManager.default.fileExists(
+            atPath: CoverColorPalette.sidecarURL(for: LocalImageGenerator.meetingCoverURL(meetingDirectory: fixture.ambient)).path))
+        XCTAssertEqual(manifest.meetings[2].title, "Quarterly review")
+        XCTAssertNil(manifest.meetings[2].artworkId, "no cover was ever painted for it")
+        XCTAssertNil(manifest.meetings[2].palette)
+
+        // Every artwork identifier names a different cover.
+        let ids = [today.artworkId, yesterday.artworkId, standup.artworkId, walk.artworkId, manifest.persona?.artworkId]
+        XCTAssertEqual(Set(ids.compactMap { $0 }).count, 5)
+
+        // The persona this Mac last wrote, with its cover.
+        let persona = try XCTUnwrap(manifest.persona)
+        XCTAssertEqual(persona.title, "Rapid-Fire Builder")
+        XCTAssertFalse(persona.summary.isEmpty)
+        XCTAssertEqual(persona.caption, "Sparks over a calm sea")
+        XCTAssertEqual(persona.artworkId, PhoneSyncArtwork.id(kind: "vibe", key: "self"))
+        XCTAssertNotNil(persona.palette)
+
+        // Trends: the week and the month, and a point for each of the last thirty days.
+        let week = manifest.trends.last7Days
+        XCTAssertEqual(week.days, 7)
+        XCTAssertEqual(week.activeDays, 2)
+        XCTAssertEqual(week.dictationCount, 4)
+        XCTAssertEqual(week.meetingCount, 1)
+        XCTAssertEqual(week.ambientCount, 1)
+        XCTAssertEqual(week.turnCount, 7)
+        XCTAssertEqual(week.dominantMood, "happy")
+        XCTAssertEqual(week.chillScore, 78)
+        XCTAssertNil(week.chillChange, "there is no week before to compare with")
+        XCTAssertEqual(week.moods.map(\.mood), ["happy", "neutral"])
+        XCTAssertEqual(week.moods.map(\.count), [4, 2])
+        XCTAssertEqual(week.topSounds.map(\.label), ["Laughter", "Applause", "Music"])
+        XCTAssertEqual(week.topSounds.map(\.count), [2, 1, 1])
+        XCTAssertEqual(week.archetype?.title, "Upbeat Catalyst")
+        XCTAssertEqual(manifest.trends.last30Days.days, 30)
+        XCTAssertEqual(manifest.trends.last30Days.meetingCount, 1, "last month's meeting is outside the window")
+        XCTAssertEqual(manifest.trends.daily.count, 30)
+        XCTAssertEqual(manifest.trends.daily.first?.date, "2026-12-17")
+        XCTAssertEqual(manifest.trends.daily.last?.date, "2027-01-15")
+        XCTAssertEqual(manifest.trends.daily.last?.chillScore, 73)
+        XCTAssertEqual(manifest.trends.daily.last?.sampleCount, 5)
+        XCTAssertEqual(manifest.trends.daily.last?.dominantMood, "happy")
+        XCTAssertNil(manifest.trends.daily.first?.chillScore)
+        XCTAssertEqual(manifest.trends.daily.filter { $0.sampleCount > 0 }.count, 2)
+
+        // The exact shape the iPhone decodes: required keys always, optional ones when known.
+        let days = try XCTUnwrap(json["days"] as? [[String: Any]])
+        XCTAssertEqual(
+            Set(days[0].keys),
+            [
+                "date", "title", "caption", "dominantMood", "dominantMoodLabel", "chillScore", "moods",
+                "conversationMoods", "topSounds", "speakingMinutes", "listeningMinutes", "turnCount", "dictationCount",
+                "meetingCount", "ambientCount", "lockedCount", "wordCount", "archetype", "palette", "artworkId",
+                "artworkEtag", "artworkSource",
+            ])
+        let meetings = try XCTUnwrap(json["meetings"] as? [[String: Any]])
+        XCTAssertEqual(
+            Set(meetings[0].keys),
+            [
+                "id", "title", "createdAt", "date", "durationSeconds", "isAmbient", "isLocked", "dominantMood",
+                "dominantMoodLabel", "chillScore", "moods", "moodTimeline", "sounds", "speakerCount", "turnCount",
+                "wordCount", "speakingSeconds", "listeningSeconds", "summary", "highlights", "caption", "palette",
+                "artworkId", "artworkEtag",
+            ])
+        XCTAssertEqual(
+            Set(meetings[2].keys),
+            [
+                "id", "title", "createdAt", "date", "durationSeconds", "isAmbient", "isLocked", "dominantMood",
+                "dominantMoodLabel", "chillScore", "moods", "moodTimeline", "sounds", "speakerCount", "turnCount",
+                "wordCount", "speakingSeconds", "listeningSeconds", "highlights",
+            ])
+        let palette = try XCTUnwrap(meetings[0]["palette"] as? [String: [String: Any]])
+        XCTAssertEqual(Set(palette.keys), ["dominant", "secondary", "accent"])
+        XCTAssertEqual(Set(try XCTUnwrap(palette["dominant"]).keys), ["hex", "r", "g", "b"])
+        XCTAssertEqual(Set(try XCTUnwrap((meetings[0]["moods"] as? [[String: Any]])?.first).keys), ["mood", "label", "count", "fraction"])
+        XCTAssertEqual(Set(try XCTUnwrap((meetings[0]["sounds"] as? [[String: Any]])?.first).keys), ["label", "category", "count"])
+        XCTAssertEqual(Set(try XCTUnwrap((meetings[0]["moodTimeline"] as? [[String: Any]])?.first).keys), ["t", "mood"])
+        XCTAssertEqual(
+            Set(try XCTUnwrap(json["persona"] as? [String: Any]).keys),
+            ["title", "summary", "generatedAt", "caption", "palette", "artworkId", "artworkEtag"])
+        let trends = try XCTUnwrap(json["trends"] as? [String: Any])
+        XCTAssertEqual(Set(trends.keys), ["last7Days", "last30Days", "daily"])
+        XCTAssertEqual(
+            Set(try XCTUnwrap(trends["last7Days"] as? [String: Any]).keys),
+            [
+                "days", "activeDays", "chillScore", "dominantMood", "dominantMoodLabel", "moods", "topSounds",
+                "speakingMinutes", "listeningMinutes", "turnCount", "dictationCount", "meetingCount", "ambientCount",
+                "wordCount", "archetype",
+            ])
+        XCTAssertEqual(
+            Set(try XCTUnwrap((trends["daily"] as? [[String: Any]])?.last).keys),
+            ["date", "chillScore", "dominantMood", "sampleCount", "speakingMinutes"])
+        XCTAssertEqual(Set(try XCTUnwrap((trends["daily"] as? [[String: Any]])?.first).keys), ["date", "sampleCount", "speakingMinutes"])
+
+        // Nothing that was said goes with it: Vibes are counts, moods and what the user pinned.
+        let text = String(decoding: response.body, as: UTF8.self)
+        for said in ["Let's ship the sync", "deadline worries", "old house", "phone sync build", "Someone else"] {
+            XCTAssertFalse(text.contains(said), said)
+        }
+        XCTAssertFalse(text.contains(tmp.path), "and no path on this Mac")
+
+        // With the covers switched off in Settings, or history off, they are left out.
+        rig.vibes.environment.meetingArtwork = false
+        rig.vibes.environment.ambientArtwork = false
+        rig.vibes.environment.vibeArtwork = false
+        rig.vibes.environment.includesDictations = false
+        let bare = try await vibes(rig, token: token)
+        XCTAssertNil(bare.meetings[0].artworkId)
+        XCTAssertNil(bare.meetings[1].artworkId)
+        XCTAssertNil(bare.days[1].artworkId)
+        XCTAssertNil(bare.persona?.artworkId)
+        XCTAssertEqual(bare.persona?.title, "Rapid-Fire Builder")
+        XCTAssertEqual(bare.days[0].artworkSource, "home")
+        XCTAssertEqual(bare.days[0].dictationCount, 0)
+        XCTAssertEqual(bare.days[0].moods.map(\.count), [2])
+        let hidden = try await get(rig, "/v1/artwork/\(try XCTUnwrap(standup.artworkId))", token: token)
+        XCTAssertEqual(hidden.status, 404)
+    }
+
+    func testVibesNeverLeakWhatTheAmbientVaultLocks() async throws {
+        let rig = makeRig()
+        let fixture = try makeVibesFixture(rig.vibes.environment)
+        let token = try await pair(rig)
+        let before = try await vibes(rig, token: token)
+        let momentCover = try XCTUnwrap(before.meetings[1].artworkId)
+        let dayCover = try XCTUnwrap(before.days[1].artworkId)
+        let momentArt = try await get(rig, "/v1/artwork/\(momentCover)", token: token)
+        XCTAssertEqual(momentArt.status, 200)
+        let dayArt = try await get(rig, "/v1/artwork/\(dayCover)", token: token)
+        XCTAssertEqual(dayArt.status, 200)
+
+        // The moment is sealed on disk. Whatever cover was painted from it stays beside it.
+        var unlockAttempts = 0
+        let backend = SoftwareVaultBackend(onAuthorize: { _, _ in unlockAttempts += 1 })
+        _ = try AmbientVault.sealSession(in: fixture.ambient, backend: backend)
+        XCTAssertTrue(AmbientVault.isSessionEncrypted(in: fixture.ambient))
+        try write(try png(rgb: (200, 120, 40)), to: LocalImageGenerator.meetingCoverURL(meetingDirectory: fixture.ambient))
+
+        let response = try await get(rig, "/v1/vibes", token: token)
+        XCTAssertEqual(response.status, 200)
+        let sealed = try JSONDecoder().decode(PhoneSyncVibesManifest.self, from: response.body)
+        XCTAssertFalse(sealed.ambientLocked, "the vault setting is off; this one moment is sealed")
+        let moment = try XCTUnwrap(sealed.meetings.first { $0.id == "amb-walk" })
+        XCTAssertEqual(
+            moment,
+            PhoneSyncVibeMeeting(
+                id: "amb-walk", title: "Locked moment", createdAt: "2027-01-13T22:00:00Z", date: "2027-01-14",
+                durationSeconds: 20, isAmbient: true, isLocked: true, moods: [], moodTimeline: [], sounds: [],
+                speakerCount: 0, turnCount: 0, wordCount: 0, speakingSeconds: 0, listeningSeconds: 0, highlights: []))
+        let raw = try XCTUnwrap((try object(response)["meetings"] as? [[String: Any]])?.first { $0["id"] as? String == "amb-walk" })
+        XCTAssertEqual(
+            Set(raw.keys),
+            [
+                "id", "title", "createdAt", "date", "durationSeconds", "isAmbient", "isLocked", "moods", "moodTimeline",
+                "sounds", "speakerCount", "turnCount", "wordCount", "speakingSeconds", "listeningSeconds", "highlights",
+            ])
+
+        // Its day says one moment is locked and nothing more, and the day's Ambient cover is gone.
+        let day = try XCTUnwrap(sealed.days.first { $0.date == "2027-01-14" })
+        XCTAssertEqual(day.lockedCount, 1)
+        XCTAssertEqual(day.ambientCount, 0)
+        XCTAssertEqual(day.turnCount, 0)
+        XCTAssertEqual(day.wordCount, 0)
+        XCTAssertEqual(day.moods, [])
+        XCTAssertEqual(day.conversationMoods, [])
+        XCTAssertEqual(day.topSounds, [])
+        XCTAssertNil(day.dominantMood)
+        XCTAssertNil(day.artworkId)
+        XCTAssertNil(day.palette)
+        XCTAssertNil(day.caption)
+        XCTAssertEqual(sealed.trends.last7Days.ambientCount, 0)
+        XCTAssertEqual(sealed.trends.last7Days.topSounds.map(\.label), ["Laughter", "Applause"])
+        XCTAssertEqual(sealed.trends.last7Days.turnCount, 5)
+
+        let text = String(decoding: response.body, as: UTF8.self)
+        for secret in ["Coffee with Pooja", "old house", "miss it", "Music", "Rain on the window", "sad"] {
+            XCTAssertFalse(text.contains(secret), secret)
+        }
+        // Everything else is as it was.
+        XCTAssertEqual(sealed.meetings.first { $0.id == "mtg-standup" }, before.meetings[0])
+        XCTAssertEqual(sealed.days[0], before.days[0])
+
+        // The covers an iPhone knew about a minute ago are refused now, cached copy or not.
+        for id in [momentCover, dayCover] {
+            let refused = try await get(rig, "/v1/artwork/\(id)", token: token)
+            XCTAssertEqual(refused.status, 404, id)
+            XCTAssertEqual(try object(refused) as? [String: String], ["error": "Not found"])
+            let revalidated = try await get(
+                rig, "/v1/artwork/\(id)", token: token, headers: ["if-none-match": "\"\(before.meetings[1].artworkEtag ?? "")\""])
+            XCTAssertEqual(revalidated.status, 404, "a locked cover is not confirmed as unchanged either")
+        }
+        XCTAssertEqual(unlockAttempts, 0, "and nothing ever asked for Touch ID")
+
+        // The vault switched on in Settings: every Ambient moment is withheld, sealed yet or not.
+        let plain = try writeVibeSession(
+            id: "amb-plain", title: "Dinner plans", startedSecondsAgo: 1800, isAmbient: true,
+            turns: [(false, "Let's try the new ramen place", "happy")], sounds: ["Clinking"], in: rig.vibes.environment.meetingsRoot)
+        try write(try png(), to: LocalImageGenerator.meetingCoverURL(meetingDirectory: plain))
+        let open = try await vibes(rig, token: token)
+        XCTAssertEqual(open.meetings.first { $0.id == "amb-plain" }?.title, "Dinner plans")
+        let plainCover = try XCTUnwrap(open.meetings.first { $0.id == "amb-plain" }?.artworkId)
+
+        rig.vibes.environment.ambientVaultLocked = true
+        let lockedResponse = try await get(rig, "/v1/vibes", token: token)
+        let locked = try JSONDecoder().decode(PhoneSyncVibesManifest.self, from: lockedResponse.body)
+        XCTAssertTrue(locked.ambientLocked)
+        let ambient = locked.meetings.filter(\.isAmbient)
+        XCTAssertEqual(Set(ambient.map(\.id)), ["amb-walk", "amb-plain"])
+        for item in ambient {
+            XCTAssertTrue(item.isLocked)
+            XCTAssertEqual(item.title, "Locked moment")
+            XCTAssertNil(item.artworkId)
+            XCTAssertNil(item.dominantMood)
+            XCTAssertEqual(item.sounds, [])
+            XCTAssertEqual(item.wordCount, 0)
+        }
+        XCTAssertEqual(locked.days[0].lockedCount, 1)
+        XCTAssertEqual(locked.days[0].ambientCount, 0)
+        XCTAssertEqual(locked.days[0].topSounds.map(\.label), ["Laughter", "Applause"])
+        XCTAssertEqual(locked.days[0].artworkSource, "home", "the Home cover is drawn from dictation counts, not from Ambient")
+        let lockedText = String(decoding: lockedResponse.body, as: UTF8.self)
+        for secret in ["Dinner plans", "ramen", "Clinking", "Coffee with Pooja"] {
+            XCTAssertFalse(lockedText.contains(secret), secret)
+        }
+        let refused = try await get(rig, "/v1/artwork/\(plainCover)", token: token)
+        XCTAssertEqual(refused.status, 404)
+        // Meetings are not Ambient: the vault does not touch them.
+        XCTAssertEqual(locked.meetings.first { $0.id == "mtg-standup" }?.title, "Sprint planning")
+        XCTAssertNotNil(locked.meetings.first { $0.id == "mtg-standup" }?.artworkId)
+        XCTAssertEqual(unlockAttempts, 0)
+
+        // A sealed moment whose envelope has gone missing is still sealed: its summary says so,
+        // and the cover left beside it stays where it is.
+        rig.vibes.environment.ambientVaultLocked = false
+        try FileManager.default.removeItem(at: AmbientVault.envelopeURL(in: fixture.ambient))
+        XCTAssertFalse(AmbientVault.isSessionEncrypted(in: fixture.ambient))
+        let orphaned = try await vibes(rig, token: token)
+        let orphan = try XCTUnwrap(orphaned.meetings.first { $0.id == "amb-walk" })
+        XCTAssertTrue(orphan.isLocked)
+        XCTAssertEqual(orphan.title, "Locked moment")
+        XCTAssertNil(orphan.artworkId)
+        XCTAssertEqual(orphaned.days.first { $0.date == "2027-01-14" }?.lockedCount, 1)
+        XCTAssertNil(orphaned.days.first { $0.date == "2027-01-14" }?.artworkId)
+        for id in [momentCover, dayCover] {
+            let refused = try await get(rig, "/v1/artwork/\(id)", token: token)
+            XCTAssertEqual(refused.status, 404, id)
+        }
+        XCTAssertEqual(orphaned.meetings.first { $0.id == "amb-plain" }?.title, "Dinner plans", "the vault is off again")
+
+        // An engine the app has not told about the vault assumes it is locked.
+        XCTAssertTrue(PhoneSyncVibesEnvironment().ambientVaultLocked)
+    }
+
+    func testVibesAndArtworkNeedAPairedIPhoneAndRefuseBrowsers() async throws {
+        let rig = makeRig()
+        _ = try makeVibesFixture(rig.vibes.environment)
+        let token = try await pair(rig)
+        let cover = PhoneSyncArtwork.id(kind: "meeting", key: "mtg-standup")
+        let good = try await get(rig, "/v1/artwork/\(cover)", token: token)
+        XCTAssertEqual(good.status, 200)
+
+        for path in ["/v1/vibes", "/v1/artwork/\(cover)", "/v1/artwork/../../etc/passwd", "/v1/artwork/"] {
+            // No token, a token nobody was given, and one that is not a token at all.
+            for candidate in [nil, PhoneSyncCrypto.makeToken(), "abc"] {
+                let response = try await get(rig, path, token: candidate)
+                XCTAssertEqual(response.status, 401, path)
+                XCTAssertEqual(response.headers["WWW-Authenticate"], "Bearer")
+                XCTAssertEqual(try object(response) as? [String: String], ["error": "Unauthorized"])
+                XCTAssertEqual(response.contentType, "application/json; charset=utf-8")
+                XCTAssertEqual(response.cacheControl, "no-store")
+            }
+            // A page in a browser on this network sends `Origin`, and gets nothing even with a token.
+            let browser = try await get(rig, path, token: token, headers: ["origin": "http://192.168.1.20:48391"])
+            XCTAssertEqual(browser.status, 403, path)
+            XCTAssertEqual(try object(browser) as? [String: String], ["error": "Forbidden"])
+            XCTAssertNil(browser.headers["ETag"])
+        }
+        for (method, path) in [("POST", "/v1/vibes"), ("PUT", "/v1/vibes"), ("POST", "/v1/artwork/\(cover)"), ("DELETE", "/v1/artwork/\(cover)")] {
+            var request = try request(method, path, token: token)
+            request.body = Data()
+            let response = await rig.engine.respond(to: request, connection: connection)
+            XCTAssertEqual(response.status, 405, "\(method) \(path)")
+            XCTAssertEqual(response.headers["Allow"], "GET")
+        }
+
+        // Unpairing the iPhone ends its access to both.
+        XCTAssertTrue(rig.engine.devices.unpair(deviceId: "IPHONE-1"))
+        let vibesAfter = try await get(rig, "/v1/vibes", token: token)
+        XCTAssertEqual(vibesAfter.status, 401)
+        let artAfter = try await get(rig, "/v1/artwork/\(cover)", token: token)
+        XCTAssertEqual(artAfter.status, 401)
+        XCTAssertFalse(String(decoding: artAfter.body, as: UTF8.self).contains("PNG"))
+    }
+
+    func testVibesReadsEachTranscriptOnceUntilItChanges() async throws {
+        let environment = vibesEnvironment("cache")
+        let fixture = try makeVibesFixture(environment)
+        let store = PhoneSyncVibesStore()
+        XCTAssertEqual(store.work, PhoneSyncVibesStore.Work(), "a store nobody has asked does nothing")
+
+        let first = await store.manifest(environment: environment, macName: "Mac", now: t0)
+        XCTAssertEqual(store.work.transcriptsParsed, 3)
+        let second = await store.manifest(environment: environment, macName: "Mac", now: t0)
+        XCTAssertEqual(second, first)
+        XCTAssertEqual(store.work.transcriptsParsed, 3, "nothing on disk changed, so nothing was read again")
+
+        // One transcript is rewritten: that one is read again, the others are not.
+        try writeVibeSession(
+            id: "mtg-standup", title: "Sprint planning", startedSecondsAgo: 3600,
+            turns: [(true, "A much shorter meeting after all", "sad")], in: environment.meetingsRoot)
+        let third = await store.manifest(environment: environment, macName: "Mac", now: t0)
+        XCTAssertEqual(store.work.transcriptsParsed, 4)
+        XCTAssertEqual(third.meetings[0].dominantMood, "sad")
+        XCTAssertEqual(third.meetings[0].turnCount, 1)
+        XCTAssertEqual(third.meetings[0].artworkId, first.meetings[0].artworkId, "the cover is still the cover")
+
+        // A cover is prepared once, and covers are served without reading any transcript.
+        let id = try XCTUnwrap(first.meetings[0].artworkId)
+        for _ in 0..<3 {
+            let response = await store.artwork(id: id, ifNoneMatch: nil, environment: environment, now: t0)
+            XCTAssertEqual(response.status, 200)
+            XCTAssertEqual(response.body, fixture.standupCover)
+        }
+        XCTAssertEqual(store.work, PhoneSyncVibesStore.Work(transcriptsParsed: 4, imagesPrepared: 1))
+        let fresh = PhoneSyncVibesStore()
+        let cold = await fresh.artwork(id: id, ifNoneMatch: nil, environment: environment, now: t0)
+        XCTAssertEqual(cold.status, 200)
+        XCTAssertEqual(fresh.work, PhoneSyncVibesStore.Work(transcriptsParsed: 0, imagesPrepared: 1))
+
+        // A Mac with years of meetings answers within its budget, says the answer is partial,
+        // and gets further every time it is asked.
+        var hurried = environment
+        hurried.readBudget = 0
+        let slow = PhoneSyncVibesStore()
+        let one = await slow.manifest(environment: hurried, macName: "Mac", now: t0)
+        XCTAssertTrue(one.isPartial)
+        XCTAssertEqual(slow.work.transcriptsParsed, 1)
+        XCTAssertEqual(one.meetings.map(\.id), ["mtg-standup", "amb-walk", "mtg-old"], "every meeting is still listed")
+        XCTAssertNotNil(one.meetings[0].dominantMood)
+        XCTAssertNil(one.meetings[1].dominantMood)
+        XCTAssertEqual(one.meetings[1].title, "Coffee with Pooja")
+        let two = await slow.manifest(environment: hurried, macName: "Mac", now: t0)
+        XCTAssertTrue(two.isPartial)
+        let three = await slow.manifest(environment: hurried, macName: "Mac", now: t0)
+        XCTAssertFalse(three.isPartial)
+        XCTAssertEqual(three, third)
+        XCTAssertEqual(slow.work.transcriptsParsed, 3)
+
+        // An empty Mac has an empty manifest, not an error.
+        let empty = await PhoneSyncVibesStore().manifest(environment: vibesEnvironment("empty"), macName: "Mac", now: t0)
+        XCTAssertEqual(empty.days, [])
+        XCTAssertEqual(empty.meetings, [])
+        XCTAssertNil(empty.persona)
+        XCTAssertEqual(empty.trends.daily.count, 30)
+        XCTAssertEqual(empty.trends.last7Days.activeDays, 0)
+        XCTAssertNil(empty.trends.last7Days.chillScore)
+    }
+
+    // MARK: - 14. Cover art
+
+    func testArtworkServesTheCoverWithAnETagAndAnswersNotModified() async throws {
+        let rig = makeRig()
+        let fixture = try makeVibesFixture(rig.vibes.environment)
+        let token = try await pair(rig)
+        let manifest = try await vibes(rig, token: token)
+        let id = try XCTUnwrap(manifest.meetings[0].artworkId)
+        let etag = try XCTUnwrap(manifest.meetings[0].artworkEtag)
+
+        let response = try await get(rig, "/v1/artwork/\(id)", token: token)
+        XCTAssertEqual(response.status, 200)
+        XCTAssertEqual(response.body, fixture.standupCover, "a small PNG is sent as it is")
+        XCTAssertEqual(response.contentType, "image/png")
+        XCTAssertEqual(response.headers, ["ETag": "\"\(etag)\""])
+        XCTAssertEqual(response.cacheControl, "private, max-age=3600")
+
+        // The iPhone has it already: 304, the same validator, no body.
+        for header in ["\"\(etag)\"", etag, "W/\"\(etag)\"", "\"0000\", \"\(etag)\"", "*"] {
+            let cached = try await get(rig, "/v1/artwork/\(id)", token: token, headers: ["if-none-match": header])
+            XCTAssertEqual(cached.status, 304, header)
+            XCTAssertEqual(cached.body, Data())
+            XCTAssertEqual(cached.headers, ["ETag": "\"\(etag)\""])
+            XCTAssertEqual(cached.cacheControl, "private, max-age=3600")
+        }
+        for header in ["\"0000\"", "", "\"\(etag)x\"", "\"\(manifest.days[0].artworkEtag ?? "")\""] {
+            let stale = try await get(rig, "/v1/artwork/\(id)", token: token, headers: ["if-none-match": header])
+            XCTAssertEqual(stale.status, 200, header)
+            XCTAssertEqual(stale.body, fixture.standupCover)
+        }
+
+        // Every cover in the manifest can be fetched, each under its own validator.
+        var fetched: [String: Data] = [:]
+        for (artworkId, artworkEtag, file) in [
+            (manifest.days[0].artworkId, manifest.days[0].artworkEtag, fixture.homeCover),
+            (manifest.days[1].artworkId, manifest.days[1].artworkEtag, fixture.ambientDayCover),
+            (manifest.persona?.artworkId, manifest.persona?.artworkEtag, fixture.vibeCover),
+        ] {
+            let art = try await get(rig, "/v1/artwork/\(try XCTUnwrap(artworkId))", token: token)
+            XCTAssertEqual(art.status, 200)
+            XCTAssertEqual(art.body, try Data(contentsOf: file))
+            XCTAssertEqual(art.headers["ETag"], "\"\(try XCTUnwrap(artworkEtag))\"")
+            fetched[try XCTUnwrap(artworkEtag)] = art.body
+        }
+        XCTAssertEqual(fetched.count, 3)
+
+        // A day of dictation and nothing else has a Home cover too, and it is served like the rest.
+        try writeHistory(
+            [HistoryEntry(
+                at: PhoneSyncDictations.timestamp(t0.addingTimeInterval(-3 * 86400)), text: "A quiet day of notes",
+                raw: nil, audioSeconds: 4, transcribeMs: 40, delivery: "pasted")],
+            to: rig.vibes.environment.historyURL)
+        var quiet = HomeDayCoverManifest(dayKey: "2027-01-12")
+        let quietCover = HomeDayCoverEvolution.versionImageURL(
+            dayKey: "2027-01-12", version: 2, directory: rig.vibes.environment.homeCovers)
+        try write(try png(rgb: (90, 90, 120)), to: quietCover)
+        HomeDayCoverEvolution.recordVersion(
+            version: 2, fileName: quietCover.lastPathComponent, aesthetic: .default, wordsToday: 200, hour: 14,
+            reason: "milestone", captionLine: "Notes in the afternoon", automatic: true, now: t0, in: &quiet)
+        HomeDayCoverEvolution.saveManifest(quiet, directory: rig.vibes.environment.homeCovers)
+        let withQuiet = try await vibes(rig, token: token)
+        let quietDay = try XCTUnwrap(withQuiet.days.first { $0.date == "2027-01-12" })
+        XCTAssertEqual(quietDay.dictationCount, 1)
+        XCTAssertEqual(quietDay.meetingCount, 0)
+        XCTAssertEqual(quietDay.moods, [])
+        XCTAssertEqual(quietDay.caption, "Notes in the afternoon")
+        let quietArt = try await get(rig, "/v1/artwork/\(try XCTUnwrap(quietDay.artworkId))", token: token)
+        XCTAssertEqual(quietArt.status, 200)
+        XCTAssertEqual(quietArt.body, try Data(contentsOf: quietCover))
+
+        // The Mac repaints the cover: same identifier, new validator, new bytes.
+        let repainted = try png(width: 80, height: 80, rgb: (10, 160, 90))
+        try write(repainted, to: LocalImageGenerator.meetingCoverURL(meetingDirectory: fixture.standup))
+        let next = try await vibes(rig, token: token)
+        XCTAssertEqual(next.meetings[0].artworkId, id)
+        let nextEtag = try XCTUnwrap(next.meetings[0].artworkEtag)
+        XCTAssertNotEqual(nextEtag, etag)
+        let refreshed = try await get(rig, "/v1/artwork/\(id)", token: token, headers: ["if-none-match": "\"\(etag)\""])
+        XCTAssertEqual(refreshed.status, 200)
+        XCTAssertEqual(refreshed.body, repainted)
+        XCTAssertEqual(refreshed.headers["ETag"], "\"\(nextEtag)\"")
+        let settled = try await get(rig, "/v1/artwork/\(id)", token: token, headers: ["if-none-match": "\"\(nextEtag)\""])
+        XCTAssertEqual(settled.status, 304)
+
+        // The cover is deleted: the identifier stops working.
+        try FileManager.default.removeItem(at: LocalImageGenerator.meetingCoverURL(meetingDirectory: fixture.standup))
+        let deleted = try await get(rig, "/v1/artwork/\(id)", token: token, headers: ["if-none-match": "\"\(nextEtag)\""])
+        XCTAssertEqual(deleted.status, 404)
+
+        // Something in a cover's place that is not an image is not served as one.
+        try write(Data("<html>not a picture</html>".utf8), to: LocalImageGenerator.meetingCoverURL(meetingDirectory: fixture.standup))
+        let junk = try await get(rig, "/v1/artwork/\(id)", token: token)
+        XCTAssertEqual(junk.status, 404)
+    }
+
+    func testArtworkRefusesTraversalUnknownIDsAndSymlinks() async throws {
+        let rig = makeRig()
+        let fixture = try makeVibesFixture(rig.vibes.environment)
+        let environment = rig.vibes.environment
+        let token = try await pair(rig)
+        let fm = FileManager.default
+        // Something private, outside every folder Yap keeps covers in.
+        let secret = tmp.appendingPathComponent("secret.png")
+        try write(try png(rgb: (255, 0, 0)), to: secret)
+
+        // Only 32 lowercase hex characters name a cover. Nothing else reaches the disk at all.
+        let known = PhoneSyncArtwork.id(kind: "meeting", key: "mtg-standup")
+        for path in [
+            "/v1/artwork/", "/v1/artwork/..", "/v1/artwork/../sync", "/v1/artwork/../../etc/passwd",
+            "/v1/artwork/..%2F..%2Fsecret.png", "/v1/artwork/%2e%2e%2fsecret.png", "/v1/artwork/secret.png",
+            "/v1/artwork/cover-v2.png", "/v1/artwork/mtg-standup", "/v1/artwork/\(known)/", "/v1/artwork/\(known)/..",
+            "/v1/artwork/\(known.uppercased())", "/v1/artwork/\(known)0", "/v1/artwork/\(known.dropLast())",
+            "/v1/artwork//\(known)", "/v1/artwork/\(known).png", "/v1/artwork/\(secret.path)",
+            "/v1/artwork/" + String(repeating: "g", count: 32),
+        ] {
+            let response = try await get(rig, path, token: token)
+            XCTAssertEqual(response.status, 400, path)
+            XCTAssertEqual(try object(response) as? [String: String], ["error": "Invalid artwork id"], path)
+        }
+        XCTAssertFalse(PhoneSyncArtwork.isWellFormed("../" + String(repeating: "a", count: 29)))
+        XCTAssertTrue(PhoneSyncArtwork.isWellFormed(known))
+        // Well formed, and no cover has that name.
+        for id in [String(repeating: "0", count: 32), PhoneSyncArtwork.id(kind: "meeting", key: "mtg-old"), PhoneSyncArtwork.id(kind: "meeting", key: "../secret")] {
+            let response = try await get(rig, "/v1/artwork/\(id)", token: token)
+            XCTAssertEqual(response.status, 404, id)
+            XCTAssertEqual(try object(response) as? [String: String], ["error": "Not found"])
+        }
+        let noSlash = try await get(rig, "/v1/artwork", token: token)
+        XCTAssertEqual(noSlash.status, 404)
+
+        // A cover that is a link to a file elsewhere is not a cover.
+        let linked = try writeVibeSession(
+            id: "mtg-link", title: "Linked", startedSecondsAgo: 120, turns: [(true, "Nothing to see here", nil)],
+            in: environment.meetingsRoot)
+        try fm.createSymbolicLink(at: LocalImageGenerator.meetingCoverURL(meetingDirectory: linked), withDestinationURL: secret)
+        // A session folder that is a link is not a session.
+        let outside = try writeVibeSession(
+            id: "mtg-outside", title: "Outside", startedSecondsAgo: 60, turns: [(true, "Kept somewhere else", nil)],
+            in: tmp.appendingPathComponent("elsewhere", isDirectory: true))
+        try write(try png(), to: LocalImageGenerator.meetingCoverURL(meetingDirectory: outside))
+        try fm.createSymbolicLink(at: environment.meetingsRoot.appendingPathComponent("mtg-outside"), withDestinationURL: outside)
+        // A manifest on disk that names a path, a link, or a file of the wrong kind names no cover.
+        try fm.createSymbolicLink(
+            at: environment.homeCovers.appendingPathComponent("home-2027-01-15-v3-v7.png"), withDestinationURL: secret)
+        try write(try png(), to: environment.homeCovers.appendingPathComponent("notes.png"))
+        for name in [
+            "../../secret.png", secret.path, "home-2027-01-15-v3-v7.png", "notes.png", "home-/../../secret.png",
+            "home-..png", ".home-hidden.png", "home-2027-01-15-v3-v1.png/../../../secret.png", "home-cover.jpg", "",
+        ] {
+            var manifest = HomeDayCoverManifest(dayKey: "2027-01-15")
+            HomeDayCoverEvolution.recordVersion(
+                version: 1, fileName: name, aesthetic: .default, wordsToday: 400, hour: 8, reason: "milestone",
+                captionLine: "Never shown", automatic: true, now: t0, in: &manifest)
+            HomeDayCoverEvolution.saveManifest(manifest, directory: environment.homeCovers)
+            let listed = try await vibes(rig, token: token)
+            XCTAssertNil(listed.days[0].artworkId, name)
+            XCTAssertNil(listed.days[0].caption, name)
+            let response = try await get(rig, "/v1/artwork/\(PhoneSyncArtwork.id(kind: "day", key: "2027-01-15"))", token: token)
+            XCTAssertEqual(response.status, 404, name)
+        }
+
+        let listed = try await vibes(rig, token: token)
+        XCTAssertEqual(listed.meetings.map(\.id), ["mtg-link", "mtg-standup", "amb-walk", "mtg-old"])
+        XCTAssertNil(listed.meetings[0].artworkId)
+        XCTAssertNil(listed.meetings[0].palette)
+        for id in [PhoneSyncArtwork.id(kind: "meeting", key: "mtg-link"), PhoneSyncArtwork.id(kind: "meeting", key: "mtg-outside")] {
+            let response = try await get(rig, "/v1/artwork/\(id)", token: token)
+            XCTAssertEqual(response.status, 404)
+        }
+
+        // A real cover swapped for a link after the iPhone learned its name: refused from then on.
+        let cover = LocalImageGenerator.meetingCoverURL(meetingDirectory: fixture.standup)
+        let before = try await get(rig, "/v1/artwork/\(known)", token: token)
+        XCTAssertEqual(before.status, 200)
+        try fm.removeItem(at: cover)
+        try fm.createSymbolicLink(at: cover, withDestinationURL: secret)
+        let after = try await get(rig, "/v1/artwork/\(known)", token: token)
+        XCTAssertEqual(after.status, 404)
+        let cached = try await get(
+            rig, "/v1/artwork/\(known)", token: token, headers: ["if-none-match": try XCTUnwrap(before.headers["ETag"])])
+        XCTAssertEqual(cached.status, 404)
+
+        // A whole cover folder that is a link to somewhere else holds no covers.
+        let vibeCover = try XCTUnwrap(listed.persona?.artworkId)
+        let moved = tmp.appendingPathComponent("moved-covers", isDirectory: true)
+        try fm.moveItem(at: environment.vibeCovers, to: moved)
+        try fm.createSymbolicLink(at: environment.vibeCovers, withDestinationURL: moved)
+        let relisted = try await vibes(rig, token: token)
+        XCTAssertNil(relisted.persona?.artworkId)
+        let gone = try await get(rig, "/v1/artwork/\(vibeCover)", token: token)
+        XCTAssertEqual(gone.status, 404)
+
+        // The plain file helper agrees: a name is a name in that folder, or it is nothing.
+        XCTAssertNotNil(PhoneSyncArtwork.file(named: "home-2027-01-15-v3-v1.png", in: environment.homeCovers, prefix: "home-"))
+        XCTAssertNil(PhoneSyncArtwork.file(named: "home-2027-01-15-v3-v7.png", in: environment.homeCovers, prefix: "home-"))
+        XCTAssertNil(PhoneSyncArtwork.file(named: "../covers/home-2027-01-15-v3-v1.png", in: environment.homeCovers, prefix: "home-"))
+        XCTAssertNil(PhoneSyncArtwork.file(named: "home-2027-01-15-v3-v1.png", in: environment.homeCovers, prefix: "day-"))
+        XCTAssertNil(PhoneSyncFileStamp.read(cover, limit: 1 << 20), "and a link is never read through")
+    }
+
+    func testALargeCoverIsSentAsASmallJPEG() async throws {
+        let rig = makeRig()
+        let fixture = try makeVibesFixture(rig.vibes.environment)
+        let token = try await pair(rig)
+        let id = PhoneSyncArtwork.id(kind: "meeting", key: "mtg-standup")
+
+        // 1,200 pixels of noise: megabytes as a PNG, and more than a phone needs.
+        let huge = try png(width: 1200, height: 900, noisy: true)
+        XCTAssertGreaterThan(huge.count, 2 * 1024 * 1024)
+        try write(huge, to: LocalImageGenerator.meetingCoverURL(meetingDirectory: fixture.standup))
+        let response = try await get(rig, "/v1/artwork/\(id)", token: token)
+        XCTAssertEqual(response.status, 200)
+        XCTAssertEqual(response.contentType, "image/jpeg")
+        XCTAssertLessThanOrEqual(response.body.count, 512 * 1024)
+        XCTAssertEqual(Array(response.body.prefix(3)), [0xFF, 0xD8, 0xFF])
+        let size = try pixelSize(response.body)
+        XCTAssertLessThanOrEqual(max(size.width, size.height), 1024)
+        XCTAssertEqual(Double(size.width) / Double(size.height), 1200.0 / 900.0, accuracy: 0.02, "the shape is kept")
+        // Converted once: asking again sends the same bytes under the same validator.
+        let again = try await get(rig, "/v1/artwork/\(id)", token: token)
+        XCTAssertEqual(again.body, response.body)
+        XCTAssertEqual(again.headers, response.headers)
+        XCTAssertEqual(rig.engine.vibes.work.imagesPrepared, 1)
+        let cached = try await get(
+            rig, "/v1/artwork/\(id)", token: token, headers: ["if-none-match": try XCTUnwrap(response.headers["ETag"])])
+        XCTAssertEqual(cached.status, 304)
+
+        // The pieces: small images of either kind go as they are, anything else is refused.
+        let small = try png()
+        XCTAssertEqual(PhoneSyncArtwork.prepare(small)?.data, small)
+        XCTAssertEqual(PhoneSyncArtwork.prepare(small)?.contentType, "image/png")
+        let jpeg = try XCTUnwrap(PhoneSyncArtwork.prepare(huge))
+        XCTAssertEqual(PhoneSyncArtwork.prepare(jpeg.data)?.data, jpeg.data, "a JPEG that is small enough is not encoded again")
+        XCTAssertEqual(PhoneSyncArtwork.prepare(jpeg.data)?.contentType, "image/jpeg")
+        XCTAssertNil(PhoneSyncArtwork.prepare(Data("GIF89a not really".utf8)))
+        XCTAssertNil(PhoneSyncArtwork.prepare(Data()))
+        // A large image that is all one colour is under the limit after one pass.
+        let flat = try png(width: 2048, height: 1024)
+        let prepared = try XCTUnwrap(PhoneSyncArtwork.prepare(flat))
+        XCTAssertLessThanOrEqual(prepared.data.count, 512 * 1024)
+    }
+
+    func testBinaryResponsesSerializeCleanly() throws {
+        // A cover: its own type, its exact length, its validator, cacheable by the iPhone only.
+        var bytes = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
+        bytes.append(Data([0x00, 0xFF, 0x0D, 0x0A, 0x0D, 0x0A, 0x80]))
+        let image = PhoneSyncHTTPResponse.binary(
+            bytes, contentType: "image/png", etag: "\"abc123\"", cacheControl: "private, max-age=3600")
+        let wire = image.serialized()
+        let split = try XCTUnwrap(wire.range(of: Data("\r\n\r\n".utf8)))
+        let head = String(decoding: wire[..<split.lowerBound], as: UTF8.self)
+        XCTAssertEqual(
+            head.components(separatedBy: "\r\n"),
+            [
+                "HTTP/1.1 200 OK", "Content-Type: image/png", "Content-Length: 15",
+                "Cache-Control: private, max-age=3600", "X-Content-Type-Options: nosniff", "ETag: \"abc123\"",
+                "Connection: close",
+            ])
+        XCTAssertEqual(Data(wire[split.upperBound...]), bytes, "the body is the image, byte for byte")
+
+        // 304: no body, and neither a type nor a length to describe one.
+        let cached = PhoneSyncHTTPResponse.notModified(etag: "\"abc123\"", cacheControl: "private, max-age=3600")
+        XCTAssertEqual(
+            String(decoding: cached.serialized(), as: UTF8.self),
+            "HTTP/1.1 304 Not Modified\r\nCache-Control: private, max-age=3600\r\nX-Content-Type-Options: nosniff\r\n"
+                + "ETag: \"abc123\"\r\nConnection: close\r\n\r\n")
+
+        // JSON replies are what they always were.
+        let json = String(decoding: PhoneSyncHTTPResponse.json(200, YapSyncError(error: "x")).serialized(), as: UTF8.self)
+        XCTAssertTrue(json.contains("Content-Type: application/json; charset=utf-8\r\n"))
+        XCTAssertTrue(json.contains("Cache-Control: no-store\r\n"))
+        XCTAssertTrue(json.contains("Content-Length: 13\r\n"))
+
+        XCTAssertTrue(PhoneSyncArtwork.matches("\"a\"", etag: "a"))
+        XCTAssertTrue(PhoneSyncArtwork.matches(" W/\"a\" , \"b\"", etag: "b"))
+        XCTAssertFalse(PhoneSyncArtwork.matches(nil, etag: "a"))
+        XCTAssertFalse(PhoneSyncArtwork.matches("\"ab\"", etag: "a"))
+    }
+
+    /// One request over a real socket, returning the bytes as they arrived.
+    private func fetch(
+        _ path: String, port: UInt16, token: String? = nil, headers: [String: String] = [:]
+    ) async throws -> (status: Int, body: Data, headers: [String: String]) {
+        var request = URLRequest(url: URL(string: "http://127.0.0.1:\(port)\(path)")!)
+        request.timeoutInterval = 10
+        request.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        if let token { request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
+        for (name, value) in headers { request.setValue(value, forHTTPHeaderField: name) }
+        let session = URLSession(configuration: .ephemeral)
+        defer { session.finishTasksAndInvalidate() }
+        let (data, response) = try await session.data(for: request)
+        let http = try XCTUnwrap(response as? HTTPURLResponse)
+        var received: [String: String] = [:]
+        for (key, value) in http.allHeaderFields { received["\(key)".lowercased()] = "\(value)" }
+        return (http.statusCode, data, received)
+    }
+
+    func testLoopbackVibesAndArtworkRoundTrip() async throws {
+        let rig = makeRig()
+        let fixture = try makeVibesFixture(rig.vibes.environment)
+        let token = try await pair(rig)
+        let (server, port) = try await startServer(rig.engine)
+        defer { server.stop() }
+
+        let listed = try await fetch("/v1/vibes", port: port, token: token)
+        XCTAssertEqual(listed.status, 200)
+        XCTAssertEqual(listed.headers["content-type"], "application/json; charset=utf-8")
+        XCTAssertEqual(listed.headers["cache-control"], "no-store")
+        let manifest = try JSONDecoder().decode(PhoneSyncVibesManifest.self, from: listed.body)
+        XCTAssertEqual(manifest.days.map(\.date), ["2027-01-15", "2027-01-14"])
+        XCTAssertEqual(manifest.meetings.count, 3)
+        let id = try XCTUnwrap(manifest.meetings[0].artworkId)
+        let etag = try XCTUnwrap(manifest.meetings[0].artworkEtag)
+
+        // The cover arrives whole, with the headers a cache needs.
+        let image = try await fetch("/v1/artwork/\(id)", port: port, token: token)
+        XCTAssertEqual(image.status, 200)
+        XCTAssertEqual(image.body, fixture.standupCover)
+        XCTAssertEqual(image.headers["content-type"], "image/png")
+        XCTAssertEqual(image.headers["content-length"], String(fixture.standupCover.count))
+        XCTAssertEqual(image.headers["etag"], "\"\(etag)\"")
+        XCTAssertEqual(image.headers["cache-control"], "private, max-age=3600")
+        XCTAssertEqual(image.headers["x-content-type-options"], "nosniff")
+
+        let cached = try await fetch("/v1/artwork/\(id)", port: port, token: token, headers: ["If-None-Match": "\"\(etag)\""])
+        XCTAssertEqual(cached.status, 304)
+        XCTAssertEqual(cached.body, Data())
+        XCTAssertEqual(cached.headers["etag"], "\"\(etag)\"")
+        // Exactly what goes on the wire for it: headers, a blank line, and nothing after.
+        let wire = await raw(
+            Data("GET /v1/artwork/\(id) HTTP/1.1\r\nHost: yap\r\nAuthorization: Bearer \(token)\r\nIf-None-Match: \"\(etag)\"\r\n\r\n".utf8),
+            port: port)
+        XCTAssertTrue(wire.hasPrefix("HTTP/1.1 304 Not Modified\r\n"), wire)
+        XCTAssertTrue(wire.hasSuffix("Connection: close\r\n\r\n"), wire)
+        XCTAssertFalse(wire.contains("Content-Length"), wire)
+
+        // A megabyte-sized cover crosses the socket as a JPEG, whole.
+        try write(try png(width: 1100, height: 1100, noisy: true), to: LocalImageGenerator.meetingCoverURL(meetingDirectory: fixture.standup))
+        let large = try await fetch("/v1/artwork/\(id)", port: port, token: token, headers: ["If-None-Match": "\"\(etag)\""])
+        XCTAssertEqual(large.status, 200)
+        XCTAssertEqual(large.headers["content-type"], "image/jpeg")
+        XCTAssertEqual(large.headers["content-length"], String(large.body.count))
+        XCTAssertGreaterThan(large.body.count, 20 * 1024)
+        XCTAssertLessThanOrEqual(large.body.count, 512 * 1024)
+        XCTAssertLessThanOrEqual(try pixelSize(large.body).width, 1024)
+
+        // Over the socket too: no token, a browser, a traversal and an unknown cover get nothing.
+        let anonymous = try await fetch("/v1/artwork/\(id)", port: port)
+        XCTAssertEqual(anonymous.status, 401)
+        XCTAssertEqual(anonymous.headers["www-authenticate"], "Bearer")
+        let anonymousVibes = try await fetch("/v1/vibes", port: port)
+        XCTAssertEqual(anonymousVibes.status, 401)
+        let browser = try await fetch("/v1/vibes", port: port, token: token, headers: ["Origin": "https://evil.example"])
+        XCTAssertEqual(browser.status, 403)
+        let browserArt = try await fetch("/v1/artwork/\(id)", port: port, token: token, headers: ["Origin": "https://evil.example"])
+        XCTAssertEqual(browserArt.status, 403)
+        let traversal = await raw(
+            Data("GET /v1/artwork/../../etc/passwd HTTP/1.1\r\nHost: yap\r\nAuthorization: Bearer \(token)\r\n\r\n".utf8), port: port)
+        XCTAssertTrue(traversal.hasPrefix("HTTP/1.1 400 Bad Request\r\n"), traversal)
+        let unknown = try await fetch("/v1/artwork/\(String(repeating: "0", count: 32))", port: port, token: token)
+        XCTAssertEqual(unknown.status, 404)
     }
 }

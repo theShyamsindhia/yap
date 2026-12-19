@@ -131,6 +131,10 @@ struct KeyboardTabView: View {
             .accessibilityIdentifier("keyboard_open_settings_button")
         } header: {
             Text("Set Up")
+        } footer: {
+            // iOS draws its own dictation mic under every keyboard, Yap's included.
+            Text("Tip: Turn off iOS Settings → General → Keyboard → Enable Dictation if you want to hide Apple's bottom-right mic icon.")
+                .accessibilityIdentifier("keyboard_setup_dictation_tip")
         }
     }
 

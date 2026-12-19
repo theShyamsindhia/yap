@@ -19,6 +19,6 @@ struct YapDictateControl: ControlWidget {
             }
         }
         .displayName("Yap Dictate")
-        .description("Dictate from the Dynamic Island without opening Yap. The text is copied and pasted on your paired Mac.")
+        .description("Dictate from the Dynamic Island without opening Yap. The text is copied and pasted on your paired computer.")
     }
 }

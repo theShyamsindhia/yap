@@ -299,7 +299,7 @@ public enum YapLiveActivityFormat {
         }
     }
 
-    /// The count next to the timer: turns for Ambient and Meeting, dictations for the voice bridge.
+    /// The count under the latest line: turns for Ambient and Meeting, dictations for the voice bridge.
     public static func countLabel(_ count: Int, mode: YapLiveSessionMode) -> String {
         switch mode {
         case .ambient, .meeting:
@@ -308,7 +308,7 @@ public enum YapLiveActivityFormat {
             return wordCountLabel(count)
         case .voiceBridge:
             switch count {
-            case ..<1: return "Ready"
+            case ..<1: return "No dictations yet"
             case 1: return "1 dictation"
             default: return "\(count) dictations"
             }

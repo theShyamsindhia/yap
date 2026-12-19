@@ -41,6 +41,13 @@ struct MacSyncView: View {
         .onDisappear {
             sync.stopBrowsing()
         }
+        .onChange(of: model.settings.macCompanionHost) { old, new in
+            // The Mac reported its Tailscale address and Yap filled it in. Show it, unless
+            // something else is being typed into the field right now.
+            if manualHost.isEmpty || manualHost == old {
+                manualHost = new
+            }
+        }
         .onChange(of: sync.isPaired) { _, paired in
             if paired {
                 sync.stopBrowsing()
@@ -125,7 +132,7 @@ struct MacSyncView: View {
         } header: {
             Text("Away From This Wi-Fi")
         } footer: {
-            Text("Optional. Your Mac's Tailscale name or address, used when it can't be found on the local network.")
+            Text("Optional. Your Mac's Tailscale name or address, used when it can't be found on the local network. Yap fills this in when your Mac is on Tailscale.")
         }
 
         Section {

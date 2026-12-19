@@ -7,6 +7,8 @@ public enum YapDarwinNotification: String, CaseIterable, Sendable {
     case sessionUpdated = "com.yap-dictate.ios.darwin.sessionUpdated"
     case commandPosted = "com.yap-dictate.ios.darwin.commandPosted"
     case storeUpdated = "com.yap-dictate.ios.darwin.storeUpdated"
+    /// The host app's voice bridge went warm or cold.
+    case bridgeChanged = "com.yap-dictate.ios.darwin.bridgeChanged"
 
     public var cfName: CFNotificationName {
         CFNotificationName(rawValue as CFString)
@@ -96,6 +98,9 @@ public final class YapSharedStore: @unchecked Sendable {
         case settings = "yap.shared.settings.v1"
         case keyboardSession = "yap.shared.keyboardSession.v1"
         case pendingCommand = "yap.shared.pendingCommand.v1"
+        case bridgeStatus = "yap.shared.bridgeStatus.v1"
+        case keyboardRequest = "yap.shared.keyboardRequest.v1"
+        case syncState = "yap.shared.syncState.v1"
     }
 
     public let appGroupID: String
@@ -177,6 +182,11 @@ public final class YapSharedStore: @unchecked Sendable {
         var items = loadHistory()
         items.removeAll { $0.id == id }
         saveHistory(items)
+
+        // Remember the deletion so a later Mac sync does not bring the item back.
+        var sync = loadSyncState()
+        sync.rememberDeletedDictation(id)
+        saveSyncState(sync)
     }
 
     // MARK: - Ambient & Meeting Turns
@@ -255,6 +265,81 @@ public final class YapSharedStore: @unchecked Sendable {
         return cmd
     }
 
+    public func clearPendingKeyboardCommand() {
+        lock.lock()
+        defer { lock.unlock() }
+        removeUnlocked(for: .pendingCommand)
+    }
+
+    /// The dictation the keyboard is waiting on, kept across keyboard process restarts.
+    public func loadPendingKeyboardRequest() -> YapKeyboardPendingRequest? {
+        load(YapKeyboardPendingRequest.self, for: .keyboardRequest)
+    }
+
+    public func savePendingKeyboardRequest(_ request: YapKeyboardPendingRequest) {
+        save(request, for: .keyboardRequest)
+    }
+
+    public func clearPendingKeyboardRequest() {
+        lock.lock()
+        defer { lock.unlock() }
+        removeUnlocked(for: .keyboardRequest)
+    }
+
+    // MARK: - Warm Voice Bridge Heartbeat
+
+    public func loadBridgeStatus() -> YapBridgeStatus? {
+        load(YapBridgeStatus.self, for: .bridgeStatus)
+    }
+
+    /// Stamps `bridgeHeartbeatAt`. Called every couple of seconds by the host app, so it
+    /// writes the small file only and skips `UserDefaults` and Darwin notifications.
+    public func writeBridgeHeartbeat(
+        now: Date = Date(),
+        warmUntil: Date,
+        isCapturing: Bool = false
+    ) {
+        let status = YapBridgeStatus(heartbeatAt: now, warmUntil: warmUntil, isCapturing: isCapturing)
+        let wasWarm = YapBridgeLogic.isWarm(loadBridgeStatus(), now: now)
+        save(status, for: .bridgeStatus, mirrorToDefaults: false)
+        if !wasWarm {
+            notifier?.post(.bridgeChanged)
+        }
+    }
+
+    public func clearBridgeStatus() {
+        lock.lock()
+        removeUnlocked(for: .bridgeStatus)
+        lock.unlock()
+        notifier?.post(.bridgeChanged)
+    }
+
+    public var bridgeHeartbeatAt: Date? {
+        loadBridgeStatus().map { Date(timeIntervalSince1970: $0.heartbeatAt) }
+    }
+
+    public func isBridgeWarm(
+        now: Date = Date(),
+        maxAge: TimeInterval = YapBridgeTiming.heartbeatFreshness
+    ) -> Bool {
+        YapBridgeLogic.isWarm(loadBridgeStatus(), now: now, maxAge: maxAge)
+    }
+
+    // MARK: - Mac Sync State
+
+    public func loadSyncState() -> YapSyncState {
+        if let state = load(YapSyncState.self, for: .syncState) {
+            return state
+        }
+        let fresh = YapSyncState()
+        save(fresh, for: .syncState)
+        return fresh
+    }
+
+    public func saveSyncState(_ state: YapSyncState) {
+        save(state, for: .syncState)
+    }
+
     // MARK: - Sample Conversation Seeder (Simulator / Demo Helper)
 
     public static func makeSampleConversation(now: Date = Date()) -> [YapTranscriptTurn] {
@@ -323,13 +408,15 @@ public final class YapSharedStore: @unchecked Sendable {
         containerURL.appendingPathComponent("\(key.rawValue).json")
     }
 
-    private func save<T: Encodable>(_ value: T, for key: Key) {
+    private func save<T: Encodable>(_ value: T, for key: Key, mirrorToDefaults: Bool = true) {
         lock.lock()
         defer { lock.unlock() }
         guard let data = try? encoder.encode(value) else { return }
         try? fileManager.createDirectory(at: containerURL, withIntermediateDirectories: true)
         try? data.write(to: fileURL(for: key), options: .atomic)
-        defaults.set(data, forKey: key.rawValue)
+        if mirrorToDefaults {
+            defaults.set(data, forKey: key.rawValue)
+        }
     }
 
     private func load<T: Decodable>(_ type: T.Type, for key: Key) -> T? {

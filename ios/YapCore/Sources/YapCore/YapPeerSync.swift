@@ -1,0 +1,1338 @@
+import Foundation
+#if canImport(Network)
+import Network
+#endif
+#if canImport(Security)
+import Security
+#endif
+
+// Yap Sync: the iPhone side of the Mac ↔ iPhone protocol.
+//
+//   Discovery   Bonjour `_yap-sync._tcp`, or a manual Tailscale / LAN host (port 48391)
+//   Transport   HTTP/1.1 with JSON bodies over plain TCP
+//   GET  /v1/ping   → YapSyncPing
+//   POST /v1/pair   YapSyncPairRequest → YapSyncPairResponse (token goes to the Keychain)
+//   POST /v1/sync   YapSyncPayload, `Authorization: Bearer <token>` → YapSyncResponse
+//
+// All timestamps on the wire are seconds since 1970 as doubles. Merging is idempotent:
+// dictations and ambient turns are unioned by id; vocabulary and snippets are
+// last-write-wins by `updatedAt`, with `deleted` tombstones.
+
+public enum YapPeerSyncConstants {
+    public static let bonjourServiceType = "_yap-sync._tcp"
+    public static let defaultPort = 48391
+    public static let protocolVersion = "1"
+    public static let appIdentifier = "yap"
+}
+
+// MARK: - Wire Models
+
+public struct YapSyncPing: Codable, Equatable, Sendable {
+    public var app: String
+    public var version: String
+    public var macName: String
+    public var pairingActive: Bool
+
+    public init(app: String = YapPeerSyncConstants.appIdentifier, version: String = "1", macName: String, pairingActive: Bool) {
+        self.app = app
+        self.version = version
+        self.macName = macName
+        self.pairingActive = pairingActive
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        app = try c.decodeIfPresent(String.self, forKey: .app) ?? ""
+        // Tolerate a numeric version.
+        if let text = try? c.decode(String.self, forKey: .version) {
+            version = text
+        } else if let number = try? c.decode(Int.self, forKey: .version) {
+            version = String(number)
+        } else {
+            version = ""
+        }
+        macName = try c.decodeIfPresent(String.self, forKey: .macName) ?? "Mac"
+        pairingActive = try c.decodeIfPresent(Bool.self, forKey: .pairingActive) ?? false
+    }
+
+    public var isYap: Bool {
+        app.lowercased() == YapPeerSyncConstants.appIdentifier
+    }
+}
+
+public struct YapSyncPairRequest: Codable, Equatable, Sendable {
+    public var pin: String
+    public var deviceName: String
+    public var deviceId: String
+
+    public init(pin: String, deviceName: String, deviceId: String) {
+        self.pin = pin
+        self.deviceName = deviceName
+        self.deviceId = deviceId
+    }
+}
+
+public struct YapSyncPairResponse: Codable, Equatable, Sendable {
+    public var token: String
+    public var macName: String
+    public var host: String?
+    public var port: Int?
+
+    public init(token: String, macName: String, host: String? = nil, port: Int? = nil) {
+        self.token = token
+        self.macName = macName
+        self.host = host
+        self.port = port
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        token = try c.decode(String.self, forKey: .token)
+        macName = try c.decodeIfPresent(String.self, forKey: .macName) ?? "Mac"
+        host = try c.decodeIfPresent(String.self, forKey: .host)
+        port = try c.decodeIfPresent(Int.self, forKey: .port)
+    }
+}
+
+public struct YapSyncDictation: Codable, Equatable, Sendable {
+    public var id: String
+    public var text: String
+    public var rawText: String
+    public var createdAt: Double
+    /// `keyboard`, `app`, `actionButton` or `mac`.
+    public var source: String
+    public var wordCount: Int
+
+    public init(id: String, text: String, rawText: String, createdAt: Double, source: String, wordCount: Int) {
+        self.id = id
+        self.text = text
+        self.rawText = rawText
+        self.createdAt = createdAt
+        self.source = source
+        self.wordCount = wordCount
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        text = try c.decodeIfPresent(String.self, forKey: .text) ?? ""
+        rawText = try c.decodeIfPresent(String.self, forKey: .rawText) ?? text
+        createdAt = try c.decodeIfPresent(Double.self, forKey: .createdAt) ?? 0
+        source = try c.decodeIfPresent(String.self, forKey: .source) ?? "mac"
+        wordCount = try c.decodeIfPresent(Int.self, forKey: .wordCount) ?? 0
+    }
+}
+
+public struct YapSyncVocabularyEntry: Codable, Equatable, Sendable {
+    public var id: String
+    public var spoken: String
+    public var replacement: String
+    public var updatedAt: Double
+    public var deleted: Bool
+
+    public init(id: String, spoken: String, replacement: String, updatedAt: Double, deleted: Bool = false) {
+        self.id = id
+        self.spoken = spoken
+        self.replacement = replacement
+        self.updatedAt = updatedAt
+        self.deleted = deleted
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        spoken = try c.decodeIfPresent(String.self, forKey: .spoken) ?? ""
+        replacement = try c.decodeIfPresent(String.self, forKey: .replacement) ?? ""
+        updatedAt = try c.decodeIfPresent(Double.self, forKey: .updatedAt) ?? 0
+        deleted = try c.decodeIfPresent(Bool.self, forKey: .deleted) ?? false
+    }
+}
+
+public struct YapSyncSnippet: Codable, Equatable, Sendable {
+    public var id: String
+    public var trigger: String
+    public var expansion: String
+    public var updatedAt: Double
+    public var deleted: Bool
+
+    public init(id: String, trigger: String, expansion: String, updatedAt: Double, deleted: Bool = false) {
+        self.id = id
+        self.trigger = trigger
+        self.expansion = expansion
+        self.updatedAt = updatedAt
+        self.deleted = deleted
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        trigger = try c.decodeIfPresent(String.self, forKey: .trigger) ?? ""
+        expansion = try c.decodeIfPresent(String.self, forKey: .expansion) ?? ""
+        updatedAt = try c.decodeIfPresent(Double.self, forKey: .updatedAt) ?? 0
+        deleted = try c.decodeIfPresent(Bool.self, forKey: .deleted) ?? false
+    }
+}
+
+public struct YapSyncAmbientTurn: Codable, Equatable, Sendable {
+    public var id: String
+    public var speaker: String
+    public var text: String
+    public var timestamp: Double
+    /// `ambient` or `meeting`.
+    public var source: String
+
+    public init(id: String, speaker: String, text: String, timestamp: Double, source: String) {
+        self.id = id
+        self.speaker = speaker
+        self.text = text
+        self.timestamp = timestamp
+        self.source = source
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        speaker = try c.decodeIfPresent(String.self, forKey: .speaker) ?? "Speaker"
+        text = try c.decodeIfPresent(String.self, forKey: .text) ?? ""
+        timestamp = try c.decodeIfPresent(Double.self, forKey: .timestamp) ?? 0
+        source = try c.decodeIfPresent(String.self, forKey: .source) ?? "ambient"
+    }
+}
+
+/// Body of `POST /v1/sync`.
+public struct YapSyncPayload: Codable, Equatable, Sendable {
+    public var deviceId: String
+    public var deviceName: String
+    public var since: Double
+    public var dictations: [YapSyncDictation]
+    public var vocabulary: [YapSyncVocabularyEntry]
+    public var snippets: [YapSyncSnippet]
+    public var ambientTurns: [YapSyncAmbientTurn]
+
+    public init(
+        deviceId: String,
+        deviceName: String,
+        since: Double,
+        dictations: [YapSyncDictation] = [],
+        vocabulary: [YapSyncVocabularyEntry] = [],
+        snippets: [YapSyncSnippet] = [],
+        ambientTurns: [YapSyncAmbientTurn] = []
+    ) {
+        self.deviceId = deviceId
+        self.deviceName = deviceName
+        self.since = since
+        self.dictations = dictations
+        self.vocabulary = vocabulary
+        self.snippets = snippets
+        self.ambientTurns = ambientTurns
+    }
+}
+
+/// `200 OK` body of `POST /v1/sync`: the payload fields plus `serverTime` and `macName`.
+public struct YapSyncResponse: Codable, Equatable, Sendable {
+    public var deviceId: String
+    public var deviceName: String
+    public var since: Double
+    public var dictations: [YapSyncDictation]
+    public var vocabulary: [YapSyncVocabularyEntry]
+    public var snippets: [YapSyncSnippet]
+    public var ambientTurns: [YapSyncAmbientTurn]
+    public var serverTime: Double
+    public var macName: String
+
+    public init(
+        deviceId: String = "",
+        deviceName: String = "",
+        since: Double = 0,
+        dictations: [YapSyncDictation] = [],
+        vocabulary: [YapSyncVocabularyEntry] = [],
+        snippets: [YapSyncSnippet] = [],
+        ambientTurns: [YapSyncAmbientTurn] = [],
+        serverTime: Double,
+        macName: String
+    ) {
+        self.deviceId = deviceId
+        self.deviceName = deviceName
+        self.since = since
+        self.dictations = dictations
+        self.vocabulary = vocabulary
+        self.snippets = snippets
+        self.ambientTurns = ambientTurns
+        self.serverTime = serverTime
+        self.macName = macName
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        deviceId = try c.decodeIfPresent(String.self, forKey: .deviceId) ?? ""
+        deviceName = try c.decodeIfPresent(String.self, forKey: .deviceName) ?? ""
+        since = try c.decodeIfPresent(Double.self, forKey: .since) ?? 0
+        dictations = try c.decodeIfPresent([YapSyncDictation].self, forKey: .dictations) ?? []
+        vocabulary = try c.decodeIfPresent([YapSyncVocabularyEntry].self, forKey: .vocabulary) ?? []
+        snippets = try c.decodeIfPresent([YapSyncSnippet].self, forKey: .snippets) ?? []
+        ambientTurns = try c.decodeIfPresent([YapSyncAmbientTurn].self, forKey: .ambientTurns) ?? []
+        serverTime = try c.decodeIfPresent(Double.self, forKey: .serverTime) ?? 0
+        macName = try c.decodeIfPresent(String.self, forKey: .macName) ?? "Mac"
+    }
+}
+
+// MARK: - Identifier & Model Mapping
+
+public enum YapSyncID {
+    /// Yap ids are UUIDs. An id that is not one still maps to a stable UUID, so a
+    /// foreign record merges to the same local record on every sync.
+    public static func uuid(from string: String) -> UUID {
+        if let uuid = UUID(uuidString: string) {
+            return uuid
+        }
+        var a: UInt64 = 0xcbf2_9ce4_8422_2325
+        var b: UInt64 = 0x8422_2325_cbf2_9ce4
+        for byte in string.utf8 {
+            a = (a ^ UInt64(byte)) &* 0x0000_0100_0000_01b3
+            b = (b ^ UInt64(byte) ^ 0x5f) &* 0x0000_0100_0000_01b3
+        }
+        var bytes = [UInt8](repeating: 0, count: 16)
+        for i in 0..<8 {
+            bytes[i] = UInt8((a >> (UInt64(i) * 8)) & 0xff)
+            bytes[8 + i] = UInt8((b >> (UInt64(i) * 8)) & 0xff)
+        }
+        bytes[6] = (bytes[6] & 0x0f) | 0x50
+        bytes[8] = (bytes[8] & 0x3f) | 0x80
+        return UUID(uuid: (
+            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+            bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15]
+        ))
+    }
+
+    public static func string(from uuid: UUID) -> String {
+        uuid.uuidString
+    }
+}
+
+public extension YapDictationSource {
+    /// Value sent in `YapSyncDictation.source`.
+    var syncValue: String {
+        switch self {
+        case .app, .simulatorDemo: return "app"
+        case .keyboard: return "keyboard"
+        case .actionButton: return "actionButton"
+        case .mac: return "mac"
+        }
+    }
+
+    init(syncValue: String) {
+        switch syncValue {
+        case "keyboard": self = .keyboard
+        case "app": self = .app
+        case "actionButton": self = .actionButton
+        default: self = .mac
+        }
+    }
+}
+
+public extension YapSyncDictation {
+    init(_ item: YapDictationItem) {
+        self.init(
+            id: YapSyncID.string(from: item.id),
+            text: item.formattedText,
+            rawText: item.rawText,
+            createdAt: item.createdAt.timeIntervalSince1970,
+            source: item.source.syncValue,
+            wordCount: item.wordCount
+        )
+    }
+
+    var localItem: YapDictationItem {
+        YapDictationItem(
+            id: YapSyncID.uuid(from: id),
+            rawText: rawText.isEmpty ? text : rawText,
+            formattedText: text,
+            createdAt: Date(timeIntervalSince1970: createdAt),
+            durationSeconds: 0,
+            engineUsed: .parakeetLocal,
+            source: YapDictationSource(syncValue: source)
+        )
+    }
+}
+
+public extension YapSyncVocabularyEntry {
+    init(_ entry: YapVocabularyEntry) {
+        self.init(
+            id: YapSyncID.string(from: entry.id),
+            spoken: entry.spokenForm,
+            replacement: entry.replacement,
+            updatedAt: entry.updatedAt.timeIntervalSince1970,
+            deleted: entry.isDeleted
+        )
+    }
+
+    var localEntry: YapVocabularyEntry {
+        YapVocabularyEntry(
+            id: YapSyncID.uuid(from: id),
+            spokenForm: spoken,
+            replacement: replacement,
+            updatedAt: Date(timeIntervalSince1970: updatedAt),
+            isDeleted: deleted
+        )
+    }
+}
+
+public extension YapSyncSnippet {
+    init(_ snippet: YapSnippet) {
+        self.init(
+            id: YapSyncID.string(from: snippet.id),
+            trigger: snippet.trigger,
+            expansion: snippet.expansion,
+            updatedAt: snippet.updatedAt.timeIntervalSince1970,
+            deleted: snippet.isDeleted
+        )
+    }
+
+    /// The wire format has no chip label, so an existing local label is kept and a
+    /// new snippet gets one derived from its trigger.
+    func localSnippet(keepingLabelFrom existing: YapSnippet? = nil) -> YapSnippet {
+        YapSnippet(
+            id: YapSyncID.uuid(from: id),
+            label: existing?.label ?? YapSyncSnippet.label(forTrigger: trigger),
+            trigger: trigger,
+            expansion: expansion,
+            updatedAt: Date(timeIntervalSince1970: updatedAt),
+            isDeleted: deleted
+        )
+    }
+
+    static func label(forTrigger trigger: String) -> String {
+        let trimmed = trigger.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let first = trimmed.first else { return "Snippet" }
+        return first.uppercased() + trimmed.dropFirst()
+    }
+}
+
+public extension YapSyncAmbientTurn {
+    init(_ turn: YapTranscriptTurn) {
+        self.init(
+            id: YapSyncID.string(from: turn.id),
+            speaker: turn.speaker,
+            text: turn.text,
+            timestamp: turn.timestamp.timeIntervalSince1970,
+            source: turn.source.rawValue
+        )
+    }
+
+    var localTurn: YapTranscriptTurn {
+        YapTranscriptTurn(
+            id: YapSyncID.uuid(from: id),
+            speaker: speaker,
+            text: text,
+            timestamp: Date(timeIntervalSince1970: timestamp),
+            source: source == "meeting" ? .meeting : .ambient
+        )
+    }
+}
+
+// MARK: - Merge
+
+/// Everything on this device that takes part in sync.
+public struct YapSyncSnapshot: Equatable, Sendable {
+    public var history: [YapDictationItem]
+    public var vocabulary: [YapVocabularyEntry]
+    public var snippets: [YapSnippet]
+    public var turns: [YapTranscriptTurn]
+
+    public init(
+        history: [YapDictationItem] = [],
+        vocabulary: [YapVocabularyEntry] = [],
+        snippets: [YapSnippet] = [],
+        turns: [YapTranscriptTurn] = []
+    ) {
+        self.history = history
+        self.vocabulary = vocabulary
+        self.snippets = snippets
+        self.turns = turns
+    }
+}
+
+public enum YapSyncMerger {
+    public static let historyLimit = 200
+    public static let turnLimit = 500
+
+    /// Builds the `POST /v1/sync` body. With `changedAfter == nil` every local record is
+    /// sent (first sync and "Sync Now"); otherwise only dictations and turns created after
+    /// that moment. Vocabulary and snippets are small and always sent in full, tombstones included.
+    public static func makePayload(
+        deviceId: String,
+        deviceName: String,
+        since: Double,
+        snapshot: YapSyncSnapshot,
+        changedAfter: Date? = nil
+    ) -> YapSyncPayload {
+        let dictations = snapshot.history.filter { item in
+            guard let changedAfter else { return true }
+            return item.createdAt > changedAfter
+        }
+        let turns = snapshot.turns.filter { turn in
+            guard let changedAfter else { return true }
+            return turn.timestamp > changedAfter
+        }
+        return YapSyncPayload(
+            deviceId: deviceId,
+            deviceName: deviceName,
+            since: since,
+            dictations: dictations.map(YapSyncDictation.init),
+            vocabulary: snapshot.vocabulary.map(YapSyncVocabularyEntry.init),
+            snippets: snapshot.snippets.map(YapSyncSnippet.init),
+            ambientTurns: turns.map(YapSyncAmbientTurn.init)
+        )
+    }
+
+    /// Folds a Mac response into local data. Applying the same response twice gives the same result.
+    public static func merge(
+        local: YapSyncSnapshot,
+        remote: YapSyncResponse,
+        deletedDictationIds: Set<UUID> = []
+    ) -> YapSyncSnapshot {
+        YapSyncSnapshot(
+            history: mergeHistory(local.history, remote.dictations, deleted: deletedDictationIds),
+            vocabulary: mergeVocabulary(local.vocabulary, remote.vocabulary),
+            snippets: mergeSnippets(local.snippets, remote.snippets),
+            turns: mergeTurns(local.turns, remote.ambientTurns)
+        )
+    }
+
+    /// Union by id. The local copy wins, since it carries engine and duration details the wire drops.
+    public static func mergeHistory(
+        _ local: [YapDictationItem],
+        _ remote: [YapSyncDictation],
+        deleted: Set<UUID> = []
+    ) -> [YapDictationItem] {
+        var byId: [UUID: YapDictationItem] = [:]
+        for item in local {
+            byId[item.id] = item
+        }
+        for wire in remote {
+            let item = wire.localItem
+            guard byId[item.id] == nil, !deleted.contains(item.id) else { continue }
+            guard !item.formattedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { continue }
+            byId[item.id] = item
+        }
+        let sorted = byId.values.sorted {
+            if $0.createdAt != $1.createdAt { return $0.createdAt > $1.createdAt }
+            return $0.id.uuidString < $1.id.uuidString
+        }
+        return Array(sorted.prefix(historyLimit))
+    }
+
+    /// Union by id, oldest first, matching how `YapSharedStore` keeps turns.
+    public static func mergeTurns(
+        _ local: [YapTranscriptTurn],
+        _ remote: [YapSyncAmbientTurn]
+    ) -> [YapTranscriptTurn] {
+        var byId: [UUID: YapTranscriptTurn] = [:]
+        for turn in local {
+            byId[turn.id] = turn
+        }
+        for wire in remote {
+            let turn = wire.localTurn
+            guard byId[turn.id] == nil else { continue }
+            byId[turn.id] = turn
+        }
+        let sorted = byId.values.sorted {
+            if $0.timestamp != $1.timestamp { return $0.timestamp < $1.timestamp }
+            return $0.id.uuidString < $1.id.uuidString
+        }
+        return Array(sorted.suffix(turnLimit))
+    }
+
+    /// Last write wins by `updatedAt`. On a tie the tombstone wins, so a deletion is never undone
+    /// by an edit made in the same second.
+    public static func remoteWins(
+        localUpdatedAt: Date,
+        localDeleted: Bool,
+        remoteUpdatedAt: Double,
+        remoteDeleted: Bool
+    ) -> Bool {
+        let localTime = localUpdatedAt.timeIntervalSince1970
+        if remoteUpdatedAt > localTime { return true }
+        if remoteUpdatedAt < localTime { return false }
+        return remoteDeleted && !localDeleted
+    }
+
+    public static func mergeVocabulary(
+        _ local: [YapVocabularyEntry],
+        _ remote: [YapSyncVocabularyEntry]
+    ) -> [YapVocabularyEntry] {
+        var result = local
+        var index: [UUID: Int] = [:]
+        for (i, entry) in result.enumerated() {
+            index[entry.id] = i
+        }
+        var added: [YapVocabularyEntry] = []
+        var addedIndex: [UUID: Int] = [:]
+
+        for wire in remote {
+            let incoming = wire.localEntry
+            if let i = index[incoming.id] {
+                let current = result[i]
+                if remoteWins(
+                    localUpdatedAt: current.updatedAt,
+                    localDeleted: current.isDeleted,
+                    remoteUpdatedAt: wire.updatedAt,
+                    remoteDeleted: wire.deleted
+                ) {
+                    result[i] = incoming
+                }
+            } else if let i = addedIndex[incoming.id] {
+                // The same id twice in one response: keep the newer.
+                if incoming.updatedAt >= added[i].updatedAt {
+                    added[i] = incoming
+                }
+            } else {
+                addedIndex[incoming.id] = added.count
+                added.append(incoming)
+            }
+        }
+
+        added.sort {
+            if $0.updatedAt != $1.updatedAt { return $0.updatedAt > $1.updatedAt }
+            return $0.id.uuidString < $1.id.uuidString
+        }
+        return result + added
+    }
+
+    public static func mergeSnippets(
+        _ local: [YapSnippet],
+        _ remote: [YapSyncSnippet]
+    ) -> [YapSnippet] {
+        var result = local
+        var index: [UUID: Int] = [:]
+        for (i, snippet) in result.enumerated() {
+            index[snippet.id] = i
+        }
+        var added: [YapSnippet] = []
+        var addedIndex: [UUID: Int] = [:]
+
+        for wire in remote {
+            let id = YapSyncID.uuid(from: wire.id)
+            if let i = index[id] {
+                let current = result[i]
+                if remoteWins(
+                    localUpdatedAt: current.updatedAt,
+                    localDeleted: current.isDeleted,
+                    remoteUpdatedAt: wire.updatedAt,
+                    remoteDeleted: wire.deleted
+                ) {
+                    result[i] = wire.localSnippet(keepingLabelFrom: current)
+                }
+            } else if let i = addedIndex[id] {
+                if wire.updatedAt >= added[i].updatedAt.timeIntervalSince1970 {
+                    added[i] = wire.localSnippet()
+                }
+            } else {
+                addedIndex[id] = added.count
+                added.append(wire.localSnippet())
+            }
+        }
+
+        added.sort {
+            if $0.updatedAt != $1.updatedAt { return $0.updatedAt > $1.updatedAt }
+            return $0.id.uuidString < $1.id.uuidString
+        }
+        return result + added
+    }
+}
+
+// MARK: - Persisted Sync State
+
+public struct YapSyncEndpoint: Codable, Equatable, Hashable, Sendable {
+    public enum Kind: String, Codable, Sendable {
+        /// A host name or IP address, for example a Tailscale MagicDNS name.
+        case host
+        /// A Bonjour service found on the local network.
+        case bonjour
+    }
+
+    public var kind: Kind
+    /// Host name or IP for `.host`; the Bonjour service name for `.bonjour`.
+    public var name: String
+    public var port: Int
+    public var domain: String?
+
+    public init(host: String, port: Int = YapPeerSyncConstants.defaultPort) {
+        self.kind = .host
+        self.name = host
+        self.port = port
+        self.domain = nil
+    }
+
+    public init(bonjourName: String, domain: String = "local.") {
+        self.kind = .bonjour
+        self.name = bonjourName
+        self.port = YapPeerSyncConstants.defaultPort
+        self.domain = domain
+    }
+
+    /// Parses what a person types: `mac-studio`, `100.64.0.7`, `mac.tailnet.ts.net:48391`,
+    /// `http://mac.local:48391/`, `[fe80::1]:48391`. Returns `nil` when there is no usable host.
+    public static func parse(_ input: String, defaultPort: Int = YapPeerSyncConstants.defaultPort) -> YapSyncEndpoint? {
+        var text = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return nil }
+        if let range = text.range(of: "://") {
+            text = String(text[range.upperBound...])
+        }
+        if let slash = text.firstIndex(of: "/") {
+            text = String(text[..<slash])
+        }
+        guard !text.isEmpty, !text.contains(" ") else { return nil }
+
+        var host = text
+        var port = defaultPort
+
+        if text.hasPrefix("[") {
+            // Bracketed IPv6, optionally followed by :port.
+            guard let close = text.firstIndex(of: "]") else { return nil }
+            host = String(text[text.index(after: text.startIndex)..<close])
+            let rest = text[text.index(after: close)...]
+            if rest.hasPrefix(":") {
+                guard let parsed = Int(rest.dropFirst()), (1...65535).contains(parsed) else { return nil }
+                port = parsed
+            }
+        } else if text.filter({ $0 == ":" }).count == 1, let colon = text.firstIndex(of: ":") {
+            host = String(text[..<colon])
+            guard let parsed = Int(text[text.index(after: colon)...]), (1...65535).contains(parsed) else { return nil }
+            port = parsed
+        }
+
+        guard !host.isEmpty else { return nil }
+        return YapSyncEndpoint(host: host, port: port)
+    }
+
+    public var displayName: String {
+        switch kind {
+        case .host:
+            return port == YapPeerSyncConstants.defaultPort ? name : "\(name):\(port)"
+        case .bonjour:
+            return name
+        }
+    }
+
+    /// Value for the HTTP `Host` header.
+    public var hostHeader: String {
+        switch kind {
+        case .host:
+            return name.contains(":") ? "[\(name)]:\(port)" : "\(name):\(port)"
+        case .bonjour:
+            return "yap-sync.local"
+        }
+    }
+}
+
+public struct YapSyncState: Codable, Equatable, Sendable {
+    /// Stable id of this iPhone, sent as `deviceId`.
+    public var deviceId: String
+    /// Where this iPhone paired: the Bonjour service, or the host that was typed in.
+    public var endpoint: YapSyncEndpoint?
+    /// The address the Mac reported for itself when pairing; tried when `endpoint` is unreachable.
+    public var fallbackEndpoint: YapSyncEndpoint?
+    /// The address the last successful sync used; tried first next time.
+    public var lastWorkingEndpoint: YapSyncEndpoint?
+    public var macName: String?
+    public var isPaired: Bool
+    /// Local clock, seconds since 1970.
+    public var lastSyncedAt: Double?
+    /// The Mac's `serverTime` from the last sync; sent back as `since`.
+    public var lastServerTime: Double
+    /// Local clock when the last payload was built; newer dictations and turns are sent next time.
+    public var lastPushedAt: Double?
+    public var lastErrorMessage: String?
+    /// Dictations deleted on this iPhone, so a sync does not bring them back.
+    public var deletedDictationIds: [UUID]
+
+    public static let deletedLimit = 400
+
+    public init(
+        deviceId: String = UUID().uuidString,
+        endpoint: YapSyncEndpoint? = nil,
+        fallbackEndpoint: YapSyncEndpoint? = nil,
+        lastWorkingEndpoint: YapSyncEndpoint? = nil,
+        macName: String? = nil,
+        isPaired: Bool = false,
+        lastSyncedAt: Double? = nil,
+        lastServerTime: Double = 0,
+        lastPushedAt: Double? = nil,
+        lastErrorMessage: String? = nil,
+        deletedDictationIds: [UUID] = []
+    ) {
+        self.deviceId = deviceId
+        self.endpoint = endpoint
+        self.fallbackEndpoint = fallbackEndpoint
+        self.lastWorkingEndpoint = lastWorkingEndpoint
+        self.macName = macName
+        self.isPaired = isPaired
+        self.lastSyncedAt = lastSyncedAt
+        self.lastServerTime = lastServerTime
+        self.lastPushedAt = lastPushedAt
+        self.lastErrorMessage = lastErrorMessage
+        self.deletedDictationIds = deletedDictationIds
+    }
+
+    public mutating func rememberDeletedDictation(_ id: UUID) {
+        guard !deletedDictationIds.contains(id) else { return }
+        deletedDictationIds.append(id)
+        if deletedDictationIds.count > Self.deletedLimit {
+            deletedDictationIds.removeFirst(deletedDictationIds.count - Self.deletedLimit)
+        }
+    }
+
+    /// Addresses to try, most promising first: the one that worked last time, the one paired
+    /// with, the one the Mac reported, then an extra host such as a Tailscale name.
+    public func endpointCandidates(extra: YapSyncEndpoint? = nil) -> [YapSyncEndpoint] {
+        var seen = Set<YapSyncEndpoint>()
+        return [lastWorkingEndpoint, endpoint, fallbackEndpoint, extra]
+            .compactMap { $0 }
+            .filter { seen.insert($0).inserted }
+    }
+
+    public mutating func resetPairing() {
+        endpoint = nil
+        fallbackEndpoint = nil
+        lastWorkingEndpoint = nil
+        macName = nil
+        isPaired = false
+        lastSyncedAt = nil
+        lastServerTime = 0
+        lastPushedAt = nil
+        lastErrorMessage = nil
+    }
+}
+
+public enum YapSyncStatusFormatter {
+    /// "Synced · just now", "Synced · 4 min ago", "Synced · 2 hr ago", "Synced · 3 days ago".
+    public static func syncedLabel(lastSyncedAt: Double?, now: Date = Date()) -> String {
+        guard let lastSyncedAt else { return "Not synced yet" }
+        return "Synced · " + relative(seconds: now.timeIntervalSince1970 - lastSyncedAt)
+    }
+
+    public static func relative(seconds: TimeInterval) -> String {
+        let s = max(0, seconds)
+        if s < 60 { return "just now" }
+        if s < 3600 { return "\(Int(s / 60)) min ago" }
+        if s < 86_400 { return "\(Int(s / 3600)) hr ago" }
+        let days = Int(s / 86_400)
+        return days == 1 ? "1 day ago" : "\(days) days ago"
+    }
+}
+
+// MARK: - HTTP
+
+public struct YapHTTPRequest: Equatable, Sendable {
+    public var method: String
+    public var path: String
+    public var headers: [String: String]
+    public var body: Data
+
+    public init(method: String, path: String, headers: [String: String] = [:], body: Data = Data()) {
+        self.method = method
+        self.path = path
+        self.headers = headers
+        self.body = body
+    }
+
+    /// Serialized HTTP/1.1 request. `Connection: close` keeps the exchange to one request per socket.
+    public func serialized(hostHeader: String) -> Data {
+        var lines = ["\(method) \(path) HTTP/1.1"]
+        var all = headers
+        all["Host"] = hostHeader
+        all["Accept"] = "application/json"
+        all["Connection"] = "close"
+        all["User-Agent"] = "Yap-iOS/\(YapPeerSyncConstants.protocolVersion)"
+        if method != "GET" || !body.isEmpty {
+            all["Content-Type"] = "application/json"
+            all["Content-Length"] = String(body.count)
+        }
+        for key in all.keys.sorted() {
+            lines.append("\(key): \(all[key] ?? "")")
+        }
+        var data = Data((lines.joined(separator: "\r\n") + "\r\n\r\n").utf8)
+        data.append(body)
+        return data
+    }
+}
+
+public struct YapHTTPResponse: Equatable, Sendable {
+    public var status: Int
+    public var headers: [String: String]
+    public var body: Data
+
+    public init(status: Int, headers: [String: String] = [:], body: Data = Data()) {
+        self.status = status
+        self.headers = headers
+        self.body = body
+    }
+}
+
+public enum YapHTTPResponseParser {
+    /// Returns a response once `data` holds a complete one, `nil` while more bytes are needed.
+    /// Handles `Content-Length`, `Transfer-Encoding: chunked`, and read-until-close bodies.
+    public static func parse(_ data: Data, isComplete: Bool) -> YapHTTPResponse? {
+        let separator = Data("\r\n\r\n".utf8)
+        guard let headerEnd = data.range(of: separator) else { return nil }
+        guard let head = String(data: data.subdata(in: data.startIndex..<headerEnd.lowerBound), encoding: .utf8) else {
+            return nil
+        }
+        var lines = head.components(separatedBy: "\r\n")
+        guard !lines.isEmpty else { return nil }
+        let statusParts = lines.removeFirst().split(separator: " ", maxSplits: 2)
+        guard statusParts.count >= 2, statusParts[0].hasPrefix("HTTP/"), let status = Int(statusParts[1]) else {
+            return nil
+        }
+
+        var headers: [String: String] = [:]
+        for line in lines {
+            guard let colon = line.firstIndex(of: ":") else { continue }
+            let name = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
+            let value = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+            headers[name] = value
+        }
+
+        let bodyData = data.subdata(in: headerEnd.upperBound..<data.endIndex)
+
+        if let encoding = headers["transfer-encoding"], encoding.lowercased().contains("chunked") {
+            guard let decoded = decodeChunked(bodyData) else {
+                return nil
+            }
+            return YapHTTPResponse(status: status, headers: headers, body: decoded)
+        }
+
+        if let lengthText = headers["content-length"], let length = Int(lengthText), length >= 0 {
+            guard bodyData.count >= length else { return nil }
+            return YapHTTPResponse(status: status, headers: headers, body: Data(bodyData.prefix(length)))
+        }
+
+        // No length: the body runs until the peer closes.
+        guard isComplete else { return nil }
+        return YapHTTPResponse(status: status, headers: headers, body: bodyData)
+    }
+
+    /// Returns the decoded body, or `nil` while the terminating zero-size chunk is still missing.
+    static func decodeChunked(_ data: Data) -> Data? {
+        var output = Data()
+        var cursor = data.startIndex
+        let crlf = Data("\r\n".utf8)
+        while cursor < data.endIndex {
+            guard let lineEnd = data.range(of: crlf, in: cursor..<data.endIndex) else { return nil }
+            guard let sizeLine = String(data: data.subdata(in: cursor..<lineEnd.lowerBound), encoding: .utf8) else {
+                return nil
+            }
+            let sizeText = sizeLine.split(separator: ";").first.map(String.init) ?? ""
+            guard let size = Int(sizeText.trimmingCharacters(in: .whitespaces), radix: 16) else { return nil }
+            cursor = lineEnd.upperBound
+            if size == 0 {
+                return output
+            }
+            guard data.endIndex - cursor >= size else { return nil }
+            output.append(data.subdata(in: cursor..<(cursor + size)))
+            cursor += size
+            // Skip the CRLF after the chunk when it has arrived.
+            if data.endIndex - cursor >= 2 {
+                cursor += 2
+            } else {
+                return nil
+            }
+        }
+        return nil
+    }
+}
+
+public enum YapPeerSyncError: Error, Equatable, LocalizedError, Sendable {
+    case invalidEndpoint
+    case notPaired
+    case unreachable(String)
+    case timedOut
+    case badResponse
+    case notYap
+    /// 401 / 403: the token was revoked, or the PIN was wrong.
+    case unauthorized
+    case pairingNotActive
+    case server(status: Int, message: String?)
+
+    public var errorDescription: String? {
+        switch self {
+        case .invalidEndpoint:
+            return "That host name doesn't look right."
+        case .notPaired:
+            return "Pair with your Mac first."
+        case .unreachable:
+            return "Couldn't reach your Mac. Check that Yap is open on it and both devices share a network."
+        case .timedOut:
+            return "Your Mac didn't answer in time."
+        case .badResponse:
+            return "Your Mac sent something Yap couldn't read."
+        case .notYap:
+            return "That address isn't running Yap Sync."
+        case .unauthorized:
+            return "Your Mac didn't accept this iPhone. Pair again."
+        case .pairingNotActive:
+            return "Open Yap on your Mac and choose Pair iPhone to show a PIN."
+        case .server(let status, let message):
+            if let message, !message.isEmpty { return message }
+            return "Your Mac answered with an error (\(status))."
+        }
+    }
+}
+
+/// Sends one request and returns one response. Replaceable in tests.
+public protocol YapSyncTransport: Sendable {
+    func send(_ request: YapHTTPRequest, to endpoint: YapSyncEndpoint, timeout: TimeInterval) async throws -> YapHTTPResponse
+}
+
+public final class YapPeerSyncClient: Sendable {
+    private let transport: YapSyncTransport
+    private let timeout: TimeInterval
+
+    public init(transport: YapSyncTransport, timeout: TimeInterval = 8) {
+        self.transport = transport
+        self.timeout = timeout
+    }
+
+    #if canImport(Network)
+    public convenience init(timeout: TimeInterval = 8) {
+        self.init(transport: YapNetworkTransport(), timeout: timeout)
+    }
+    #endif
+
+    public func ping(_ endpoint: YapSyncEndpoint) async throws -> YapSyncPing {
+        let response = try await transport.send(
+            YapHTTPRequest(method: "GET", path: "/v1/ping"),
+            to: endpoint,
+            timeout: min(timeout, 5)
+        )
+        try Self.check(response)
+        guard let ping = try? JSONDecoder().decode(YapSyncPing.self, from: response.body) else {
+            throw YapPeerSyncError.badResponse
+        }
+        guard ping.isYap else { throw YapPeerSyncError.notYap }
+        return ping
+    }
+
+    public func pair(
+        _ endpoint: YapSyncEndpoint,
+        pin: String,
+        deviceName: String,
+        deviceId: String
+    ) async throws -> YapSyncPairResponse {
+        let body = try JSONEncoder().encode(
+            YapSyncPairRequest(pin: pin, deviceName: deviceName, deviceId: deviceId)
+        )
+        let response = try await transport.send(
+            YapHTTPRequest(method: "POST", path: "/v1/pair", body: body),
+            to: endpoint,
+            timeout: timeout
+        )
+        try Self.check(response)
+        guard let paired = try? JSONDecoder().decode(YapSyncPairResponse.self, from: response.body),
+              !paired.token.isEmpty else {
+            throw YapPeerSyncError.badResponse
+        }
+        return paired
+    }
+
+    public func sync(
+        _ endpoint: YapSyncEndpoint,
+        token: String,
+        payload: YapSyncPayload
+    ) async throws -> YapSyncResponse {
+        let body = try JSONEncoder().encode(payload)
+        let response = try await transport.send(
+            YapHTTPRequest(
+                method: "POST",
+                path: "/v1/sync",
+                headers: ["Authorization": "Bearer \(token)"],
+                body: body
+            ),
+            to: endpoint,
+            timeout: timeout
+        )
+        try Self.check(response)
+        guard let decoded = try? JSONDecoder().decode(YapSyncResponse.self, from: response.body) else {
+            throw YapPeerSyncError.badResponse
+        }
+        return decoded
+    }
+
+    private static func check(_ response: YapHTTPResponse) throws {
+        guard !(200..<300).contains(response.status) else { return }
+        let message = errorMessage(in: response.body)
+        switch response.status {
+        case 401, 403:
+            throw YapPeerSyncError.unauthorized
+        case 409, 423:
+            throw YapPeerSyncError.pairingNotActive
+        default:
+            throw YapPeerSyncError.server(status: response.status, message: message)
+        }
+    }
+
+    private static func errorMessage(in body: Data) -> String? {
+        guard let object = try? JSONSerialization.jsonObject(with: body) as? [String: Any] else { return nil }
+        return (object["error"] as? String) ?? (object["message"] as? String)
+    }
+}
+
+#if canImport(Network)
+/// HTTP/1.1 over `NWConnection`. Used instead of `URLSession` so a Bonjour service can be
+/// reached directly and plain-HTTP Tailscale hosts are not blocked by App Transport Security.
+public final class YapNetworkTransport: YapSyncTransport {
+    public init() {}
+
+    public static func nwEndpoint(for endpoint: YapSyncEndpoint) -> NWEndpoint? {
+        switch endpoint.kind {
+        case .host:
+            guard !endpoint.name.isEmpty,
+                  (1...65535).contains(endpoint.port),
+                  let port = NWEndpoint.Port(rawValue: UInt16(endpoint.port)) else { return nil }
+            return .hostPort(host: NWEndpoint.Host(endpoint.name), port: port)
+        case .bonjour:
+            guard !endpoint.name.isEmpty else { return nil }
+            return .service(
+                name: endpoint.name,
+                type: YapPeerSyncConstants.bonjourServiceType,
+                domain: endpoint.domain ?? "local.",
+                interface: nil
+            )
+        }
+    }
+
+    public func send(
+        _ request: YapHTTPRequest,
+        to endpoint: YapSyncEndpoint,
+        timeout: TimeInterval
+    ) async throws -> YapHTTPResponse {
+        guard let target = Self.nwEndpoint(for: endpoint) else {
+            throw YapPeerSyncError.invalidEndpoint
+        }
+        let payload = request.serialized(hostHeader: endpoint.hostHeader)
+        let exchange = Exchange(target: target, payload: payload, timeout: timeout)
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                exchange.start(continuation)
+            }
+        } onCancel: {
+            exchange.finish(.failure(CancellationError()))
+        }
+    }
+
+    /// One request/response over one connection. Everything runs on `queue`.
+    private final class Exchange: @unchecked Sendable {
+        private let connection: NWConnection
+        private let payload: Data
+        private let timeout: TimeInterval
+        private let queue = DispatchQueue(label: "com.yap-dictate.sync.exchange")
+        private var buffer = Data()
+        private var continuation: CheckedContinuation<YapHTTPResponse, Error>?
+        private var finished = false
+        private var lastWaitingReason: String?
+
+        init(target: NWEndpoint, payload: Data, timeout: TimeInterval) {
+            self.connection = NWConnection(to: target, using: .tcp)
+            self.payload = payload
+            self.timeout = timeout
+        }
+
+        func start(_ continuation: CheckedContinuation<YapHTTPResponse, Error>) {
+            queue.async { self.begin(continuation) }
+        }
+
+        private func begin(_ continuation: CheckedContinuation<YapHTTPResponse, Error>) {
+            if finished {
+                continuation.resume(throwing: CancellationError())
+                return
+            }
+            self.continuation = continuation
+            connection.stateUpdateHandler = { [weak self] state in
+                self?.handle(state)
+            }
+            connection.start(queue: queue)
+            queue.asyncAfter(deadline: .now() + timeout) { [weak self] in
+                self?.timeOut()
+            }
+        }
+
+        private func timeOut() {
+            if let reason = lastWaitingReason {
+                complete(.failure(YapPeerSyncError.unreachable(reason)))
+            } else {
+                complete(.failure(YapPeerSyncError.timedOut))
+            }
+        }
+
+        func finish(_ result: Result<YapHTTPResponse, Error>) {
+            queue.async { self.complete(result) }
+        }
+
+        private func handle(_ state: NWConnection.State) {
+            switch state {
+            case .ready:
+                connection.send(content: payload, completion: .contentProcessed { [weak self] error in
+                    guard let self else { return }
+                    if let error {
+                        self.complete(.failure(YapPeerSyncError.unreachable(error.localizedDescription)))
+                    } else {
+                        self.receive()
+                    }
+                })
+            case .waiting(let error):
+                // Usually "no route" or a pending Local Network prompt; keep waiting until the timeout.
+                lastWaitingReason = error.localizedDescription
+            case .failed(let error):
+                complete(.failure(YapPeerSyncError.unreachable(error.localizedDescription)))
+            default:
+                break
+            }
+        }
+
+        private func receive() {
+            connection.receive(minimumIncompleteLength: 1, maximumLength: 256 * 1024) { [weak self] data, _, isComplete, error in
+                guard let self else { return }
+                if let data, !data.isEmpty {
+                    self.buffer.append(data)
+                }
+                let ended = isComplete || error != nil
+                if let response = YapHTTPResponseParser.parse(self.buffer, isComplete: ended) {
+                    self.complete(.success(response))
+                } else if ended {
+                    if let error, self.buffer.isEmpty {
+                        self.complete(.failure(YapPeerSyncError.unreachable(error.localizedDescription)))
+                    } else {
+                        self.complete(.failure(YapPeerSyncError.badResponse))
+                    }
+                } else {
+                    self.receive()
+                }
+            }
+        }
+
+        private func complete(_ result: Result<YapHTTPResponse, Error>) {
+            guard !finished else { return }
+            finished = true
+            connection.stateUpdateHandler = nil
+            connection.cancel()
+            let pending = continuation
+            continuation = nil
+            pending?.resume(with: result)
+        }
+    }
+}
+#endif
+
+// MARK: - Token Storage
+
+public protocol YapSyncTokenStoring: Sendable {
+    func loadToken() -> String?
+    @discardableResult func saveToken(_ token: String) -> Bool
+    func deleteToken()
+}
+
+public final class YapInMemoryTokenStore: YapSyncTokenStoring, @unchecked Sendable {
+    private let lock = NSLock()
+    private var token: String?
+
+    public init(token: String? = nil) {
+        self.token = token
+    }
+
+    public func loadToken() -> String? {
+        lock.lock()
+        defer { lock.unlock() }
+        return token
+    }
+
+    @discardableResult
+    public func saveToken(_ token: String) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        self.token = token
+        return true
+    }
+
+    public func deleteToken() {
+        lock.lock()
+        defer { lock.unlock() }
+        token = nil
+    }
+}
+
+#if canImport(Security)
+/// Keeps the Mac pairing token in the Keychain. It is readable after first unlock so a
+/// dictation finished from the keyboard can sync while the phone is locked again.
+public final class YapKeychainTokenStore: YapSyncTokenStoring {
+    private let service: String
+    private let account: String
+
+    public init(service: String = "com.yap-dictate.ios.mac-sync", account: String = "pairing-token") {
+        self.service = service
+        self.account = account
+    }
+
+    private var baseQuery: [String: Any] {
+        [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account
+        ]
+    }
+
+    public func loadToken() -> String? {
+        var query = baseQuery
+        query[kSecReturnData as String] = true
+        query[kSecMatchLimit as String] = kSecMatchLimitOne
+        var item: CFTypeRef?
+        if SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess,
+           let data = item as? Data,
+           let token = String(data: data, encoding: .utf8) {
+            return token
+        }
+        return simulatorFallbackToken()
+    }
+
+    @discardableResult
+    public func saveToken(_ token: String) -> Bool {
+        let data = Data(token.utf8)
+        SecItemDelete(baseQuery as CFDictionary)
+        var attributes = baseQuery
+        attributes[kSecValueData as String] = data
+        attributes[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        if SecItemAdd(attributes as CFDictionary, nil) == errSecSuccess {
+            return true
+        }
+        return saveSimulatorFallback(token)
+    }
+
+    public func deleteToken() {
+        SecItemDelete(baseQuery as CFDictionary)
+        #if os(iOS) && targetEnvironment(simulator)
+        UserDefaults.standard.removeObject(forKey: simulatorKey)
+        #endif
+    }
+
+    // Unsigned Simulator builds have no keychain access group, so `SecItemAdd` fails there.
+    // Only in that case the token falls back to the app's own defaults.
+    private var simulatorKey: String { "yap.sync.simulatorToken.\(service)" }
+
+    private func simulatorFallbackToken() -> String? {
+        #if os(iOS) && targetEnvironment(simulator)
+        return UserDefaults.standard.string(forKey: simulatorKey)
+        #else
+        return nil
+        #endif
+    }
+
+    private func saveSimulatorFallback(_ token: String) -> Bool {
+        #if os(iOS) && targetEnvironment(simulator)
+        UserDefaults.standard.set(token, forKey: simulatorKey)
+        return true
+        #else
+        return false
+        #endif
+    }
+}
+#endif

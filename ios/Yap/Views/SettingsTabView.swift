@@ -3,114 +3,206 @@ import YapCore
 
 struct SettingsTabView: View {
     @EnvironmentObject private var model: YapAppModel
-
-    @State private var newSpokenForm: String = ""
-    @State private var newReplacement: String = ""
-
-    @State private var newSnippetLabel: String = ""
-    @State private var newSnippetTrigger: String = ""
-    @State private var newSnippetExpansion: String = ""
+    @EnvironmentObject private var sync: YapSyncManager
 
     var body: some View {
         NavigationStack {
-            List {
-                speechEngineSection
+            Form {
+                connectionsSection
+                voiceBridgeSection
+                speechSection
                 formattingSection
                 catchUpSection
-                vocabularySection
-                snippetsSection
-                privacyAndMacSection
+                personalSection
+                privacySection
+                aboutSection
             }
-            .listStyle(.insetGrouped)
-            .scrollContentBackground(.hidden)
-            .scrollDismissesKeyboard(.interactively)
-            .background(YapTheme.background.ignoresSafeArea())
             .navigationTitle("Settings")
             .navigationBarTitleDisplayMode(.large)
         }
     }
 
-    // MARK: - Speech Engine
+    // MARK: - Mac Sync & Action Button
 
-    private var speechEngineSection: some View {
+    private var connectionsSection: some View {
+        Section {
+            NavigationLink {
+                MacSyncView()
+            } label: {
+                LabeledContent {
+                    TimelineView(.periodic(from: .now, by: 30)) { context in
+                        Text(syncSummary(now: context.date))
+                    }
+                } label: {
+                    YapRowLabel("Mac Sync", systemImage: "macbook.and.iphone")
+                }
+            }
+            .accessibilityIdentifier("settings_mac_sync")
+
+            NavigationLink {
+                ActionButtonSetupView()
+            } label: {
+                LabeledContent {
+                    Text("Dictate & Copy")
+                } label: {
+                    YapRowLabel("Action Button", systemImage: "button.horizontal.top.press")
+                }
+            }
+            .accessibilityIdentifier("settings_action_button")
+        }
+    }
+
+    private func syncSummary(now: Date) -> String {
+        guard sync.isPaired else { return "Off" }
+        switch sync.activity {
+        case .syncing:
+            return "Syncing…"
+        case .failed:
+            return "Not reachable"
+        case .idle:
+            return YapSyncStatusFormatter.syncedLabel(lastSyncedAt: sync.state.lastSyncedAt, now: now)
+        }
+    }
+
+    // MARK: - Keyboard Voice Bridge
+
+    private var voiceBridgeSection: some View {
+        Section {
+            LabeledContent {
+                TimelineView(.periodic(from: .now, by: 20)) { _ in
+                    Text(bridgeStatus)
+                }
+            } label: {
+                YapRowLabel("Voice Bridge", systemImage: "dot.radiowaves.left.and.right")
+            }
+
+            Picker(selection: Binding(
+                get: { model.settings.bridgeKeepWarmMinutes },
+                set: { model.setKeepWarmMinutes($0) }
+            )) {
+                ForEach(YapSettings.keepWarmChoices, id: \.self) { minutes in
+                    Text(minutes == 60 ? "1 hour" : "\(minutes) minutes").tag(minutes)
+                }
+            } label: {
+                Text("Stay Ready For")
+            }
+
+            Toggle("Listen When Keyboard Appears", isOn: Binding(
+                get: { model.settings.autoListenOnKeyboardAppear },
+                set: { model.settings.autoListenOnKeyboardAppear = $0; model.saveSettings() }
+            ))
+            .accessibilityIdentifier("settings_auto_listen")
+
+            Toggle("Copy Dictations to Clipboard", isOn: Binding(
+                get: { model.settings.autoCopyDictations },
+                set: { model.settings.autoCopyDictations = $0; model.saveSettings() }
+            ))
+            .accessibilityIdentifier("settings_auto_copy")
+
+            if model.bridgeWarmUntil != nil {
+                Button("Turn Off Voice Bridge", role: .destructive) {
+                    model.stopVoiceBridge()
+                }
+            } else {
+                Button("Turn On Voice Bridge") {
+                    model.startVoiceBridge()
+                }
+                .accessibilityIdentifier("settings_bridge_start")
+            }
+        } header: {
+            Text("Yap Keyboard")
+        } footer: {
+            Text("The voice bridge lets Yap Keyboard dictate inside other apps without opening Yap. iOS only allows that while Yap already has the microphone open, so the microphone indicator stays on until the bridge turns off. Audio is discarded unless you are dictating.")
+        }
+    }
+
+    private var bridgeStatus: String {
+        guard let until = model.bridgeWarmUntil else { return "Off" }
+        guard model.isVoiceBridgeWarm else { return "Paused" }
+        return "On until \(until.formatted(date: .omitted, time: .shortened))"
+    }
+
+    // MARK: - Speech
+
+    private var speechSection: some View {
         Section {
             Picker("Engine", selection: Binding(
                 get: { model.settings.speechEngine },
-                set: { newValue in
-                    model.settings.speechEngine = newValue
-                    model.saveSettings()
-                }
+                set: { model.settings.speechEngine = $0; model.saveSettings() }
             )) {
-                ForEach(YapSpeechEngine.allCases) { engine in
-                    Text(engine.displayName).tag(engine)
-                }
+                Text("Parakeet").tag(YapSpeechEngine.parakeetLocal)
+                Text("Apple Speech").tag(YapSpeechEngine.appleOnDevice)
             }
-            .pickerStyle(.navigationLink)
 
             HStack {
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("Parakeet Model (FluidAudio 0.18.7)")
-                        .font(.subheadline.weight(.semibold))
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Parakeet Model")
                     Text(model.speechService.parakeetStatus.label)
-                        .font(.caption)
-                        .foregroundStyle(YapTheme.textSecondary)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
                 }
-
                 Spacer()
-
-                if !model.speechService.parakeetStatus.isReady {
-                    Button("Warm Up") {
-                        Task {
-                            await model.speechService.warmUpParakeet()
-                        }
-                    }
-                    .font(.caption.weight(.bold))
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 6)
-                    .background(YapTheme.accent, in: Capsule())
-                    .buttonStyle(.plain)
-                } else {
-                    Image(systemName: "checkmark.seal.fill")
-                        .foregroundStyle(YapTheme.success)
-                }
+                parakeetAccessory
             }
         } header: {
-            Text("On-Device Speech Engine")
+            Text("Speech")
         } footer: {
-            Text("Parakeet runs strictly on-device in the host app using FluidAudio Core ML. If not yet cached, Yap automatically falls back to Apple On-Device Speech.")
+            Text("Both engines run on this iPhone. Until Parakeet is downloaded, Yap uses Apple's on-device recognizer.")
+        }
+    }
+
+    @ViewBuilder
+    private var parakeetAccessory: some View {
+        switch model.speechService.parakeetStatus {
+        case .ready:
+            Image(systemName: "checkmark.circle.fill")
+                .foregroundStyle(YapTheme.success)
+                .accessibilityLabel("Downloaded")
+        case .downloading:
+            ProgressView()
+        case .notDownloaded, .failed:
+            Button("Download") {
+                Task {
+                    await model.speechService.warmUpParakeet()
+                }
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
         }
     }
 
     // MARK: - Formatting
 
     private var formattingSection: some View {
-        Section("Local Dictation Formatting") {
-            Toggle("Remove filler words (um, uh, you know)", isOn: Binding(
+        Section {
+            Toggle("Remove Filler Words", isOn: Binding(
                 get: { model.settings.formatting.removeFillerWords },
                 set: { model.settings.formatting.removeFillerWords = $0; model.saveSettings() }
             ))
-            Toggle("Clean self-repairs (wait no, scratch that)", isOn: Binding(
+            Toggle("Clean Up Restarts", isOn: Binding(
                 get: { model.settings.formatting.cleanSelfRepairs },
                 set: { model.settings.formatting.cleanSelfRepairs = $0; model.saveSettings() }
             ))
-            Toggle("Smart punctuation", isOn: Binding(
+            Toggle("Smart Punctuation", isOn: Binding(
                 get: { model.settings.formatting.smartPunctuation },
                 set: { model.settings.formatting.smartPunctuation = $0; model.saveSettings() }
             ))
-            Toggle("Auto-capitalize sentences & \"I\"", isOn: Binding(
+            Toggle("Auto-Capitalization", isOn: Binding(
                 get: { model.settings.formatting.autoCapitalize },
                 set: { model.settings.formatting.autoCapitalize = $0; model.saveSettings() }
             ))
+        } header: {
+            Text("Formatting")
+        } footer: {
+            Text("Restarts are phrases like “at 3, wait no, 4”. Yap keeps the correction.")
         }
-        .tint(YapTheme.accent)
     }
 
-    // MARK: - Quick Catch-Up Default Window
+    // MARK: - Quick Catch-Up
 
     private var catchUpSection: some View {
         Section {
-            Picker("Default Lookback", selection: Binding(
+            Picker("Default Window", selection: Binding(
                 get: { model.settings.defaultCatchUpWindow },
                 set: { model.setDefaultCatchUpWindow($0) }
             )) {
@@ -118,191 +210,74 @@ struct SettingsTabView: View {
                     Text(window.displayTitle).tag(window)
                 }
             }
-            .pickerStyle(.segmented)
         } header: {
             Text("Quick Catch-Up")
+        }
+    }
+
+    // MARK: - Vocabulary & Snippets
+
+    private var personalSection: some View {
+        Section {
+            NavigationLink {
+                VocabularySettingsView()
+            } label: {
+                LabeledContent {
+                    Text("\(model.settings.activeVocabulary.count)")
+                } label: {
+                    YapRowLabel("Vocabulary", systemImage: "character.book.closed")
+                }
+            }
+            .accessibilityIdentifier("settings_vocabulary")
+
+            NavigationLink {
+                SnippetsSettingsView()
+            } label: {
+                LabeledContent {
+                    Text("\(model.settings.activeSnippets.count)")
+                } label: {
+                    YapRowLabel("Snippets", systemImage: "text.badge.plus")
+                }
+            }
+            .accessibilityIdentifier("settings_snippets")
         } footer: {
-            Text("Applies to both the Home Quick Catch-Up card and the Yap Keyboard Catch-Up tray.")
+            Text("Vocabulary and snippets sync with your Mac.")
         }
     }
 
-    // MARK: - Personal Vocabulary
+    // MARK: - Privacy & About
 
-    private var vocabularySection: some View {
-        Section("Personal Vocabulary") {
-            HStack(spacing: 8) {
-                TextField("Spoken (e.g. fluid audio)", text: $newSpokenForm)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                    .accessibilityIdentifier("vocab_spoken_field")
-                Image(systemName: "arrow.right")
-                    .font(.caption)
-                    .foregroundStyle(YapTheme.textSecondary)
-                TextField("Replace (FluidAudio)", text: $newReplacement)
-                    .autocorrectionDisabled()
-                    .accessibilityIdentifier("vocab_replacement_field")
-                Button("Add") {
-                    model.addVocabulary(spoken: newSpokenForm, replacement: newReplacement)
-                    newSpokenForm = ""
-                    newReplacement = ""
-                }
-                .font(.caption.weight(.bold))
-                .foregroundStyle(.white)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 6)
-                .background(
-                    (!newSpokenForm.isEmpty && !newReplacement.isEmpty) ? YapTheme.accent : YapTheme.textSecondary.opacity(0.4),
-                    in: Capsule()
-                )
-                .buttonStyle(.plain)
-                .disabled(newSpokenForm.isEmpty || newReplacement.isEmpty)
-                .accessibilityIdentifier("vocab_add_button")
-            }
-
-            ForEach(model.settings.vocabulary) { entry in
-                HStack {
-                    Text(entry.spokenForm)
-                        .font(.subheadline)
-                        .foregroundStyle(YapTheme.textSecondary)
-                    Image(systemName: "arrow.right")
-                        .font(.caption2)
-                        .foregroundStyle(YapTheme.accent)
-                    Text(entry.replacement)
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(YapTheme.textPrimary)
-                    Spacer()
-                    Button {
-                        model.removeVocabulary(id: entry.id)
-                    } label: {
-                        Image(systemName: "minus.circle.fill")
-                            .foregroundStyle(YapTheme.textSecondary.opacity(0.7))
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
-        }
-    }
-
-    // MARK: - Custom Snippets
-
-    private var snippetsSection: some View {
-        Section("Voice & Keyboard Snippets") {
-            VStack(spacing: 8) {
-                HStack(spacing: 8) {
-                    TextField("Chip label", text: $newSnippetLabel)
-                    TextField("Voice trigger", text: $newSnippetTrigger)
-                        .textInputAutocapitalization(.never)
-                }
-                HStack(spacing: 8) {
-                    TextField("Expansion text", text: $newSnippetExpansion)
-                    Button("Add") {
-                        model.addSnippet(
-                            label: newSnippetLabel,
-                            trigger: newSnippetTrigger,
-                            expansion: newSnippetExpansion
-                        )
-                        newSnippetLabel = ""
-                        newSnippetTrigger = ""
-                        newSnippetExpansion = ""
-                    }
-                    .font(.caption.weight(.bold))
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 6)
-                    .background(
-                        (!newSnippetLabel.isEmpty && !newSnippetTrigger.isEmpty && !newSnippetExpansion.isEmpty)
-                            ? YapTheme.accent
-                            : YapTheme.textSecondary.opacity(0.4),
-                        in: Capsule()
-                    )
-                    .buttonStyle(.plain)
-                    .disabled(newSnippetLabel.isEmpty || newSnippetTrigger.isEmpty || newSnippetExpansion.isEmpty)
-                }
-            }
-            .padding(.vertical, 2)
-
-            ForEach(model.settings.snippets) { snippet in
-                HStack(alignment: .top) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        HStack(spacing: 6) {
-                            Text(snippet.label)
-                                .font(.subheadline.weight(.semibold))
-                            Text("\"\(snippet.trigger)\"")
-                                .font(.caption)
-                                .foregroundStyle(YapTheme.accent)
-                        }
-                        Text(snippet.expansion)
-                            .font(.caption)
-                            .foregroundStyle(YapTheme.textSecondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                    Spacer()
-                    Button {
-                        model.removeSnippet(id: snippet.id)
-                    } label: {
-                        Image(systemName: "minus.circle.fill")
-                            .foregroundStyle(YapTheme.textSecondary.opacity(0.7))
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
-        }
-    }
-
-    // MARK: - Privacy & Mac Companion
-
-    private var privacyAndMacSection: some View {
-        Section("Privacy & Mac Companion") {
+    private var privacySection: some View {
+        Section {
             Toggle(isOn: Binding(
                 get: { model.settings.privacyLockEnabled },
                 set: { model.settings.privacyLockEnabled = $0; model.saveSettings() }
             )) {
-                Label("Privacy Lock (Hide Catch-Up)", systemImage: "lock.shield.fill")
+                YapRowLabel("Privacy Lock", systemImage: "lock")
             }
-            .tint(YapTheme.accent)
-
-            VStack(alignment: .leading, spacing: 8) {
-                HStack {
-                    Label("Mac Companion (Tailscale / Local)", systemImage: "desktopcomputer")
-                        .font(.subheadline.weight(.semibold))
-                    Spacer()
-                    Text(model.settings.macCompanionConnected ? "Paired" : "Standby")
-                        .font(.caption2.weight(.bold))
-                        .foregroundStyle(model.settings.macCompanionConnected ? YapTheme.success : YapTheme.textSecondary)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 3)
-                        .background(
-                            (model.settings.macCompanionConnected ? YapTheme.success : YapTheme.textSecondary).opacity(0.14),
-                            in: Capsule()
-                        )
-                }
-
-                TextField("Tailscale MagicDNS Host", text: Binding(
-                    get: { model.settings.macCompanionHost },
-                    set: { model.settings.macCompanionHost = $0; model.saveSettings() }
-                ))
-                .font(.caption.monospaced())
-                .textInputAutocapitalization(.never)
-                .autocorrectionDisabled()
-
-                Toggle("Sync vocabulary & remote dictation", isOn: Binding(
-                    get: { model.settings.macCompanionConnected },
-                    set: { model.settings.macCompanionConnected = $0; model.saveSettings() }
-                ))
-                .font(.caption)
-                .tint(YapTheme.accent)
-            }
-            .padding(.vertical, 4)
-
-            HStack {
-                Text("App Group Storage")
-                    .font(.caption)
-                    .foregroundStyle(YapTheme.textSecondary)
-                Spacer()
-                Text(model.store.isUsingAppGroupContainer ? model.store.appGroupID : "Local Simulator Fallback")
-                    .font(.caption2.monospaced())
-                    .foregroundStyle(YapTheme.textSecondary)
-            }
+        } header: {
+            Text("Privacy")
+        } footer: {
+            Text("Hides Quick Catch-Up summaries in Yap and Yap Keyboard.")
         }
+    }
+
+    private var aboutSection: some View {
+        Section {
+            LabeledContent("Version", value: appVersion)
+            LabeledContent(
+                "Storage",
+                value: model.store.isUsingAppGroupContainer ? "Shared with Yap Keyboard" : "This app only"
+            )
+        } header: {
+            Text("About")
+        }
+    }
+
+    private var appVersion: String {
+        let info = Bundle.main.infoDictionary
+        let version = info?["CFBundleShortVersionString"] as? String ?? "—"
+        let build = info?["CFBundleVersion"] as? String ?? "—"
+        return "\(version) (\(build))"
     }
 }

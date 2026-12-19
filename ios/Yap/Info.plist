@@ -37,6 +37,12 @@
 	</array>
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_yap-sync._tcp</string>
+	</array>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>Yap finds your Mac on your local network to sync dictations, vocabulary and snippets directly between your devices.</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>Yap records audio locally on your iPhone for offline Parakeet dictation and Ambient Quick Catch-Up. Audio never leaves your device.</string>
 	<key>NSSpeechRecognitionUsageDescription</key>
@@ -50,7 +56,7 @@
 	<key>UILaunchScreen</key>
 	<dict>
 		<key>UIColorName</key>
-		<string>AccentColor</string>
+		<string>LaunchBackground</string>
 	</dict>
 	<key>UISupportedInterfaceOrientations</key>
 	<array>

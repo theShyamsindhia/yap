@@ -33,6 +33,14 @@ struct PhoneSyncSettingsSection: View {
                     Text("Allow iPhone Action Button auto-paste")
                     Text("A dictation made with the Action Button is typed into the text field you’re in on this Mac. Never into a password field or a password manager, and never while this Mac is locked.")
                 }
+
+                Toggle(isOn: Binding(
+                    get: { store.config.phoneSyncComputeEnabled },
+                    set: { on in store.updateConfig { $0.phoneSyncComputeEnabled = on } }
+                )) {
+                    Text("Allow iPhone compute offload")
+                    Text("Let paired iPhones use this Mac’s speech models and local LLM for transcription and polish.")
+                }
             }
 
             if let code = snapshot.pairing, enabled {

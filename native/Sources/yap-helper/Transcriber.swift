@@ -789,6 +789,18 @@ actor Transcriber {
             text: result.text.trimmingCharacters(in: .whitespacesAndNewlines), words: words)
     }
 
+    /// A take on this Mac holds the recognizer, or could take it over halfway through.
+    struct BusyWithLiveTake: Error {}
+
+    /// `transcribe` for audio that is not a take on this Mac (a paired iPhone's). A streaming
+    /// model keeps one decoder for the take in progress, and transcribing anything else would
+    /// reset it, so this throws `BusyWithLiveTake` instead. The check and the start of the
+    /// work happen in one turn of the actor, so a take cannot begin in between.
+    func transcribeDetached(_ samples: [Float], plan: VocabularyPlan?, names: IsolatedName? = nil) async throws -> Transcript {
+        guard activeStreamingGeneration == nil, streaming == nil || lab != nil else { throw BusyWithLiveTake() }
+        return try await transcribe(samples, plan: plan, names: names)
+    }
+
     /// Transcribes 16 kHz mono audio. With a vocabulary plan, words that look like a misheard
     /// term are checked against the audio and replaced when it agrees.
     func transcribe(_ samples: [Float], plan: VocabularyPlan?, names: IsolatedName? = nil, locateWord: Bool = false) async throws -> Transcript {
@@ -1200,25 +1212,28 @@ enum Dictation {
     }
 
     /// Deterministic steps plus learned rules. Learned rules run after `snap` and before `soundAlike`.
+    /// `options` turns groups of passes off for a paired iPhone whose own switches are off:
+    /// the neural tagger deletes fillers and the cross-encoder drops abandoned sentences, so
+    /// each runs only while its switch is on. Dictation on this Mac always passes `.all`.
     static func process(
         from transcript: String, format: Bool, useFDT: Bool = true, screen: ScreenVocabulary?,
         inlineCode: Bool? = nil, learned: LearnedRules? = nil, bundleIdentifier: String? = nil,
-        acoustic: [String: Float] = [:], itn: Bool = false
+        acoustic: [String: Float] = [:], itn: Bool = false, options: Formatter.Options = .all
     ) -> (text: String, learned: LearnedOutcome) {
         var text = transcript
         if format {
             // 1) Deterministic restarts/stutters/commands/lists first so exact phrase repeats
             //    ("The web UI, the web UI", "what files the what files") collapse cleanly.
-            text = Formatter.format(text)
+            text = Formatter.format(text, options: options)
             // 2) Neural 65M joint tagger removes nuanced fillers & adds paragraphs, missing periods, and quotes.
-            if useFDT && DisfluencyCleaner.shared.isAvailable {
+            if useFDT && options.removeFillers && DisfluencyCleaner.shared.isAvailable {
                 text = DisfluencyCleaner.shared.clean(text)
-                text = Formatter.tidy(text)
+                text = Formatter.tidy(text, capitalize: options.capitalizeSentences)
             }
             // 3) Dedicated 22M cross-encoder drops uncued sentence-level self-corrections (0 ms on 1-sentence takes).
-            if useFDT && SentenceRepairer.shared.isAvailable {
+            if useFDT && options.cleanRestarts && SentenceRepairer.shared.isAvailable {
                 text = SentenceRepairer.shared.repair(text)
-                text = Formatter.tidy(text)
+                text = Formatter.tidy(text, capitalize: options.capitalizeSentences)
             }
             text = Vocabulary.unifyWithinNote(text)
             // 4) Inverse text normalization ("five dollars and fifty cents" → "$5.50"): a native FST

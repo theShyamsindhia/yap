@@ -578,6 +578,134 @@ final class YapKeyLayoutGeometryTests: XCTestCase {
         XCTAssertEqual(wrapped.cellFrames[wrapped.defaultIndex].midX, wideDot.visualFrame.midX, accuracy: 0.001)
     }
 
+    func testDomainRowsNarrowTheirCellsToStayCentredOnTheirKey() {
+        func ribbon(_ width: CGFloat, _ type: YapKeyboardType, _ key: YapKeyID) -> (YapAlternateRibbonGeometry, YapKeySpec) {
+            let snapshot = layout(width, type: type)
+            let spec = snapshot.required(key)
+            return (YapKeyLayoutEngine.alternateRibbonGeometry(for: spec, in: snapshot, shifted: false)!, spec)
+        }
+        func drift(_ row: YapAlternateRibbonGeometry, _ key: YapKeySpec) -> CGFloat {
+            row.cellFrames[row.defaultIndex].midX - key.visualFrame.midX
+        }
+
+        // 375 pt, `.com`: five 58 pt cells would be pushed 15 pt off the key by the left
+        // margin. At 54 pt they fit with `.com` centred and nothing wrapped.
+        let (com375, comKey375) = ribbon(375, .URL, .bottomRow(".com"))
+        XCTAssertEqual(com375.items, [".us", ".edu", ".org", ".net", ".com"])
+        XCTAssertEqual(com375.defaultIndex, 4)
+        for cell in com375.cellFrames {
+            XCTAssertEqual(cell.width, 54, accuracy: 0.001)
+        }
+        XCTAssertEqual(drift(com375, comKey375), 0, accuracy: 0.001)
+        XCTAssertGreaterThanOrEqual(com375.frame.minX, 4)
+        XCTAssertLessThanOrEqual(com375.frame.maxX, 371.001)
+
+        // 375 pt, the email dot: centred at the usual widths with one domain wrapped.
+        let (dot375, dotKey375) = ribbon(375, .emailAddress, .bottomRow("."))
+        XCTAssertEqual(dot375.items, [".edu", ".org", ".net", ".com", ".", ".us"])
+        XCTAssertEqual(dot375.items[dot375.defaultIndex], ".")
+        XCTAssertEqual(drift(dot375, dotKey375), 0, accuracy: 0.001)
+        XCTAssertGreaterThanOrEqual(dot375.frame.minX, 4)
+        XCTAssertLessThanOrEqual(dot375.frame.maxX, 371.001)
+
+        // 320 pt, `.com`: centred with one domain wrapped.
+        let (com320, comKey320) = ribbon(320, .URL, .bottomRow(".com"))
+        XCTAssertEqual(com320.items, [".edu", ".org", ".net", ".com", ".us"])
+        XCTAssertEqual(drift(com320, comKey320), 0, accuracy: 0.001)
+        XCTAssertGreaterThanOrEqual(com320.frame.minX, 4)
+        XCTAssertLessThanOrEqual(com320.frame.maxX, 316.001)
+
+        // 320 pt, the email dot: five domains and a dot need 304 of the 312 pt there are
+        // even at their narrowest, so the dot cannot be centred on a key whose middle is
+        // only 216 pt from the left margin. The row is as narrow as it may be and hard
+        // against that margin, which is as near as it gets, and the dot's cell still
+        // starts at the key's middle.
+        let (dot320, dotKey320) = ribbon(320, .emailAddress, .bottomRow("."))
+        XCTAssertEqual(dot320.items, [".edu", ".org", ".net", ".com", ".", ".us"])
+        XCTAssertEqual(dot320.cellFrames.map(\.width), [54, 54, 54, 54, 34, 54])
+        XCTAssertEqual(dot320.frame.minX, 4, accuracy: 0.001)
+        XCTAssertLessThanOrEqual(dot320.frame.maxX, 316.001)
+        let dotCell = dot320.cellFrames[dot320.defaultIndex]
+        XCTAssertEqual(dotCell.minX, dotKey320.visualFrame.midX, accuracy: 0.001)
+        XCTAssertEqual(drift(dot320, dotKey320), 17, accuracy: 0.001)
+        XCTAssertEqual(dot320.selectedIndex(at: CGPoint(x: dotKey320.visualFrame.midX, y: dotKey320.visualFrame.midY)), dot320.defaultIndex)
+
+        // Wider decks: `.com` at 390 pt narrows too rather than sit 5 pt off its key, and
+        // the email dot at 430 pt narrows rather than sit 18 pt off or wrap a domain.
+        let (com390, comKey390) = ribbon(390, .URL, .bottomRow(".com"))
+        XCTAssertEqual(com390.defaultIndex, 4)
+        XCTAssertEqual(com390.cellFrames[0].width, 54, accuracy: 0.001)
+        XCTAssertEqual(drift(com390, comKey390), 0, accuracy: 0.001)
+        let (dot430, dotKey430) = ribbon(430, .emailAddress, .bottomRow("."))
+        XCTAssertEqual(dot430.items, [".us", ".edu", ".org", ".net", ".com", "."])
+        XCTAssertEqual(drift(dot430, dotKey430), 0, accuracy: 0.001)
+        // Where the usual 58 pt cells centre without help they are kept.
+        for width in [402, 430] as [CGFloat] {
+            let (com, key) = ribbon(width, .URL, .bottomRow(".com"))
+            XCTAssertEqual(com.cellFrames[0].width, 58, accuracy: 0.001, "\(width)")
+            XCTAssertEqual(drift(com, key), 0, accuracy: 0.001, "\(width)")
+        }
+    }
+
+    func testARowIsCentredOnItsKeyWheneverAnyPermittedArrangementAllowsIt() {
+        var requests = yapPortraitWidths.map { YapKeyLayoutRequest(availableWidth: $0) }
+        requests += yapLandscapeRequests
+        var centred = 0
+        var forced: Set<String> = []
+        for base in requests {
+            for type in [YapKeyboardType.default, .URL, .emailAddress, .webSearch] {
+                for layer in [YapKeyboardLayer.letters, .numbers, .symbols] {
+                    var request = base
+                    request.keyboardType = type
+                    request.layer = layer
+                    let snapshot = YapKeyLayoutEngine.layout(request)
+                    let bounds = YapKeyLayoutEngine.overlayBounds(in: snapshot)
+                    let available = bounds.upperBound - bounds.lowerBound
+                    for key in snapshot.keys where key.hasAlternates {
+                        let source = key.alternates
+                        let middle = key.visualFrame.midX
+                        // Worked out apart from the engine: can the default cell sit
+                        // centred on the key in any slot with the whole row inside the
+                        // margins, at the usual widths or, for domains, the narrowest?
+                        let widthChoices = source.contains(where: YapKeyAlternates.isDomain) ? [false, true] : [false]
+                        var possible = false
+                        for slot in source.indices {
+                            var items = Array(source.dropFirst())
+                            items.insert(source[0], at: slot)
+                            for narrowest in widthChoices {
+                                let widths = YapKeyLayoutEngine.cellWidths(
+                                    for: items, keyWidth: key.visualFrame.width, available: available, narrowest: narrowest
+                                )
+                                let x = middle - widths[..<slot].reduce(0, +) - widths[slot] / 2
+                                if x >= bounds.lowerBound - 0.0001, x + widths.reduce(0, +) <= bounds.upperBound + 0.0001 {
+                                    possible = true
+                                }
+                            }
+                        }
+                        let row = YapKeyLayoutEngine.alternateRibbonGeometry(for: key, in: snapshot, shifted: false)!
+                        let cell = row.cellFrames[row.defaultIndex]
+                        let name = "\(snapshot.size.width) \(type) \(layer) \(key.id)"
+                        if possible {
+                            centred += 1
+                            XCTAssertEqual(cell.midX, middle, accuracy: 0.01, "\(name) could be centred")
+                        } else {
+                            forced.insert("\(Int(snapshot.size.width)) \(key.id)")
+                            // Off-centre only because it must be, and still over the key.
+                            XCTAssertTrue(cell.minX <= middle + 0.001 && middle <= cell.maxX + 0.001, name)
+                        }
+                    }
+                }
+            }
+        }
+        XCTAssertGreaterThan(centred, 600)
+        // The rows that cannot be centred in portrait: nine cells or six domain cells on
+        // the 320 pt deck, and the keys at the very ends of the numbers layer's rows,
+        // whose cells are as wide as their key and stop at the side margin.
+        let portrait = forced.filter { name in yapPortraitWidths.contains { name.hasPrefix("\(Int($0)) ") } }
+        let ends = yapPortraitWidths.flatMap { width in ["-", "0", "\""].map { "\(Int(width)) key:\($0)" } }
+        XCTAssertEqual(portrait, Set(["320 key:a", "320 key:o", "320 bottom:."] + ends))
+    }
+
     func testSlidingAlongTheRowPicksEachCellAndLeavingItPicksNone() {
         let snapshot = layout(390)
         let ribbon = YapKeyLayoutEngine.alternateRibbonGeometry(for: snapshot.typing("e"), in: snapshot, shifted: false)!

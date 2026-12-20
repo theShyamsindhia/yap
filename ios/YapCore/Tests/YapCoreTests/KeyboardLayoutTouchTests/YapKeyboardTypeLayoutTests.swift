@@ -88,6 +88,71 @@ final class YapKeyboardTypeLayoutTests: XCTestCase {
         }
     }
 
+    func testURLAndWebSearchFieldsNameTheirDefaultReturn() {
+        for width in yapPortraitWidths {
+            let url = layout(.URL, width: width)
+            XCTAssertEqual(url.returnKey.label, "Go", "\(width)")
+            XCTAssertEqual(url.returnKey.fill, .systemBlue, "\(width)")
+            XCTAssertEqual(url.returnKey.type, .go, "\(width)")
+            XCTAssertEqual(url.required(.return).label, "Go", "\(width)")
+            XCTAssertTrue(url.required(.return).isEnabled)
+
+            let search = layout(.webSearch, width: width)
+            XCTAssertEqual(search.returnKey.label, "Search", "\(width)")
+            XCTAssertEqual(search.returnKey.fill, .systemBlue, "\(width)")
+            XCTAssertEqual(search.returnKey.type, .search, "\(width)")
+            XCTAssertEqual(search.required(.return).label, "Search", "\(width)")
+        }
+        XCTAssertEqual(YapKeyLayoutEngine.layout(yapLandscapeRequests[0].with(.URL)).returnKey.label, "Go")
+        XCTAssertEqual(YapKeyLayoutEngine.layout(yapLandscapeRequests[0].with(.webSearch)).returnKey.label, "Search")
+
+        // Every other kind of field keeps the plain "return".
+        for type in YapKeyboardType.allCases where type != .URL && type != .webSearch {
+            XCTAssertEqual(type.defaultReturnKeyType, .default, "\(type)")
+            XCTAssertEqual(YapReturnKeyType.default.resolved(for: type), .default, "\(type)")
+            let state = YapReturnKeyState(type: .default, keyboardType: type)
+            XCTAssertEqual(state.label, "return", "\(type)")
+            XCTAssertEqual(state.fill, .functionKey, "\(type)")
+            if !type.isKeypad {
+                XCTAssertEqual(layout(type).required(.return).label, "return", "\(type)")
+            }
+        }
+
+        // Whatever the field asks for outright still wins, in both.
+        for keyboardType in [YapKeyboardType.URL, .webSearch] {
+            for type in YapReturnKeyType.allCases where type != .default {
+                let snapshot = YapKeyLayoutEngine.layout(YapKeyLayoutRequest(
+                    availableWidth: 390, keyboardType: keyboardType, returnKeyType: type
+                ))
+                XCTAssertEqual(snapshot.returnKey.type, type, "\(keyboardType) \(type)")
+                XCTAssertEqual(snapshot.returnKey.label, type.label(compact: false), "\(keyboardType) \(type)")
+                XCTAssertEqual(snapshot.returnKey.fill, type.fill, "\(keyboardType) \(type)")
+                XCTAssertEqual(type.resolved(for: keyboardType), type)
+            }
+        }
+        XCTAssertEqual(YapKeyLayoutEngine.layout(YapKeyLayoutRequest(availableWidth: 390, keyboardType: .URL, returnKeyType: .done)).returnKey.label, "Done")
+        XCTAssertEqual(YapKeyLayoutEngine.layout(YapKeyLayoutRequest(availableWidth: 390, keyboardType: .webSearch, returnKeyType: .go)).returnKey.label, "Go")
+        XCTAssertEqual(YapKeyLayoutEngine.layout(YapKeyLayoutRequest(availableWidth: 390, keyboardType: .URL, returnKeyType: .next)).returnKey.fill, .functionKey)
+
+        // Disabled, it keeps its name and loses its blue like any other.
+        let disabled = YapKeyLayoutEngine.layout(YapKeyLayoutRequest(availableWidth: 390, keyboardType: .URL, returnKeyEnabled: false))
+        XCTAssertEqual(disabled.returnKey.label, "Go")
+        XCTAssertEqual(disabled.returnKey.fill, .functionKey)
+        XCTAssertEqual(disabled.returnKey.labelOpacity, 0.35)
+        XCTAssertFalse(disabled.required(.return).isEnabled)
+
+        // The same through the host's resolver.
+        let resolved = YapReturnKeyState.resolve(
+            type: .default, keyboardType: .webSearch, enablesReturnKeyAutomatically: true,
+            shadowHasText: true, proxyHasText: false, compact: true
+        )
+        XCTAssertEqual(resolved.label, "Search")
+        XCTAssertEqual(resolved.fill, .systemBlue)
+        XCTAssertEqual(YapReturnKeyState.resolve(
+            type: .default, enablesReturnKeyAutomatically: false, shadowHasText: false, proxyHasText: false, compact: false
+        ).label, "return")
+    }
+
     func testEmergencyCallIsShortenedOnACompactDeck() {
         XCTAssertEqual(YapReturnKeyType.emergencyCall.label(compact: true), "Call")
         XCTAssertEqual(YapReturnKeyType.emergencyCall.label(compact: false), "Emergency Call")
@@ -281,10 +346,15 @@ final class YapKeyboardTypeLayoutTests: XCTestCase {
         XCTAssertEqual(snapshot.required(.layerToggle).label, "ABC")
         XCTAssertEqual(snapshot.required(.symbolToggle).label, "#+=")
         XCTAssertEqual(bottomRow(snapshot), [.layerToggle, .space, .return])
-        // Letters are still a tap away, and Space does not send it back there.
+        // Letters are a tap away, and Space, Return and an apostrophe go back to them as
+        // in any other field: only the layer the field opens on is different.
         XCTAssertEqual(layout(.numbersAndPunctuation, layer: .letters).layer, .letters)
-        XCTAssertFalse(YapKeyboardType.numbersAndPunctuation.returnsToLettersAutomatically)
+        XCTAssertTrue(YapKeyboardType.numbersAndPunctuation.returnsToLettersAutomatically)
         XCTAssertTrue(YapKeyboardType.default.returnsToLettersAutomatically)
+        for type in YapKeyboardType.allCases {
+            XCTAssertEqual(type.returnsToLettersAutomatically, !type.isKeypad, "\(type)")
+            XCTAssertEqual(type.returnsToLettersAutomatically, type.availableLayers.contains(.letters), "\(type)")
+        }
     }
 
     // MARK: - Keypads

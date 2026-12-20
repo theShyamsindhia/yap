@@ -13,6 +13,15 @@ let yapLandscapeRequests: [YapKeyLayoutRequest] = [
     YapKeyLayoutRequest(availableWidth: 932, isCompactLandscape: true, safeAreaLeft: 59, safeAreaRight: 0)
 ]
 
+extension YapKeyLayoutRequest {
+    /// The same deck for another kind of field.
+    func with(_ keyboardType: YapKeyboardType) -> YapKeyLayoutRequest {
+        var request = self
+        request.keyboardType = keyboardType
+        return request
+    }
+}
+
 extension YapKeyLayoutSnapshot {
     /// The key that types `output`, or a test failure.
     func typing(_ output: String, file: StaticString = #filePath, line: UInt = #line) -> YapKeySpec {

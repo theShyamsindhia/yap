@@ -66,6 +66,30 @@ final class YapVisualCaptureService: ObservableObject {
         mediaSync.extraHost = { [weak app] in
             app?.sync.extraHost() ?? ""
         }
+        // No photo leaves this iPhone while Privacy Lock is on.
+        mediaSync.isPrivacyLockEnabled = { [weak app] in
+            app?.settings.privacyLockEnabled ?? true
+        }
+        app.$settings
+            .map(\.privacyLockEnabled)
+            .removeDuplicates()
+            .dropFirst()
+            .sink { [weak self] locked in
+                guard let self else { return }
+                if locked {
+                    self.mediaSync.pauseForPrivacyLock()
+                } else {
+                    // `settings` still holds the old value while it is being published.
+                    DispatchQueue.main.async {
+                        self.mediaSync.uploadPendingSoon(after: 1, reason: .afterUnlock)
+                    }
+                }
+            }
+            .store(in: &subscriptions)
+        // The capture intent asks here. One that ran before this line is answered now.
+        YapCameraLaunchRequests.shared.install { [weak self] in
+            self?.openCamera(from: .intent)
+        }
         // A sync that went through means the Mac is in reach: send what is waiting.
         app.sync.$state
             .map(\.lastSyncedAt)
@@ -83,6 +107,7 @@ final class YapVisualCaptureService: ObservableObject {
             .dropFirst()
             .sink { [weak self] isPaired in
                 guard let self, !isPaired else { return }
+                self.mediaSync.resetForNewPairing()
                 self.store.resetVisualMomentSync()
                 self.reload()
             }
@@ -105,6 +130,11 @@ final class YapVisualCaptureService: ObservableObject {
     func reload() {
         let loaded = Array(store.loadVisualMoments().reversed())
         if loaded != moments {
+            // A photo that is gone (deleted, cleared, or removed to make room for a new
+            // one) must not stay decoded in memory.
+            for filename in YapVisualMoment.imageFilenames(removedFrom: moments, in: loaded) {
+                images.forget(filename: filename)
+            }
             moments = loaded
             revision += 1
             // Catch-Up in the Live Activity is made of the photos too.
@@ -383,6 +413,8 @@ final class YapVisualImageLoader: @unchecked Sendable {
     /// The sizes a photo was decoded at, so all of them can be dropped with the photo.
     private let lock = NSLock()
     private var sizes: [String: Set<Int>] = [:]
+    /// How often each photo was dropped, so one decoded across a `forget` is not kept.
+    private var forgotten: [String: Int] = [:]
 
     private static func key(_ filename: String, _ maxPixel: Int) -> NSString {
         "\(filename)@\(maxPixel)" as NSString
@@ -399,25 +431,44 @@ final class YapVisualImageLoader: @unchecked Sendable {
             return ready
         }
         guard let url = store.visualMomentImageURL(filename: filename) else { return nil }
+        let generation = forgetCount(filename)
         let decoded = await Task.detached(priority: .userInitiated) { () -> UIImage? in
             guard let data = try? Data(contentsOf: url, options: .mappedIfSafe),
                   let image = YapVisualImageProcessor.decode(data, maxPixel: maxPixel) else { return nil }
             return UIImage(cgImage: image)
         }.value
         guard let decoded else { return nil }
+        // Deleted while it was being decoded: shown this once, and not kept.
+        guard isCurrent(filename, generation) else { return decoded }
         let pixels = Int(decoded.size.width * decoded.scale) * Int(decoded.size.height * decoded.scale)
         cache.setObject(decoded, forKey: Self.key(filename, maxPixel), cost: max(1, pixels * 4))
         remember(filename, maxPixel)
+        // `forget` may have run between the check and the two lines above.
+        if !isCurrent(filename, generation) {
+            forget(filename: filename)
+        }
         return decoded
     }
 
+    /// Drops every decoded size of a photo that was deleted or pruned.
     func forget(filename: String) {
         lock.lock()
         let known = sizes.removeValue(forKey: filename) ?? []
+        forgotten[filename, default: 0] += 1
         lock.unlock()
         for size in known {
             cache.removeObject(forKey: Self.key(filename, size))
         }
+    }
+
+    private func forgetCount(_ filename: String) -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return forgotten[filename] ?? 0
+    }
+
+    private func isCurrent(_ filename: String, _ generation: Int) -> Bool {
+        forgetCount(filename) == generation
     }
 
     private func remember(_ filename: String, _ maxPixel: Int) {

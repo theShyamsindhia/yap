@@ -134,7 +134,7 @@
 		C7A0A1000000000000000002 /* YapVisualMediaSync.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapVisualMediaSync.swift"; path = "Yap/Services/YapVisualMediaSync.swift"; sourceTree = "<group>"; };
 		C7A0A1000000000000000003 /* YapCameraCaptureView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapCameraCaptureView.swift"; path = "Yap/Views/YapCameraCaptureView.swift"; sourceTree = "<group>"; };
 		C7A0A1000000000000000004 /* YapVisualMomentViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapVisualMomentViews.swift"; path = "Yap/Views/YapVisualMomentViews.swift"; sourceTree = "<group>"; };
-		C7A0A1000000000000000005 /* YapCameraCaptureIntent.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapCameraCaptureIntent.swift"; path = "Yap/Intents/YapCameraCaptureIntent.swift"; sourceTree = "<group>"; };
+		C7A0A1000000000000000005 /* YapCameraCaptureIntent.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapCameraCaptureIntent.swift"; path = "Shared/YapCameraCaptureIntent.swift"; sourceTree = "<group>"; };
 		C7A0A1000000000000000006 /* YapVisualCaptureTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapVisualCaptureTests.swift"; path = "YapCore/Tests/YapCoreTests/YapVisualCaptureTests.swift"; sourceTree = "<group>"; };
 		B5B0A1000000000000000003 /* VibesComponents.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "VibesComponents.swift"; path = "Yap/Views/VibesComponents.swift"; sourceTree = "<group>"; };
 		B5B0A1000000000000000004 /* VibesTabView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "VibesTabView.swift"; path = "Yap/Views/VibesTabView.swift"; sourceTree = "<group>"; };
@@ -252,7 +252,6 @@
 				C7A0A1000000000000000002 /* YapVisualMediaSync.swift */,
 				C7A0A1000000000000000003 /* YapCameraCaptureView.swift */,
 				C7A0A1000000000000000004 /* YapVisualMomentViews.swift */,
-				C7A0A1000000000000000005 /* YapCameraCaptureIntent.swift */,
 				5754EFC0A003438F832B1251 /* YapLiveActivityManager.swift */,
 				B8D2F1A36C4E5F7A9B0C1D2E /* YapAmbientCapture.swift */,
 				DB2B529F08EFBCC83035DEF0 /* YapBackgroundTaskManager.swift */,
@@ -277,6 +276,7 @@
 				7983520F16C604C1A98BFB93 /* YapTheme.swift */,
 				10E9930529EA171AFBB748B6 /* YapKeyboardView.swift */,
 				2611EBABD579358E7B00FAAE /* YapLiveActivityAttributes.swift */,
+				C7A0A1000000000000000005 /* YapCameraCaptureIntent.swift */,
 			);
 			name = Shared;
 			sourceTree = "<group>";

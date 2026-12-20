@@ -181,8 +181,24 @@ enum PhoneSyncRemote {
         return QuickRecapWindow(rawValue: minutes)
     }
 
-    static func flag(_ raw: String?) -> Bool {
-        raw == "1" || raw?.lowercased() == "true"
+    /// The window a status request asks for. The iPhone writes `windowMinutes`, the name the
+    /// body of an action uses; `window` is taken too. 5 when neither is there. Nil when either
+    /// is not 5, 10 or 15, or when both are there and are not the same.
+    static func window(in query: [String: String]) -> QuickRecapWindow? {
+        guard let long = window(query["windowMinutes"]), let short = window(query["window"]) else { return nil }
+        if query["windowMinutes"] != nil, query["window"] != nil, long != short { return nil }
+        return query["windowMinutes"] != nil ? long : short
+    }
+
+    /// A switch in a query: `true`, `1` or `yes`, and `false`, `0` or `no`, in any case. Off when
+    /// it is left out. Nil for anything else, which is not guessed at.
+    static func flag(_ raw: String?) -> Bool? {
+        guard let raw else { return false }
+        switch raw.lowercased() {
+        case "true", "1", "yes": return true
+        case "false", "0", "no": return false
+        default: return nil
+        }
     }
 
     /// One line fit to send: no control characters, no blank edges, bounded. Nil when empty.
@@ -267,6 +283,27 @@ enum PhoneSyncRemoteRecapEngine {
         }
     }
 
+    /// Does `work` only while the vault is off, and keeps what it made only if the vault was
+    /// still off when it was done. The vault is asked before anything is read, recognized or
+    /// summarized, and again afterwards: switched on at any moment in between, what was gathered
+    /// is dropped here and `locked` is all that is handed on.
+    static func unlessLocked<Gathered>(
+        _ vaultLocked: () async -> Bool, locked: @autoclosure () -> Gathered, _ work: () async -> Gathered
+    ) async -> Gathered {
+        guard !(await vaultLocked()) else { return locked() }
+        let gathered = await work()
+        guard !(await vaultLocked()) else { return locked() }
+        return gathered
+    }
+
+    /// A snapshot with nothing in it: what a catch-up for an iPhone is made of once the vault
+    /// is on.
+    static func withheld(_ window: QuickRecapWindow, now: Date = Date()) -> QuickRecapActivitySnapshot {
+        QuickRecapCollector.makeSnapshot(
+            window: window, now: now, turns: [], lockedAmbientCount: 0, ambientIsEnabled: false,
+            activeMeetingSessionId: nil, meetingIsRecording: false)
+    }
+
     /// The local LLM for a catch-up an iPhone asked for: the same request Quick Catch-Up makes
     /// on this Mac, but behind everything this Mac asks for itself.
     static let llmComplete: QuickRecapSummarizer.LLMCompletion = { messages, maxTokens, timeout in
@@ -299,9 +336,12 @@ extension PhoneSyncEngine {
 
     /// The session as it is now, and what was said in it when that may be told. With the vault
     /// on or nothing recording, `recap` is not asked: nothing is read that would not be sent.
+    /// A recap takes a moment, and a whole catch-up seconds, so the session is asked again once
+    /// the recap is in hand: a vault switched on meanwhile means the recap is dropped here, and
+    /// the reply is made from the session as it is afterwards, never as it was before.
     private func readRemote(window: QuickRecapWindow, depth: PhoneSyncRemoteDepth) async -> RemoteReading {
         let remote = host.remote
-        let session = await remote.session()
+        var session = await remote.session()
         var recap: PhoneSyncRemoteRecap?
         var declinedFull = false
         if !session.vaultLocked, session.mode != .idle {
@@ -311,6 +351,9 @@ extension PhoneSyncEngine {
             }
             // Too busy for the whole catch-up, or not asked for it: what is already in memory.
             if recap == nil { recap = await remote.recap(window, .live) }
+            session = await remote.session()
+            // Locked while the recap was gathered: not a word of it goes any further.
+            if session.vaultLocked || recap?.vaultLocked == true { recap = .locked }
         }
         let status = PhoneSyncRemote.status(
             macId: macId, macName: macName, session: session, recap: recap, window: window, now: host.now())
@@ -338,14 +381,18 @@ extension PhoneSyncEngine {
         }
     }
 
-    /// `GET /v1/remote/status?window=5|10|15&includeCatchUp=1` from a paired iPhone.
+    /// `GET /v1/remote/status?windowMinutes=5|10|15&includeCatchUp=true|false` from a paired
+    /// iPhone, which is how `YapRemoteMacAPI.statusRequest` writes it. `window` is taken for
+    /// `windowMinutes`, and `1`, `yes`, `0` and `no` for the switch.
     func remoteStatus(_ request: PhoneSyncHTTPRequest) async -> PhoneSyncHTTPResponse {
         let query = PhoneSyncRemote.query(request.query)
-        guard let window = PhoneSyncRemote.window(query["window"]) else {
-            return .error(400, "window must be 5, 10 or 15")
+        guard let window = PhoneSyncRemote.window(in: query) else {
+            return .error(400, "windowMinutes must be 5, 10 or 15")
         }
-        let depth: PhoneSyncRemoteDepth = PhoneSyncRemote.flag(query["includeCatchUp"]) ? .full : .live
-        return .json(200, await readRemote(window: window, depth: depth).status)
+        guard let includeCatchUp = PhoneSyncRemote.flag(query["includeCatchUp"]) else {
+            return .error(400, "includeCatchUp must be true or false")
+        }
+        return .json(200, await readRemote(window: window, depth: includeCatchUp ? .full : .live).status)
     }
 
     /// `POST /v1/remote/action` from a paired iPhone.

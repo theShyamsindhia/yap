@@ -23,16 +23,44 @@ enum PhoneSyncNetwork {
 
     /// What tells this Mac from another with the same name: the same every time Yap runs here,
     /// and not the hardware's own identifier, which is only what it is worked out from.
-    static let macID: String = {
+    static let macID: String = macID(
+        hostUUID: hostUUID(), seedURL: Paths.support.appendingPathComponent("phone-sync-mac-id-seed"))
+
+    /// The hardware's own identifier, nil when the system will not say.
+    static func hostUUID() -> String? {
         var raw: uuid_t = (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
         var wait = timespec(tv_sec: 2, tv_nsec: 0)
-        guard gethostuuid(&raw, &wait) == 0 else {
-            // Never seen in practice. A Mac that cannot say which one it is has a name for
-            // as long as Yap runs.
-            return UUID().uuidString
+        return gethostuuid(&raw, &wait) == 0 ? UUID(uuid: raw).uuidString : nil
+    }
+
+    /// The identifier an iPhone hears, always a hash: of the hardware's identifier, or, for a
+    /// Mac that cannot say which one it is (never seen in practice), of a random seed kept at
+    /// `seedURL` so the Mac is still the same one the next time Yap runs.
+    static func macID(hostUUID: String?, seedURL: URL) -> String {
+        PhoneSyncText.stableID("yap.mac.v1", hostUUID ?? macIDSeed(at: seedURL))
+    }
+
+    /// The seed kept at `url`: 64 hex digits, made once. One that cannot be kept still names
+    /// this Mac for as long as Yap runs.
+    static func macIDSeed(at url: URL) -> String {
+        func kept() -> String? {
+            guard let data = try? Data(contentsOf: url), data.count <= 256 else { return nil }
+            let seed = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+            let hex = seed.utf8.allSatisfy { ($0 >= 0x30 && $0 <= 0x39) || ($0 >= 0x61 && $0 <= 0x66) }
+            return seed.utf8.count == 64 && hex ? seed : nil
         }
-        return PhoneSyncText.stableID("yap.mac.v1", UUID(uuid: raw).uuidString)
-    }()
+        if let seed = kept() { return seed }
+        let seed = PhoneSyncCrypto.makeToken()
+        let manager = FileManager.default
+        try? manager.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        do {
+            try Data(seed.utf8).write(to: url, options: .atomic)
+            try? manager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+        } catch {
+            Log.info("phone sync: could not keep this Mac's identifier (\(type(of: error)))")
+        }
+        return seed
+    }
 
     /// One IPv4 address on one network interface, as `getifaddrs()` lists it.
     struct Interface: Equatable, Sendable {

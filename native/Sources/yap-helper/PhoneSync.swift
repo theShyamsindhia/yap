@@ -1618,8 +1618,9 @@ struct PhoneSyncHTTPAccumulator {
     /// read and before any of its body is.
     typealias BodyLimit = (PhoneSyncHTTPRequest) -> Int
     /// What a request would be told whatever its body held (a web page 403, an unpaired caller
-    /// 401), nil when nothing. Asked of a request that announced too large a body, so who is
-    /// asking is settled before how much they sent.
+    /// 401), nil when nothing. Asked of every request the moment its headers are read and before
+    /// one byte of its body is waited for or kept, so who is asking is settled before how much
+    /// they sent, or whether they send it at all.
     typealias SenderRefusal = (PhoneSyncHTTPRequest) -> PhoneSyncHTTPResponse?
 
     private struct Head {
@@ -1647,8 +1648,9 @@ struct PhoneSyncHTTPAccumulator {
     private let admission: Admission?
 
     /// Without `bodyLimit` every request is held to `PhoneSyncProtocol.maxBodyBytes`, but for a
-    /// photo `admission` let through. Without `refusal` a body that is too large is always
-    /// answered 413. Without `admission` a photo gets no more room than anything else.
+    /// photo `admission` let through. Without `refusal` nobody is turned away for who they are
+    /// until the whole request is in. Without `admission` a photo gets no more room than
+    /// anything else.
     init(bodyLimit: BodyLimit? = nil, refusal: SenderRefusal? = nil, admission: Admission? = nil) {
         self.bodyLimit = bodyLimit
         self.refusal = refusal
@@ -1788,6 +1790,11 @@ struct PhoneSyncHTTPAccumulator {
             }
             admitted = true
         }
+        // The same for everything else only a paired iPhone may ask for, and for a web page
+        // asking for anything: answered now, whatever length was announced. A caller that says
+        // a megabyte is coming and sends none of it is not waited for, so it never has one of
+        // the server's few places for longer than it takes to say no.
+        if let response = refusal?(request) { return .refusal(response) }
         var contentLength = 0
         if let raw = headers["content-length"] {
             guard !raw.isEmpty, raw.count <= 10, raw.unicodeScalars.allSatisfy({ ("0"..."9").contains($0) }),
@@ -1798,12 +1805,8 @@ struct PhoneSyncHTTPAccumulator {
             let limit = admitted
                 ? PhoneSyncMedia.bodyLimit(forPath: path, method: method, authorized: true)
                 : bodyLimit?(request) ?? PhoneSyncProtocol.maxBodyBytes
-            guard length <= limit else {
-                // A web page or an unpaired caller hears 403 or 401, as it would have with a
-                // small body: the size of what it sent tells it nothing about this Mac.
-                if let response = refusal?(request) { return .refusal(response) }
-                return .tooLarge(request, limit: limit)
-            }
+            // Only a caller `refusal` let through gets this far, so only it is told about size.
+            guard length <= limit else { return .tooLarge(request, limit: limit) }
             contentLength = length
         } else if method == "POST" || method == "PUT" || method == "PATCH" {
             return .failure(status: 411, message: "Content-Length is required")
@@ -2264,7 +2267,9 @@ final class PhoneSyncEngine: @unchecked Sendable {
 
     /// What a request is told whatever its body holds: a web page is refused, and so is anyone
     /// unpaired asking for what only a paired iPhone gets. Nil when it would get further than
-    /// that. Called on the server's queue for a request that announced too large a body.
+    /// that. Called on the server's queue for every request, as soon as its headers are read and
+    /// before any of its body is: the caller is answered and hung up on without being read from
+    /// again, however much it said it would send.
     func refusalBeforeBody(for head: PhoneSyncHTTPRequest) -> PhoneSyncHTTPResponse? {
         guard head.headers["origin"] == nil else { return .error(403, "Forbidden") }
         guard Self.needsPairedDevice(head.path), authenticate(head) == nil else { return nil }

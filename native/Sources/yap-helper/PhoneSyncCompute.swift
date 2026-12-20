@@ -982,16 +982,49 @@ struct PhoneSyncStreamFinishRequest: Decodable, Equatable, Sendable {
     var language: String?
 }
 
-/// `POST /v1/compute/stream/finish` reply. The stream is gone whatever this says.
+/// `POST /v1/compute/stream/finish` reply. The stream is gone whatever this says. The iPhone
+/// reads it as `YapComputeStreamFinishResponse`, where `polishedText` and `modelUsed` may be
+/// `null` and a `polishedText` that is there means the LLM had the last word.
 struct PhoneSyncStreamFinishResponse: Codable, Equatable, Sendable {
     var sessionId: String
+    /// The recognizer's words.
     var rawText: String
-    var polishedText: String
-    /// The speech model, and the local LLM after a `+` when it changed the text.
-    var modelUsed: String
+    /// What the local LLM made of them. Nil unless it was asked to and changed the text: never
+    /// the recognizer's words again, or the iPhone could not tell whether polish ran.
+    var polishedText: String?
+    /// The speech model, and the local LLM after a `+` when it changed the text. Nil when no
+    /// model was asked, as for a take with nothing in it.
+    var modelUsed: String?
     var elapsedMs: Int
     var audioSeconds: Double
     var polishApplied: Bool
+
+    /// Writes `polishedText` and `modelUsed` as `null` rather than leaving them out.
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(sessionId, forKey: .sessionId)
+        try c.encode(rawText, forKey: .rawText)
+        try c.encode(polishedText, forKey: .polishedText)
+        try c.encode(modelUsed, forKey: .modelUsed)
+        try c.encode(elapsedMs, forKey: .elapsedMs)
+        try c.encode(audioSeconds, forKey: .audioSeconds)
+        try c.encode(polishApplied, forKey: .polishApplied)
+    }
+
+    /// What a finished take is told. `output` nil is a take with nothing in it. `polishedText`
+    /// is there only when polish was asked for and the LLM changed the text.
+    static func make(
+        sessionId: String, output: PhoneSyncTranscribeOutput?, applyPolish: Bool, elapsedMs: Int, audioSeconds: Double
+    ) -> PhoneSyncStreamFinishResponse {
+        let polished = applyPolish && output?.polishApplied == true
+        var models: [String] = []
+        if let asr = output?.asrModel, !asr.isEmpty { models.append(asr) }
+        if polished, let llm = output?.llmModel, !llm.isEmpty { models.append(llm) }
+        return PhoneSyncStreamFinishResponse(
+            sessionId: sessionId, rawText: output?.rawText ?? "", polishedText: polished ? output?.formattedText : nil,
+            modelUsed: models.isEmpty ? nil : models.joined(separator: " + "), elapsedMs: elapsedMs,
+            audioSeconds: audioSeconds, polishApplied: polished)
+    }
 }
 
 /// `POST /v1/compute/stream/cancel` body.
@@ -1459,7 +1492,8 @@ extension PhoneSyncEngine {
             return .computeError(413, "Request body is larger than 2 MB", code: "too_large")
         }
         let allowed = await MainActor.run {
-            (enabled: host.readConfig().phoneSyncComputeEnabled, ready: host.compute.isReady())
+            (enabled: host.readConfig().phoneSyncComputeEnabled, ready: host.compute.isReady(),
+             dictating: host.compute.isInteractiveDictationActive())
         }
         guard allowed.enabled else {
             stopStreams()
@@ -1492,6 +1526,9 @@ extension PhoneSyncEngine {
         guard !body.audioBase64.isEmpty else {
             return .computeError(400, "audioBase64 is empty", code: "invalid_audio")
         }
+        // This Mac is dictating: no piece is taken, of any kind. Nothing is decoded, no stream is
+        // started and none is added to. The iPhone still has the piece.
+        guard !allowed.dictating else { return streamBusyDictating("\(mode.rawValue) piece") }
         guard allowed.ready else { return Self.streamNotReady }
 
         // The stream is found or started before the audio is decoded, so a third stream is
@@ -1551,13 +1588,25 @@ extension PhoneSyncEngine {
             elapsedMs: PhoneSyncComputePipeline.milliseconds(since: started), duplicate: true))
     }
 
+    /// This Mac is dictating, so a piece or the end of a stream is turned away: `busy`, at once,
+    /// with nothing waited for. Whatever an iPhone still had under way here is stopped too, in
+    /// case the dictation began without `interactiveDictationBegan` having been told.
+    private func streamBusyDictating(_ what: String) -> PhoneSyncHTTPResponse {
+        interactiveDictationBegan()
+        Log.info("phone sync: stream \(what) declined (busy)")
+        return Self.computeBusy
+    }
+
     /// A dictation's piece: added to the stream, and the take so far looked at when this Mac has
-    /// nothing else to do. Being added needs neither the recognizer nor the LLM, so a dictation
-    /// on this Mac does not turn a piece away. It only means no preview.
+    /// nothing else to do. A dictation on this Mac turns the piece away, as it does every other
+    /// piece: asked again here, since decoding the audio took a moment.
     private func streamGather(
         _ key: PhoneSyncStreamStore.Key, ticket: PhoneSyncStreamStore.Ticket, sessionId: String,
         body: PhoneSyncStreamChunkRequest, samples: [Float], bytes: Int, started: Date
     ) async -> PhoneSyncHTTPResponse {
+        guard !(await MainActor.run { host.compute.isInteractiveDictationActive() }) else {
+            return streamBusyDictating("dictation piece")
+        }
         switch streams.append(key, token: ticket.token, seq: body.seq, samples: samples) {
         case .gone:
             return Self.streamCancelled
@@ -1662,7 +1711,8 @@ extension PhoneSyncEngine {
     private func streamFinish(_ request: PhoneSyncHTTPRequest, device: PhoneSyncDevice) async -> PhoneSyncHTTPResponse {
         let started = Date()
         let allowed = await MainActor.run {
-            (enabled: host.readConfig().phoneSyncComputeEnabled, ready: host.compute.isReady())
+            (enabled: host.readConfig().phoneSyncComputeEnabled, ready: host.compute.isReady(),
+             dictating: host.compute.isInteractiveDictationActive())
         }
         guard allowed.enabled else {
             stopStreams()
@@ -1686,6 +1736,13 @@ extension PhoneSyncEngine {
         }
 
         let key = streamKey(sessionId, device: device)
+        // This Mac is dictating: `busy` at once, without waiting for the dictation to end. The
+        // stream is gone whatever a finish says, so its audio is overwritten and let go of.
+        guard !allowed.dictating else {
+            let (_, job) = streams.cancel(key)
+            if let job { computeJobs.cancel(job) }
+            return streamBusyDictating("finish")
+        }
         let audio: PhoneSyncStreamAudio
         switch streams.take(key, mode: mode) {
         case .missing:
@@ -1703,16 +1760,13 @@ extension PhoneSyncEngine {
         }
 
         let seconds = PhoneSyncStream.seconds(audio.count)
+        let applyPolish = body.applyPolish != false
         func done(_ output: PhoneSyncTranscribeOutput?) -> PhoneSyncHTTPResponse {
             let ms = PhoneSyncComputePipeline.milliseconds(since: started)
-            let polished = output?.polishApplied ?? false
-            var model = output?.asrModel ?? ""
-            if polished, let llm = output?.llmModel, !llm.isEmpty { model += model.isEmpty ? llm : " + \(llm)" }
             Log.info(PhoneSyncStream.finishLogLine(
                 mode: mode, audioSeconds: seconds, words: PhoneSyncText.wordCount(output?.formattedText ?? ""), ms: ms))
-            return .json(200, PhoneSyncStreamFinishResponse(
-                sessionId: sessionId, rawText: output?.rawText ?? "", polishedText: output?.formattedText ?? "",
-                modelUsed: model, elapsedMs: ms, audioSeconds: seconds, polishApplied: polished))
+            return .json(200, PhoneSyncStreamFinishResponse.make(
+                sessionId: sessionId, output: output, applyPolish: applyPolish, elapsedMs: ms, audioSeconds: seconds))
         }
         // Nothing gathered, or nothing long enough to hold a word: an empty take, not an error.
         guard mode.gathers, Double(audio.count) >= PhoneSyncAudioDecoder.minSeconds * PhoneSyncAudioDecoder.sampleRate
@@ -1728,7 +1782,7 @@ extension PhoneSyncEngine {
         }
 
         let compute = host.compute
-        let options = body.applyPolish == false ? PhoneSyncComputeOptions.recognizeOnly : PhoneSyncComputeOptions()
+        let options = applyPolish ? PhoneSyncComputeOptions() : PhoneSyncComputeOptions.recognizeOnly
         let outcome = await runCompute(id) { checkpoint async throws -> PhoneSyncTranscribeOutput in
             // The job takes the audio and nothing else keeps it, so it is gone when the job is.
             guard let samples = audio.take() else { throw CancellationError() }

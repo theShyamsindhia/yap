@@ -2158,34 +2158,53 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     /// Everything said in the last `window`, with whatever Ambient has heard and not committed
     /// yet recognized on the way. What Quick Catch-Up shows on this Mac and what iPhone Remote
     /// asks for are this one snapshot.
+    ///
+    /// `withheldWhile` is for iPhone Remote, which is told nothing at all while the Ambient
+    /// Vault is on (the panel on this Mac still shows a meeting). It is asked before the audio
+    /// tail is read or recognized, before the live session and the disk are read, and once more
+    /// when all of it is done. True at any of those, and the snapshot is empty: what was
+    /// gathered until then is dropped here.
     private func quickRecapSnapshot(
         window: QuickRecapWindow, liveTail: QuickRecapLiveTailTranscriber,
-        onTranscribing: (@Sendable () -> Void)? = nil
+        onTranscribing: (@Sendable () -> Void)? = nil,
+        withheldWhile vaultLocked: (@Sendable () async -> Bool)? = nil
     ) async -> QuickRecapActivitySnapshot {
         let ambientCtrl = ambientController
-        // A manual meeting streams its own live segments every 1.5 s, so only Ambient has a
-        // tail to catch up on.
-        return await liveTail.snapshot(
-            window: window,
-            liveTail: { ambientCtrl.liveAudioTailForCatchUp(maxTailSeconds: $0) },
-            collectCommitted: {
-                let liveMeeting = await MainActor.run { self.meetingController.liveRecapInput() }
-                let vaultEnabled = await MainActor.run { self.config.ambientEncryptWithSecureEnclave }
-                return await Task.detached(priority: .userInitiated) {
-                    let liveAmbient = ambientCtrl.liveRecapInput()
-                    let snapshot = QuickRecapCollector.collect(
-                        window: window,
-                        now: Date(),
-                        activeMeeting: liveMeeting,
-                        liveAmbient: liveAmbient,
-                        meetingsRoot: MeetingStore.rootDirectory,
-                        ambientVaultEnabled: vaultEnabled,
-                        syncedMediaRoot: PhoneSyncMedia.rootDirectory
-                    )
-                    return (snapshot, liveAmbient)
-                }.value
-            },
-            onTranscribing: onTranscribing)
+        let locked: @Sendable () async -> Bool = { await vaultLocked?() ?? false }
+        // Locked on the way: what the tail was recognized as is not kept in memory either.
+        let withheld: @Sendable () -> QuickRecapActivitySnapshot = {
+            liveTail.clearCache()
+            return PhoneSyncRemoteRecapEngine.withheld(window)
+        }
+        let snapshot = await PhoneSyncRemoteRecapEngine.unlessLocked(locked, locked: withheld()) {
+            // A manual meeting streams its own live segments every 1.5 s, so only Ambient has a
+            // tail to catch up on.
+            await liveTail.snapshot(
+                window: window,
+                liveTail: { ambientCtrl.liveAudioTailForCatchUp(maxTailSeconds: $0) },
+                collectCommitted: {
+                    // Recognizing the tail took seconds: asked again before anything else is read.
+                    await PhoneSyncRemoteRecapEngine.unlessLocked(locked, locked: (withheld(), nil)) {
+                        let liveMeeting = await MainActor.run { self.meetingController.liveRecapInput() }
+                        let vaultEnabled = await MainActor.run { self.config.ambientEncryptWithSecureEnclave }
+                        return await Task.detached(priority: .userInitiated) {
+                            let liveAmbient = ambientCtrl.liveRecapInput()
+                            let snapshot = QuickRecapCollector.collect(
+                                window: window,
+                                now: Date(),
+                                activeMeeting: liveMeeting,
+                                liveAmbient: liveAmbient,
+                                meetingsRoot: MeetingStore.rootDirectory,
+                                ambientVaultEnabled: vaultEnabled,
+                                syncedMediaRoot: PhoneSyncMedia.rootDirectory
+                            )
+                            return (snapshot, liveAmbient)
+                        }.value
+                    }
+                },
+                onTranscribing: onTranscribing)
+        }
+        return snapshot
     }
 
     // MARK: - iPhone Remote
@@ -2314,30 +2333,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     }
 
     /// What was said in the last `window`, for an iPhone. The vault is asked first and nothing
-    /// is read while it is on: not the live meeting, not Ambient, not a saved session.
+    /// is read while it is on: not the live meeting, not Ambient, not a saved session. It is
+    /// asked again when the work is done, and a vault switched on in between means `locked`
+    /// and none of what was gathered.
     private func phoneSyncRemoteRecap(
         window: QuickRecapWindow, depth: PhoneSyncRemoteDepth, summarizer: QuickRecapSummarizer
     ) async -> PhoneSyncRemoteRecap {
         let ambientCtrl = ambientController
-        let vaultLocked: () async -> Bool = { [weak self] in
+        let vaultLocked: @Sendable () async -> Bool = { [weak self] in
             guard let self else { return true }
             if await MainActor.run(body: { self.config.ambientEncryptWithSecureEnclave }) { return true }
             return ambientCtrl.liveRecapInput().isVaultLocked
         }
-        guard !(await vaultLocked()) else { return .locked }
-        switch depth {
-        case .live:
-            let liveMeeting = await MainActor.run { self.meetingController.liveRecapInput() }
-            let vaultEnabled = await MainActor.run { self.config.ambientEncryptWithSecureEnclave }
-            return await Task.detached(priority: .utility) {
-                PhoneSyncRemoteRecapEngine.live(
-                    window: window, activeMeeting: liveMeeting, liveAmbient: ambientCtrl.liveRecapInput(),
-                    ambientVaultEnabled: vaultEnabled)
-            }.value
-        case .full:
-            guard let liveTail = await MainActor.run(body: { self.quickRecapLiveTail }) else { return .locked }
-            let snapshot = await quickRecapSnapshot(window: window, liveTail: liveTail)
-            return await PhoneSyncRemoteRecapEngine.full(snapshot, summarizer: summarizer, vaultLocked: vaultLocked)
+        return await PhoneSyncRemoteRecapEngine.unlessLocked(vaultLocked, locked: .locked) {
+            switch depth {
+            case .live:
+                let liveMeeting = await MainActor.run { self.meetingController.liveRecapInput() }
+                let vaultEnabled = await MainActor.run { self.config.ambientEncryptWithSecureEnclave }
+                return await Task.detached(priority: .utility) {
+                    PhoneSyncRemoteRecapEngine.live(
+                        window: window, activeMeeting: liveMeeting, liveAmbient: ambientCtrl.liveRecapInput(),
+                        ambientVaultEnabled: vaultEnabled)
+                }.value
+            case .full:
+                guard let liveTail = await MainActor.run(body: { self.quickRecapLiveTail }) else { return .locked }
+                let snapshot = await self.quickRecapSnapshot(
+                    window: window, liveTail: liveTail, withheldWhile: vaultLocked)
+                return await PhoneSyncRemoteRecapEngine.full(
+                    snapshot, summarizer: summarizer, vaultLocked: vaultLocked)
+            }
         }
     }
 

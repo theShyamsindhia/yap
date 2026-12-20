@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.84 · Dec 20, 2026
+
+- **Paired Mac Compute Offload:** Adds `GET /v1/compute/capabilities`, `POST /v1/compute/transcribe`, and `POST /v1/compute/polish`, plus an **Allow iPhone compute offload** toggle in **Settings → General → iPhone Sync**, letting paired iPhones use this Mac’s Parakeet + `YapFormatter-65M` + `YapRepair-22M` + MLX LLM with strict interactive-dictation preemption and low-priority LLM queueing.
+- **Visual Media Sync (`POST /v1/media`):** Receives iPhone whiteboard/slide captures, Ambient photo moments, and real-photo Vibes Day Covers with EXIF/GPS stripping, `0700` storage, bounded 250 MB / 500-item quota, `momentId` superseding, prompt-injection-isolated Quick Catch-Up integration, and strict `AmbientVault` lock/cover suppression.
+
 ## 0.1.83 · Dec 20, 2026
 
 - **Vibes & Album Art Sync for iPhone:** Adds `GET /v1/vibes` and ETag-cached `GET /v1/artwork/<id>` endpoints to `YapPhoneSyncServer`, syncing Day and Meeting Vibes, moods, sound tags, trends, persona, and Mac-generated album art covers to your paired iPhone with strict `AmbientVault` lock redaction.

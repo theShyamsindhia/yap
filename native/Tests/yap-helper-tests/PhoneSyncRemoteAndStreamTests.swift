@@ -55,6 +55,10 @@ final class PhoneSyncRemoteAndStreamTests: XCTestCase {
             var ready = true
             /// A dictation is in progress on this Mac.
             var dictating = false
+            /// How often the engine has asked whether one is.
+            var dictationAsks = 0
+            /// A dictation that begins on its own: from this ask on there is one.
+            var dictatingFromAsk: Int?
             var jobs: [PhoneSyncTranscribeJob] = []
             /// What the recognizer hears next, one job at a time. Empty: `heard`.
             var script: [String] = []
@@ -87,7 +91,13 @@ final class PhoneSyncRemoteAndStreamTests: XCTestCase {
                         repairReady: true, llmModel: "Gemma 4 E2B (MLX)", llmRunning: true, llmInstalled: true,
                         llmEnabled: true)
                 },
-                isInteractiveDictationActive: { self.with { $0.dictating } },
+                isInteractiveDictationActive: {
+                    self.with { state in
+                        state.dictationAsks += 1
+                        if let from = state.dictatingFromAsk, state.dictationAsks >= from { state.dictating = true }
+                        return state.dictating
+                    }
+                },
                 transcribe: { job in
                     let (delay, stubborn, error) = self.with { state in
                         state.jobs.append(job)
@@ -147,6 +157,9 @@ final class PhoneSyncRemoteAndStreamTests: XCTestCase {
             var fullDelay: TimeInterval = 0
             var fullCancelled = 0
             var startFailure: String?
+            /// The Ambient Vault is switched on while a recap is being gathered, and the recap
+            /// comes back with its words all the same, as one that never looked again would.
+            var vaultLocksDuringRecap = false
         }
 
         private let lock = NSLock()
@@ -213,6 +226,7 @@ final class PhoneSyncRemoteAndStreamTests: XCTestCase {
                 recap: { window, depth in
                     let (delay, live, full) = self.with { state in
                         state.recapsAsked.append("\(depth == .full ? "full" : "live")-\(window.rawValue)")
+                        if state.vaultLocksDuringRecap { state.session.vaultLocked = true }
                         return (state.fullDelay, state.live, state.full)
                     }
                     guard depth == .full else { return live }
@@ -645,7 +659,7 @@ final class PhoneSyncRemoteAndStreamTests: XCTestCase {
             XCTAssertEqual(paused["isPaused"] as? Bool, true)
             XCTAssertEqual(paused["catchUpWindowMinutes"] as? Int, minutes)
         }
-        // `includeCatchUp` is 1 or true; anything else is a plain status.
+        // `includeCatchUp` is 1, true or yes; 0, false, no or nothing at all is a plain status.
         rig.session.with { $0.recapsAsked = [] }
         _ = try await status(rig, token: token, query: "includeCatchUp=0")
         _ = try await status(rig, token: token, query: "includeCatchUp=true&window=15")
@@ -655,7 +669,7 @@ final class PhoneSyncRemoteAndStreamTests: XCTestCase {
         for bad in ["window=7", "window=0", "window=-5", "window=abc", "window=", "window=150", "window=5.0"] {
             let refused = try await status(rig, token: token, query: bad)
             XCTAssertEqual(refused.status, 400, bad)
-            XCTAssertEqual(try object(refused) as? [String: String], ["error": "window must be 5, 10 or 15"], bad)
+            XCTAssertEqual(try object(refused) as? [String: String], ["error": "windowMinutes must be 5, 10 or 15"], bad)
         }
 
         // A session that claims a start time while idle, or a count below zero, is not repeated.
@@ -1199,9 +1213,19 @@ final class PhoneSyncRemoteAndStreamTests: XCTestCase {
         XCTAssertEqual(PhoneSyncRemote.window("10"), .ten)
         XCTAssertEqual(PhoneSyncRemote.window("15"), .fifteen)
         for bad in ["", "7", "05x", "5.0", "-5", "１０", "999", " 5"] { XCTAssertNil(PhoneSyncRemote.window(bad), bad) }
-        XCTAssertTrue(PhoneSyncRemote.flag("1"))
-        XCTAssertTrue(PhoneSyncRemote.flag("TRUE"))
-        for off in [nil, "", "0", "yes", "false"] { XCTAssertFalse(PhoneSyncRemote.flag(off), off ?? "nil") }
+        for on in ["1", "true", "TRUE", "True", "yes", "YES"] { XCTAssertEqual(PhoneSyncRemote.flag(on), true, on) }
+        for off in [nil, "0", "false", "FALSE", "no", "No"] { XCTAssertEqual(PhoneSyncRemote.flag(off), false, off ?? "nil") }
+        for bad in ["", "2", "on", "maybe", "truee", " true", "t"] { XCTAssertNil(PhoneSyncRemote.flag(bad), bad) }
+        // `windowMinutes` is what the iPhone writes, `window` is taken for it, and the two agree.
+        XCTAssertEqual(PhoneSyncRemote.window(in: [:]), .five)
+        XCTAssertEqual(PhoneSyncRemote.window(in: ["windowMinutes": "15"]), .fifteen)
+        XCTAssertEqual(PhoneSyncRemote.window(in: ["window": "10"]), .ten)
+        XCTAssertEqual(PhoneSyncRemote.window(in: ["windowMinutes": "10", "window": "10"]), .ten)
+        XCTAssertNil(PhoneSyncRemote.window(in: ["windowMinutes": "10", "window": "15"]), "they disagree")
+        XCTAssertNil(PhoneSyncRemote.window(in: ["windowMinutes": "7"]))
+        XCTAssertNil(PhoneSyncRemote.window(in: ["windowMinutes": "10", "window": "7"]), "one of them is no window")
+        XCTAssertNil(PhoneSyncRemote.window(in: ["windowMinutes": "", "window": "10"]))
+        XCTAssertNil(PhoneSyncRemote.window(in: ["windowMinutes": "120"]))
 
         // The parser hands the query over, and the path is still the path.
         var accumulator = PhoneSyncHTTPAccumulator()
@@ -1377,7 +1401,7 @@ final class PhoneSyncRemoteAndStreamTests: XCTestCase {
         _ = try await chunk(rig, token: token, session: "RAW", seq: 0, isSpeech: false)
         let raw = try object(try await finish(rig, token: token, session: "RAW", ["applyPolish": false, "language": "pt-BR"]))
         XCTAssertEqual(raw["rawText"] as? String, "um ship it on thursday")
-        XCTAssertEqual(raw["polishedText"] as? String, "um ship it on thursday")
+        XCTAssertTrue(raw["polishedText"] is NSNull, "never the recognizer's words again: polish did not run")
         XCTAssertEqual(raw["modelUsed"] as? String, "Parakeet v3")
         XCTAssertEqual(raw["polishApplied"] as? Bool, false)
         let rawJob = try XCTUnwrap(rig.compute.with { $0.jobs.last })
@@ -1389,7 +1413,8 @@ final class PhoneSyncRemoteAndStreamTests: XCTestCase {
         _ = try await chunk(rig, token: token, session: "TINY", seq: 0, seconds: 0.02, isSpeech: false)
         let empty = try object(try await finish(rig, token: token, session: "TINY"))
         XCTAssertEqual(empty["rawText"] as? String, "")
-        XCTAssertEqual(empty["polishedText"] as? String, "")
+        XCTAssertTrue(empty["polishedText"] is NSNull)
+        XCTAssertTrue(empty["modelUsed"] is NSNull, "no model was asked")
         XCTAssertEqual(empty["polishApplied"] as? Bool, false)
         XCTAssertEqual(rig.compute.with { $0.jobs.count }, before)
         XCTAssertEqual(rig.engine.streams.count, 0)
@@ -1597,7 +1622,8 @@ final class PhoneSyncRemoteAndStreamTests: XCTestCase {
             XCTAssertEqual(finished.status, 200, text(finished))
             let done = try object(finished)
             XCTAssertEqual(done["rawText"] as? String, "")
-            XCTAssertEqual(done["polishedText"] as? String, "")
+            XCTAssertTrue(done["polishedText"] is NSNull)
+            XCTAssertTrue(done["modelUsed"] is NSNull)
             XCTAssertEqual(done["audioSeconds"] as? Double, 0)
             XCTAssertEqual(rig.compute.with { $0.jobs.count }, 40)
             XCTAssertEqual(rig.engine.streams.count, 0)
@@ -1914,29 +1940,29 @@ final class PhoneSyncRemoteAndStreamTests: XCTestCase {
         let rig = makeRig()
         let token = try await pair(rig)
 
-        // This Mac is dictating. A dictation's piece is still taken, since adding it needs
-        // neither the recognizer nor the LLM, but nothing is looked at.
-        rig.compute.with { $0.dictating = true }
+        // A dictation stream this Mac took three pieces of while it had nothing else to do.
         for seq in 0..<3 {
-            let piece = try await chunk(rig, token: token, session: "DICT", seq: seq, isSpeech: true)
+            let piece = try await chunk(rig, token: token, session: "DICT", seq: seq, isSpeech: false)
             XCTAssertEqual(piece.status, 200)
-            let json = try object(piece)
-            XCTAssertEqual(json["partialText"] as? String, "", "no preview while this Mac dictates")
-            XCTAssertEqual(json["bufferedSeconds"] as? Double, Double(seq + 1))
+            XCTAssertEqual(try object(piece)["bufferedSeconds"] as? Double, Double(seq + 1))
         }
-        XCTAssertTrue(rig.compute.with { $0.jobs.isEmpty }, "the recognizer was never asked")
-        XCTAssertTrue(rig.engine.computeJobs.isIdle)
+        XCTAssertTrue(rig.compute.with { $0.jobs.isEmpty })
 
-        // An Ambient or meeting piece needs the recognizer now: `busy`, nothing kept, and the
-        // same piece is taken when it is sent again later.
-        for mode in ["ambient", "meeting"] {
+        // This Mac is dictating. No piece is taken, of any kind: `busy`, nothing added to the
+        // stream that is there, and no stream started for one that is not.
+        rig.compute.with { $0.dictating = true }
+        for mode in ["dictation", "ambient", "meeting"] {
             let piece = try await chunk(rig, token: token, session: "LIVE", seq: 0, mode: mode)
             XCTAssertEqual(piece.status, 503, mode)
             XCTAssertEqual(try object(piece) as? [String: String], ["error": "Mac is busy dictating", "code": "busy"], mode)
         }
+        let turnedAway = try await chunk(rig, token: token, session: "DICT", seq: 3, isSpeech: true)
+        XCTAssertEqual(turnedAway.status, 503)
+        XCTAssertEqual(try code(turnedAway), "busy")
         XCTAssertEqual(rig.engine.streams.count, 1, "only the dictation: a refused piece starts no stream")
-        XCTAssertEqual(rig.engine.streams.bufferedSamples, 48_000)
-        XCTAssertTrue(rig.compute.with { $0.jobs.isEmpty })
+        XCTAssertEqual(rig.engine.streams.bufferedSamples, 48_000, "and adds nothing to one")
+        XCTAssertTrue(rig.compute.with { $0.jobs.isEmpty }, "the recognizer was never asked")
+        XCTAssertTrue(rig.engine.computeJobs.isIdle)
 
         // finish while this Mac still dictates: `busy`, and the take is dropped, not kept waiting.
         let declined = try await finish(rig, token: token, session: "DICT")
@@ -2286,7 +2312,12 @@ final class PhoneSyncRemoteAndStreamTests: XCTestCase {
             XCTAssertEqual(rig.engine.bodyLimit(for: PhoneSyncHTTPRequest(
                 method: "POST", path: path, headers: ["authorization": "Bearer \(token)"])), small, path)
             XCTAssertEqual(announce(path, token: token, length: small), .incomplete, "\(path): 2 MB exactly is waited for")
-            XCTAssertEqual(announce(path, token: nil, length: small), .incomplete, "within the limit the engine answers")
+            // Within the limit a stranger and a page hear the same, and as soon: neither is
+            // waited for, whatever it says it will send.
+            for length in [0, 1, 1_000_000, small] {
+                XCTAssertEqual(announce(path, token: nil, length: length), unauthorized, "\(path) \(length)")
+                XCTAssertEqual(announce(path, token: token, origin: evil, length: length), forbidden, "\(path) \(length)")
+            }
         }
 
         // Over the wire. None of them sends the body it announced, and none hangs up.
@@ -2548,5 +2579,1044 @@ final class PhoneSyncRemoteAndStreamTests: XCTestCase {
         XCTAssertEqual(
             PhoneSyncStream.chunkLogLine(mode: .meeting, audioSeconds: 4, words: 9, ms: 88),
             "phone sync: stream meeting piece 4.0s audio → 9 words in 88ms")
+    }
+
+    // MARK: - 12. Refused from the headers alone, whatever was announced
+
+    private func raw(
+        _ method: String, _ target: String, port: UInt16, token: String? = nil, body: Data? = nil
+    ) async throws -> (status: Int, body: Data) {
+        var request = URLRequest(url: try XCTUnwrap(URL(string: "http://127.0.0.1:\(port)\(target)")))
+        request.httpMethod = method
+        request.timeoutInterval = 10
+        if let token { request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
+        if let body {
+            request.httpBody = body
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        }
+        let session = URLSession(configuration: .ephemeral)
+        defer { session.finishTasksAndInvalidate() }
+        let (data, response) = try await session.data(for: request)
+        return (try XCTUnwrap(response as? HTTPURLResponse).statusCode, data)
+    }
+
+    /// Someone unpaired, or a web page, says a megabyte is coming and sends none of it. A
+    /// megabyte is within what this Mac takes, so it used to be waited for, and eight such
+    /// callers had every place iPhone Sync has for as long as the server was patient.
+    func testACallerRefusedForWhoItIsIsNeverWaitedForItsBody() async throws {
+        let rig = makeRig()
+        let token = try await pair(rig)
+        rig.session.with { $0.session = PhoneSyncRemoteSession(mode: .meeting, vaultLocked: false) }
+        try await equal(try await chunk(rig, token: token, session: "MINE", seq: 0, isSpeech: false).status, 200)
+        // Fifteen seconds to send a request, as the app gives. Nothing here waits near that long.
+        let (server, port) = try await startServer(rig.engine, requestTimeout: 15)
+        defer { server.stop() }
+        let megabyte = 1_000_000
+        XCTAssertLessThan(megabyte, PhoneSyncProtocol.maxBodyBytes, "a body small enough to be waited for")
+
+        let unauthorized = "HTTP/1.1 401 Unauthorized\r\n"
+        let forbidden = "HTTP/1.1 403 Forbidden\r\n"
+        var refusals: [(what: String, head: Data, reply: String)] = []
+        // The two the review named first, then everything else only a paired iPhone may ask for.
+        let posts = [
+            PhoneSyncRemoteRoute.action, PhoneSyncComputeRoute.streamCancel, PhoneSyncComputeRoute.streamChunk,
+            PhoneSyncComputeRoute.streamFinish, PhoneSyncComputeRoute.transcribe, PhoneSyncComputeRoute.polish,
+            "/v1/sync", "/v1/logs", "/v1/paste", PhoneSyncMedia.path,
+        ]
+        for path in posts {
+            XCTAssertTrue(PhoneSyncEngine.needsPairedDevice(path), path)
+            refusals.append(("a stranger's \(path)", head(path, length: megabyte), unauthorized))
+            refusals.append(("a forged token's \(path)", head(path, token: PhoneSyncCrypto.makeToken(), length: megabyte), unauthorized))
+            refusals.append(("a page's \(path)", head(path, token: token, origin: evil, length: megabyte), forbidden))
+            refusals.append(("a page's \(path), no token", head(path, origin: evil, length: megabyte), forbidden))
+        }
+        for length in [1, 2 * 1024 * 1024] {
+            refusals.append(("a stranger's action of \(length)", head(PhoneSyncRemoteRoute.action, length: length), unauthorized))
+            refusals.append((
+                "a page's cancel of \(length)", head(PhoneSyncComputeRoute.streamCancel, token: token, origin: evil, length: length),
+                forbidden))
+        }
+        // A request with no body to wait for is answered the same way, from the same place.
+        let watch = "GET /v1/remote/status?windowMinutes=15&includeCatchUp=true HTTP/1.1\r\nHost: x\r\n"
+        refusals.append(("a stranger's status", Data("\(watch)\r\n".utf8), unauthorized))
+        refusals.append((
+            "a page's status", Data("\(watch)Authorization: Bearer \(token)\r\nOrigin: \(evil)\r\n\r\n".utf8), forbidden))
+        XCTAssertGreaterThan(refusals.count, 4 * YapPhoneSyncServer.maxConnections)
+
+        // One after another, none sending a byte of the body it announced, and none hanging up.
+        // Were any of them waited for, the ninth would find no place left and hear nothing.
+        var callers: [Caller] = []
+        for refusal in refusals {
+            let caller = Caller(port: port)
+            callers.append(caller)
+            let asked = Date()
+            await caller.send(refusal.head)
+            let reply = await caller.reply()
+            XCTAssertLessThan(Date().timeIntervalSince(asked), 2, "\(refusal.what): answered and hung up on at once")
+            XCTAssertTrue(reply.hasPrefix(refusal.reply), "\(refusal.what): \(reply)")
+            XCTAssertTrue(reply.contains("Connection: close\r\n"), refusal.what)
+            if refusal.reply == unauthorized {
+                XCTAssertTrue(reply.contains("WWW-Authenticate: Bearer\r\n"), refusal.what)
+                XCTAssertTrue(reply.hasSuffix("{\"error\":\"Unauthorized\"}"), "\(refusal.what): \(reply)")
+            } else {
+                XCTAssertTrue(reply.hasSuffix("{\"error\":\"Forbidden\"}"), "\(refusal.what): \(reply)")
+            }
+        }
+        try await waitFor("none of them has a place") { server.openConnections == 0 }
+        XCTAssertEqual(server.heldLargeBodies, 0)
+
+        // All at once: as many as there are places, still connected, still sending nothing.
+        let crowd = (0..<YapPhoneSyncServer.maxConnections).map { _ in Caller(port: port) }
+        callers += crowd
+        let together = Date()
+        for (index, caller) in crowd.enumerated() {
+            await caller.send(head(
+                index % 2 == 0 ? PhoneSyncRemoteRoute.action : PhoneSyncComputeRoute.streamCancel,
+                origin: index % 4 < 2 ? nil : evil, length: megabyte))
+        }
+        for (index, caller) in crowd.enumerated() {
+            let reply = await caller.reply()
+            XCTAssertTrue(reply.hasPrefix(index % 4 < 2 ? unauthorized : forbidden), "\(index): \(reply)")
+        }
+        XCTAssertLessThan(Date().timeIntervalSince(together), 3)
+        try await waitFor("the crowd has no place either") { server.openConnections == 0 }
+        // The paired iPhone is answered straight away, with every one of them still connected.
+        let watched = try await http("GET", "/v1/remote/status?windowMinutes=5&includeCatchUp=false", port: port, token: token)
+        XCTAssertEqual(watched.status, 200)
+
+        // Nothing any of them asked for was done: no action, no stream cancelled, no work.
+        XCTAssertTrue(rig.session.with { $0.performed.isEmpty })
+        XCTAssertEqual(rig.engine.streams.count, 1)
+        XCTAssertEqual(rig.engine.streams.state(of: key("MINE"))?.bufferedSamples, 16_000, "a stranger's cancel dropped nothing")
+        XCTAssertTrue(rig.compute.with { $0.jobs.isEmpty })
+
+        // The same headers from the paired iPhone are waited for, and what follows them is read.
+        var padded = Data("{\"action\":\"markMoment\",\"pad\":\"".utf8)
+        padded.append(Data(repeating: 0x78, count: megabyte - padded.count - 2))
+        padded.append(Data("\"}".utf8))
+        XCTAssertEqual(padded.count, megabyte)
+        let iPhone = Caller(port: port)
+        callers.append(iPhone)
+        await iPhone.send(head(PhoneSyncRemoteRoute.action, token: token, length: megabyte))
+        try await waitFor("the iPhone has a place") { server.openConnections == 1 }
+        try await Task.sleep(nanoseconds: 300_000_000)
+        XCTAssertEqual(server.openConnections, 1, "its body is waited for")
+        XCTAssertTrue(rig.session.with { $0.performed.isEmpty })
+        await iPhone.send(padded)
+        let done = await iPhone.reply()
+        XCTAssertTrue(done.hasPrefix("HTTP/1.1 200 OK\r\n"), String(done.prefix(200)))
+        XCTAssertEqual(rig.session.with { $0.performed }, [.markMoment])
+        for caller in callers { caller.hangUp() }
+
+        // The parser itself, asked with nothing but headers: refused before a byte of body is
+        // looked for, and holding none. Without anyone to ask, it waits as it always did.
+        for path in posts + [PhoneSyncRemoteRoute.status, "/v1/vibes", PhoneSyncComputeRoute.capabilities] {
+            for length in [0, 1, megabyte, PhoneSyncProtocol.maxBodyBytes] {
+                var stranger = PhoneSyncHTTPAccumulator(
+                    bodyLimit: { rig.engine.bodyLimit(for: $0) }, refusal: { rig.engine.refusalBeforeBody(for: $0) },
+                    admission: { rig.engine.mediaAdmission(of: $0) })
+                let heard = stranger.append(head(path, length: length))
+                if path == PhoneSyncMedia.path {
+                    XCTAssertEqual(heard, .failure(status: 401, message: "Unauthorized"), "\(path) \(length)")
+                } else {
+                    XCTAssertEqual(
+                        heard, .refusal(.error(401, "Unauthorized", headers: ["WWW-Authenticate": "Bearer"])), "\(path) \(length)")
+                }
+                XCTAssertEqual(stranger.bufferedBytes, 0, "\(path): nothing of it is held")
+                XCTAssertNil(stranger.announcedBodyBytes, "\(path): and no body is expected of it")
+                // More sent afterwards changes nothing and is not kept.
+                XCTAssertEqual(stranger.append(Data(repeating: 0x41, count: 4_096)), heard)
+                XCTAssertEqual(stranger.bufferedBytes, 0)
+            }
+        }
+        var unasked = PhoneSyncHTTPAccumulator()
+        XCTAssertEqual(unasked.append(head(PhoneSyncRemoteRoute.action, length: megabyte)), .incomplete)
+    }
+
+    // MARK: - 13. The vault, switched on while a recap is gathered
+
+    func testAVaultLockedWhileARecapIsGatheredLeaksNotAWord() async throws {
+        let rig = makeRig()
+        let token = try await pair(rig)
+        let lockedMessage = "The Ambient Vault is on, so this Mac keeps what was said to itself."
+        func arm(_ mode: PhoneSyncRemoteMode) {
+            rig.session.with { state in
+                state.session = PhoneSyncRemoteSession(
+                    mode: mode, isPaused: false, startedAt: self.t0.addingTimeInterval(-120), markCount: 1,
+                    vaultLocked: false)
+                state.recapsAsked = []
+                state.sessionReads = 0
+                state.vaultLocksDuringRecap = true
+            }
+        }
+
+        for mode in [PhoneSyncRemoteMode.ambient, .meeting] {
+            // The vault is off when the session is looked at, so the recap is gathered, words and
+            // all. It is switched on while that happens. The reply is made from the session as
+            // it is afterwards: locked, and empty.
+            for query in [nil, "includeCatchUp=true", "windowMinutes=15&includeCatchUp=true", "window=10&includeCatchUp=1"] {
+                arm(mode)
+                let raced = try await status(rig, token: token, query: query)
+                XCTAssertEqual(raced.status, 200)
+                let json = try object(raced)
+                XCTAssertEqual(Set(json.keys), statusKeys)
+                XCTAssertEqual(json["vaultLocked"] as? Bool, true, "\(mode) \(query ?? "")")
+                XCTAssertTrue(json["recentLine"] is NSNull, "\(mode) \(query ?? "")")
+                XCTAssertEqual(json["catchUpBullets"] as? [String], [], "\(mode) \(query ?? "")")
+                XCTAssertEqual(json["mode"] as? String, mode.rawValue, "what is being recorded is still said")
+                assertNothingSpoken(raced, "\(mode) \(query ?? "")")
+                let (asked, reads) = rig.session.with { ($0.recapsAsked, $0.sessionReads) }
+                XCTAssertFalse(asked.isEmpty, "the recap was gathered: the vault was off when it began")
+                XCTAssertEqual(reads, 2, "the session is asked again once the recap is in hand")
+            }
+            // The catch-up action: declined for the vault, not answered with what was gathered.
+            for minutes in [5, 10, 15] {
+                arm(mode)
+                let asked = try await act(rig, token: token, "catchUp", window: minutes)
+                XCTAssertEqual(asked.status, 200)
+                let json = try object(asked)
+                XCTAssertEqual(json["ok"] as? Bool, false)
+                XCTAssertEqual(json["message"] as? String, lockedMessage)
+                let inner = try XCTUnwrap(json["status"] as? [String: Any])
+                XCTAssertEqual(inner["vaultLocked"] as? Bool, true)
+                XCTAssertTrue(inner["recentLine"] is NSNull)
+                XCTAssertEqual(inner["catchUpBullets"] as? [String], [])
+                XCTAssertEqual(inner["catchUpWindowMinutes"] as? Int, minutes)
+                assertNothingSpoken(asked, "catchUp \(mode) \(minutes)")
+                XCTAssertEqual(rig.session.with { $0.recapsAsked }, ["full-\(minutes)"], "the whole catch-up had been written")
+                XCTAssertTrue(rig.engine.computeJobs.isIdle)
+            }
+            // Any other action reads the live session for its reply, and is as empty.
+            for action in ["markMoment", "togglePause"] {
+                arm(mode)
+                let done = try await act(rig, token: token, action)
+                XCTAssertEqual(done.status, 200, action)
+                let inner = try XCTUnwrap(try object(done)["status"] as? [String: Any])
+                XCTAssertEqual(inner["vaultLocked"] as? Bool, true, action)
+                XCTAssertTrue(inner["recentLine"] is NSNull, action)
+                XCTAssertEqual(inner["catchUpBullets"] as? [String], [], action)
+                assertNothingSpoken(done, "\(action) \(mode)")
+            }
+        }
+
+        // Too busy for the whole catch-up, so the live session is read instead, and the vault
+        // is switched on during that: still nothing.
+        arm(.meeting)
+        rig.compute.with { $0.dictating = true }
+        let busy = try await act(rig, token: token, "catchUp", window: 10)
+        XCTAssertEqual(try object(busy)["message"] as? String, lockedMessage)
+        assertNothingSpoken(busy, "a catch-up this Mac was too busy for")
+        XCTAssertEqual(rig.session.with { $0.recapsAsked }, ["live-10"])
+        rig.compute.with { $0.dictating = false }
+
+        // With the vault left alone the same requests carry the words, so the above is the lock.
+        rig.session.with { state in
+            state.session = PhoneSyncRemoteSession(mode: .meeting, vaultLocked: false)
+            state.vaultLocksDuringRecap = false
+            state.sessionReads = 0
+        }
+        let unlocked = try object(try await status(rig, token: token, query: "windowMinutes=15&includeCatchUp=true"))
+        XCTAssertEqual(unlocked["vaultLocked"] as? Bool, false)
+        XCTAssertEqual(unlocked["recentLine"] as? String, "Let's ship the beta on Thursday.")
+        XCTAssertEqual((unlocked["catchUpBullets"] as? [String])?.count, 3)
+        XCTAssertEqual(rig.session.with { $0.sessionReads }, 2)
+
+        // The same rule where the app applies it, around the work itself.
+        final class Vault: @unchecked Sendable {
+            private let lock = NSLock()
+            private var locked = false
+            private var asked = 0
+            func isLocked() -> Bool { lock.lock(); defer { lock.unlock() }; asked += 1; return locked }
+            func switchOn() { lock.lock(); locked = true; lock.unlock() }
+            var asks: Int { lock.lock(); defer { lock.unlock() }; return asked }
+        }
+        final class Count: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value = 0
+            func add() { lock.lock(); value += 1; lock.unlock() }
+            var total: Int { lock.lock(); defer { lock.unlock() }; return value }
+        }
+        let words = PhoneSyncRemoteRecap(recentLine: "Let's ship the beta on Thursday.", bullets: ["Pricing is still open."])
+
+        // What the app wraps every recap in. Off throughout: the work is done once and kept.
+        let open = Vault()
+        let ran = Count()
+        let kept = await PhoneSyncRemoteRecapEngine.unlessLocked({ open.isLocked() }, locked: .locked) {
+            ran.add()
+            return words
+        }
+        XCTAssertEqual(kept, words)
+        XCTAssertEqual(open.asks, 2, "asked before the work and after it")
+        XCTAssertEqual(ran.total, 1)
+        // Switched on during the work: what the work made is dropped.
+        let closing = Vault()
+        let dropped = await PhoneSyncRemoteRecapEngine.unlessLocked({ closing.isLocked() }, locked: .locked) {
+            ran.add()
+            closing.switchOn()
+            return words
+        }
+        XCTAssertEqual(ran.total, 2, "the work was done, with the vault off when it began")
+        XCTAssertEqual(dropped, .locked)
+        XCTAssertNil(dropped.recentLine)
+        XCTAssertEqual(dropped.bullets, [])
+        // On before the work: the work is never begun, so nothing is read at all.
+        let before = ran.total
+        let never = await PhoneSyncRemoteRecapEngine.unlessLocked({ true }, locked: PhoneSyncRemoteRecap.locked) {
+            ran.add()
+            return words
+        }
+        XCTAssertEqual(never, .locked)
+        XCTAssertEqual(ran.total, before)
+
+        // The whole catch-up as the app gathers it for an iPhone: the snapshot, then the LLM.
+        let meeting = LiveMeetingRecapInput(
+            sessionId: "MEETING-1", title: "Launch", startedAt: t0.addingTimeInterval(-400), baseSeconds: 0,
+            currentSessionSeconds: 400,
+            segments: [
+                MeetingSegment(id: "a", speakerId: "S1", speakerLabel: "Maya", start: 200, end: 210, text: "We agreed the beta ships on Thursday morning."),
+                MeetingSegment(id: "b", speakerId: "S2", speakerLabel: "Raj", start: 380, end: 395, text: "I will send the launch checklist tonight."),
+            ])
+        let now = t0
+        let collect: @Sendable () -> QuickRecapActivitySnapshot = {
+            QuickRecapCollector.makeSnapshot(
+                window: .five, now: now,
+                turns: QuickRecapCollector.collectTurns(
+                    windowSeconds: 300, now: now, activeMeeting: meeting, scansSavedSessions: false
+                ).turns,
+                lockedAmbientCount: 0, ambientIsEnabled: false, activeMeetingSessionId: "MEETING-1", meetingIsRecording: true)
+        }
+        XCTAssertEqual(collect().turns.count, 2)
+        XCTAssertEqual(PhoneSyncRemoteRecapEngine.withheld(.five, now: now).turns, [], "a withheld snapshot holds no turn")
+        let llm = Count()
+        func summarizer() -> QuickRecapSummarizer {
+            QuickRecapSummarizer(
+                llmComplete: { _, _, _ in
+                    llm.add()
+                    return "- The beta ships Thursday morning.\n- Raj sends the launch checklist tonight."
+                }, modelLabelProvider: { "Test LLM" })
+        }
+        /// `switchOn` says where the vault is switched on: 0 never, 1 while the session and the
+        /// disk are read, 2 once the snapshot is whole and the LLM is next.
+        func gather(switchOn: Int) async -> PhoneSyncRemoteRecap {
+            let vault = Vault()
+            let recap = summarizer()
+            return await PhoneSyncRemoteRecapEngine.unlessLocked({ vault.isLocked() }, locked: .locked) {
+                let snapshot = await PhoneSyncRemoteRecapEngine.unlessLocked(
+                    { vault.isLocked() }, locked: PhoneSyncRemoteRecapEngine.withheld(.five, now: now)
+                ) {
+                    let read = collect()
+                    if switchOn == 1 { vault.switchOn() }
+                    return read
+                }
+                if switchOn == 1 { XCTAssertEqual(snapshot.turns, [], "read while unlocked, dropped once locked") }
+                if switchOn == 2 { vault.switchOn() }
+                return await PhoneSyncRemoteRecapEngine.full(snapshot, summarizer: recap, vaultLocked: { vault.isLocked() })
+            }
+        }
+        let whole = await gather(switchOn: 0)
+        XCTAssertEqual(whole.bullets, ["The beta ships Thursday morning.", "Raj sends the launch checklist tonight."])
+        XCTAssertEqual(whole.recentLine, "I will send the launch checklist tonight.")
+        XCTAssertEqual(llm.total, 1)
+        for moment in [1, 2] {
+            let locked = await gather(switchOn: moment)
+            XCTAssertEqual(locked, .locked, "switched on at \(moment)")
+            XCTAssertNil(locked.recentLine)
+            XCTAssertEqual(locked.bullets, [])
+        }
+        XCTAssertEqual(llm.total, 1, "once the vault is on the LLM is never shown a word")
+
+        // Whatever a recap holds, a status built on a locked session carries none of it.
+        let built = PhoneSyncRemote.status(
+            macId: "M", macName: "Mac", session: PhoneSyncRemoteSession(mode: .meeting, vaultLocked: true), recap: words,
+            window: .fifteen, now: t0)
+        XCTAssertTrue(built.vaultLocked)
+        XCTAssertNil(built.recentLine)
+        XCTAssertEqual(built.catchUpBullets, [])
+    }
+
+    // MARK: - 14. A dictation on this Mac turns every piece of a stream away
+
+    func testADictationOnThisMacTurnsADictationStreamsPieceAway() async throws {
+        // Five seconds of patience for a dictation to end: none of it is spent below.
+        let rig = makeRig(computeBusyWait: 5)
+        let token = try await pair(rig)
+        let busy = ["error": "Mac is busy dictating", "code": "busy"]
+
+        // A dictation stream with two pieces in it, taken while this Mac had nothing else to do.
+        for seq in 0..<2 {
+            try await equal(try await chunk(rig, token: token, session: "DICT", seq: seq, isSpeech: false).status, 200)
+        }
+        let held = try XCTUnwrap(rig.engine.streams.state(of: key("DICT")))
+        XCTAssertEqual(held.lastSeq, 1)
+        XCTAssertEqual(held.bufferedSamples, 32_000)
+
+        // This Mac is dictating. The next piece of that stream, valid in every way: 503 `busy`,
+        // at once, and the stream holds exactly what it held.
+        rig.compute.with { $0.dictating = true }
+        XCTAssertTrue(rig.compute.with { $0.dictating })
+        var asked = Date()
+        let refused = try await chunk(rig, token: token, session: "DICT", seq: 2, mode: "dictation", isSpeech: true)
+        XCTAssertLessThan(Date().timeIntervalSince(asked), 1, "at once: the dictation is not waited for")
+        XCTAssertEqual(refused.status, 503)
+        XCTAssertEqual(try object(refused) as? [String: String], busy)
+        XCTAssertEqual(try code(refused), "busy")
+        XCTAssertEqual(rig.engine.streams.state(of: key("DICT")), held, "nothing was added, and no piece counted")
+        XCTAssertEqual(rig.engine.streams.bufferedSamples, 32_000)
+        XCTAssertEqual(rig.engine.streams.count, 1)
+        // The iPhone reads `busy` from the code, and takes the work back.
+        XCTAssertEqual(IPhoneWire.failure(status: refused.status, body: refused.body), "busy")
+
+        // Every other piece too: one sent again, one in another format, one for a stream that
+        // is not there yet (none is started for it), and an Ambient or meeting piece.
+        let others: [(String, PhoneSyncHTTPResponse)] = [
+            ("sent again", try await chunk(rig, token: token, session: "DICT", seq: 1)),
+            ("a wav piece", try await chunk(
+                rig, token: token, session: "DICT", seq: 2, audio: wav(seconds: 1, sampleRate: 48_000), format: "wav", sampleRate: 48_000)),
+            ("as the iPhone writes it", try await chunk(rig, token: token, session: "DICT", seq: 2, format: "pcm16k")),
+            ("a new stream", try await chunk(rig, token: token, session: "NEW", seq: 0)),
+            ("ambient", try await chunk(rig, token: token, session: "ROOM", seq: 0, mode: "ambient")),
+            ("meeting", try await chunk(rig, token: token, session: "CALL", seq: 0, mode: "meeting")),
+        ]
+        for (what, response) in others {
+            XCTAssertEqual(response.status, 503, what)
+            XCTAssertEqual(try object(response) as? [String: String], busy, what)
+        }
+        XCTAssertEqual(rig.engine.streams.count, 1, "no stream was started for a refused piece")
+        XCTAssertEqual(rig.engine.streams.state(of: key("DICT")), held)
+        XCTAssertTrue(rig.compute.with { $0.jobs.isEmpty }, "the recognizer was never asked")
+        XCTAssertTrue(rig.engine.computeJobs.isIdle)
+        // A piece that is wrong is still told so, and one sent with offload off is told that.
+        let wrong = try await chunk(rig, token: token, session: "DICT", seq: 2, mode: "podcast")
+        XCTAssertEqual(wrong.status, 400)
+
+        // The dictation ends: the piece that was turned away is taken under the number it had.
+        rig.compute.with { $0.dictating = false }
+        let retried = try await chunk(rig, token: token, session: "DICT", seq: 2, isSpeech: false)
+        XCTAssertEqual(retried.status, 200)
+        XCTAssertEqual(try object(retried)["bufferedSeconds"] as? Double, 3)
+        XCTAssertNil(try object(retried)["duplicate"])
+
+        // finish while this Mac dictates: `busy` at once, and the take is not kept here.
+        rig.compute.with { $0.dictating = true }
+        asked = Date()
+        let declined = try await finish(rig, token: token, session: "DICT")
+        XCTAssertLessThan(Date().timeIntervalSince(asked), 1, "not after waiting for the dictation to end")
+        XCTAssertEqual(declined.status, 503)
+        XCTAssertEqual(try object(declined) as? [String: String], busy)
+        XCTAssertEqual(rig.engine.streams.count, 0)
+        XCTAssertEqual(rig.engine.streams.bufferedSamples, 0)
+        XCTAssertTrue(rig.compute.with { $0.jobs.isEmpty })
+        for mode in ["ambient", "meeting"] {
+            try await equal(try await finish(rig, token: token, session: "NONE", mode: mode).status, 503, mode)
+        }
+        rig.compute.with { $0.dictating = false }
+
+        // A dictation that begins while a piece is being decoded: asked again before the piece
+        // is added, so it is turned away there too, and its stream is not left behind.
+        try await equal(try await chunk(rig, token: token, session: "LATE", seq: 0, isSpeech: false).status, 200)
+        rig.compute.with { state in
+            state.dictationAsks = 0
+            state.dictatingFromAsk = 2
+        }
+        let late = try await chunk(rig, token: token, session: "LATE", seq: 1, isSpeech: false)
+        XCTAssertEqual(late.status, 503)
+        XCTAssertEqual(try object(late) as? [String: String], busy)
+        XCTAssertEqual(rig.compute.with { $0.dictationAsks }, 2, "asked when the piece arrived, and again before adding it")
+        XCTAssertEqual(rig.engine.streams.state(of: key("LATE"))?.bufferedSamples, 16_000, "only the piece from before")
+        XCTAssertEqual(rig.engine.streams.state(of: key("LATE"))?.lastSeq, 0)
+        rig.compute.with { state in
+            state.dictating = false
+            state.dictationAsks = 0
+            state.dictatingFromAsk = 2
+        }
+        let lateFirst = try await chunk(rig, token: token, session: "LATE-2", seq: 0, isSpeech: false)
+        XCTAssertEqual(lateFirst.status, 503)
+        XCTAssertNil(rig.engine.streams.state(of: key("LATE-2")), "a stream is not begun by a piece that was refused")
+        XCTAssertEqual(rig.engine.streams.count, 1)
+        rig.compute.with { state in
+            state.dictating = false
+            state.dictatingFromAsk = nil
+        }
+        _ = try await cancel(rig, token: token, session: "LATE")
+
+        // Work under way for a stream is stopped the moment a dictation is found here, even if
+        // nobody said one had begun: a preview first.
+        rig.compute.with { state in
+            state.jobs = []
+            state.delay = 5
+            state.cancellations = 0
+        }
+        async let previewing = chunk(rig, token: token, session: "LIVE", seq: 0, isSpeech: true)
+        try await waitFor("the preview is with the recognizer") { rig.compute.with { $0.jobs.count } == 1 }
+        XCTAssertEqual(rig.engine.computeJobs.current, .transcribe)
+        rig.compute.with { $0.dictating = true }
+        var began = Date()
+        let during = try await chunk(rig, token: token, session: "LIVE", seq: 1, isSpeech: true)
+        XCTAssertEqual(during.status, 503)
+        XCTAssertEqual(try object(during) as? [String: String], busy)
+        let previewed = try await previewing
+        XCTAssertLessThan(Date().timeIntervalSince(began), 2, "stopped at once, not five seconds later")
+        XCTAssertEqual(previewed.status, 200, "it was added before the dictation began")
+        XCTAssertEqual(try object(previewed)["partialText"] as? String, "", "and looked at no further")
+        try await waitFor("the recognizer was given back") { rig.engine.computeJobs.isIdle }
+        XCTAssertEqual(rig.compute.with { $0.cancellations }, 1, "the preview was really stopped")
+        XCTAssertEqual(rig.engine.streams.state(of: key("LIVE"))?.bufferedSamples, 16_000, "the refused piece added nothing")
+
+        // And a take being finished, found by another stream's piece arriving.
+        rig.compute.with { $0.dictating = false }
+        async let finishing = finish(rig, token: token, session: "LIVE")
+        try await waitFor("the take is with the recognizer") { rig.compute.with { $0.jobs.count } == 2 }
+        rig.compute.with { $0.dictating = true }
+        began = Date()
+        try await equal(try await chunk(rig, token: token, session: "OTHER", seq: 0).status, 503)
+        let cut = try await finishing
+        XCTAssertLessThan(Date().timeIntervalSince(began), 2)
+        XCTAssertEqual(cut.status, 503)
+        XCTAssertEqual(try code(cut), "busy")
+        try await waitFor("everything was let go of") { rig.engine.computeJobs.isIdle && rig.engine.streams.count == 0 }
+        XCTAssertEqual(rig.engine.streams.bufferedSamples, 0)
+        XCTAssertEqual(rig.compute.with { $0.cancellations }, 2)
+
+        // `interactiveDictationBegan`, which the app calls the moment a dictation starts, stops
+        // a stream's work by itself, before any piece arrives to find the dictation.
+        rig.compute.with { $0.dictating = false }
+        async let recognizing = chunk(rig, token: token, session: "ROOM", seq: 0, mode: "ambient")
+        try await waitFor("the piece is with the recognizer") { rig.compute.with { $0.jobs.count } == 3 }
+        began = Date()
+        rig.engine.interactiveDictationBegan()
+        let interrupted = try await recognizing
+        XCTAssertLessThan(Date().timeIntervalSince(began), 2)
+        XCTAssertEqual(interrupted.status, 503)
+        XCTAssertEqual(try code(interrupted), "busy")
+        try await waitFor("the slot came back") { rig.engine.computeJobs.isIdle }
+        XCTAssertEqual(rig.compute.with { $0.cancellations }, 3)
+
+        // Afterwards everything works as before.
+        rig.compute.with { $0.delay = 0 }
+        try await equal(try await chunk(rig, token: token, session: "AFTER", seq: 0).status, 200)
+        try await equal(try await finish(rig, token: token, session: "AFTER").status, 200)
+        XCTAssertTrue(rig.engine.computeJobs.isIdle)
+    }
+
+    // MARK: - 15. The query the iPhone writes
+
+    func testRemoteStatusTakesTheQueryTheIPhoneWrites() async throws {
+        let rig = makeRig()
+        let token = try await pair(rig)
+        rig.session.with { $0.session = PhoneSyncRemoteSession(mode: .meeting, vaultLocked: false) }
+        func asked() -> [String] {
+            rig.session.with { state in
+                defer { state.recapsAsked = [] }
+                return state.recapsAsked
+            }
+        }
+
+        // `YapRemoteMacAPI.statusRequest(windowMinutes: 15, includeCatchUp: true)`, to the letter.
+        XCTAssertEqual(
+            IPhoneWire.statusTarget(windowMinutes: 15, includeCatchUp: true),
+            "/v1/remote/status?windowMinutes=15&includeCatchUp=true")
+        let whole = try await status(rig, token: token, query: "windowMinutes=15&includeCatchUp=true")
+        XCTAssertEqual(whole.status, 200)
+        let json = try object(whole)
+        XCTAssertEqual(json["catchUpWindowMinutes"] as? Int, 15, "fifteen minutes, not the five it used to fall back to")
+        XCTAssertEqual(
+            json["catchUpBullets"] as? [String],
+            ["15m · The beta ships Thursday.", "15m · Raj owns the launch checklist.", "15m · Pricing is still open."],
+            "the whole Catch-Up of those fifteen minutes")
+        XCTAssertEqual(json["recentLine"] as? String, "Let's ship the beta on Thursday.")
+        XCTAssertEqual(asked(), ["full-15"], "the whole Catch-Up ran, once, and the live session was not read instead")
+
+        // Every window the iPhone may name, with and without Catch-Up, under either name.
+        for name in ["windowMinutes", "window"] {
+            for minutes in [5, 10, 15] {
+                let full = try object(try await status(rig, token: token, query: "\(name)=\(minutes)&includeCatchUp=true"))
+                XCTAssertEqual(full["catchUpWindowMinutes"] as? Int, minutes, name)
+                XCTAssertEqual((full["catchUpBullets"] as? [String])?.first, "\(minutes)m · The beta ships Thursday.", name)
+                XCTAssertEqual(asked(), ["full-\(minutes)"], name)
+                let plain = try object(try await status(rig, token: token, query: "\(name)=\(minutes)&includeCatchUp=false"))
+                XCTAssertEqual(plain["catchUpWindowMinutes"] as? Int, minutes, name)
+                XCTAssertEqual(asked(), ["live-\(minutes)"], "\(name): false is a plain status")
+            }
+        }
+        // Both names, saying the same: taken. In either order.
+        for query in ["windowMinutes=10&window=10", "window=10&windowMinutes=10&includeCatchUp=yes"] {
+            let both = try await status(rig, token: token, query: query)
+            XCTAssertEqual(both.status, 200, query)
+            XCTAssertEqual(try object(both)["catchUpWindowMinutes"] as? Int, 10, query)
+        }
+        _ = asked()
+        // Neither: five minutes.
+        try await equal(try object(try await status(rig, token: token, query: "includeCatchUp=true"))["catchUpWindowMinutes"] as? Int, 5)
+        XCTAssertEqual(asked(), ["full-5"])
+        try await equal(try object(try await status(rig, token: token))["catchUpWindowMinutes"] as? Int, 5)
+        XCTAssertEqual(asked(), ["live-5"])
+
+        // The switch, however it is spelled.
+        for on in ["true", "TRUE", "True", "1", "yes", "YES"] {
+            try await equal(try await status(rig, token: token, query: "windowMinutes=10&includeCatchUp=\(on)").status, 200, on)
+            XCTAssertEqual(asked(), ["full-10"], on)
+        }
+        for off in ["false", "FALSE", "0", "no", "No"] {
+            try await equal(try await status(rig, token: token, query: "windowMinutes=10&includeCatchUp=\(off)").status, 200, off)
+            XCTAssertEqual(asked(), ["live-10"], off)
+        }
+
+        // The two names disagreeing, or either of them naming no window: 400, and nothing read.
+        let badWindows = [
+            "windowMinutes=5&window=15", "window=15&windowMinutes=5", "windowMinutes=10&window=7", "windowMinutes=7&window=10",
+            "windowMinutes=7", "windowMinutes=0", "windowMinutes=-5", "windowMinutes=abc", "windowMinutes=", "windowMinutes=150",
+            "windowMinutes=5.0", "windowMinutes=1", "windowMinutes=120", "window=7", "windowMinutes=15&window=",
+            "windowMinutes=5&window=15&includeCatchUp=true",
+        ]
+        for bad in badWindows {
+            let refused = try await status(rig, token: token, query: bad)
+            XCTAssertEqual(refused.status, 400, bad)
+            XCTAssertEqual(try object(refused) as? [String: String], ["error": "windowMinutes must be 5, 10 or 15"], bad)
+        }
+        for bad in ["includeCatchUp=maybe", "includeCatchUp=", "includeCatchUp=2", "windowMinutes=15&includeCatchUp=on"] {
+            let refused = try await status(rig, token: token, query: bad)
+            XCTAssertEqual(refused.status, 400, bad)
+            XCTAssertEqual(try object(refused) as? [String: String], ["error": "includeCatchUp must be true or false"], bad)
+        }
+        XCTAssertEqual(asked(), [], "a request that was refused read nothing")
+
+        // Over the wire, through the real parser, read the way the iPhone reads it.
+        let (server, port) = try await startServer(rig.engine)
+        defer { server.stop() }
+        let sent = try await raw("GET", IPhoneWire.statusTarget(windowMinutes: 15, includeCatchUp: true), port: port, token: token)
+        XCTAssertEqual(sent.status, 200)
+        let read = try JSONDecoder().decode(IPhoneWire.Status.self, from: sent.body)
+        XCTAssertEqual(read.catchUpWindowMinutes, 15)
+        XCTAssertEqual(read.catchUpBullets.count, 3)
+        XCTAssertEqual(read.catchUpBullets.first, "15m · The beta ships Thursday.")
+        XCTAssertEqual(read.mode, "meeting")
+        XCTAssertEqual(read.macId, Self.macId)
+        XCTAssertFalse(read.vaultLocked)
+        XCTAssertEqual(read.recentLine, "Let's ship the beta on Thursday.")
+        XCTAssertEqual(asked(), ["full-15"])
+        let polled = try await raw("GET", IPhoneWire.statusTarget(), port: port, token: token)
+        XCTAssertEqual(polled.status, 200)
+        XCTAssertEqual(try JSONDecoder().decode(IPhoneWire.Status.self, from: polled.body).catchUpWindowMinutes, 5)
+        XCTAssertEqual(asked(), ["live-5"], "includeCatchUp=false is the plain status the iPhone polls for")
+        let disagreeing = try await raw("GET", "/v1/remote/status?windowMinutes=5&window=15", port: port, token: token)
+        XCTAssertEqual(disagreeing.status, 400)
+
+        // The action the iPhone sends for Catch-Up, as its encoder writes it.
+        let action = try await raw(
+            "POST", PhoneSyncRemoteRoute.action, port: port, token: token,
+            body: try IPhoneWire.body(IPhoneWire.ActionRequest(action: "catchUp", windowMinutes: 15)))
+        XCTAssertEqual(action.status, 200)
+        let answer = try JSONDecoder().decode(IPhoneWire.ActionResponse.self, from: action.body)
+        XCTAssertTrue(answer.ok)
+        XCTAssertEqual(answer.status?.catchUpWindowMinutes, 15)
+        XCTAssertEqual(answer.status?.catchUpBullets.count, 3)
+        let marked = try await raw(
+            "POST", PhoneSyncRemoteRoute.action, port: port, token: token,
+            body: try IPhoneWire.body(IPhoneWire.ActionRequest(action: "markMoment", windowMinutes: nil)))
+        XCTAssertEqual(try JSONDecoder().decode(IPhoneWire.ActionResponse.self, from: marked.body).status?.markCount, 1)
+    }
+
+    // MARK: - 16. What a finished take says about polish
+
+    func testFinishSaysWhetherPolishRanTheWayTheIPhoneReadsIt() async throws {
+        let rig = makeRig()
+        let token = try await pair(rig)
+        let keys: Set<String> = ["sessionId", "rawText", "polishedText", "modelUsed", "elapsedMs", "audioSeconds", "polishApplied"]
+        func take(_ session: String, _ extra: [String: Any] = [:], seconds: Double = 1) async throws -> PhoneSyncHTTPResponse {
+            try await equal(try await chunk(rig, token: token, session: session, seq: 0, seconds: seconds, isSpeech: false).status, 200)
+            let done = try await finish(rig, token: token, session: session, extra)
+            XCTAssertEqual(done.status, 200, text(done))
+            XCTAssertEqual(Set(try object(done).keys), keys, "every key is there, as a value or as null")
+            return done
+        }
+
+        // applyPolish false: the recognizer's words, and no polished text at all.
+        let unpolished = try await take("RAW", ["applyPolish": false])
+        var json = try object(unpolished)
+        XCTAssertEqual(json["rawText"] as? String, "um ship it on thursday")
+        XCTAssertTrue(json["polishedText"] is NSNull, "null, never the recognizer's words over again")
+        XCTAssertEqual(json["polishApplied"] as? Bool, false)
+        XCTAssertEqual(json["modelUsed"] as? String, "Parakeet v3")
+        XCTAssertTrue(text(unpolished).contains("\"polishedText\":null"), text(unpolished))
+        XCTAssertTrue(try XCTUnwrap(rig.compute.with { $0.jobs.last }).options.recognizeOnly)
+        var read = try JSONDecoder().decode(IPhoneWire.FinishResponse.self, from: unpolished.body)
+        XCTAssertNil(read.polishedText)
+        XCTAssertFalse(read.polishApplied, "the iPhone knows polish did not run")
+        XCTAssertEqual(read.finalText, "um ship it on thursday")
+        XCTAssertEqual(read.modelUsed, "Parakeet v3")
+        XCTAssertNotNil(read.elapsedMs)
+
+        // applyPolish true, and the LLM changed the text: the polished text, and both models.
+        let polished = try await take("POLISHED", ["applyPolish": true])
+        json = try object(polished)
+        XCTAssertEqual(json["rawText"] as? String, "um ship it on thursday")
+        XCTAssertEqual(json["polishedText"] as? String, "Ship it on Thursday.")
+        XCTAssertEqual(json["polishApplied"] as? Bool, true)
+        XCTAssertEqual(json["modelUsed"] as? String, "Parakeet v3 + Gemma 4 E2B (MLX)")
+        XCTAssertTrue(try XCTUnwrap(rig.compute.with { $0.jobs.last }).options.wantsPolish)
+        read = try JSONDecoder().decode(IPhoneWire.FinishResponse.self, from: polished.body)
+        XCTAssertEqual(read.polishedText, "Ship it on Thursday.")
+        XCTAssertTrue(read.polishApplied)
+        XCTAssertEqual(read.finalText, "Ship it on Thursday.")
+        XCTAssertEqual(read.sessionId, "POLISHED")
+        // Left out, polish is asked for, as the iPhone's own default is.
+        let byDefault = try object(try await take("DEFAULT"))
+        XCTAssertEqual(byDefault["polishedText"] as? String, "Ship it on Thursday.")
+        XCTAssertEqual(byDefault["polishApplied"] as? Bool, true)
+
+        // applyPolish true, and polish did not run (it is off on this Mac, or left the text as it
+        // was): no polished text, though the pipeline has a text of its own to offer.
+        rig.compute.with { $0.polishApplied = false }
+        let untouched = try await take("UNTOUCHED", ["applyPolish": true])
+        json = try object(untouched)
+        XCTAssertEqual(json["rawText"] as? String, "um ship it on thursday")
+        XCTAssertTrue(json["polishedText"] is NSNull, "not the formatter's text passed off as polish")
+        XCTAssertEqual(json["polishApplied"] as? Bool, false)
+        XCTAssertEqual(json["modelUsed"] as? String, "Parakeet v3", "the LLM had no word in it")
+        read = try JSONDecoder().decode(IPhoneWire.FinishResponse.self, from: untouched.body)
+        XCTAssertFalse(read.polishApplied)
+        XCTAssertEqual(read.finalText, "um ship it on thursday")
+        rig.compute.with { $0.polishApplied = true }
+
+        // A take with nothing in it: no text, no polish, and no model, which is null and not "".
+        let empty = try await take("EMPTY", seconds: 0.02)
+        json = try object(empty)
+        XCTAssertEqual(json["rawText"] as? String, "")
+        XCTAssertTrue(json["polishedText"] is NSNull)
+        XCTAssertTrue(json["modelUsed"] is NSNull)
+        XCTAssertFalse(text(empty).contains("\"modelUsed\":\"\""), text(empty))
+        read = try JSONDecoder().decode(IPhoneWire.FinishResponse.self, from: empty.body)
+        XCTAssertEqual(read.rawText, "")
+        XCTAssertNil(read.modelUsed)
+        XCTAssertFalse(read.polishApplied)
+
+        // The rule in one place.
+        func made(_ output: PhoneSyncTranscribeOutput?, applyPolish: Bool) -> PhoneSyncStreamFinishResponse {
+            PhoneSyncStreamFinishResponse.make(
+                sessionId: "S", output: output, applyPolish: applyPolish, elapsedMs: 12, audioSeconds: 1)
+        }
+        let ran = PhoneSyncTranscribeOutput(
+            rawText: "um hi", formattedText: "Hi.", asrModel: "Parakeet v3", llmModel: "Gemma", polishApplied: true)
+        var idle = ran
+        idle.polishApplied = false
+        XCTAssertEqual(made(ran, applyPolish: true).polishedText, "Hi.")
+        XCTAssertEqual(made(ran, applyPolish: true).modelUsed, "Parakeet v3 + Gemma")
+        XCTAssertTrue(made(ran, applyPolish: true).polishApplied)
+        for (output, applyPolish) in [(ran, false), (idle, true), (idle, false)] {
+            let reply = made(output, applyPolish: applyPolish)
+            XCTAssertNil(reply.polishedText)
+            XCTAssertFalse(reply.polishApplied)
+            XCTAssertEqual(reply.modelUsed, "Parakeet v3")
+            XCTAssertEqual(reply.rawText, "um hi")
+        }
+        XCTAssertNil(made(nil, applyPolish: true).modelUsed)
+        XCTAssertNil(made(PhoneSyncTranscribeOutput(rawText: "hi", formattedText: "hi", asrModel: ""), applyPolish: true).modelUsed)
+
+        // A whole dictation over the wire, every body written and every answer read as Yap on
+        // iPhone does: `pcm16k`, a whole-number `sampleRate`, `isSpeech` always there.
+        let (server, port) = try await startServer(rig.engine)
+        defer { server.stop() }
+        rig.compute.with { $0.script = ["um ship", "um ship it on thursday", "um ship it on thursday"] }
+        for (name, applyPolish) in [("WIRE-POLISHED", true), ("WIRE-RAW", false)] {
+            let piece = IPhoneWire.ChunkRequest(sessionId: name, seq: 0, audioBase64: pcm(seconds: 1).base64EncodedString())
+            let sent = try await raw(
+                "POST", PhoneSyncComputeRoute.streamChunk, port: port, token: token, body: try IPhoneWire.body(piece))
+            XCTAssertEqual(sent.status, 200, String(decoding: sent.body, as: UTF8.self))
+            let taken = try JSONDecoder().decode(IPhoneWire.ChunkResponse.self, from: sent.body)
+            XCTAssertEqual(taken.sessionId, name)
+            XCTAssertEqual(taken.seq, 0)
+            XCTAssertEqual(taken.acceptedBytes, 32_000)
+            XCTAssertEqual(taken.bufferedSeconds, 1)
+            let ended = try await raw(
+                "POST", PhoneSyncComputeRoute.streamFinish, port: port, token: token,
+                body: try IPhoneWire.body(IPhoneWire.FinishRequest(sessionId: name, applyPolish: applyPolish)))
+            XCTAssertEqual(ended.status, 200, String(decoding: ended.body, as: UTF8.self))
+            let finished = try JSONDecoder().decode(IPhoneWire.FinishResponse.self, from: ended.body)
+            XCTAssertEqual(finished.sessionId, name)
+            XCTAssertEqual(finished.rawText, "um ship it on thursday")
+            XCTAssertEqual(finished.polishApplied, applyPolish, name)
+            XCTAssertEqual(finished.polishedText, applyPolish ? "Ship it on Thursday." : nil, name)
+            XCTAssertEqual(finished.finalText, applyPolish ? "Ship it on Thursday." : "um ship it on thursday", name)
+            XCTAssertEqual(finished.modelUsed, applyPolish ? "Parakeet v3 + Gemma 4 E2B (MLX)" : "Parakeet v3", name)
+            rig.compute.with { $0.script = ["um ship", "um ship it on thursday"] }
+        }
+        // A stream it lets go of, and a Mac that is dictating, as the iPhone reads them.
+        _ = try await raw(
+            "POST", PhoneSyncComputeRoute.streamChunk, port: port, token: token,
+            body: try IPhoneWire.body(IPhoneWire.ChunkRequest(
+                sessionId: "WIRE-DROPPED", seq: 0, audioBase64: pcm(seconds: 1).base64EncodedString(), isSpeech: false)))
+        let cancelled = try await raw(
+            "POST", PhoneSyncComputeRoute.streamCancel, port: port, token: token,
+            body: try IPhoneWire.body(IPhoneWire.CancelRequest(sessionId: "WIRE-DROPPED")))
+        XCTAssertEqual(cancelled.status, 200)
+        XCTAssertEqual(rig.engine.streams.count, 0)
+        rig.compute.with { $0.dictating = true }
+        let turnedAway = try await raw(
+            "POST", PhoneSyncComputeRoute.streamChunk, port: port, token: token,
+            body: try IPhoneWire.body(IPhoneWire.ChunkRequest(
+                sessionId: "WIRE-BUSY", seq: 0, audioBase64: pcm(seconds: 1).base64EncodedString())))
+        XCTAssertEqual(turnedAway.status, 503)
+        XCTAssertEqual(IPhoneWire.failure(status: turnedAway.status, body: turnedAway.body), "busy")
+        XCTAssertEqual(rig.engine.streams.count, 0)
+    }
+
+    // MARK: - 17. This Mac's identifier
+
+    func testThisMacsIdentifierIsAlwaysAHashAndStaysTheSame() throws {
+        let seedURL = tmp.appendingPathComponent("support/phone-sync-mac-id-seed")
+        func isHashed(_ id: String) -> Bool {
+            // `PhoneSyncText.stableID` marks what it makes as a version 5 UUID.
+            guard let uuid = UUID(uuidString: id), id == id.uppercased() else { return false }
+            return uuid.uuid.6 >> 4 == 5 && uuid.uuid.8 >> 6 == 2
+        }
+
+        // A Mac that says which one it is: a hash of that, and nothing is kept on disk for it.
+        let hardware = "A1B2C3D4-0000-4111-8222-333344445555"
+        let usual = PhoneSyncNetwork.macID(hostUUID: hardware, seedURL: seedURL)
+        XCTAssertEqual(usual, PhoneSyncText.stableID("yap.mac.v1", hardware))
+        XCTAssertNotEqual(usual, hardware, "not the hardware's own identifier")
+        XCTAssertTrue(isHashed(usual))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: seedURL.path))
+        XCTAssertTrue(isHashed(PhoneSyncNetwork.macID), PhoneSyncNetwork.macID)
+        XCTAssertEqual(PhoneSyncNetwork.macID, PhoneSyncNetwork.macID)
+
+        // One that cannot: a seed is made once and kept, and the identifier is a hash of it,
+        // the same every time Yap runs here.
+        let first = PhoneSyncNetwork.macID(hostUUID: nil, seedURL: seedURL)
+        XCTAssertTrue(isHashed(first), first)
+        let seed = try String(contentsOf: seedURL, encoding: .utf8)
+        XCTAssertEqual(seed.count, 64)
+        XCTAssertTrue(seed.allSatisfy { $0.isHexDigit })
+        XCTAssertEqual(first, PhoneSyncText.stableID("yap.mac.v1", seed), "the same function, over the seed")
+        XCTAssertNotEqual(first, seed)
+        XCTAssertFalse(first.lowercased().contains(seed.prefix(8)), "the seed itself is not what an iPhone hears")
+        for _ in 0..<3 {
+            XCTAssertEqual(PhoneSyncNetwork.macID(hostUUID: nil, seedURL: seedURL), first, "the next launch")
+        }
+        XCTAssertEqual(try String(contentsOf: seedURL, encoding: .utf8), seed, "the seed is made once")
+        let mode = try XCTUnwrap(FileManager.default.attributesOfItem(atPath: seedURL.path)[.posixPermissions] as? NSNumber)
+        XCTAssertEqual(mode.intValue & 0o077, 0, "this user's alone")
+        XCTAssertNotEqual(first, usual)
+        // Another Mac, with a seed of its own, is another Mac.
+        let other = PhoneSyncNetwork.macID(hostUUID: nil, seedURL: tmp.appendingPathComponent("elsewhere/seed"))
+        XCTAssertTrue(isHashed(other))
+        XCTAssertNotEqual(other, first)
+
+        // A seed that is not one (cut short, or something else's file) is replaced, once.
+        for junk in ["", "not a seed", String(seed.prefix(40)), seed.uppercased(), String(repeating: "z", count: 64)] {
+            try Data(junk.utf8).write(to: seedURL)
+            let renewed = PhoneSyncNetwork.macID(hostUUID: nil, seedURL: seedURL)
+            XCTAssertTrue(isHashed(renewed), junk)
+            XCTAssertNotEqual(renewed, first, junk)
+            XCTAssertEqual(PhoneSyncNetwork.macID(hostUUID: nil, seedURL: seedURL), renewed, "\(junk): stable again")
+            XCTAssertEqual(try String(contentsOf: seedURL, encoding: .utf8).count, 64, junk)
+        }
+        // Kept with a newline after it, as an editor leaves a file: still the seed.
+        try Data("\(seed)\n".utf8).write(to: seedURL)
+        XCTAssertEqual(PhoneSyncNetwork.macID(hostUUID: nil, seedURL: seedURL), first)
+
+        // Nowhere to keep a seed: still a hash, for as long as Yap runs.
+        let blocked = tmp.appendingPathComponent("a-file")
+        try Data("x".utf8).write(to: blocked)
+        let unkept = PhoneSyncNetwork.macID(hostUUID: nil, seedURL: blocked.appendingPathComponent("seed"))
+        XCTAssertTrue(isHashed(unkept), unkept)
+        XCTAssertNotNil(PhoneSyncNetwork.hostUUID(), "this Mac says which one it is")
+    }
+}
+
+// MARK: - Yap on iPhone
+
+/// What Yap on iPhone writes and reads for these endpoints, copied from `YapRemoteMacAPI.swift`
+/// and `YapRemoteMacModels.swift` in `ios/YapCore` (branch `raj/ios-build8-remote-stream-changelog`):
+/// the request target, the bodies its encoder makes, and the decoders its answers go through.
+/// A reply this Mac writes has to read here the way it reads there.
+private enum IPhoneWire {
+    /// `YapRemoteMacAPI.statusRequest(token:windowMinutes:includeCatchUp:)`.
+    static func statusTarget(windowMinutes: Int = 5, includeCatchUp: Bool = false) -> String {
+        let query = "windowMinutes=\(min(120, max(1, windowMinutes)))&includeCatchUp=\(includeCatchUp ? "true" : "false")"
+        return "/v1/remote/status?\(query)"
+    }
+
+    /// `YapRemoteMacAPI.encodedBody(_:)`.
+    static func body<Body: Encodable>(_ body: Body) throws -> Data {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.withoutEscapingSlashes]
+        return try encoder.encode(body)
+    }
+
+    /// `YapRemoteMacActionRequest`.
+    struct ActionRequest: Encodable {
+        var action: String
+        var windowMinutes: Int?
+    }
+
+    /// `YapComputeStreamChunkRequest`, with its defaults.
+    struct ChunkRequest: Encodable {
+        var sessionId: String
+        var seq: Int
+        var mode = "dictation"
+        var format = "pcm16k"
+        var sampleRate = 16_000
+        var audioBase64: String
+        var isSpeech = true
+    }
+
+    /// `YapComputeStreamFinishRequest`.
+    struct FinishRequest: Encodable {
+        var sessionId: String
+        var mode = "dictation"
+        var applyPolish = true
+        var language: String?
+    }
+
+    /// `YapComputeStreamCancelRequest`.
+    struct CancelRequest: Encodable {
+        var sessionId: String
+    }
+
+    /// `YapComputeStreamWire.wholeMilliseconds`.
+    static func wholeMilliseconds<Key: CodingKey>(_ c: KeyedDecodingContainer<Key>, _ key: Key) -> Int? {
+        if let whole = try? c.decodeIfPresent(Int.self, forKey: key) { return whole }
+        if let fraction = try? c.decodeIfPresent(Double.self, forKey: key), fraction.isFinite {
+            return Int(fraction.rounded())
+        }
+        return nil
+    }
+
+    /// `YapComputeStreamChunkResponse`.
+    struct ChunkResponse: Decodable {
+        var sessionId: String
+        var seq: Int
+        var partialText: String?
+        var text: String?
+        var acceptedBytes: Int
+        var bufferedSeconds: Double
+        var durationSeconds: Double
+        var elapsedMs: Int
+
+        private enum CodingKeys: String, CodingKey {
+            case sessionId, seq, partialText, text, acceptedBytes, bufferedSeconds, durationSeconds, elapsedMs
+        }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            sessionId = try c.decode(String.self, forKey: .sessionId)
+            seq = try c.decode(Int.self, forKey: .seq)
+            partialText = try? c.decodeIfPresent(String.self, forKey: .partialText)
+            text = try? c.decodeIfPresent(String.self, forKey: .text)
+            acceptedBytes = (try? c.decodeIfPresent(Int.self, forKey: .acceptedBytes)) ?? 0
+            bufferedSeconds = (try? c.decodeIfPresent(Double.self, forKey: .bufferedSeconds)) ?? 0
+            durationSeconds = (try? c.decodeIfPresent(Double.self, forKey: .durationSeconds)) ?? 0
+            elapsedMs = IPhoneWire.wholeMilliseconds(c, .elapsedMs) ?? 0
+        }
+    }
+
+    /// `YapComputeStreamFinishResponse`: `polishedText`, `modelUsed` and `elapsedMs` may be
+    /// missing or null, and whether polish ran is read from `polishedText` alone.
+    struct FinishResponse: Decodable {
+        var sessionId: String
+        var rawText: String
+        var polishedText: String?
+        var modelUsed: String?
+        var elapsedMs: Int?
+
+        private enum CodingKeys: String, CodingKey {
+            case sessionId, rawText, polishedText, modelUsed, elapsedMs
+        }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            let raw = try c.decodeIfPresent(String.self, forKey: .rawText)
+            let polished = try? c.decodeIfPresent(String.self, forKey: .polishedText)
+            guard raw != nil || polished != nil else {
+                throw DecodingError.keyNotFound(
+                    CodingKeys.rawText,
+                    DecodingError.Context(codingPath: c.codingPath, debugDescription: "no text in the answer"))
+            }
+            sessionId = (try? c.decodeIfPresent(String.self, forKey: .sessionId)) ?? ""
+            rawText = raw ?? polished ?? ""
+            polishedText = polished
+            modelUsed = try? c.decodeIfPresent(String.self, forKey: .modelUsed)
+            elapsedMs = IPhoneWire.wholeMilliseconds(c, .elapsedMs)
+        }
+
+        var polishApplied: Bool {
+            !(polishedText?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        }
+
+        var finalText: String {
+            polishApplied ? (polishedText ?? rawText) : rawText
+        }
+    }
+
+    /// `YapRemoteMacStatus`, as it is read with Privacy Lock off: one missing or malformed
+    /// field costs that field, and a locked vault's words are not read at all.
+    struct Status: Decodable {
+        var macId: String
+        var macName: String
+        var mode: String
+        var isPaused: Bool
+        var startedAt: Double?
+        var markCount: Int
+        var vaultLocked: Bool
+        var recentLine: String?
+        var catchUpWindowMinutes: Int?
+        var catchUpBullets: [String]
+        var updatedAt: Double
+
+        private enum CodingKeys: String, CodingKey {
+            case macId, macName, mode, isPaused, startedAt, markCount, vaultLocked, recentLine
+            case catchUpWindowMinutes, catchUpBullets, updatedAt
+        }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            vaultLocked = (try? c.decodeIfPresent(Bool.self, forKey: .vaultLocked)) ?? false
+            macId = (try? c.decodeIfPresent(String.self, forKey: .macId)) ?? ""
+            macName = (try? c.decodeIfPresent(String.self, forKey: .macName)) ?? ""
+            mode = (try? c.decodeIfPresent(String.self, forKey: .mode)) ?? "idle"
+            isPaused = (try? c.decodeIfPresent(Bool.self, forKey: .isPaused)) ?? false
+            startedAt = try? c.decodeIfPresent(Double.self, forKey: .startedAt)
+            markCount = (try? c.decodeIfPresent(Int.self, forKey: .markCount)) ?? 0
+            recentLine = vaultLocked ? nil : (try? c.decodeIfPresent(String.self, forKey: .recentLine))
+            catchUpWindowMinutes = try? c.decodeIfPresent(Int.self, forKey: .catchUpWindowMinutes)
+            catchUpBullets = vaultLocked ? [] : ((try? c.decodeIfPresent([String].self, forKey: .catchUpBullets)) ?? [])
+            updatedAt = (try? c.decodeIfPresent(Double.self, forKey: .updatedAt)) ?? 0
+        }
+    }
+
+    /// `YapRemoteMacActionResponse`.
+    struct ActionResponse: Decodable {
+        var ok: Bool
+        var message: String?
+        var status: Status?
+
+        private enum CodingKeys: String, CodingKey {
+            case ok, message, status
+        }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            ok = try c.decode(Bool.self, forKey: .ok)
+            message = try? c.decodeIfPresent(String.self, forKey: .message)
+            status = try? c.decodeIfPresent(Status.self, forKey: .status)
+        }
+    }
+
+    /// `YapMacComputeAPI.failure(for:)`, by the name of the failure. Nil for an answer worth reading.
+    static func failure(status: Int, body: Data) -> String? {
+        guard !(200..<300).contains(status) else { return nil }
+        let code = ((try? JSONSerialization.jsonObject(with: body)) as? [String: Any])?["code"] as? String
+        switch (status, code?.lowercased()) {
+        case (_, "disabled"): return "disabled"
+        case (_, "busy"): return "busy"
+        case (503, "unavailable"): return "unavailable"
+        case (401, _): return "unauthorized"
+        case (403, _): return "disabled"
+        case (503, _), (429, _): return "busy"
+        case (404, _), (405, _), (501, _): return "unsupported"
+        case (408, _), (504, _): return "timeout"
+        default: return "server"
+        }
     }
 }

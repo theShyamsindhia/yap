@@ -5586,10 +5586,18 @@ final class PhoneSyncTests: XCTestCase {
             XCTAssertEqual(announce(path, token: nil, origin: evil, length: small + 1), forbidden, path)
         }
 
-        // Within the limit nothing changed: the request is read and the engine answers it,
-        // with the very replies given above.
-        XCTAssertEqual(announce("/v1/sync", token: nil, length: small), .incomplete)
-        XCTAssertEqual(announce("/v1/sync", token: nil, origin: evil, length: small), .incomplete)
+        // Within the limit they hear the same, and as soon: from their headers alone, with none
+        // of the body waited for. The replies are the very ones the engine gives.
+        for length in [0, 1, 1_000_000, small] {
+            for path in paired {
+                XCTAssertEqual(announce(path, token: nil, length: length), unauthorized, "\(path) \(length)")
+                XCTAssertEqual(announce(path, token: token, origin: evil, length: length), forbidden, "\(path) \(length)")
+            }
+            XCTAssertEqual(announce("/v1/pair", token: nil, origin: evil, length: length), forbidden, "\(length)")
+        }
+        // The paired iPhone, and anyone asking for what anyone may, are read from as before.
+        XCTAssertEqual(announce("/v1/sync", token: token, length: small), .incomplete)
+        XCTAssertEqual(announce("/v1/pair", token: nil, length: small), .incomplete)
         let engine401 = await rig.engine.respond(to: try request("POST", "/v1/sync", json: [:]), connection: connection)
         XCTAssertEqual(PhoneSyncHTTPAccumulator.Result.refusal(engine401), unauthorized)
         var fromPage = try request("POST", "/v1/sync", token: token, json: [:])

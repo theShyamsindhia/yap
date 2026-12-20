@@ -498,8 +498,10 @@ public struct YapCatchUpSummary: Codable, Equatable, Sendable {
         self.isPrivacyLocked = isPrivacyLocked
     }
 
+    /// Nothing was said and nothing was photographed. A summary can be made of a whiteboard
+    /// photo alone, with no turns.
     public var isEmpty: Bool {
-        !isPrivacyLocked && turnCount == 0
+        !isPrivacyLocked && turnCount == 0 && bullets.isEmpty
     }
 
     public var shareableText: String {

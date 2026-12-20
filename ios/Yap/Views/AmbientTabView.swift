@@ -3,6 +3,8 @@ import YapCore
 
 struct AmbientTabView: View {
     @EnvironmentObject private var model: YapAppModel
+    /// Photos taken in Yap. They sit in the timeline between the turns.
+    @ObservedObject private var visual = YapVisualCaptureService.shared
 
     @State private var isConfirmingClear = false
     #if DEBUG
@@ -10,7 +12,7 @@ struct AmbientTabView: View {
     #endif
 
     private var hasTimeline: Bool {
-        !model.turns.isEmpty || !model.bookmarks.isEmpty
+        !model.turns.isEmpty || !model.bookmarks.isEmpty || !visual.moments.isEmpty
     }
 
     /// The More menu only exists while it has something in it. In a release build that is
@@ -34,6 +36,15 @@ struct AmbientTabView: View {
             .navigationTitle("Ambient")
             .navigationBarTitleDisplayMode(.large)
             .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button {
+                        visual.openCamera(from: .ambientTab)
+                    } label: {
+                        Image(systemName: "camera")
+                    }
+                    .accessibilityLabel("Open Camera")
+                    .accessibilityIdentifier("ambient_camera_button")
+                }
                 if showsMoreMenu {
                     ToolbarItem(placement: .topBarTrailing) {
                         moreMenu
@@ -82,9 +93,12 @@ struct AmbientTabView: View {
         ) {
             Button("Clear Timeline", role: .destructive) {
                 model.clearAmbientTurns()
+                visual.clearTimelinePhotos()
             }
         } message: {
-            Text("Every turn and marked moment is removed from this iPhone. This can't be undone.")
+            Text(visual.moments.isEmpty
+                ? "Every turn and marked moment is removed from this iPhone. This can't be undone."
+                : "Every turn, marked moment and photo is removed from this iPhone. This can't be undone.")
         }
         #if DEBUG
         .confirmationDialog(
@@ -223,15 +237,17 @@ struct AmbientTabView: View {
 
     // MARK: - Timeline
 
-    /// Turns and marked moments in one list, newest first.
+    /// Turns, marked moments and photos in one list, newest first.
     private enum TimelineEntry: Identifiable {
         case turn(YapTranscriptTurn)
         case bookmark(YapMomentBookmark)
+        case photo(YapVisualMoment)
 
         var id: UUID {
             switch self {
             case .turn(let turn): return turn.id
             case .bookmark(let bookmark): return bookmark.id
+            case .photo(let moment): return moment.id
             }
         }
 
@@ -239,12 +255,15 @@ struct AmbientTabView: View {
             switch self {
             case .turn(let turn): return turn.timestamp
             case .bookmark(let bookmark): return bookmark.timestamp
+            case .photo(let moment): return moment.capturedAt
             }
         }
     }
 
     private var timeline: [TimelineEntry] {
-        (model.turns.map(TimelineEntry.turn) + model.bookmarks.map(TimelineEntry.bookmark))
+        (model.turns.map(TimelineEntry.turn)
+            + model.bookmarks.map(TimelineEntry.bookmark)
+            + visual.moments.map(TimelineEntry.photo))
             .sorted { $0.date > $1.date }
     }
 
@@ -262,6 +281,8 @@ struct AmbientTabView: View {
                         turnRow(turn)
                     case .bookmark(let bookmark):
                         bookmarkRow(bookmark)
+                    case .photo(let moment):
+                        YapVisualMomentRow(moment: moment)
                     }
                 }
             } header: {

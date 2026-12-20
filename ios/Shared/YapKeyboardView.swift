@@ -337,7 +337,7 @@ public struct YapKeyboardView: View {
     @State private var holdTask: Task<Void, Never>?
     @GestureState private var isVoiceDown = false
 
-    private let recapEngine = YapQuickRecapEngine()
+    private let recapEngine = YapQuickRecapEngine(visualMomentSource: { YapSharedStore.shared.loadVisualMoments() })
 
     public init(
         phase: YapKeyboardVoicePhase,

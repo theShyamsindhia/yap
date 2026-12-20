@@ -167,31 +167,56 @@ struct VibePaletteGradient: View {
     }
 }
 
-/// A cover from the paired Mac. Fills whatever frame it is given; clip it to a shape outside.
+/// A cover from the paired Mac, or a photo taken on this iPhone and chosen as a day's cover.
+/// Fills whatever frame it is given; clip it to a shape outside.
 ///
 /// The palette gradient is there at once, and the cover fades in over it: from memory with
 /// no wait, from disk a moment later, and from the Mac when the copy on disk is not the
-/// version the Vibes named.
+/// version the Vibes named. A real photo (`localCoverFilename`) is on this iPhone already,
+/// so it shows without the Mac, and it is shown in place of the Mac's cover.
 struct YapArtworkView: View {
     let reference: YapArtworkReference?
     let palette: YapVibesPalette
     /// Drawn on the gradient while there is no cover, so a tile without art is not blank.
     var glyph: String?
     var glyphSize: CGFloat = 28
+    /// A photo in `visual-moments/` to show as the cover.
+    var localCoverFilename: String?
 
     @EnvironmentObject private var sync: YapSyncManager
     @State private var image: UIImage?
     @State private var shownID: String?
 
-    init(reference: YapArtworkReference?, palette: YapVibesPalette, glyph: String? = nil, glyphSize: CGFloat = 28) {
+    /// A cover is drawn at most this large, like the Mac's.
+    private static let localCoverPixels = YapArtworkCache.maxPixels
+
+    private static func localID(_ filename: String) -> String {
+        "photo:\(filename)"
+    }
+
+    init(
+        reference: YapArtworkReference?,
+        palette: YapVibesPalette,
+        glyph: String? = nil,
+        glyphSize: CGFloat = 28,
+        localCoverFilename: String? = nil
+    ) {
         self.reference = reference
         self.palette = palette
         self.glyph = glyph
         self.glyphSize = glyphSize
+        self.localCoverFilename = localCoverFilename
         // A cover that is already decoded is there on the first frame, with no fade.
-        let ready = reference.flatMap { YapArtworkCache.shared.memoryImage(for: $0.id) }
-        _image = State(initialValue: ready)
-        _shownID = State(initialValue: ready == nil ? nil : reference?.id)
+        if let localCoverFilename, let photo = YapVisualImageLoader.shared.memoryImage(
+            filename: localCoverFilename, maxPixel: Self.localCoverPixels
+        ) {
+            _image = State(initialValue: photo)
+            _shownID = State(initialValue: Self.localID(localCoverFilename))
+        } else {
+            let ready = reference.flatMap { YapArtworkCache.shared.memoryImage(for: $0.id) }
+            _image = State(initialValue: ready)
+            _shownID = State(initialValue: ready == nil ? nil : reference?.id)
+        }
     }
 
     var body: some View {
@@ -214,12 +239,33 @@ struct YapArtworkView: View {
             }
             .clipped()
             .accessibilityHidden(true)
-            .task(id: reference) {
+            .task(id: CoverID(reference: reference, localCoverFilename: localCoverFilename)) {
                 await load()
             }
     }
 
+    private struct CoverID: Hashable {
+        var reference: YapArtworkReference?
+        var localCoverFilename: String?
+    }
+
     private func load() async {
+        // The real photo first. If its file is gone, the Mac's cover is what is left.
+        if let localCoverFilename {
+            let photo = await YapVisualImageLoader.shared.image(
+                filename: localCoverFilename, maxPixel: Self.localCoverPixels
+            )
+            if Task.isCancelled { return }
+            if let photo {
+                let id = Self.localID(localCoverFilename)
+                if shownID != id {
+                    image = nil
+                    shownID = id
+                }
+                show(photo)
+                return
+            }
+        }
         guard let reference else {
             image = nil
             shownID = nil
@@ -256,10 +302,18 @@ struct VibeCover: View {
     var glyph: String?
     var glyphSize: CGFloat = 28
     var cornerRadius: CGFloat = 12
+    /// A day's real photo, shown in place of the Mac's cover.
+    var localCoverFilename: String?
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-        YapArtworkView(reference: reference, palette: palette, glyph: glyph, glyphSize: glyphSize)
+        YapArtworkView(
+            reference: reference,
+            palette: palette,
+            glyph: glyph,
+            glyphSize: glyphSize,
+            localCoverFilename: localCoverFilename
+        )
             .aspectRatio(1, contentMode: .fit)
             .clipShape(shape)
             .overlay {

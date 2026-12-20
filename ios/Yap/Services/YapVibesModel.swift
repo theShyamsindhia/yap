@@ -3,7 +3,8 @@ import Foundation
 import YapCore
 
 /// What the Vibes tab shows: this iPhone's own turns and dictations, folded into the paired
-/// Mac's Vibes when there are any. Rebuilt whenever one of its sources changes.
+/// Mac's Vibes when there are any, with the photos chosen as covers on their days. Rebuilt
+/// whenever one of its sources changes.
 @MainActor
 final class YapVibesModel: ObservableObject {
     @Published private(set) var snapshot = YapVibesSnapshot(generatedAt: "")
@@ -20,10 +21,11 @@ final class YapVibesModel: ObservableObject {
         // change before it is stored. Nothing is debounced, so turning Privacy Lock on takes
         // the summaries off the screen in the same pass.
         Publishers.CombineLatest4(app.$turns, app.$history, app.$meetings, locked)
-            .combineLatest(app.sync.$macVibes)
-            .sink { [weak self] local, mac in
+            .combineLatest(app.sync.$macVibes, YapVisualCaptureService.shared.$moments)
+            .sink { [weak self] local, mac, photos in
                 self?.rebuild(
-                    mac: mac, turns: local.0, dictations: local.1, sessions: local.2, privacyLockEnabled: local.3
+                    mac: mac, turns: local.0, dictations: local.1, sessions: local.2, photos: photos,
+                    privacyLockEnabled: local.3
                 )
             }
             .store(in: &subscriptions)
@@ -38,6 +40,7 @@ final class YapVibesModel: ObservableObject {
             turns: app.turns,
             dictations: app.history,
             sessions: app.meetings,
+            photos: YapVisualCaptureService.shared.moments,
             privacyLockEnabled: app.settings.privacyLockEnabled
         )
     }
@@ -47,13 +50,20 @@ final class YapVibesModel: ObservableObject {
         turns: [YapTranscriptTurn],
         dictations: [YapDictationItem],
         sessions: [YapMeetingSession],
+        photos: [YapVisualMoment],
         privacyLockEnabled: Bool
     ) {
+        let store = app?.store ?? .shared
         let next = YapLocalVibesBuilder.snapshot(
             mac: mac,
             turns: turns,
             dictations: dictations,
             sessions: sessions,
+            visualMoments: photos,
+            // The Mac's own copy of a private cover stays out of Vibes while the lock is on:
+            // the ones it answered for, and the days one was sent for with no answer.
+            privateCoverArtworkIDs: privacyLockEnabled ? store.privateCoverArtworkIDs() : [],
+            privateCoverDays: privacyLockEnabled ? store.privateCoverDays() : [],
             privacyLockEnabled: privacyLockEnabled
         )
         // The time it was built changes every time for Vibes without a Mac; that alone is

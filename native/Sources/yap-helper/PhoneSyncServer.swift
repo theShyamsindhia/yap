@@ -190,12 +190,15 @@ final class YapPhoneSyncServer: @unchecked Sendable {
     /// The same for a transcription, which decodes and recognizes up to ten minutes of audio,
     /// and for a polish, which may take a long text a piece at a time.
     static let computeResponseTimeout: TimeInterval = 120
-    /// A paired iPhone sending more than `maxBodyBytes` of audio gets this many times as long
-    /// to send it, since a tailnet over a mobile network is slow uphill.
+    /// A paired iPhone sending more than `maxBodyBytes` of audio or of a photo gets this many
+    /// times as long to send it, since a tailnet over a mobile network is slow uphill.
     static let largeBodyTimeoutFactor: Double = 4
     /// What a large upload hears while another one has the room: the same `busy` a compute
     /// endpoint gives, so the iPhone tries another Mac or works on the device.
     static let largeBodyBusy = PhoneSyncHTTPResponse.computeError(503, "Server busy", code: "busy")
+    /// How long a caller that was refused before it finished sending is still read from, so the
+    /// refusal reaches it instead of a reset. Nothing read in that time is kept.
+    static let lingerTimeout: TimeInterval = 3
 
     /// Called on the server's queue whenever `status` changes.
     var onStatus: ((Status) -> Void)?
@@ -216,8 +219,9 @@ final class YapPhoneSyncServer: @unchecked Sendable {
     /// A listener that was told to stop and has not let go of its port yet.
     private var closing: NWListener?
     private var sessions: [ObjectIdentifier: Session] = [:]
-    /// Sessions that hold a body over `maxBodyBytes`, being sent or being worked on. Each of
-    /// `maxConnections` callers could otherwise have this Mac hold 16 MB at the same time.
+    /// Sessions that hold a body over `maxBodyBytes`, audio or a photo, being sent or being
+    /// worked on. Each of `maxConnections` callers could otherwise have this Mac hold 16 MB at
+    /// the same time.
     private var largeBodies = 0
 
     /// Touched only on `queue`.
@@ -238,10 +242,11 @@ final class YapPhoneSyncServer: @unchecked Sendable {
 
         init(
             _ connection: NWConnection, bodyLimit: @escaping PhoneSyncHTTPAccumulator.BodyLimit,
-            refusal: @escaping PhoneSyncHTTPAccumulator.Refusal
+            refusal: @escaping PhoneSyncHTTPAccumulator.SenderRefusal,
+            admission: @escaping PhoneSyncHTTPAccumulator.Admission
         ) {
             self.connection = connection
-            accumulator = PhoneSyncHTTPAccumulator(bodyLimit: bodyLimit, refusal: refusal)
+            accumulator = PhoneSyncHTTPAccumulator(bodyLimit: bodyLimit, refusal: refusal, admission: admission)
         }
     }
 
@@ -397,9 +402,12 @@ final class YapPhoneSyncServer: @unchecked Sendable {
             connection.cancel()
             return
         }
+        // A larger body, audio or a photo, is taken only from a paired iPhone: asked once the
+        // headers are in, and before 413 says anything about how much this Mac takes.
         let engine = engine
         let session = Session(
-            connection, bodyLimit: { engine.bodyLimit(for: $0) }, refusal: { engine.refusalBeforeBody(for: $0) })
+            connection, bodyLimit: { engine.bodyLimit(for: $0) }, refusal: { engine.refusalBeforeBody(for: $0) },
+            admission: { engine.mediaAdmission(of: $0) })
         sessions[ObjectIdentifier(session)] = session
         connection.stateUpdateHandler = { [weak self, weak session] state in
             guard let self, let session else { return }
@@ -444,7 +452,8 @@ final class YapPhoneSyncServer: @unchecked Sendable {
                 session.extended = true
                 guard self.largeBodies < PhoneSyncProtocol.maxLargeBodies else {
                     Log.info("phone sync: large upload declined (busy)")
-                    self.send(Self.largeBodyBusy, on: session)
+                    // Told from its headers alone: the body it is sending is dropped, not kept.
+                    self.send(Self.largeBodyBusy, on: session, lingering: true)
                     return
                 }
                 self.largeBodies += 1
@@ -456,9 +465,11 @@ final class YapPhoneSyncServer: @unchecked Sendable {
             case .request(let request):
                 self.answer(request, on: session)
             case .failure(let status, let message):
-                self.send(.error(status, message), on: session)
+                let headers = status == 401 ? ["WWW-Authenticate": "Bearer"] : [:]
+                // Refused, perhaps with a body still on its way: answer now and keep none of it.
+                self.send(.error(status, message, headers: headers), on: session, lingering: true)
             case .refusal(let response):
-                self.send(response, on: session)
+                self.send(response, on: session, lingering: true)
             case .incomplete:
                 if isComplete || error != nil {
                     self.close(session)
@@ -500,10 +511,17 @@ final class YapPhoneSyncServer: @unchecked Sendable {
         if isCompute { session.work = work }
     }
 
-    private func send(_ response: PhoneSyncHTTPResponse, on session: Session, keepDeadline: Bool = false) {
+    private func send(
+        _ response: PhoneSyncHTTPResponse, on session: Session, keepDeadline: Bool = false, lingering: Bool = false
+    ) {
         guard !session.closed else { return }
         session.answering = true
-        if !keepDeadline {
+        if lingering {
+            setDeadline(session, after: Self.lingerTimeout) { [weak self, weak session] in
+                guard let self, let session else { return }
+                self.close(session)
+            }
+        } else if !keepDeadline {
             setDeadline(session, after: Self.responseTimeout) { [weak self, weak session] in
                 guard let self, let session else { return }
                 self.close(session)
@@ -511,10 +529,27 @@ final class YapPhoneSyncServer: @unchecked Sendable {
         }
         session.connection.send(
             content: response.serialized(), contentContext: .finalMessage, isComplete: true,
-            completion: .contentProcessed { [weak self, weak session] _ in
+            completion: .contentProcessed { [weak self, weak session] error in
                 guard let self, let session else { return }
-                self.close(session)
+                // Closing with unread bytes waiting resets the connection, and the caller may
+                // never see the reply. So what it is still sending is read and dropped.
+                if !lingering || error != nil { self.close(session) }
             })
+        if lingering { discard(session) }
+    }
+
+    /// Reads and throws away what a refused caller is still sending, until it stops or the
+    /// linger deadline closes the connection. Not one byte of it is kept.
+    private func discard(_ session: Session) {
+        session.connection.receive(minimumIncompleteLength: 1, maximumLength: 64 * 1024) {
+            [weak self, weak session] _, _, isComplete, error in
+            guard let self, let session, !session.closed else { return }
+            if isComplete || error != nil {
+                self.close(session)
+            } else {
+                self.discard(session)
+            }
+        }
     }
 
     private func close(_ session: Session) {

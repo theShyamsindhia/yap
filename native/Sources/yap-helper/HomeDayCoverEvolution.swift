@@ -215,6 +215,11 @@ struct HomeDayCoverVersion: Codable, Equatable, Identifiable, Sendable {
     let reason: String
     let captionLine: String
     let updatedAt: Date
+    /// True for a photo an iPhone sent from an Ambient moment. The Ambient Vault withholds such
+    /// a cover from paired iPhones while it is locked (see `PhoneSyncMediaDayCover.isWithheld`).
+    var fromAmbient: Bool? = nil
+    /// The Ambient session that photo was kept with, when it had one. Sealing it withdraws the cover.
+    var ambientSessionId: String? = nil
 
     var asCoverVersionEntry: CoverVersionEntry {
         CoverVersionEntry(
@@ -528,6 +533,105 @@ enum HomeDayCoverEvolution {
         if let data = try? JSONEncoder().encode(manifest) {
             try? data.write(to: url, options: .atomic)
         }
+    }
+
+    // MARK: - One writer at a time
+
+    /// Held for every read-change-write of a day's cover manifest, whoever makes it: a cover Yap
+    /// painted (`commitRenderedVersion`), the version the user picks (`selectVersion`), or a photo
+    /// from an iPhone (`PhoneSyncMediaDayCover`). Without it two of them read the same manifest
+    /// and the slower one writes the other's change away.
+    private static let manifestLock = NSLock()
+
+    /// Runs `body` while nothing else changes a Home cover manifest. Read the manifest inside
+    /// it, never before: what was read earlier may already be out of date.
+    static func withManifestLock<Value>(_ body: () throws -> Value) rethrows -> Value {
+        manifestLock.lock()
+        defer { manifestLock.unlock() }
+        return try body()
+    }
+
+    enum RenderCommit: Equatable, Sendable {
+        /// The painted cover is the day's cover now, under this version number.
+        case committed(version: Int)
+        /// A photo from an iPhone became the day's cover while this one was being painted.
+        case keptPhoto
+    }
+
+    /// Makes a cover that has just been painted the day's cover. The manifest is read again
+    /// here, under the lock, so nothing that changed while the cover was being painted is lost:
+    /// an automatic cover gives way to a photo that arrived meanwhile, and a cover the user
+    /// asked for is added beside that photo instead of replacing the list it is in.
+    /// `plannedVersion` is the number chosen before painting; it is moved on if it was taken.
+    @discardableResult
+    static func commitRenderedVersion(
+        dayKey: String,
+        plannedVersion: Int,
+        fileName: String,
+        aesthetic: HomeCoverAesthetic,
+        wordsToday: Int,
+        hour: Int,
+        reason: String,
+        captionLine: String,
+        automatic: Bool,
+        now: Date,
+        directory: URL = LocalImageGenerator.homeCoversDirectory
+    ) -> RenderCommit {
+        withManifestLock {
+            var manifest = loadManifest(dayKey: dayKey, directory: directory)
+                ?? HomeDayCoverManifest(dayKey: dayKey, aesthetic: aesthetic)
+            if automatic, PhoneSyncMediaDayCover.isPhoto(manifest.currentEntry) {
+                // Nothing names the painted file, so it is not left lying in the folder.
+                if !manifest.versions.contains(where: { $0.fileName == fileName }) {
+                    removeCoverFiles(named: fileName, in: directory)
+                }
+                return .keptPhoto
+            }
+            let taken = manifest.versions.contains { $0.version == plannedVersion }
+            let version = taken ? (manifest.versions.map(\.version).max() ?? 0) + 1 : plannedVersion
+            recordVersion(
+                version: version, fileName: fileName, aesthetic: aesthetic, wordsToday: wordsToday, hour: hour,
+                reason: reason, captionLine: captionLine, automatic: automatic, now: now, in: &manifest)
+            for dropped in trimVersions(&manifest) where PhoneSyncMediaDayCover.isPhoto(dropped) {
+                removeCoverFiles(named: dropped.fileName, in: directory)
+            }
+            saveManifest(manifest, directory: directory)
+            return .committed(version: version)
+        }
+    }
+
+    /// Shows `version` as the day's cover. False when the day has no such version any more.
+    @discardableResult
+    static func selectVersion(
+        _ version: Int, dayKey: String, directory: URL = LocalImageGenerator.homeCoversDirectory
+    ) -> Bool {
+        withManifestLock {
+            guard var manifest = loadManifest(dayKey: dayKey, directory: directory),
+                  manifest.versions.contains(where: { $0.version == version })
+            else { return false }
+            manifest.activeVersion = version
+            saveManifest(manifest, directory: directory)
+            return true
+        }
+    }
+
+    /// Keeps the newest `maxVersionsPerDay` versions and returns the ones that fell off.
+    static func trimVersions(_ manifest: inout HomeDayCoverManifest) -> [HomeDayCoverVersion] {
+        let extra = manifest.versions.count - maxVersionsPerDay
+        guard extra > 0 else { return [] }
+        let dropped = Array(manifest.versions.prefix(extra))
+        manifest.versions.removeFirst(extra)
+        return dropped
+    }
+
+    /// Removes one cover image and the files written beside it. `name` must be a plain file
+    /// name in `directory`: a manifest is never trusted to name a path.
+    static func removeCoverFiles(named name: String, in directory: URL) {
+        guard let file = PhoneSyncArtwork.file(named: name, in: directory, prefix: "home-") else { return }
+        unlink(CoverColorPalette.sidecarURL(for: file.url).path)
+        unlink(CoverImageMetadata.sidecarURL(for: file.url).path)
+        unlink(file.url.path)
+        CoverColorPalette.invalidateCache(forImageAt: file.url)
     }
 
     /// Read-only lookup for Home & History day chapters: checks `v3` landscape first, then `v2` instant fallback.

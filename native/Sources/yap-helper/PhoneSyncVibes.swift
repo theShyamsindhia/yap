@@ -1204,8 +1204,21 @@ final class PhoneSyncVibesStore: @unchecked Sendable {
             return PhoneSyncFileStamp.read(url, limit: 1024 * 1024).flatMap { try? JSONDecoder().decode(Value.self, from: $0) }
         }
 
+        // A photo an iPhone sent from an Ambient moment is the Ambient Vault's. While the vault is
+        // locked, or once that moment is sealed, it is no day's cover here: not listed, not served.
+        func withheld(_ entry: HomeDayCoverVersion) -> Bool {
+            PhoneSyncMediaDayCover.isWithheld(
+                entry, ambientVaultLocked: environment.ambientVaultLocked, meetingsRoot: environment.meetingsRoot,
+                isSessionEncrypted: environment.isSessionEncrypted)
+        }
+
         var days: [PhoneSyncVibeDay] = []
-        for (index, key) in dayKeys.enumerated() where !tallies[index].isEmpty {
+        // A day with nothing else in it is still listed when a photo from an iPhone is its cover.
+        for (index, key) in dayKeys.enumerated()
+        where !tallies[index].isEmpty
+            || PhoneSyncMediaDayCover.holdsPhoto(
+                dayKey: key, in: environment.homeCovers, among: homeFiles, withheld: withheld)
+        {
             let tally = tallies[index]
             let yours = tally.yoursPlain
             let felt = yours.total > 0 ? yours : tally.conversation
@@ -1229,10 +1242,17 @@ final class PhoneSyncVibesStore: @unchecked Sendable {
             var caption: String?
             for tag in tags where art == nil {
                 let url = HomeDayCoverEvolution.manifestURL(dayKey: key, versionTag: tag, directory: environment.homeCovers)
-                guard let home: HomeDayCoverManifest = saved(url, among: homeFiles), let entry = home.currentEntry,
+                guard let home: HomeDayCoverManifest = saved(url, among: homeFiles),
+                      PhoneSyncMediaDayCover.isTrustworthy(home, dayKey: key), let entry = home.currentEntry,
+                      !withheld(entry),
                       let file = PhoneSyncArtwork.file(named: entry.fileName, in: environment.homeCovers, prefix: "home-")
                 else { continue }
-                art = register(kind: "day", key: key, file: file)
+                // Registered with its Ambient session, so sealing that session later withdraws it.
+                let session = entry.fromAmbient == true
+                    ? entry.ambientSessionId.flatMap(PhoneSyncMedia.sessionComponent) : nil
+                art = register(
+                    kind: "day", key: key, file: file,
+                    ambientSources: session.map { [environment.meetingsRoot.appendingPathComponent($0, isDirectory: true)] } ?? [])
                 caption = entry.captionLine
                 day.artworkSource = "home"
             }

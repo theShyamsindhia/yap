@@ -261,9 +261,13 @@ struct AmbientTabView: View {
     }
 
     /// Where the audio really goes right now.
+    ///
+    /// It says what is true of the connection: straight to the paired Mac, over the user's
+    /// own network. Yap Sync is plain HTTP with a pairing token on the local network (it is
+    /// only encrypted where Tailscale carries it), so this does not call it encrypted.
     private var privacyLine: String {
         if let mac = model.ambientStreamingMacName {
-            return "Streaming live audio to \(mac) over encrypted sync. Falls back to this iPhone if it goes offline."
+            return "Streaming live audio straight to \(mac) over your own network. Falls back to this iPhone if it goes offline."
         }
         return "Audio is processed on this iPhone and is never uploaded."
     }

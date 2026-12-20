@@ -189,8 +189,11 @@ final class YapRemoteMacLiveActivityManager {
 final class YapRemoteMacSessionService {
     /// Every session the paired Macs are running, as the last look found them.
     private(set) var sessions: [YapRemoteMacSession] = []
-    /// Called when `sessions`, or how the featured one stands with its Live Activity, changed.
+    /// Called when `sessions`, or how the featured one stands with its Live Activity, changed
+    /// in a way that shows. Not for every answer: a Mac answers every few seconds.
     var onChange: (() -> Void)?
+    /// Called after a round in which at least one Mac answered: it is in reach right now.
+    var onRoundAnswered: (() -> Void)?
 
     /// The paired Macs with their tokens, and the order they are asked in.
     var pairedMacs: () -> [YapPairedMac] = { [] }
@@ -212,6 +215,8 @@ final class YapRemoteMacSessionService {
     private var catchUpBullets: [String: (bullets: [String], windowMinutes: Int?)] = [:]
     /// Macs that answered `404`: from before the remote session API. Not asked again until then.
     private var unsupportedUntil: [UUID: Date] = [:]
+    /// Keeps a paused session's clock where it stood when the pause was first seen.
+    private var pauseClock = YapRemoteMacPauseClock()
     /// Rounds in a row in which no Mac answered at all. Out of the house, with every Mac
     /// out of reach, there is no point in asking every few seconds.
     private var unansweredRounds = 0
@@ -340,6 +345,9 @@ final class YapRemoteMacSessionService {
         }
         let answered = !result.sessions.isEmpty || !result.idleMacIDs.isEmpty
         unansweredRounds = answered ? 0 : unansweredRounds + 1
+        if answered {
+            onRoundAnswered?()
+        }
         if result.preferenceChanged {
             store.saveRemoteLiveMirrorPreference(mergingDismissals(from: result.preference))
         }
@@ -357,15 +365,24 @@ final class YapRemoteMacSessionService {
         return stored
     }
 
-    private func adopt(_ found: [YapRemoteMacSession]) {
+    private func adopt(_ answered: [YapRemoteMacSession]) {
+        let found = pauseClock.settle(answered)
         let ids = Set(found.map(\.id))
         catchUpBullets = catchUpBullets.filter { ids.contains($0.key) }
         if let shown = catchUpSessionID, !ids.contains(shown) {
             catchUpSessionID = nil
         }
-        guard found != sessions else { return }
-        sessions = found
-        onChange?()
+        replaceSessions(with: found)
+    }
+
+    /// Keeps the newest answers, and says so only when something that is shown changed.
+    private func replaceSessions(with next: [YapRemoteMacSession]) {
+        let looksTheSame = next.count == sessions.count
+            && zip(next, sessions).allSatisfy { $0.showsSame(as: $1) }
+        sessions = next
+        if !looksTheSame {
+            onChange?()
+        }
     }
 
     /// Privacy Lock, the switch in Settings, or a dismissal changed: show it now.
@@ -477,7 +494,17 @@ final class YapRemoteMacSessionService {
                 catchUpSessionID = nil
             }
             reconcile()
-        case .startMeeting, .markMoment, .pause, .resume, .stop:
+        case .pause, .resume:
+            // The Mac has one action for both, which flips whatever it is doing. A button
+            // drawn before the Mac was paused from somewhere else must not undo that.
+            let wantsPaused = button == .pause
+            if let known = sessions.first(where: { $0.id == sessionID }), known.status.isPaused == wantsPaused {
+                yapLog(.sync, "remote.action_already", ["action": button.rawValue])
+            } else {
+                _ = await sendAction(.togglePause, macID: macID, sessionID: sessionID)
+            }
+            await refresh()
+        case .startMeeting, .markMoment, .stop:
             guard let action = button.action else { return }
             _ = await sendAction(action, macID: macID, sessionID: sessionID)
             // What the Mac is doing now, from the Mac: a meeting it started has a new clock.
@@ -546,10 +573,7 @@ final class YapRemoteMacSessionService {
             kept.status.catchUpBullets = []
             next.append(kept)
         }
-        if next != sessions {
-            sessions = next
-            onChange?()
-        }
+        replaceSessions(with: pauseClock.settle(next))
     }
 
     // MARK: - Quick Catch-Up From a Mac

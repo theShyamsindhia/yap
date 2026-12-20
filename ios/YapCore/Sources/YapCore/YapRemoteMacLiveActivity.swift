@@ -414,10 +414,51 @@ public extension YapRemoteMacSession {
         return max(0, reference - startedAt)
     }
 
+    /// Whether `other` is drawn exactly as this one is. A computer stamps every answer with
+    /// its clock (`updatedAt`), and for a session that is running nothing shown depends on
+    /// it, so two answers a few seconds apart are the same session to look at. Paused, the
+    /// stamp is where the clock stands, and it counts.
+    func showsSame(as other: YapRemoteMacSession) -> Bool {
+        var mine = self
+        var theirs = other
+        if !mine.status.isPaused { mine.status.updatedAt = 0 }
+        if !theirs.status.isPaused { theirs.status.updatedAt = 0 }
+        return mine == theirs
+    }
+
     /// The line the card shows. `nil` with Privacy Lock on, with the computer's vault
     /// locked, and when nothing was heard yet.
     func previewLine(privacyLocked: Bool) -> String? {
         status.hidesWords(privacyLocked: privacyLocked) ? nil : status.recentLine
+    }
+}
+
+/// Holds a paused session's clock still.
+///
+/// A paired computer says that its session is paused, not since when, and `updatedAt` in
+/// its status is simply when it answered: read as "the clock stood here", a paused meeting
+/// would creep forward with every answer. So the answer in which the pause was first seen
+/// is the one that counts, for as long as that session stays paused.
+public struct YapRemoteMacPauseClock: Equatable, Sendable {
+    /// A session's id to the `updatedAt` of the answer its pause was first seen in.
+    private var pausedAt: [String: Double] = [:]
+
+    public init() {}
+
+    /// The same sessions, each paused one with `status.updatedAt` held where it was when
+    /// the pause was first seen. A session that carries on, or is over, is forgotten.
+    public mutating func settle(_ sessions: [YapRemoteMacSession]) -> [YapRemoteMacSession] {
+        var seen: [String: Double] = [:]
+        let settled = sessions.map { session -> YapRemoteMacSession in
+            guard session.status.isPaused, session.status.hasActiveSession else { return session }
+            let at = pausedAt[session.id] ?? session.status.updatedAt
+            seen[session.id] = at
+            var held = session
+            held.status.updatedAt = at
+            return held
+        }
+        pausedAt = seen
+        return settled
     }
 }
 

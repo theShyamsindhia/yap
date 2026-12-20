@@ -10,6 +10,7 @@ struct AmbientSettingsView: View {
     var body: some View {
         Form {
             captureSection
+            interruptionSection
             continuitySection
             alertsSection
             privacySection
@@ -34,13 +35,30 @@ struct AmbientSettingsView: View {
 
             Toggle("Auto-Start on App Open", isOn: model.settingBinding(\.autoStartAmbientOnLaunch))
                 .accessibilityIdentifier("ambient_settings_auto_start")
-
-            Toggle("Resume After Calls & Dictation", isOn: model.settingBinding(\.autoResumeAmbientAfterInterruption))
-                .accessibilityIdentifier("ambient_settings_auto_resume")
         } header: {
             Text("Capture & Catch-Up")
         } footer: {
-            Text("Quick Catch-Up sums up the last 5, 10 or 15 minutes, here, in Yap Keyboard and in the Live Activity. Ambient Listening pauses while a call or a dictation has the microphone.")
+            Text("Quick Catch-Up sums up the last 5, 10 or 15 minutes, here, in Yap Keyboard and in the Live Activity. Ambient Listening waits while you dictate and carries on when you are done.")
+        }
+    }
+
+    // MARK: - Calls & Interruptions
+
+    /// A section of its own, so the line under the switch is about this switch alone. It is
+    /// about calls and other interruptions by iOS. Dictating is not one: Ambient Listening
+    /// always carries on after a dictation, whichever way this is set.
+    private var interruptionSection: some View {
+        Section {
+            Toggle(
+                YapAmbientResumePolicy.settingTitle,
+                isOn: model.settingBinding(\.autoResumeAmbientAfterInterruption)
+            )
+            .accessibilityIdentifier("ambient_settings_auto_resume")
+        } header: {
+            Text("Calls & Interruptions")
+        } footer: {
+            Text(YapAmbientResumePolicy.settingExplanation)
+                .accessibilityIdentifier("ambient_settings_auto_resume_footer")
         }
     }
 

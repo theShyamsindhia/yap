@@ -41,6 +41,10 @@ struct VibesSettingsView: View {
 
     private var captureFooter: String {
         var text = "Whiteboards, slides and moments captured with Yap Snap appear on your timeline, and can be the cover of their day in Vibes."
+        // Off, a photo can still be chosen as a cover. It is not shown as one.
+        if !model.settings.useRealPhotoDayCovers {
+            text = "Whiteboards, slides and moments captured with Yap Snap appear on your timeline. With Real-Photo Day Covers off, Vibes shows each day’s painted cover or its colors, never a photo."
+        }
         if model.settings.privacyLockEnabled {
             text += " While Privacy Lock is on, no photo is sent to a Mac or saved to Photos."
         } else if !sync.isPaired {

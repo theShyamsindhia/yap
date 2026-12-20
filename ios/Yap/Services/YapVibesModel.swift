@@ -77,6 +77,10 @@ final class YapVibesModel: ObservableObject {
             // the ones it answered for, and the days one was sent for with no answer.
             privateCoverArtworkIDs: privacyLockEnabled ? store.privateCoverArtworkIDs() : [],
             privateCoverDays: privacyLockEnabled ? store.privateCoverDays() : [],
+            // Which of the Mac's covers are copies of a photo taken here, by version, the
+            // photos deleted since included. A cover the Mac painted for the same day
+            // afterwards is not one of them.
+            photoCoverVersions: switches.useRealPhotoDayCovers ? [] : store.photoCoverVersions(),
             privacyLockEnabled: privacyLockEnabled,
             // Off: no photo is a day's cover, here or as the Mac's copy of it.
             useRealPhotoDayCovers: switches.useRealPhotoDayCovers

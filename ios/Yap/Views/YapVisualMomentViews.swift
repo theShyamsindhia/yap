@@ -97,13 +97,18 @@ struct YapVisualKindPill: View {
 
 /// Marks the photo that is its day's Vibes cover. The one place a photo shows Yap's orange:
 /// it marks a selection, as it does on the tab bar.
+///
+/// With "Real-Photo Day Covers" off the photo is chosen but Vibes does not show it: the
+/// mark says so, and is not orange.
 struct YapVibesCoverMark: View {
+    var isShownInVibes = true
+
     var body: some View {
         HStack(spacing: 4) {
-            Image(systemName: "sparkles")
+            Image(systemName: isShownInVibes ? "sparkles" : "eye.slash")
                 .imageScale(.small)
-                .foregroundStyle(YapTheme.accent)
-            Text("Vibes Cover")
+                .foregroundStyle(isShownInVibes ? AnyShapeStyle(YapTheme.accent) : AnyShapeStyle(.secondary))
+            Text(YapPhotoCoverCopy.mark(useRealPhotoDayCovers: isShownInVibes))
                 .lineLimit(1)
         }
         .font(.caption.weight(.medium))
@@ -112,7 +117,7 @@ struct YapVibesCoverMark: View {
         .padding(.vertical, 3)
         .background(Color(uiColor: .tertiarySystemFill), in: Capsule())
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel("Vibes cover")
+        .accessibilityLabel(YapPhotoCoverCopy.markAccessibilityLabel(useRealPhotoDayCovers: isShownInVibes))
         .accessibilityIdentifier("visual_cover_mark")
     }
 }
@@ -153,8 +158,10 @@ struct YapVisualMomentRow: View {
             VStack(alignment: .leading, spacing: 5) {
                 HStack(alignment: .firstTextBaseline) {
                     YapVisualKindPill(kind: moment.kind)
-                    if moment.useAsDayCover, moment.kind != .dayCover {
-                        YapVibesCoverMark()
+                    // A photo taken as a cover says so in its kind. With "Real-Photo Day
+                    // Covers" off it is marked as well, as any cover is: hidden.
+                    if moment.useAsDayCover, moment.kind != .dayCover || !showsPhotoCovers {
+                        YapVibesCoverMark(isShownInVibes: showsPhotoCovers)
                     }
                     Spacer(minLength: 4)
                     Text(moment.timelineLabel)
@@ -186,8 +193,12 @@ struct YapVisualMomentRow: View {
             }
         }
         .swipeActions(edge: .leading) {
-            coverButton
-                .tint(Color(uiColor: .systemGray))
+            // A swipe has room for a title and nothing else, so it is not offered where
+            // the title alone would promise a cover that Vibes is not going to show.
+            if YapPhotoCoverCopy.offersSwipe(isCover: moment.useAsDayCover, useRealPhotoDayCovers: showsPhotoCovers) {
+                coverButton
+                    .tint(Color(uiColor: .systemGray))
+            }
         }
         .contextMenu {
             coverButton
@@ -206,16 +217,28 @@ struct YapVisualMomentRow: View {
         }
     }
 
+    /// "Real-Photo Day Covers": off, Vibes shows no photo as a cover.
+    private var showsPhotoCovers: Bool {
+        model.settings.useRealPhotoDayCovers
+    }
+
     private var coverButton: some View {
         Button {
             YapHaptics.light()
             visual.setDayCover(moment, !moment.useAsDayCover)
         } label: {
-            Label(
-                moment.useAsDayCover ? "Remove as Vibes Cover" : "Set as Vibes Cover",
-                systemImage: moment.useAsDayCover ? "minus.circle" : "sparkles"
-            )
+            Label {
+                Text(moment.useAsDayCover ? "Remove as Vibes Cover" : "Set as Vibes Cover")
+                // In the menu, the line under the title: the choice is kept, and Vibes
+                // does not show it while the switch is off.
+                if !showsPhotoCovers, !moment.useAsDayCover {
+                    Text(YapPhotoCoverCopy.offNote)
+                }
+            } icon: {
+                Image(systemName: moment.useAsDayCover ? "minus.circle" : "sparkles")
+            }
         }
+        .accessibilityHint(showsPhotoCovers || moment.useAsDayCover ? "" : YapPhotoCoverCopy.offExplanation)
         .accessibilityIdentifier("ambient_visual_cover_action")
     }
 
@@ -347,7 +370,14 @@ struct YapVisualMomentDetailView: View {
                 }
                 .accessibilityIdentifier("visual_detail_cover_toggle")
             } footer: {
-                Text("Shows this photo as the album art for \(moment.capturedAt.formatted(.dateTime.weekday(.wide).month().day())) in Vibes.")
+                // With "Real-Photo Day Covers" off the switch still keeps the choice, and
+                // the line under it says that Vibes does not show it, and where to change
+                // that.
+                Text(YapPhotoCoverCopy.detailFooter(
+                    day: moment.capturedAt.formatted(.dateTime.weekday(.wide).month().day()),
+                    useRealPhotoDayCovers: model.settings.useRealPhotoDayCovers
+                ))
+                .accessibilityIdentifier("visual_detail_cover_footer")
             }
 
             Section {
@@ -448,7 +478,8 @@ struct YapVisualMomentStrip: View {
                             } label: {
                                 YapVisualThumbnail(moment: moment, side: 92, cornerRadius: 14)
                                     .overlay(alignment: .topTrailing) {
-                                        if moment.useAsDayCover {
+                                        // Marked as the day's cover only when it is shown as one.
+                                        if moment.useAsDayCover, model.settings.useRealPhotoDayCovers {
                                             Image(systemName: "sparkles")
                                                 .font(.system(size: 10, weight: .bold))
                                                 .foregroundStyle(YapTheme.accent)

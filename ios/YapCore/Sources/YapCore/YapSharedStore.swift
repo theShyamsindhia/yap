@@ -121,6 +121,7 @@ public final class YapSharedStore: @unchecked Sendable {
         case visualMoments = "yap.shared.visualMoments.v1"
         case formerPrivateCovers = "yap.shared.formerPrivateCovers.v1"
         case privateCoverDays = "yap.shared.privateCoverDays.v1"
+        case photoCoverVersions = "yap.shared.photoCoverVersions.v1"
     }
 
     public let appGroupID: String
@@ -831,6 +832,17 @@ public final class YapSharedStore: @unchecked Sendable {
     func savePrivateCoverDayRecords(_ days: [YapPrivateCoverDay]) -> Bool {
         guard days != loadPrivateCoverDayRecords() else { return true }
         return save(days, for: .privateCoverDays, mirrorToDefaults: false)
+    }
+
+    /// The versions of a day's cover on the Mac that are a photo from this iPhone, kept
+    /// apart from the photos so they outlast them (`photoCoverVersions`).
+    func loadPhotoCoverVersionRecords() -> [YapPhotoCoverVersion] {
+        (load([YapPhotoCoverVersion].self, for: .photoCoverVersions) ?? []).filter(\.isValid)
+    }
+
+    func savePhotoCoverVersionRecords(_ versions: [YapPhotoCoverVersion]) {
+        guard versions != loadPhotoCoverVersionRecords() else { return }
+        save(versions, for: .photoCoverVersions, mirrorToDefaults: false)
     }
 
     // MARK: - Low-Level Persistence

@@ -317,7 +317,7 @@ final class YapAppModel: ObservableObject {
         speechService.onAmbientCapturePausedChanged = { [weak self] paused in
             self?.setMeetingClockPaused(paused, reason: .interruption)
         }
-        // The call is over. "Resume After Calls & Dictation" says whether Ambient Listening
+        // The call is over. "Resume After Calls & Interruptions" says whether Ambient Listening
         // is picked up again.
         speechService.onInterruptionEnded = { [weak self] systemAllowsResume in
             self?.microphoneCameBack(systemAllowsResume: systemAllowsResume) ?? systemAllowsResume
@@ -391,7 +391,7 @@ final class YapAppModel: ObservableObject {
         if !speechService.isEngineHot, bridgeIsDue || speechService.isAmbientCapturing {
             // A capture that a call interrupted, with no word from iOS that the call is
             // over: this is where it ends. It is answered as an interruption, so "Resume
-            // After Calls & Dictation" holds here as it does there.
+            // After Calls & Interruptions" holds here as it does there.
             let revived = speechService.isAmbientCaptureInterrupted
                 ? speechService.interruptionEnded(systemAllowsResume: true)
                 : speechService.reviveEngineIfNeeded()
@@ -1777,7 +1777,7 @@ final class YapAppModel: ObservableObject {
     }
 
     /// iOS has given the microphone back after a call, Siri, or another app's recording.
-    /// With "Resume After Calls & Dictation" off, Ambient Listening ends here instead of
+    /// With "Resume After Calls & Interruptions" off, Ambient Listening ends here instead of
     /// being picked up again: it is turned off the way the Stop button turns it off, its
     /// session is saved, and its Live Activity goes. A meeting that is being recorded is
     /// not Ambient Listening and carries on. Returns whether the audio engine is to be
@@ -2869,11 +2869,19 @@ final class YapAppModel: ObservableObject {
     /// The one way Privacy Lock is switched. Turning it on takes effect at once: a summary
     /// being read aloud stops, summaries still being worked out are dropped, and Live
     /// Activities are redrawn without what was said.
+    ///
+    /// The setting is saved through the gate the copies to Photos go through ("Save Snaps
+    /// to Photos"). Saving it and calling those copies off is one step there, so that none
+    /// of them can hand a photo to the Photos library with the lock already on.
     func setPrivacyLockEnabled(_ enabled: Bool) {
         let effects = YapPrivacyLock.effects(wasEnabled: settings.privacyLockEnabled, isEnabled: enabled)
         guard effects.changed else { return }
+        var next = settings
+        next.privacyLockEnabled = enabled
+        YapVisualCaptureService.shared.setPrivacyLock(enabled) {
+            store.saveSettings(next)
+        }
         settings.privacyLockEnabled = enabled
-        store.saveSettings(settings)
         applyPrivacyLockEffects(effects)
         yapLog(.app, "privacy_lock", ["on": enabled])
     }

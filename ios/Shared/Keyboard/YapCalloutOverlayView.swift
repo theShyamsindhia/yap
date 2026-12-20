@@ -1,0 +1,345 @@
+import UIKit
+import YapCore
+
+/// A rounded plate with a soft shadow: the body of a callout bubble and of the alternate
+/// row. On iOS 26 and later it sits on the system glass material; with Reduce Transparency
+/// or Increase Contrast on, and on earlier systems, it is a solid fill.
+@MainActor
+private final class YapOverlayPlateView: UIView {
+    /// Clipped to the plate's shape. Glyph layers go into `contentLayer`.
+    private var backing: UIView
+    private var isGlass = false
+
+    /// Where the plate's glyphs are drawn, above the fill.
+    private(set) var contentLayer: CALayer
+
+    override init(frame: CGRect) {
+        let plain = UIView()
+        backing = plain
+        contentLayer = plain.layer
+        super.init(frame: frame)
+        isUserInteractionEnabled = false
+        clipsToBounds = false
+        layer.shadowColor = UIColor.black.cgColor
+        layer.shadowRadius = 9
+        layer.shadowOffset = CGSize(width: 0, height: 4)
+        addSubview(backing)
+        configureBacking()
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    private func configureBacking() {
+        backing.isUserInteractionEnabled = false
+        backing.clipsToBounds = true
+        backing.layer.cornerCurve = .continuous
+    }
+
+    /// Restyles the plate. Glyph layers survive a change of backing.
+    func apply(_ palette: YapKeyboardSurfacePalette, cornerRadius: CGFloat, displayScale: CGFloat) {
+        if palette.usesGlassPlates != isGlass {
+            let glyphs = contentLayer.sublayers ?? []
+            backing.removeFromSuperview()
+            isGlass = false
+            var replacement: UIView = UIView()
+            var content = replacement.layer
+            if palette.usesGlassPlates, #available(iOS 26.0, *) {
+                let glass = UIVisualEffectView(effect: UIGlassEffect())
+                replacement = glass
+                content = glass.contentView.layer
+                isGlass = true
+            }
+            backing = replacement
+            contentLayer = content
+            insertSubview(backing, at: 0)
+            configureBacking()
+            for glyph in glyphs {
+                content.addSublayer(glyph)
+            }
+        }
+        if let glass = backing as? UIVisualEffectView {
+            glass.contentView.backgroundColor = palette.plateGlassTint
+            backing.backgroundColor = .clear
+        } else {
+            backing.backgroundColor = palette.plateFill
+        }
+        backing.layer.cornerRadius = cornerRadius
+        backing.layer.borderWidth = 1 / max(displayScale, 1)
+        backing.layer.borderColor = palette.plateStroke.cgColor
+        layer.shadowOpacity = palette.plateShadowOpacity
+        layer.cornerRadius = cornerRadius
+    }
+
+    /// Moves the plate. Never animated: a callout that slid into place would trail the finger.
+    func place(at frame: CGRect) {
+        UIView.performWithoutAnimation {
+            self.frame = frame
+            backing.frame = bounds
+        }
+        layer.shadowPath = UIBezierPath(roundedRect: bounds, cornerRadius: layer.cornerRadius).cgPath
+    }
+}
+
+/// The key-press callouts and the long-press row of alternates.
+///
+/// A sibling above both the accessory bar and the key deck, so a callout over the top row
+/// overlaps the bar instead of being cut off by it. It never takes a touch: the finger that
+/// opened a row of alternates is still tracked by the deck underneath. Geometry comes
+/// ready-made from `YapKeyLayoutEngine`, already clamped inside the keyboard.
+///
+/// Plates are pooled, at most one per finger plus one row, and made on first use: a
+/// keyboard that is only ever dictated into never builds them.
+@MainActor
+public final class YapCalloutOverlayView: UIView {
+    public var palette: YapKeyboardSurfacePalette {
+        didSet {
+            guard palette != oldValue else { return }
+            restyle()
+        }
+    }
+
+    @MainActor
+    private final class Callout {
+        let plate = YapOverlayPlateView()
+        let glyph = YapStaticTextLayer()
+        var touchID: UInt64?
+        /// When a lingering callout goes away, on the uptime clock.
+        var dismissAt: TimeInterval?
+        var cornerRadius: CGFloat = YapKeyLayoutEngine.calloutCornerRadius
+    }
+
+    @MainActor
+    private final class Ribbon {
+        let plate = YapOverlayPlateView()
+        let selection = YapStaticLayer()
+        var cells: [YapStaticTextLayer] = []
+        var touchID: UInt64?
+        var geometry: YapAlternateRibbonGeometry?
+        var selectedIndex: Int?
+    }
+
+    private var callouts: [Callout] = []
+    private var ribbon: Ribbon?
+
+    public init(palette: YapKeyboardSurfacePalette) {
+        self.palette = palette
+        super.init(frame: .zero)
+        isUserInteractionEnabled = false
+        clipsToBounds = false
+        backgroundColor = .clear
+        isOpaque = false
+        isAccessibilityElement = false
+    }
+
+    @available(*, unavailable)
+    public required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    private var displayScale: CGFloat {
+        max(traitCollection.displayScale, 1)
+    }
+
+    // MARK: Callouts
+
+    /// Shows the bubble for a finger, or moves the one it already has.
+    public func showCallout(touchID: UInt64, geometry: YapCalloutGeometry, label: String) {
+        let callout = callouts.first { $0.touchID == touchID }
+            ?? callouts.first { $0.touchID == nil }
+            ?? makeCallout()
+        callout.touchID = touchID
+        callout.dismissAt = nil
+        callout.cornerRadius = geometry.cornerRadius
+        callout.plate.apply(palette, cornerRadius: geometry.cornerRadius, displayScale: displayScale)
+        callout.plate.place(at: geometry.bubbleFrame)
+        setGlyph(
+            callout.glyph, label,
+            style: YapKeycapTypography.plateStyle(for: label, pointSize: geometry.glyphPointSize),
+            in: CGRect(origin: .zero, size: geometry.bubbleFrame.size),
+            color: palette.label
+        )
+        callout.plate.isHidden = false
+    }
+
+    /// Takes a finger's bubble away now, or at `deadline` on the uptime clock.
+    public func dismissCallout(touchID: UInt64, at deadline: TimeInterval?) {
+        guard let callout = callouts.first(where: { $0.touchID == touchID }) else { return }
+        if let deadline {
+            callout.dismissAt = deadline
+        } else {
+            hide(callout)
+        }
+    }
+
+    /// The earliest moment a lingering bubble is due to go.
+    public var nextDeadline: TimeInterval? {
+        callouts.compactMap(\.dismissAt).min()
+    }
+
+    /// Hides every bubble whose time is up.
+    public func expire(now: TimeInterval) {
+        for callout in callouts {
+            if let deadline = callout.dismissAt, deadline <= now {
+                hide(callout)
+            }
+        }
+    }
+
+    private func makeCallout() -> Callout {
+        let callout = Callout()
+        callout.plate.isHidden = true
+        callout.plate.contentLayer.addSublayer(callout.glyph)
+        configure(callout.glyph)
+        addSubview(callout.plate)
+        callouts.append(callout)
+        return callout
+    }
+
+    private func hide(_ callout: Callout) {
+        callout.touchID = nil
+        callout.dismissAt = nil
+        callout.plate.isHidden = true
+    }
+
+    // MARK: Alternates
+
+    /// Opens the row of alternates for a finger.
+    public func showRibbon(touchID: UInt64, geometry: YapAlternateRibbonGeometry, selectedIndex: Int) {
+        let ribbon = self.ribbon ?? makeRibbon()
+        ribbon.touchID = touchID
+        ribbon.geometry = geometry
+        ribbon.plate.apply(palette, cornerRadius: geometry.cornerRadius, displayScale: displayScale)
+        ribbon.plate.place(at: geometry.frame)
+
+        while ribbon.cells.count < geometry.items.count {
+            let cell = YapStaticTextLayer()
+            configure(cell)
+            ribbon.plate.contentLayer.addSublayer(cell)
+            ribbon.cells.append(cell)
+        }
+        for cell in ribbon.cells[geometry.items.count...] {
+            cell.isHidden = true
+        }
+        ribbon.selectedIndex = nil
+        select(selectedIndex, in: ribbon)
+        ribbon.plate.isHidden = false
+    }
+
+    /// Moves the selection. `nil` leaves it where it is: a finger that leaves the row
+    /// dismisses it instead.
+    public func selectRibbon(touchID: UInt64, index: Int?) {
+        guard let ribbon, ribbon.touchID == touchID, let index else { return }
+        select(index, in: ribbon)
+    }
+
+    public func dismissRibbon(touchID: UInt64) {
+        guard let ribbon, ribbon.touchID == touchID else { return }
+        ribbon.touchID = nil
+        ribbon.geometry = nil
+        ribbon.selectedIndex = nil
+        ribbon.plate.isHidden = true
+    }
+
+    private func makeRibbon() -> Ribbon {
+        let ribbon = Ribbon()
+        ribbon.plate.isHidden = true
+        ribbon.selection.cornerCurve = .continuous
+        ribbon.plate.contentLayer.addSublayer(ribbon.selection)
+        addSubview(ribbon.plate)
+        self.ribbon = ribbon
+        return ribbon
+    }
+
+    private func select(_ index: Int, in ribbon: Ribbon) {
+        guard let geometry = ribbon.geometry, geometry.cellFrames.indices.contains(index) else { return }
+        ribbon.selectedIndex = index
+        let origin = geometry.frame.origin
+        for (position, item) in geometry.items.enumerated() {
+            let cell = geometry.cellFrames[position].offsetBy(dx: -origin.x, dy: -origin.y)
+            let isSelected = position == index
+            setGlyph(
+                ribbon.cells[position], item,
+                style: YapKeycapTypography.plateStyle(for: item, pointSize: 24),
+                in: cell,
+                color: isSelected ? palette.selectionLabel : palette.label
+            )
+            if isSelected {
+                let pill = cell.insetBy(dx: 3, dy: 4)
+                ribbon.selection.frame = pill
+                ribbon.selection.cornerRadius = min(max(geometry.cornerRadius - 4, 6), pill.height / 2)
+                ribbon.selection.backgroundColor = palette.selectionFill.cgColor
+            }
+        }
+    }
+
+    // MARK: Lifecycle
+
+    /// Every bubble and the row go away at once: the keyboard is leaving, the field
+    /// changed, or the layout jumped under the fingers.
+    public func dismissAll() {
+        for callout in callouts {
+            hide(callout)
+        }
+        if let ribbon, let touchID = ribbon.touchID {
+            dismissRibbon(touchID: touchID)
+        }
+    }
+
+    /// Drops the pooled plates. They are rebuilt on the next key press.
+    public func purge() {
+        dismissAll()
+        for callout in callouts {
+            callout.plate.removeFromSuperview()
+        }
+        callouts.removeAll()
+        ribbon?.plate.removeFromSuperview()
+        ribbon = nil
+    }
+
+    private func restyle() {
+        for callout in callouts where callout.touchID != nil {
+            callout.plate.apply(palette, cornerRadius: callout.cornerRadius, displayScale: displayScale)
+            callout.glyph.foregroundColor = palette.label.cgColor
+        }
+        if let ribbon, let geometry = ribbon.geometry, let index = ribbon.selectedIndex {
+            ribbon.plate.apply(palette, cornerRadius: geometry.cornerRadius, displayScale: displayScale)
+            select(index, in: ribbon)
+        }
+    }
+
+    // MARK: Glyphs
+
+    private func configure(_ glyph: YapStaticTextLayer) {
+        glyph.alignmentMode = .center
+        glyph.truncationMode = .none
+        glyph.isWrapped = false
+    }
+
+    private func setGlyph(
+        _ layer: YapStaticTextLayer,
+        _ string: String,
+        style: YapKeycapLabelStyle,
+        in frame: CGRect,
+        color: UIColor
+    ) {
+        let font = UIFont.systemFont(ofSize: style.pointSize, weight: palette.fontWeight)
+        let lineHeight = ceil(font.lineHeight)
+        layer.isHidden = false
+        layer.contentsScale = displayScale
+        layer.font = font as CTFont
+        layer.fontSize = style.pointSize
+        layer.foregroundColor = color.cgColor
+        if (layer.string as? String) != string {
+            layer.string = string
+        }
+        layer.frame = CGRect(
+            x: frame.minX,
+            y: (frame.midY - lineHeight / 2 + style.baselineOffset).rounded(toScale: displayScale),
+            width: frame.width,
+            height: lineHeight
+        )
+    }
+}

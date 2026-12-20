@@ -4298,7 +4298,7 @@ final class PhoneSyncTests: XCTestCase {
         ints += [Int16](repeating: 0, count: 800 - ints.count)
         let floats = try PhoneSyncAudioDecoder.decode(pcm(ints), format: .pcm16k, temporaryDirectory: nowhere)
         XCTAssertEqual(floats.count, 800, "0.05 seconds is the shortest take")
-        XCTAssertEqual(Array(floats.prefix(5)), [0, 0.5, -0.5, 32_767.0 / 32_768.0, -1])
+        XCTAssertEqual(Array(floats.prefix(5)), [0, 0.5, -0.5, Float(32_767) / 32_768, -1])
         XCTAssertFalse(FileManager.default.fileExists(atPath: nowhere.path))
         XCTAssertThrowsError(try PhoneSyncAudioDecoder.decode(pcm(ints) + Data([1]), format: .pcm16k)) {
             XCTAssertEqual($0 as? PhoneSyncAudioDecoder.Failure, .invalid, "half a sample")

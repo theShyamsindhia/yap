@@ -73,10 +73,14 @@ struct PhoneSyncComputeCapabilities: Codable, Equatable, Sendable {
     var llmInstalled: Bool
     var llmEnabled: Bool
     var supportsAudioFormats: [String]
+    /// This Mac is dictating, or already working for an iPhone, so a request sent now would
+    /// hear `busy`. Left out by a Mac from before it said so.
+    var busy: Bool?
 
-    init(enabled: Bool, macName: String, status: PhoneSyncComputeStatus) {
+    init(enabled: Bool, macName: String, status: PhoneSyncComputeStatus, busy: Bool = false) {
         self.enabled = enabled
         self.macName = macName
+        self.busy = busy
         macModel = status.macModel
         asrModel = status.asrModel
         asrReady = status.asrReady
@@ -90,7 +94,7 @@ struct PhoneSyncComputeCapabilities: Codable, Equatable, Sendable {
     }
 
     /// Whether a transcription sent now would be taken.
-    var available: Bool { enabled && asrReady }
+    var available: Bool { enabled && asrReady && busy != true }
 
     /// Writes `llmModel` as `null` rather than leaving it out.
     func encode(to encoder: Encoder) throws {
@@ -107,6 +111,7 @@ struct PhoneSyncComputeCapabilities: Codable, Equatable, Sendable {
         try c.encode(llmInstalled, forKey: .llmInstalled)
         try c.encode(llmEnabled, forKey: .llmEnabled)
         try c.encode(supportsAudioFormats, forKey: .supportsAudioFormats)
+        try c.encode(busy ?? false, forKey: .busy)
     }
 }
 
@@ -233,6 +238,9 @@ struct PhoneSyncTranscribeJob: Sendable {
     /// 16 kHz mono.
     var samples: [Float]
     var options = PhoneSyncComputeOptions()
+    /// Asked before each step that takes the recognizer or the LLM. Throws when the job was
+    /// stopped or a dictation has started on this Mac, so the step is never entered.
+    var checkpoint: @Sendable () async throws -> Void = {}
 }
 
 struct PhoneSyncTranscribeOutput: Equatable, Sendable {
@@ -287,8 +295,10 @@ struct PhoneSyncComputeHost {
     var temporaryDirectory: URL = FileManager.default.temporaryDirectory
 }
 
-/// The compute work in flight: one transcription and one polish at a time, each stopped the
-/// moment a dictation starts on this Mac.
+/// The compute work in flight. There is one slot, shared by transcriptions and polishes: an
+/// iPhone's job never runs beside another one, so two of them cannot hold the recognizer and
+/// the LLM against a dictation on this Mac. The job in the slot is stopped the moment such a
+/// dictation starts.
 final class PhoneSyncComputeJobs: @unchecked Sendable {
     enum Kind: Hashable, Sendable {
         case transcribe
@@ -296,56 +306,78 @@ final class PhoneSyncComputeJobs: @unchecked Sendable {
     }
 
     private let lock = NSLock()
-    private var running: [Kind: UUID] = [:]
-    private var cancels: [UUID: () -> Void] = [:]
-    private var cancelled = Set<UUID>()
+    private var running: (id: UUID, kind: Kind)?
+    private var cancel: (() -> Void)?
+    private var stopped = false
 
-    /// Takes the slot for `kind`, or nil when another job of that kind holds it.
+    /// Takes the slot, or nil when a job of either kind holds it.
     func begin(_ kind: Kind) -> UUID? {
         lock.lock()
         defer { lock.unlock() }
-        guard running[kind] == nil else { return nil }
+        guard running == nil else { return nil }
         let id = UUID()
-        running[kind] = id
+        running = (id, kind)
+        cancel = nil
+        stopped = false
         return id
     }
 
     /// How to stop the job. Called at once when the job was already told to stop.
     func attach(_ id: UUID, cancel: @escaping () -> Void) {
         lock.lock()
-        let already = cancelled.contains(id)
-        if !already { cancels[id] = cancel }
+        let holds = running?.id == id
+        let already = holds && stopped
+        if holds, !already { self.cancel = cancel }
         lock.unlock()
         if already { cancel() }
     }
 
     /// Frees the slot. True when the job was stopped for a dictation on this Mac.
     @discardableResult
-    func end(_ kind: Kind, _ id: UUID) -> Bool {
+    func end(_ id: UUID) -> Bool {
         lock.lock()
         defer { lock.unlock() }
-        if running[kind] == id { running[kind] = nil }
-        cancels[id] = nil
-        return cancelled.remove(id) != nil
+        guard running?.id == id else { return false }
+        let wasStopped = stopped
+        running = nil
+        cancel = nil
+        stopped = false
+        return wasStopped
     }
 
-    /// Stops everything in flight and returns how many jobs that was.
+    /// The job was told to stop and has not let go of the slot yet.
+    func isStopped(_ id: UUID) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return running?.id == id && stopped
+    }
+
+    /// Stops the job in flight and returns how many jobs that was. The slot stays taken until
+    /// the job has really let go of the recognizer and the LLM.
     @discardableResult
     func cancelAll() -> Int {
         lock.lock()
-        let ids = Array(running.values)
-        cancelled.formUnion(ids)
-        let stops = ids.compactMap { cancels.removeValue(forKey: $0) }
+        guard running != nil, !stopped else {
+            lock.unlock()
+            return 0
+        }
+        stopped = true
+        let stop = cancel
+        cancel = nil
         lock.unlock()
-        for stop in stops { stop() }
-        return ids.count
+        stop?()
+        return 1
     }
 
-    var isIdle: Bool {
+    /// The kind of job in the slot, nil when it is free.
+    var current: Kind? {
         lock.lock()
         defer { lock.unlock() }
-        return running.isEmpty
+        return running?.kind
     }
+
+    var isIdle: Bool { current == nil }
+    var isBusy: Bool { current != nil }
 }
 
 // MARK: - Audio
@@ -364,6 +396,27 @@ enum PhoneSyncAudioDecoder {
     static let sampleRate = 16_000.0
     static let minSeconds = 0.05
     static let maxSeconds = PhoneSyncProtocol.maxComputeAudioSeconds
+    /// The sample rates a file may claim. Outside these it is not a recording of speech, and a
+    /// rate of 1 Hz would ask for a gigabyte to hold one block of it at 16 kHz.
+    static let sourceSampleRates = 8_000.0...192_000.0
+    /// The most frames one block of a conversion holds, on either side of it: 256 KB a channel.
+    static let maxChunkFrames: AVAudioFrameCount = 65_536
+    /// The most room set aside for samples before any are decoded: a minute. A file's header
+    /// says how long it is, and a header can say anything.
+    static let maxReservedSamples = 60 * 16_000
+
+    /// How many frames to read and to write in one block of a conversion from `sourceRate` to
+    /// 16 kHz. Neither is ever more than `maxChunkFrames`, whatever the rate, so no buffer is
+    /// sized by a number that came out of a file.
+    static func chunkFrames(sourceRate: Double) -> (input: AVAudioFrameCount, output: AVAudioFrameCount) {
+        let slack = 1_024.0
+        let ceiling = Double(maxChunkFrames)
+        guard sourceRate.isFinite, sourceRate > 0 else { return (1, maxChunkFrames) }
+        let ratio = sampleRate / sourceRate
+        let input = min(16_384, max(1, ((ceiling - slack) / ratio).rounded(.down)))
+        let output = min(ceiling, (input * ratio).rounded(.up) + slack)
+        return (AVAudioFrameCount(input), AVAudioFrameCount(output))
+    }
 
     static func decode(
         _ data: Data, format: PhoneSyncAudioFormat, temporaryDirectory: URL = FileManager.default.temporaryDirectory
@@ -430,7 +483,10 @@ enum PhoneSyncAudioDecoder {
     static func resample(_ file: AVAudioFile) throws -> [Float] {
         let source = file.processingFormat
         let channels = Int(source.channelCount)
-        guard source.sampleRate > 0, (1...2).contains(channels) else { throw Failure.invalid }
+        // Before anything is allocated: the rate decides how big every buffer below is.
+        guard sourceSampleRates.contains(source.sampleRate), (1...2).contains(channels), file.length >= 0 else {
+            throw Failure.invalid
+        }
         // The length is known before anything is decoded, so ten hours is refused at once.
         try check(frames: Int(file.length), sampleRate: source.sampleRate)
         // The rate changes here and the channels are averaged below, so a stereo file is the
@@ -441,13 +497,14 @@ enum PhoneSyncAudioDecoder {
         else { throw Failure.invalid }
 
         let ratio = sampleRate / source.sampleRate
-        let inputFrames: AVAudioFrameCount = 16_384
-        let outputFrames = AVAudioFrameCount((Double(inputFrames) * ratio).rounded(.up)) + 1_024
+        let (inputFrames, outputFrames) = chunkFrames(sourceRate: source.sampleRate)
         let limit = Int(maxSeconds * sampleRate) + Int(sampleRate)
         var samples: [Float] = []
-        samples.reserveCapacity(min(limit, Int((Double(file.length) * ratio).rounded(.up)) + 1_024))
+        samples.reserveCapacity(min(maxReservedSamples, Int((Double(file.length) * ratio).rounded(.up)) + 1_024))
         let feed = Feed()
         while true {
+            // A job stopped for a dictation on this Mac stops decoding too.
+            try Task.checkCancellation()
             guard let output = AVAudioPCMBuffer(pcmFormat: target, frameCapacity: outputFrames) else {
                 throw Failure.invalid
             }
@@ -483,7 +540,8 @@ enum PhoneSyncAudioDecoder {
                     samples.append(contentsOf: zip(left, right).map { ($0 + $1) / 2 })
                 }
             }
-            // A file that holds more than its header said is still held to the limit.
+            // A file that holds more than its header said is still held to the limit, a block
+            // at a time: it is never decoded whole and measured afterwards.
             guard samples.count <= limit else { throw Failure.tooLong }
             if status == .endOfStream || (status == .inputRanDry && feed.ended) || (frames == 0 && feed.ended) { break }
         }
@@ -512,6 +570,10 @@ enum PhoneSyncComputePipeline {
     static let polishPieceWords = 300
     /// How long polishing a long text may take in all. What is left when it runs out stays as sent.
     static let longPolishBudget: TimeInterval = 20
+    /// Where an iPhone's request waits in the local LLM's queue: behind everything this Mac
+    /// asks for itself. `low` is the lowest `yap-mlx` knows (its name for `speculative`); a
+    /// label it does not know, `background` among them, would count as `normal`.
+    static let llmPriority = "low"
 
     static func milliseconds(since date: Date) -> Int {
         max(0, Int((Date().timeIntervalSince(date) * 1000).rounded()))
@@ -556,6 +618,7 @@ enum PhoneSyncComputePipeline {
                 specs: profile.specs, classBTriggers: profile.learned.classBTriggers)
         }
         try Task.checkCancellation()
+        try await job.checkpoint()
         let transcript: Transcriber.Transcript
         do {
             transcript = try await transcriber.transcribeDetached(job.samples, plan: plan, names: profile.names)
@@ -566,6 +629,7 @@ enum PhoneSyncComputePipeline {
             rawText: transcript.text, formattedText: "", asrModel: transcriber.model.displayName,
             asrMs: milliseconds(since: asrStarted))
         try Task.checkCancellation()
+        try await job.checkpoint()
 
         let neuralStarted = Date()
         let formatted = format(transcript, profile: profile, itn: config.enableITN, options: job.options.formatting)
@@ -574,6 +638,7 @@ enum PhoneSyncComputePipeline {
         try Task.checkCancellation()
 
         if job.options.wantsPolish, config.localPolish, !text.isEmpty {
+            try await job.checkpoint()
             let polishStarted = Date()
             let polished = await polish(text, style: job.options.style, hints: formatted.hints)
             output.polishApplied = polished != text
@@ -615,12 +680,15 @@ enum PhoneSyncComputePipeline {
         _ text: String, style: DictationStyle, hints: [(heard: String, intended: String)] = [],
         wait: TimeInterval = PhoneSyncProtocol.computePolishWait
     ) async -> String {
-        guard SpeechRewriter.isEngineAvailable, SpeechRewriter.isModelCachedOnDisk else { return text }
+        guard !Task.isCancelled, SpeechRewriter.isEngineAvailable, SpeechRewriter.isModelCachedOnDisk else {
+            return text
+        }
         let started = Date()
-        guard await SpeechRewriter.shared.ensureReady(maxWaitSeconds: wait) else { return text }
+        guard await SpeechRewriter.shared.ensureReady(maxWaitSeconds: wait), !Task.isCancelled else { return text }
         let left = max(1.5, wait - Date().timeIntervalSince(started))
         return await DictationRewriter.polish(
-            text, style: style, hints: hints, timeoutSeconds: left, logsRejectedWords: false)
+            text, style: style, hints: hints, timeoutSeconds: left, priority: llmPriority,
+            logsRejectedWords: false)
     }
 
     /// `POST /v1/compute/polish`: the same guarded pass over text an iPhone already has, a

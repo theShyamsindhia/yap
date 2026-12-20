@@ -46,7 +46,6 @@ enum YapWidgetCatchUpWindowOption: String, AppEnum {
 struct YapCatchUpConfigIntent: WidgetConfigurationIntent {
     static let title: LocalizedStringResource = "Configure Quick Catch-Up"
     static let description = IntentDescription("Choose the recap time window and display options.")
-    static let isDiscoverable: Bool = false
 
     @Parameter(title: "Time Window", default: .auto)
     var window: YapWidgetCatchUpWindowOption

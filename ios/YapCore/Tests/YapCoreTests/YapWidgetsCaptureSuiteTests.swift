@@ -388,9 +388,10 @@ final class YapWidgetsCaptureSuiteTests: XCTestCase {
             XCTAssertNotNil(YapWidgetDictationSourceFilter(rawValue: name), name)
         }
 
-        // Setting up a widget is not something to offer anywhere else.
+        // A widget's settings are an intent as the system expects one. Hidden from the
+        // system, the sheet that edits a widget has nothing to open.
         for (code, name) in [(launchpadIntent, "Launchpad"), (catchUpIntent, "Catch-Up"), (dictationIntent, "Dictations")] {
-            XCTAssertTrue(code.contains("static let isDiscoverable: Bool = false"), name)
+            XCTAssertFalse(code.contains("isDiscoverable"), name)
         }
     }
 

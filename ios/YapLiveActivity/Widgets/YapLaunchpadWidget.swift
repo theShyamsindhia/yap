@@ -39,7 +39,6 @@ enum YapLaunchpadActionOption: String, AppEnum {
 struct YapLaunchpadConfigIntent: WidgetConfigurationIntent {
     static let title: LocalizedStringResource = "Configure Launchpad"
     static let description = IntentDescription("Choose the default capture action and status details.")
-    static let isDiscoverable: Bool = false
 
     @Parameter(title: "Primary Action", default: .dictate)
     var primaryAction: YapLaunchpadActionOption

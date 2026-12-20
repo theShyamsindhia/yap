@@ -601,14 +601,18 @@ final class YapShortcutsAndAmbientControlTests: XCTestCase {
         ))
         XCTAssertTrue(control.contains("YapSharedStore.shared.isControlActive(YapControlKind.ambient)"))
 
+        // The controls are a bundle of their own inside the extension's: with the seven
+        // widgets there are more than one bundle's body takes.
         let bundle = code(try source("YapLiveActivity/YapLiveActivityWidget.swift"))
-        let registered = block(in: bundle, from: "struct YapLiveActivityWidgetBundle: WidgetBundle {")
+        let registered = block(in: bundle, from: "struct YapControlsWidgetBundle: WidgetBundle {")
         for control in ["YapDictateControl()", "YapMeetingControl()", "YapAmbientControl()", "YapCameraControl()"] {
             XCTAssertTrue(registered.contains(control), control)
         }
         // Controls are newer than the app's deployment target.
-        let guarded = block(in: registered, from: "if #available(iOS 18.0, *) {")
-        XCTAssertTrue(guarded.contains("YapAmbientControl()"))
+        XCTAssertTrue(bundle.contains("@available(iOS 18.0, *)\nstruct YapControlsWidgetBundle: WidgetBundle {"))
+        let main = block(in: bundle, from: "struct YapLiveActivityWidgetBundle: WidgetBundle {")
+        let guarded = block(in: main, from: "if #available(iOS 18.0, *) {")
+        XCTAssertTrue(guarded.contains("YapControlsWidgetBundle().body"))
     }
 
     func testTheWidgetExtensionStaysSmall() throws {

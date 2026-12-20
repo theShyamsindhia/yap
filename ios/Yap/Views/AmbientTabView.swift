@@ -10,6 +10,12 @@ struct AmbientTabView: View {
     #if DEBUG
     @State private var isConfirmingSample = false
     #endif
+    /// The photo the Visual Notes widget was tapped on.
+    @State private var openedPhoto: OpenedPhoto?
+
+    private struct OpenedPhoto: Identifiable {
+        let id: UUID
+    }
 
     private var hasTimeline: Bool {
         !model.turns.isEmpty || !model.bookmarks.isEmpty || !visual.moments.isEmpty
@@ -27,35 +33,75 @@ struct AmbientTabView: View {
 
     var body: some View {
         NavigationStack {
-            List {
-                controlsSection
-                catchUpSection
-                timelineSection
+            ScrollViewReader { scroller in
+                timelineList
+                    // `yap://ambient?section=visuals`, and `&id=` for one photo. Asked for
+                    // again when this tab is first drawn: a link that launched Yap got here
+                    // before the tab did.
+                    .onChange(of: model.widgetDestination, initial: true) { _, destination in
+                        guard case .visualNotes(let id) = destination else { return }
+                        model.widgetDestination = nil
+                        open(photo: id, scroller: scroller)
+                    }
             }
-            .listStyle(.insetGrouped)
-            .navigationTitle("Ambient")
-            .navigationBarTitleDisplayMode(.large)
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button {
-                        visual.openCamera(from: .ambientTab)
-                    } label: {
-                        Image(systemName: "camera")
-                    }
-                    .accessibilityLabel("Open Camera")
-                    .accessibilityIdentifier("ambient_camera_button")
-                }
-                if showsMoreMenu {
-                    ToolbarItem(placement: .topBarTrailing) {
-                        moreMenu
-                    }
+            // A link that leads to another tab is not left behind the photo one opened.
+            .onChange(of: model.selectedTab) { _, tab in
+                if tab != .ambient {
+                    openedPhoto = nil
                 }
             }
-            .sheet(isPresented: $model.isShowingCatchUpSheet) {
-                QuickCatchUpSheetView()
+            // The same sheet a photo's row opens.
+            .sheet(item: $openedPhoto) { photo in
+                YapVisualMomentDetailView(momentID: photo.id)
                     .environmentObject(model)
-                    .presentationDetents([.medium, .large])
             }
+        }
+    }
+
+    /// Shows the photo a widget's link named. One that has been deleted since the widget
+    /// was drawn, or none, brings the timeline to its newest photo.
+    private func open(photo id: UUID?, scroller: ScrollViewProxy) {
+        if let moment = visual.moment(id) {
+            openedPhoto = OpenedPhoto(id: moment.id)
+            return
+        }
+        openedPhoto = nil
+        if let newest = visual.moments.first {
+            withAnimation {
+                scroller.scrollTo(newest.id, anchor: .top)
+            }
+        }
+    }
+
+    private var timelineList: some View {
+        List {
+            controlsSection
+            catchUpSection
+            timelineSection
+        }
+        .listStyle(.insetGrouped)
+        .navigationTitle("Ambient")
+        .navigationBarTitleDisplayMode(.large)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button {
+                    visual.openCamera(from: .ambientTab)
+                } label: {
+                    Image(systemName: "camera")
+                }
+                .accessibilityLabel("Open Camera")
+                .accessibilityIdentifier("ambient_camera_button")
+            }
+            if showsMoreMenu {
+                ToolbarItem(placement: .topBarTrailing) {
+                    moreMenu
+                }
+            }
+        }
+        .sheet(isPresented: $model.isShowingCatchUpSheet) {
+            QuickCatchUpSheetView()
+                .environmentObject(model)
+                .presentationDetents([.medium, .large])
         }
     }
 

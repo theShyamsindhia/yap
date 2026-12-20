@@ -48,7 +48,6 @@ enum YapVibesWidgetStyleOption: String, AppEnum {
 struct YapVibesConfigIntent: WidgetConfigurationIntent {
     static let title: LocalizedStringResource = "Configure Vibe"
     static let description = IntentDescription("Choose which vibe view, cover art, and metrics to show.")
-    static let isDiscoverable: Bool = false
 
     @Parameter(title: "View", default: .todayCover)
     var style: YapVibesWidgetStyleOption

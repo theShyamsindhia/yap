@@ -95,6 +95,53 @@ public enum YapWidgetLink {
         return url("ambient", query)
     }
 
+    /// A place in Yap one of these links leads to. The links that start something
+    /// (`quick-dictate`, `camera`, `mark-moment`, `catchup`, `live-session`) are not
+    /// places and are not here.
+    public enum Destination: Equatable, Sendable {
+        /// The Vibes tab: one day's page, the persona, or the trends.
+        case vibes(day: String?, focus: VibesFocus?)
+        /// The dictations on the Dictate tab, or one of them in full.
+        case history(id: UUID?)
+        /// The Ambient tab.
+        case ambient
+        /// The photos in the Ambient timeline, or one of them.
+        case visualNotes(id: UUID?)
+        /// Compute, in Settings.
+        case compute
+    }
+
+    /// Reads a link back: where `yap://vibes`, `yap://history`, `yap://ambient` and
+    /// `yap://compute` lead, with what their queries name. `nil` for any other link.
+    ///
+    /// A query that names nothing Yap can show is dropped and the rest of the link still
+    /// counts: a day that is not a day opens Vibes, an id that is not an id opens the list.
+    /// A photo is named by `id`, and by `visual` as well.
+    public static func destination(for url: URL) -> Destination? {
+        guard url.scheme?.lowercased() == scheme else { return nil }
+        let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+        func value(_ name: String) -> String? {
+            items.first(where: { $0.name == name })?.value
+        }
+        switch url.host?.lowercased() ?? "" {
+        case "vibes":
+            return .vibes(
+                day: value("day").flatMap { isDayKey($0) ? $0 : nil },
+                focus: value("focus").flatMap(VibesFocus.init(rawValue:))
+            )
+        case "history":
+            return .history(id: value("id").flatMap(UUID.init(uuidString:)))
+        case "ambient":
+            let photo = value("visual") ?? value("id")
+            guard value("section") == "visuals" || value("visual") != nil else { return .ambient }
+            return .visualNotes(id: photo.flatMap(UUID.init(uuidString:)))
+        case "compute":
+            return .compute
+        default:
+            return nil
+        }
+    }
+
     /// `yyyy-MM-dd` and nothing else.
     public static func isDayKey(_ text: String) -> Bool {
         let parts = text.split(separator: "-", omittingEmptySubsequences: false)

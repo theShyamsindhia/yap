@@ -861,9 +861,10 @@ final class YapWidgetsVibesRhythmTests: XCTestCase {
             XCTAssertTrue(goal.contains("\"\(title)\","), title)
         }
 
-        // A widget's own settings are not something to offer outside the widget.
+        // A widget's settings are an intent as the system expects one. Hidden from the
+        // system, the sheet that edits a widget has nothing to open.
         for intent in [vibesIntent, rhythmIntent] {
-            XCTAssertTrue(intent.contains("static let isDiscoverable: Bool = false"))
+            XCTAssertFalse(intent.contains("isDiscoverable"))
         }
     }
 

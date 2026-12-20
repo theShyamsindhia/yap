@@ -47,7 +47,6 @@ enum YapDictationSourceFilterOption: String, AppEnum {
 struct YapDictationConfigIntent: WidgetConfigurationIntent {
     static let title: LocalizedStringResource = "Configure Dictations"
     static let description = IntentDescription("Filter dictation sources and choose whether text previews are shown.")
-    static let isDiscoverable: Bool = false
 
     @Parameter(title: "Source Filter", default: .all)
     var sourceFilter: YapDictationSourceFilterOption

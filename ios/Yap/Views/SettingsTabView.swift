@@ -6,6 +6,8 @@ struct SettingsTabView: View {
     @EnvironmentObject private var sync: YapSyncManager
 
     @State private var isShowingSetupGuide = false
+    /// Compute, opened from the Compute & Sync widget.
+    @State private var isShowingCompute = false
 
     var body: some View {
         NavigationStack {
@@ -19,6 +21,16 @@ struct SettingsTabView: View {
             }
             .navigationTitle("Settings")
             .navigationBarTitleDisplayMode(.large)
+            .navigationDestination(isPresented: $isShowingCompute) {
+                ComputeSettingsView()
+            }
+        }
+        // `yap://compute`. Asked for again when this tab is first drawn: a link that
+        // launched Yap got here before the tab did.
+        .onChange(of: model.widgetDestination, initial: true) { _, destination in
+            guard destination == .compute else { return }
+            model.widgetDestination = nil
+            isShowingCompute = true
         }
         .fullScreenCover(isPresented: $isShowingSetupGuide) {
             OnboardingFlowView(isRerun: true)

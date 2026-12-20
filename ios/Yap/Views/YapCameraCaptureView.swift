@@ -75,6 +75,13 @@ enum YapCameraMode: String, CaseIterable, Identifiable {
 
 /// Owns the `AVCaptureSession`. Everything that touches the session happens on one serial
 /// queue; what the views read is published on the main thread.
+///
+/// The session is for photos and nothing else. It never gets a microphone input and is told
+/// to leave the app's audio session alone, so taking a photo cannot interrupt or reconfigure
+/// the `AVAudioEngine` that Ambient Listening or a meeting is recording with.
+///
+/// Whether the session may start at all is `YapCameraLifecycle`'s to say: the viewfinder can
+/// be dismissed while iOS is still asking for camera access.
 final class YapCameraController: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate {
     enum State: Equatable {
         case starting
@@ -92,8 +99,15 @@ final class YapCameraController: NSObject, ObservableObject, AVCapturePhotoCaptu
     /// The camera in use. The preview makes its rotation coordinator from it.
     @Published private(set) var device: AVCaptureDevice?
 
-    let session = AVCaptureSession()
+    /// Set up before anything else touches it: with this off, starting the session does
+    /// not change the audio session's category, mode or route, and does not interrupt it.
+    let session: AVCaptureSession = {
+        let session = AVCaptureSession()
+        session.automaticallyConfiguresApplicationAudioSession = false
+        return session
+    }()
 
+    private let lifecycle = YapCameraLifecycle()
     private let queue = DispatchQueue(label: "com.yap-dictate.ios.camera", qos: .userInitiated)
     private let output = AVCapturePhotoOutput()
     private var input: AVCaptureDeviceInput?
@@ -102,24 +116,34 @@ final class YapCameraController: NSObject, ObservableObject, AVCapturePhotoCaptu
     /// Set by the preview: the angle a photo taken now has to be turned by to be upright.
     var captureRotationAngle: () -> CGFloat? = { nil }
 
+    /// The viewfinder is on screen. Called on the main thread.
     func start() {
+        let ticket = lifecycle.start()
+        state = .starting
         switch AVCaptureDevice.authorizationStatus(for: .video) {
         case .authorized:
-            configureAndRun()
+            configureAndRun(ticket)
         case .notDetermined:
+            // iOS answers whenever the user taps, on a queue of its own. By then the
+            // viewfinder may be gone.
             AVCaptureDevice.requestAccess(for: .video) { [weak self] granted in
-                if granted {
-                    self?.configureAndRun()
-                } else {
-                    self?.publish(.denied)
+                guard let self else { return }
+                switch self.lifecycle.afterPermission(granted: granted, ticket: ticket) {
+                case .run: self.configureAndRun(ticket)
+                case .showDenied: self.publish(.denied, for: ticket)
+                case .ignore: break
                 }
             }
         default:
-            publish(.denied)
+            publish(.denied, for: ticket)
         }
     }
 
+    /// The viewfinder is gone. Called on the main thread. From this line on no start that
+    /// is still under way may turn the camera on, and the shutter does nothing.
     func stop() {
+        lifecycle.stop()
+        state = .starting
         queue.async { [session] in
             if session.isRunning {
                 session.stopRunning()
@@ -127,31 +151,43 @@ final class YapCameraController: NSObject, ObservableObject, AVCapturePhotoCaptu
         }
     }
 
-    private func publish(_ state: State) {
+    /// Publishes what became of the start `ticket` was for, unless it was stopped since.
+    private func publish(_ state: State, for ticket: Int) {
         DispatchQueue.main.async {
+            guard self.lifecycle.isCurrent(ticket) else { return }
             self.state = state
         }
     }
 
-    private func configureAndRun() {
+    private func configureAndRun(_ ticket: Int) {
         queue.async { [weak self] in
-            guard let self else { return }
+            guard let self, self.lifecycle.isCurrent(ticket) else { return }
             if !self.isConfigured {
                 if let problem = self.configure(position: .back) {
-                    self.publish(problem)
+                    self.publish(problem, for: ticket)
                     return
                 }
                 self.isConfigured = true
             }
+            guard self.lifecycle.isCurrent(ticket) else { return }
             if !self.session.isRunning {
                 self.session.startRunning()
             }
-            self.publish(self.session.isRunning ? .running : .failed)
+            // `startRunning()` takes a while. Stopped meanwhile: `stop()` has queued its own
+            // `stopRunning()` behind this block, and this makes sure of it.
+            guard self.lifecycle.isCurrent(ticket) else {
+                if self.session.isRunning {
+                    self.session.stopRunning()
+                }
+                return
+            }
+            self.publish(self.session.isRunning ? .running : .failed, for: ticket)
         }
     }
 
-    /// Points the session at the camera on `position`. On the session queue. Returns what
-    /// went wrong, or `nil` when the session is ready.
+    /// Points the session at the camera on `position`: one video input and the photo
+    /// output, never an audio input. On the session queue. Returns what went wrong, or
+    /// `nil` when the session is ready.
     private func configure(position: AVCaptureDevice.Position) -> State? {
         guard let device = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: position) else {
             return .unavailable
@@ -213,7 +249,12 @@ final class YapCameraController: NSObject, ObservableObject, AVCapturePhotoCaptu
             guard self.configure(position: next) != nil else { return }
             // No such camera, or it would not start: go back to the one that works.
             if let problem = self.configure(position: current) {
-                self.publish(problem)
+                DispatchQueue.main.async {
+                    // Only while the viewfinder is still up.
+                    if self.state == .running {
+                        self.state = problem
+                    }
+                }
             }
         }
     }
@@ -285,7 +326,6 @@ private final class YapCameraPreviewUIView: UIView {
         super.init(frame: frame)
         backgroundColor = .black
         previewLayer.videoGravity = .resizeAspectFill
-        installCaptureInteraction()
     }
 
     @available(*, unavailable)
@@ -293,18 +333,42 @@ private final class YapCameraPreviewUIView: UIView {
         fatalError("init(coder:) is not used")
     }
 
+    /// The interaction is on the view exactly as long as the view is in a window.
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        if window == nil {
+            removeCaptureInteraction()
+        } else {
+            installCaptureInteraction()
+        }
+    }
+
     /// The Camera Control and both volume buttons take the photo: one click, on release,
-    /// exactly as in Camera. iOS delivers these only while this view is on screen and the
-    /// session is running.
+    /// exactly as in Camera.
     private func installCaptureInteraction() {
-        guard #available(iOS 17.2, *) else { return }
+        guard captureInteraction == nil, #available(iOS 17.2, *) else { return }
         let interaction = AVCaptureEventInteraction { [weak self] event in
-            if event.phase == .ended {
-                self?.onShutter?()
-            }
+            // A press that arrives after the viewfinder went away takes nothing.
+            guard let self, self.window != nil, event.phase == .ended else { return }
+            self.onShutter?()
         }
         addInteraction(interaction)
         captureInteraction = interaction
+    }
+
+    private func removeCaptureInteraction() {
+        guard let captureInteraction else { return }
+        removeInteraction(captureInteraction)
+        self.captureInteraction = nil
+    }
+
+    /// The viewfinder is being taken down: the hardware buttons stop being a shutter here
+    /// and now, and the view lets go of the session.
+    func tearDown() {
+        removeCaptureInteraction()
+        onShutter = nil
+        rotation = nil
+        previewLayer.session = nil
     }
 
     func setDevice(_ device: AVCaptureDevice?) {
@@ -347,6 +411,10 @@ private struct YapCameraPreview: UIViewRepresentable {
     func updateUIView(_ view: YapCameraPreviewUIView, context: Context) {
         view.onShutter = onShutter
         view.setDevice(camera.device)
+    }
+
+    static func dismantleUIView(_ view: YapCameraPreviewUIView, coordinator: ()) {
+        view.tearDown()
     }
 }
 

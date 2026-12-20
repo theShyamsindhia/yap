@@ -14,7 +14,8 @@ import Foundation
 //   - A photo taken in Yap and chosen as a day's cover is that day's cover, over the Mac's.
 //
 // With Privacy Lock on, nothing that was said is shown: meeting summaries and highlights are
-// removed, and every Ambient moment heard on this iPhone becomes a "Locked moment" with no
+// removed, a day's cover made from a photo with writing in it or of an Ambient moment is left
+// out, and every Ambient moment heard on this iPhone becomes a "Locked moment" with no
 // moods, sounds or words, exactly as the Mac lists a moment its Ambient Vault has sealed.
 
 public enum YapLocalVibesBuilder {
@@ -40,6 +41,9 @@ public enum YapLocalVibesBuilder {
     ///   - sessions: meetings recorded on this iPhone, for their titles.
     ///   - visualMoments: photos taken in Yap. One chosen as a day's cover becomes that
     ///     day's album art (`applyingDayCovers`).
+    ///   - privateCoverArtworkIDs: the Mac's artwork of days whose cover it made from a
+    ///     photo Privacy Lock hides (`YapSharedStore.privateCoverArtworkIDs`). Left out of
+    ///     Vibes while the lock is on.
     ///   - calendar: the device calendar. Days are counted in the Mac's time zone when a
     ///     Mac snapshot names one, so a local day lines up with the Mac's day.
     public static func snapshot(
@@ -48,6 +52,7 @@ public enum YapLocalVibesBuilder {
         dictations: [YapDictationItem],
         sessions: [YapMeetingSession] = [],
         visualMoments: [YapVisualMoment] = [],
+        privateCoverArtworkIDs: Set<String> = [],
         privacyLockEnabled: Bool,
         now: Date = Date(),
         calendar: Calendar = .current
@@ -74,6 +79,7 @@ public enum YapLocalVibesBuilder {
             to: merge(mac: mac, local: local, now: now, calendar: calendar),
             moments: visualMoments,
             privacyLockEnabled: privacyLockEnabled,
+            privateCoverArtworkIDs: privateCoverArtworkIDs,
             now: now,
             calendar: calendar
         )

@@ -1,5 +1,11 @@
 import AppIntents
 import Foundation
+import YapCore
+
+// Compiled into Yap today, and written so that it can be compiled into the YapLiveActivity
+// widget extension as it is, next to a control that runs it. It may import nothing but
+// AppIntents, Foundation and YapCore: no AVFoundation, no Vision, no CoreML, and nothing
+// that only the app has. The extension has to stay small.
 
 /// "Capture Visual Note with Yap": opens straight into Yap's camera, ready to snap a
 /// whiteboard, a slide or a moment.
@@ -7,6 +13,10 @@ import Foundation
 /// It is a plain `AppIntent` on iOS 17, so it works from Shortcuts, Spotlight and the Action
 /// Button there. From iOS 18 it is also a `CameraCaptureIntent` (below), which is what tells
 /// iOS that Yap is an app that opens into a camera.
+///
+/// It opens the app (`openAppWhenRun`) and asks `YapCameraLaunchRequests` for the camera.
+/// The app answers that; a request made before the app has built its model is kept until it
+/// has. Nothing here knows how the camera is made.
 ///
 /// What that does and does not get Yap, checked against the iOS 27.3 SDK:
 ///
@@ -40,7 +50,7 @@ struct YapCaptureVisualNoteIntent: AppIntent {
 
     @MainActor
     func perform() async throws -> some IntentResult {
-        YapVisualCaptureService.shared.openCamera(from: .intent)
+        YapCameraLaunchRequests.shared.open()
         return .result()
     }
 }

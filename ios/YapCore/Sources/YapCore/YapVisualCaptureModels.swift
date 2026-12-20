@@ -17,7 +17,9 @@ import ImageIO
 //   Mac         `POST /v1/media`, `Authorization: Bearer <token>` (`YapVisualMediaClient`)
 //
 // With Privacy Lock on, nothing that was written in a photo or said about it is shown: not
-// in Catch-Up, and not as a day's cover when the photo has writing in it.
+// in Catch-Up, and not as a day's cover when the photo has writing in it or is an Ambient
+// moment, whether the cover is the photo on this iPhone or the copy the Mac made of it. No
+// photo is sent to the Mac while the lock is on.
 
 // MARK: - Model
 
@@ -71,7 +73,8 @@ public struct YapVisualMoment: Identifiable, Codable, Equatable, Sendable {
     public var kind: YapVisualMomentKind
     /// `<id>.jpg` inside `visual-moments/`. Never a path.
     public var imageFilename: String
-    /// `yyyy-MM-dd` on this iPhone when the photo was taken.
+    /// `yyyy-MM-dd` on this iPhone when the photo was taken. For grouping here; it is not
+    /// sent to the Mac, which counts days in its own time zone.
     public var dateKey: String
     /// The meeting that was being recorded.
     public var meetingId: UUID?
@@ -81,8 +84,16 @@ public struct YapVisualMoment: Identifiable, Codable, Equatable, Sendable {
     public var ocrText: String?
     public var useAsDayCover: Bool
     public var dominantPalette: YapVibesPalette?
+    /// The id this version of the moment goes to the Mac under. `id` never changes; this one
+    /// does, every time something the Mac keeps is changed (`needsUploadAgain`). The Mac
+    /// answers a second upload under an id it already has with what it kept the first time,
+    /// so sending the same version again is harmless, and a changed one needs a new id to
+    /// be taken at all.
+    public var uploadId: UUID
     /// When the paired Mac saved this version of the moment. `nil` while it still has to go.
     public var syncedToMacAt: Date?
+    /// What the Mac said it did with the photo, from the last upload it saved.
+    public var macReceipt: YapMediaReceipt?
 
     public init(
         id: UUID = UUID(),
@@ -95,7 +106,9 @@ public struct YapVisualMoment: Identifiable, Codable, Equatable, Sendable {
         ocrText: String? = nil,
         useAsDayCover: Bool = false,
         dominantPalette: YapVibesPalette? = nil,
+        uploadId: UUID? = nil,
         syncedToMacAt: Date? = nil,
+        macReceipt: YapMediaReceipt? = nil,
         calendar: Calendar = .current
     ) {
         self.id = id
@@ -108,7 +121,9 @@ public struct YapVisualMoment: Identifiable, Codable, Equatable, Sendable {
         self.ocrText = ocrText
         self.useAsDayCover = useAsDayCover
         self.dominantPalette = dominantPalette
+        self.uploadId = uploadId ?? id
         self.syncedToMacAt = syncedToMacAt
+        self.macReceipt = macReceipt
     }
 
     /// A record with a field missing or unreadable keeps the rest.
@@ -125,7 +140,9 @@ public struct YapVisualMoment: Identifiable, Codable, Equatable, Sendable {
         ocrText = c.yapString(.ocrText)
         useAsDayCover = c.yapBool(.useAsDayCover) ?? false
         dominantPalette = try? c.decodeIfPresent(YapVibesPalette.self, forKey: .dominantPalette)
+        uploadId = (try? c.decodeIfPresent(UUID.self, forKey: .uploadId)) ?? id
         syncedToMacAt = try? c.decodeIfPresent(Date.self, forKey: .syncedToMacAt)
+        macReceipt = try? c.decodeIfPresent(YapMediaReceipt.self, forKey: .macReceipt)
     }
 
     public static func imageFilename(for id: UUID) -> String {
@@ -137,6 +154,14 @@ public struct YapVisualMoment: Identifiable, Codable, Equatable, Sendable {
     public static func isValidImageFilename(_ filename: String) -> Bool {
         guard filename.hasSuffix(".jpg"), filename.utf8.count == 40 else { return false }
         return UUID(uuidString: String(filename.dropLast(4))) != nil
+    }
+
+    /// The photos that were in `before` and are in `after` no longer: deleted, cleared, or
+    /// removed to make room. Whatever was decoded from them can go.
+    public static func imageFilenames(removedFrom before: [YapVisualMoment], in after: [YapVisualMoment]) -> [String] {
+        let kept = Set(after.map(\.imageFilename))
+        var seen = Set<String>()
+        return before.map(\.imageFilename).filter { !kept.contains($0) && seen.insert($0).inserted }
     }
 
     public var trimmedCaption: String? {
@@ -152,13 +177,26 @@ public struct YapVisualMoment: Identifiable, Codable, Equatable, Sendable {
         trimmedCaption != nil || trimmedOCRText != nil
     }
 
-    /// The photo itself shows words, so Privacy Lock keeps it off a day's cover.
+    /// The photo itself shows words.
     public var showsWriting: Bool {
         kind.isMeetingMaterial || trimmedOCRText != nil
     }
 
+    /// Privacy Lock keeps this photo off a day's cover: it shows words, or it is an Ambient
+    /// moment. Only a picture taken to be a cover is left.
+    public var isHiddenByPrivacyLock: Bool {
+        showsWriting || kind == .ambientPhoto || macReceipt?.attachedTo == YapMediaReceipt.ambientAttachment
+    }
+
     public var isSyncedToMac: Bool {
         syncedToMacAt != nil
+    }
+
+    /// The Mac has to be sent this moment again, as a version it has not seen: under a new
+    /// `uploadId`, because the Mac keeps what first arrived under an id.
+    public mutating func needsUploadAgain() {
+        uploadId = UUID()
+        syncedToMacAt = nil
     }
 
     private static func nonEmpty(_ text: String?) -> String? {
@@ -166,6 +204,61 @@ public struct YapVisualMoment: Identifiable, Codable, Equatable, Sendable {
             return nil
         }
         return trimmed
+    }
+}
+
+/// What the Mac did with a photo it saved (`POST /v1/media`).
+public struct YapMediaReceipt: Codable, Equatable, Sendable {
+    /// `attachedTo` of a photo the Mac filed with an Ambient moment.
+    public static let ambientAttachment = "ambient"
+
+    /// `meeting`, `ambient` or `dayCover`.
+    public var attachedTo: String?
+    /// The meeting or Ambient session on the Mac the photo was filed with.
+    public var sessionId: String?
+    /// The day's cover on the Mac, as `GET /v1/vibes` names it, once this photo became it.
+    public var artworkId: String?
+    public var artworkEtag: String?
+    /// The Mac made this photo a day's cover.
+    public var dayCoverUpdated: Bool
+
+    public init(
+        attachedTo: String? = nil,
+        sessionId: String? = nil,
+        artworkId: String? = nil,
+        artworkEtag: String? = nil,
+        dayCoverUpdated: Bool = false
+    ) {
+        self.attachedTo = attachedTo
+        self.sessionId = sessionId
+        self.artworkId = artworkId
+        self.artworkEtag = artworkEtag
+        self.dayCoverUpdated = dayCoverUpdated
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        attachedTo = c.yapString(.attachedTo)
+        sessionId = c.yapString(.sessionId)
+        artworkId = c.yapArtworkID(.artworkId)
+        artworkEtag = c.yapString(.artworkEtag)
+        dayCoverUpdated = c.yapBool(.dayCoverUpdated) ?? false
+    }
+
+    /// The artwork of the day this photo is, or was, the Mac's cover of.
+    public var coverArtworkId: String? {
+        dayCoverUpdated ? artworkId : nil
+    }
+
+    /// This receipt, keeping what an earlier one knew about a cover. A later version of a
+    /// moment that is no longer a cover does not take the cover the Mac already made away.
+    public func keepingCover(of earlier: YapMediaReceipt?) -> YapMediaReceipt {
+        guard coverArtworkId == nil, let earlier, earlier.coverArtworkId != nil else { return self }
+        var merged = self
+        merged.artworkId = earlier.artworkId
+        merged.artworkEtag = earlier.artworkEtag
+        merged.dayCoverUpdated = true
+        return merged
     }
 }
 
@@ -450,7 +543,9 @@ public extension YapSharedStore {
     }
 
     /// Changes one record in place. What the Mac has is then out of date, so the moment is
-    /// sent again, unless `keepsSyncState` says the change is not one the Mac needs.
+    /// sent again as a new version (`needsUploadAgain`), unless `keepsSyncState` says the
+    /// change is not one the Mac needs. That holds for a moment the Mac has not saved yet as
+    /// well: an upload of the version before the change may be on its way right now.
     @discardableResult
     func updateVisualMoment(
         id: UUID,
@@ -462,34 +557,48 @@ public extension YapSharedStore {
         change(&moment)
         guard moment != before else { return moment }
         if !keepsSyncState {
-            moment.syncedToMacAt = nil
+            moment.needsUploadAgain()
         }
         updateVisualMoment(moment)
         return moment
     }
 
-    /// The Mac answered `saved`. Left alone when the moment was changed while the upload
-    /// was under way: that newer version still has to go.
-    func markVisualMomentSynced(_ uploaded: YapVisualMoment, at date: Date = Date()) {
+    /// The Mac answered `saved`, with `receipt` saying what it did with the photo. When the
+    /// moment was changed while the upload was under way, the receipt is kept and the moment
+    /// stays pending: that newer version still has to go.
+    func markVisualMomentSynced(
+        _ uploaded: YapVisualMoment,
+        receipt: YapMediaReceipt? = nil,
+        at date: Date = Date()
+    ) {
         var moments = loadVisualMomentRecords()
         guard let index = moments.firstIndex(where: { $0.id == uploaded.id }) else { return }
         var current = moments[index]
         var sent = uploaded
         current.syncedToMacAt = nil
         sent.syncedToMacAt = nil
-        guard current == sent else { return }
-        moments[index].syncedToMacAt = date
+        let isSameVersion = current == sent
+        guard isSameVersion || receipt != nil else { return }
+        if let receipt {
+            // The Mac has a copy whichever version it was: what it did with it is remembered.
+            moments[index].macReceipt = receipt.keepingCover(of: moments[index].macReceipt)
+        }
+        if isSameVersion {
+            moments[index].syncedToMacAt = date
+        }
         saveVisualMomentRecords(moments)
     }
 
     /// Unpaired: whichever Mac is paired next has none of the photos, so all of them are
-    /// pending again.
+    /// pending again, and nothing the last Mac said about them holds any more.
     func resetVisualMomentSync() {
+        saveFormerPrivateCoverArtworkIDs([])
         let moments = loadVisualMomentRecords()
-        guard moments.contains(where: \.isSyncedToMac) else { return }
+        guard moments.contains(where: { $0.isSyncedToMac || $0.macReceipt != nil }) else { return }
         saveVisualMomentRecords(moments.map { moment in
             var moment = moment
             moment.syncedToMacAt = nil
+            moment.macReceipt = nil
             return moment
         })
     }
@@ -500,13 +609,42 @@ public extension YapSharedStore {
         let removed = moments.filter { $0.id == id }
         guard !removed.isEmpty else { return }
         moments.removeAll { $0.id == id }
+        rememberPrivateCovers(of: removed)
         saveVisualMomentRecords(moments)
         removed.forEach(removeVisualMomentImage)
     }
 
     func clearVisualMoments() {
+        rememberPrivateCovers(of: loadVisualMomentRecords())
         saveVisualMomentRecords([])
         try? FileManager.default.removeItem(at: visualMomentsDirectory)
+    }
+
+    // MARK: Covers the Mac Made From Private Photos
+
+    /// The most days remembered after their photo is gone from this iPhone.
+    static let formerPrivateCoverLimit = 64
+
+    /// The Mac's artwork of every day whose cover it made from a photo Privacy Lock hides:
+    /// the photos still on this iPhone, and the ones deleted from it since. The Mac keeps
+    /// its copy either way, and `GET /v1/vibes` goes on naming it as that day's cover, so
+    /// Vibes leaves that artwork out while the lock is on (`applyingDayCovers`).
+    func privateCoverArtworkIDs() -> Set<String> {
+        let kept = loadVisualMomentRecords().compactMap(Self.privateCoverArtworkID)
+        return Set(kept).union(loadFormerPrivateCoverArtworkIDs())
+    }
+
+    private static func privateCoverArtworkID(of moment: YapVisualMoment) -> String? {
+        moment.isHiddenByPrivacyLock ? moment.macReceipt?.coverArtworkId : nil
+    }
+
+    /// The photos are going; what the Mac made of them stays on the Mac.
+    private func rememberPrivateCovers(of removed: [YapVisualMoment]) {
+        let ids = removed.compactMap(Self.privateCoverArtworkID)
+        guard !ids.isEmpty else { return }
+        var known = loadFormerPrivateCoverArtworkIDs().filter { !ids.contains($0) }
+        known.append(contentsOf: ids)
+        saveFormerPrivateCoverArtworkIDs(Array(known.suffix(Self.formerPrivateCoverLimit)))
     }
 
     /// How much room the photos take.
@@ -549,6 +687,7 @@ public extension YapSharedStore {
             }
         }
         if !removed.isEmpty {
+            rememberPrivateCovers(of: removed)
             saveVisualMomentRecords(moments.filter { survivors.contains($0.id) })
         }
         let named = Set(moments.filter { survivors.contains($0.id) }.map(\.imageFilename))
@@ -600,7 +739,7 @@ public extension YapSharedStore {
             var demoted = moment
             demoted.useAsDayCover = false
             // The Mac has to hear that this photo is no longer the cover.
-            demoted.syncedToMacAt = nil
+            demoted.needsUploadAgain()
             return demoted
         }
     }
@@ -616,20 +755,50 @@ public extension YapLocalVibesBuilder {
     /// gets its cover. Days are counted in `calendar`, which is the Mac's time zone when
     /// there is a Mac, so a cover lands on the same day the Mac files it under.
     ///
-    /// With Privacy Lock on, a photo with writing in it is not shown: the day keeps its
-    /// colors and loses the picture and the caption.
+    /// With Privacy Lock on, a photo with writing in it, or of an Ambient moment, is not
+    /// shown (`isHiddenByPrivacyLock`): the day keeps its colors and loses the picture and
+    /// the caption. That goes for the Mac's cover of the day as well. Once such a photo was
+    /// sent, the Mac's cover of that day is a copy of it, and `GET /v1/vibes` names it like
+    /// any other artwork; it would be drawn the moment the photo here is held back.
+    ///
+    /// - Parameter privateCoverArtworkIDs: the Mac's artwork of days whose cover it made
+    ///   from a photo the lock hides (`YapSharedStore.privateCoverArtworkIDs`). It names the
+    ///   days whose photo is no longer on this iPhone; the ones in `moments` are found here.
     static func applyingDayCovers(
         to snapshot: YapVibesSnapshot,
         moments: [YapVisualMoment],
         privacyLockEnabled: Bool,
+        privateCoverArtworkIDs: Set<String> = [],
         now: Date = Date(),
         calendar: Calendar = .current
     ) -> YapVibesSnapshot {
         var copy = snapshot
-        // Only this function names a local cover.
+        var lockedArtwork = Set<String>()
+        var lockedDays = Set<String>()
+        if privacyLockEnabled {
+            lockedArtwork = privateCoverArtworkIDs
+            for moment in moments where moment.isHiddenByPrivacyLock {
+                if let artwork = moment.macReceipt?.coverArtworkId {
+                    lockedArtwork.insert(artwork)
+                }
+                // A cover the Mac has not answered about yet is treated as sent.
+                if moment.useAsDayCover {
+                    lockedDays.insert(YapVibesDates.dayKey(for: moment.capturedAt, calendar: calendar))
+                    lockedDays.insert(moment.dateKey)
+                }
+            }
+        }
         copy.days = copy.days.map { day in
             var day = day
+            // Only this function names a local cover.
             day.localCoverFilename = nil
+            if lockedDays.contains(day.date) || day.artworkId.map(lockedArtwork.contains) == true {
+                day.artworkId = nil
+                day.artworkEtag = nil
+                day.artworkSource = nil
+                // The Mac's line for a cover made from a photo is what was said about it.
+                day.caption = nil
+            }
             return day
         }
 
@@ -649,7 +818,7 @@ public extension YapLocalVibesBuilder {
         guard !covers.isEmpty else { return copy }
 
         for (key, moment) in covers {
-            let hidden = privacyLockEnabled && moment.showsWriting
+            let hidden = privacyLockEnabled && moment.isHiddenByPrivacyLock
             var day: YapVibesDay
             if let index = copy.days.firstIndex(where: { $0.date == key }) {
                 day = copy.days.remove(at: index)
@@ -904,16 +1073,43 @@ public enum YapVisualImageProcessor {
 
 // MARK: - Mac Sync (`POST /v1/media`)
 
+/// A time as `POST /v1/media` carries it: ISO 8601 in UTC with milliseconds,
+/// `2027-01-15T07:55:00.000Z`. The Mac reads `capturedAt` as such a string
+/// (`PhoneSyncMediaRequest`), with or without the fraction, and refuses a number.
+public enum YapMediaTimestamp {
+    // `ISO8601DateFormatter` is safe to share between threads, and costly to make.
+    private static let formatter: ISO8601DateFormatter = {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return formatter
+    }()
+
+    public static func string(from date: Date) -> String {
+        formatter.string(from: date)
+    }
+
+    public static func date(from text: String) -> Date? {
+        YapVibesDates.date(fromISO: text)
+    }
+}
+
 /// Body of `POST /v1/media`: one photo and what Yap knows about it, for the paired Mac to
-/// keep with the day's Vibes. Timestamps are seconds since 1970, as everywhere in Yap Sync.
+/// keep with the day's Vibes.
+///
+/// There is no day in it. The Mac files a photo under the day `capturedAt` falls on in its
+/// own time zone, which is the one Vibes counts days in; a day named by this iPhone could
+/// be the day before or after.
 public struct YapMediaUploadRequest: Codable, Equatable, Sendable {
-    /// Uppercase UUID of the moment. Sending it again replaces what the Mac has.
+    /// Uppercase UUID of this version of the moment (`YapVisualMoment.uploadId`). The same
+    /// version always goes under the same id, so sending it twice saves it once. A changed
+    /// moment goes under a new one: the Mac keeps what first arrived under an id.
     public var id: String
-    public var capturedAt: Double
+    /// Uppercase UUID of the moment itself, the same for every version of it.
+    public var momentId: String?
+    /// ISO 8601 (`YapMediaTimestamp`).
+    public var capturedAt: String
     /// `whiteboard`, `slide`, `ambientPhoto` or `dayCover`.
     public var kind: String
-    /// `yyyy-MM-dd` on the iPhone when the photo was taken.
-    public var dateKey: String
     /// Uppercase UUID of the meeting that was being recorded.
     public var meetingId: String?
     public var caption: String?
@@ -923,15 +1119,16 @@ public struct YapMediaUploadRequest: Codable, Equatable, Sendable {
     public var imageBase64: String
 
     public static let jpegMimeType = "image/jpeg"
-    /// The Mac reads at most this much of a request (`PhoneSyncProtocol.maxBodyBytes`).
+    /// No request is larger than this. A stored photo is at most 1 MB, so its Base64 and
+    /// its text fit with room to spare.
     public static let maxBodyBytes = 2 * 1024 * 1024
     public static let maxCaptionCharacters = 500
 
     public init(
         id: String,
-        capturedAt: Double,
+        momentId: String? = nil,
+        capturedAt: String,
         kind: String,
-        dateKey: String,
         meetingId: String? = nil,
         caption: String? = nil,
         ocrText: String? = nil,
@@ -940,9 +1137,9 @@ public struct YapMediaUploadRequest: Codable, Equatable, Sendable {
         imageBase64: String
     ) {
         self.id = id
+        self.momentId = momentId
         self.capturedAt = capturedAt
         self.kind = kind
-        self.dateKey = dateKey
         self.meetingId = meetingId
         self.caption = caption
         self.ocrText = ocrText
@@ -953,10 +1150,10 @@ public struct YapMediaUploadRequest: Codable, Equatable, Sendable {
 
     public init(moment: YapVisualMoment, jpegData: Data) {
         self.init(
-            id: YapSyncID.string(from: moment.id),
-            capturedAt: moment.capturedAt.timeIntervalSince1970,
+            id: YapSyncID.string(from: moment.uploadId),
+            momentId: YapSyncID.string(from: moment.id),
+            capturedAt: YapMediaTimestamp.string(from: moment.capturedAt),
             kind: moment.kind.rawValue,
-            dateKey: moment.dateKey,
             meetingId: moment.meetingId.map(YapSyncID.string(from:)),
             caption: moment.trimmedCaption.map { String($0.prefix(Self.maxCaptionCharacters)) },
             ocrText: moment.trimmedOCRText.map { String($0.prefix(YapVisualOCRText.maxCharacters)) },
@@ -966,25 +1163,79 @@ public struct YapMediaUploadRequest: Codable, Equatable, Sendable {
     }
 }
 
-/// Body the Mac answers `POST /v1/media` with.
+/// Body the Mac answers `POST /v1/media` with. Whatever does not apply is left out.
 public struct YapMediaUploadResponse: Codable, Equatable, Sendable {
+    /// The id the photo was sent under, as the Mac read it.
+    public var id: String?
     public var saved: Bool
     /// The Mac's vault is locked: it cannot file a photo right now, and will take it later.
     public var vaultLocked: Bool
     /// Why nothing was saved, for example `vaultLocked`.
     public var reason: String?
+    /// `meeting`, `ambient` or `dayCover`: what the photo was kept with.
+    public var attachedTo: String?
+    public var sessionId: String?
+    /// The day's cover as `GET /v1/vibes` lists it, when this photo is it.
+    public var artworkId: String?
+    public var artworkEtag: String?
+    public var dayCoverUpdated: Bool
 
-    public init(saved: Bool, vaultLocked: Bool = false, reason: String? = nil) {
+    public init(
+        saved: Bool,
+        vaultLocked: Bool = false,
+        reason: String? = nil,
+        id: String? = nil,
+        attachedTo: String? = nil,
+        sessionId: String? = nil,
+        artworkId: String? = nil,
+        artworkEtag: String? = nil,
+        dayCoverUpdated: Bool = false
+    ) {
+        self.id = id
         self.saved = saved
         self.vaultLocked = vaultLocked
         self.reason = reason
+        self.attachedTo = attachedTo
+        self.sessionId = sessionId
+        self.artworkId = artworkId
+        self.artworkEtag = artworkEtag
+        self.dayCoverUpdated = dayCoverUpdated
     }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = c.yapString(.id)
         saved = c.yapBool(.saved) ?? false
         reason = c.yapString(.reason)
         vaultLocked = (c.yapBool(.vaultLocked) ?? false) || reason?.lowercased() == "vaultlocked"
+        attachedTo = c.yapString(.attachedTo)
+        sessionId = c.yapString(.sessionId)
+        artworkId = c.yapArtworkID(.artworkId)
+        artworkEtag = c.yapString(.artworkEtag).flatMap { YapArtwork.isValidEtag($0) ? $0 : nil }
+        dayCoverUpdated = c.yapBool(.dayCoverUpdated) ?? false
+    }
+
+    /// Whether this answers the upload sent under `sentID`. An answer that names another
+    /// photo says nothing about this one. One that names none is taken as it is.
+    public func answers(_ sentID: String) -> Bool {
+        guard let id else { return true }
+        if let echoed = UUID(uuidString: id), let sent = UUID(uuidString: sentID) {
+            return echoed == sent
+        }
+        return id == sentID
+    }
+
+    /// What the Mac did with the photo. `nil` when it did not save it.
+    public var receipt: YapMediaReceipt? {
+        guard saved else { return nil }
+        return YapMediaReceipt(
+            attachedTo: attachedTo,
+            sessionId: sessionId,
+            artworkId: artworkId,
+            artworkEtag: artworkEtag,
+            // A cover that cannot be named cannot be found again in Vibes.
+            dayCoverUpdated: dayCoverUpdated && artworkId != nil
+        )
     }
 }
 
@@ -994,8 +1245,13 @@ public enum YapMediaUploadOutcome: Equatable, Sendable {
     case saved
     /// The Mac's vault is locked. Nothing is wrong; the photo goes again later.
     case vaultLocked
-    /// The Mac answered and did not take it.
+    /// The Mac read the photo and will not take it, however often it is sent: 400, 413,
+    /// 415, 422, or `saved: false` with a reason.
     case rejected(reason: String?)
+    /// It did not go through this time and may the next: 408, 425, 429, any 5xx, an answer
+    /// that could not be read, a connection that broke. Tried again a few times, further
+    /// apart each time (`YapVisualUploadPlanner`).
+    case transientFailure(reason: String?)
     /// 401 / 403: this iPhone is no longer paired. The next sync deals with that.
     case unauthorized
     /// 404 / 405: a Mac from before photos were synced.
@@ -1010,7 +1266,7 @@ public enum YapMediaUploadOutcome: Equatable, Sendable {
     /// Worth sending the same photo again later.
     public var shouldRetry: Bool {
         switch self {
-        case .vaultLocked, .unsupported, .unreachable: return true
+        case .vaultLocked, .transientFailure, .unsupported, .unreachable: return true
         case .saved, .rejected, .unauthorized: return false
         }
     }
@@ -1021,10 +1277,42 @@ public enum YapMediaUploadOutcome: Equatable, Sendable {
         case .saved: return "saved"
         case .vaultLocked: return "vault_locked"
         case .rejected: return "rejected"
+        case .transientFailure: return "transient_failure"
         case .unauthorized: return "unauthorized"
         case .unsupported: return "unsupported"
         case .unreachable: return "unreachable"
         }
+    }
+
+    /// Why a photo was refused or failed, as a short code for the log: `http_503`,
+    /// `tooLarge`. A reason that is not one word of letters, digits and underscores is
+    /// logged as `other`: a sentence from the Mac is never copied into the log.
+    public var diagnosticReason: String? {
+        let reason: String?
+        switch self {
+        case .rejected(let why), .transientFailure(let why): reason = why
+        case .saved, .vaultLocked, .unauthorized, .unsupported, .unreachable: reason = nil
+        }
+        guard let reason, !reason.isEmpty else { return nil }
+        let isCode = reason.utf8.count <= 32 && reason.utf8.allSatisfy { byte in
+            (byte >= 0x30 && byte <= 0x39) || (byte >= 0x41 && byte <= 0x5A) || (byte >= 0x61 && byte <= 0x7A)
+                || byte == 0x5F
+        }
+        return isCode ? reason : "other"
+    }
+}
+
+/// One upload: how it ended, what the Mac said about a photo it saved, and where it was.
+public struct YapMediaUploadResult: Equatable, Sendable {
+    public var outcome: YapMediaUploadOutcome
+    public var receipt: YapMediaReceipt?
+    /// The address that answered. `nil` when none did.
+    public var reached: YapSyncEndpoint?
+
+    public init(_ outcome: YapMediaUploadOutcome, receipt: YapMediaReceipt? = nil, reached: YapSyncEndpoint? = nil) {
+        self.outcome = outcome
+        self.receipt = receipt
+        self.reached = reached
     }
 }
 
@@ -1045,6 +1333,7 @@ public enum YapMediaUploadLog {
             "cover": moment.useAsDayCover,
             "saved": outcome.didSave,
             "outcome": outcome.diagnosticName,
+            "reason": outcome.diagnosticReason,
             "ms": milliseconds,
         ]
     }
@@ -1068,34 +1357,56 @@ public struct YapVisualMediaClient: Sendable {
     #endif
 
     public static func httpRequest(token: String, upload: YapMediaUploadRequest) throws -> YapHTTPRequest {
-        YapHTTPRequest(
+        // Keys in a fixed order, so the same version of a moment is the same bytes every
+        // time it is sent. Base64 is full of slashes; escaping each one only adds bytes.
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        return YapHTTPRequest(
             method: "POST",
             path: "/v1/media",
             headers: ["Authorization": "Bearer \(token)"],
-            body: try JSONEncoder().encode(upload)
+            body: try encoder.encode(upload)
         )
     }
 
-    /// What the Mac's answer means. Its body is read whatever the status, so a locked vault
-    /// is recognized whether it comes as a `200` or as a `423`.
-    public static func outcome(for response: YapHTTPResponse) -> YapMediaUploadOutcome {
+    /// The statuses that say the photo itself will never be taken. Every other failure is
+    /// worth another try.
+    static let permanentRefusals: Set<Int> = [400, 413, 415, 422]
+
+    /// What the Mac's answer means, and what it says it did with the photo.
+    ///
+    /// The body is read whatever the status, so a locked vault is recognized whether it
+    /// comes as a `200` or as a `423`. With `sentID`, an answer that names a different photo
+    /// is not taken as this one's.
+    public static func result(for response: YapHTTPResponse, sentID: String? = nil) -> YapMediaUploadResult {
         let decoded = try? JSONDecoder().decode(YapMediaUploadResponse.self, from: response.body)
         if decoded?.vaultLocked == true {
-            return .vaultLocked
+            return YapMediaUploadResult(.vaultLocked)
         }
         switch response.status {
         case 200..<300:
-            guard let decoded else { return .rejected(reason: "badResponse") }
-            return decoded.saved ? .saved : .rejected(reason: decoded.reason)
+            guard let decoded else { return YapMediaUploadResult(.transientFailure(reason: "badResponse")) }
+            if let sentID, !decoded.answers(sentID) {
+                return YapMediaUploadResult(.transientFailure(reason: "idMismatch"))
+            }
+            guard decoded.saved else { return YapMediaUploadResult(.rejected(reason: decoded.reason)) }
+            return YapMediaUploadResult(.saved, receipt: decoded.receipt)
         case 401, 403:
-            return .unauthorized
+            return YapMediaUploadResult(.unauthorized)
         case 404, 405:
-            return .unsupported
+            return YapMediaUploadResult(.unsupported)
         case 423:
-            return .vaultLocked
+            return YapMediaUploadResult(.vaultLocked)
+        case let status where permanentRefusals.contains(status):
+            return YapMediaUploadResult(.rejected(reason: decoded?.reason ?? "http_\(status)"))
         default:
-            return .rejected(reason: decoded?.reason ?? "http_\(response.status)")
+            // 408, 425, 429 and every 5xx among them: the Mac was busy, or something broke.
+            return YapMediaUploadResult(.transientFailure(reason: decoded?.reason ?? "http_\(response.status)"))
         }
+    }
+
+    public static func outcome(for response: YapHTTPResponse, sentID: String? = nil) -> YapMediaUploadOutcome {
+        result(for: response, sentID: sentID).outcome
     }
 
     /// One `POST /v1/media` to one address. Throws only when that address could not be
@@ -1104,36 +1415,44 @@ public struct YapVisualMediaClient: Sendable {
         _ upload: YapMediaUploadRequest,
         to endpoint: YapSyncEndpoint,
         token: String
-    ) async throws -> YapMediaUploadOutcome {
+    ) async throws -> YapMediaUploadResult {
         let request = try Self.httpRequest(token: token, upload: upload)
         guard request.body.count <= YapMediaUploadRequest.maxBodyBytes else {
-            return .rejected(reason: "tooLarge")
+            return YapMediaUploadResult(.rejected(reason: "tooLarge"))
         }
         let response = try await transport.send(request, to: endpoint, timeout: timeout)
-        return Self.outcome(for: response)
+        var result = Self.result(for: response, sentID: upload.id)
+        result.reached = endpoint
+        return result
     }
 
     /// Tries each address in turn; only an address that cannot be reached moves on to the
-    /// next. Returns which one answered.
+    /// next. Says which one answered.
     public func upload(
         _ upload: YapMediaUploadRequest,
         candidates: [YapSyncEndpoint],
         token: String
-    ) async -> (outcome: YapMediaUploadOutcome, reached: YapSyncEndpoint?) {
+    ) async -> YapMediaUploadResult {
         for candidate in candidates {
             do {
-                return (try await self.upload(upload, to: candidate, token: token), candidate)
+                var result = try await self.upload(upload, to: candidate, token: token)
+                result.reached = candidate
+                return result
             } catch let error as YapPeerSyncError {
                 switch error {
                 case .unreachable, .timedOut, .invalidEndpoint:
                     continue
                 default:
-                    return (.rejected(reason: error.diagnosticCode), candidate)
+                    // It answered with something that was not an answer. Nothing says the
+                    // photo is at fault.
+                    return YapMediaUploadResult(.transientFailure(reason: error.diagnosticCode), reached: candidate)
                 }
+            } catch is CancellationError {
+                return YapMediaUploadResult(.transientFailure(reason: "cancelled"))
             } catch {
-                return (.rejected(reason: nil), candidate)
+                return YapMediaUploadResult(.transientFailure(reason: nil), reached: candidate)
             }
         }
-        return (.unreachable, nil)
+        return YapMediaUploadResult(.unreachable)
     }
 }

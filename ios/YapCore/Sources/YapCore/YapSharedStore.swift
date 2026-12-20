@@ -114,6 +114,7 @@ public final class YapSharedStore: @unchecked Sendable {
         case keyboardDeliveryAck = "yap.shared.keyboardDeliveryAck.v1"
         case dictationActivity = "yap.shared.dictationActivity.v1"
         case visualMoments = "yap.shared.visualMoments.v1"
+        case formerPrivateCovers = "yap.shared.formerPrivateCovers.v1"
     }
 
     public let appGroupID: String
@@ -668,6 +669,17 @@ public final class YapSharedStore: @unchecked Sendable {
         visualMomentCache = nil
         lock.unlock()
         notifier?.post(.storeUpdated)
+    }
+
+    /// The Mac's artwork of days whose cover it made from a private photo that has since
+    /// been deleted from this iPhone (`privateCoverArtworkIDs`).
+    func loadFormerPrivateCoverArtworkIDs() -> [String] {
+        (load([String].self, for: .formerPrivateCovers) ?? []).filter(YapArtwork.isValidID)
+    }
+
+    func saveFormerPrivateCoverArtworkIDs(_ ids: [String]) {
+        guard ids != loadFormerPrivateCoverArtworkIDs() else { return }
+        save(ids, for: .formerPrivateCovers, mirrorToDefaults: false)
     }
 
     // MARK: - Low-Level Persistence

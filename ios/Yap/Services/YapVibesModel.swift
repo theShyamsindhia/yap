@@ -59,6 +59,8 @@ final class YapVibesModel: ObservableObject {
             dictations: dictations,
             sessions: sessions,
             visualMoments: photos,
+            // The Mac's own copy of a private cover stays out of Vibes while the lock is on.
+            privateCoverArtworkIDs: privacyLockEnabled ? (app?.store ?? .shared).privateCoverArtworkIDs() : [],
             privacyLockEnabled: privacyLockEnabled
         )
         // The time it was built changes every time for Vibes without a Mac; that alone is

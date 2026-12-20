@@ -80,10 +80,14 @@ public enum YapDictationStyle: String, Sendable, Equatable {
 public struct YapLearnedHint: Equatable, Hashable, Sendable {
     public var heard: String
     public var intended: String
+    /// Words the fix was seen near, for a correction that only holds in context ("cloud" →
+    /// "Claude" near "ask" or "code"). Empty for one that holds anywhere.
+    public var context: [String]
 
-    public init(heard: String, intended: String) {
+    public init(heard: String, intended: String, context: [String] = []) {
         self.heard = heard
         self.intended = intended
+        self.context = context
     }
 }
 
@@ -219,7 +223,12 @@ public enum YapDictationRewriter {
         }
         var system = systemPrompt
         for hint in usableHints.prefix(3) {
-            system += " This speaker often says “\(hint.heard)” when they mean “\(hint.intended)”; use \(hint.intended) only if it fits the sentence."
+            // A contextual correction names the words it was seen near, so an everyday word
+            // is only swapped where the sentence is about the same thing.
+            let near = hint.context.isEmpty
+                ? ""
+                : ", usually near words like " + hint.context.prefix(4).map { "“\($0)”" }.joined(separator: ", ")
+            system += " This speaker often says “\(hint.heard)” when they mean “\(hint.intended)”\(near); use \(hint.intended) only if it fits the sentence."
         }
         return Request(
             system: system,

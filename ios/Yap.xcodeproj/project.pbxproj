@@ -25,6 +25,11 @@
 		CDAFC9337E02AF0297A0681C /* YapActionButtonIntents.swift in Sources */ = {isa = PBXBuildFile; fileRef = 81F58E839CE7395556316901 /* YapActionButtonIntents.swift */; };
 		39320D643F2245FCB0038D19 /* MacSyncView.swift in Sources */ = {isa = PBXBuildFile; fileRef = E98764292EF8FC8A67DA0E2F /* MacSyncView.swift */; };
 		520E40771FB77581251E745D /* QuickDictateView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4BE63BDD0E4DE9F92C284419 /* QuickDictateView.swift */; };
+		B5B0A2000000000000000001 /* YapArtworkCache.swift in Sources */ = {isa = PBXBuildFile; fileRef = B5B0A1000000000000000001 /* YapArtworkCache.swift */; };
+		B5B0A2000000000000000002 /* YapVibesModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = B5B0A1000000000000000002 /* YapVibesModel.swift */; };
+		B5B0A2000000000000000003 /* VibesComponents.swift in Sources */ = {isa = PBXBuildFile; fileRef = B5B0A1000000000000000003 /* VibesComponents.swift */; };
+		B5B0A2000000000000000004 /* VibesTabView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B5B0A1000000000000000004 /* VibesTabView.swift */; };
+		B5B0A2000000000000000005 /* VibeDetailViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = B5B0A1000000000000000005 /* VibeDetailViews.swift */; };
 		2D175B5D8004023127A743D1 /* SettingsDetailViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = E816F3EAF7CA352670648E12 /* SettingsDetailViews.swift */; };
 		5AD4040C5220E224071F3F90 /* YapSyncAndBridgeTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = F9395CDAE8DECB6E46195B65 /* YapSyncAndBridgeTests.swift */; };
 		7112A00CFEAA01EA7140DA25 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 8BB92A1617049B1429ED52F4 /* Assets.xcassets */; };
@@ -54,6 +59,7 @@
 		3FFF3A368105A0B7CA1109E9 /* YapSoundEventDetector.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1950408DB9E24F78C1E036B2 /* YapSoundEventDetector.swift */; };
 		93960D0CDDEBB2483851989D /* YapLocalNotifier.swift in Sources */ = {isa = PBXBuildFile; fileRef = 39F7FA0D4261992C70CDCD4B /* YapLocalNotifier.swift */; };
 		F49BD2E8BC16DA35356E5B15 /* YapNeuralPipeline.swift in Sources */ = {isa = PBXBuildFile; fileRef = 386A9CF702B5EED5CC4A106A /* YapNeuralPipeline.swift */; };
+		B5B0A2000000000000000006 /* YapBuild5BTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B5B0A1000000000000000006 /* YapBuild5BTests.swift */; };
 		91B5656988923EC6F4008DD5 /* YapBuild5Tests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B5B0926FE17112D0D29AFE6C /* YapBuild5Tests.swift */; };
 		B9E84A58D372CD44C4DF76DA /* YapMacFormatterTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B5AE9E50F33A92ED31089DB7 /* YapMacFormatterTests.swift */; };
 		9F3C782B0CACCAEF51F01350 /* YapDictationRewriterMacTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 616BF518A96EBFE49264397B /* YapDictationRewriterMacTests.swift */; };
@@ -115,6 +121,11 @@
 		81F58E839CE7395556316901 /* YapActionButtonIntents.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapActionButtonIntents.swift"; path = "Yap/Intents/YapActionButtonIntents.swift"; sourceTree = "<group>"; };
 		E98764292EF8FC8A67DA0E2F /* MacSyncView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "MacSyncView.swift"; path = "Yap/Views/MacSyncView.swift"; sourceTree = "<group>"; };
 		4BE63BDD0E4DE9F92C284419 /* QuickDictateView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "QuickDictateView.swift"; path = "Yap/Views/QuickDictateView.swift"; sourceTree = "<group>"; };
+		B5B0A1000000000000000001 /* YapArtworkCache.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapArtworkCache.swift"; path = "Yap/Services/YapArtworkCache.swift"; sourceTree = "<group>"; };
+		B5B0A1000000000000000002 /* YapVibesModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapVibesModel.swift"; path = "Yap/Services/YapVibesModel.swift"; sourceTree = "<group>"; };
+		B5B0A1000000000000000003 /* VibesComponents.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "VibesComponents.swift"; path = "Yap/Views/VibesComponents.swift"; sourceTree = "<group>"; };
+		B5B0A1000000000000000004 /* VibesTabView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "VibesTabView.swift"; path = "Yap/Views/VibesTabView.swift"; sourceTree = "<group>"; };
+		B5B0A1000000000000000005 /* VibeDetailViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "VibeDetailViews.swift"; path = "Yap/Views/VibeDetailViews.swift"; sourceTree = "<group>"; };
 		E816F3EAF7CA352670648E12 /* SettingsDetailViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "SettingsDetailViews.swift"; path = "Yap/Views/SettingsDetailViews.swift"; sourceTree = "<group>"; };
 		F9395CDAE8DECB6E46195B65 /* YapSyncAndBridgeTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapSyncAndBridgeTests.swift"; path = "YapCore/Tests/YapCoreTests/YapSyncAndBridgeTests.swift"; sourceTree = "<group>"; };
 		8BB92A1617049B1429ED52F4 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; name = "Assets.xcassets"; path = "Yap/Assets.xcassets"; sourceTree = "<group>"; };
@@ -146,6 +157,7 @@
 		1950408DB9E24F78C1E036B2 /* YapSoundEventDetector.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapSoundEventDetector.swift"; path = "Yap/Services/YapSoundEventDetector.swift"; sourceTree = "<group>"; };
 		39F7FA0D4261992C70CDCD4B /* YapLocalNotifier.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapLocalNotifier.swift"; path = "Yap/Services/YapLocalNotifier.swift"; sourceTree = "<group>"; };
 		386A9CF702B5EED5CC4A106A /* YapNeuralPipeline.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapNeuralPipeline.swift"; path = "Yap/Services/YapNeuralPipeline.swift"; sourceTree = "<group>"; };
+		B5B0A1000000000000000006 /* YapBuild5BTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapBuild5BTests.swift"; path = "YapCore/Tests/YapCoreTests/YapBuild5BTests.swift"; sourceTree = "<group>"; };
 		B5B0926FE17112D0D29AFE6C /* YapBuild5Tests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapBuild5Tests.swift"; path = "YapCore/Tests/YapCoreTests/YapBuild5Tests.swift"; sourceTree = "<group>"; };
 		B5AE9E50F33A92ED31089DB7 /* YapMacFormatterTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapMacFormatterTests.swift"; path = "YapCore/Tests/YapCoreTests/YapMacFormatterTests.swift"; sourceTree = "<group>"; };
 		616BF518A96EBFE49264397B /* YapDictationRewriterMacTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapDictationRewriterMacTests.swift"; path = "YapCore/Tests/YapCoreTests/YapDictationRewriterMacTests.swift"; sourceTree = "<group>"; };
@@ -216,6 +228,11 @@
 				E98764292EF8FC8A67DA0E2F /* MacSyncView.swift */,
 				4BE63BDD0E4DE9F92C284419 /* QuickDictateView.swift */,
 				E816F3EAF7CA352670648E12 /* SettingsDetailViews.swift */,
+				B5B0A1000000000000000001 /* YapArtworkCache.swift */,
+				B5B0A1000000000000000002 /* YapVibesModel.swift */,
+				B5B0A1000000000000000003 /* VibesComponents.swift */,
+				B5B0A1000000000000000004 /* VibesTabView.swift */,
+				B5B0A1000000000000000005 /* VibeDetailViews.swift */,
 				5754EFC0A003438F832B1251 /* YapLiveActivityManager.swift */,
 				B8D2F1A36C4E5F7A9B0C1D2E /* YapAmbientCapture.swift */,
 				DB2B529F08EFBCC83035DEF0 /* YapBackgroundTaskManager.swift */,
@@ -275,6 +292,7 @@
 				B8D4FA205E3C7169D2F804BA /* YapTailscaleAutoFillTests.swift */,
 				D5C9F3B2804E617AB2C3D4E5 /* YapBuild4Tests.swift */,
 				B5B0926FE17112D0D29AFE6C /* YapBuild5Tests.swift */,
+				B5B0A1000000000000000006 /* YapBuild5BTests.swift */,
 				B5AE9E50F33A92ED31089DB7 /* YapMacFormatterTests.swift */,
 				616BF518A96EBFE49264397B /* YapDictationRewriterMacTests.swift */,
 			);
@@ -502,6 +520,11 @@
 				39320D643F2245FCB0038D19 /* MacSyncView.swift in Sources */,
 				520E40771FB77581251E745D /* QuickDictateView.swift in Sources */,
 				2D175B5D8004023127A743D1 /* SettingsDetailViews.swift in Sources */,
+				B5B0A2000000000000000001 /* YapArtworkCache.swift in Sources */,
+				B5B0A2000000000000000002 /* YapVibesModel.swift in Sources */,
+				B5B0A2000000000000000003 /* VibesComponents.swift in Sources */,
+				B5B0A2000000000000000004 /* VibesTabView.swift in Sources */,
+				B5B0A2000000000000000005 /* VibeDetailViews.swift in Sources */,
 				0976391099E115FB26859414 /* YapLiveActivityManager.swift in Sources */,
 				A7C1E0F25B3D4E6F8A9B0C1D /* YapAmbientCapture.swift in Sources */,
 				893A9E9EFEBFAA2C397F1D4F /* YapBackgroundTaskManager.swift in Sources */,
@@ -540,6 +563,7 @@
 				A7C3E91F4D2B6058C1E7F3A9 /* YapTailscaleAutoFillTests.swift in Sources */,
 				C4B8E2A17F3D5069A1B2C3D4 /* YapBuild4Tests.swift in Sources */,
 				91B5656988923EC6F4008DD5 /* YapBuild5Tests.swift in Sources */,
+				B5B0A2000000000000000006 /* YapBuild5BTests.swift in Sources */,
 				B9E84A58D372CD44C4DF76DA /* YapMacFormatterTests.swift in Sources */,
 				9F3C782B0CACCAEF51F01350 /* YapDictationRewriterMacTests.swift in Sources */,
 			);

@@ -11,6 +11,7 @@ struct SettingsTabView: View {
                 connectionsSection
                 dictationSection
                 personalSection
+                ambientSection
                 privacySection
                 aboutSection
             }
@@ -90,10 +91,49 @@ struct SettingsTabView: View {
                 get: { model.settings.formatting.autoCapitalize },
                 set: { model.settings.formatting.autoCapitalize = $0; model.saveSettings() }
             ))
+            Toggle("Neural Formatting & Repair", isOn: Binding(
+                get: { model.settings.neuralFormattingEnabled },
+                set: { model.settings.neuralFormattingEnabled = $0; model.saveSettings() }
+            ))
+            .accessibilityIdentifier("settings_neural_formatting")
+            Toggle("AI Dictation Polish", isOn: Binding(
+                get: { model.settings.smartRewriteEnabled },
+                set: { model.settings.smartRewriteEnabled = $0; model.saveSettings() }
+            ))
+            .accessibilityIdentifier("settings_ai_polish")
         } header: {
             Text("Dictation")
         } footer: {
-            Text("Restarts are phrases like “at 3, wait no, 4”. Yap keeps the correction.")
+            Text("Restarts are phrases like “at 3, wait no, 4”. Yap keeps the correction. Neural Formatting and AI Dictation Polish run on this iPhone, and a polish that changes what you said is thrown away.")
+        }
+    }
+
+    // MARK: - Ambient Alerts
+
+    private var ambientSection: some View {
+        Section {
+            NavigationLink {
+                AmbientAlertsView()
+            } label: {
+                LabeledContent {
+                    Text(ambientAlertsSummary)
+                } label: {
+                    YapRowLabel("Ambient Alerts", systemImage: "bell.badge")
+                }
+            }
+            .accessibilityIdentifier("settings_ambient_alerts")
+        } footer: {
+            Text("A notification when your name or a sound like the doorbell is heard while Yap is listening.")
+        }
+    }
+
+    private var ambientAlertsSummary: String {
+        let alerts = model.settings.ambientAlerts
+        switch (alerts.mentionAlertsEnabled, alerts.soundAlertsEnabled) {
+        case (true, true): return "On"
+        case (true, false): return "Mentions"
+        case (false, true): return "Sounds"
+        case (false, false): return "Off"
         }
     }
 
@@ -122,8 +162,19 @@ struct SettingsTabView: View {
                 }
             }
             .accessibilityIdentifier("settings_snippets")
+
+            NavigationLink {
+                LearnedCorrectionsView()
+            } label: {
+                LabeledContent {
+                    Text("\(model.learnedCorrections.count)")
+                } label: {
+                    YapRowLabel("Learned Corrections", systemImage: "wand.and.stars")
+                }
+            }
+            .accessibilityIdentifier("settings_learned_corrections")
         } footer: {
-            Text("Vocabulary and snippets sync with your Mac.")
+            Text("Vocabulary, snippets and learned corrections sync with your Mac.")
         }
     }
 

@@ -76,6 +76,8 @@ struct SpeechModelsView: View {
                 }
             }
 
+            neuralPipelineSection
+
             if storage.activity == .trimming {
                 Section {
                     HStack(spacing: 10) {
@@ -100,6 +102,68 @@ struct SpeechModelsView: View {
         .navigationBarTitleDisplayMode(.inline)
         .task {
             await storage.refresh()
+        }
+    }
+
+    // MARK: - On-Device Neural Pipeline
+
+    /// Every engine that works on a dictation or a turn after speech recognition, and
+    /// whether it is in this build and switched on. These ship inside Yap: nothing to
+    /// download, nothing to remove.
+    private var neuralPipelineSection: some View {
+        Section {
+            ForEach(YapNeuralPipeline.engineStatuses(settings: model.settings)) { engine in
+                neuralRow(engine)
+            }
+        } header: {
+            Text("On-Device Neural Pipeline")
+        } footer: {
+            Text("These run after speech recognition, on this iPhone. Switch Neural Formatting and AI Dictation Polish on or off in Settings → Dictation.")
+        }
+    }
+
+    private func neuralRow(_ engine: YapNeuralEngineStatus) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Text(engine.title)
+                    .font(.body.weight(.medium))
+                    .foregroundStyle(YapTheme.textPrimary)
+                if let modelName = engine.modelName {
+                    Text(modelName)
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Color(uiColor: .tertiarySystemFill), in: Capsule())
+                }
+            }
+            Text(engine.summary)
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            HStack(spacing: 5) {
+                Circle()
+                    .fill(neuralDotColor(engine.state))
+                    .frame(width: 6, height: 6)
+                    .accessibilityHidden(true)
+                Text(engine.detail)
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .monospacedDigit()
+            }
+        }
+        .padding(.vertical, 2)
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("neural_engine_\(engine.id)")
+    }
+
+    /// Gray dots: filled when the engine is running, faint when it is off or missing.
+    private func neuralDotColor(_ state: YapNeuralEngineStatus.State) -> Color {
+        switch state {
+        case .active: return Color(uiColor: .label)
+        case .off: return Color(uiColor: .systemGray3)
+        case .unavailable: return Color(uiColor: .systemGray4)
         }
     }
 

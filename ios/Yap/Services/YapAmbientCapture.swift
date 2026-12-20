@@ -242,6 +242,7 @@ enum YapUtteranceRecognizer {
 
         let request = SFSpeechAudioBufferRecognitionRequest()
         request.shouldReportPartialResults = false
+        request.addsPunctuation = true
         // Audio is never sent to Apple: if this iPhone cannot recognize it, it is skipped.
         request.requiresOnDeviceRecognition = true
         request.append(buffer)

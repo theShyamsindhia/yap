@@ -5,8 +5,9 @@ import XCTest
 ///
 /// The widgets are compiled into the widget extension, where no test target reaches, so
 /// they are tested from both sides. What they are handed is decided in YapCore and tested
-/// here as it is: a cover Privacy Lock hides never reaches Today's Vibe while the day's
-/// title, moods and chill score do; Voice Rhythm counts nothing with the lock on; a
+/// here as it is: with Privacy Lock on no cover of any kind reaches Today's Vibe, nor a
+/// caption or a title somebody wrote, while the day's date, moods and chill score do; a
+/// locked snapshot has no file for the widget to read; Voice Rhythm counts nothing with the lock on; a
 /// streak, the seven and thirty day totals and the word goal hold at their edges; and
 /// both are drawn again at midnight. What the two files say, import and call is read from
 /// their source: the words exported with a build may not name a product or feature of the
@@ -78,6 +79,22 @@ final class YapWidgetsVibesRhythmTests: XCTestCase {
         URL(fileURLWithPath: "/widget-artwork/\(id).jpg")
     }
 
+    private func local(_ filename: String) -> URL {
+        URL(fileURLWithPath: "/visual-moments/\(filename)")
+    }
+
+    /// A photo taken in Yap at ten to eight, `daysAgo` days before `now`, and chosen as
+    /// that day's cover.
+    private func photo(_ kind: YapVisualMomentKind, daysAgo: Int, text: String? = nil) -> YapVisualMoment {
+        YapVisualMoment(
+            capturedAt: now.addingTimeInterval(TimeInterval(-daysAgo * 86_400) - 600),
+            kind: kind,
+            ocrText: text,
+            useAsDayCover: true,
+            calendar: utc
+        )
+    }
+
     /// Four days from a paired computer, each with a caption that says what was talked
     /// about, and a persona with one too.
     private func computerVibes() -> YapVibesSnapshot {
@@ -144,9 +161,9 @@ final class YapWidgetsVibesRhythmTests: XCTestCase {
             XCTAssertTrue(locked.isPrivacyLocked, style.rawValue)
             XCTAssertFalse(locked.isEmpty, style.rawValue)
             XCTAssertFalse(locked.showsLockedPlaceholder, style.rawValue)
+            XCTAssertTrue(locked.showsRedactedCovers, style.rawValue)
+            XCTAssertFalse(open.showsRedactedCovers, style.rawValue)
             // How the day felt is the same with the lock on.
-            XCTAssertEqual(locked.featuredTitle, open.featuredTitle, style.rawValue)
-            XCTAssertFalse(locked.featuredTitle.isEmpty, style.rawValue)
             XCTAssertEqual(locked.dayLabel, open.dayLabel, style.rawValue)
             XCTAssertEqual(locked.dayKey, open.dayKey, style.rawValue)
             XCTAssertEqual(locked.chillScore, open.chillScore, style.rawValue)
@@ -158,18 +175,38 @@ final class YapWidgetsVibesRhythmTests: XCTestCase {
             XCTAssertEqual(locked.topSounds, open.topSounds, style.rawValue)
             XCTAssertEqual(locked.dailyChillPoints, open.dailyChillPoints, style.rawValue)
             XCTAssertEqual(locked.palette, open.palette, style.rawValue)
-            XCTAssertEqual(locked.recentDays.map(\.title), ["Launch Day", "Quiet Thursday", "Midweek"], style.rawValue)
+            XCTAssertEqual(locked.recentDays.map(\.label), open.recentDays.map(\.label), style.rawValue)
             XCTAssertEqual(locked.recentDays.map(\.chillScore), [84, 71, 66], style.rawValue)
             XCTAssertEqual(locked.recentDays.map(\.mood), [.neutral, .neutral, .neutral], style.rawValue)
 
+            // A day goes by its date, worked out on this device, and not by what a paired
+            // computer called it.
+            XCTAssertEqual(open.recentDays.map(\.title), ["Launch Day", "Quiet Thursday", "Midweek"], style.rawValue)
+            XCTAssertEqual(
+                locked.recentDays.map(\.title), ["Friday, Jan 15", "Thursday, Jan 14", "Wednesday, Jan 13"],
+                style.rawValue
+            )
+            switch style {
+            case .todayCover, .recentGallery:
+                XCTAssertEqual(open.featuredTitle, "Launch Day", style.rawValue)
+                XCTAssertEqual(locked.featuredTitle, "Friday, Jan 15", style.rawValue)
+                XCTAssertEqual(locked.featuredSubtitle, "Steady Strategist", style.rawValue)
+            case .persona:
+                // The persona's name is written by a model: locked, it is its archetype.
+                XCTAssertEqual(open.featuredTitle, "The Night Editor", style.rawValue)
+                XCTAssertEqual(locked.featuredTitle, "Steady Strategist", style.rawValue)
+                XCTAssertNil(locked.featuredSubtitle, style.rawValue)
+            case .weeklyMoods:
+                XCTAssertEqual(locked.featuredTitle, open.featuredTitle, style.rawValue)
+                XCTAssertEqual(locked.featuredTitle, "Steady Strategist", style.rawValue)
+                XCTAssertNil(locked.featuredSubtitle, style.rawValue)
+            }
+
             // What was said about it is gone, from every field.
             let written = contents(of: locked)
-            XCTAssertFalse(written.contains("roadmap"), style.rawValue)
-            XCTAssertFalse(written.contains("after dark"), style.rawValue)
-            XCTAssertFalse(written.contains("argued"), style.rawValue)
-            if let subtitle = locked.featuredSubtitle {
-                // Only ever the name of an archetype, which is worked out from moods.
-                XCTAssertEqual(subtitle, "Steady Strategist", style.rawValue)
+            for said in ["roadmap", "after dark", "argued", "Launch Day", "Quiet Thursday", "Midweek", "Night Editor",
+                         "Grounded"] {
+                XCTAssertFalse(written.contains(said), "\(style.rawValue): \(said)")
             }
         }
 
@@ -180,51 +217,244 @@ final class YapWidgetsVibesRhythmTests: XCTestCase {
         XCTAssertEqual(open.featuredSubtitle, "You argued about the secret roadmap.")
     }
 
-    func testEveryCoverTheLockHidesIsStrippedFromTodaysVibeInEveryView() {
-        let hidden: Set<String> = [dayArtwork, personaArtwork]
+    func testEveryCoverIsStrippedFromTodaysVibeInEveryViewWithTheLockOn() {
+        // Which covers are private makes no difference: none of them is handed over.
+        let hiddenSets: [Set<String>] = [[], [dayArtwork, personaArtwork], [dayArtwork, olderArtwork, personaArtwork]]
         for style in YapWidgetVibesStyle.allCases {
-            var asked: [String] = []
-            let locked = YapWidgetSnapshotBuilder.vibes(
-                mac: computerVibes(), turns: [], dictations: [],
-                privateCoverArtworkIDs: hidden,
-                style: style, privacyLockEnabled: true, now: now, calendar: utc,
-                mirroredArtworkURL: { asked.append($0); return self.mirrored($0) }
-            )
-            // Neither the day's cover nor the persona's: both were made from a private photo.
-            XCTAssertNil(locked.artworkFileURL, style.rawValue)
-            XCTAssertNil(locked.recentDays.first?.artworkFileURL, style.rawValue)
-            // Not so much as asked for: a file that is never named is never read.
-            XCTAssertTrue(hidden.isDisjoint(with: asked), "\(style.rawValue): \(asked)")
-            XCTAssertFalse(contents(of: locked).contains(dayArtwork), style.rawValue)
-            XCTAssertFalse(contents(of: locked).contains(personaArtwork), style.rawValue)
-            // A cover with nothing private in it is still a cover.
-            XCTAssertEqual(
-                locked.recentDays.map(\.artworkFileURL), [nil, mirrored(olderArtwork), nil], style.rawValue
-            )
-            // The day without its cover keeps its title, its score and its colors.
-            XCTAssertFalse(locked.isEmpty, style.rawValue)
-            XCTAssertFalse(locked.featuredTitle.isEmpty, style.rawValue)
-            XCTAssertNotNil(locked.chillScore, style.rawValue)
-            XCTAssertFalse(locked.moodShares.isEmpty, style.rawValue)
-            XCTAssertEqual(locked.recentDays.first?.title, "Launch Day", style.rawValue)
+            for hidden in hiddenSets {
+                let name = "\(style.rawValue) \(hidden.sorted())"
+                var asked: [String] = []
+                let locked = YapWidgetSnapshotBuilder.vibes(
+                    mac: computerVibes(), turns: [], dictations: [],
+                    privateCoverArtworkIDs: hidden,
+                    style: style, privacyLockEnabled: true, now: now, calendar: utc,
+                    localCoverURL: { asked.append($0); return self.local($0) },
+                    mirroredArtworkURL: { asked.append($0); return self.mirrored($0) }
+                )
+                // Not the day's cover, not the persona's, and not a tile's: a cover made
+                // from a private photo and one painted from nothing private alike.
+                XCTAssertNil(locked.artworkFileURL, name)
+                XCTAssertEqual(locked.recentDays.count, 3, name)
+                XCTAssertEqual(locked.recentDays.map(\.artworkFileURL), [nil, nil, nil], name)
+                XCTAssertNil(locked.drawableArtworkFileURL, name)
+                // Not so much as asked for: a file that is never named is never read.
+                XCTAssertEqual(asked, [], name)
+                let written = contents(of: locked)
+                for artwork in [dayArtwork, olderArtwork, personaArtwork, "widget-artwork", ".jpg"] {
+                    XCTAssertFalse(written.contains(artwork), "\(name): \(artwork)")
+                }
+                // The day without its cover keeps its date, its score and its colors.
+                XCTAssertFalse(locked.isEmpty, name)
+                XCTAssertFalse(locked.showsLockedPlaceholder, name)
+                XCTAssertTrue(locked.showsRedactedCovers, name)
+                XCTAssertFalse(locked.featuredTitle.isEmpty, name)
+                XCTAssertNotNil(locked.chillScore, name)
+                XCTAssertFalse(locked.moodShares.isEmpty, name)
+                XCTAssertEqual(locked.recentDays.first?.title, "Friday, Jan 15", name)
+            }
         }
 
-        // The persona's own cover, when that is the one made from a private photo.
-        let persona = YapWidgetSnapshotBuilder.vibes(
-            mac: computerVibes(), turns: [], dictations: [], privateCoverArtworkIDs: [personaArtwork],
-            style: .persona, privacyLockEnabled: true, now: now, calendar: utc,
-            mirroredArtworkURL: { self.mirrored($0) }
+        // The covers are there to be had: with the lock off each of them is handed over.
+        let open = YapWidgetSnapshotBuilder.vibes(
+            mac: computerVibes(), turns: [], dictations: [], style: .recentGallery, privacyLockEnabled: false,
+            now: now, calendar: utc, mirroredArtworkURL: { self.mirrored($0) }
         )
-        XCTAssertNil(persona.artworkFileURL)
-        XCTAssertEqual(persona.featuredTitle, "The Night Editor")
-        XCTAssertEqual(persona.chillScore, 80)
-        // With nothing private about it, the persona's cover shows with the lock on too.
-        let plain = YapWidgetSnapshotBuilder.vibes(
+        XCTAssertEqual(open.artworkFileURL, mirrored(dayArtwork))
+        XCTAssertEqual(open.recentDays.map(\.artworkFileURL), [mirrored(dayArtwork), mirrored(olderArtwork), nil])
+        let persona = YapWidgetSnapshotBuilder.vibes(
+            mac: computerVibes(), turns: [], dictations: [], style: .persona, privacyLockEnabled: false,
+            now: now, calendar: utc, mirroredArtworkURL: { self.mirrored($0) }
+        )
+        XCTAssertEqual(persona.artworkFileURL, mirrored(personaArtwork))
+
+        // The persona's own cover, with nothing private about it, goes with the lock too.
+        let lockedPersona = YapWidgetSnapshotBuilder.vibes(
             mac: computerVibes(), turns: [], dictations: [],
             style: .persona, privacyLockEnabled: true, now: now, calendar: utc,
             mirroredArtworkURL: { self.mirrored($0) }
         )
-        XCTAssertEqual(plain.artworkFileURL, mirrored(personaArtwork))
+        XCTAssertNil(lockedPersona.artworkFileURL)
+        XCTAssertEqual(lockedPersona.chillScore, 80)
+    }
+
+    func testAPhotoTakenInYapIsNeverTheCoverWithTheLockOn() {
+        // Three days, three photos chosen as their covers: a whiteboard, which has writing
+        // on it, and two pictures taken to be covers, which have nothing to hide.
+        let board = photo(.whiteboard, daysAgo: 0, text: "Launch plan\nShip Friday")
+        let sunset = photo(.dayCover, daysAgo: 1)
+        let garden = photo(.dayCover, daysAgo: 2)
+        let photos = [board, sunset, garden]
+
+        for style in YapWidgetVibesStyle.allCases {
+            var asked: [String] = []
+            let locked = YapWidgetSnapshotBuilder.vibes(
+                mac: computerVibes(), turns: [], dictations: [], visualMoments: photos,
+                style: style, privacyLockEnabled: true, now: now, calendar: utc,
+                localCoverURL: { asked.append($0); return self.local($0) },
+                mirroredArtworkURL: { asked.append($0); return self.mirrored($0) }
+            )
+            XCTAssertNil(locked.artworkFileURL, style.rawValue)
+            XCTAssertEqual(locked.recentDays.map(\.artworkFileURL), [nil, nil, nil], style.rawValue)
+            XCTAssertEqual(asked, [], style.rawValue)
+            let written = contents(of: locked)
+            for moment in photos {
+                XCTAssertFalse(written.contains(moment.imageFilename), style.rawValue)
+            }
+            XCTAssertFalse(written.contains("visual-moments"), style.rawValue)
+            XCTAssertFalse(written.contains("Launch plan"), style.rawValue)
+        }
+
+        // With the lock off the photos are the covers of their days, over the computer's.
+        var asked: [String] = []
+        let open = YapWidgetSnapshotBuilder.vibes(
+            mac: computerVibes(), turns: [], dictations: [], visualMoments: photos,
+            style: .recentGallery, privacyLockEnabled: false, now: now, calendar: utc,
+            localCoverURL: { asked.append($0); return self.local($0) },
+            mirroredArtworkURL: { self.mirrored($0) }
+        )
+        XCTAssertEqual(open.artworkFileURL, local(board.imageFilename))
+        XCTAssertEqual(
+            open.recentDays.map(\.artworkFileURL),
+            [local(board.imageFilename), local(sunset.imageFilename), local(garden.imageFilename)]
+        )
+        XCTAssertEqual(Set(asked), Set(photos.map(\.imageFilename)))
+    }
+
+    func testALockedSnapshotHasNoCoverForTheWidgetToReadWhateverItHolds() {
+        // Not one the builder makes: a snapshot with the lock on and a cover everywhere.
+        let palette = YapLocalVibesBuilder.palette(for: .neutral, seed: "yap")
+        func tile(_ date: String, _ artwork: String) -> YapVibesWidgetDayTile {
+            YapVibesWidgetDayTile(
+                date: date, label: date, title: date, mood: .neutral, chillScore: 80,
+                artworkFileURL: mirrored(artwork), palette: palette
+            )
+        }
+        func snapshot(locked: Bool) -> YapVibesWidgetSnapshot {
+            YapVibesWidgetSnapshot(
+                isPrivacyLocked: locked, isEmpty: false, featuredTitle: "Friday, Jan 15", dayLabel: "Today",
+                artworkFileURL: local("cover.jpg"), palette: palette,
+                recentDays: [tile("2027-01-15", dayArtwork), tile("2027-01-14", olderArtwork)]
+            )
+        }
+
+        let locked = snapshot(locked: true)
+        XCTAssertNil(locked.drawableArtworkFileURL)
+        XCTAssertEqual(locked.recentDays.map { locked.drawableArtworkFileURL(for: $0) }, [nil, nil])
+        XCTAssertTrue(locked.showsRedactedCovers)
+        XCTAssertFalse(locked.showsLockedPlaceholder)
+
+        let open = snapshot(locked: false)
+        XCTAssertEqual(open.drawableArtworkFileURL, local("cover.jpg"))
+        XCTAssertEqual(
+            open.recentDays.map { open.drawableArtworkFileURL(for: $0) }, [mirrored(dayArtwork), mirrored(olderArtwork)]
+        )
+        XCTAssertFalse(open.showsRedactedCovers)
+
+        // With nothing in it the lock is the whole widget, and there is no cover to redact.
+        let nothing = YapVibesWidgetSnapshot(isPrivacyLocked: true, palette: palette)
+        XCTAssertTrue(nothing.showsLockedPlaceholder)
+        XCTAssertFalse(nothing.showsRedactedCovers)
+        XCTAssertNil(nothing.drawableArtworkFileURL)
+        XCTAssertEqual(YapWidgetPrivacy.lockIsOn, "Privacy Lock is on")
+    }
+
+    func testNothingWrittenAboutADayIsInTodaysVibeWithTheLockOn() {
+        // Every line a paired computer or a model writes says "SECRET" here, and so does
+        // everything a meeting holds: its title, summary, highlights and caption.
+        var vibes = computerVibes()
+        vibes.days = vibes.days.map { day in
+            var day = day
+            day.title = "SECRET title \(day.date)"
+            day.caption = "SECRET caption"
+            day.archetype = YapVibesArchetype(title: "Steady Strategist", summary: "SECRET day archetype summary")
+            return day
+        }
+        vibes.persona = YapVibesPersona(
+            title: "SECRET persona", summary: "SECRET persona summary", caption: "SECRET persona caption",
+            artworkId: personaArtwork
+        )
+        vibes.trends.last7Days.archetype = YapVibesArchetype(
+            title: "Steady Strategist", summary: "SECRET week archetype summary"
+        )
+        vibes.meetings = [
+            YapVibesMeeting(
+                id: "meeting-1", title: "SECRET meeting with Priya", createdAt: YapVibesDates.iso(now),
+                date: "2027-01-15", speakerCount: 3, summary: "SECRET summary",
+                highlights: ["SECRET quote from Priya"], caption: "SECRET meeting caption", artworkId: olderArtwork
+            ),
+        ]
+
+        for style in YapWidgetVibesStyle.allCases {
+            let open = YapWidgetSnapshotBuilder.vibes(
+                mac: vibes, turns: [], dictations: [], style: style, privacyLockEnabled: false, now: now, calendar: utc
+            )
+            let locked = YapWidgetSnapshotBuilder.vibes(
+                mac: vibes, turns: [], dictations: [], style: style, privacyLockEnabled: true, now: now, calendar: utc
+            )
+            // With the lock off the widget does show what was written.
+            XCTAssertTrue(contents(of: open).contains("SECRET"), style.rawValue)
+            let written = contents(of: locked)
+            XCTAssertFalse(written.contains("SECRET"), "\(style.rawValue): \(written)")
+            XCTAssertFalse(written.contains("Priya"), style.rawValue)
+            XCTAssertFalse(locked.isEmpty, style.rawValue)
+            // What is left to read is a date, the name of an archetype, or nothing.
+            XCTAssertTrue(
+                ["Friday, Jan 15", "Steady Strategist"].contains(locked.featuredTitle),
+                "\(style.rawValue): \(locked.featuredTitle)"
+            )
+            XCTAssertTrue(
+                [nil, "Steady Strategist"].contains(locked.featuredSubtitle),
+                "\(style.rawValue): \(locked.featuredSubtitle ?? "")"
+            )
+        }
+
+        // A persona with no archetype to go by is "Voice Persona", not its own name.
+        vibes.trends.last7Days.archetype = nil
+        let unnamed = YapWidgetSnapshotBuilder.vibes(
+            mac: vibes, turns: [], dictations: [], style: .persona, privacyLockEnabled: true, now: now, calendar: utc
+        )
+        XCTAssertEqual(unnamed.featuredTitle, "Voice Persona")
+        XCTAssertNil(unnamed.featuredSubtitle)
+        XCTAssertFalse(contents(of: unnamed).contains("SECRET"))
+    }
+
+    func testADayIsDrawnInTheColorsOfItsMoodWithTheLockOn() {
+        // A paired computer's palette is the colors of a cover.
+        let ofCover = YapVibesPalette(
+            dominant: YapVibesRGBColor(r: 0.9, g: 0.1, b: 0.1),
+            secondary: YapVibesRGBColor(r: 0.1, g: 0.9, b: 0.1),
+            accent: YapVibesRGBColor(r: 0.1, g: 0.1, b: 0.9)
+        )
+        var vibes = computerVibes()
+        vibes.days = vibes.days.map { day in
+            var day = day
+            day.palette = ofCover
+            return day
+        }
+        vibes.persona?.palette = ofCover
+
+        for style in [YapWidgetVibesStyle.todayCover, .recentGallery, .persona] {
+            let open = YapWidgetSnapshotBuilder.vibes(
+                mac: vibes, turns: [], dictations: [], style: style, privacyLockEnabled: false, now: now, calendar: utc
+            )
+            XCTAssertEqual(open.palette, ofCover, style.rawValue)
+            XCTAssertEqual(open.recentDays.map(\.palette), [ofCover, ofCover, ofCover], style.rawValue)
+
+            let locked = YapWidgetSnapshotBuilder.vibes(
+                mac: vibes, turns: [], dictations: [], style: style, privacyLockEnabled: true, now: now, calendar: utc
+            )
+            XCTAssertEqual(
+                locked.palette,
+                YapLocalVibesBuilder.palette(for: .neutral, seed: style == .persona ? "persona" : "2027-01-15"),
+                style.rawValue
+            )
+            XCTAssertEqual(
+                locked.recentDays.map(\.palette),
+                ["2027-01-15", "2027-01-14", "2027-01-13"].map { YapLocalVibesBuilder.palette(for: .neutral, seed: $0) },
+                style.rawValue
+            )
+            XCTAssertFalse(contents(of: locked).contains(ofCover.dominant.hex), style.rawValue)
+        }
     }
 
     func testADayAPrivatePhotoWasSentForLosesItsCoverInTheGalleryToo() {
@@ -240,12 +470,12 @@ final class YapWidgetsVibesRhythmTests: XCTestCase {
         XCTAssertNil(tiles[1].artworkFileURL)
         // The tile is still there, with everything about the day that is not its cover.
         XCTAssertEqual(tiles[1].label, "Yesterday")
-        XCTAssertEqual(tiles[1].title, "Quiet Thursday")
+        XCTAssertEqual(tiles[1].title, "Thursday, Jan 14")
         XCTAssertEqual(tiles[1].chillScore, 71)
         XCTAssertEqual(tiles[1].mood, .neutral)
         XCTAssertEqual(tiles[1].palette, YapLocalVibesBuilder.palette(for: .neutral, seed: "2027-01-14"))
 
-        // With the lock off the same day has its cover.
+        // With the lock off the same day has its cover, and what the computer called it.
         let open = YapWidgetSnapshotBuilder.vibes(
             mac: computerVibes(), turns: [], dictations: [],
             privateCoverDays: [YapPrivateCoverDay(dateKey: "2027-01-14", earliest: yesterday, latest: yesterday)],
@@ -253,6 +483,7 @@ final class YapWidgetsVibesRhythmTests: XCTestCase {
             mirroredArtworkURL: { self.mirrored($0) }
         )
         XCTAssertEqual(open.recentDays[1].artworkFileURL, mirrored(olderArtwork))
+        XCTAssertEqual(open.recentDays[1].title, "Quiet Thursday")
     }
 
     func testTodaysVibeIsTheLockItselfOnlyWhenNothingIsLeftToShow() {
@@ -1046,6 +1277,118 @@ final class YapWidgetsVibesRhythmTests: XCTestCase {
         }
     }
 
+    func testNoCoverIsReadByTodaysVibeWithTheLockOn() throws {
+        let vibes = try code(Self.vibesFile)
+
+        // The file of a cover is only ever taken from what has none for a locked snapshot.
+        // The snapshot's own field is not read anywhere in the widget, for a day or a tile.
+        XCTAssertEqual(count(of: "artworkFileURL", in: vibes.replacingOccurrences(of: "drawableArtworkFileURL", with: "")), 0)
+        XCTAssertEqual(count(of: "fileURL: entry.snapshot.drawableArtworkFileURL,", in: vibes), 3)
+        XCTAssertEqual(count(of: "fileURL: entry.largeHeroArtworkURL,", in: vibes), 2)
+        XCTAssertEqual(count(of: "fileURL: entry.snapshot.drawableArtworkFileURL(for: day),", in: vibes), 1)
+        let hero = block(in: vibes, from: "var largeHeroArtworkURL: URL? {")
+        XCTAssertEqual(count(of: "snapshot.drawableArtworkFileURL", in: hero), 3)
+        XCTAssertTrue(hero.contains("snapshot.drawableArtworkFileURL(for: $0) != nil"))
+
+        // Every cover drawn is told whether the lock is on, from the snapshot itself. The
+        // cover cannot be made without being told: `isLocked` has no default.
+        XCTAssertEqual(count(of: "YapVibesCover(", in: vibes), 6)
+        XCTAssertEqual(count(of: "isLocked: entry.snapshot.isPrivacyLocked,", in: vibes), 6)
+        // Nothing else is ever handed over as the file of a cover.
+        XCTAssertEqual(Set(captures(#"fileURL: ([^\n,]+)"#, in: vibes)), [
+            "URL?", "fileURL", "entry.snapshot.drawableArtworkFileURL", "entry.largeHeroArtworkURL",
+            "entry.snapshot.drawableArtworkFileURL(for: day)",
+        ])
+        let cover = block(in: vibes, from: "private struct YapVibesCover: View {")
+        XCTAssertTrue(cover.contains("let isLocked: Bool\n"))
+
+        // The lock is asked before anything else, and a locked cover is not the view that
+        // reads a picture: that one is only reached with the lock off.
+        let body = block(in: cover, from: "var body: some View {")
+        let lock = try XCTUnwrap(body.range(of: "if isLocked {"))
+        let locked = try XCTUnwrap(body.range(of: "YapVibesLockedCover("))
+        let unlocked = try XCTUnwrap(body.range(of: "} else if renderingMode == .fullColor || fileURL != nil {"))
+        let reader = try XCTUnwrap(body.range(of: "YapWidgetArtworkView("))
+        XCTAssertEqual(body.range(of: "if ")?.lowerBound, lock.lowerBound)
+        XCTAssertLessThan(lock.lowerBound, locked.lowerBound)
+        XCTAssertLessThan(locked.lowerBound, unlocked.lowerBound)
+        XCTAssertLessThan(unlocked.lowerBound, reader.lowerBound)
+        XCTAssertEqual(count(of: "YapWidgetArtworkView(", in: vibes), 1)
+        XCTAssertEqual(count(of: "YapVibesLockedCover(", in: vibes), 1)
+
+        // What is drawn instead is handed colors and nothing else: no file, no loader.
+        let lockedCover = block(in: vibes, from: "private struct YapVibesLockedCover: View {")
+        for reads in ["fileURL", "URL", "YapWidgetArtworkView", "YapWidgetImageLoader", "entry", "snapshot"] {
+            XCTAssertFalse(lockedCover.contains(reads), reads)
+        }
+        XCTAssertEqual(captures(#"(?m)^    (?:let|var) ([A-Za-z]+)"#, in: lockedCover).sorted(), ["body", "palette", "showsLock"])
+        XCTAssertTrue(lockedCover.contains("YapWidgetPaletteGradient(palette: palette)"))
+        XCTAssertTrue(lockedCover.contains(#"Image(systemName: "lock.fill")"#))
+        XCTAssertTrue(lockedCover.contains(".accessibilityLabel(YapWidgetPrivacy.lockIsOn)"))
+
+        // The loader is named for its sizes and for how many pictures an entry may read,
+        // and is never asked for a picture here.
+        for use in captures(#"YapWidgetImageLoader\.([A-Za-z]+)"#, in: vibes) {
+            XCTAssertTrue(["grid", "hero", "maxThumbnailsPerEntry"].contains(use), use)
+        }
+
+        // Over a cover with words on it the lock is a badge, and there is one wherever
+        // the cover fills the widget. It is drawn for a locked day and for nothing else.
+        let badge = block(in: vibes, from: "private struct YapVibesLockBadge: View {")
+        XCTAssertTrue(badge.contains(#"Image(systemName: "lock.fill")"#))
+        XCTAssertTrue(badge.contains("Text(YapWidgetPrivacy.lockIsOn)"))
+        XCTAssertFalse(badge.contains("entry"))
+        XCTAssertFalse(badge.contains("snapshot"))
+        XCTAssertEqual(count(of: "YapVibesLockBadge(", in: vibes), 2)
+        XCTAssertEqual(count(of: "if entry.snapshot.showsRedactedCovers {", in: vibes), 2)
+        for view in ["private struct YapVibesSmallView: View {", "private struct YapVibesLargeView: View {"] {
+            let drawn = block(in: block(in: vibes, from: view), from: "if entry.snapshot.showsRedactedCovers {")
+            XCTAssertTrue(drawn.contains("YapVibesLockBadge("), view)
+        }
+        // Everywhere else the lock is on the cover itself: a square beside the words, or
+        // a tile. Only the two covers with a badge over them are drawn without it.
+        XCTAssertTrue(cover.contains("YapVibesLockedCover(palette: palette, showsLock: showsLockOnCover)"))
+        XCTAssertTrue(cover.contains("var showsLockOnCover = true\n"))
+        XCTAssertEqual(count(of: "showsLockOnCover: false,", in: vibes), 2)
+        XCTAssertEqual(count(of: "showsLockOnCover: ", in: vibes), 2)
+
+        // What the model answers for a locked snapshot: no file, whatever it holds.
+        let models = try String(
+            contentsOf: ios.appendingPathComponent("YapCore/Sources/YapCore/YapWidgetModels.swift"), encoding: .utf8
+        )
+        let snapshot = block(in: models, from: "public struct YapVibesWidgetSnapshot: Equatable, Sendable {")
+        XCTAssertTrue(
+            block(in: snapshot, from: "public var drawableArtworkFileURL: URL? {")
+                .contains("isPrivacyLocked ? nil : artworkFileURL")
+        )
+        XCTAssertTrue(
+            block(in: snapshot, from: "public func drawableArtworkFileURL(for day: YapVibesWidgetDayTile) -> URL? {")
+                .contains("isPrivacyLocked ? nil : day.artworkFileURL")
+        )
+    }
+
+    func testTheBuilderAsksForNoCoverWithTheLockOn() throws {
+        let builder = try String(
+            contentsOf: ios.appendingPathComponent("YapCore/Sources/YapCore/YapWidgetSnapshotBuilder.swift"),
+            encoding: .utf8
+        )
+        let vibes = text(in: builder, from: "// MARK: - Today's Vibe", to: "// MARK: - Recent Dictations")
+        // Both ways to a cover stop at the lock before they name a file.
+        let mirrored = block(in: vibes, from: "func mirrored(_ id: String?) -> URL? {")
+        XCTAssertTrue(mirrored.contains("guard !privacyLockEnabled, showArtwork, let id,"))
+        let artwork = block(in: vibes, from: "func artwork(of day: YapVibesDay) -> URL? {")
+        XCTAssertTrue(artwork.contains("guard !privacyLockEnabled, showArtwork else { return nil }"))
+        let guarded = try XCTUnwrap(artwork.range(of: "guard !privacyLockEnabled"))
+        let named = try XCTUnwrap(artwork.range(of: "localCoverURL(filename)"))
+        XCTAssertLessThan(guarded.lowerBound, named.lowerBound)
+        // And there is no third: a cover is only ever set from one of the two.
+        XCTAssertEqual(captures(#"artworkFileURL(?::| =) ([^\n]+)"#, in: vibes).sorted(), [
+            "artwork(of: day)", "artwork(of: day),", "mirrored(persona?.artworkId)",
+        ])
+        XCTAssertEqual(count(of: "localCoverURL(", in: vibes), 1)
+        XCTAssertEqual(count(of: "mirroredArtworkURL(", in: vibes), 1)
+    }
+
     func testCoversAreOnlyEverDrawnAsThumbnails() throws {
         let vibes = try code(Self.vibesFile)
         // One place draws a cover, and it is the shared view that asks for a thumbnail.
@@ -1065,11 +1408,13 @@ final class YapWidgetsVibesRhythmTests: XCTestCase {
 
         // Three tiles and a cover over them would be four pictures: one entry reads three.
         let hero = block(in: vibes, from: "var largeHeroArtworkURL: URL? {")
-        XCTAssertTrue(hero.contains("guard style == .recentGallery else { return snapshot.artworkFileURL }"))
-        XCTAssertTrue(hero.contains("pictures < YapWidgetImageLoader.maxThumbnailsPerEntry ? snapshot.artworkFileURL : nil"))
+        XCTAssertTrue(hero.contains("guard style == .recentGallery else { return snapshot.drawableArtworkFileURL }"))
+        XCTAssertTrue(hero.contains(
+            "pictures < YapWidgetImageLoader.maxThumbnailsPerEntry ? snapshot.drawableArtworkFileURL : nil"
+        ))
         let large = block(in: vibes, from: "private struct YapVibesLargeView: View {")
         XCTAssertEqual(count(of: "fileURL: entry.largeHeroArtworkURL,", in: large), 2)
-        XCTAssertFalse(large.contains("fileURL: entry.snapshot.artworkFileURL"))
+        XCTAssertFalse(large.contains("fileURL: entry.snapshot.drawableArtworkFileURL,"))
         XCTAssertTrue(large.contains("entry.snapshot.recentDays.prefix(YapVibesWidgetSnapshot.recentDayLimit)"))
 
         // In the tinted and clear appearances a cover is shown in grays, by the shared view.

@@ -11,13 +11,17 @@ import YapCore
 // Nothing on it is a button: a tap opens the day, the persona or the trends in Yap.
 //
 // What it shows is decided in YapCore (`YapWidgetSnapshotBuilder.vibes`). With Privacy
-// Lock on the snapshot still has the day's title, its moods and its chill score, and has
-// no caption and no cover the lock hides, so nothing here checks for the lock again
+// Lock on the snapshot still has the day by its date, its moods and its chill score, and
+// has no caption and no cover of any kind, so nothing here checks for the lock again
 // before drawing a line of text. With nothing left that the lock allows, the widget is
 // the lock itself.
 //
 // A cover is only ever read through `YapWidgetArtworkView`, which asks for a thumbnail,
-// and one timeline entry draws at most three of them.
+// and one timeline entry draws at most three of them. With Privacy Lock on none is read
+// at all, and that is checked here a second time: the file to draw is only ever taken
+// from `drawableArtworkFileURL`, which has none for a locked snapshot, and `YapVibesCover`
+// draws a locked one as its colors under a lock without being handed to the view that
+// reads pictures.
 
 // MARK: - What The Widget Is Set To Show
 
@@ -247,10 +251,10 @@ extension YapVibesWidgetEntry {
     /// cover for each of three days, and one entry reads three pictures at most: when all
     /// three days have one, the top is drawn in the day's colors instead.
     var largeHeroArtworkURL: URL? {
-        guard style == .recentGallery else { return snapshot.artworkFileURL }
+        guard style == .recentGallery else { return snapshot.drawableArtworkFileURL }
         let tiles = snapshot.recentDays.prefix(YapVibesWidgetSnapshot.recentDayLimit)
-        let pictures = tiles.filter { $0.artworkFileURL != nil }.count
-        return pictures < YapWidgetImageLoader.maxThumbnailsPerEntry ? snapshot.artworkFileURL : nil
+        let pictures = tiles.filter { snapshot.drawableArtworkFileURL(for: $0) != nil }.count
+        return pictures < YapWidgetImageLoader.maxThumbnailsPerEntry ? snapshot.drawableArtworkFileURL : nil
     }
 
     static let widgetName = "Today's Vibe"
@@ -438,16 +442,24 @@ private struct YapVibesRectangularView: View {
 /// A cover, or the day's colors where there is none. With one color to draw in, a
 /// gradient would come out as a flat block, so a day without a picture is a quiet tile
 /// with its mood on it instead.
+///
+/// With Privacy Lock on it is never a picture: `isLocked` is asked before anything else
+/// and has no default, so no cover is drawn without saying whether the lock is on.
 private struct YapVibesCover: View {
     let fileURL: URL?
     let palette: YapVibesPalette
+    let isLocked: Bool
+    /// `false` where the cover is behind words and `YapVibesLockBadge` says it instead.
+    var showsLockOnCover = true
     var maxPixelSize = YapWidgetImageLoader.grid
     var glyph: String?
 
     @Environment(\.widgetRenderingMode) private var renderingMode
 
     var body: some View {
-        if renderingMode == .fullColor || fileURL != nil {
+        if isLocked {
+            YapVibesLockedCover(palette: palette, showsLock: showsLockOnCover)
+        } else if renderingMode == .fullColor || fileURL != nil {
             YapWidgetArtworkView(fileURL: fileURL, palette: palette, maxPixelSize: maxPixelSize, glyph: glyph)
         } else {
             ZStack {
@@ -462,6 +474,62 @@ private struct YapVibesCover: View {
             }
             .accessibilityHidden(true)
         }
+    }
+}
+
+/// What a cover is with Privacy Lock on: the day's colors with a lock on them. It is
+/// handed no file, so there is none it could read.
+private struct YapVibesLockedCover: View {
+    let palette: YapVibesPalette
+    var showsLock = true
+
+    @Environment(\.widgetRenderingMode) private var renderingMode
+
+    var body: some View {
+        ZStack {
+            if renderingMode == .fullColor {
+                YapWidgetPaletteGradient(palette: palette)
+            } else {
+                // By name: inside a link, a style like "quaternary" is the link's tint.
+                Rectangle().fill(Color.primary.opacity(0.14))
+            }
+            if showsLock {
+                Image(systemName: "lock.fill")
+                    .font(.title2.weight(.semibold))
+                    .foregroundStyle(renderingMode == .fullColor ? Color.white.opacity(0.85) : Color.primary)
+                    .widgetAccentable()
+            }
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(YapWidgetPrivacy.lockIsOn)
+        .accessibilityHidden(!showsLock)
+    }
+}
+
+/// The lock on a cover that has words on it: in a capsule in a corner, with "Privacy
+/// Lock is on" beside it where there is room.
+private struct YapVibesLockBadge: View {
+    var showsTitle = false
+
+    var body: some View {
+        HStack(spacing: 3) {
+            Image(systemName: "lock.fill")
+            if showsTitle {
+                Text(YapWidgetPrivacy.lockIsOn)
+                    .lineLimit(1)
+            }
+        }
+        .font(.caption2.weight(.semibold))
+        .foregroundStyle(.white)
+        .padding(.horizontal, 7)
+        .padding(.vertical, 4)
+        .background {
+            Capsule().fill(.ultraThinMaterial)
+        }
+        // The frost is the dark one whatever the appearance: it sits on the day's colors.
+        .environment(\.colorScheme, .dark)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(YapWidgetPrivacy.lockIsOn)
     }
 }
 
@@ -758,13 +826,18 @@ private struct YapVibesSmallView: View {
         if renderingMode == .fullColor {
             ZStack {
                 YapVibesCover(
-                    fileURL: entry.snapshot.artworkFileURL,
+                    fileURL: entry.snapshot.drawableArtworkFileURL,
                     palette: entry.snapshot.palette,
+                    isLocked: entry.snapshot.isPrivacyLocked,
+                    showsLockOnCover: false,
                     maxPixelSize: YapWidgetImageLoader.grid
                 )
                 YapWidgetScrim(opacity: 0.68)
                 VStack(alignment: .leading, spacing: 0) {
                     HStack {
+                        if entry.snapshot.showsRedactedCovers {
+                            YapVibesLockBadge()
+                        }
                         Spacer(minLength: 0)
                         YapVibesChillBadge(entry: entry)
                     }
@@ -777,8 +850,9 @@ private struct YapVibesSmallView: View {
             VStack(alignment: .leading, spacing: 6) {
                 HStack(alignment: .top) {
                     YapVibesCover(
-                        fileURL: entry.snapshot.artworkFileURL,
+                        fileURL: entry.snapshot.drawableArtworkFileURL,
                         palette: entry.snapshot.palette,
+                        isLocked: entry.snapshot.isPrivacyLocked,
                         maxPixelSize: YapWidgetImageLoader.grid,
                         glyph: entry.moodSymbol
                     )
@@ -808,8 +882,9 @@ private struct YapVibesMediumView: View {
     var body: some View {
         HStack(alignment: .top, spacing: 12) {
             YapVibesCover(
-                fileURL: entry.snapshot.artworkFileURL,
+                fileURL: entry.snapshot.drawableArtworkFileURL,
                 palette: entry.snapshot.palette,
+                isLocked: entry.snapshot.isPrivacyLocked,
                 maxPixelSize: YapWidgetImageLoader.hero,
                 glyph: entry.moodSymbol
             )
@@ -907,11 +982,16 @@ private struct YapVibesLargeView: View {
                 YapVibesCover(
                     fileURL: entry.largeHeroArtworkURL,
                     palette: entry.snapshot.palette,
+                    isLocked: entry.snapshot.isPrivacyLocked,
+                    showsLockOnCover: false,
                     maxPixelSize: YapWidgetImageLoader.hero
                 )
                 YapWidgetScrim(opacity: 0.68)
                 VStack(alignment: .leading, spacing: 0) {
-                    HStack {
+                    HStack(alignment: .top) {
+                        if entry.snapshot.showsRedactedCovers {
+                            YapVibesLockBadge(showsTitle: true)
+                        }
                         Spacer(minLength: 0)
                         YapVibesChillRing(entry: entry)
                     }
@@ -929,6 +1009,7 @@ private struct YapVibesLargeView: View {
                 YapVibesCover(
                     fileURL: entry.largeHeroArtworkURL,
                     palette: entry.snapshot.palette,
+                    isLocked: entry.snapshot.isPrivacyLocked,
                     maxPixelSize: YapWidgetImageLoader.hero,
                     glyph: entry.moodSymbol
                 )
@@ -998,8 +1079,9 @@ private struct YapVibesLargeView: View {
         Link(destination: YapWidgetLink.vibes(day: day.date)) {
             VStack(alignment: .leading, spacing: 4) {
                 YapVibesCover(
-                    fileURL: day.artworkFileURL,
+                    fileURL: entry.snapshot.drawableArtworkFileURL(for: day),
                     palette: day.palette,
+                    isLocked: entry.snapshot.isPrivacyLocked,
                     maxPixelSize: 200,
                     glyph: day.mood?.symbolName
                 )

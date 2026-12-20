@@ -39,6 +39,10 @@ enum PhoneSyncProtocol {
     static let computeBusyWait: TimeInterval = 0.5
     /// How long a compute request waits for the local LLM to warm up.
     static let computePolishWait: TimeInterval = 4
+    /// How many requests with a body over `maxBodyBytes` the server holds at once, from the
+    /// first byte of the body to the end of the answer. With one, everything iPhones have
+    /// sent this Mac is never more than a single `maxComputeBodyBytes` and a few small bodies.
+    static let maxLargeBodies = 1
 }
 
 struct YapSyncDictation: Codable, Equatable, Sendable {
@@ -260,8 +264,9 @@ struct YapSyncPing: Codable, Equatable, Sendable {
     var version = PhoneSyncProtocol.version
     var macName: String
     var pairingActive: Bool
-    /// Compute offload is allowed and the speech model is loaded. Anyone on the network can
-    /// read a ping, so it says no more than that. Left out by a Mac that cannot.
+    /// Compute offload is allowed, the speech model is loaded, and this Mac is neither
+    /// dictating nor working for another iPhone: a request sent now would be taken. Anyone on
+    /// the network can read a ping, so it says no more than that. Left out by a Mac that cannot.
     var computeAvailable: Bool?
 }
 
@@ -1580,11 +1585,17 @@ struct PhoneSyncHTTPAccumulator {
         case incomplete
         case request(PhoneSyncHTTPRequest)
         case failure(status: Int, message: String)
+        /// The request is turned down for who sent it, in the engine's own words.
+        case refusal(PhoneSyncHTTPResponse)
     }
 
     /// The most body bytes a request may announce, asked once its request line and headers are
     /// read and before any of its body is.
     typealias BodyLimit = (PhoneSyncHTTPRequest) -> Int
+    /// What a request would be told whatever its body held (a web page 403, an unpaired caller
+    /// 401), nil when nothing. Asked of a request that announced too large a body, so who is
+    /// asking is settled before how much they sent.
+    typealias Refusal = (PhoneSyncHTTPRequest) -> PhoneSyncHTTPResponse?
 
     private struct Head {
         var request: PhoneSyncHTTPRequest
@@ -1596,10 +1607,13 @@ struct PhoneSyncHTTPAccumulator {
     private var head: Head?
     private var finished: Result?
     private let bodyLimit: BodyLimit?
+    private let refusal: Refusal?
 
-    /// Without `bodyLimit` every request is held to `PhoneSyncProtocol.maxBodyBytes`.
-    init(bodyLimit: BodyLimit? = nil) {
+    /// Without `bodyLimit` every request is held to `PhoneSyncProtocol.maxBodyBytes`. Without
+    /// `refusal` a body that is too large is always answered 413.
+    init(bodyLimit: BodyLimit? = nil, refusal: Refusal? = nil) {
         self.bodyLimit = bodyLimit
+        self.refusal = refusal
     }
 
     /// The body length the request announced, once its headers are read.
@@ -1624,9 +1638,12 @@ struct PhoneSyncHTTPAccumulator {
                 return buffer.count > PhoneSyncProtocol.maxHeaderBytes
                     ? .failure(status: 431, message: "Request headers are too large") : .incomplete
             }
-            switch Self.parseHead(buffer.subdata(in: buffer.startIndex..<terminator.lowerBound), bodyLimit: bodyLimit) {
+            let bytes = buffer.subdata(in: buffer.startIndex..<terminator.lowerBound)
+            switch Self.parseHead(bytes, bodyLimit: bodyLimit, refusal: refusal) {
             case .failure(let status, let message):
                 return .failure(status: status, message: message)
+            case .refusal(let response):
+                return .refusal(response)
             case .success(let request, let contentLength):
                 head = Head(
                     request: request, bodyStart: terminator.upperBound - buffer.startIndex,
@@ -1645,6 +1662,7 @@ struct PhoneSyncHTTPAccumulator {
     private enum HeadResult {
         case success(PhoneSyncHTTPRequest, contentLength: Int)
         case failure(status: Int, message: String)
+        case refusal(PhoneSyncHTTPResponse)
     }
 
     private static let tokenCharacters = CharacterSet(
@@ -1654,7 +1672,7 @@ struct PhoneSyncHTTPAccumulator {
         !text.isEmpty && text.unicodeScalars.allSatisfy(tokenCharacters.contains)
     }
 
-    private static func parseHead(_ data: Data, bodyLimit: BodyLimit?) -> HeadResult {
+    private static func parseHead(_ data: Data, bodyLimit: BodyLimit?, refusal: Refusal?) -> HeadResult {
         guard let text = String(data: data, encoding: .utf8),
               text.unicodeScalars.allSatisfy({ $0.value >= 0x20 && $0.value != 0x7F || $0 == "\r" || $0 == "\n" || $0 == "\t" })
         else { return .failure(status: 400, message: "Malformed request") }
@@ -1710,6 +1728,9 @@ struct PhoneSyncHTTPAccumulator {
             else { return .failure(status: 400, message: "Malformed Content-Length") }
             let limit = bodyLimit?(request) ?? PhoneSyncProtocol.maxBodyBytes
             guard length <= limit else {
+                // A web page or an unpaired caller hears 403 or 401, as it would have with a
+                // small body: the size of what it sent tells it nothing about this Mac.
+                if let response = refusal?(request) { return .refusal(response) }
                 return .failure(status: 413, message: "Request body is larger than \(limit / (1024 * 1024)) MB")
             }
             contentLength = length
@@ -1802,9 +1823,12 @@ final class PhoneSyncEngine: @unchecked Sendable {
         switch request.path {
         case "/v1/ping":
             guard request.method == "GET" else { return .error(405, "Method not allowed", headers: ["Allow": "GET"]) }
-            let computeAvailable = await MainActor.run {
+            let ready = await MainActor.run {
                 host.readConfig().phoneSyncComputeEnabled && host.compute.isReady()
             }
+            // Busy counts as unavailable, so an iPhone goes straight to another Mac or works on
+            // the device rather than send its audio here to hear `busy`.
+            let computeAvailable = ready ? !(await computeIsBusy()) : false
             return .json(200, YapSyncPing(
                 macName: macName, pairingActive: pairing.isActive, computeAvailable: computeAvailable))
         case "/v1/pair":
@@ -2118,6 +2142,26 @@ final class PhoneSyncEngine: @unchecked Sendable {
         return PhoneSyncProtocol.maxComputeBodyBytes
     }
 
+    /// What a request is told whatever its body holds: a web page is refused, and so is anyone
+    /// unpaired asking for what only a paired iPhone gets. Nil when it would get further than
+    /// that. Called on the server's queue for a request that announced too large a body.
+    func refusalBeforeBody(for head: PhoneSyncHTTPRequest) -> PhoneSyncHTTPResponse? {
+        guard head.headers["origin"] == nil else { return .error(403, "Forbidden") }
+        guard Self.needsPairedDevice(head.path), authenticate(head) == nil else { return nil }
+        return .error(401, "Unauthorized", headers: ["WWW-Authenticate": "Bearer"])
+    }
+
+    /// The endpoints `respond` answers only for a paired iPhone.
+    static func needsPairedDevice(_ path: String) -> Bool {
+        switch path {
+        case "/v1/sync", "/v1/logs", "/v1/paste", "/v1/vibes", PhoneSyncComputeRoute.capabilities,
+             PhoneSyncComputeRoute.transcribe, PhoneSyncComputeRoute.polish:
+            return true
+        default:
+            return path.hasPrefix(PhoneSyncArtwork.pathPrefix)
+        }
+    }
+
     /// A dictation started on this Mac: it gets the recognizer and the LLM to itself, and any
     /// iPhone that was being served hears `busy`. Any thread.
     func interactiveDictationBegan() {
@@ -2125,21 +2169,34 @@ final class PhoneSyncEngine: @unchecked Sendable {
         if stopped > 0 { Log.info("phone sync: compute stopped for a dictation on this Mac (\(stopped))") }
     }
 
+    /// This Mac is dictating, or an iPhone's job holds the recognizer or the LLM: a compute
+    /// request sent now would hear `busy`.
+    private func computeIsBusy() async -> Bool {
+        if computeJobs.isBusy { return true }
+        return await MainActor.run { host.compute.isInteractiveDictationActive() }
+    }
+
     private func computeCapabilities(enabled: Bool) async -> PhoneSyncComputeCapabilities {
-        PhoneSyncComputeCapabilities(enabled: enabled, macName: macName, status: await host.compute.status())
+        PhoneSyncComputeCapabilities(
+            enabled: enabled, macName: macName, status: await host.compute.status(), busy: await computeIsBusy())
     }
 
     private static let computeDisabled = PhoneSyncHTTPResponse.computeError(
         403, "Compute offload is disabled on this Mac", code: "disabled")
     private static let computeBusy = PhoneSyncHTTPResponse.computeError(503, "Mac is busy dictating", code: "busy")
 
-    /// Takes the slot for one job, waiting briefly for a dictation on this Mac to end and for
-    /// an earlier job of the same kind to finish. Nil when this Mac is still busy after that.
+    /// Takes the one slot there is, waiting briefly for a dictation on this Mac to end and for
+    /// an earlier job to finish. Nil when this Mac is still busy after that. The slot is taken
+    /// before this Mac is asked whether it is dictating: a dictation that starts in between
+    /// finds the job in the slot and stops it, rather than finding nothing and missing it.
     private func admitCompute(_ kind: PhoneSyncComputeJobs.Kind) async -> UUID? {
         let deadline = Date().addingTimeInterval(max(0, host.compute.busyWait))
         while true {
-            let dictating = await MainActor.run { host.compute.isInteractiveDictationActive() }
-            if !dictating, let id = computeJobs.begin(kind) { return id }
+            if let id = computeJobs.begin(kind) {
+                let dictating = await MainActor.run { host.compute.isInteractiveDictationActive() }
+                if !dictating, !computeJobs.isStopped(id) { return id }
+                computeJobs.end(id)
+            }
             guard Date() < deadline, !Task.isCancelled else { return nil }
             try? await Task.sleep(for: .milliseconds(25), tolerance: .milliseconds(5))
         }
@@ -2152,24 +2209,88 @@ final class PhoneSyncEngine: @unchecked Sendable {
         case failed(Error)
     }
 
-    /// Runs one admitted job to its end, or until a dictation on this Mac stops it. Not at the
-    /// server's background priority: an iPhone is waiting for the text.
-    private func runCompute<Output>(
-        _ kind: PhoneSyncComputeJobs.Kind, _ id: UUID, _ work: @escaping () async throws -> Output
-    ) async -> ComputeOutcome<Output> {
-        let task = Task.detached(priority: .userInitiated) { try await work() }
-        computeJobs.attach(id) { task.cancel() }
-        let result = await withTaskCancellationHandler {
-            await task.result
-        } onCancel: {
-            task.cancel()
+    /// The answer to one job, from whichever comes first: its work, or whatever stopped it.
+    private final class ComputeReply<Output>: @unchecked Sendable {
+        private let lock = NSLock()
+        private var outcome: ComputeOutcome<Output>?
+        private var waiter: CheckedContinuation<ComputeOutcome<Output>, Never>?
+
+        /// The first outcome wins; later ones are dropped.
+        func resolve(_ next: ComputeOutcome<Output>) {
+            lock.lock()
+            guard outcome == nil else {
+                lock.unlock()
+                return
+            }
+            outcome = next
+            let waiting = waiter
+            waiter = nil
+            lock.unlock()
+            waiting?.resume(returning: next)
         }
-        let interrupted = computeJobs.end(kind, id)
-        switch result {
-        case .success(let output): return .finished(output)
-        case .failure(let error):
-            if interrupted || error is CancellationError { return .interrupted }
-            return .failed(error)
+
+        func wait() async -> ComputeOutcome<Output> {
+            await withCheckedContinuation { continuation in
+                lock.lock()
+                if let outcome {
+                    lock.unlock()
+                    continuation.resume(returning: outcome)
+                } else {
+                    waiter = continuation
+                    lock.unlock()
+                }
+            }
+        }
+    }
+
+    /// What a job asks before each step that takes the recognizer or the LLM. Throws when the
+    /// job was stopped, its request ended, or a dictation is under way on this Mac.
+    private func computeCheckpoint(_ id: UUID) -> @Sendable () async throws -> Void {
+        { [self] in
+            try Task.checkCancellation()
+            guard !computeJobs.isStopped(id) else { throw PhoneSyncComputeFailure.busy }
+            let dictating = await MainActor.run { host.compute.isInteractiveDictationActive() }
+            guard !dictating else { throw PhoneSyncComputeFailure.busy }
+        }
+    }
+
+    /// Runs one admitted job to its end, or until a dictation on this Mac or the end of its
+    /// request stops it. Being stopped is answered at once, without waiting for a step that
+    /// cannot be cut short to notice; the slot is given back only when the work has really let
+    /// go of the recognizer and the LLM, so the next job never runs beside the last one.
+    private func runCompute<Output: Sendable>(
+        _ id: UUID, _ work: @escaping (_ checkpoint: @escaping @Sendable () async throws -> Void) async throws -> Output
+    ) async -> ComputeOutcome<Output> {
+        let jobs = computeJobs
+        let checkpoint = computeCheckpoint(id)
+        let reply = ComputeReply<Output>()
+        // Not at the server's background priority: an iPhone is waiting for the text.
+        let task = Task.detached(priority: .userInitiated) {
+            let result: Result<Output, Error>
+            do {
+                try await checkpoint()
+                result = .success(try await work(checkpoint))
+            } catch {
+                result = .failure(error)
+            }
+            let stopped = jobs.end(id)
+            switch result {
+            case .success(let output):
+                reply.resolve(.finished(output))
+            case .failure(let error):
+                let gaveWay = stopped || error is CancellationError || error as? PhoneSyncComputeFailure == .busy
+                reply.resolve(gaveWay ? .interrupted : .failed(error))
+            }
+        }
+        let stop = {
+            task.cancel()
+            reply.resolve(.interrupted)
+        }
+        jobs.attach(id, cancel: stop)
+        return await withTaskCancellationHandler {
+            await reply.wait()
+        } onCancel: {
+            stop()
         }
     }
 
@@ -2185,6 +2306,25 @@ final class PhoneSyncEngine: @unchecked Sendable {
         var decodeMs: Int
     }
 
+    /// The audio of one request, as it was sent. The job takes it and nothing else keeps it,
+    /// so it is gone once it is decoded, even from a job that outlives its request.
+    private final class ComputeAudio: @unchecked Sendable {
+        private let lock = NSLock()
+        private var base64: String?
+
+        init(_ base64: String) {
+            self.base64 = base64
+        }
+
+        func take() -> String? {
+            lock.lock()
+            defer { lock.unlock() }
+            let taken = base64
+            base64 = nil
+            return taken
+        }
+    }
+
     /// Runs an iPhone's audio through this Mac's dictation pipeline. The audio is only ever in
     /// memory, and the log hears how long it was and how long it took, never what was said.
     private func computeTranscribe(_ request: PhoneSyncHTTPRequest) async -> PhoneSyncHTTPResponse {
@@ -2196,7 +2336,7 @@ final class PhoneSyncEngine: @unchecked Sendable {
             (enabled: host.readConfig().phoneSyncComputeEnabled, ready: host.compute.isReady())
         }
         guard allowed.enabled else { return Self.computeDisabled }
-        guard let body = try? JSONDecoder().decode(PhoneSyncTranscribeRequest.self, from: request.body) else {
+        guard var body = try? JSONDecoder().decode(PhoneSyncTranscribeRequest.self, from: request.body) else {
             return .computeError(400, "Invalid JSON body", code: "invalid_request")
         }
         guard let format = PhoneSyncAudioFormat(rawValue: body.format.lowercased()) else {
@@ -2218,16 +2358,25 @@ final class PhoneSyncEngine: @unchecked Sendable {
 
         let compute = host.compute
         let options = body.options
-        let outcome = await runCompute(.transcribe, id) { () async throws -> Transcribed in
+        let upload = ComputeAudio(body.audioBase64)
+        body.audioBase64 = ""
+        let outcome = await runCompute(id) { checkpoint async throws -> Transcribed in
             let decodeStarted = Date()
-            guard let audio = Data(base64Encoded: body.audioBase64, options: .ignoreUnknownCharacters), !audio.isEmpty
-            else { throw PhoneSyncAudioDecoder.Failure.invalid }
-            guard audio.count <= PhoneSyncProtocol.maxComputeAudioBytes else { throw ComputeAudioTooLarge() }
-            let samples = try PhoneSyncAudioDecoder.decode(
-                audio, format: format, temporaryDirectory: compute.temporaryDirectory)
+            let samples: [Float]
+            do {
+                guard let encoded = upload.take(),
+                      let audio = Data(base64Encoded: encoded, options: .ignoreUnknownCharacters), !audio.isEmpty
+                else { throw PhoneSyncAudioDecoder.Failure.invalid }
+                guard audio.count <= PhoneSyncProtocol.maxComputeAudioBytes else { throw ComputeAudioTooLarge() }
+                samples = try PhoneSyncAudioDecoder.decode(
+                    audio, format: format, temporaryDirectory: compute.temporaryDirectory)
+            }
             let decodeMs = PhoneSyncComputePipeline.milliseconds(since: decodeStarted)
-            try Task.checkCancellation()
-            let output = try await compute.transcribe(PhoneSyncTranscribeJob(samples: samples, options: options))
+            // Decoded, and a dictation may have started on this Mac meanwhile: ask again
+            // before the recognizer, and let the pipeline ask before each step after it.
+            try await checkpoint()
+            let output = try await compute.transcribe(
+                PhoneSyncTranscribeJob(samples: samples, options: options, checkpoint: checkpoint))
             return Transcribed(
                 output: output, audioSeconds: Double(samples.count) / PhoneSyncAudioDecoder.sampleRate,
                 decodeMs: decodeMs)
@@ -2268,9 +2417,6 @@ final class PhoneSyncEngine: @unchecked Sendable {
             return .computeError(400, "Audio is shorter than 0.05 seconds", code: "audio_too_short")
         case PhoneSyncAudioDecoder.Failure.tooLong:
             return .computeError(400, "Audio is longer than 10 minutes", code: "audio_too_long")
-        case PhoneSyncComputeFailure.busy:
-            Log.info("phone sync: compute transcribe declined (busy)")
-            return computeBusy
         case PhoneSyncComputeFailure.unavailable:
             return .computeError(503, "The speech model is not ready on this Mac", code: "unavailable")
         default:
@@ -2304,7 +2450,7 @@ final class PhoneSyncEngine: @unchecked Sendable {
         let compute = host.compute
         let job = PhoneSyncPolishJob(
             text: body.text, style: body.style.flatMap { DictationStyle(rawValue: $0.lowercased()) } ?? .standard)
-        switch await runCompute(.polish, id, { try await compute.polish(job) }) {
+        switch await runCompute(id, { _ in try await compute.polish(job) }) {
         case .finished(let output):
             let ms = PhoneSyncComputePipeline.milliseconds(since: started)
             Log.info(PhoneSyncComputePipeline.polishLogLine(

@@ -276,7 +276,7 @@ actor SpeechRewriter {
         defer { ResourceUsageMonitor.shared.endActivity(activityToken) }
 
         do {
-            let (data, response) = try await Self.loopbackSession.data(for: request)
+            let (data, response) = try await Self.cancellableData(for: request, session: Self.loopbackSession)
             guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
                 let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                 let choices = json["choices"] as? [[String: Any]],
@@ -286,6 +286,76 @@ actor SpeechRewriter {
             return content
         } catch {
             return nil
+        }
+    }
+
+    /// The request in flight for one `cancellableData` call, so cancelling the caller can reach
+    /// it. Whatever happens, its caller is answered exactly once.
+    private final class InFlightRequest: @unchecked Sendable {
+        typealias Answer = Result<(Data, URLResponse), Error>
+
+        private let lock = NSLock()
+        private var task: URLSessionDataTask?
+        private var continuation: CheckedContinuation<(Data, URLResponse), Error>?
+        private var cancelled = false
+
+        /// Takes the task and whoever waits for it. False when the caller was cancelled first:
+        /// the task is not to be started, and the caller has been told.
+        func begin(_ task: URLSessionDataTask, for continuation: CheckedContinuation<(Data, URLResponse), Error>) -> Bool {
+            lock.lock()
+            self.continuation = continuation
+            let late = cancelled
+            if !late { self.task = task }
+            lock.unlock()
+            guard late else { return true }
+            task.cancel()
+            finish(.failure(CancellationError()))
+            return false
+        }
+
+        func finish(_ answer: Answer) {
+            lock.lock()
+            let waiting = continuation
+            continuation = nil
+            task = nil
+            lock.unlock()
+            waiting?.resume(with: answer)
+        }
+
+        /// Tears the request down. The session then reports it cancelled, which is what
+        /// answers the caller.
+        func cancel() {
+            lock.lock()
+            cancelled = true
+            let task = self.task
+            self.task = nil
+            lock.unlock()
+            task?.cancel()
+        }
+    }
+
+    /// `session.data(for:)` that is torn down the moment the calling task is cancelled: the
+    /// `URLSessionDataTask` is cancelled from the task's cancellation handler, which closes the
+    /// socket, and the engine stops generating when its caller hangs up. A caller that gives
+    /// way (an iPhone's request, when a dictation starts on this Mac) so frees the LLM at once
+    /// instead of at its timeout. Throws `CancellationError` when that is what ended it.
+    static func cancellableData(for request: URLRequest, session: URLSession) async throws -> (Data, URLResponse) {
+        let inFlight = InFlightRequest()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                let task = session.dataTask(with: request) { data, response, error in
+                    if let data, let response {
+                        inFlight.finish(.success((data, response)))
+                    } else if (error as? URLError)?.code == .cancelled {
+                        inFlight.finish(.failure(CancellationError()))
+                    } else {
+                        inFlight.finish(.failure(error ?? URLError(.unknown)))
+                    }
+                }
+                if inFlight.begin(task, for: continuation) { task.resume() }
+            }
+        } onCancel: {
+            inFlight.cancel()
         }
     }
 

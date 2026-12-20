@@ -193,6 +193,9 @@ final class YapPhoneSyncServer: @unchecked Sendable {
     /// A paired iPhone sending more than `maxBodyBytes` of audio gets this many times as long
     /// to send it, since a tailnet over a mobile network is slow uphill.
     static let largeBodyTimeoutFactor: Double = 4
+    /// What a large upload hears while another one has the room: the same `busy` a compute
+    /// endpoint gives, so the iPhone tries another Mac or works on the device.
+    static let largeBodyBusy = PhoneSyncHTTPResponse.computeError(503, "Server busy", code: "busy")
 
     /// Called on the server's queue whenever `status` changes.
     var onStatus: ((Status) -> Void)?
@@ -213,6 +216,9 @@ final class YapPhoneSyncServer: @unchecked Sendable {
     /// A listener that was told to stop and has not let go of its port yet.
     private var closing: NWListener?
     private var sessions: [ObjectIdentifier: Session] = [:]
+    /// Sessions that hold a body over `maxBodyBytes`, being sent or being worked on. Each of
+    /// `maxConnections` callers could otherwise have this Mac hold 16 MB at the same time.
+    private var largeBodies = 0
 
     /// Touched only on `queue`.
     private final class Session: @unchecked Sendable {
@@ -221,15 +227,21 @@ final class YapPhoneSyncServer: @unchecked Sendable {
         var deadline: DispatchWorkItem?
         var answering = false
         var closed = false
-        /// The request announced a large body and was given longer to send it.
+        /// The request announced a large body: it was given room and longer to send it, or
+        /// was turned away because another one had the room.
         var extended = false
+        /// This session holds one of the `maxLargeBodies` places, until it closes.
+        var holdsLargeBody = false
         /// A transcription or polish being worked on for this caller, stopped if the session ends
         /// first: the speech model is not kept busy for an answer nobody will get.
         var work: Task<Void, Never>?
 
-        init(_ connection: NWConnection, bodyLimit: @escaping PhoneSyncHTTPAccumulator.BodyLimit) {
+        init(
+            _ connection: NWConnection, bodyLimit: @escaping PhoneSyncHTTPAccumulator.BodyLimit,
+            refusal: @escaping PhoneSyncHTTPAccumulator.Refusal
+        ) {
             self.connection = connection
-            accumulator = PhoneSyncHTTPAccumulator(bodyLimit: bodyLimit)
+            accumulator = PhoneSyncHTTPAccumulator(bodyLimit: bodyLimit, refusal: refusal)
         }
     }
 
@@ -253,6 +265,11 @@ final class YapPhoneSyncServer: @unchecked Sendable {
         statusLock.lock()
         defer { statusLock.unlock() }
         return currentStatus
+    }
+
+    /// How many large bodies the server holds right now. Tests only.
+    var heldLargeBodies: Int {
+        queue.sync { largeBodies }
     }
 
     func start() {
@@ -381,7 +398,8 @@ final class YapPhoneSyncServer: @unchecked Sendable {
             return
         }
         let engine = engine
-        let session = Session(connection) { engine.bodyLimit(for: $0) }
+        let session = Session(
+            connection, bodyLimit: { engine.bodyLimit(for: $0) }, refusal: { engine.refusalBeforeBody(for: $0) })
         sessions[ObjectIdentifier(session)] = session
         connection.stateUpdateHandler = { [weak self, weak session] state in
             guard let self, let session else { return }
@@ -419,22 +437,32 @@ final class YapPhoneSyncServer: @unchecked Sendable {
             guard let self, let session, !session.closed, !session.answering else { return }
             var result = PhoneSyncHTTPAccumulator.Result.incomplete
             if let data, !data.isEmpty { result = session.accumulator.append(data) }
+            // The headers are read and announce a large body (only a paired iPhone is let past
+            // `maxBodyBytes`). It is given room before any more of it is read, or told at once
+            // that there is none, so two of them are never held together.
+            if !session.extended, (session.accumulator.announcedBodyBytes ?? 0) > PhoneSyncProtocol.maxBodyBytes {
+                session.extended = true
+                guard self.largeBodies < PhoneSyncProtocol.maxLargeBodies else {
+                    Log.info("phone sync: large upload declined (busy)")
+                    self.send(Self.largeBodyBusy, on: session)
+                    return
+                }
+                self.largeBodies += 1
+                session.holdsLargeBody = true
+                // A tailnet over a mobile network is slow uphill: longer to send all of it.
+                self.setRequestDeadline(session, after: self.requestTimeout * Self.largeBodyTimeoutFactor)
+            }
             switch result {
             case .request(let request):
                 self.answer(request, on: session)
             case .failure(let status, let message):
                 self.send(.error(status, message), on: session)
+            case .refusal(let response):
+                self.send(response, on: session)
             case .incomplete:
                 if isComplete || error != nil {
                     self.close(session)
                 } else {
-                    if !session.extended,
-                       (session.accumulator.announcedBodyBytes ?? 0) > PhoneSyncProtocol.maxBodyBytes
-                    {
-                        // Only a paired iPhone is let past `maxBodyBytes`, so only it gets longer.
-                        session.extended = true
-                        self.setRequestDeadline(session, after: self.requestTimeout * Self.largeBodyTimeoutFactor)
-                    }
                     self.receive(session)
                 }
             }
@@ -496,6 +524,10 @@ final class YapPhoneSyncServer: @unchecked Sendable {
         session.deadline = nil
         session.work?.cancel()
         session.work = nil
+        if session.holdsLargeBody {
+            session.holdsLargeBody = false
+            largeBodies -= 1
+        }
         session.connection.stateUpdateHandler = nil
         session.connection.cancel()
         sessions.removeValue(forKey: ObjectIdentifier(session))

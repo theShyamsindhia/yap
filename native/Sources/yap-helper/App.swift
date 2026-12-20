@@ -51,7 +51,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     /// A forgotten hands-free take stops on its own after this long.
     private static let handsFreeLimit: TimeInterval = 10 * 60
 
-    private var config = Config.load()
+    private var config = Config.load() {
+        // Read off the main thread by `POST /v1/media`, at the moment a photo is written.
+        didSet { ambientVaultSwitch.set(config.ambientEncryptWithSecureEnclave) }
+    }
+    /// The Ambient Vault switch as it is right now, for threads that cannot ask the main one.
+    /// On until the config has been read, so nothing Ambient is taken before then.
+    private let ambientVaultSwitch = PhoneSyncLiveFlag(true)
     private var state = DaemonState()
     private let recorder = Recorder()
     private let speaker = Speaker()
@@ -147,6 +153,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         didSet {
             if !phase.isIdle && oldValue.isIdle {
                 dictationActivityToken = ResourceUsageMonitor.shared.beginActivity(.dictation)
+                // A paired iPhone borrowing the recognizer or the LLM gives them back at once.
+                phoneSync?.engine.interactiveDictationBegan()
             }
             if case .recording = phase, oldValue.isIdle {
                 dictationSpanStartUptime = ProcessInfo.processInfo.systemUptime
@@ -2011,11 +2019,92 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                 environment.ambientArtwork = config.ambientAlbumArtEnabled
                 environment.vibeArtwork = config.vibeAlbumArtEnabled
                 return environment
-            }
+            },
+            compute: phoneSyncComputeHost()
         )
         let service = PhoneSyncService(host: host, model: store.phoneSync)
+        // Photos from `POST /v1/media`: where they belong, and what the Ambient Vault keeps out.
+        ambientVaultSwitch.set(config.ambientEncryptWithSecureEnclave)
+        let vaultSwitch = ambientVaultSwitch
+        let ambient = ambientController
+        // The meeting being recorded, as the meeting controller writes it the moment one starts,
+        // is resumed or stops. Not asked of the main thread when a request arrives: that answer
+        // would be the meeting of then, and a photo is filed later, on the store's own queue.
+        let meeting = meetingController.liveMeeting
+        // The meeting, the open Ambient episode and the vault are read together by the store on
+        // its own queue, immediately before a photo is looked up and again before it is recorded
+        // as kept: what was true when the request arrived may not be by then.
+        let live: @Sendable () -> PhoneSyncMediaEnvironment.Live = {
+            PhoneSyncMediaEnvironment.Live.read(meeting: meeting, vaultSwitch: vaultSwitch) {
+                let liveAmbient = ambient.liveRecapInput()
+                var episode: PhoneSyncMediaEnvironment.Session?
+                if let document = liveAmbient.activeDocument,
+                   let started = QuickRecapCollector.parseISO8601(document.createdAt)
+                {
+                    episode = .init(id: document.id, startedAt: started)
+                }
+                return (liveAmbient.isVaultLocked, episode)
+            }
+        }
+        service.engine.media.environment = { [weak self] in
+            var environment = PhoneSyncMediaEnvironment()
+            // What these three say now is only where the store starts from. It asks `live` again.
+            let now = live()
+            environment.ambientVaultLocked = now.ambientVaultLocked
+            environment.activeMeeting = now.activeMeeting
+            environment.liveAmbient = now.liveAmbient
+            environment.live = live
+            environment.dayCoverChanged = { [weak self] _ in
+                DispatchQueue.main.async {
+                    self?.store?.homeCoverRevision += 1
+                    self?.store?.refreshCachedHomeCover()
+                }
+            }
+            return environment
+        }
         phoneSync = service
         service.apply(enabled: config.phoneSyncEnabled)
+    }
+
+    /// This Mac's speech model and local LLM, as a paired iPhone may borrow them.
+    private func phoneSyncComputeHost() -> PhoneSyncComputeHost {
+        PhoneSyncComputeHost(
+            isReady: { [weak self] in self?.state.modelReady ?? false },
+            status: { [weak self] in
+                guard let self else { return PhoneSyncComputeStatus() }
+                let now = await MainActor.run {
+                    (model: ModelID(rawValue: self.state.model), ready: self.state.modelReady,
+                     localPolish: self.config.localPolish)
+                }
+                return await PhoneSyncComputePipeline.status(
+                    model: now.model, asrReady: now.ready, localPolish: now.localPolish)
+            },
+            isInteractiveDictationActive: { [weak self] in
+                guard let self else { return false }
+                return !self.phase.isIdle
+            },
+            transcribe: { [weak self] job in
+                guard let self else { throw PhoneSyncComputeFailure.unavailable }
+                // Dictation owns the recognizer: an iPhone only gets it while this Mac is idle.
+                let context: PhoneSyncComputePipeline.Context? = try await MainActor.run {
+                    guard self.state.modelReady else { return nil }
+                    guard self.phase.isIdle else { throw PhoneSyncComputeFailure.busy }
+                    self.refreshEnrolledSpeakerNamesIfStale()
+                    self.personalVocabulary.refreshIfNeeded()
+                    return PhoneSyncComputePipeline.Context(
+                        transcriber: self.transcriber, config: self.config, learned: self.learnedRules,
+                        speakerTerms: self.enrolledSpeakerNameTerms,
+                        personalTerms: self.personalVocabulary.cachedTerms())
+                }
+                guard let context else { throw PhoneSyncComputeFailure.unavailable }
+                return try await PhoneSyncComputePipeline.transcribe(job, context: context)
+            },
+            polish: { [weak self] job in
+                guard let self else { return PhoneSyncPolishOutput(text: job.text) }
+                let localPolish = await MainActor.run { self.config.localPolish }
+                return await PhoneSyncComputePipeline.polish(job, localPolish: localPolish)
+            }
+        )
     }
 
     private func configureQuickRecap() {
@@ -2031,7 +2120,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         quickRecapLiveTail = liveTail
         quickRecapController.collectSnapshot = { [weak self] window, onTranscribingLiveAudio in
             guard let self else {
-                return QuickRecapCollector.collect(window: window, meetingsRoot: MeetingStore.rootDirectory)
+                return QuickRecapCollector.collect(
+                    window: window, meetingsRoot: MeetingStore.rootDirectory,
+                    syncedMediaRoot: PhoneSyncMedia.rootDirectory)
             }
             let ambientCtrl = self.ambientController
             // A manual meeting streams its own live segments every 1.5 s, so only Ambient has a
@@ -2050,7 +2141,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                             activeMeeting: liveMeeting,
                             liveAmbient: liveAmbient,
                             meetingsRoot: MeetingStore.rootDirectory,
-                            ambientVaultEnabled: vaultEnabled
+                            ambientVaultEnabled: vaultEnabled,
+                            syncedMediaRoot: PhoneSyncMedia.rootDirectory
                         )
                         return (snapshot, liveAmbient)
                     }.value
@@ -6380,6 +6472,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         let dayKey = HomeDayCoverEvolution.dayKey(for: now)
         let manifest = HomeDayCoverEvolution.loadManifest(dayKey: dayKey)
             ?? HomeDayCoverManifest(dayKey: dayKey, aesthetic: config.homeCoverAesthetic)
+        // A photo chosen on the iPhone stays the day's cover until the user changes it.
+        guard !PhoneSyncMediaDayCover.isPhoto(manifest.currentEntry) else { return }
 
         let context = HomeDayCoverEvolution.TriggerContext(
             now: now,
@@ -6412,9 +6506,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
 
     private func selectHomeCoverVersion(_ version: HomeDayCoverVersion) {
         let dayKey = HomeDayCoverEvolution.dayKey(for: Date())
-        guard var manifest = HomeDayCoverEvolution.loadManifest(dayKey: dayKey) else { return }
-        manifest.activeVersion = version.version
-        HomeDayCoverEvolution.saveManifest(manifest)
+        // Read and written under the lock a photo from an iPhone is saved under.
+        guard HomeDayCoverEvolution.selectVersion(version.version, dayKey: dayKey) else { return }
         store?.homeCoverRevision += 1
         store?.refreshCachedHomeCover()
     }
@@ -6491,10 +6584,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                     }
                 )
                 guard !Task.isCancelled else { return }
-
-                var updated = existingManifest ?? HomeDayCoverManifest(dayKey: dayKey, aesthetic: aesthetic)
-                HomeDayCoverEvolution.recordVersion(
-                    version: nextVersionNumber,
+                // The manifest read before painting is out of date by now. The commit reads it
+                // again under the lock `POST /v1/media` writes under, so a photo that arrived
+                // from the iPhone while this was painting keeps the day and stays in the list.
+                let outcome = HomeDayCoverEvolution.commitRenderedVersion(
+                    dayKey: dayKey,
+                    plannedVersion: nextVersionNumber,
                     fileName: fileName,
                     aesthetic: aesthetic,
                     wordsToday: metrics.wordsToday,
@@ -6502,19 +6597,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                     reason: reasonLabel,
                     captionLine: caption,
                     automatic: !manual,
-                    now: now,
-                    in: &updated
+                    now: now
                 )
-                if updated.versions.count > HomeDayCoverEvolution.maxVersionsPerDay {
-                    updated.versions = Array(updated.versions.suffix(HomeDayCoverEvolution.maxVersionsPerDay))
+                guard case .committed(let committedVersion) = outcome else {
+                    Log.info("Home cover render set aside (\(dayKey)): a photo from iPhone is the day's cover")
+                    return
                 }
-                HomeDayCoverEvolution.saveManifest(updated)
 
                 await MainActor.run {
                     self?.store?.homeCoverRevision += 1
                     self?.store?.refreshCachedHomeCover()
                 }
-                Log.info("Home cover rendered (\(dayKey) v\(nextVersionNumber), \(aesthetic.displayName), \(metrics.wordsToday) words, manual=\(manual))")
+                Log.info("Home cover rendered (\(dayKey) v\(committedVersion), \(aesthetic.displayName), \(metrics.wordsToday) words, manual=\(manual))")
             } catch is CancellationError {
                 Log.info("Home cover render cancelled cleanly (dictation priority)")
             } catch {

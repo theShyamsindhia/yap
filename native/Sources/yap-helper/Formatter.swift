@@ -6,28 +6,50 @@ import NaturalLanguage
 /// this only fixes what it leaves verbatim. It runs in well under a millisecond, where a
 /// language model pass would add hundreds.
 enum Formatter {
-    static func format(_ input: String) -> String {
+    /// Which groups of passes run. Everything on is what dictation on this Mac always does; a
+    /// paired iPhone that sends its audio here may have some of its own switches off. Kept in
+    /// step with `YapMacFormatter.Options` on the iPhone.
+    struct Options: Equatable, Sendable {
+        /// "um", "uh", a filler "like", "you know", and stuttered words.
+        var removeFillers = true
+        /// False starts, "scratch that", and spoken self-corrections ("at 3, wait no, 4").
+        var cleanRestarts = true
+        /// Spoken punctuation such as "comma" and "question mark".
+        var spokenPunctuation = true
+        /// Capitalize the first word of each sentence the edits may have left lowercase.
+        var capitalizeSentences = true
+
+        static let all = Options()
+    }
+
+    static func format(_ input: String, options: Options = .all) -> String {
         var text = input
-        text = retractScratchThat(text)
-        text = spokenPunctuation(text)
+        if options.cleanRestarts { text = retractScratchThat(text) }
+        if options.spokenPunctuation { text = spokenPunctuation(text) }
         text = lineBreaks(text)
-        text = stripFillers(text)
+        if options.removeFillers { text = stripFillers(text) }
         text = spokenEmails(text)
         text = spokenCodeNames(text)
-        text = fragments(text)
+        if options.cleanRestarts { text = fragments(text) }
         // "like" goes before the repeats it sat between are looked for: "get a like a response".
-        text = fillerLike(text)
-        text = restarts(text)
-        text = sentenceRestarts(text)
-        text = prefixRepairs(text)
-        text = stutters.stringByReplacingMatches(in: text, range: text.fullRange, withTemplate: "$1")
-        text = commaStutters.stringByReplacingMatches(in: text, range: text.fullRange, withTemplate: "$1")
-        text = cleanDoubleTo(text)
-        // Resolve cued/inline/trailing self-corrections BEFORE fillerWords (which strips trailing ", I mean")
-        // and BEFORE full-sentence retraction cues wipe S1 when only a single slot was corrected.
-        text = selfCorrections(text)
-        text = retractCues(text)
-        text = fillerWords(text)
+        if options.removeFillers { text = fillerLike(text) }
+        if options.cleanRestarts {
+            text = restarts(text)
+            text = sentenceRestarts(text)
+            text = prefixRepairs(text)
+        }
+        if options.removeFillers {
+            text = stutters.stringByReplacingMatches(in: text, range: text.fullRange, withTemplate: "$1")
+            text = commaStutters.stringByReplacingMatches(in: text, range: text.fullRange, withTemplate: "$1")
+        }
+        if options.cleanRestarts {
+            text = cleanDoubleTo(text)
+            // Resolve cued/inline/trailing self-corrections BEFORE fillerWords (which strips trailing ", I mean")
+            // and BEFORE full-sentence retraction cues wipe S1 when only a single slot was corrected.
+            text = selfCorrections(text)
+            text = retractCues(text)
+        }
+        if options.removeFillers { text = fillerWords(text) }
         text = slashPaths(text)
         text = repairTechHomophones(text)
         text = canonicalBrands(text)
@@ -38,7 +60,7 @@ enum Formatter {
         text = quantities(text)
         text = list(text)
         text = spokenSeries(text)
-        return tidy(text)
+        return tidy(text, capitalize: options.capitalizeSentences)
     }
 
     /// Returns `true` when `candidate` immediately after `previous` would be collapsed by
@@ -2180,12 +2202,15 @@ enum Formatter {
         "office", "organization", "project", "team", "website", "workspace",
     ]
 
-    static func tidy(_ input: String) -> String {
+    /// Cleans up the spacing and punctuation the edits left behind. `capitalize: false` is an
+    /// iPhone's Auto-Capitalization switch turned off.
+    static func tidy(_ input: String, capitalize: Bool = true) -> String {
         var text = input
         for (pattern, template) in tidyRules {
             text = pattern.stringByReplacingMatches(in: text, range: text.fullRange, withTemplate: template)
         }
         text = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard capitalize else { return indefiniteArticles(text) }
         for match in sentenceStart.matches(in: text, range: text.fullRange).reversed() {
             guard let word = Range(match.range(at: 1), in: text) else { continue }
             // A company suffix inside a noun phrase does not start another sentence.

@@ -13,6 +13,8 @@ import Foundation
 ///   are masked before the engine sees them and restored byte-for-byte afterwards.
 /// - Ordinal words stay words unless they complete a date ("first of all" never becomes
 ///   "1st of all"; "January fifth" still becomes "January 5").
+/// - Duration and measure units stay spelled out ("three hours" never becomes "3 h"; "twenty four
+///   hours" becomes "24 hours").
 /// - Everyday small numbers stay words (`smallNumbersAsWords`: "no one knows", "two kids").
 /// - Text without a single number, month, or currency word returns untouched without calling the
 ///   engine at all, so the common dictation path costs one word scan.
@@ -138,6 +140,12 @@ enum InverseTextNormalization {
                 if !(isNumberish(prevWord) && isNumberish(nextWord)) { ranges.append(lo..<hi) }
                 continue
             }
+            // Duration and measure units stay spelled out ("three hours", never "3 h"). The number in
+            // front is left for the engine, so "twenty four hours" still becomes "24 hours".
+            if measureUnitWords.contains(lower) {
+                ranges.append(lo..<hi)
+                continue
+            }
             // Ordinals outside a date stay words ("first of all", "in a second").
             if ordinalWords.contains(lower) || lower.split(separator: "-").last.map({ ordinalWords.contains(String($0)) }) == true {
                 let prevWord = i > 0 ? strippedLower(input[tokens[i - 1]]) : ""
@@ -170,6 +178,49 @@ enum InverseTextNormalization {
     private static let operatorWords: Set<String> = [
         "plus", "minus", "times", "dash", "slash", "dot", "hash", "colon", "pipe", "point",
     ]
+
+    /// Spoken duration and measure units the engine must never see. Its measure grammar rewrites
+    /// a number plus one of these into a terse symbol ("three hours" → "3 h", "five miles" →
+    /// "5 mi", "sixteen gigabytes" → "16 gb", "two megawatts" → "2 mW"), which is wrong for prose.
+    ///
+    /// Covers every unit head word in the bundled English measure table (FluidAudio 0.18.7), plus
+    /// everyday units it leaves alone today so an engine update cannot start abbreviating them.
+    /// Left out on purpose:
+    /// - "second": also an ordinal, so the ordinal rule masks it everywhere except after a month
+    ///   ("March second" → "March 2"). The plural "seconds" is always a duration.
+    /// - "percent": "twenty five percent" must still become "25%".
+    /// - "pound(s)" and the other currency words: amounts are the engine's job.
+    static let measureUnitWords: Set<String> = {
+        let regular = [
+            // Durations
+            "hour", "hr", "minute", "min", "sec", "millisecond", "microsecond", "nanosecond",
+            "day", "week", "month", "year", "decade",
+            // Length and area
+            "meter", "metre", "kilometer", "kilometre", "centimeter", "centimetre", "millimeter",
+            "millimetre", "decimeter", "decimetre", "micrometer", "micrometre", "nanometer",
+            "nanometre", "micron", "mile", "yard", "acre", "hectare",
+            // Mass and volume
+            "gram", "kilogram", "milligram", "microgram", "ounce", "ton", "tonne", "liter", "litre",
+            "milliliter", "millilitre", "kiloliter", "kilolitre", "gallon", "pint", "quart",
+            // Temperature
+            "degree",
+            // Data
+            "bit", "byte", "kilobit", "megabit", "gigabit", "terabit", "kilobyte", "megabyte",
+            "gigabyte", "terabyte", "petabyte", "pixel", "megapixel",
+            // Electrical, energy, and the rest of the engine's table
+            "watt", "milliwatt", "kilowatt", "megawatt", "gigawatt", "volt", "millivolt", "kilovolt",
+            "amp", "ampere", "milliamp", "ohm", "joule", "kilojoule", "calorie", "kilocalorie",
+            "newton", "pascal", "kilopascal", "decibel", "lumen",
+        ]
+        let irregular = [
+            "seconds", "century", "centuries", "foot", "feet", "inch", "inches", "celsius",
+            "fahrenheit", "centigrade", "kelvin", "hertz", "kilohertz", "megahertz", "gigahertz",
+            "terahertz", "horsepower", "siemens",
+            // "three astronomical units" → "3 au": the head word "units" is too common to mask.
+            "astronomical",
+        ]
+        return Set(regular.flatMap { [$0, $0 + "s"] } + irregular)
+    }()
 
     private static func isNumberish(_ word: String) -> Bool {
         !word.isEmpty && (word.allSatisfy(\.isNumber) || word.split(separator: "-").allSatisfy { cardinalWords.contains(String($0)) })

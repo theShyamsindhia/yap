@@ -739,6 +739,151 @@ final class InverseTextNormalizationTests: XCTestCase {
         assertITN("Give me a second and I'll check the third one.", "Give me a second and I'll check the third one.")
     }
 
+    // MARK: Duration and measure units stay spelled out
+
+    func testDictatedDurationsAreNeverAbbreviated() {
+        // The dictation that came out as "the past 3 h" and "last three, 4 h".
+        let dictated = "This may be something that happened in the past three hours, like something that happened in last three, four hours. So check if there is some check happening in parallel, do research also and see if other people are kind of experiencing this starting from last few hours."
+        assertITN(dictated, dictated)
+        let short = "This may be something that happened in the past three hours, something that happened in last three, four hours."
+        assertITN(short, short)
+        assertITN(
+            "This happened in the past three hours, last three, four hours.",
+            "This happened in the past three hours, last three, four hours.")
+        // The whole dictation pipeline, with Yap's own formatting in front of the engine.
+        let piped = Dictation.text(from: dictated, format: true, useFDT: false, screen: nil, itn: true)
+        XCTAssertTrue(piped.contains("the past three hours"), piped)
+        XCTAssertTrue(piped.contains("four hours"), piped)
+        XCTAssertNil(piped.range(of: #"\d\s*h\b"#, options: .regularExpression), piped)
+    }
+
+    func testDurationsKeepTheirUnitWithSmallAndLargeNumbers() {
+        assertITN("three hours", "three hours")
+        assertITN("one hour", "one hour")
+        assertITN("In the past twenty four hours", "In the past 24 hours")
+        assertITN("one point five hours", "1.5 hours")
+        assertITN("five minutes", "five minutes")
+        assertITN("forty five minutes", "45 minutes")
+        assertITN("ten seconds", "ten seconds")
+        assertITN("thirty seconds", "30 seconds")
+        assertITN("two hundred milliseconds", "200 milliseconds")
+        assertITN("ninety days", "90 days")
+        assertITN("It took two hours and fifteen minutes.", "It took two hours and 15 minutes.")
+        assertITN(
+            "I waited three hours, five minutes, and ten seconds.",
+            "I waited three hours, five minutes, and ten seconds.")
+        assertITN("twenty four hours a day, seven days a week", "24 hours a day, seven days a week")
+        assertITN("at fifteen hundred hours", "at 1500 hours")
+        // Punctuation, quotes, possessives, and capitals around the unit change nothing.
+        assertITN("three hours, then four hours!", "three hours, then four hours!")
+        assertITN("(\"three hours\")", "(\"three hours\")")
+        assertITN("three hours' notice", "three hours' notice")
+        assertITN("Three Hours later", "Three Hours later")
+        assertITN("THREE HOURS", "THREE HOURS")
+        assertITN("a twenty four hour window", "a 24 hour window")
+        assertITN("a twenty-four-hour window", "a twenty-four-hour window")
+        // Digits that are already written keep their unit too.
+        assertITN("It is 3 hours and twenty five minutes", "It is 3 hours and 25 minutes")
+    }
+
+    func testPhysicalAndComputingMeasuresAreNeverAbbreviated() {
+        assertITN("two meters", "two meters")
+        assertITN("one thousand two hundred meters", "1200 meters")
+        assertITN("five miles", "five miles")
+        assertITN("three kilograms", "three kilograms")
+        assertITN("sixteen gigabytes", "16 gigabytes")
+        assertITN("ten feet tall", "ten feet tall")
+        assertITN("six foot two", "six foot two")
+        assertITN("eight ounces", "eight ounces")
+        assertITN("a hundred watts", "100 watts")
+        assertITN("two hundred and forty volts", "240 volts")
+        assertITN("sixty hertz", "60 hertz")
+        assertITN("I ran ten miles in ninety minutes", "I ran ten miles in 90 minutes")
+        assertITN(
+            "The file is two hundred megabytes and the limit is five gigabytes.",
+            "The file is 200 megabytes and the limit is five gigabytes.")
+        assertITN(
+            "two liters of water and five hundred grams of flour",
+            "two liters of water and 500 grams of flour")
+        // Compound units are spelled out as spoken, never "mph", "mbps", "°C", or "m/s".
+        assertITN("sixty miles per hour", "60 miles per hour")
+        assertITN("twenty five megabits per second", "25 megabits per second")
+        assertITN("sixty frames per second", "60 frames per second")
+        assertITN("nine point eight meters per second squared", "9.8 meters per second squared")
+        assertITN("It's thirty degrees celsius.", "It's 30 degrees celsius.")
+        assertITN("It's seventy two degrees Fahrenheit outside.", "It's 72 degrees Fahrenheit outside.")
+        assertITN("three astronomical units", "three astronomical units")
+        assertITN("two watt hours", "two watt hours")
+    }
+
+    /// Every unit word, with a small, a large, and a decimal number in front. This is the guard
+    /// against a FluidAudio update that starts abbreviating a unit it leaves alone today.
+    func testEveryMeasureUnitSurvivesTheEngine() {
+        XCTAssertGreaterThan(InverseTextNormalization.measureUnitWords.count, 150)
+        for unit in InverseTextNormalization.measureUnitWords.sorted() {
+            assertITN("three \(unit)", "three \(unit)")
+            assertITN("twenty five \(unit)", "25 \(unit)")
+            assertITN("two point five \(unit)", "2.5 \(unit)")
+            assertITN("It took one thousand two hundred \(unit) today.", "It took 1200 \(unit) today.")
+        }
+    }
+
+    func testMeasureUnitMaskLeavesCurrencyPercentAndDateWordsToTheEngine() {
+        for word in ["percent", "second", "pound", "pounds", "dollar", "dollars", "cent", "cents", "euro", "euros"] {
+            XCTAssertFalse(InverseTextNormalization.measureUnitWords.contains(word), word)
+        }
+        for word in ["hour", "hours", "minutes", "seconds", "meters", "miles", "kilograms", "gigabytes", "feet", "hertz"] {
+            XCTAssertTrue(InverseTextNormalization.measureUnitWords.contains(word), word)
+        }
+        // Only the unit is masked; the number in front still reaches the engine.
+        let (masked, restore) = InverseTextNormalization.maskProtectedSpans(in: "In the past twenty four hours.")
+        XCTAssertEqual(Set(restore.values), ["hours"])
+        XCTAssertTrue(masked.hasPrefix("In the past twenty four "))
+        XCTAssertTrue(masked.hasSuffix("."))
+        // "second" after a month is a date and stays visible; "percent" and "pounds" always do.
+        XCTAssertTrue(InverseTextNormalization.maskProtectedSpans(in: "It's due March second.").restore.isEmpty)
+        XCTAssertTrue(InverseTextNormalization.maskProtectedSpans(in: "twenty five percent").restore.isEmpty)
+        XCTAssertTrue(InverseTextNormalization.maskProtectedSpans(in: "five pounds").restore.isEmpty)
+    }
+
+    func testMeasureUnitMaskKeepsCurrencyDatesPercentagesAndClocks() {
+        // Currency
+        assertITN("five dollars and fifty cents", "$5.50")
+        assertITN("It cost five dollars and fifty cents for three hours.", "It cost $5.50 for three hours.")
+        assertITN("one point five million dollars in three hours", "$1.5 million in three hours")
+        assertITN("twenty dollars an hour", "$20 an hour")
+        assertITN("it costs five dollars per hour", "it costs $5 per hour")
+        assertITN("five euros", "five euros")
+        assertITN("five pounds", "five pounds")
+        assertITN("twenty five pounds", "25 pounds")
+        // Dates, including "second" as a day of the month
+        assertITN("January fifth twenty twenty five", "January 5, 2025")
+        assertITN("March second", "March 2")
+        assertITN("It's due March second.", "It's due March 2.")
+        assertITN("March twenty second", "March 22")
+        assertITN("May second two thousand twenty five", "May 2, 2025")
+        assertITN("March second, three hours later", "March 2, three hours later")
+        assertITN(
+            "On March twenty second we ran twenty six miles in four hours.",
+            "On March 22 we ran 26 miles in four hours.")
+        // Percentages
+        assertITN("twenty five percent", "25%")
+        assertITN("We grew twenty five percent in six months.", "We grew 25% in six months.")
+        // Clocks
+        assertITN("three thirty p.m.", "3:30 p.m.")
+        assertITN("Meet at three thirty p.m. for two hours.", "Meet at 3:30 p.m. for two hours.")
+        // Large numbers, small numbers, ordinals, and code next to a unit
+        assertITN("one thousand two hundred", "1200")
+        assertITN("forty two", "42")
+        assertITN("I need forty two widgets in ten seconds.", "I need 42 widgets in ten seconds.")
+        assertITN("two kids and three dogs", "two kids and three dogs")
+        assertITN("The second minute was worse.", "The second minute was worse.")
+        assertITN("one second", "one second")
+        assertITN(
+            "Set `timeout_hours` to twenty four hours in config.json.",
+            "Set `timeout_hours` to 24 hours in config.json.")
+    }
+
     func testNeverManglesCodeFilesOrURLs() {
         let untouched = [
             "Open App.swift and fix the bug.",

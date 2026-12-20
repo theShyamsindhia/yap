@@ -124,6 +124,12 @@ public struct YapThinClientBackoff: Equatable, Sendable {
 /// words it has so far come back with each. `finish()` sends what is left and asks for the
 /// text.
 ///
+/// Where the text is depends on what is streamed. A dictation gathers on the Mac, and its
+/// text is what `finish` answers. An Ambient or meeting piece is read as it arrives and
+/// answered with its own words, and `finish` then answers with none (macOS 0.1.85:
+/// `rawText: ""`). So those words are kept here as they come in, piece by piece, and are
+/// the stream's text when `finish` has none of its own.
+///
 /// The first thing that goes wrong ends it, whatever it is: `503 busy` because the Mac's
 /// owner started dictating there, a timeout, the network going away, an answer that cannot
 /// be read. The Mac is told to drop what it holds, no further piece is sent, and
@@ -166,6 +172,8 @@ public actor YapThinClientStream {
     }
 
     public enum Outcome: Equatable, Sendable {
+        /// The Mac's answer. For Ambient or a meeting `rawText` is what the pieces said, put
+        /// together, when `finish` itself carried no text.
         case text(YapComputeStreamFinishResponse)
         /// Read it here: the audio, all of it, and why the Mac did not.
         case fallBack(samples: [Float], failure: YapComputeFailure)
@@ -183,6 +191,9 @@ public actor YapThinClientStream {
     public private(set) var state: State = .streaming
     /// The words the Mac has so far.
     public private(set) var liveText = ""
+    /// What each piece of an Ambient or meeting stream said, by the piece's number. By number
+    /// so that a piece answered twice counts once.
+    private var pieceTexts: [Int: String] = [:]
     /// Pieces the Mac took.
     public private(set) var acceptedChunkCount = 0
 
@@ -226,6 +237,13 @@ public actor YapThinClientStream {
         return nil
     }
 
+    /// Everything the Mac read of an Ambient or meeting stream so far: what each piece said,
+    /// in the order the audio was captured, a space between pieces. Empty for a dictation,
+    /// whose pieces are answered with a preview and not with their words.
+    public var pieceTranscript: String {
+        pieceTexts.keys.sorted().compactMap { pieceTexts[$0] }.joined(separator: " ")
+    }
+
     // MARK: Feeding Audio In
 
     /// Takes the next audio off the microphone. It is always kept for this iPhone; while
@@ -261,16 +279,46 @@ public actor YapThinClientStream {
                 // Cancelled or failed while this piece was on its way: its answer is not wanted.
                 guard state == .streaming || state == .finishing else { break }
                 acceptedChunkCount += 1
-                let words = answer.liveText
-                if !words.isEmpty {
-                    liveText = words
-                }
+                note(answer, seq: chunk.seq)
             } catch {
                 await fail(YapMacComputeAPI.failure(for: error))
                 break
             }
         }
         sender = nil
+    }
+
+    /// Keeps what the Mac said about the piece numbered `seq`.
+    private func note(_ answer: YapComputeStreamChunkResponse, seq: Int) {
+        guard !mode.gathers else {
+            // A dictation: the take so far, read again. The newest reading stands.
+            let words = answer.liveText
+            if !words.isEmpty {
+                liveText = words
+            }
+            return
+        }
+        // Ambient or a meeting: `text` is this piece's words and nobody else's. Empty is a
+        // piece nobody spoke in, or one the Mac had already answered: neither takes back
+        // words that are here.
+        let said = (answer.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !said.isEmpty else { return }
+        pieceTexts[seq] = said
+        liveText = pieceTranscript
+    }
+
+    /// The answer to hand over. A `finish` that carries text has the last word. One that
+    /// carries none, for Ambient or a meeting, is the Mac having said it all already: the
+    /// text is what the pieces said. A dictation is never put together from its previews.
+    private func settled(_ answer: YapComputeStreamFinishResponse) -> YapComputeStreamFinishResponse {
+        guard !mode.gathers,
+              answer.finalText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        else { return answer }
+        let heard = pieceTranscript
+        guard !heard.isEmpty else { return answer }
+        var settled = answer
+        settled.rawText = heard
+        return settled
     }
 
     /// The Mac let go. It is told to drop what it has, and nothing more is sent.
@@ -319,7 +367,7 @@ public actor YapThinClientStream {
             )
             guard state == .finishing else { return .cancelled }
             state = .finished
-            return .text(answer)
+            return .text(settled(answer))
         } catch {
             let failure = YapMacComputeAPI.failure(for: error)
             await fail(failure)
@@ -341,6 +389,21 @@ public actor YapThinClientStream {
     public func abandon(_ failure: YapComputeFailure = .timeout) async -> [Float] {
         await fail(failure)
         return chunker.fallbackSamples
+    }
+}
+
+public extension YapThinClientStream.Outcome {
+    /// The Mac's words for an utterance of Ambient Listening or a meeting, trimmed.
+    ///
+    /// `nil` means this iPhone reads the audio itself, for one of two reasons. The Mac let
+    /// go (`.fallBack`: `503 busy`, a timeout, the network, an answer that cannot be read)
+    /// or the stream was cancelled. Or the Mac answered and there is not a word in it,
+    /// neither in `finish` nor in any piece: that is not taken on trust for audio the voice
+    /// detector heard speech in.
+    var heardByMac: String? {
+        guard case .text(let answer) = self else { return nil }
+        let words = answer.finalText.trimmingCharacters(in: .whitespacesAndNewlines)
+        return words.isEmpty ? nil : words
     }
 }
 

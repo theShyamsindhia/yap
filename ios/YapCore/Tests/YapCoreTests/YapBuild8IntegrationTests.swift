@@ -150,8 +150,8 @@ final class YapBuild8IntegrationTests: XCTestCase {
 
     // MARK: - Keyboard: All 21 Settings Reach the Keys
 
-    /// One row per setting on Settings → Keyboard: how it is changed, and the field of the
-    /// keyboard's runtime settings that has to move with it, and with nothing else.
+    /// One row per setting on Settings → Keyboard: how it is changed, and the one field of
+    /// the keyboard's runtime settings that has to move with it, and with nothing else.
     private typealias Runtime = YapKeyboardRuntimeSettings
     private static let keyboardSettings: [(
         name: String,
@@ -167,9 +167,8 @@ final class YapBuild8IntegrationTests: XCTestCase {
         ("periodShortcut", { $0.periodShortcut = false }, [\Runtime.doubleSpacePeriod]),
         ("adaptiveHitboxes", { $0.adaptiveHitboxes = false }, [\Runtime.adaptiveHitboxes]),
         ("keyboardClicks", { $0.keyboardClicks = false }, [\Runtime.keyboardClicks]),
-        // The master switch is all three haptics at once.
-        ("hapticFeedbackEnabled", { $0.hapticFeedbackEnabled = false },
-         [\Runtime.keyPressHaptics, \Runtime.modifierHaptics, \Runtime.trackpadHaptics]),
+        // The master switch has a field of its own: the three under it stay as they were.
+        ("hapticFeedbackEnabled", { $0.hapticFeedbackEnabled = false }, [\Runtime.hapticFeedbackEnabled]),
         ("hapticKeyPress", { $0.hapticKeyPress = false }, [\Runtime.keyPressHaptics]),
         ("hapticModifiers", { $0.hapticModifiers = false }, [\Runtime.modifierHaptics]),
         ("hapticTrackpad", { $0.hapticTrackpad = false }, [\Runtime.trackpadHaptics]),
@@ -183,13 +182,24 @@ final class YapBuild8IntegrationTests: XCTestCase {
         ("autoReturnToLetters", { $0.autoReturnToLetters = false }, [\Runtime.autoReturnToLetters])
     ]
 
-    /// Every field of the runtime settings, to see which of them a change moved.
+    /// Every stored field of the runtime settings, 21 of them, to see which a change moved.
     private static let runtimeFields: [PartialKeyPath<YapKeyboardRuntimeSettings>] = [
         \Runtime.autoCapitalization, \Runtime.autoCorrection, \Runtime.checkSpelling, \Runtime.predictiveBar,
         \Runtime.enableCapsLock, \Runtime.smartPunctuation, \Runtime.doubleSpacePeriod, \Runtime.adaptiveHitboxes,
-        \Runtime.keyboardClicks, \Runtime.keyPressHaptics, \Runtime.modifierHaptics, \Runtime.trackpadHaptics,
-        \Runtime.keyCallouts, \Runtime.spacebarTrackpad, \Runtime.longPressAlternates, \Runtime.slideChords,
-        \Runtime.autoReturnToLetters, \Runtime.defaultToABC, \Runtime.autoListenOnOpen, \Runtime.showToolbarExtras
+        \Runtime.keyboardClicks, \Runtime.hapticFeedbackEnabled, \Runtime.keyPressHaptics, \Runtime.modifierHaptics,
+        \Runtime.trackpadHaptics, \Runtime.keyCallouts, \Runtime.spacebarTrackpad, \Runtime.longPressAlternates,
+        \Runtime.slideChords, \Runtime.autoReturnToLetters, \Runtime.defaultToABC, \Runtime.autoListenOnOpen,
+        \Runtime.showToolbarExtras
+    ]
+
+    /// The names of the fields `YapKeyboardRuntimeSettings` really stores, as the runtime
+    /// reports them: a field added or dropped there shows up here without being listed.
+    private static let storedRuntimeFieldNames = [
+        "autoCapitalization", "autoCorrection", "checkSpelling", "predictiveBar", "enableCapsLock",
+        "smartPunctuation", "doubleSpacePeriod", "adaptiveHitboxes", "keyboardClicks", "hapticFeedbackEnabled",
+        "keyPressHaptics", "modifierHaptics", "trackpadHaptics", "keyCallouts", "spacebarTrackpad",
+        "longPressAlternates", "slideChords", "autoReturnToLetters", "defaultToABC", "autoListenOnOpen",
+        "showToolbarExtras"
     ]
 
     private func moved(
@@ -231,6 +241,37 @@ final class YapBuild8IntegrationTests: XCTestCase {
         XCTAssertEqual(Set(Self.keyboardSettings.flatMap(\.moved)), Set(Self.runtimeFields))
     }
 
+    func testTheRuntimeSettingsStore21FieldsOneForEachSetting() {
+        // What the struct stores, read off it and not off a list kept here: 21, no more.
+        let stored = Mirror(reflecting: YapKeyboardRuntimeSettings.default).children.compactMap(\.label)
+        XCTAssertEqual(stored.count, 21)
+        XCTAssertEqual(stored.count, YapKeyboardPreferences.userConfigurableCount)
+        XCTAssertEqual(stored, Self.storedRuntimeFieldNames)
+        XCTAssertEqual(Self.runtimeFields.count, 21)
+        XCTAssertEqual(Set(Self.runtimeFields).count, 21)
+
+        // One setting, one field: every row names exactly one, and no two the same.
+        XCTAssertTrue(Self.keyboardSettings.allSatisfy { $0.moved.count == 1 })
+        XCTAssertEqual(Set(Self.keyboardSettings.flatMap(\.moved)).count, 21)
+
+        // And each on its own, from a start where every other setting is already changed:
+        // putting one back moves its field back and leaves the other twenty where they are.
+        var everyChange = YapKeyboardPreferences.default
+        for setting in Self.keyboardSettings {
+            setting.change(&everyChange)
+        }
+        let allChanged = YapKeyboardRuntimeSettings(preferences: everyChange)
+        XCTAssertEqual(moved(from: .default, to: allChanged), Set(Self.runtimeFields))
+        for (index, setting) in Self.keyboardSettings.enumerated() {
+            var preferences = YapKeyboardPreferences.default
+            for (other, change) in Self.keyboardSettings.enumerated() where other != index {
+                change.change(&preferences)
+            }
+            let runtime = YapKeyboardRuntimeSettings(preferences: preferences)
+            XCTAssertEqual(moved(from: allChanged, to: runtime), Set(setting.moved), setting.name)
+        }
+    }
+
     func testEverySettingChangedAtOnceChangesEveryRuntimeField() {
         var preferences = YapKeyboardPreferences.default
         for setting in Self.keyboardSettings {
@@ -241,28 +282,96 @@ final class YapBuild8IntegrationTests: XCTestCase {
             YapKeyboardRuntimeSettings(
                 autoCapitalization: false, autoCorrection: false, checkSpelling: false, predictiveBar: false,
                 enableCapsLock: false, smartPunctuation: false, doubleSpacePeriod: false, adaptiveHitboxes: false,
-                keyboardClicks: false, keyPressHaptics: false, modifierHaptics: false, trackpadHaptics: false,
-                keyCallouts: false, spacebarTrackpad: false, longPressAlternates: false, slideChords: false,
-                autoReturnToLetters: false, defaultToABC: true, autoListenOnOpen: false, showToolbarExtras: false
+                keyboardClicks: false, hapticFeedbackEnabled: false, keyPressHaptics: false, modifierHaptics: false,
+                trackpadHaptics: false, keyCallouts: false, spacebarTrackpad: false, longPressAlternates: false,
+                slideChords: false, autoReturnToLetters: false, defaultToABC: true, autoListenOnOpen: false,
+                showToolbarExtras: false
             )
         )
     }
 
-    func testTheHapticMasterSwitchWinsOverEachHaptic() {
+    func testTheHapticMasterSwitchSilencesEveryHapticAndKeepsEachChoice() throws {
+        // Off, with all three under it on: nothing is felt, and each still says "on".
         var preferences = YapKeyboardPreferences.default
         preferences.hapticFeedbackEnabled = false
         var runtime = YapKeyboardRuntimeSettings(preferences: preferences)
-        XCTAssertFalse(runtime.keyPressHaptics)
-        XCTAssertFalse(runtime.modifierHaptics)
-        XCTAssertFalse(runtime.trackpadHaptics)
-
-        // Back on, each is what its own switch says.
-        preferences.hapticFeedbackEnabled = true
-        preferences.hapticModifiers = false
-        runtime = YapKeyboardRuntimeSettings(preferences: preferences)
-        XCTAssertTrue(runtime.keyPressHaptics)
-        XCTAssertFalse(runtime.modifierHaptics)
+        XCTAssertFalse(runtime.hapticFeedbackEnabled)
+        XCTAssertFalse(runtime.effectiveKeyPressHaptics)
+        XCTAssertFalse(runtime.effectiveModifierHaptics)
+        XCTAssertFalse(runtime.effectiveTrackpadHaptics)
+        XCTAssertTrue(runtime.keyPressHaptics, "what was chosen for letters is kept")
+        XCTAssertTrue(runtime.modifierHaptics)
         XCTAssertTrue(runtime.trackpadHaptics)
+
+        // Every mix of the three: the master switch off silences all of them and changes
+        // none; back on, each is felt exactly when its own switch says so.
+        for mix in 0..<8 {
+            let (keys, modifiers, trackpad) = (mix & 1 != 0, mix & 2 != 0, mix & 4 != 0)
+            preferences = YapKeyboardPreferences(
+                hapticFeedbackEnabled: false, hapticKeyPress: keys, hapticModifiers: modifiers, hapticTrackpad: trackpad
+            )
+            runtime = YapKeyboardRuntimeSettings(preferences: preferences)
+            XCTAssertEqual(
+                [runtime.keyPressHaptics, runtime.modifierHaptics, runtime.trackpadHaptics],
+                [keys, modifiers, trackpad],
+                "mix \(mix): each choice is carried over as it was set"
+            )
+            XCTAssertEqual(
+                [runtime.effectiveKeyPressHaptics, runtime.effectiveModifierHaptics, runtime.effectiveTrackpadHaptics],
+                [false, false, false],
+                "mix \(mix): nothing is felt"
+            )
+            // The keyboard feels what Settings says it does.
+            XCTAssertEqual(runtime.effectiveKeyPressHaptics, preferences.effectiveKeyPressHaptics)
+            XCTAssertEqual(runtime.effectiveModifierHaptics, preferences.effectiveModifierHaptics)
+            XCTAssertEqual(runtime.effectiveTrackpadHaptics, preferences.effectiveTrackpadHaptics)
+
+            preferences.hapticFeedbackEnabled = true
+            runtime = YapKeyboardRuntimeSettings(preferences: preferences)
+            XCTAssertTrue(runtime.hapticFeedbackEnabled)
+            XCTAssertEqual(
+                [runtime.effectiveKeyPressHaptics, runtime.effectiveModifierHaptics, runtime.effectiveTrackpadHaptics],
+                [keys, modifiers, trackpad],
+                "mix \(mix): back on, each as it was chosen"
+            )
+            XCTAssertEqual(runtime.effectiveKeyPressHaptics, preferences.effectiveKeyPressHaptics)
+            XCTAssertEqual(runtime.effectiveModifierHaptics, preferences.effectiveModifierHaptics)
+            XCTAssertEqual(runtime.effectiveTrackpadHaptics, preferences.effectiveTrackpadHaptics)
+        }
+
+        // The switch on a keyboard that is open: the settings it is handed say the same.
+        var on = YapKeyboardPreferences.default
+        on.hapticModifiers = false
+        var off = on
+        off.hapticFeedbackEnabled = false
+        let update = YapKeyboardPreferenceUpdate.resolve(from: on, to: off)
+        XCTAssertFalse(update.settings.effectiveKeyPressHaptics)
+        XCTAssertFalse(update.settings.effectiveTrackpadHaptics)
+        XCTAssertTrue(update.settings.keyPressHaptics)
+        XCTAssertFalse(update.settings.modifierHaptics)
+
+        // What is felt is asked through the three helpers and nowhere through a kind's own
+        // switch, which no longer knows about the master switch.
+        let feedback = code(try source("Shared/Keyboard/YapKeyboardFeedback.swift"))
+        for own in ["settings.keyPressHaptics", "settings.modifierHaptics", "settings.trackpadHaptics"] {
+            XCTAssertFalse(feedback.contains(own), "\(own) skips the master switch")
+        }
+        XCTAssertTrue(feedback.contains("if settings.effectiveKeyPressHaptics { light.impactOccurred() }"))
+        XCTAssertTrue(feedback.contains("if settings.effectiveModifierHaptics { light.impactOccurred() }"))
+        XCTAssertTrue(feedback.contains("if settings.effectiveTrackpadHaptics { medium.impactOccurred() }"))
+        XCTAssertTrue(feedback.contains("guard settings.effectiveTrackpadHaptics, now - lastSelectionAt >= Self.selectionInterval else { return }"))
+        XCTAssertTrue(feedback.contains("guard settings.effectiveModifierHaptics else { return }"))
+        // Nothing else that is shipped reads a haptic off the runtime settings.
+        for path in ["Shared/Keyboard", "YapKeyboard", "Yap/Views"] {
+            let folder = ios.appendingPathComponent(path)
+            let files = try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)
+            for file in files where file.pathExtension == "swift" {
+                let text = code(try String(contentsOf: file, encoding: .utf8))
+                for own in [".keyPressHaptics", ".modifierHaptics", ".trackpadHaptics"] {
+                    XCTAssertFalse(text.contains(own), "\(file.lastPathComponent) reads \(own)")
+                }
+            }
+        }
     }
 
     func testKeyboardSettingsThatWereSavedAreWhatTheKeyboardReads() {
@@ -1582,6 +1691,266 @@ final class YapBuild8IntegrationTests: XCTestCase {
         XCTAssertEqual(kept, utterance)
     }
 
+    // MARK: - Thin Client: What macOS 0.1.85 Really Answers for Ambient and Meetings
+
+    /// A paired Mac on macOS 0.1.85, as `PhoneSyncCompute.swift` there answers a stream of
+    /// Ambient Listening or a meeting, byte for byte in its field names and their nulls.
+    ///
+    /// Each piece is recognized as it arrives and answered with its own words
+    /// (`PhoneSyncStreamSpeechChunk`: `sessionId`, `seq`, `text`, `durationSeconds`,
+    /// `elapsedMs`); nothing is gathered, so `finish` (`PhoneSyncStreamFinishResponse`)
+    /// says `rawText: ""`, `polishedText: null`, `modelUsed: null`, `audioSeconds: 0`.
+    /// `busyAt` is where its owner starts dictating: `503` with `code: "busy"` from then on.
+    private final class Mac0185: YapSyncTransport, @unchecked Sendable {
+        enum Step: Equatable {
+            case chunk(Int)
+            case finish
+        }
+
+        private let lock = NSLock()
+        private let pieces: [Int: String]
+        private let busyAt: Step?
+        private var sent: [String] = []
+        private var taken: [YapComputeStreamChunkRequest] = []
+        private var finished: [YapComputeStreamFinishRequest] = []
+        private var dropped: [String] = []
+
+        /// - Parameter pieces: what the recognizer makes of each piece, by its `seq`. A piece
+        ///   that is not listed had nobody speaking in it: `text` is `""`.
+        init(pieces: [Int: String], busyAt: Step? = nil) {
+            self.pieces = pieces
+            self.busyAt = busyAt
+        }
+
+        var paths: [String] { read { sent } }
+        var chunks: [YapComputeStreamChunkRequest] { read { taken } }
+        var finishes: [YapComputeStreamFinishRequest] { read { finished } }
+        var cancelled: [String] { read { dropped } }
+
+        private func read<Value>(_ body: () -> Value) -> Value {
+            lock.lock()
+            defer { lock.unlock() }
+            return body()
+        }
+
+        private static let busy = YapHTTPResponse(
+            status: 503, body: Data(#"{"error":"Mac is busy dictating","code":"busy"}"#.utf8)
+        )
+
+        func send(_ request: YapHTTPRequest, to endpoint: YapSyncEndpoint, timeout: TimeInterval) async throws -> YapHTTPResponse {
+            lock.lock()
+            defer { lock.unlock() }
+            sent.append(request.path)
+            switch request.path {
+            case YapRemoteMacAPI.streamChunkPath:
+                let chunk = try JSONDecoder().decode(YapComputeStreamChunkRequest.self, from: request.body)
+                if busyAt == .chunk(chunk.seq) { return Self.busy }
+                taken.append(chunk)
+                let seconds = Double((chunk.audio?.count ?? 0) / 2) / 16_000
+                let text = pieces[chunk.seq] ?? ""
+                return YapHTTPResponse(status: 200, body: Data(
+                    #"{"sessionId":"\#(chunk.sessionId)","seq":\#(chunk.seq),"text":"\#(text)","durationSeconds":\#(seconds),"elapsedMs":41}"#.utf8
+                ))
+            case YapRemoteMacAPI.streamFinishPath:
+                let finish = try JSONDecoder().decode(YapComputeStreamFinishRequest.self, from: request.body)
+                finished.append(finish)
+                if busyAt == .finish { return Self.busy }
+                return YapHTTPResponse(status: 200, body: Data(
+                    #"{"sessionId":"\#(finish.sessionId)","rawText":"","polishedText":null,"modelUsed":null,"elapsedMs":2,"audioSeconds":0,"polishApplied":false}"#.utf8
+                ))
+            default:
+                let cancel = try JSONDecoder().decode(YapComputeStreamCancelRequest.self, from: request.body)
+                dropped.append(cancel.sessionId)
+                return YapHTTPResponse(status: 200, body: Data(
+                    #"{"sessionId":"\#(cancel.sessionId)","cancelled":true}"#.utf8
+                ))
+            }
+        }
+    }
+
+    /// One utterance of 3.2 seconds, as the voice activity detector hands it over, through
+    /// the real requests: two pieces (2 s and 1.2 s), then `finish`.
+    private func streamUtterance(
+        to mac: Mac0185,
+        mode: YapComputeStreamMode,
+        sessionId: String
+    ) async -> (outcome: YapThinClientStream.Outcome, stream: YapThinClientStream, utterance: [Float]) {
+        let stream = YapThinClientStream(
+            macID: studioID,
+            mode: mode,
+            sessionId: sessionId,
+            transport: .remoteMac(studio(), api: YapRemoteMacAPI(transport: mac))
+        )
+        let utterance = audio(seconds: 3.2)
+        await stream.append(utterance)
+        let outcome = await stream.finish(applyPolish: false)
+        return (outcome, stream, utterance)
+    }
+
+    func testAmbientAndMeetingStreamsKeepTheWordsTheMacSentWithEachPiece() async {
+        for mode in [YapComputeStreamMode.ambient, .meeting] {
+            let mac = Mac0185(pieces: [0: "first part", 1: "second part"])
+            let (outcome, stream, utterance) = await streamUtterance(to: mac, mode: mode, sessionId: "\(mode.rawValue)-utterance")
+
+            // The Mac's words, not a fallback: this iPhone's recognizer is not asked.
+            guard case .text(let answer) = outcome else {
+                return XCTFail("\(mode): \(outcome)")
+            }
+            XCTAssertEqual(answer.rawText, "first part second part", "\(mode)")
+            XCTAssertNil(answer.polishedText, "\(mode)")
+            XCTAssertEqual(answer.finalText, "first part second part", "\(mode)")
+            XCTAssertEqual(answer.sessionId, "\(mode.rawValue)-utterance")
+            XCTAssertEqual(outcome.heardByMac, "first part second part", "\(mode): what the timeline gets")
+
+            // It went over as two pieces in this mode, every sample once, and was finished
+            // without polish. Nothing was cancelled: the Mac did all of it.
+            XCTAssertEqual(mac.chunks.map(\.seq), [0, 1], "\(mode)")
+            XCTAssertTrue(mac.chunks.allSatisfy { $0.mode == mode && $0.format == "pcm16k" && $0.sampleRate == 16_000 })
+            XCTAssertEqual(mac.chunks.reduce(0) { $0 + ($1.audio?.count ?? 0) / 2 }, utterance.count)
+            XCTAssertEqual(mac.finishes, [
+                YapComputeStreamFinishRequest(sessionId: "\(mode.rawValue)-utterance", mode: mode, applyPolish: false)
+            ])
+            XCTAssertEqual(mac.paths, [
+                YapRemoteMacAPI.streamChunkPath, YapRemoteMacAPI.streamChunkPath, YapRemoteMacAPI.streamFinishPath
+            ], "\(mode)")
+            XCTAssertEqual(mac.cancelled, [], "\(mode)")
+            let state = await stream.state
+            XCTAssertEqual(state, .finished, "\(mode)")
+            let failure = await stream.failure
+            XCTAssertNil(failure, "\(mode)")
+            let kept = await stream.pieceTranscript
+            XCTAssertEqual(kept, "first part second part", "\(mode)")
+            let live = await stream.liveText
+            XCTAssertEqual(live, "first part second part", "\(mode)")
+        }
+    }
+
+    func testAPieceNobodySpokeInAddsNothingToWhatTheMacHeard() async {
+        // Speech, then two seconds of nothing: the Mac answers the quiet piece with `""`.
+        let trailing = Mac0185(pieces: [0: "first part"])
+        let (afterSpeech, _, _) = await streamUtterance(to: trailing, mode: .ambient, sessionId: "quiet-end")
+        XCTAssertEqual(afterSpeech.heardByMac, "first part")
+        XCTAssertEqual(trailing.cancelled, [])
+
+        // And the other way round: no stray space, and the words that came are kept.
+        let leading = Mac0185(pieces: [1: "second part"])
+        let (beforeSpeech, _, _) = await streamUtterance(to: leading, mode: .meeting, sessionId: "quiet-start")
+        XCTAssertEqual(beforeSpeech.heardByMac, "second part")
+    }
+
+    func testAMacWithNoWordsAtAllHandsTheUtteranceToThisIPhone() async {
+        // Every request answered `200`, and not a word in any of them.
+        let mac = Mac0185(pieces: [:])
+        let (outcome, stream, _) = await streamUtterance(to: mac, mode: .ambient, sessionId: "silent")
+        guard case .text(let answer) = outcome else {
+            return XCTFail("\(outcome)")
+        }
+        XCTAssertEqual(answer.rawText, "")
+        // `nil` is "read it here": the utterance is not dropped on the Mac's say-so.
+        XCTAssertNil(outcome.heardByMac)
+        // The Mac did nothing wrong: it is not cancelled, and not held back afterwards.
+        XCTAssertEqual(mac.cancelled, [])
+        let failure = await stream.failure
+        XCTAssertNil(failure)
+    }
+
+    func testABusyMac0185StillCancelsAndFallsBackWhateverItHadAlreadySaid() async {
+        // The Mac's owner starts dictating there after the first piece was answered.
+        for mode in [YapComputeStreamMode.ambient, .meeting] {
+            let mac = Mac0185(pieces: [0: "first part", 1: "second part"], busyAt: .chunk(1))
+            let (outcome, stream, utterance) = await streamUtterance(to: mac, mode: mode, sessionId: "busy-piece")
+            guard case .fallBack(let samples, let why) = outcome else {
+                return XCTFail("\(mode): \(outcome)")
+            }
+            XCTAssertEqual(why, .busy, "\(mode)")
+            // All of the audio, from the first sample: half a transcript is not kept.
+            XCTAssertEqual(samples, utterance, "\(mode)")
+            XCTAssertNil(outcome.heardByMac, "\(mode): the first piece's words are not passed off as the utterance")
+            XCTAssertEqual(mac.chunks.map(\.seq), [0], "\(mode)")
+            XCTAssertEqual(mac.finishes, [], "\(mode): a stream that failed is not finished")
+            XCTAssertEqual(mac.cancelled, ["busy-piece"], "\(mode): cancelled on the Mac, once")
+            XCTAssertEqual(mac.paths.last, YapRemoteMacAPI.streamCancelPath, "\(mode)")
+            let state = await stream.state
+            XCTAssertEqual(state, .failed(.busy), "\(mode)")
+        }
+
+        // Busy from the first piece: nothing was ever said.
+        let atOnce = Mac0185(pieces: [0: "first part", 1: "second part"], busyAt: .chunk(0))
+        let (refused, _, whole) = await streamUtterance(to: atOnce, mode: .ambient, sessionId: "busy-first")
+        guard case .fallBack(let all, .busy) = refused else {
+            return XCTFail("\(refused)")
+        }
+        XCTAssertEqual(all, whole)
+        XCTAssertNil(refused.heardByMac)
+        XCTAssertEqual(atOnce.chunks, [])
+        XCTAssertEqual(atOnce.cancelled, ["busy-first"])
+
+        // Busy at `finish`, with both pieces answered: still a fallback, for the whole of it.
+        let atTheEnd = Mac0185(pieces: [0: "first part", 1: "second part"], busyAt: .finish)
+        let (late, lateStream, spoken) = await streamUtterance(to: atTheEnd, mode: .meeting, sessionId: "busy-finish")
+        guard case .fallBack(let everything, .busy) = late else {
+            return XCTFail("\(late)")
+        }
+        XCTAssertEqual(everything, spoken)
+        XCTAssertNil(late.heardByMac)
+        XCTAssertEqual(atTheEnd.chunks.map(\.seq), [0, 1])
+        XCTAssertEqual(atTheEnd.cancelled, ["busy-finish"])
+        let heardBefore = await lateStream.pieceTranscript
+        XCTAssertEqual(heardBefore, "first part second part", "it had the words, and they are not used")
+    }
+
+    func testADictationIsNeverPutTogetherFromItsPreviews() async {
+        // A dictation's pieces are answered with a preview of the take so far, and its text
+        // is `finish`'s alone. A Mac that reads the whole take and finds nothing has found
+        // nothing: the previews are not handed over in its place.
+        let quiet = YapThinClientStream.Transport(
+            sendChunk: { YapComputeStreamChunkResponse(sessionId: $0.sessionId, seq: $0.seq, partialText: "ship the") },
+            finish: { YapComputeStreamFinishResponse(sessionId: $0.sessionId, rawText: "") },
+            cancel: { _ in }
+        )
+        let stream = YapThinClientStream(macID: studioID, mode: .dictation, sessionId: "dictation-6", transport: quiet)
+        await stream.append(audio(seconds: 2.4))
+        guard case .text(let answer) = await stream.finish() else {
+            return XCTFail("a dictation that finished")
+        }
+        XCTAssertEqual(answer.rawText, "")
+        let live = await stream.liveText
+        XCTAssertEqual(live, "ship the", "the preview is still what is shown while talking")
+        let pieces = await stream.pieceTranscript
+        XCTAssertEqual(pieces, "")
+
+        XCTAssertTrue(YapComputeStreamMode.dictation.gathers)
+        XCTAssertFalse(YapComputeStreamMode.ambient.gathers)
+        XCTAssertFalse(YapComputeStreamMode.meeting.gathers)
+
+        // A `finish` that does carry text has the last word, in any mode.
+        let own = YapThinClientStream.Transport(
+            sendChunk: { YapComputeStreamChunkResponse(sessionId: $0.sessionId, seq: $0.seq, text: "piece \($0.seq)") },
+            finish: { YapComputeStreamFinishResponse(sessionId: $0.sessionId, rawText: "the whole of it") },
+            cancel: { _ in }
+        )
+        let meeting = YapThinClientStream(macID: studioID, mode: .meeting, transport: own)
+        await meeting.append(audio(seconds: 3.2))
+        let outcome = await meeting.finish(applyPolish: false)
+        XCTAssertEqual(outcome.heardByMac, "the whole of it")
+    }
+
+    func testAQuietPieceInTheMiddleLeavesOneSpaceBetweenTheWords() async {
+        // Three pieces, and nobody spoke in the second: the Mac answers it `text: ""`, and
+        // the words on either side are joined by one space, in the order they were said.
+        let mac = Mac0185(pieces: [0: "first part", 2: "third part"])
+        let stream = YapThinClientStream(
+            macID: studioID,
+            mode: .ambient,
+            sessionId: "quiet-middle",
+            transport: .remoteMac(studio(), api: YapRemoteMacAPI(transport: mac))
+        )
+        await stream.append(audio(seconds: 5.5))
+        let outcome = await stream.finish(applyPolish: false)
+        XCTAssertEqual(mac.chunks.map(\.seq), [0, 1, 2])
+        XCTAssertEqual(outcome.heardByMac, "first part third part")
+    }
+
     func testAMacThatJustLetGoIsLeftAloneForAMoment() {
         let now = Date(timeIntervalSince1970: 1_766_200_000)
         var backoff = YapThinClientBackoff()
@@ -1645,6 +2014,13 @@ final class YapBuild8IntegrationTests: XCTestCase {
         XCTAssertTrue(onMac.contains("return await stream.finish(applyPolish: false)"))
         XCTAssertTrue(onMac.contains("compute.streamEnded(handle.macID, failure)"))
         XCTAssertTrue(onMac.contains("return nil"))
+        // What the Mac heard is what its pieces said (`heardByMac`), not `finish`'s
+        // `rawText`, which macOS 0.1.85 leaves empty for Ambient and meetings. With no word
+        // from the Mac at all the answer is `nil`, and the same utterance is read here.
+        XCTAssertTrue(onMac.contains("let heard = outcome?.heardByMac"))
+        XCTAssertTrue(onMac.contains("return heard"))
+        XCTAssertFalse(onMac.contains("answer.rawText"), "the Mac's words were thrown away here")
+        XCTAssertTrue(transcribe.contains("if let heardByMac = await transcribeOnPairedMac(utterance, isMeeting: isMeeting) {\n            return heardByMac\n        }"))
 
         // The Ambient tab says where the audio goes from the moment listening starts, and
         // makes no claim about the connection that is not true of it: Yap Sync is not

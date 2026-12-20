@@ -8,9 +8,14 @@ import Foundation
 ///
 ///     session.settings = YapKeyboardRuntimeSettings(preferences: store.loadKeyboardPreferences())
 ///
-/// Every one of the 21 settings in `YapKeyboardPreferences` lands in a field here
-/// (`init(preferences:)`). It lives in YapCore, next to the preferences, so that mapping
-/// is unit tested; the keyboard extension and the in-app sandbox both read it from there.
+/// Each of the 21 settings in `YapKeyboardPreferences` has a field of its own here, 21 in
+/// all, and `init(preferences:)` copies it as it was set: nothing is folded into anything
+/// else. It lives in YapCore, next to the preferences, so that mapping is unit tested; the
+/// keyboard extension and the in-app sandbox both read it from there.
+///
+/// The haptics are four of them: the master switch and the three kinds it stands over. What
+/// is felt is `effectiveKeyPressHaptics`, `effectiveModifierHaptics` and
+/// `effectiveTrackpadHaptics`, and those are what the feedback code asks.
 ///
 /// The field's own traits still apply on top: a setting can switch a behavior off, never
 /// on where the field forbids it.
@@ -38,11 +43,16 @@ public struct YapKeyboardRuntimeSettings: Equatable, Sendable {
 
     /// Play the system key click.
     public var keyboardClicks: Bool
-    /// A light tap for letters and Space.
+    /// The master switch for the three haptics below. Off, none of them is felt, and each
+    /// still says what the user chose for it.
+    public var hapticFeedbackEnabled: Bool
+    /// A light tap for letters and Space, when `hapticFeedbackEnabled` is on.
     public var keyPressHaptics: Bool
-    /// A tap for Shift, Delete, 123, Return, Globe and the microphone.
+    /// A tap for Shift, Delete, 123, Return, Globe and the microphone, when
+    /// `hapticFeedbackEnabled` is on.
     public var modifierHaptics: Bool
-    /// Taps while the space bar moves the cursor or an alternate is picked.
+    /// Taps while the space bar moves the cursor or an alternate is picked, when
+    /// `hapticFeedbackEnabled` is on.
     public var trackpadHaptics: Bool
     /// Show the magnified letter above a pressed key.
     public var keyCallouts: Bool
@@ -77,6 +87,7 @@ public struct YapKeyboardRuntimeSettings: Equatable, Sendable {
         doubleSpacePeriod: Bool = true,
         adaptiveHitboxes: Bool = true,
         keyboardClicks: Bool = true,
+        hapticFeedbackEnabled: Bool = true,
         keyPressHaptics: Bool = true,
         modifierHaptics: Bool = true,
         trackpadHaptics: Bool = true,
@@ -98,6 +109,7 @@ public struct YapKeyboardRuntimeSettings: Equatable, Sendable {
         self.doubleSpacePeriod = doubleSpacePeriod
         self.adaptiveHitboxes = adaptiveHitboxes
         self.keyboardClicks = keyboardClicks
+        self.hapticFeedbackEnabled = hapticFeedbackEnabled
         self.keyPressHaptics = keyPressHaptics
         self.modifierHaptics = modifierHaptics
         self.trackpadHaptics = trackpadHaptics
@@ -112,25 +124,35 @@ public struct YapKeyboardRuntimeSettings: Equatable, Sendable {
     }
 
     public static let `default` = YapKeyboardRuntimeSettings()
+
+    // MARK: What is felt
+
+    /// Letters and Space are felt: the master switch and their own are both on.
+    public var effectiveKeyPressHaptics: Bool { hapticFeedbackEnabled && keyPressHaptics }
+    /// Shift, Delete, 123, Return, Globe and the microphone are felt.
+    public var effectiveModifierHaptics: Bool { hapticFeedbackEnabled && modifierHaptics }
+    /// The trackpad and the alternates are felt.
+    public var effectiveTrackpadHaptics: Bool { hapticFeedbackEnabled && trackpadHaptics }
 }
 
 // MARK: - From the User's Preferences
 
 public extension YapKeyboardRuntimeSettings {
     /// What the keyboard does for these preferences: every setting on Settings → Keyboard,
-    /// one for one.
+    /// one for one, 21 settings into 21 fields.
     ///
     ///   Typing & Autocorrect      autoCapitalization, autoCorrection, checkSpelling,
     ///                             predictiveTextBar, enableCapsLock, smartPunctuation,
     ///                             periodShortcut, adaptiveHitboxes
-    ///   Touch, Sound & Feedback   keyboardClicks, hapticFeedbackEnabled (the master switch
-    ///                             over hapticKeyPress, hapticModifiers and hapticTrackpad),
-    ///                             keyPressCallouts, spacebarTrackpad, longPressAlternates,
-    ///                             slideChords
+    ///   Touch, Sound & Feedback   keyboardClicks, hapticFeedbackEnabled, hapticKeyPress,
+    ///                             hapticModifiers, hapticTrackpad, keyPressCallouts,
+    ///                             spacebarTrackpad, longPressAlternates, slideChords
     ///   Voice & Layout            defaultDeckMode, autoListenOnKeyboardOpen,
     ///                             showToolbarExtras, autoReturnToLetters
     ///
-    /// The three haptics are what is really felt: each is off when the master switch is.
+    /// Each haptic is copied as its own switch stands, whatever the master switch says, so
+    /// turning the master switch back on brings back exactly what was chosen. What is felt
+    /// meanwhile is `effectiveKeyPressHaptics` and its two neighbors.
     init(preferences: YapKeyboardPreferences) {
         self.init(
             autoCapitalization: preferences.autoCapitalization,
@@ -142,9 +164,10 @@ public extension YapKeyboardRuntimeSettings {
             doubleSpacePeriod: preferences.periodShortcut,
             adaptiveHitboxes: preferences.adaptiveHitboxes,
             keyboardClicks: preferences.keyboardClicks,
-            keyPressHaptics: preferences.effectiveKeyPressHaptics,
-            modifierHaptics: preferences.effectiveModifierHaptics,
-            trackpadHaptics: preferences.effectiveTrackpadHaptics,
+            hapticFeedbackEnabled: preferences.hapticFeedbackEnabled,
+            keyPressHaptics: preferences.hapticKeyPress,
+            modifierHaptics: preferences.hapticModifiers,
+            trackpadHaptics: preferences.hapticTrackpad,
             keyCallouts: preferences.keyPressCallouts,
             spacebarTrackpad: preferences.spacebarTrackpad,
             longPressAlternates: preferences.longPressAlternates,

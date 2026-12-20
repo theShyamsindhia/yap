@@ -1522,7 +1522,7 @@ final class YapSpeechService: NSObject, ObservableObject {
     /// a moment and never a word: the same audio is read here.
     private func transcribe(_ utterance: YapUtterance, preferred: YapSpeechEngine, isMeeting: Bool) async -> String? {
         if let heardByMac = await transcribeOnPairedMac(utterance, isMeeting: isMeeting) {
-            return heardByMac.isEmpty ? nil : heardByMac
+            return heardByMac
         }
         if canUseParakeet(preferred) {
             // The same deadlines and fallbacks as a dictation: Ambient runs for hours in
@@ -1540,11 +1540,17 @@ final class YapSpeechService: NSObject, ObservableObject {
     /// Sends one finished utterance (what the voice activity detector cut out of Ambient
     /// Listening or a meeting) to a paired Mac as a stream, and returns what it heard.
     ///
+    /// The Mac reads an Ambient or meeting stream a piece at a time and answers each piece
+    /// with its words; its `finish` then carries none (macOS 0.1.85: `rawText: ""`). The
+    /// stream keeps what the pieces said, and that is what comes back here.
+    ///
     /// `nil` means this iPhone reads it: no stream is wanted or possible, or the Mac
     /// answered `503 busy` (its owner started dictating there, and that comes first), took
     /// too long, went out of reach, or gave an answer that could not be read. In each of
     /// those the stream is cancelled on the Mac and that Mac is left alone for a moment.
-    /// An empty string is the Mac saying nothing was said.
+    /// It is `nil` too when the Mac answered every request and not one had a word in it:
+    /// the Mac did nothing wrong and is not held back, and the utterance is read here
+    /// rather than dropped. Never an empty string.
     private func transcribeOnPairedMac(_ utterance: YapUtterance, isMeeting: Bool) async -> String? {
         guard let compute = pairedMacCompute, utterance.samples.count >= 1_600 else { return nil }
         // What is known of the Macs is kept fresh while Ambient Listening runs.
@@ -1564,17 +1570,19 @@ final class YapSpeechService: NSObject, ObservableObject {
         }
         let failure: YapComputeFailure
         switch outcome {
-        case .text(let answer)?:
+        case .text?:
             compute.streamEnded(handle.macID, nil)
             noteAmbientStreamTarget(handle.macName)
+            // The words of every piece, or of `finish` when it has its own.
+            let heard = outcome?.heardByMac
             // How long and over what. Never the words.
-            yapLog(.audio, "stream.utterance", [
+            yapLog(.audio, heard == nil ? "stream.utterance_empty" : "stream.utterance", [
                 "mode": isMeeting ? "meeting" : "ambient",
                 "transport": handle.transport()?.rawValue,
                 "audio_s": seconds,
                 "ms": Int((CFAbsoluteTimeGetCurrent() - startedAt) * 1000)
             ])
-            return answer.rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+            return heard
         case .fallBack(_, let why)?:
             failure = why
         case .cancelled?, nil:

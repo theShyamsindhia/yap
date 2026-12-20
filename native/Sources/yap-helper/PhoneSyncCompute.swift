@@ -1119,6 +1119,8 @@ final class PhoneSyncStreamStore: @unchecked Sendable {
         case wrongMode
         /// `maxSessions` streams are held already.
         case full
+        /// This Mac is dictating. No stream was started, and none was touched.
+        case dictating
     }
 
     enum Appended: Equatable {
@@ -1128,6 +1130,16 @@ final class PhoneSyncStreamStore: @unchecked Sendable {
         case tooLong
         /// The stream was cancelled, finished or dropped meanwhile.
         case gone
+        /// This Mac is dictating. Nothing was added.
+        case dictating
+    }
+
+    enum Recorded: Equatable {
+        case kept
+        /// The stream was cancelled, finished or dropped meanwhile.
+        case gone
+        /// This Mac is dictating. Nothing was kept.
+        case dictating
     }
 
     enum Taken {
@@ -1135,7 +1147,15 @@ final class PhoneSyncStreamStore: @unchecked Sendable {
         case stream(samples: [Float], job: UUID?)
         case wrongMode
         case missing
+        /// This Mac is dictating: the stream was dropped instead, its audio overwritten. The job
+        /// it had under way is the caller's to stop.
+        case dictating(job: UUID?)
     }
+
+    /// Whether this Mac is dictating, as the steps that take a piece or end a stream ask it:
+    /// with the lock held, so the look and the step are one, and nothing else happens to a
+    /// stream between them. The engine asks from the main actor, where a dictation begins.
+    typealias Dictating = () -> Bool
 
     private final class Session {
         let token = UUID()
@@ -1225,11 +1245,12 @@ final class PhoneSyncStreamStore: @unchecked Sendable {
 
     /// Finds the stream or starts it, and counts the request as working on it until `close`.
     /// Streams nobody touched for `idleTimeout` are dropped first, so one of them never keeps
-    /// a new one out.
-    func open(_ key: Key, mode: PhoneSyncStreamMode) -> Opened {
+    /// a new one out. With this Mac dictating no stream is started and none is touched.
+    func open(_ key: Key, mode: PhoneSyncStreamMode, unless dictating: Dictating = { false }) -> Opened {
         let now = now()
         lock.lock()
         defer { lock.unlock() }
+        guard !dictating() else { return .dictating }
         evictLocked(now: now)
         if let session = sessions[key] {
             guard session.mode == mode else { return .wrongMode }
@@ -1261,10 +1282,14 @@ final class PhoneSyncStreamStore: @unchecked Sendable {
         }
     }
 
-    /// Adds a piece to a dictation, unless it was sent before or there is no room for it.
-    func append(_ key: Key, token: UUID, seq: Int, samples: [Float]) -> Appended {
+    /// Adds a piece to a dictation, unless it was sent before, there is no room for it, or this
+    /// Mac is dictating: then nothing is added, and nothing about the stream changes.
+    func append(
+        _ key: Key, token: UUID, seq: Int, samples: [Float], unless dictating: Dictating = { false }
+    ) -> Appended {
         lock.lock()
         defer { lock.unlock() }
+        guard !dictating() else { return .dictating }
         guard let session = sessions[key], session.token == token else { return .gone }
         if let last = session.state.lastSeq, seq <= last { return .duplicate(session.state) }
         guard session.samples.count + samples.count <= maxSamples else { return .tooLong }
@@ -1298,15 +1323,27 @@ final class PhoneSyncStreamStore: @unchecked Sendable {
     }
 
     /// Remembers what an Ambient or meeting piece said, so the same piece sent again is
-    /// answered without being recognized again. False when the stream is gone.
-    func record(_ key: Key, token: UUID, seq: Int, reply: Reply) -> Bool {
+    /// answered without being recognized again. Not while this Mac is dictating: then the piece
+    /// is not counted, and nothing about the stream changes.
+    func record(
+        _ key: Key, token: UUID, seq: Int, reply: Reply, unless dictating: Dictating = { false }
+    ) -> Recorded {
         lock.lock()
         defer { lock.unlock() }
-        guard let session = sessions[key], session.token == token else { return false }
-        if let last = session.state.lastSeq, seq <= last { return true }
+        guard !dictating() else { return .dictating }
+        guard let session = sessions[key], session.token == token else { return .gone }
+        if let last = session.state.lastSeq, seq <= last { return .kept }
         session.state.lastSeq = seq
         session.state.lastReply = reply
-        return true
+        return .kept
+    }
+
+    /// The last look before an answer that takes nothing new (a piece this Mac already has, the
+    /// end of a stream): false when this Mac is dictating.
+    func mayAnswer(unless dictating: Dictating) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return !dictating()
     }
 
     /// Notes the compute job a request started for the stream, so cancelling the stream stops
@@ -1330,11 +1367,13 @@ final class PhoneSyncStreamStore: @unchecked Sendable {
 
     /// Takes the stream out, audio and all, in one step: from here on only the caller has it,
     /// and a piece that arrives late finds no stream to add to. The stream keeps its place
-    /// among `maxSessions` until `finished`.
-    func take(_ key: Key, mode: PhoneSyncStreamMode) -> Taken {
+    /// among `maxSessions` until `finished`. With this Mac dictating there is no end to give
+    /// the stream: it is dropped here and now, whatever kind it is.
+    func take(_ key: Key, mode: PhoneSyncStreamMode, unless dictating: Dictating = { false }) -> Taken {
         let now = now()
         lock.lock()
         defer { lock.unlock() }
+        guard !dictating() else { return .dictating(job: cancelLocked(key).job) }
         evictLocked(now: now)
         guard let session = sessions[key] else { return .missing }
         guard session.mode == mode else { return .wrongMode }
@@ -1375,6 +1414,10 @@ final class PhoneSyncStreamStore: @unchecked Sendable {
     func cancel(_ key: Key) -> (found: Bool, job: UUID?) {
         lock.lock()
         defer { lock.unlock() }
+        return cancelLocked(key)
+    }
+
+    private func cancelLocked(_ key: Key) -> (found: Bool, job: UUID?) {
         if let session = sessions[key] {
             let job = session.job
             session.wipe()
@@ -1532,11 +1575,16 @@ extension PhoneSyncEngine {
         guard allowed.ready else { return Self.streamNotReady }
 
         // The stream is found or started before the audio is decoded, so a third stream is
-        // turned away without this Mac doing any work for it.
+        // turned away without this Mac doing any work for it. Not by a Mac that began dictating
+        // since it was asked above: none is started for a piece that will not be taken.
         let key = streamKey(sessionId, device: device)
         let ticket: PhoneSyncStreamStore.Ticket
-        switch streams.open(key, mode: mode) {
-        case .stream(let opened): ticket = opened
+        let opened = await beforeDictation { [streams] dictating in
+            streams.open(key, mode: mode, unless: dictating)
+        }
+        switch opened {
+        case .stream(let found): ticket = found
+        case .dictating: return streamBusyDictating("\(mode.rawValue) piece")
         case .wrongMode: return Self.streamWrongMode
         case .full:
             Log.info("phone sync: stream declined (\(streams.maxSessions) held already)")
@@ -1544,8 +1592,12 @@ extension PhoneSyncEngine {
         }
         defer { streams.close(key, token: ticket.token) }
 
-        // A piece this Mac already has is acknowledged as it was, and nothing is decoded.
+        // A piece this Mac already has is acknowledged as it was, and nothing is decoded. Not by
+        // a Mac that began dictating since it was asked above: that one answers `busy` here too.
         if let last = ticket.state.lastSeq, body.seq <= last {
+            guard await beforeDictation({ [streams] dictating in streams.mayAnswer(unless: dictating) }) else {
+                return streamBusyDictating("\(mode.rawValue) piece")
+            }
             return Self.duplicate(sessionId: sessionId, seq: body.seq, mode: mode, state: ticket.state, started: started)
         }
 
@@ -1588,6 +1640,19 @@ extension PhoneSyncEngine {
             elapsedMs: PhoneSyncComputePipeline.milliseconds(since: started), duplicate: true))
     }
 
+    /// Runs `step` on the main actor, and hands it the question of whether this Mac is dictating.
+    /// A dictation begins on the main actor, so none can begin while `step` runs: what `step`
+    /// does to a stream it does wholly before a dictation, or it finds the dictation and does
+    /// nothing. Asking first and acting afterwards, from another thread, would leave a moment
+    /// between the two for a dictation to begin in. Every step that takes a piece or ends a
+    /// stream goes through here, so `busy` always means nothing was taken, and 200 always means
+    /// this Mac was not dictating when it was.
+    private func beforeDictation<T: Sendable>(
+        _ step: @escaping @Sendable (_ dictating: PhoneSyncStreamStore.Dictating) -> T
+    ) async -> T {
+        await MainActor.run { step { self.host.compute.isInteractiveDictationActive() } }
+    }
+
     /// This Mac is dictating, so a piece or the end of a stream is turned away: `busy`, at once,
     /// with nothing waited for. Whatever an iPhone still had under way here is stopped too, in
     /// case the dictation began without `interactiveDictationBegan` having been told.
@@ -1599,15 +1664,18 @@ extension PhoneSyncEngine {
 
     /// A dictation's piece: added to the stream, and the take so far looked at when this Mac has
     /// nothing else to do. A dictation on this Mac turns the piece away, as it does every other
-    /// piece: asked again here, since decoding the audio took a moment.
+    /// piece: asked again here, since decoding the audio took a moment, and in the one step that
+    /// adds the piece, so a dictation cannot begin between the asking and the adding.
     private func streamGather(
         _ key: PhoneSyncStreamStore.Key, ticket: PhoneSyncStreamStore.Ticket, sessionId: String,
         body: PhoneSyncStreamChunkRequest, samples: [Float], bytes: Int, started: Date
     ) async -> PhoneSyncHTTPResponse {
-        guard !(await MainActor.run { host.compute.isInteractiveDictationActive() }) else {
-            return streamBusyDictating("dictation piece")
+        let appended = await beforeDictation { [streams] dictating in
+            streams.append(key, token: ticket.token, seq: body.seq, samples: samples, unless: dictating)
         }
-        switch streams.append(key, token: ticket.token, seq: body.seq, samples: samples) {
+        switch appended {
+        case .dictating:
+            return streamBusyDictating("dictation piece")
         case .gone:
             return Self.streamCancelled
         case .duplicate(let state):
@@ -1620,7 +1688,10 @@ extension PhoneSyncEngine {
             if previewDue, body.isSpeech != false, let text = await streamPreview(key, token: ticket.token) {
                 partial = text
             }
-            // Cancelled while the preview ran: the piece went with the rest of the stream.
+            // Cancelled while the preview ran: the piece went with the rest of the stream. A
+            // dictation that began while it ran only stopped the preview: the piece was added
+            // before it, this Mac holds it, and saying `busy` now would have the iPhone take
+            // back a piece that is here.
             guard streams.holds(key, token: ticket.token) else { return Self.streamCancelled }
             return .json(200, PhoneSyncStreamDictationChunk(
                 sessionId: sessionId, seq: body.seq, partialText: partial, acceptedBytes: bytes,
@@ -1652,23 +1723,34 @@ extension PhoneSyncEngine {
 
     /// An Ambient or meeting piece: recognized now, with the one compute slot, and dropped. This
     /// Mac dictating means `busy` and nothing kept: the iPhone still has the piece, and sends it
-    /// again or recognizes it itself.
+    /// again or recognizes it itself. That holds for a piece nobody spoke in as much as for one
+    /// the recognizer read: each is counted in the same step that asks whether this Mac is
+    /// dictating, so none is answered by a Mac that began dictating after the piece arrived.
     private func streamRecognize(
         _ key: PhoneSyncStreamStore.Key, ticket: PhoneSyncStreamStore.Ticket, sessionId: String,
         mode: PhoneSyncStreamMode, body: PhoneSyncStreamChunkRequest, samples: [Float], started: Date
     ) async -> PhoneSyncHTTPResponse {
         let seconds = PhoneSyncStream.seconds(samples.count)
-        func answer(_ text: String) -> PhoneSyncHTTPResponse {
-            guard streams.record(
-                key, token: ticket.token, seq: body.seq, reply: PhoneSyncStreamStore.Reply(text: text, seconds: seconds))
-            else { return Self.streamCancelled }
-            return .json(200, PhoneSyncStreamSpeechChunk(
-                sessionId: sessionId, seq: body.seq, text: text, durationSeconds: seconds,
-                elapsedMs: PhoneSyncComputePipeline.milliseconds(since: started)))
+        func answer(_ text: String) async -> PhoneSyncHTTPResponse {
+            let reply = PhoneSyncStreamStore.Reply(text: text, seconds: seconds)
+            let recorded = await beforeDictation { [streams] dictating in
+                streams.record(key, token: ticket.token, seq: body.seq, reply: reply, unless: dictating)
+            }
+            switch recorded {
+            case .dictating:
+                // Not counted: a stream this piece would have begun is not kept (`close`).
+                return streamBusyDictating("\(mode.rawValue) piece")
+            case .gone:
+                return Self.streamCancelled
+            case .kept:
+                return .json(200, PhoneSyncStreamSpeechChunk(
+                    sessionId: sessionId, seq: body.seq, text: text, durationSeconds: seconds,
+                    elapsedMs: PhoneSyncComputePipeline.milliseconds(since: started)))
+            }
         }
         // Nobody spoke, or there is too little to make a word of: nothing to ask the recognizer.
         if body.isSpeech == false || Double(samples.count) < PhoneSyncAudioDecoder.minSeconds * PhoneSyncAudioDecoder.sampleRate {
-            return answer("")
+            return await answer("")
         }
         guard let id = await admitCompute(.transcribe) else {
             Log.info("phone sync: stream \(mode.rawValue) piece declined (busy)")
@@ -1687,7 +1769,7 @@ extension PhoneSyncEngine {
         switch outcome {
         case .finished(let output):
             let text = output.rawText.trimmingCharacters(in: .whitespacesAndNewlines)
-            let reply = answer(text)
+            let reply = await answer(text)
             if reply.status == 200 {
                 Log.info(PhoneSyncStream.chunkLogLine(
                     mode: mode, audioSeconds: seconds, words: PhoneSyncText.wordCount(text),
@@ -1711,8 +1793,7 @@ extension PhoneSyncEngine {
     private func streamFinish(_ request: PhoneSyncHTTPRequest, device: PhoneSyncDevice) async -> PhoneSyncHTTPResponse {
         let started = Date()
         let allowed = await MainActor.run {
-            (enabled: host.readConfig().phoneSyncComputeEnabled, ready: host.compute.isReady(),
-             dictating: host.compute.isInteractiveDictationActive())
+            (enabled: host.readConfig().phoneSyncComputeEnabled, ready: host.compute.isReady())
         }
         guard allowed.enabled else {
             stopStreams()
@@ -1738,13 +1819,16 @@ extension PhoneSyncEngine {
         let key = streamKey(sessionId, device: device)
         // This Mac is dictating: `busy` at once, without waiting for the dictation to end. The
         // stream is gone whatever a finish says, so its audio is overwritten and let go of.
-        guard !allowed.dictating else {
-            let (_, job) = streams.cancel(key)
-            if let job { computeJobs.cancel(job) }
-            return streamBusyDictating("finish")
+        // Asked in the one step that takes the stream out, so a dictation cannot begin between
+        // the asking and the taking.
+        let taken = await beforeDictation { [streams] dictating in
+            streams.take(key, mode: mode, unless: dictating)
         }
         let audio: PhoneSyncStreamAudio
-        switch streams.take(key, mode: mode) {
+        switch taken {
+        case .dictating(let job):
+            if let job { computeJobs.cancel(job) }
+            return streamBusyDictating("finish")
         case .missing:
             return .computeError(404, "No such stream", code: "unknown_session")
         case .wrongMode:
@@ -1761,7 +1845,13 @@ extension PhoneSyncEngine {
 
         let seconds = PhoneSyncStream.seconds(audio.count)
         let applyPolish = body.applyPolish != false
-        func done(_ output: PhoneSyncTranscribeOutput?) -> PhoneSyncHTTPResponse {
+        func done(_ output: PhoneSyncTranscribeOutput?) async -> PhoneSyncHTTPResponse {
+            // One last look, for every end there is: an empty take, a stream with nothing to
+            // gather, a take the recognizer has just read. A dictation that began since the
+            // stream was taken out means `busy`; the stream and its audio are gone either way.
+            guard await beforeDictation({ [streams] dictating in streams.mayAnswer(unless: dictating) }) else {
+                return streamBusyDictating("finish")
+            }
             let ms = PhoneSyncComputePipeline.milliseconds(since: started)
             Log.info(PhoneSyncStream.finishLogLine(
                 mode: mode, audioSeconds: seconds, words: PhoneSyncText.wordCount(output?.formattedText ?? ""), ms: ms))
@@ -1770,7 +1860,7 @@ extension PhoneSyncEngine {
         }
         // Nothing gathered, or nothing long enough to hold a word: an empty take, not an error.
         guard mode.gathers, Double(audio.count) >= PhoneSyncAudioDecoder.minSeconds * PhoneSyncAudioDecoder.sampleRate
-        else { return done(nil) }
+        else { return await done(nil) }
         guard allowed.ready else { return Self.streamNotReady }
         guard let id = await admitCompute(.transcribe) else {
             Log.info("phone sync: stream finish declined (busy)")
@@ -1791,7 +1881,7 @@ extension PhoneSyncEngine {
         }
         switch outcome {
         case .finished(let output):
-            return done(output)
+            return await done(output)
         case .interrupted:
             guard !streams.finishWasCancelled(key) else { return Self.streamCancelled }
             Log.info("phone sync: stream finish \(Self.interruption())")

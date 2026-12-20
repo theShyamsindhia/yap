@@ -10,6 +10,7 @@ struct YapLiveActivityWidgetBundle: WidgetBundle {
         YapLiveActivityWidget()
         if #available(iOS 18.0, *) {
             YapDictateControl()
+            YapMeetingControl()
         }
     }
 }
@@ -18,14 +19,24 @@ struct YapLiveActivityWidgetBundle: WidgetBundle {
 /// recording or the keyboard voice bridge is running, and for an Action Button dictation
 /// from the first word to "Pasted into Notes".
 ///
+/// A dictation and a meeting are recordings, and look like one: the session's symbol and
+/// name, a red dot, a running clock, a waveform strip, and Pause, Done (or Stop) and the
+/// rest underneath. A dictation shows no words while it records. It is transcribed once
+/// it is stopped, and the result arrives as a banner that opens the Dynamic Island.
+///
 /// Every session has its own symbol, the same one in the compact, minimal and expanded
 /// Dynamic Island and on the Lock Screen: a microphone for a dictation, a waveform for
 /// Ambient Listening, people for a meeting, a keyboard for the voice bridge.
 ///
-/// Monochrome throughout. The only color is the red dot, and it is only there while a
-/// capture is taking audio in. The keyboard voice bridge is standing by, not recording, so
-/// it gets neither the dot nor a running clock: "Yap Keyboard", a still "Ready", and one
-/// button to turn it off. It carries nothing that was said, so Privacy Lock never shows on it.
+/// Monochrome throughout. The only color is red, for the dot and the waveform, and only
+/// while a capture is taking audio in. The keyboard voice bridge is standing by, not
+/// recording, so it gets neither the dot nor a running clock: "Yap Keyboard", a still
+/// "Ready", and one button to turn it off. It carries nothing that was said, so Privacy
+/// Lock never shows on it.
+///
+/// On the Always-On display (`isLuminanceReduced`) everything that moves or asks to be
+/// pressed goes away: a dim dot that does not pulse, the name, the clock, and a still
+/// outline of a waveform.
 struct YapLiveActivityWidget: Widget {
     /// Tapping the activity itself opens Yap on the session it shows, or on the whole
     /// Quick Catch-Up while its bullets are showing.
@@ -36,25 +47,13 @@ struct YapLiveActivityWidget: Widget {
     var body: some WidgetConfiguration {
         ActivityConfiguration(for: YapLiveActivityAttributes.self) { context in
             YapLockScreenActivityView(state: context.state)
-                .activityBackgroundTint(Color.black.opacity(0.5))
                 .activitySystemActionForegroundColor(.white)
                 .widgetURL(Self.openURL(for: context.state))
         } dynamicIsland: { context in
             let state = context.state
             return DynamicIsland {
                 DynamicIslandExpandedRegion(.leading) {
-                    HStack(spacing: 6) {
-                        Image(systemName: state.mode == .completed ? state.titleSymbolName : state.mode.symbolName)
-                            .font(.subheadline.weight(.semibold))
-                        // A result's title is a sentence; it goes in the wide region below.
-                        Text(state.mode == .completed ? "Yap" : state.titleText)
-                            .font(.subheadline.weight(.semibold))
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.85)
-                        YapLiveDot(isVisible: state.showsLiveDot, pulses: state.mode == .dictating)
-                    }
-                    .foregroundStyle(.white)
-                    .padding(.leading, 4)
+                    YapIslandLeading(state: state)
                 }
                 DynamicIslandExpandedRegion(.trailing) {
                     YapLiveTrailing(state: state)
@@ -64,18 +63,7 @@ struct YapLiveActivityWidget: Widget {
                         .padding(.trailing, 4)
                 }
                 DynamicIslandExpandedRegion(.bottom) {
-                    VStack(alignment: .leading, spacing: 10) {
-                        if state.mode == .completed {
-                            YapDictationResult(state: state)
-                        } else {
-                            // About as tall as the latest line it stands in for: three
-                            // bullets of one line each, or one of two.
-                            YapLiveBody(state: state, catchUpHeight: 56)
-                            YapLiveButtons(state: state)
-                        }
-                    }
-                    .padding(.horizontal, 4)
-                    .padding(.top, 2)
+                    YapIslandBottom(state: state)
                 }
             } compactLeading: {
                 HStack(spacing: 4) {
@@ -85,7 +73,8 @@ struct YapLiveActivityWidget: Widget {
                     }
                     YapLiveGlyph(
                         symbolName: state.mode == .completed ? state.titleSymbolName : state.mode.symbolName,
-                        mode: state.mode
+                        mode: state.mode,
+                        isDimmed: state.pausedByUser
                     )
                     if state.mode != .dictating, state.mode != .completed {
                         YapLiveDot(isVisible: state.showsLiveDot)
@@ -98,10 +87,16 @@ struct YapLiveActivityWidget: Widget {
                     Image(systemName: state.resultMarkSymbolName)
                         .font(.footnote.weight(.bold))
                         .foregroundStyle(.white.opacity(0.9))
-                case .dictating where !state.isListening:
-                    Image(systemName: "ellipsis")
+                case _ where state.isWorking:
+                    // A dictation being transcribed, or a meeting being saved.
+                    YapWorkingIndicator()
                         .font(.footnote.weight(.bold))
-                        .foregroundStyle(.white.opacity(0.8))
+                case _ where state.pausedByUser || (state.isPaused && state.isPrivacyLocked):
+                    // A clock that stands still reads as broken. The word does not. With
+                    // Privacy Lock on it also stands in for the turn count below, which a
+                    // locked activity never shows.
+                    YapLiveStandby(text: "Paused")
+                        .font(.footnote.weight(.medium))
                 case _ where state.isPaused:
                     Text("\(state.turnCount)")
                         .font(.footnote.weight(.medium))
@@ -126,7 +121,8 @@ struct YapLiveActivityWidget: Widget {
                     }
                     YapLiveGlyph(
                         symbolName: state.mode == .completed ? state.resultMarkSymbolName : state.mode.symbolName,
-                        mode: state.mode
+                        mode: state.mode,
+                        isDimmed: state.pausedByUser
                     )
                 }
             }
@@ -140,43 +136,144 @@ struct YapLiveActivityWidget: Widget {
 
 private struct YapLockScreenActivityView: View {
     let state: YapLiveActivityAttributes.ContentState
+    /// The Always-On display: the iPhone is lying dimmed on a desk.
+    @Environment(\.isLuminanceReduced) private var isLuminanceReduced
 
     var body: some View {
-        // The Lock Screen gives a Live Activity at most 160 points of height; these
-        // spacings leave room for a two-line quote, or for four lines of Catch-Up.
-        VStack(alignment: .leading, spacing: state.showsCatchUpBullets ? 8 : 9) {
-            if state.mode == .completed {
-                YapDictationResult(state: state)
+        Group {
+            if isLuminanceReduced {
+                YapAlwaysOnView(state: state)
             } else {
-                HStack(spacing: 7) {
-                    // The same symbol as in the Dynamic Island. A result has its own header.
-                    Image(systemName: state.mode.symbolName)
-                        .font(.subheadline.weight(.semibold))
-                    Text(state.titleText)
-                        .font(.subheadline.weight(.semibold))
-                    YapLiveDot(isVisible: state.showsLiveDot, pulses: state.mode == .dictating)
-                    if state.showingCatchUp {
-                        // What the lines below are, and how far back they reach.
-                        Text("Catch-Up · \(state.catchUpWindowMinutes)m")
-                            .font(.footnote.weight(.medium))
-                            .foregroundStyle(.white.opacity(0.6))
-                            .lineLimit(1)
-                            .accessibilityLabel("Catch-Up, last \(state.catchUpWindowMinutes) minutes")
+                // The Lock Screen gives a Live Activity at most 160 points of height; these
+                // spacings leave room for the waveform and a line, or four lines of Catch-Up.
+                VStack(alignment: .leading, spacing: state.showsCatchUpBullets ? 8 : 9) {
+                    if state.mode == .completed {
+                        YapDictationResult(state: state)
+                    } else {
+                        YapLiveHeader(state: state)
+                        YapLiveBody(state: state)
+                        YapLiveButtons(state: state)
                     }
-                    Spacer(minLength: 8)
-                    YapLiveTrailing(state: state)
-                        .font(.subheadline.weight(.medium))
-                        .frame(maxWidth: 120, alignment: .trailing)
                 }
-                .foregroundStyle(.white)
-
-                YapLiveBody(state: state)
-                YapLiveButtons(state: state)
             }
         }
         .padding(.horizontal, 16)
         // Catch-Up gives up a little margin for a fourth line of text.
-        .padding(.vertical, state.showsCatchUpBullets ? 10 : 12)
+        .padding(.vertical, state.showsCatchUpBullets && !isLuminanceReduced ? 10 : 12)
+        // Darker on the Always-On display, where a lit surface costs battery.
+        .activityBackgroundTint(Color.black.opacity(isLuminanceReduced ? 0.85 : 0.5))
+    }
+}
+
+/// The header of a session: its symbol and name, the recording dot, and the clock.
+private struct YapLiveHeader: View {
+    let state: YapLiveActivityAttributes.ContentState
+
+    var body: some View {
+        HStack(spacing: 7) {
+            // The same symbol as in the Dynamic Island.
+            Image(systemName: state.mode.symbolName)
+                .font(.subheadline.weight(.semibold))
+                .opacity(state.pausedByUser ? 0.6 : 1)
+            Text(state.titleText)
+                .font(.subheadline.weight(.semibold))
+                .lineLimit(1)
+            YapLiveDot(isVisible: state.showsLiveDot, pulses: state.mode == .dictating)
+            if state.showingCatchUp {
+                // What the lines below are, and how far back they reach.
+                Text("Catch-Up · \(state.catchUpWindowMinutes)m")
+                    .font(.footnote.weight(.medium))
+                    .foregroundStyle(.white.opacity(0.6))
+                    .lineLimit(1)
+                    .accessibilityLabel("Catch-Up, last \(state.catchUpWindowMinutes) minutes")
+            }
+            Spacer(minLength: 8)
+            YapLiveTrailing(state: state)
+                .font(.subheadline.weight(.medium))
+                .frame(maxWidth: 120, alignment: .trailing)
+        }
+        .foregroundStyle(.white)
+    }
+}
+
+/// What the Always-On display shows: which session it is, that it is recording, and for
+/// how long. No words, no buttons, nothing that moves except the clock.
+private struct YapAlwaysOnView: View {
+    let state: YapLiveActivityAttributes.ContentState
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 7) {
+                Image(systemName: state.titleSymbolName)
+                    .font(.subheadline.weight(.semibold))
+                Text(state.titleText)
+                    .font(.subheadline.weight(.semibold))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.85)
+                YapLiveDot(isVisible: state.showsLiveDot)
+                Spacer(minLength: 8)
+                if state.mode != .completed {
+                    YapLiveTrailing(state: state)
+                        .font(.subheadline.weight(.medium))
+                        .frame(maxWidth: 120, alignment: .trailing)
+                }
+            }
+            .foregroundStyle(.white)
+
+            if state.mode.capturesAudio {
+                YapLiveWaveformView(bars: state.waveformBars, style: .still, height: 26)
+            }
+        }
+        .accessibilityElement(children: .combine)
+    }
+}
+
+// MARK: - Dynamic Island
+
+/// The expanded Dynamic Island's leading corner: the session's symbol and name.
+private struct YapIslandLeading: View {
+    let state: YapLiveActivityAttributes.ContentState
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Image(systemName: state.mode == .completed ? state.titleSymbolName : state.mode.symbolName)
+                .font(.subheadline.weight(.semibold))
+                .opacity(state.pausedByUser ? 0.6 : 1)
+            // A result's title is a sentence; it goes in the wide region below.
+            Text(state.mode == .completed ? "Yap" : state.titleText)
+                .font(.subheadline.weight(.semibold))
+                .lineLimit(1)
+                .minimumScaleFactor(0.85)
+            YapLiveDot(isVisible: state.showsLiveDot, pulses: state.mode == .dictating)
+        }
+        .foregroundStyle(.white)
+        .padding(.leading, 4)
+    }
+}
+
+/// The expanded Dynamic Island under its header: the waveform or the latest line, and the
+/// buttons. A result has neither; it is what the island opens on when a dictation is done.
+private struct YapIslandBottom: View {
+    let state: YapLiveActivityAttributes.ContentState
+    @Environment(\.isLuminanceReduced) private var isLuminanceReduced
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            if state.mode == .completed {
+                YapDictationResult(state: state)
+            } else if isLuminanceReduced {
+                if state.mode.capturesAudio {
+                    YapLiveWaveformView(bars: state.waveformBars, style: .still, height: 24)
+                }
+            } else {
+                // About as tall as the latest line it stands in for: three bullets of
+                // one line each, or one of two.
+                YapLiveBody(state: state, catchUpHeight: 56, waveformHeight: 28)
+                YapLiveButtons(state: state)
+            }
+        }
+        .padding(.horizontal, 4)
+        .padding(.top, 2)
     }
 }
 
@@ -187,11 +284,13 @@ private struct YapLockScreenActivityView: View {
 private struct YapLiveGlyph: View {
     let symbolName: String
     let mode: YapLiveSessionMode
+    /// A paused recording's symbol steps back, like the voice bridge's.
+    var isDimmed = false
 
     var body: some View {
         Image(systemName: symbolName)
             .font(.footnote.weight(.semibold))
-            .foregroundStyle(.white.opacity(mode == .voiceBridge ? 0.6 : 1))
+            .foregroundStyle(.white.opacity(mode == .voiceBridge || isDimmed ? 0.6 : 1))
     }
 }
 
@@ -200,10 +299,12 @@ private struct YapLiveDot: View {
     let isVisible: Bool
     /// A dictation's dot breathes while the microphone is open.
     var pulses = false
+    /// On the Always-On display it is dim and still: nothing there should move.
+    @Environment(\.isLuminanceReduced) private var isLuminanceReduced
 
     var body: some View {
         Group {
-            if pulses {
+            if pulses, !isLuminanceReduced {
                 Image(systemName: "circle.fill")
                     .resizable()
                     .scaledToFit()
@@ -215,8 +316,8 @@ private struct YapLiveDot: View {
             }
         }
         .frame(width: 6, height: 6)
-        .opacity(isVisible ? 1 : 0)
-        .accessibilityLabel(isVisible ? "Listening" : "")
+        .opacity(isVisible ? (isLuminanceReduced ? 0.6 : 1) : 0)
+        .accessibilityLabel(isVisible ? "Recording" : "")
         .accessibilityHidden(!isVisible)
     }
 }
@@ -229,15 +330,26 @@ private struct YapLiveTrailing: View {
     var standbyText = "Ready"
 
     var body: some View {
-        if state.mode == .dictating, !state.isListening {
-            // A Live Activity cannot spin a progress ring; this is on screen for a second.
-            Image(systemName: "ellipsis")
-                .accessibilityLabel("Working")
+        if state.isWorking {
+            YapWorkingIndicator()
         } else if state.mode == .voiceBridge {
             YapLiveStandby(text: state.isPaused ? "Paused" : standbyText)
         } else {
             YapLiveTimer(state: state)
         }
+    }
+}
+
+/// A recording is being transcribed. A Live Activity cannot spin a progress ring; three
+/// dots that light up in turn say the same, and stand still on the Always-On display.
+private struct YapWorkingIndicator: View {
+    @Environment(\.isLuminanceReduced) private var isLuminanceReduced
+
+    var body: some View {
+        Image(systemName: "ellipsis")
+            .symbolEffect(.variableColor.iterative, options: .repeating, isActive: !isLuminanceReduced)
+            .foregroundStyle(.white.opacity(0.85))
+            .accessibilityLabel("Working")
     }
 }
 
@@ -258,8 +370,9 @@ private struct YapLiveStandby: View {
 private struct YapDictationResult: View {
     let state: YapLiveActivityAttributes.ContentState
 
+    /// A dictation that produced text shows it. A saved meeting has none to show.
     private var showsText: Bool {
-        state.completion?.isSuccess == true
+        state.completion?.hasText == true
     }
 
     var body: some View {
@@ -308,16 +421,96 @@ private struct YapLiveTimer: View {
     let state: YapLiveActivityAttributes.ContentState
 
     var body: some View {
-        if state.isPaused {
+        if let frozen = state.frozenElapsedText {
+            // Paused: the time recorded so far, standing still.
+            Text(frozen)
+                .monospacedDigit()
+                .foregroundStyle(.white.opacity(0.6))
+                .accessibilityLabel("Paused at \(frozen)")
+        } else if state.isPaused {
             Text("Paused")
         } else {
+            // From the start moved later by the pauses, so it shows the time recorded.
             Text(
-                timerInterval: state.startedAt...state.startedAt.addingTimeInterval(24 * 60 * 60),
+                timerInterval: state.timerStart...state.timerStart.addingTimeInterval(24 * 60 * 60),
                 countsDown: false
             )
             .monospacedDigit()
             .multilineTextAlignment(.trailing)
         }
+    }
+}
+
+/// The recording's waveform strip: the last few seconds of the microphone's level as
+/// sixteen rounded bars, the newest on the right. One bar for each level in the state,
+/// drawn as it is: what is on screen is what was measured.
+///
+/// Red while audio is being taken in, as in Voice Memos. Paused it turns a dim white and
+/// stops; while a dictation is transcribed it is white. On the Always-On display it is a
+/// still outline that does not follow the level at all, so nothing there is redrawn.
+struct YapLiveWaveformView: View {
+    enum Style {
+        case recording
+        case paused
+        /// Stopped; the recording is being transcribed.
+        case working
+        /// The Always-On display.
+        case still
+    }
+
+    /// 0...1 each, oldest first.
+    let bars: [Double]
+    var style: Style = .recording
+    var height: CGFloat = 30
+
+    @Environment(\.isLuminanceReduced) private var isLuminanceReduced
+
+    /// What the Always-On display draws instead of the live level.
+    private static let stillOutline: [Double] = [
+        0.18, 0.32, 0.5, 0.28, 0.62, 0.4, 0.78, 0.46, 0.3, 0.66, 0.52, 0.24, 0.44, 0.7, 0.36, 0.2
+    ]
+
+    private var resolvedStyle: Style {
+        isLuminanceReduced ? .still : style
+    }
+
+    /// How wide a bar is. Sixteen of them, evenly spaced, carry the strip in the Dynamic
+    /// Island and on the Lock Screen alike: wide enough to have some weight against the
+    /// gaps between them, narrow enough to stay bars.
+    private static let barWidth: CGFloat = 5
+
+    /// The sixteen levels to draw. Nothing is made up between them.
+    private var drawn: [Double] {
+        resolvedStyle == .still ? Self.stillOutline : bars
+    }
+
+    private func color(at index: Int, of count: Int) -> Color {
+        // Older audio fades toward the left.
+        let age = count > 1 ? Double(index) / Double(count - 1) : 1
+        switch resolvedStyle {
+        case .recording: return Color.red.opacity(0.45 + 0.55 * age)
+        case .paused: return Color.white.opacity(0.3)
+        case .working: return Color.white.opacity(0.35 + 0.3 * age)
+        case .still: return Color.white.opacity(0.4)
+        }
+    }
+
+    var body: some View {
+        let levels = drawn
+        HStack(alignment: .center, spacing: 0) {
+            ForEach(Array(levels.enumerated()), id: \.offset) { index, level in
+                Capsule()
+                    .fill(color(at: index, of: levels.count))
+                    .frame(
+                        width: Self.barWidth,
+                        height: max(Self.barWidth, height * CGFloat(min(1, max(0, level))))
+                    )
+                    .frame(maxWidth: .infinity)
+            }
+        }
+        .frame(height: height)
+        .animation(resolvedStyle == .recording ? .linear(duration: 0.25) : nil, value: bars)
+        .accessibilityHidden(true)
     }
 }
 
@@ -382,13 +575,84 @@ private struct YapLiveBody: View {
     /// How tall the Catch-Up bullets may be. The Lock Screen leaves 72 points for them
     /// under its 160-point limit: two bullets of two lines each (71 points), or three of one.
     var catchUpHeight: CGFloat = 72
+    var waveformHeight: CGFloat = 34
 
     var body: some View {
         if state.showsCatchUpBullets {
             YapCatchUpBullets(bullets: state.catchUpBullets, maximumHeight: catchUpHeight)
+        } else if state.mode == .dictating {
+            dictation
+        } else if state.showsWaveform {
+            meeting
         } else {
             latestLine
         }
+    }
+
+    private var waveformStyle: YapLiveWaveformView.Style {
+        if state.isWorking { return .working }
+        return state.isPaused ? .paused : .recording
+    }
+
+    /// A dictation records first and is transcribed afterwards, so there are no words
+    /// here: the waveform says that Yap hears you.
+    private var dictation: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            YapLiveWaveformView(bars: state.waveformBars, style: waveformStyle, height: waveformHeight)
+            if let countdown = state.countdownText {
+                // A quiet dictation is about to finish by itself. Speaking again takes
+                // this away.
+                Text(countdown)
+                    .font(.caption)
+                    .monospacedDigit()
+                    .foregroundStyle(.white.opacity(0.8))
+                    .accessibilityLabel("Finishing in \(state.finishCountdown ?? 0) seconds. Keep talking to continue.")
+            }
+        }
+    }
+
+    /// A meeting: the waveform, and under it one line of what was just said (or the lock
+    /// text) with the session's counts.
+    private var meeting: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            YapLiveWaveformView(bars: state.waveformBars, style: waveformStyle, height: waveformHeight - 8)
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                if state.isPrivacyLocked {
+                    Image(systemName: "lock.fill")
+                        .font(.footnote)
+                        .foregroundStyle(.white.opacity(0.7))
+                }
+                Text(state.bodyText)
+                    .font(.subheadline)
+                    .foregroundStyle(.white.opacity(isQuietLine ? 0.7 : 1))
+                    .lineLimit(1)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                if let countText = state.countText {
+                    counts(countText)
+                        .layoutPriority(1)
+                }
+            }
+        }
+    }
+
+    /// "12 turns" and the marked moments. Not drawn at all with Privacy Lock on
+    /// (`countText` is `nil` then): how much was said is not for the Lock Screen either.
+    private func counts(_ countText: String) -> some View {
+        HStack(spacing: 10) {
+            Text(countText)
+            if let marked = state.shownBookmarkCount {
+                HStack(spacing: 3) {
+                    Image(systemName: "bookmark.fill")
+                        .imageScale(.small)
+                    Text("\(marked)")
+                }
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel("\(marked) marked")
+            }
+        }
+        .font(.caption)
+        .monospacedDigit()
+        .foregroundStyle(.white.opacity(0.55))
     }
 
     private var latestLine: some View {
@@ -406,29 +670,9 @@ private struct YapLiveBody: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
 
-            HStack(spacing: 10) {
-                if let countdown = state.countdownText {
-                    // A quiet dictation is about to finish by itself. Said quietly, where
-                    // the word count was: speaking again takes it away.
-                    Text(countdown)
-                        .foregroundStyle(.white.opacity(0.8))
-                        .accessibilityLabel("Finishing in \(state.finishCountdown ?? 0) seconds. Keep talking to continue.")
-                } else {
-                    Text(YapLiveActivityFormat.countLabel(state.turnCount, mode: state.mode))
-                }
-                if state.bookmarkCount > 0 {
-                    HStack(spacing: 3) {
-                        Image(systemName: "bookmark.fill")
-                            .imageScale(.small)
-                        Text("\(state.bookmarkCount)")
-                    }
-                    .accessibilityElement(children: .ignore)
-                    .accessibilityLabel("\(state.bookmarkCount) marked")
-                }
+            if let countText = state.countText {
+                counts(countText)
             }
-            .font(.caption)
-            .monospacedDigit()
-            .foregroundStyle(.white.opacity(0.55))
         }
     }
 
@@ -439,18 +683,19 @@ private struct YapLiveBody: View {
 }
 
 /// Every button runs in place, from the Lock Screen too, and Yap stays closed: Catch-Up
-/// swaps the latest line for the summary, Meeting starts a recording, Mark and Stop do what
-/// they say. A dictation has Done and Cancel instead.
+/// swaps the latest line for the summary, Meeting starts a recording, Pause, Mark and Stop
+/// do what they say. A dictation has Pause, Done and Cancel instead.
 private struct YapLiveButtons: View {
     let state: YapLiveActivityAttributes.ContentState
 
     private var actions: [YapLiveActivityAction] {
-        YapLiveActivityAction.buttons(for: state.mode, showingCatchUp: state.showingCatchUp)
+        state.actions
     }
 
-    /// Nothing left to decide once a dictation's words are being cleaned up.
+    /// Nothing left to decide once a dictation is being transcribed, or a meeting has
+    /// been stopped and its last words are on their way.
     private var isSettled: Bool {
-        state.mode == .dictating && !state.isListening
+        state.isWorking
     }
 
     var body: some View {
@@ -506,6 +751,16 @@ private struct YapLiveButtons: View {
                 YapLivePill(action)
             }
             .buttonStyle(.plain)
+        case .pauseDictation, .resumeDictation:
+            Button(intent: YapTogglePauseDictationLiveIntent(pauses: action == .pauseDictation)) {
+                YapLivePill(action)
+            }
+            .buttonStyle(.plain)
+        case .pauseSession, .resumeSession:
+            Button(intent: YapTogglePauseSessionLiveIntent(pauses: action == .pauseSession)) {
+                YapLivePill(action)
+            }
+            .buttonStyle(.plain)
         }
     }
 }
@@ -546,9 +801,11 @@ private struct YapPillRow: Layout {
 }
 
 private struct YapLivePill: View {
-    static let height: CGFloat = 32
+    // Plain numbers, read by `YapPillRow`, whose `Layout` methods do not run on the main
+    // actor. A view's members are main-actor isolated by default; these two are not.
+    nonisolated static let height: CGFloat = 32
     /// The least room a label keeps on each side inside its capsule.
-    static let minimumInset: CGFloat = 8
+    nonisolated static let minimumInset: CGFloat = 8
 
     let title: String
     let systemImage: String

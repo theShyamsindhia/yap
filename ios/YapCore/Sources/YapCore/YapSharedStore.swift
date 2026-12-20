@@ -113,6 +113,7 @@ public final class YapSharedStore: @unchecked Sendable {
         case keyboardDelivery = "yap.shared.keyboardDelivery.v1"
         case keyboardDeliveryAck = "yap.shared.keyboardDeliveryAck.v1"
         case dictationActivity = "yap.shared.dictationActivity.v1"
+        case meetingActivity = "yap.shared.meetingActivity.v1"
     }
 
     public let appGroupID: String
@@ -460,6 +461,46 @@ public final class YapSharedStore: @unchecked Sendable {
             mirrorToDefaults: false
         )
         return wasActive != isDictating
+    }
+
+    // MARK: - Meeting In Progress (Yap Meeting Control)
+
+    /// Whether a meeting is being recorded, as the Yap Meeting control shows it.
+    public func isMeetingActive(now: Date = Date()) -> Bool {
+        load(YapMeetingActivityState.self, for: .meetingActivity)?.isActive(now: now) ?? false
+    }
+
+    /// Returns whether the value changed, so the control is only redrawn when it has to be.
+    @discardableResult
+    public func setMeetingActive(_ isRecording: Bool, now: Date = Date()) -> Bool {
+        let wasActive = isMeetingActive(now: now)
+        save(
+            YapMeetingActivityState(isRecording: isRecording, updatedAt: now),
+            for: .meetingActivity,
+            mirrorToDefaults: false
+        )
+        return wasActive != isRecording
+    }
+
+    /// Whether the control of `kind` shows as on. An unknown kind is off.
+    public func isControlActive(_ kind: String, now: Date = Date()) -> Bool {
+        switch kind {
+        case YapControlKind.dictate: return isDictationActive(now: now)
+        case YapControlKind.meeting: return isMeetingActive(now: now)
+        default: return false
+        }
+    }
+
+    /// Writes what the control of `kind` shows. Returns whether that changed; an unknown
+    /// kind changes nothing. Used by a control's intent to clear the flag a process that
+    /// is gone left behind, when there is no app to ask.
+    @discardableResult
+    public func setControlActive(_ kind: String, _ isActive: Bool, now: Date = Date()) -> Bool {
+        switch kind {
+        case YapControlKind.dictate: return setDictationActive(isActive, now: now)
+        case YapControlKind.meeting: return setMeetingActive(isActive, now: now)
+        default: return false
+        }
     }
 
     // MARK: - Keyboard Setup

@@ -113,6 +113,8 @@ public final class YapSharedStore: @unchecked Sendable {
         case keyboardDelivery = "yap.shared.keyboardDelivery.v1"
         case keyboardDeliveryAck = "yap.shared.keyboardDeliveryAck.v1"
         case dictationActivity = "yap.shared.dictationActivity.v1"
+        case computePreference = "yap.shared.computePreference.v1"
+        case onboarding = "yap.shared.onboarding.v1"
     }
 
     public let appGroupID: String
@@ -531,6 +533,85 @@ public final class YapSharedStore: @unchecked Sendable {
 
     public func saveSyncState(_ state: YapSyncState) {
         save(state, for: .syncState)
+    }
+
+    // MARK: - Paired Macs & Compute
+
+    /// The sync state with every paired Mac in `pairedMacs`. A pairing saved by a build
+    /// that knew one Mac is moved into the list the first time this is called, with the
+    /// "Away From This Wi-Fi" host from Settings, and written back.
+    public func loadSyncStateMigratingPairedMacs(now: Date = Date()) -> YapSyncState {
+        var state = loadSyncState()
+        let wasListed = state.pairedMacs != nil
+        guard state.reconcilePairedMacs(now: now) else { return state }
+        if !wasListed {
+            let settings = loadSettings()
+            let host = settings.macCompanionHost.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !host.isEmpty {
+                state.setPrimaryAwayHost(YapSyncEndpoint(host: host, port: settings.macCompanionPort), now: now)
+            }
+        }
+        saveSyncState(state)
+        return state
+    }
+
+    /// Every Mac this iPhone is paired with, in the order they were paired.
+    public func loadPairedMacs() -> [YapPairedMac] {
+        loadSyncState().macs
+    }
+
+    /// Where Yap processes voice. Automatic until the user chooses otherwise.
+    public func loadComputePreference() -> YapComputePreference {
+        load(YapComputePreference.self, for: .computePreference) ?? YapComputePreference()
+    }
+
+    public func saveComputePreference(_ preference: YapComputePreference) {
+        save(preference, for: .computePreference, mirrorToDefaults: false)
+        notifier?.post(.storeUpdated)
+    }
+
+    // MARK: - Onboarding
+
+    public func loadOnboardingState() -> YapOnboardingState {
+        load(YapOnboardingState.self, for: .onboarding) ?? YapOnboardingState()
+    }
+
+    public func saveOnboardingState(_ state: YapOnboardingState) {
+        save(state, for: .onboarding, mirrorToDefaults: false)
+    }
+
+    public var hasCompletedOnboarding: Bool {
+        loadOnboardingState().hasCompletedOnboarding
+    }
+
+    /// "Start Using Yap": the guide is not shown at launch again.
+    public func markOnboardingCompleted(now: Date = Date()) {
+        var state = loadOnboardingState()
+        state.hasCompletedOnboarding = true
+        state.completedAt = state.completedAt ?? now.timeIntervalSince1970
+        saveOnboardingState(state)
+    }
+
+    /// Whether the setup guide should come up at launch. Someone who was already using Yap
+    /// when the guide arrived is marked as done on the spot, so it never comes up for them
+    /// unless they ask for it in Settings.
+    public func shouldPresentOnboardingAtLaunch(now: Date = Date()) -> Bool {
+        let state = loadOnboardingState()
+        guard !state.hasCompletedOnboarding else { return false }
+        let isExistingUser = YapOnboardingPolicy.isExistingUser(
+            hasHistory: !loadHistory().isEmpty,
+            hasTurns: !loadTurns().isEmpty,
+            hasPairedMac: !loadSyncState().macs.isEmpty,
+            hasUsedKeyboard: loadKeyboardSetupStatus() != nil
+        )
+        if isExistingUser {
+            saveOnboardingState(YapOnboardingState(
+                hasCompletedOnboarding: true,
+                completedAt: now.timeIntervalSince1970,
+                skippedForExistingUser: true
+            ))
+        }
+        return YapOnboardingPolicy.shouldPresentAtLaunch(state: state, isExistingUser: isExistingUser)
     }
 
     // MARK: - Sample Conversation Seeder (Simulator / Demo Helper)

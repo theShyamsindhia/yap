@@ -264,20 +264,32 @@ public struct YapLiveActivityAlert: Equatable, Sendable {
             return
         }
         let words = YapLiveActivityFormat.wordCountLabel(completion.wordCount)
+        // A paired Mac transcribed and cleaned this one up: the banner says which.
+        let processedOn = Self.trimmed(completion.processedOn)
         switch completion.kind {
         case .copied:
             title = YapPasteFeedback.clipboardTitle
-            body = "Last note copied · \(words)"
+            if let processedOn {
+                body = Self.clipBody("Processed on \(processedOn) · \(words)")
+            } else {
+                body = "Last note copied · \(words)"
+            }
         case .pastedOnMac:
             title = Self.clip("Pasted on \(Self.name(completion.macName, fallback: "Mac"))")
-            if let app = Self.trimmed(completion.appName) {
+            if let processedOn {
+                body = Self.clipBody("Processed on \(processedOn) · also copied")
+            } else if let app = Self.trimmed(completion.appName) {
                 body = Self.clipBody("Pasted into \(app) · also copied")
             } else {
                 body = "Pasted at the cursor · also copied"
             }
         case .insertedInKeyboard:
             title = YapDictationCompletion.insertedInKeyboardTitle
-            body = "Typed at the cursor · \(words)"
+            if let processedOn {
+                body = Self.clipBody("Processed on \(processedOn) · \(words)")
+            } else {
+                body = "Typed at the cursor · \(words)"
+            }
         case .meetingSaved:
             title = YapDictationCompletion.meetingSavedTitle
             body = completion.detail
@@ -379,6 +391,8 @@ public enum YapLiveActivityPayload {
 public enum YapControlKind {
     public static let dictate = "com.yap-dictate.ios.control.dictate"
     public static let meeting = "com.yap-dictate.ios.control.meeting"
+    /// Yap Snap: opens Yap's camera. A button, not a toggle; it has no state to redraw.
+    public static let camera = "com.yap-dictate.ios.control.camera"
 }
 
 /// Whether Yap is recording a meeting right now, for the Yap Meeting control.

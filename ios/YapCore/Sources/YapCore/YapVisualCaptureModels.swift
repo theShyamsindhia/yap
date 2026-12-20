@@ -245,6 +245,25 @@ public struct YapVisualMoment: Identifiable, Codable, Equatable, Sendable {
         return true
     }
 
+    /// `moments` with every photo an earlier build left a `.dayCover` after its cover switch
+    /// went off made a photo like any other, and due to go to the Mac again as one.
+    ///
+    /// That build did not settle the kind when the switch changed. Sent as it was, such a
+    /// record would become the day's cover on the Mac again, over the one chosen since. The
+    /// new `uploadId` follows from the old one, so the same record settles the same way
+    /// every time it is read, in Yap and in Yap Keyboard alike.
+    public static func settlingLegacyCovers(_ moments: [YapVisualMoment]) -> [YapVisualMoment] {
+        guard moments.contains(where: { $0.kind == .dayCover && !$0.useAsDayCover }) else { return moments }
+        return moments.map { moment in
+            var settled = moment
+            guard settled.settleCoverKind() else { return moment }
+            // The Mac has to hear that this photo is not the cover.
+            settled.uploadId = YapSyncID.uuid(from: "yap.settled-cover.\(moment.uploadId.uuidString)")
+            settled.syncedToMacAt = nil
+            return settled
+        }
+    }
+
     /// The order photos go to the Mac in: as they come, with the ones the Mac makes a cover
     /// after all the others. The Mac's cover of a day is the last one it was sent, so the
     /// photo that is the cover now goes after the one that stopped being it.
@@ -703,11 +722,26 @@ public extension YapSharedStore {
     /// (the answer is lost, the upload is called back, the photo is deleted here while it is
     /// on its way), Vibes knows that the Mac's cover of that day is not to be shown while
     /// the lock is on.
-    func mediaUploadRequest(for moment: YapVisualMoment, jpegData: Data) -> YapMediaUploadRequest {
+    ///
+    /// Throws `YapPrivateCoverError.dayNotRecorded` when that day could not be written down
+    /// (the disk is full, the file cannot be replaced). The photo must then not be sent:
+    /// the Mac would make a cover of it that nothing here knows to hide.
+    func mediaUploadRequest(for moment: YapVisualMoment, jpegData: Data) throws -> YapMediaUploadRequest {
         if moment.isPrivateCoverOnMac {
-            rememberPrivateCoverDays(of: [moment])
+            guard rememberPrivateCoverDays(of: [moment]), isPrivateCoverDayRecorded(for: moment) else {
+                throw YapPrivateCoverError.dayNotRecorded
+            }
         }
         return YapMediaUploadRequest(moment: moment, jpegData: jpegData)
+    }
+
+    /// Whether what is on disk says `moment` was sent to be its day's cover. Read back from
+    /// the file, not taken from what was just handed to it.
+    internal func isPrivateCoverDayRecorded(for moment: YapVisualMoment) -> Bool {
+        let wanted = YapPrivateCoverDay(moment: moment)
+        return loadPrivateCoverDayRecords().contains { day in
+            day.dateKey == wanted.dateKey && day.earliest <= wanted.earliest && day.latest >= wanted.latest
+        }
     }
 
     /// The Mac answered `saved`, with `receipt` saying what it did with the photo. When the
@@ -844,9 +878,11 @@ public extension YapSharedStore {
         saveFormerPrivateCoverArtworkIDs(Array(known.suffix(Self.formerPrivateCoverLimit)))
     }
 
-    /// One entry a day, widened to hold every private cover of that day.
-    private func rememberPrivateCoverDays(of moments: [YapVisualMoment]) {
-        guard !moments.isEmpty else { return }
+    /// One entry a day, widened to hold every private cover of that day. Returns whether
+    /// the days are on disk.
+    @discardableResult
+    private func rememberPrivateCoverDays(of moments: [YapVisualMoment]) -> Bool {
+        guard !moments.isEmpty else { return true }
         var days = loadPrivateCoverDayRecords()
         for moment in moments {
             let day = YapPrivateCoverDay(moment: moment)
@@ -858,7 +894,7 @@ public extension YapSharedStore {
         }
         // The days longest ago go first.
         days.sort { $0.latest != $1.latest ? $0.latest < $1.latest : $0.dateKey < $1.dateKey }
-        savePrivateCoverDayRecords(Array(days.suffix(Self.privateCoverDayLimit)))
+        return savePrivateCoverDayRecords(Array(days.suffix(Self.privateCoverDayLimit)))
     }
 
     /// How much room the photos take.
@@ -1501,6 +1537,16 @@ public struct YapMediaUploadResponse: Codable, Equatable, Sendable {
     }
 }
 
+/// Why a private photo that would become a day's cover on the Mac was not sent.
+public enum YapPrivateCoverError: Error, Equatable, Sendable {
+    /// Its day could not be written down on this iPhone, so Privacy Lock would not know to
+    /// hide the cover the Mac makes of it.
+    case dayNotRecorded
+
+    /// What `media.sync` logs as the reason.
+    public static let diagnosticReason = "private_cover_unrecorded"
+}
+
 /// How sending one photo to the Mac ended.
 public enum YapMediaUploadOutcome: Equatable, Sendable {
     /// `200 { "saved": true }`: the Mac has it.
@@ -1728,5 +1774,27 @@ public struct YapVisualMediaClient: Sendable {
             }
         }
         return YapMediaUploadResult(.unreachable)
+    }
+
+    /// Sends `moment` as `store` hands it over (`mediaUploadRequest`). This is how a pass
+    /// sends every photo.
+    ///
+    /// A private photo that would become a day's cover on the Mac only goes once its day
+    /// is written down on this iPhone. When that failed nothing is sent to any address:
+    /// the upload ends as a failure for now, and is tried again later like any other.
+    public func upload(
+        _ moment: YapVisualMoment,
+        jpegData: Data,
+        from store: YapSharedStore,
+        candidates: [YapSyncEndpoint],
+        token: String
+    ) async -> YapMediaUploadResult {
+        let request: YapMediaUploadRequest
+        do {
+            request = try store.mediaUploadRequest(for: moment, jpegData: jpegData)
+        } catch {
+            return YapMediaUploadResult(.transientFailure(reason: YapPrivateCoverError.diagnosticReason))
+        }
+        return await upload(request, candidates: candidates, token: token)
     }
 }

@@ -570,6 +570,9 @@ final class YapSpeechService: NSObject, ObservableObject {
         /// Live words while the user talks. Off for a dictation nobody is watching: it
         /// only records, and is transcribed once, when it is stopped.
         var livePartials = true
+        /// Whether a paired Mac may be offered the audio. Off for a recording that is said
+        /// to stay on this iPhone, whatever Settings → Compute says.
+        var usesPairedMac = true
         /// When Pause was pressed; `nil` while the dictation is recording.
         var pausedAt: Date?
         /// The pauses that are over, added up.
@@ -1419,6 +1422,9 @@ final class YapSpeechService: NSObject, ObservableObject {
     ///     by Apple's recognizer where Parakeet is not on this iPhone. Nothing is
     ///     streamed to a recognizer while the user talks. `onPartial` then only ever
     ///     carries the level.
+    ///   - usesPairedMac: offer the finished recording to a paired Mac first, when Settings
+    ///     → Compute asks for one. `false` keeps the audio on this iPhone: it is read by
+    ///     Parakeet or Apple's recognizer here and goes nowhere.
     ///   - onComplete: the text, the engine that read it, and the seconds of audio that
     ///     were recorded (without pauses, and without the time the reading took).
     func startDictation(
@@ -1426,6 +1432,7 @@ final class YapSpeechService: NSObject, ObservableObject {
         autoStopAfterSilence: TimeInterval? = nil,
         giveUpIfSilentFor: TimeInterval? = nil,
         livePartials: Bool = true,
+        usesPairedMac: Bool = true,
         onCaptureStarted: (@MainActor () -> Void)? = nil,
         onFinishing: (@MainActor () -> Void)? = nil,
         onCountdown: (@MainActor (Int?) -> Void)? = nil,
@@ -1445,7 +1452,8 @@ final class YapSpeechService: NSObject, ObservableObject {
             onCountdown: onCountdown,
             autoStopAfterSilence: autoStopAfterSilence,
             giveUpIfSilentFor: giveUpIfSilentFor,
-            livePartials: livePartials
+            livePartials: livePartials,
+            usesPairedMac: usesPairedMac
         )
         active = dictation
         let id = dictation.id
@@ -1455,7 +1463,9 @@ final class YapSpeechService: NSObject, ObservableObject {
         // taking audio in at the same moment the meeting's clock stops.
         ambientBox.setPaused(true, reason: .dictation)
         remoteComputeResult = nil
-        pairedMacCompute?.prewarm()
+        if usesPairedMac {
+            pairedMacCompute?.prewarm()
+        }
 
         if isRunningOnSimulator {
             isEngineHot = true
@@ -2491,7 +2501,9 @@ extension YapSpeechService {
     /// Macs get half of it, so this iPhone's own recognizer and clean-up still fit in the
     /// rest when no Mac answers.
     private func offerToPairedMac(id: UUID, samples: [Float], orElse onDevice: @escaping @MainActor () -> Void) {
-        guard let compute = pairedMacCompute, samples.count >= 1_600, compute.isWanted() else {
+        // A recording that stays on this iPhone is never offered, whatever Compute says.
+        guard active?.usesPairedMac != false,
+              let compute = pairedMacCompute, samples.count >= 1_600, compute.isWanted() else {
             onDevice()
             return
         }

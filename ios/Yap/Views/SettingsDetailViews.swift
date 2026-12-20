@@ -61,7 +61,7 @@ struct ActionButtonSetupView: View {
             } header: {
                 Text("Lock Screen Shortcuts")
             } footer: {
-                Text("Yap Dictate and Yap Meeting sit in the Lock Screen's bottom corners like the flashlight. Touch and hold one to start; it stays lit while Yap records. Touch and hold again to finish a dictation, or to stop and save a meeting. Both are in Control Center's controls gallery too, so they work without an Action Button.")
+                Text("Yap Dictate and Yap Meeting sit in the Lock Screen's bottom corners like the flashlight. Touch and hold one to start; it stays lit while Yap records. Touch and hold again to finish a dictation, or to stop and save a meeting. Both are in Control Center's controls gallery too, so they work without an Action Button. Yap Snap is there as well: it opens Yap's camera to capture a whiteboard, a slide or a moment.")
             }
 
             Section {

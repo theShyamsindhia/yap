@@ -140,6 +140,9 @@ public struct YapDictationCompletion: Codable, Hashable, Sendable {
     /// `.pastedOnMac`, and only what the Mac reported.
     public var macName: String?
     public var appName: String?
+    /// The paired Mac that transcribed and cleaned up the dictation, when one did and not
+    /// this iPhone. It need not be the Mac the text was pasted on. See `processed(by:)`.
+    public var processedOn: String?
 
     public static let nothingHeardTitle = "Didn't Catch That"
     public static let insertedInKeyboardTitle = "Inserted in Keyboard"
@@ -222,6 +225,34 @@ public struct YapDictationCompletion: Codable, Hashable, Sendable {
         detail: "Yap didn't hear anything to copy"
     )
 
+    // MARK: Paired Mac Compute
+
+    /// The same result, saying which Mac did the work when one did.
+    ///
+    /// - Parameter processedBy: the label kept with the dictation (`YapProcessedBy`):
+    ///   "Mac Studio · Gemma 4 E2B", or "This iPhone · Parakeet".
+    ///
+    /// A dictation this iPhone transcribed comes back unchanged, and so does a result
+    /// without text. The title still says where the text went ("Copied to Clipboard",
+    /// "Pasted into Notes on …"); the line under it names the Mac. Under Privacy Lock none
+    /// of it is shown: `redactedForPrivacyLock()` carries nothing over.
+    public func processed(by processedBy: String?) -> YapDictationCompletion {
+        guard hasText, let mac = YapProcessedBy.macName(processedBy)?
+            .trimmingCharacters(in: .whitespacesAndNewlines), !mac.isEmpty else { return self }
+        var noted = self
+        noted.processedOn = mac
+        switch kind {
+        case .copied:
+            // The words are counted in the title.
+            noted.detail = "Processed on \(mac) · saved to Yap history"
+        case .pastedOnMac, .insertedInKeyboard:
+            noted.detail = "Processed on \(mac) · \(YapLiveActivityFormat.wordCountLabel(wordCount))"
+        case .meetingSaved, .nothingHeard, .failed:
+            break
+        }
+        return noted
+    }
+
     // MARK: Privacy Lock & Size
 
     /// What a locked Live Activity may say about this result: that it happened, and
@@ -271,6 +302,7 @@ public struct YapDictationCompletion: Codable, Hashable, Sendable {
         let nameBytes = YapLiveActivityPayload.maximumNameBytes
         fitted.macName = keepsNames ? macName.map { YapLiveActivityPayload.clip($0, maxBytes: nameBytes) } : nil
         fitted.appName = keepsNames ? appName.map { YapLiveActivityPayload.clip($0, maxBytes: nameBytes) } : nil
+        fitted.processedOn = keepsNames ? processedOn.map { YapLiveActivityPayload.clip($0, maxBytes: nameBytes) } : nil
         return fitted
     }
 

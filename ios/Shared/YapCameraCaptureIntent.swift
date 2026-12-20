@@ -2,10 +2,10 @@ import AppIntents
 import Foundation
 import YapCore
 
-// Compiled into Yap today, and written so that it can be compiled into the YapLiveActivity
-// widget extension as it is, next to a control that runs it. It may import nothing but
-// AppIntents, Foundation and YapCore: no AVFoundation, no Vision, no CoreML, and nothing
-// that only the app has. The extension has to stay small.
+// Compiled into Yap and into the YapLiveActivity widget extension, where the Yap Snap
+// control (`YapCameraControl`) runs it. It may import nothing but AppIntents, Foundation and
+// YapCore: no AVFoundation, no Vision, no CoreML, and nothing that only the app has. The
+// extension has to stay small.
 
 /// "Capture Visual Note with Yap": opens straight into Yap's camera, ready to snap a
 /// whiteboard, a slide or a moment.
@@ -27,7 +27,8 @@ import YapCore
 ///   - iOS launches a capture app from Control Center, the Lock Screen and the Camera
 ///     Control (Settings → Camera → Camera Control → Launch Camera) through a control whose
 ///     action is such an intent. A control is a `ControlWidget`, which lives in the widget
-///     extension (`YapLiveActivity`), next to Yap Dictate. This file only supplies the intent.
+///     extension (`YapLiveActivity`), next to Yap Dictate: `YapCameraControl`, "Yap Snap".
+///     This file only supplies the intent.
 ///   - Launching while the iPhone is locked needs a Locked Camera Capture extension as
 ///     well (`LockedCameraCapture`, iOS 18.0+): a separate ExtensionKit target whose
 ///     Info.plist names the `com.apple.securecapture` extension point, with a

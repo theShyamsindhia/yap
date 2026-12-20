@@ -347,6 +347,20 @@ public struct YapPairedMac: Codable, Equatable, Identifiable, Sendable {
 
 // MARK: - Paired Macs in the Sync State
 
+/// The Primary Sync Mac as something can be sent to it: see `YapSyncState.primaryMacAccess`.
+public struct YapPrimaryMacAccess: Equatable, Sendable {
+    public let macID: UUID
+    public let token: String
+    /// Addresses to try, most promising first.
+    public let candidates: [YapSyncEndpoint]
+
+    public init(macID: UUID, token: String, candidates: [YapSyncEndpoint]) {
+        self.macID = macID
+        self.token = token
+        self.candidates = candidates
+    }
+}
+
 // The fields `YapSyncState` has always had (`endpoint`, `macName`, `isPaired`, the sync
 // cursors) describe the Primary Sync Mac and stay the live truth for it, so everything that
 // syncs, pastes or fetches Vibes reads what it always read. `pairedMacs` lists every Mac,
@@ -378,6 +392,27 @@ public extension YapSyncState {
     /// Yap and Yap Keyboard arrive at the same one.
     var migratedMacID: UUID {
         YapSyncID.uuid(from: "yap.primary-mac.\(deviceId)")
+    }
+
+    /// The bearer token `mac` takes: its own, or for the one Mac of an older build, the
+    /// token that build kept under a single name. That older token is never handed to any
+    /// other Mac: it is not theirs.
+    func storedToken(for mac: YapPairedMac, in tokens: YapSyncTokenStoring) -> String? {
+        if let token = tokens.loadToken(for: mac.id), !token.isEmpty { return token }
+        guard mac.id == migratedMacID, let legacy = tokens.loadToken(), !legacy.isEmpty else { return nil }
+        return legacy
+    }
+
+    /// What it takes to send something to the Primary Sync Mac: which Mac that is, its
+    /// token and its addresses. `nil` when Yap is not paired, or the token is gone.
+    ///
+    /// For everything that talks to the Mac outside a sync (photos, `POST /v1/media`), so
+    /// that it goes to the Mac a sync goes to, under that Mac's token.
+    func primaryMacAccess(tokens: YapSyncTokenStoring, extra: YapSyncEndpoint? = nil) -> YapPrimaryMacAccess? {
+        guard isPaired, let mac = primaryMac, let token = storedToken(for: mac, in: tokens) else { return nil }
+        let candidates = endpointCandidates(extra: extra)
+        guard !candidates.isEmpty else { return nil }
+        return YapPrimaryMacAccess(macID: mac.id, token: token, candidates: candidates)
     }
 
     /// Brings `pairedMacs` in line with the primary fields: a pairing from an older build
@@ -1093,6 +1128,32 @@ public enum YapComputeAudio {
 
     public static func seconds(sampleCount: Int) -> Double {
         Double(sampleCount) / Double(sampleRate)
+    }
+
+    /// Runs `work` in a task of its own, off the caller's actor, and cancels that task
+    /// when the caller is cancelled.
+    ///
+    /// This is how a dictation's audio is packed for a Mac. A detached task is nobody's
+    /// child: left alone it would go on encoding, and writing its temporary file, after
+    /// `YapComputeOffloader`'s deadline had cancelled the task that asked for it and this
+    /// iPhone had moved on to its own recognizer. The handler passes the cancellation on,
+    /// and `work` gives up at its next `Task.isCancelled`. What it returns after that is
+    /// dropped: `nil` comes back.
+    public static func detached<Value: Sendable>(
+        priority: TaskPriority = .userInitiated,
+        _ work: @escaping @Sendable () -> Value?
+    ) async -> Value? {
+        let job = Task.detached(priority: priority) { () -> Value? in
+            guard !Task.isCancelled else { return nil }
+            let value = work()
+            // Finished after the deadline: nobody is waiting for it.
+            return Task.isCancelled ? nil : value
+        }
+        return await withTaskCancellationHandler {
+            await job.value
+        } onCancel: {
+            job.cancel()
+        }
     }
 
     /// 16 kHz mono floats as 16-bit little-endian PCM: two bytes a sample, no header.

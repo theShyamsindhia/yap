@@ -9,7 +9,12 @@ import Foundation
 ///   - The Mac refused a photo (400, 413, 415, 422): that version is not offered again.
 ///   - It failed for now (408, 425, 429, 5xx, a broken answer): tried again after 4, 8, 16,
 ///     32 and 64 seconds, then left until Yap starts again.
-///   - The Mac's vault is locked, or it has no `/v1/media`: everything waits a while.
+///   - The Mac's vault is locked: the photo it said so about waits ten minutes, and when
+///     that was an Ambient photo so does every other one, which that vault holds as well.
+///     Everything else still goes in the same pass: a whiteboard or slide of a meeting, and
+///     a picture chosen as a day's cover. A photo the vault turned away goes after the ones
+///     it has not, so one the Mac will never take does not hold up the rest.
+///   - The Mac has no `/v1/media`: everything waits a while.
 ///   - The Mac refused this iPhone's token (401, 403): nothing goes and nothing is tried
 ///     again by itself until the pairing works again.
 ///   - No address answered: tried again a few times, then left for the next sync.
@@ -45,8 +50,24 @@ public struct YapVisualUploadPlanner: Equatable, Sendable {
         var retryAt: Date
     }
 
-    /// Nothing is sent before this: the Mac said its vault is locked, or has no `/v1/media`.
+    /// What sets a pass off.
+    public enum Trigger: String, Equatable, Sendable {
+        case afterCapture = "capture"
+        case afterEdit = "edit"
+        case afterSync = "sync"
+        case afterUnlock = "unlock"
+        case retry
+    }
+
+    /// Nothing is sent before this: the Mac has no `/v1/media`.
     public private(set) var pausedUntil: Date?
+    /// No Ambient photo is sent before this: the Mac said its vault is locked, and the
+    /// vault holds every one of them.
+    public private(set) var vaultPausedUntil: Date?
+    /// The photos the Mac answered `vaultLocked` for, by `YapVisualMoment.id`, and until
+    /// when each waits. By the moment and not by its version: a caption changed meanwhile
+    /// does not open the vault. Kept after the wait is over, for the order photos go in.
+    private var vaultDeferrals: [UUID: Date] = [:]
     /// Versions the Mac refused, or whose file is gone.
     private var refused = Set<UUID>()
     private var failures: [UUID: Failure] = [:]
@@ -68,21 +89,78 @@ public struct YapVisualUploadPlanner: Equatable, Sendable {
         return min(retryMaxDelay, retryBaseDelay * pow(2, Double(min(retry, 16) - 1)))
     }
 
+    /// Takes in why a pass is asked for, and says whether one may be scheduled.
+    ///
+    /// A sync that went through is taken in first, whatever else holds: the Mac is in reach
+    /// and took the token, and that is true with Privacy Lock on as well. Left for after
+    /// the lock, a token that was refused before it would still stop every photo once the
+    /// lock came off, until the next sync.
+    ///
+    /// Right after a capture, an edit or the lock coming off, a pass is automatic sync and
+    /// follows its switch. After a sync the user (or automatic sync) has just talked to the
+    /// Mac anyway, and a retry carries on with a pass that was allowed to start.
+    public mutating func admit(_ trigger: Trigger, privacyLockEnabled: Bool, autoSyncEnabled: Bool) -> Bool {
+        if trigger == .afterSync {
+            macWasReached()
+        }
+        guard !privacyLockEnabled else { return false }
+        switch trigger {
+        case .afterCapture, .afterEdit, .afterUnlock: return autoSyncEnabled
+        case .afterSync, .retry: return true
+        }
+    }
+
     /// The photos to send now, in the order given with the day's covers last: none while
-    /// Privacy Lock is on, the Mac asked for a pause or it refused this iPhone's token, and
-    /// never one that was refused, has used up its retries, or is still waiting for its
-    /// next one.
+    /// Privacy Lock is on, the Mac has no `/v1/media` or it refused this iPhone's token,
+    /// and never one that was refused, has used up its retries, is still waiting for its
+    /// next one, or is held by the Mac's locked vault.
     public func batch(from pending: [YapVisualMoment], privacyLockEnabled: Bool, now: Date) -> [YapVisualMoment] {
         guard !privacyLockEnabled, !isSuspendedForAuth else { return [] }
         if let pausedUntil, now < pausedUntil { return [] }
-        let due = YapVisualMoment.inUploadOrder(pending.filter { isDue($0, now: now) })
+        let due = YapVisualMoment.inUploadOrder(vaultOrdered(pending.filter { isDue($0, now: now) }))
         return Array(due.prefix(Self.batchLimit))
     }
 
-    private func isDue(_ moment: YapVisualMoment, now: Date) -> Bool {
-        guard !refused.contains(moment.uploadId) else { return false }
+    /// Photos the vault has turned away go after those it has not, the one turned away
+    /// longest ago first. The first Ambient photo to be turned away in a pass makes the
+    /// others wait, so the one that goes first decides for all of them: left in the order
+    /// they were taken, a photo of a session the Mac has sealed for good would be that one
+    /// every time, and none after it would ever go.
+    private func vaultOrdered(_ moments: [YapVisualMoment]) -> [YapVisualMoment] {
+        guard !vaultDeferrals.isEmpty else { return moments }
+        var fresh: [YapVisualMoment] = []
+        var turnedAway: [(moment: YapVisualMoment, until: Date, position: Int)] = []
+        for (position, moment) in moments.enumerated() {
+            if let until = vaultDeferrals[moment.id] {
+                turnedAway.append((moment, until, position))
+            } else {
+                fresh.append(moment)
+            }
+        }
+        turnedAway.sort { $0.until != $1.until ? $0.until < $1.until : $0.position < $1.position }
+        return fresh + turnedAway.map(\.moment)
+    }
+
+    /// Whether `moment` may be sent at `now`. A pass asks again before each photo: an
+    /// answer to the one before may have put this one off.
+    public func isDue(_ moment: YapVisualMoment, now: Date) -> Bool {
+        guard !refused.contains(moment.uploadId), !isHeldByVault(moment, now: now) else { return false }
         guard let failure = failures[moment.uploadId] else { return true }
         return failure.count <= Self.maxRetries && now >= failure.retryAt
+    }
+
+    /// The Mac's vault is locked and holds this photo: the Mac said so about this one, or
+    /// about another Ambient photo and this is one too.
+    public func isHeldByVault(_ moment: YapVisualMoment, now: Date) -> Bool {
+        if let until = vaultDeferrals[moment.id], now < until { return true }
+        if Self.isAmbient(moment), let vaultPausedUntil, now < vaultPausedUntil { return true }
+        return false
+    }
+
+    /// An Ambient photo, which the Mac's Ambient vault holds whenever it is locked: one
+    /// taken as an Ambient moment, or one the Mac has said it filed with one.
+    static func isAmbient(_ moment: YapVisualMoment) -> Bool {
+        moment.kind == .ambientPhoto || moment.macReceipt?.attachedTo == YapMediaReceipt.ambientAttachment
     }
 
     /// The photo's file is gone: there is nothing to send.
@@ -113,9 +191,17 @@ public struct YapVisualUploadPlanner: Equatable, Sendable {
             // Whatever is wrong with the Mac is not helped by five more photos.
             return .stop
         case .vaultLocked:
-            // Not an error: the Mac takes photos again once it is unlocked.
-            pausedUntil = now.addingTimeInterval(Self.vaultLockedPause)
-            return .stop
+            // Not an error: the Mac takes this photo again once its vault is unlocked. Only
+            // what the vault holds waits. A whiteboard or slide of a meeting and a picture
+            // chosen as the day's cover are not the vault's, and go on in this pass: the
+            // cover chosen in place of a photo that was just turned away among them.
+            let until = now.addingTimeInterval(Self.vaultLockedPause)
+            vaultDeferrals[moment.id] = until
+            if Self.isAmbient(moment) {
+                vaultPausedUntil = until
+            }
+            unreachableStreak = 0
+            return .carryOn
         case .unsupported:
             pausedUntil = now.addingTimeInterval(Self.unsupportedPause)
             return .stop
@@ -171,15 +257,15 @@ public struct YapVisualUploadPlanner: Equatable, Sendable {
 
     /// How long until another pass is worth it without anything else happening. `nil` when
     /// nothing is waiting on a timer: every photo went, or what is left waits for the lock to
-    /// come off, for the Mac's pause to end, for the pairing to work again, or for the next
-    /// sync.
+    /// come off, for the Mac's pause to end or its vault to open, for the pairing to work
+    /// again, or for the next sync.
     public func retryDelay(for pending: [YapVisualMoment], privacyLockEnabled: Bool, now: Date) -> TimeInterval? {
         guard !privacyLockEnabled, !isSuspendedForAuth else { return nil }
         if let pausedUntil, now < pausedUntil { return nil }
         var soonest: TimeInterval?
         var soonestRetry: TimeInterval?
-        // What could still go: not refused, and not out of retries.
-        for moment in pending where !refused.contains(moment.uploadId) {
+        // What could still go: not refused, not held by the vault, and not out of retries.
+        for moment in pending where !refused.contains(moment.uploadId) && !isHeldByVault(moment, now: now) {
             guard let failure = failures[moment.uploadId] else {
                 soonest = 0
                 continue
@@ -197,6 +283,27 @@ public struct YapVisualUploadPlanner: Equatable, Sendable {
         }
         // A photo that never failed is not waiting on a timer: it goes with the next pass.
         return soonestRetry.map { max(0.5, $0) }
+    }
+
+    /// The Primary Sync Mac is another one than it was, or there is none any more, or
+    /// there is one again. Photos go to the primary, so this is the pairing they follow:
+    /// with several Macs paired, unpairing the primary (or making another Mac the primary)
+    /// leaves Yap paired, and the Mac that takes over has still seen none of the photos.
+    ///
+    /// Returns whether photos were sent to a Mac that is the primary no longer. The caller
+    /// then drops what that Mac said about them (`resetVisualMomentSync`), and they all go
+    /// again.
+    @discardableResult
+    public mutating func primaryMacChanged(from old: UUID?, to new: UUID?) -> Bool {
+        guard old != new else { return false }
+        if old != nil {
+            reset()
+        }
+        if new != nil {
+            // Paired again: photos the last token was refused for go as before.
+            resetAuthSuspension()
+        }
+        return old != nil
     }
 
     /// Unpaired: the next Mac has seen none of this, and whatever is still on its way to the

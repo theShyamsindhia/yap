@@ -4,15 +4,45 @@ import SwiftUI
 import WidgetKit
 import YapCore
 
+/// Everything the extension offers: the Live Activity, the four controls, and the seven
+/// widgets.
+///
+/// That is twelve, and a bundle's body takes ten at most. So the controls and the widgets
+/// are bundles of their own, and this one has three children however many of either
+/// there come to be.
 @main
 struct YapLiveActivityWidgetBundle: WidgetBundle {
     var body: some Widget {
         YapLiveActivityWidget()
+        // Controls are newer than the app's deployment target.
         if #available(iOS 18.0, *) {
-            YapDictateControl()
-            YapMeetingControl()
-            YapCameraControl()
+            YapControlsWidgetBundle().body
         }
+        YapHomeAndLockWidgetsBundle().body
+    }
+}
+
+/// The controls: Yap Dictate, Yap Meeting, Yap Ambient and Yap Camera.
+@available(iOS 18.0, *)
+struct YapControlsWidgetBundle: WidgetBundle {
+    var body: some Widget {
+        YapDictateControl()
+        YapMeetingControl()
+        YapAmbientControl()
+        YapCameraControl()
+    }
+}
+
+/// The widgets, in the order the gallery lists them.
+struct YapHomeAndLockWidgetsBundle: WidgetBundle {
+    var body: some Widget {
+        YapLaunchpadWidget()
+        YapQuickCatchUpWidget()
+        YapDictationWidget()
+        YapVibesWidget()
+        YapVoiceRhythmWidget()
+        YapVisualNotesWidget()
+        YapComputeStatusWidget()
     }
 }
 

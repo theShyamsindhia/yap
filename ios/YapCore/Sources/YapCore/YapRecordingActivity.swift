@@ -393,6 +393,30 @@ public enum YapControlKind {
     public static let meeting = "com.yap-dictate.ios.control.meeting"
     /// Yap Snap: opens Yap's camera. A button, not a toggle; it has no state to redraw.
     public static let camera = "com.yap-dictate.ios.control.camera"
+    /// Yap Ambient: Ambient Listening on or off.
+    public static let ambient = "com.yap-dictate.ios.control.ambient"
+}
+
+/// Whether Ambient Listening is on right now, for the Yap Ambient control.
+public struct YapAmbientActivityState: Codable, Equatable, Sendable {
+    /// A flag older than this was left by a process that is gone. Yap also clears it
+    /// every time it launches, and writes it again every minute while Ambient Listening
+    /// is on (`YapControlActivityPublisher`). It is this long because a call can take the
+    /// microphone, and with it Yap's time in the background, for hours.
+    public static let lifetime: TimeInterval = 12 * 60 * 60
+
+    public var isListening: Bool
+    public var updatedAt: TimeInterval
+
+    public init(isListening: Bool, updatedAt: Date = Date()) {
+        self.isListening = isListening
+        self.updatedAt = updatedAt.timeIntervalSince1970
+    }
+
+    public func isActive(now: Date = Date()) -> Bool {
+        let age = now.timeIntervalSince1970 - updatedAt
+        return isListening && age >= -1 && age < Self.lifetime
+    }
 }
 
 /// Whether Yap is recording a meeting right now, for the Yap Meeting control.

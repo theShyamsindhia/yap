@@ -18,6 +18,10 @@ final class KeyboardExtensionViewModel: ObservableObject {
     /// no longer be where it was asked for.
     @Published private(set) var pendingText: String?
     @Published var settings: YapSettings
+    /// Settings → Keyboard, as Yap last saved it. Read from the shared store when the
+    /// keyboard is built, when it appears, as the field changes, and the moment Yap says a
+    /// switch was flipped (`keyboardPreferencesChanged`).
+    @Published private(set) var keyboardPreferences: YapKeyboardPreferences
     @Published var turns: [YapTranscriptTurn]
     @Published var hasFullAccess: Bool = false
     @Published var needsInputModeSwitchKey: Bool = true
@@ -32,6 +36,9 @@ final class KeyboardExtensionViewModel: ObservableObject {
     var currentAnchor: (() -> YapDocumentAnchor)?
     /// The text in front of the cursor, as the app hands it to the keyboard.
     var contextBeforeInput: (() -> String?)?
+    /// The keyboard preferences are not what they were: the typing session takes them.
+    /// Handed the ones that were in effect before.
+    var onKeyboardPreferencesChanged: ((_ previous: YapKeyboardPreferences) -> Void)?
     /// Opens the host app. The completion reports whether iOS accepted the request.
     var openHostApp: ((URL, @escaping (Bool) -> Void) -> Void)?
     var openSystemSettings: (() -> Void)?
@@ -46,6 +53,7 @@ final class KeyboardExtensionViewModel: ObservableObject {
     private var noteTask: Task<Void, Never>?
     private var warmthTimer: Timer?
     private var observerTokens: [(UUID, YapDarwinNotification)] = []
+    private var keyboardPreferencesLoadedAt = Date.distantPast
     private(set) var isVisible = false
     /// The keyboard has finished appearing, so the text field it types into is known.
     private var isOnScreen = false
@@ -62,6 +70,7 @@ final class KeyboardExtensionViewModel: ObservableObject {
     init(store: YapSharedStore = .shared) {
         self.store = store
         self.settings = store.loadSettings()
+        self.keyboardPreferences = store.loadKeyboardPreferences()
         self.turns = store.loadTurns()
         observeBridge()
     }
@@ -77,6 +86,7 @@ final class KeyboardExtensionViewModel: ObservableObject {
     func keyboardWillAppear() {
         isVisible = true
         settings = store.loadSettings()
+        reloadKeyboardPreferences()
         turns = store.loadTurns()
         // Tells Yap that the keyboard is set up. Only reaches it with Full Access.
         store.saveKeyboardSetupStatus(YapKeyboardSetupStatus(hasFullAccess: hasFullAccess))
@@ -204,6 +214,23 @@ final class KeyboardExtensionViewModel: ObservableObject {
         }
     }
 
+    /// Reads Settings → Keyboard again and, when anything in it changed, hands it on.
+    ///
+    /// - Parameter minimumInterval: skip the read when the last one was more recent than
+    ///   this. `textDidChange` passes one: it fires for every key, and the Darwin
+    ///   notification is what carries a change that is made while the keyboard is up.
+    func reloadKeyboardPreferences(minimumInterval: TimeInterval = 0) {
+        let now = Date()
+        guard now.timeIntervalSince(keyboardPreferencesLoadedAt) >= minimumInterval else { return }
+        keyboardPreferencesLoadedAt = now
+        let loaded = store.loadKeyboardPreferences()
+        guard loaded != keyboardPreferences else { return }
+        let previous = keyboardPreferences
+        keyboardPreferences = loaded
+        log("preferences_changed", ["generation": loaded.dictionaryResetGeneration])
+        onKeyboardPreferencesChanged?(previous)
+    }
+
     /// Called ~220 ms after the keyboard appears. Starts listening only when the bridge is
     /// already warm; a cold bridge is never woken without a tap, so nothing steals focus.
     ///
@@ -217,7 +244,9 @@ final class KeyboardExtensionViewModel: ObservableObject {
         let status = store.loadBridgeStatus()
         guard YapBridgeLogic.shouldAutoListen(
             hasFullAccess: hasFullAccess,
-            autoListenEnabled: settings.autoListenOnKeyboardAppear,
+            // "Auto-Listen on Keyboard Open". Saving it writes the older setting in
+            // `YapSettings` too, and reading it falls back there, so the two agree.
+            autoListenEnabled: keyboardPreferences.autoListenOnKeyboardOpen,
             isWarm: YapBridgeLogic.isWarm(status),
             isBusy: phase.isBusy || activeRequest != nil,
             isQwerty: isQwerty,
@@ -723,6 +752,8 @@ final class KeyboardExtensionViewModel: ObservableObject {
             model.settings = model.store.loadSettings()
             model.turns = model.store.loadTurns()
         }
+        // A switch was flipped in Settings → Keyboard while this keyboard is alive.
+        observe(.keyboardPreferencesChanged) { $0.reloadKeyboardPreferences() }
     }
 }
 
@@ -775,6 +806,8 @@ final class KeyboardViewController: UIInputViewController {
     /// Goes up each time the contact names and text replacements are asked for, so an
     /// answer that arrives after a newer request is dropped.
     private var lexiconRequest = 0
+    /// How often `textDidChange` may read the keyboard preferences again.
+    private static let preferencesReloadInterval: TimeInterval = 1
 
     /// The keyboard's one root: both `view` and `inputView`, set in `loadView()`. The
     /// system shows `inputView`, so the surface, its edges and the height constraint all
@@ -877,13 +910,19 @@ final class KeyboardViewController: UIInputViewController {
             }
         )
 
-        // The keyboard's settings. `YapKeyboardRuntimeSettings()` is Apple's defaults; the
-        // user's own are mapped in here from the shared store.
+        // The keyboard's settings: Settings → Keyboard, read from the shared store and
+        // mapped one for one (`YapKeyboardRuntimeSettings.init(preferences:)`). Without
+        // Full Access the store cannot be read and these are Apple's defaults.
         let typing = YapKeyboardTypingSession(
             bridge: YapDocumentProxyBridge(controller: self),
-            settings: YapKeyboardRuntimeSettings(),
+            settings: YapKeyboardRuntimeSettings(preferences: viewModel.keyboardPreferences),
             field: currentField()
         )
+        // From here on every change to them reaches the session as it is made.
+        viewModel.onKeyboardPreferencesChanged = { [weak self] previous in
+            guard let self else { return }
+            self.typing?.apply(self.viewModel.keyboardPreferences, replacing: previous)
+        }
         typing.onLocalEdit = { [weak self] in self?.viewModel.userTyped() }
         typing.onMicTap = { [weak self] in self?.viewModel.voiceTapped() }
         self.typing = typing
@@ -967,6 +1006,9 @@ final class KeyboardViewController: UIInputViewController {
         super.textDidChange(textInput)
         viewModel.needsInputModeSwitchKey = needsInputModeSwitchKey
         viewModel.documentChanged()
+        // A change made in Yap while its notification could not be delivered (the keyboard
+        // was suspended) is picked up here. At most once a second: this runs for every key.
+        viewModel.reloadKeyboardPreferences(minimumInterval: Self.preferencesReloadInterval)
         typing?.hostDidChange(field: currentField())
     }
 

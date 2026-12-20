@@ -1,82 +1,9 @@
 import SwiftUI
 import YapCore
 
-/// A session a paired Mac is running right now: Ambient Listening, or a meeting it is
-/// recording. What `RemoteMacSessionBanner` shows.
-///
-/// Nothing in this build produces one yet. Whatever follows the Mac's sessions hands them
-/// to `YapAppModel.setRemoteMacSession`, and gives `remoteMacCommandHandler` a way to send
-/// the card's buttons back to that Mac.
-struct YapRemoteMacSession: Equatable, Identifiable {
-    enum Kind: String, Equatable {
-        case ambient
-        case meeting
-    }
-
-    /// How this iPhone is reaching the Mac.
-    enum Transport: String, Equatable {
-        case localNetwork
-        case tailscale
-
-        var systemImage: String {
-            switch self {
-            case .localNetwork: return "wifi"
-            case .tailscale: return "network"
-            }
-        }
-
-        var label: String {
-            switch self {
-            case .localNetwork: return "Wi-Fi"
-            case .tailscale: return "Tailscale"
-            }
-        }
-    }
-
-    var macID: UUID
-    var macName: String
-    var kind: Kind
-    /// When the session began on the Mac.
-    var startedAt: Date
-    /// Seconds recorded up to `asOf`. The clock stands still while `isPaused`.
-    var elapsed: TimeInterval
-    /// When `elapsed` was true.
-    var asOf: Date
-    var isPaused: Bool = false
-    var transport: Transport = .localNetwork
-    /// The last thing the Mac heard, for the two-line preview.
-    var latestLine: String? = nil
-
-    var id: UUID { macID }
-
-    var isMeeting: Bool {
-        kind == .meeting
-    }
-
-    /// "Recording Meeting", "Ambient Listening", or that it is paused.
-    var activityLabel: String {
-        if isPaused { return isMeeting ? "Meeting Paused" : "Ambient Paused" }
-        return isMeeting ? "Recording Meeting" : "Ambient Listening"
-    }
-
-    /// "Mac Studio · Recording Meeting".
-    var title: String {
-        "\(macName) · \(activityLabel)"
-    }
-
-    /// Seconds recorded by `now`.
-    func elapsed(at now: Date) -> TimeInterval {
-        isPaused ? elapsed : max(0, elapsed + now.timeIntervalSince(asOf))
-    }
-}
-
-/// What the card's buttons ask the Mac to do.
-enum YapRemoteMacCommand: String, Equatable {
-    case markMoment
-    case promoteToMeeting
-    case pause
-    case resume
-}
+// The session itself is `YapRemoteMacSession` in YapCore: which Mac, what it said it is
+// doing, and whether that is a moment old. `YapRemoteMacSessionService` keeps it up to date
+// and `YapAppModel.remoteMacSession` is the one the card is for.
 
 /// "14:22", "1:02:07".
 enum YapElapsedFormat {
@@ -92,29 +19,45 @@ enum YapElapsedFormat {
 }
 
 /// The card at the top of the Ambient tab while a paired Mac is listening or recording:
-/// which Mac, what it is doing, for how long, the last line it heard, and, when there is a
-/// way to reach it, its controls.
+/// which Mac, what it is doing, for how long, the last line it heard, and its controls.
+///
+///   Ambient    Meeting · Mark · Catch-Up · Stop
+///   Meeting    Pause (or Resume) · Mark · Catch-Up · Stop
+///
+/// Each goes to that Mac as it is tapped. Under them is whether the session is also on the
+/// Lock Screen as a Live Activity, and "Show Live Activity" when it was sent away.
 ///
 /// A plain list row: no colored background. The dot is red for a meeting and the accent
 /// for Ambient; nothing else on it has a color.
 struct RemoteMacSessionBanner: View {
     let session: YapRemoteMacSession
     var privacyLockEnabled: Bool = false
-    /// Whether this Mac's session is also shown as a Live Activity here.
-    var isMirrored: Bool = false
+    /// How this session stands with its Live Activity. `nil`: not known yet.
+    var mirrorState: YapRemoteMacMirrorState? = nil
+    /// How this iPhone is reaching the Mac, when that is known.
+    var transport: YapComputeTransport? = nil
+    /// The button that is on its way to the Mac: the row waits for it.
+    var pendingButton: YapRemoteMacActivityButton? = nil
     /// `nil`: the session is shown and nothing can be sent to the Mac.
-    var onCommand: ((YapRemoteMacCommand) -> Void)?
+    var onButton: ((YapRemoteMacActivityButton) -> Void)?
+    /// "Show Live Activity".
+    var onShowLiveActivity: (() -> Void)?
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var isPulsing = false
+
+    private var isPaused: Bool {
+        session.status.isPaused
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             header
             preview
-            if onCommand != nil {
+            if onButton != nil {
                 actions
             }
+            mirrorRow
         }
         .padding(.vertical, 4)
         .accessibilityIdentifier("ambient_remote_mac_card")
@@ -127,9 +70,9 @@ struct RemoteMacSessionBanner: View {
             Circle()
                 .fill(session.isMeeting ? YapTheme.recording : YapTheme.accent)
                 .frame(width: 8, height: 8)
-                .opacity(session.isPaused ? 0.35 : (isPulsing ? 0.35 : 1))
+                .opacity(isPaused ? 0.35 : (isPulsing ? 0.35 : 1))
                 .animation(
-                    session.isPaused || reduceMotion
+                    isPaused || reduceMotion
                         ? nil
                         : .easeInOut(duration: 0.9).repeatForever(autoreverses: true),
                     value: isPulsing
@@ -147,7 +90,7 @@ struct RemoteMacSessionBanner: View {
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(YapTheme.textPrimary)
                     .lineLimit(1)
-                Text(session.activityLabel)
+                Text(session.isStale ? "\(session.activityLabel) · Reconnecting…" : session.activityLabel)
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
@@ -161,9 +104,11 @@ struct RemoteMacSessionBanner: View {
                     Text(YapElapsedFormat.clock(session.elapsed(at: context.date)))
                         .monospacedDigit()
                 }
-                Image(systemName: session.transport.systemImage)
-                    .imageScale(.small)
-                    .accessibilityLabel(session.transport.label)
+                if let transport {
+                    Image(systemName: transport == .tailscale ? "network" : "wifi")
+                        .imageScale(.small)
+                        .accessibilityLabel(transport.label)
+                }
             }
             .font(.caption.weight(.medium))
             .foregroundStyle(.secondary)
@@ -179,11 +124,16 @@ struct RemoteMacSessionBanner: View {
 
     @ViewBuilder
     private var preview: some View {
-        if privacyLockEnabled {
+        if privacyLockEnabled || session.status.isPrivacyRedacted {
             Label("Hidden by Privacy Lock", systemImage: "lock.fill")
                 .font(.footnote)
                 .foregroundStyle(.secondary)
-        } else if let line = session.latestLine, !line.isEmpty {
+                .accessibilityIdentifier("ambient_remote_mac_locked")
+        } else if session.status.vaultLocked {
+            Label("Locked on \(session.macName)", systemImage: "lock.fill")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+        } else if let line = session.previewLine(privacyLocked: privacyLockEnabled), !line.isEmpty {
             Text(line)
                 .font(.footnote)
                 .foregroundStyle(.secondary)
@@ -195,42 +145,68 @@ struct RemoteMacSessionBanner: View {
 
     // MARK: - Controls
 
-    private var actions: some View {
-        HStack(spacing: 8) {
-            pill("Mark Moment", systemImage: "bookmark", command: .markMoment)
-            if session.isMeeting {
-                pill(
-                    session.isPaused ? "Resume" : "Pause",
-                    systemImage: session.isPaused ? "play.fill" : "pause.fill",
-                    command: session.isPaused ? .resume : .pause
-                )
-            } else {
-                pill("Promote to Meeting", systemImage: "record.circle", command: .promoteToMeeting)
-            }
-            Spacer(minLength: 0)
-            if isMirrored {
-                Text("Mirrored")
-                    .font(.caption2.weight(.medium))
-                    .foregroundStyle(.secondary)
-                    .accessibilityLabel("Mirrored as a Live Activity")
-            }
-        }
+    /// The same row as the Mac's Live Activity, in the same order.
+    private var buttons: [YapRemoteMacActivityButton] {
+        YapRemoteMacActivityButton.row(for: session.status.mode, isPaused: isPaused, showingCatchUp: false)
     }
 
-    private func pill(_ title: String, systemImage: String, command: YapRemoteMacCommand) -> some View {
+    private var actions: some View {
+        // Four pills are wider than a small iPhone: they scroll rather than shrink.
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(buttons, id: \.self) { button in
+                    pill(button)
+                }
+            }
+        }
+        .disabled(pendingButton != nil)
+        .opacity(pendingButton != nil ? 0.5 : 1)
+        .animation(.snappy(duration: 0.2), value: pendingButton)
+    }
+
+    private func pill(_ button: YapRemoteMacActivityButton) -> some View {
         Button {
-            onCommand?(command)
+            onButton?(button)
         } label: {
-            Label(title, systemImage: systemImage)
+            Label(button == .startMeeting ? "Start Meeting" : button.title, systemImage: button.symbolName)
                 .font(.footnote.weight(.medium))
                 .lineLimit(1)
-                .foregroundStyle(YapTheme.textPrimary)
+                .foregroundStyle(button == .stop ? YapTheme.danger : YapTheme.textPrimary)
                 .padding(.horizontal, 10)
                 .padding(.vertical, 6)
                 .background(Color(uiColor: .secondarySystemFill), in: Capsule())
         }
         // Plain, so each pill takes its own tap instead of the whole row.
         .buttonStyle(.plain)
-        .accessibilityIdentifier("ambient_remote_mac_\(command.rawValue)")
+        .accessibilityLabel(button.accessibilityLabel(computerName: session.macName))
+        .accessibilityIdentifier("ambient_remote_mac_\(button.rawValue)")
+    }
+
+    // MARK: - Live Activity
+
+    /// Whether this session is on the Lock Screen too, and the way to put it back there.
+    @ViewBuilder
+    private var mirrorRow: some View {
+        switch mirrorState {
+        case .mirrored:
+            Label("Showing as a Live Activity", systemImage: "platter.filled.top.iphone")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .accessibilityIdentifier("ambient_remote_mac_mirrored")
+        case .dismissed:
+            if let onShowLiveActivity {
+                Button {
+                    onShowLiveActivity()
+                } label: {
+                    Label("Show Live Activity", systemImage: "platter.filled.top.iphone")
+                        .font(.footnote.weight(.medium))
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(.tint)
+                .accessibilityIdentifier("ambient_remote_mac_show_activity")
+            }
+        case .off, .unavailable, nil:
+            EmptyView()
+        }
     }
 }

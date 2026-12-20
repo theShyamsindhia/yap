@@ -212,26 +212,46 @@ public enum YapChangelog {
             version: "0.1.87",
             build: 8,
             date: "2026-12-20",
-            headline: "A full keyboard, your Mac’s sessions on your iPhone, and dictation that streams to your Mac.",
+            headline: "A full keyboard, widgets, your Mac’s sessions on your iPhone, and dictation that streams to your Mac.",
             highlights: [
                 YapChangelogHighlight(
                     "Native ABC Keyboard",
-                    "Yap Keyboard has a full letter layout that looks and feels like the built-in one, so you can type and dictate without switching keyboards.",
+                    "Yap Keyboard has a full letter layout that looks and feels like the built-in one, so you can type and dictate without switching keyboards. Key callouts, accents on a long press, a space bar that moves the cursor, autocorrect and a bar of three predictions are all there.",
                     category: .keyboard
                 ),
                 YapChangelogHighlight(
+                    "Keyboard Settings",
+                    "Settings → Keyboard has a switch for everything the keyboard does: autocorrect, capitals, smart punctuation, clicks, haptics and the deck it opens on. Each one takes effect the moment you flip it, and a sandbox lets you try the keyboard without leaving Yap.",
+                    category: .keyboard
+                ),
+                YapChangelogHighlight(
+                    "Ambient First",
+                    "Yap opens on Ambient, with Dictate, Vibes and Settings beside it. Settings is one list of pages, the keyboard’s among them, and the setup guide is new.",
+                    category: .design
+                ),
+                YapChangelogHighlight(
+                    "Seven Widgets",
+                    "Launchpad, Quick Catch-Up, Recent Dictations, Today’s Vibe, Voice Rhythm, Visual Notes and Compute & Sync, for the Home Screen and the Lock Screen. With Privacy Lock on, none of them shows what was said.",
+                    category: .app
+                ),
+                YapChangelogHighlight(
                     "Ambient and Meeting Shortcuts",
-                    "Start or stop Ambient Listening and a meeting recording from Shortcuts, and from a control on the Lock Screen.",
+                    "Start or stop Ambient Listening and a meeting recording from Shortcuts, and from the new Yap Ambient control on the Lock Screen and in Control Center.",
                     category: .shortcuts
                 ),
                 YapChangelogHighlight(
                     "Your Mac’s Sessions, Live",
-                    "A meeting or Ambient session running on a paired Mac shows as a Live Activity on this iPhone. Pause it, mark a moment, catch up or stop it without going to the Mac.",
+                    "A meeting or Ambient session running on a paired Mac shows on this iPhone as a Live Activity of its own, beside the one for your iPhone, and as a card on the Ambient tab. Start a meeting, pause it, mark a moment, catch up or stop it without going to the Mac.",
                     category: .liveActivity
                 ),
                 YapChangelogHighlight(
+                    "Catch-Up From Your Mac",
+                    "When this iPhone is not listening and a paired Mac is, Quick Catch-Up asks that Mac for the last few minutes.",
+                    category: .mac
+                ),
+                YapChangelogHighlight(
                     "Streaming to Your Mac",
-                    "With a paired Mac in reach, your voice streams to it while you talk and its models do the work, so this iPhone does not load its own. If the Mac drops out, Yap finishes on this iPhone.",
+                    "With a paired Mac in reach, your voice streams to it while you talk and its models do the work, so this iPhone does not load its own. If the Mac drops out or is busy, Yap finishes on this iPhone with nothing lost.",
                     category: .compute
                 ),
                 YapChangelogHighlight(

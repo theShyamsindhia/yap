@@ -153,7 +153,7 @@ struct AmbientTabView: View {
             }
             // Debug builds only: the card a paired Mac's session shows, to look at.
             Button {
-                model.setRemoteMacSession(model.remoteMacSession == nil ? .debugSample : nil)
+                model.setSampleRemoteMacSession(model.remoteMacSession == nil ? .debugSample : nil)
             } label: {
                 Label(
                     model.remoteMacSession == nil ? "Show Sample Mac Session" : "Hide Sample Mac Session",
@@ -213,9 +213,12 @@ struct AmbientTabView: View {
                 RemoteMacSessionBanner(
                     session: remote,
                     privacyLockEnabled: model.settings.privacyLockEnabled,
-                    isMirrored: model.settings.mirrorMacLiveActivity,
-                    // No buttons until there is a way to carry them to the Mac.
-                    onCommand: model.remoteMacCommandHandler == nil ? nil : { model.sendRemoteMacCommand($0) }
+                    mirrorState: model.remoteMacMirrorState,
+                    transport: model.remoteMacTransport,
+                    pendingButton: model.remoteMacPendingButton,
+                    // The sample session of a debug build has no Mac to send anything to.
+                    onButton: model.canControlRemoteMac ? { model.sendRemoteMacButton($0) } : nil,
+                    onShowLiveActivity: model.canControlRemoteMac ? { model.showRemoteMacLiveActivity() } : nil
                 )
             }
         }
@@ -791,12 +794,14 @@ extension YapRemoteMacSession {
         YapRemoteMacSession(
             macID: UUID(),
             macName: "Mac Studio",
-            kind: .meeting,
-            startedAt: Date().addingTimeInterval(-862),
-            elapsed: 862,
-            asOf: Date(),
-            transport: .localNetwork,
-            latestLine: "Let's lock the scope for Friday and ship the keyboard first."
+            status: YapRemoteMacStatus(
+                macName: "Mac Studio",
+                mode: .meeting,
+                startedAt: Date().addingTimeInterval(-862).timeIntervalSince1970,
+                markCount: 2,
+                recentLine: "Let's lock the scope for Friday and ship the keyboard first.",
+                updatedAt: Date().timeIntervalSince1970
+            )
         )
     }
 }

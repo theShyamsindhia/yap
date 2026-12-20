@@ -112,7 +112,24 @@ final class YapAppModel: ObservableObject {
     // Quick Catch-Up State
     @Published var selectedCatchUpWindow: YapCatchUpWindow = .tenMinutes
     @Published var catchUpSummary: YapCatchUpSummary
-    @Published var isShowingCatchUpSheet: Bool = false
+    @Published var isShowingCatchUpSheet: Bool = false {
+        didSet {
+            guard isShowingCatchUpSheet != oldValue else { return }
+            if isShowingCatchUpSheet {
+                // Opened with nothing of this iPhone's own to sum up: the paired Mac that
+                // is listening is asked now, and only now that somebody is looking.
+                if catchUpSource != .thisDevice {
+                    refreshCatchUp()
+                }
+            } else {
+                catchUpMacOverride = nil
+                // Closed: back to this iPhone's own summary, which costs nothing to keep.
+                if shownCatchUpSource != .thisDevice {
+                    refreshCatchUp()
+                }
+            }
+        }
+    }
 
     // Keyboard Voice Bridge State
     @Published var keyboardSession: YapKeyboardSessionState = YapKeyboardSessionState()
@@ -131,11 +148,24 @@ final class YapAppModel: ObservableObject {
 
     // A Paired Mac's Live Session
     /// What a paired Mac says it is listening to or recording right now; `nil` when none
-    /// is. Set by whatever follows the Mac's sessions (`setRemoteMacSession`).
+    /// is. Kept up to date by `remoteMac`, which asks the Macs (`YapRemoteMacSessionService`).
     @Published private(set) var remoteMacSession: YapRemoteMacSession? = nil
-    /// Sends a command to the Mac running `remoteMacSession`. While this is `nil` the card
-    /// shows the session and offers no controls.
-    var remoteMacCommandHandler: ((YapRemoteMacCommand, YapRemoteMacSession) -> Void)?
+    /// How that session stands with its Live Activity: shown, sent away, or switched off.
+    @Published private(set) var remoteMacMirrorState: YapRemoteMacMirrorState? = nil
+    /// The button of the Mac's card that is on its way to the Mac, so it is not sent twice.
+    @Published private(set) var remoteMacPendingButton: YapRemoteMacActivityButton? = nil
+    /// The Mac whose Catch-Up the sheet was opened for, from that Mac's card.
+    private var catchUpMacOverride: UUID?
+    /// Whose conversation `catchUpSummary` is of.
+    private var shownCatchUpSource: YapCatchUpSource = .thisDevice
+    /// The Mac that is being asked for Catch-Up right now, for which window, and the
+    /// ticket its answer is good for. It is not asked the same thing twice at once.
+    private var macCatchUpRequest: (macID: UUID, window: YapCatchUpWindow, ticket: Int)?
+    #if DEBUG
+    /// "Show Sample Mac Session" is on: the card shows a made-up session, with no Mac
+    /// behind it and no buttons.
+    private var isShowingSampleMacSession = false
+    #endif
     /// The paired Mac that Ambient Listening and meetings are being streamed to instead of
     /// being processed on this iPhone; `nil` while this iPhone does the work.
     @Published private(set) var ambientStreamingMacName: String? = nil
@@ -171,6 +201,9 @@ final class YapAppModel: ObservableObject {
     let sync: YapSyncManager
     let modelStorage: YapModelStorageManager
     let liveActivity = YapLiveActivityManager()
+    /// Follows the sessions the paired Macs are running, keeps their Live Activity (which
+    /// is separate from this iPhone's own) and carries their controls to them.
+    let remoteMac: YapRemoteMacSessionService
     let notifier = YapLocalNotifier.shared
     /// What the Vibes tab shows; follows this model and `sync`.
     let vibes = YapVibesModel()
@@ -291,7 +324,9 @@ final class YapAppModel: ObservableObject {
 
     init(store: YapSharedStore = .shared) {
         self.store = store
-        self.sync = YapSyncManager(store: store)
+        let sync = YapSyncManager(store: store)
+        self.sync = sync
+        self.remoteMac = YapRemoteMacSessionService(store: store, api: sync.remoteAPI)
         self.modelStorage = YapModelStorageManager(speech: speechService, tasks: .shared)
         let loadedSettings = store.loadSettings()
         let loadedTurns = store.loadTurns()
@@ -358,8 +393,13 @@ final class YapAppModel: ObservableObject {
             return context.isIsland || context.source == .actionButton
         }
         speechService.pairedMacCompute = computeHook
+        // "Streaming to Mac Studio" on the Ambient tab, while a Mac is doing the recognizing.
+        speechService.onAmbientStreamTargetChanged = { [weak self] macName in
+            self?.setAmbientStreamingMac(macName)
+        }
         setupDarwinObservers()
         setupLiveActivity()
+        setupRemoteMacSessions()
         refreshKeyboardSetup()
         refreshSpeechVocabulary()
         // Nothing is being dictated or recorded in a process that has only just started.
@@ -419,6 +459,11 @@ final class YapAppModel: ObservableObject {
             }
         }
         sync.requestAutoSync(after: 0.4)
+        // What the paired Macs are doing right now: their card, and their Live Activity.
+        followRemoteMacSessions()
+        // And what they can do, so the next dictation knows whether one takes a stream
+        // before this iPhone loads a speech model for it.
+        sync.refreshThinClientReadiness()
         Task { @MainActor in
             await self.modelStorage.refresh()
         }
@@ -604,6 +649,7 @@ final class YapAppModel: ObservableObject {
             liveActivityCatchUp = nil
         }
         applyPrivacyLockEffects(YapPrivacyLock.effects(wasEnabled: wasLocked, isEnabled: loaded.privacyLockEnabled))
+        syncRemoteMacMirrorSwitch()
     }
 
     /// Takes over keyboard preferences another process saved.
@@ -830,15 +876,21 @@ final class YapAppModel: ObservableObject {
         case .ambient, .visualNotes:
             selectedTab = .ambient
         case .compute:
-            // Compute is a page of Settings, which has its own way there.
-            openSettings(.compute)
+            selectedTab = .settings
+            // Compute is shown from the top of Settings, whatever page was open there.
+            if !settingsPath.isEmpty {
+                settingsPath = []
+            }
         }
-        // The Ambient tab by itself has nothing more to show, and Settings is already on
-        // Compute.
-        widgetDestination = (destination == .ambient || destination == .compute) ? nil : destination
+        // The Ambient tab by itself has nothing more to show.
+        widgetDestination = destination == .ambient ? nil : destination
     }
 
-    func showCatchUp(window: YapCatchUpWindow? = nil) {
+    /// - Parameter macID: asked for on a paired Mac's card: that Mac's Catch-Up, whatever
+    ///   this iPhone is doing itself. `nil` is Quick Catch-Up from anywhere else, which is
+    ///   this iPhone's own unless it is not listening and a Mac is (`catchUpSource`).
+    func showCatchUp(window: YapCatchUpWindow? = nil, fromMac macID: UUID? = nil) {
+        catchUpMacOverride = macID
         if let window {
             setCatchUpWindow(window)
         }
@@ -900,8 +952,14 @@ final class YapAppModel: ObservableObject {
             "engine_hot": speechService.isEngineHot
         ])
         // Load the formatting models and wake the language model while the user talks, so
-        // none of that is waited for when they stop.
-        YapNeuralPipeline.prewarmForDictation(settings: settings)
+        // none of that is waited for when they stop. Not while a paired Mac is taking the
+        // dictation as a stream and "Skip Eager iPhone Model Load" is on: the Mac cleans
+        // it up, and these are loaded only if it lets go.
+        if sync.skipsEagerLocalModelLoad {
+            yapLog(.app, "neural.prewarm_skipped", ["why": "thin_client"])
+        } else {
+            YapNeuralPipeline.prewarmForDictation(settings: settings)
+        }
 
         if requestId != nil {
             publishSession(status: .listening, requestId: requestId)
@@ -2779,10 +2837,105 @@ final class YapAppModel: ObservableObject {
 
     // MARK: - A Paired Mac's Live Session
 
-    /// A paired Mac started, changed or ended (`nil`) a session of its own.
-    func setRemoteMacSession(_ session: YapRemoteMacSession?) {
-        guard session != remoteMacSession else { return }
-        remoteMacSession = session
+    /// Gives `remoteMac` what it needs of this model and takes what it finds: the card in
+    /// the Ambient tab, and the buttons of the Mac's Live Activity.
+    private func setupRemoteMacSessions() {
+        remoteMac.pairedMacs = { [weak self] in self?.sync.pairedMacs ?? [] }
+        remoteMac.priority = { [weak self] in self?.sync.computePreference.macPriorityOrder ?? [] }
+        remoteMac.catchUpWindow = { [weak self] in self?.selectedCatchUpWindow ?? .fiveMinutes }
+        remoteMac.onChange = { [weak self] in
+            self?.remoteMacSessionsChanged()
+        }
+        // A button on the Mac's Live Activity, pressed with Yap closed. It runs here, in
+        // the app's process, and returns once the activity shows what came of it.
+        YapLiveActivityActionCenter.shared.remoteHandler = { [weak self] button, computerID, sessionID in
+            guard let self, let macID = UUID(uuidString: computerID) else { return }
+            await self.remoteMac.perform(button, macID: macID, sessionID: sessionID)
+        }
+        syncRemoteMacMirrorSwitch()
+        // Pairing or unpairing changes who there is to ask.
+        sync.$state
+            .map { $0.macs.map(\.id) }
+            .removeDuplicates()
+            .dropFirst()
+            .sink { [weak self] _ in
+                self?.followRemoteMacSessions()
+            }
+            .store(in: &widgetObservations)
+        followRemoteMacSessions()
+    }
+
+    /// Asks the paired Macs now and keeps asking, or stops when none is paired. Called when
+    /// Yap opens, each time it comes forward, and when a Mac is paired or removed.
+    private func followRemoteMacSessions() {
+        if sync.isPaired {
+            remoteMac.start()
+        } else {
+            remoteMac.stop()
+            Task { @MainActor [weak self] in
+                // Nobody left to ask: the card and the activity of a Mac that is gone go too.
+                await self?.remoteMac.refresh()
+            }
+        }
+    }
+
+    /// "Mac Remote Live Activity Mirroring" in Settings is the one switch. It is written
+    /// through to where the Live Activity's own intents read it (the App Group's
+    /// defaults), so the two never disagree.
+    private func syncRemoteMacMirrorSwitch() {
+        guard store.isRemoteMacLiveActivityEnabled != settings.mirrorMacLiveActivity else { return }
+        store.setRemoteMacLiveActivityEnabled(settings.mirrorMacLiveActivity)
+        yapLog(.app, "remote_activity.switch", ["on": settings.mirrorMacLiveActivity])
+        remoteMac.settingsChanged()
+    }
+
+    private func remoteMacSessionsChanged() {
+        #if DEBUG
+        guard !isShowingSampleMacSession else { return }
+        #endif
+        let featured = remoteMac.featured
+        if featured != remoteMacSession {
+            remoteMacSession = featured
+        }
+        let mirror = remoteMac.mirrorState
+        if mirror != remoteMacMirrorState {
+            remoteMacMirrorState = mirror
+        }
+        // With nothing of its own to sum up, Quick Catch-Up is the Mac's: a session that
+        // began or ended there changes whose summary the sheet shows. A session that
+        // merely went on (another line, another second) does not: the Mac is not asked
+        // to write Catch-Up again every time it says something.
+        if isShowingCatchUpSheet, catchUpSource != shownCatchUpSource {
+            refreshCatchUp()
+        }
+    }
+
+    #if DEBUG
+    /// "Show Sample Mac Session" in the Ambient tab's menu: a card to look at, with no Mac
+    /// behind it. Debug builds only.
+    func setSampleRemoteMacSession(_ session: YapRemoteMacSession?) {
+        isShowingSampleMacSession = session != nil
+        if let session {
+            remoteMacSession = session
+            remoteMacMirrorState = .mirrored
+        } else {
+            remoteMacSessionsChanged()
+        }
+    }
+    #endif
+
+    /// Whether the Mac's card has controls: there is a real Mac behind it.
+    var canControlRemoteMac: Bool {
+        #if DEBUG
+        return !isShowingSampleMacSession
+        #else
+        return true
+        #endif
+    }
+
+    /// How this iPhone is reaching the Mac of `remoteMacSession`.
+    var remoteMacTransport: YapComputeTransport? {
+        remoteMacSession.flatMap { remoteMac.transport(for: $0.macID) }
     }
 
     /// Ambient Listening and meetings are going to `macName` as a live stream, or, for
@@ -2792,11 +2945,27 @@ final class YapAppModel: ObservableObject {
         ambientStreamingMacName = macName
     }
 
-    /// A button on the Mac's session card. Does nothing until something can carry it there.
-    func sendRemoteMacCommand(_ command: YapRemoteMacCommand) {
-        guard let session = remoteMacSession, let handler = remoteMacCommandHandler else { return }
+    /// A button on the Mac's session card: Meeting, Pause or Resume, Mark, Catch-Up, Stop.
+    /// Catch-Up opens the same sheet this iPhone's own Catch-Up uses, filled by the Mac.
+    func sendRemoteMacButton(_ button: YapRemoteMacActivityButton) {
+        guard canControlRemoteMac, let session = remoteMacSession, remoteMacPendingButton == nil else { return }
         YapHaptics.light()
-        handler(command, session)
+        if button == .catchUp {
+            showCatchUp(fromMac: session.macID)
+            return
+        }
+        remoteMacPendingButton = button
+        Task { @MainActor [weak self] in
+            await self?.remoteMac.perform(button, macID: session.macID, sessionID: session.id)
+            self?.remoteMacPendingButton = nil
+        }
+    }
+
+    /// "Show Live Activity" on the Mac's card, for a session whose activity was sent away.
+    func showRemoteMacLiveActivity() {
+        guard canControlRemoteMac, let session = remoteMacSession else { return }
+        YapHaptics.light()
+        remoteMac.showLiveActivity(for: session)
     }
 
     // MARK: - Finishing a Session
@@ -3162,6 +3331,17 @@ final class YapAppModel: ObservableObject {
     }
 
     func refreshCatchUp() {
+        // This iPhone is not listening and a paired Mac is: what there is to catch up on
+        // is what that Mac heard, so it is asked instead. Only while the sheet is up:
+        // writing Catch-Up is work for the Mac's language model, and this runs for every
+        // turn and every saved setting.
+        let source = isShowingCatchUpSheet ? catchUpSource : .thisDevice
+        shownCatchUpSource = source
+        if case .pairedComputer(let macID) = source {
+            refreshCatchUpFromMac(macID)
+            return
+        }
+        macCatchUpRequest = nil
         // A summary asked for earlier is out of date from here on.
         let ticket = summaryTickets.issue()
 
@@ -3188,6 +3368,54 @@ final class YapAppModel: ObservableObject {
                 guard self.summaryTickets.isCurrent(ticket), !self.settings.privacyLockEnabled else { return }
                 self.catchUpSummary = upgraded
             }
+        }
+    }
+
+    /// Whose conversation Quick Catch-Up sums up right now (`YapCatchUpSource`).
+    var catchUpSource: YapCatchUpSource {
+        guard canControlRemoteMac else { return .thisDevice }
+        // Asked for on a Mac's card, and that Mac is still at it.
+        if let asked = catchUpMacOverride, remoteMac.sessions.contains(where: { $0.macID == asked }) {
+            return .pairedComputer(asked)
+        }
+        return YapCatchUpSource.resolve(
+            isListeningHere: isAmbientListening,
+            isRecordingMeetingHere: activeMeeting != nil,
+            remoteSessions: remoteMac.sessions
+        )
+    }
+
+    /// Quick Catch-Up from the paired Mac that is listening. The sheet says it is asking,
+    /// then shows what the Mac wrote. A Mac that cannot be asked leaves this iPhone's own
+    /// summary there, as if there were no Mac: the sheet is never left empty-handed.
+    private func refreshCatchUpFromMac(_ macID: UUID) {
+        let window = selectedCatchUpWindow
+        let locked = settings.privacyLockEnabled
+        // That Mac is already being asked for this window, and its answer is still wanted.
+        if !locked, let asking = macCatchUpRequest, asking.macID == macID, asking.window == window,
+           summaryTickets.isCurrent(asking.ticket) {
+            return
+        }
+        // A summary asked for earlier is out of date from here on.
+        let ticket = summaryTickets.issue()
+        let name = remoteMac.sessions.first { $0.macID == macID }?.macName ?? "your paired Mac"
+        let local = recapEngine.summarize(turns: turns, window: window, privacyLockEnabled: locked)
+        catchUpSummary = .waitingForPairedComputer(computerName: name, window: window, privacyLocked: locked)
+        // Nothing may be read while locked, so nothing is asked for.
+        guard !locked else {
+            macCatchUpRequest = nil
+            return
+        }
+        macCatchUpRequest = (macID, window, ticket)
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let fetched = await self.remoteMac.catchUp(from: macID, window: window)
+            if self.macCatchUpRequest?.ticket == ticket {
+                self.macCatchUpRequest = nil
+            }
+            // Dropped if the window changed, the sheet was closed or the lock went on meanwhile.
+            guard self.summaryTickets.isCurrent(ticket), !self.settings.privacyLockEnabled else { return }
+            self.catchUpSummary = fetched ?? local
         }
     }
 
@@ -3241,6 +3469,8 @@ final class YapAppModel: ObservableObject {
         refreshCatchUp()
         if effects.refreshesLiveActivities {
             refreshLiveActivity()
+            // The Mac's activity too: its line and its Catch-Up are words as well.
+            remoteMac.settingsChanged()
         }
     }
 
@@ -3250,6 +3480,7 @@ final class YapAppModel: ObservableObject {
         store.saveSettings(settings)
         refreshSpeechVocabulary()
         refreshCatchUp()
+        syncRemoteMacMirrorSwitch()
     }
 
     // MARK: - Yap Keyboard Preferences
@@ -3389,6 +3620,9 @@ final class YapAppModel: ObservableObject {
             model.sync.adoptStoredComputePreference()
             model.refreshKeyboardSetup()
         }
+        // Settings → Keyboard was saved, here or by another process: the sandbox follows
+        // what the shared store says, exactly as the keyboard extension does.
+        observe(.keyboardPreferencesChanged) { $0.adoptStoredKeyboardPreferences() }
     }
 
     private func processPendingKeyboardCommand() {

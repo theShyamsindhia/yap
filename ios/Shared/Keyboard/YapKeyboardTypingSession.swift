@@ -321,6 +321,35 @@ public final class YapKeyboardTypingSession: ObservableObject {
         checker.releaseChecker()
     }
 
+    /// The user's keyboard preferences, as they are now. Called when the keyboard appears,
+    /// when Yap says they changed, and by the sandbox as each switch is flipped.
+    ///
+    /// The settings take effect at once: the next key press clicks, corrects and offers
+    /// alternates as they say. A changed "Default Deck" brings that deck up, and "Reset
+    /// Keyboard Dictionary" has the keyboard forget what it learned while it was open.
+    ///
+    /// - Parameter previous: what was applied last; `nil` when this session was built from
+    ///   `preferences` a moment ago.
+    public func apply(_ preferences: YapKeyboardPreferences, replacing previous: YapKeyboardPreferences?) {
+        let update = YapKeyboardPreferenceUpdate.resolve(from: previous, to: preferences)
+        if settings != update.settings {
+            settings = update.settings
+        }
+        if let showsLetters = update.switchesToABC, isDeckActive != showsLetters {
+            isDeckActive = showsLetters
+        }
+        if update.forgetsLearning {
+            forgetLearning()
+        }
+    }
+
+    /// "Reset Keyboard Dictionary": everything the typing engine picked up while this
+    /// keyboard was open goes, and it starts on the field as if it had just appeared.
+    public func forgetLearning() {
+        end()
+        update(field: field, forceNewDocument: true)
+    }
+
     public func updateSupplementaryLexicon(_ entries: [YapSupplementaryLexiconEntry]) {
         coordinator.updateSupplementaryLexicon(entries)
         requestedGeneration = nil

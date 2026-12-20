@@ -7,7 +7,7 @@ import YapCore
 ///   Features                Ambient & Meetings · Dictation & Correction · Keyboard · Vibes & Visual Capture
 ///   Connected & Compute     Paired Computers & Sync · Compute & Streaming · On-Device Models & Storage
 ///   System & Privacy        Shortcuts, Controls & Widgets · Privacy & Data
-///   About & Setup           Run Setup Guide, and the version
+///   About & Setup           What's New · Run Setup Guide, and the version
 ///
 /// The pages are routes (`YapSettingsRoute`) on the model's `settingsPath`, so a link or a
 /// button elsewhere can open one (`YapAppModel.openSettings`).
@@ -16,6 +16,8 @@ struct SettingsTabView: View {
     @EnvironmentObject private var sync: YapSyncManager
 
     @State private var isShowingSetupGuide = false
+    /// Compute, opened from the Compute & Sync widget.
+    @State private var isShowingCompute = false
 
     var body: some View {
         NavigationStack(path: $model.settingsPath) {
@@ -31,8 +33,25 @@ struct SettingsTabView: View {
             .navigationDestination(for: YapSettingsRoute.self) { route in
                 destination(route)
             }
+            .navigationDestination(isPresented: $isShowingCompute) {
+                ComputeSettingsView()
+            }
             .onAppear {
                 model.refreshKeyboardSetup()
+            }
+        }
+        // `yap://compute`. Asked for again when this tab is first drawn: a link that
+        // launched Yap got here before the tab did.
+        .onChange(of: model.widgetDestination, initial: true) { _, destination in
+            guard destination == .compute else { return }
+            model.widgetDestination = nil
+            isShowingCompute = true
+        }
+        // A link to another page of Settings (`yap://settings/keyboard`) is not left
+        // behind the Compute page a widget opened.
+        .onChange(of: model.settingsPath) { _, path in
+            if !path.isEmpty {
+                isShowingCompute = false
             }
         }
         .fullScreenCover(isPresented: $isShowingSetupGuide) {
@@ -205,8 +224,9 @@ struct SettingsTabView: View {
 
     private var aboutSection: some View {
         Section {
-            // What's New goes here, above Run Setup Guide: a `YapSettingsRoute` of its own
-            // pushing the changelog, with `showUnreadDot` on its badge until it has been seen.
+            // Every build and what it brought. A dot on the row's badge until this build's
+            // page has been opened.
+            YapChangelogSettingsLink()
 
             Button {
                 isShowingSetupGuide = true

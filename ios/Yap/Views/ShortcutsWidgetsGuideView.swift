@@ -6,12 +6,13 @@ import YapCore
 /// how to set each one up.
 ///
 ///   Action Button            assigning Yap Dictate, and a way to try it
-///   Controls                 the controls Yap adds to the Lock Screen and Control Center
-///   Widgets                  the widgets Yap adds, when this build has any
-///   Shortcuts                the actions Yap gives the Shortcuts app
+///   Controls                 the four controls Yap adds to the Lock Screen and Control Center
+///   Widgets                  the seven widgets Yap adds to the Home Screen and the Lock Screen
+///   Shortcuts                the six actions Yap gives the Shortcuts app
 ///
 /// What is listed is what this build ships: `controls`, `widgets` and `shortcuts` below
 /// are the lists to add to when the widget extension or the app's intents gain an entry.
+/// Each is in the order, and by the name, the system shows it under.
 struct ShortcutsWidgetsGuideView: View {
     @EnvironmentObject private var model: YapAppModel
     @EnvironmentObject private var sync: YapSyncManager
@@ -30,19 +31,30 @@ struct ShortcutsWidgetsGuideView: View {
     static let controls: [Entry] = [
         Entry(name: "Yap Dictate", systemImage: "mic.fill", detail: "Dictate in a Live Activity without opening Yap"),
         Entry(name: "Yap Meeting", systemImage: "record.circle", detail: "Record a meeting in the background"),
-        Entry(name: "Yap Snap", systemImage: "camera.viewfinder", detail: "Capture a whiteboard, slide or moment")
+        Entry(name: "Yap Ambient", systemImage: "waveform.circle", detail: "Turn Ambient Listening on or off in the background"),
+        Entry(name: "Yap Snap", systemImage: "camera.viewfinder", detail: "Snap a quick note: a whiteboard, slide or moment")
     ]
 
-    /// The widgets in the widget gallery. None in this build: the section explains the Live
-    /// Activity instead, and shows how to add a widget once there is one to add.
-    static let widgets: [Entry] = []
+    /// The widgets in the widget gallery, in the order it lists them.
+    static let widgets: [Entry] = [
+        Entry(name: "Yap Launchpad", systemImage: "square.grid.2x2", detail: "Start dictation, Ambient Listening, meeting notes or the camera, with live status"),
+        Entry(name: "Quick Catch-Up", systemImage: "sparkles", detail: "A recap of the last 5, 10 or 15 minutes"),
+        Entry(name: "Recent Dictations", systemImage: "text.quote", detail: "Your latest dictation, to copy in one tap"),
+        Entry(name: "Today’s Vibe", systemImage: "music.note", detail: "The day’s cover art, voice persona and mood"),
+        Entry(name: "Voice Rhythm", systemImage: "chart.bar.fill", detail: "Words spoken, your streak and a 30-day rhythm"),
+        Entry(name: "Visual Notes", systemImage: "photo.on.rectangle", detail: "Recent whiteboard and slide captures"),
+        Entry(name: "Compute & Sync", systemImage: "bolt.fill", detail: "Paired computers, where voice is processed, and sync")
+    ]
 
-    /// The actions in the Shortcuts app, by their short titles.
+    /// The actions in the Shortcuts app. The two that start and stop a session go by the
+    /// names they have in a shortcut's own list of actions.
     static let shortcuts: [Entry] = [
         Entry(name: "Dictate & Copy", systemImage: "waveform", detail: "Dictate from anywhere; the text is copied"),
         Entry(name: "Dictation Screen", systemImage: "mic.fill", detail: "Open Yap ready to dictate"),
         Entry(name: "Quick Catch-Up", systemImage: "sparkles", detail: "Sum up the last few minutes"),
-        Entry(name: "Snap Whiteboard", systemImage: "camera", detail: "Open Yap's camera")
+        Entry(name: "Toggle Ambient Listening", systemImage: "waveform.circle", detail: "Start, stop or toggle Ambient Listening in the background"),
+        Entry(name: "Toggle Meeting Notes", systemImage: "record.circle", detail: "Start, stop or toggle a meeting recording in the background"),
+        Entry(name: "Snap Whiteboard", systemImage: "camera", detail: "Open Yap’s camera")
     ]
 
     var body: some View {
@@ -120,7 +132,7 @@ struct ShortcutsWidgetsGuideView: View {
         } header: {
             Text("Lock Screen & Control Center Controls")
         } footer: {
-            Text("Yap’s controls sit in the Lock Screen’s bottom corners like the flashlight. Touch and hold one to start; it stays lit while Yap records. Touch and hold again to finish a dictation, or to stop and save a meeting. They are in Control Center’s controls gallery too, so they work without an Action Button.")
+            Text("Yap’s controls sit in the Lock Screen’s bottom corners like the flashlight. Touch and hold one to start; it stays lit while Yap records or listens. Touch and hold again to finish a dictation, to stop and save a meeting, or to turn Ambient Listening off. They are in Control Center’s controls gallery too, so they work without an Action Button.")
         }
     }
 
@@ -148,7 +160,7 @@ struct ShortcutsWidgetsGuideView: View {
             } header: {
                 Text("Lock Screen & Home Screen Widgets")
             } footer: {
-                Text("A Live Activity also appears by itself on the Lock Screen and in the Dynamic Island while Yap is dictating, listening or recording.")
+                Text("With Privacy Lock on, no widget shows what was said. A Live Activity also appears by itself on the Lock Screen and in the Dynamic Island while Yap is dictating, listening or recording, and while a paired Mac is.")
             }
         }
     }

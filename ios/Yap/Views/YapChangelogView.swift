@@ -193,21 +193,14 @@ struct YapChangelogSettingsLink: View {
         NavigationLink {
             YapChangelogView(runningVersion: runningVersion, runningBuild: runningBuild, tracker: tracker)
         } label: {
-            HStack(spacing: 8) {
-                Label {
-                    Text("What\u{2019}s New")
-                } icon: {
-                    Image(systemName: "sparkles")
-                        .foregroundStyle(.secondary)
-                }
-                Spacer(minLength: 8)
-                if hasUnread {
-                    Circle()
-                        .fill(YapTheme.accent)
-                        .frame(width: 8, height: 8)
-                        .accessibilityHidden(true)
-                }
-            }
+            // The same row as every other page of Settings: the gray badge, with the dot on
+            // it while there is something unread, and the running version on the right.
+            YapSettingsRowLabel(
+                "What\u{2019}s New",
+                systemImage: "sparkles",
+                value: runningVersion ?? "",
+                showUnreadDot: hasUnread
+            )
             .accessibilityElement(children: .combine)
             .accessibilityValue(hasUnread ? "New" : "")
         }

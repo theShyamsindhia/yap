@@ -506,6 +506,137 @@ final class YapTextShadowEngineTests: XCTestCase {
         XCTAssertFalse(verify(engine, "h", proxy: "abc ").allowsDestructiveEdit)
     }
 
+    /// Review finding R2-1: the host ending with the expected tail is not enough. "xxteh" in
+    /// a full field still ends with "teh" after " teh" was typed and dropped, and trusting
+    /// that suffix deleted the end of the user's own word.
+    func testAnEarlierStateThatEndsLikeTheTailIsNotVerified() {
+        var engine = makeEngine(hostText: "xxteh")
+        for (offset, key) in [" ", "t", "e", "h"].enumerated() {
+            engine.recordInsert(key, now: 1.0 + Double(offset) * 0.05)
+        }
+        XCTAssertEqual(engine.shadow.tail, "xxteh teh")
+        // The host shows the tail from before the first pending insert.
+        let verdict = verify(engine, "teh", proxy: "xxteh")
+        XCTAssertEqual(verdict, .awaitingHost)
+        XCTAssertFalse(verdict.allowsDestructiveEdit)
+        XCTAssertEqual(context(engine, proxy: "xxteh").relation, .lagging)
+        // The same goes for every state on the way, whatever it happens to end with.
+        XCTAssertEqual(verify(engine, "teh", proxy: "xxteh "), .awaitingHost)
+        XCTAssertEqual(verify(engine, "h", proxy: "xxteh"), .awaitingHost)
+        // Only the host showing the second word verifies it.
+        XCTAssertEqual(verify(engine, "teh", proxy: "xxteh teh"), .verified)
+    }
+
+    /// Review finding R2-1: "see the teh" was corrected and the host dropped the inserted
+    /// "the ". It now ends with the earlier, legitimate "the ", which is not the replacement.
+    func testAReplacementTheHostTookHalfOfIsNotVerifiedByTheTextBeforeIt() {
+        var engine = makeEngine(hostText: "see the teh")
+        engine.recordReplace(deleting: 3, inserting: "the ", now: 1.0)
+        XCTAssertEqual(engine.shadow.tail, "see the the ")
+
+        let verdict = verify(engine, "the ", proxy: "see the ")
+        XCTAssertEqual(verdict, .awaitingHost)
+        XCTAssertFalse(verdict.allowsDestructiveEdit)
+        // The deletion landed and the insertion did not: an earlier state, not a rewrite.
+        XCTAssertEqual(context(engine, proxy: "see the ").relation, .lagging)
+        XCTAssertEqual(context(engine, proxy: "see the ").text, "see the the ")
+        XCTAssertEqual(
+            engine.reconcile(proxyBefore: "see the ", hasText: true, documentID: doc, now: 1.05),
+            .lagging(retry: 0)
+        )
+        XCTAssertEqual(engine.shadow.pendingOperations.count, 1, "the replacement stays unconfirmed")
+        XCTAssertEqual(verify(engine, "the ", proxy: "see the "), .awaitingHost)
+
+        XCTAssertEqual(verify(engine, "the ", proxy: "see the the "), .verified)
+    }
+
+    func testAHalfAppliedReplacementThatNeverCompletesRebuildsFromTheHost() {
+        var engine = makeEngine(hostText: "see the teh")
+        engine.recordReplace(deleting: 3, inserting: "the ", now: 1.0)
+        let token = engine.shadow.cursorToken
+        func tick(_ now: TimeInterval) -> YapShadowReconcileOutcome {
+            engine.reconcile(proxyBefore: "see the ", hasText: true, documentID: doc, now: now)
+        }
+        XCTAssertEqual(tick(1.10), .lagging(retry: 0))
+        XCTAssertEqual(tick(1.40), .lagging(retry: 1))
+        XCTAssertEqual(tick(1.50), .lagging(retry: 2))
+        XCTAssertEqual(tick(1.60), .rebuiltFromHost)
+        XCTAssertEqual(engine.shadow.tail, "see the ")
+        XCTAssertNotEqual(engine.shadow.cursorToken, token)
+    }
+
+    /// The same two coincidences behind a short window. A window of "teh" is what the host
+    /// shows whether " teh" arrived or not, and reconciling against it must not confirm the
+    /// pending inserts either: the next key press would find an empty journal and delete.
+    func testAWindowThatFitsAnEarlierStateAsWellConfirmsNothing() {
+        var engine = makeEngine(hostText: "xxteh")
+        for key in [" ", "t", "e", "h"] {
+            engine.recordInsert(key, now: 1.0)
+        }
+        XCTAssertEqual(verify(engine, "teh", proxy: "teh"), .awaitingHost)
+        XCTAssertEqual(context(engine, proxy: "teh").relation, .truncated)
+        XCTAssertEqual(engine.reconcile(proxyBefore: "teh", hasText: true, documentID: doc, now: 1.1), .lagging(retry: 0))
+        XCTAssertEqual(engine.shadow.pendingOperations.count, 4, "the journal is kept")
+        XCTAssertEqual(engine.shadow.tail, "xxteh teh")
+        XCTAssertEqual(verify(engine, "teh", proxy: "teh"), .awaitingHost)
+        XCTAssertEqual(verify(engine, "h", proxy: "h"), .awaitingHost)
+
+        // A window wide enough to show the space fits the current tail alone.
+        XCTAssertEqual(verify(engine, "teh", proxy: " teh"), .verified)
+        XCTAssertEqual(engine.reconcile(proxyBefore: " teh", hasText: true, documentID: doc, now: 1.2), .inSync)
+        XCTAssertTrue(engine.shadow.pendingOperations.isEmpty)
+        XCTAssertEqual(verify(engine, "teh", proxy: "teh"), .verified)
+    }
+
+    func testAWindowThatFitsAHalfAppliedReplacementConfirmsNothing() {
+        var engine = makeEngine(hostText: "see the teh")
+        engine.recordReplace(deleting: 3, inserting: "the ", now: 1.0)
+        for window in ["the ", "e the ", " "] {
+            XCTAssertEqual(verify(engine, "the ", proxy: window), .awaitingHost, window)
+            XCTAssertEqual(
+                engine.reconcile(proxyBefore: window, hasText: true, documentID: doc, now: 1.1),
+                .lagging(retry: 0),
+                window
+            )
+            XCTAssertEqual(engine.shadow.pendingOperations.count, 1, window)
+        }
+        // "the the " is not how the text before the replaced word ends.
+        XCTAssertEqual(verify(engine, "the ", proxy: "the the "), .verified)
+    }
+
+    func testAnAmbiguousWindowConfirmsTheEditsBeforeTheOnesItCannotTellApart() {
+        var engine = makeEngine(hostText: "ab")
+        engine.recordInsert("c", now: 1.0)
+        engine.recordInsert("m", now: 1.1)
+        engine.recordInsert("m", now: 1.2)
+        // "m" is the end of "abcm" and of "abcmm", and of nothing before them.
+        XCTAssertEqual(engine.reconcile(proxyBefore: "m", hasText: true, documentID: doc, now: 1.3), .lagging(retry: 0))
+        XCTAssertEqual(engine.shadow.pendingOperations.map(\.afterTail), ["abcmm"])
+        XCTAssertEqual(engine.mismatchRetries, 0, "a window that agrees is not a mismatch")
+        XCTAssertEqual(engine.shadow.tail, "abcmm")
+    }
+
+    func testAHostThatShowsSomethingElseBeforeTheCursorIsNotExplained() {
+        var engine = makeEngine(hostText: "see the teh")
+        engine.recordReplace(deleting: 3, inserting: "the ", now: 1.0)
+        func explained(_ proxy: String?, hasText: Bool = true, document: String? = nil) -> Bool {
+            engine.hostContextIsExplained(proxyBefore: proxy, hasText: hasText, documentID: document ?? doc)
+        }
+        XCTAssertTrue(explained("see the the "), "the current tail")
+        XCTAssertTrue(explained("see the teh"), "the tail before the edit")
+        XCTAssertTrue(explained("see the "), "the edit half done")
+        XCTAssertTrue(explained("the "), "a window")
+        XCTAssertTrue(explained(nil), "nothing at all")
+        XCTAssertTrue(explained(""), "an empty window in a document with text")
+        XCTAssertFalse(explained("see"), "the cursor is somewhere else")
+        XCTAssertFalse(explained("Pasted text"))
+        XCTAssertFalse(explained("see the the ", document: "doc-2"))
+
+        let settled = makeEngine(hostText: "see the ")
+        XCTAssertFalse(settled.hostContextIsExplained(proxyBefore: "", hasText: false, documentID: doc))
+        XCTAssertTrue(makeEngine().hostContextIsExplained(proxyBefore: "", hasText: false, documentID: doc))
+    }
+
     func testAContradictoryHostBlocksDestructiveEdits() {
         var engine = makeEngine(hostText: "see ")
         engine.recordInsert("teh", now: 1)

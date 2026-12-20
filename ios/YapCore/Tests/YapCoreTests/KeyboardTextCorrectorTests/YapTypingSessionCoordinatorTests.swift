@@ -1175,6 +1175,78 @@ final class YapTypingSessionCoordinatorTests: XCTestCase {
         XCTAssertEqual(h.memory.cursorUTF16Offset, 2)
     }
 
+    /// Review finding R2-3, the exact repro: the host holds "ab👍", drops "x" without a word
+    /// and takes "c", then shows a window of one grapheme. The shadow believes in "ab👍xc".
+    /// Two steps left measured against it are two UTF-16 units, which end inside the emoji.
+    func testTheTrackpadCrossesOnlyTheWindowTheHostShowsNotTheShadowBehindIt() {
+        let host = DroppingHostBridge(text: "ab👍")
+        let h = TypingHarness(droppingHost: host)
+        h.keyInterval = 0.05
+        host.insertsToDrop = 1
+        h.key("x")
+        h.key("c")
+        XCTAssertEqual(host.droppedInserts, ["x"])
+        XCTAssertEqual(h.text, "ab👍c")
+        XCTAssertEqual(h.coordinator.shadowEngine.shadow.tail, "ab👍xc", "the shadow still believes in the \"x\"")
+        host.real.contextWindow = 1
+        XCTAssertEqual(host.documentContextBeforeInput, "c")
+        XCTAssertEqual(h.memory.cursorUTF16Offset, 5)
+
+        var now = h.now + 1
+        h.coordinator.handleTrackpadBegan(now: now)
+        XCTAssertEqual(h.coordinator.effectiveContext.relation, .truncated)
+        // Twenty slow points: two characters to the left.
+        now += 0.5
+        let step = h.coordinator.handleTrackpadDelta(deltaX: -20, now: now)
+        XCTAssertEqual(step.events, [.cursorMoved])
+        XCTAssertEqual(step.trackpadStep?.graphemeSteps, -1, "the \"c\" the host shows, and no further")
+        XCTAssertEqual(step.trackpadStep?.utf16Offset, -1, "never -2, which lands inside the emoji")
+        XCTAssertEqual(step.trackpadStep?.stoppedForUnknownContext, true)
+        XCTAssertEqual(step.trackpadStep?.clamped, false, "this is not the start of the document")
+        XCTAssertEqual(h.memory.adjustCallCount, 1)
+        XCTAssertEqual(h.memory.cursorUTF16Offset, 4)
+        XCTAssertEqual(h.memory.textBeforeCursor, "ab👍")
+        XCTAssertEqual(h.memory.textAfterCursor, "c")
+
+        // From the boundary the host is read again, and the emoji is crossed whole.
+        now += 0.1
+        let emoji = h.coordinator.handleTrackpadDelta(deltaX: -10, now: now)
+        XCTAssertEqual(emoji.trackpadStep?.graphemeSteps, -1)
+        XCTAssertEqual(emoji.trackpadStep?.utf16Offset, -2)
+        XCTAssertEqual(h.memory.cursorUTF16Offset, 2)
+        XCTAssertEqual(h.memory.textBeforeCursor, "ab")
+        h.coordinator.handleTrackpadEnded(now: now)
+        XCTAssertEqual(h.text, "ab👍c")
+    }
+
+    /// What the trackpad crossed on the way right is known on the way back. Past it and the
+    /// host's window lies the shadow's unconfirmed belief again.
+    func testTheTrackpadWalksBackOverWhatItCrossedAndStopsWhereTheWindowDid() {
+        let host = DroppingHostBridge(text: "ab👍de")
+        host.real.moveCursor(toGraphemeOffset: 3)
+        let h = TypingHarness(droppingHost: host)
+        h.keyInterval = 0.05
+        host.insertsToDrop = 1
+        h.key("x")
+        h.key("c")
+        XCTAssertEqual(h.text, "ab👍cde")
+        host.real.contextWindow = 1
+
+        var now = h.now + 1
+        h.coordinator.handleTrackpadBegan(now: now)
+        now += 0.1
+        XCTAssertEqual(h.coordinator.handleTrackpadDelta(deltaX: 10, now: now).trackpadStep?.utf16Offset, 1)
+        XCTAssertEqual(h.memory.textBeforeCursor, "ab👍cd")
+        // Four characters back: "d" was crossed, "c" was shown, and nothing more is known.
+        now += 1
+        let back = h.coordinator.handleTrackpadDelta(deltaX: -40, now: now)
+        XCTAssertEqual(back.trackpadStep?.graphemeSteps, -2)
+        XCTAssertEqual(back.trackpadStep?.utf16Offset, -2)
+        XCTAssertEqual(back.trackpadStep?.stoppedForUnknownContext, true)
+        XCTAssertEqual(h.memory.textBeforeCursor, "ab👍", "stopped before the emoji, not inside it")
+        h.coordinator.handleTrackpadEnded(now: now)
+    }
+
     func testTrackpadDeltasAreIgnoredUntilItBegins() {
         let h = TypingHarness(text: "abc")
         XCTAssertEqual(h.coordinator.handleTrackpadDelta(deltaX: -50, now: 200).events, [.ignored])
@@ -1504,6 +1576,254 @@ final class YapTypingSessionCoordinatorTests: XCTestCase {
         h.key("x")
         XCTAssertEqual(h.memory.deleteCallCount, deletes + 1)
         XCTAssertEqual(h.text, "abcx")
+    }
+
+    // MARK: - Coincidental suffixes (review finding R2-1)
+
+    /// The exact repro: the field holds "xxteh" and is full. " teh " is typed and every key
+    /// is dropped. The host still ends with "teh", the end of the user's own word, and that
+    /// used to pass for the "teh" just typed: three characters were deleted, leaving "xx".
+    func testAFullFieldThatEndsLikeTheDroppedWordIsNotCorrected() {
+        for interval in [0.05, 0.12, 0.4] {
+            let h = TypingHarness(text: "xxteh")
+            h.memory.maximumLength = 5
+            h.keyInterval = interval
+            let result = h.type(" teh ")
+            XCTAssertFalse(result.contains(.autocorrected), "\(interval)")
+            XCTAssertEqual(h.memory.deleteCallCount, 0, "\(interval)")
+            XCTAssertNotEqual(h.text, "xx")
+            XCTAssertEqual(h.text, "xxteh", "\(interval)")
+            XCTAssertNil(h.coordinator.shadowEngine.lastAutoReplacement)
+            // A sentence mark and Return finish a word as Space does.
+            h.type(" teh.")
+            h.type(" teh\n")
+            XCTAssertEqual(h.text, "xxteh", "\(interval)")
+            XCTAssertEqual(h.memory.deleteCallCount, 0, "\(interval)")
+        }
+    }
+
+    /// The exact repro: "see the " is there, "teh" is typed and corrected on Space, and the
+    /// host drops the inserted "the ". It ends with the earlier, legitimate "the ". Backspace
+    /// used to take that for the replacement and undo it into "see teh".
+    func testBackspaceNeverUndoesTheEarlierWordThatLooksLikeTheDroppedReplacement() {
+        let host = DroppingHostBridge(text: "see the ")
+        let h = TypingHarness(droppingHost: host)
+        h.keyInterval = 0.05
+        h.type("teh")
+        XCTAssertEqual(h.text, "see the teh")
+        host.insertsToDrop = 1
+        XCTAssertTrue(h.space().contains(.autocorrected))
+        XCTAssertEqual(host.droppedInserts, ["the "])
+        XCTAssertEqual(h.text, "see the ", "the typed word went, and its replacement was swallowed")
+        XCTAssertEqual(h.coordinator.shadowEngine.lastAutoReplacement?.expectedTail, "the ")
+        let deletes = h.memory.deleteCallCount
+        let inserts = h.memory.insertCallCount
+
+        let down = h.backspace()
+        XCTAssertEqual(down.events, [.deferredBackspace])
+        XCTAssertEqual(h.text, "see the ")
+        XCTAssertEqual(h.memory.deleteCallCount, deletes, "the earlier \"the \" is not the replacement")
+
+        var events: [YapTypingResult.Event] = []
+        for _ in 0..<6 {
+            events += h.hostCallback().events
+            XCTAssertNotEqual(h.text, "see teh")
+        }
+        XCTAssertEqual(events, [.deleted(graphemes: 1)], "one plain delete, as Backspace does")
+        XCTAssertEqual(h.memory.deleteCallCount, deletes + 1)
+        XCTAssertEqual(h.memory.insertCallCount, inserts, "\"teh\" is not typed back in")
+        XCTAssertEqual(h.text, "see the")
+        XCTAssertNil(h.coordinator.shadowEngine.lastAutoReplacement)
+    }
+
+    /// The undo candidate in the bar is held to the same rule as Backspace.
+    func testTheUndoCandidateNeverReplacesTheEarlierWordEither() {
+        let host = DroppingHostBridge(text: "see the ")
+        let h = TypingHarness(droppingHost: host)
+        h.keyInterval = 0.05
+        h.type("teh")
+        host.insertsToDrop = 1
+        h.space()
+        let deletes = h.memory.deleteCallCount
+        let undo = YapQuickTypeCandidate(text: "teh", kind: .undo)
+        XCTAssertEqual(h.coordinator.handleSuggestionTap(undo, now: h.now + 0.05).events, [.ignored])
+        XCTAssertEqual(h.text, "see the ")
+        XCTAssertEqual(h.memory.deleteCallCount, deletes)
+    }
+
+    /// Both repros against a host that shows only its last few characters. The window is
+    /// then all there is to compare, and it looks the same before and after the dropped edit.
+    func testAWindowThatLooksTheSameWithoutTheDroppedEditVerifiesNothing() {
+        let full = TypingHarness(text: "xxteh")
+        full.memory.maximumLength = 5
+        full.keyInterval = 0.05
+        full.memory.contextWindow = 3
+        XCTAssertFalse(full.type(" teh ").contains(.autocorrected))
+        XCTAssertEqual(full.text, "xxteh")
+        XCTAssertEqual(full.memory.deleteCallCount, 0)
+
+        let host = DroppingHostBridge(text: "see the ")
+        let h = TypingHarness(droppingHost: host)
+        h.keyInterval = 0.05
+        h.type("teh")
+        host.insertsToDrop = 1
+        XCTAssertTrue(h.space().contains(.autocorrected))
+        host.real.contextWindow = 4
+        XCTAssertEqual(host.documentContextBeforeInput, "the ")
+        let deletes = h.memory.deleteCallCount
+        XCTAssertEqual(h.backspace().events, [.deferredBackspace])
+        var events: [YapTypingResult.Event] = []
+        for _ in 0..<6 {
+            events += h.hostCallback().events
+        }
+        XCTAssertEqual(events, [.deleted(graphemes: 1)])
+        XCTAssertEqual(h.memory.deleteCallCount, deletes + 1)
+        XCTAssertEqual(h.text, "see the")
+    }
+
+    // MARK: - A waiting Backspace and the cursor (review finding R2-2)
+
+    /// "see the abc" with the cursor before "abc", the correction just made, and a host that
+    /// reports nothing: Backspace waits.
+    private func waitingBackspaceBeforeABC() -> (StaleHostBridge, TypingHarness) {
+        let host = StaleHostBridge(text: "see tehabc")
+        host.real.moveCursor(toGraphemeOffset: 7)
+        let h = TypingHarness(staleHost: host)
+        XCTAssertTrue(h.space().contains(.autocorrected))
+        XCTAssertEqual(h.text, "see the abc")
+        XCTAssertEqual(h.memory.textAfterCursor, "abc")
+        host.reporting = .nilContext
+        let down = h.backspace()
+        XCTAssertEqual(down.events, [.deferredBackspace])
+        XCTAssertTrue(down.needsReconcileRetry)
+        return (host, h)
+    }
+
+    /// The exact repro: while Backspace waits, "abc" is selected and the host reports again.
+    /// The undo then ran its four deletes into the selection: the first removed "abc" and
+    /// the other three ate "he ", leaving "see tteh".
+    func testASelectionMadeWhileBackspaceWaitsCancelsTheUndo() {
+        let (host, h) = waitingBackspaceBeforeABC()
+        let deletes = h.memory.deleteCallCount
+        let inserts = h.memory.insertCallCount
+
+        host.real.selectForward(graphemes: 3)
+        host.reporting = .live
+        let callback = h.hostCallback()
+        XCTAssertEqual(callback.events, [])
+        XCTAssertFalse(callback.needsReconcileRetry, "nothing is waiting any more")
+        XCTAssertNotEqual(h.text, "see tteh")
+        XCTAssertEqual(h.text, "see the abc")
+        XCTAssertEqual(h.memory.selectedText, "abc", "the selection is untouched")
+        XCTAssertEqual(h.memory.textBeforeCursor, "see the ")
+        XCTAssertEqual(h.memory.deleteCallCount, deletes)
+        XCTAssertEqual(h.memory.insertCallCount, inserts)
+        XCTAssertNil(h.coordinator.shadowEngine.lastAutoReplacement, "the undo is forfeited")
+
+        for _ in 0..<4 {
+            h.advance(0.4)
+            XCTAssertEqual(h.hostCallback().events, [])
+        }
+        XCTAssertEqual(h.text, "see the abc")
+        XCTAssertEqual(h.memory.selectedText, "abc")
+        XCTAssertEqual(h.memory.deleteCallCount, deletes)
+
+        // The next Backspace is the user's own: it removes the selection and nothing else.
+        XCTAssertEqual(h.backspace().events, [.deleted(graphemes: 1)])
+        XCTAssertEqual(h.text, "see the ")
+        XCTAssertEqual(h.memory.deleteCallCount, deletes + 1)
+    }
+
+    /// The fallback is held to the same rule: a host that never reports again would have
+    /// turned the waiting Backspace into one plain delete, which deletes the selection.
+    func testASelectionMadeWhileBackspaceWaitsCancelsTheFallbackDeleteToo() {
+        let (host, h) = waitingBackspaceBeforeABC()
+        let deletes = h.memory.deleteCallCount
+        host.real.selectForward(graphemes: 3)
+        for _ in 0..<6 {
+            h.advance(0.4)
+            let callback = h.hostCallback()
+            XCTAssertEqual(callback.events, [])
+            XCTAssertFalse(callback.needsReconcileRetry)
+        }
+        XCTAssertEqual(h.text, "see the abc")
+        XCTAssertEqual(h.memory.selectedText, "abc")
+        XCTAssertEqual(h.memory.deleteCallCount, deletes)
+    }
+
+    /// A key pressed over the selection settles the waiting Backspace first. It replaces the
+    /// selection and nothing else.
+    func testAKeyPressedOverASelectionDropsTheWaitingBackspace() {
+        let (host, h) = waitingBackspaceBeforeABC()
+        let deletes = h.memory.deleteCallCount
+        host.real.selectForward(graphemes: 3)
+        host.reporting = .live
+        h.key("x")
+        XCTAssertEqual(h.text, "see the x")
+        XCTAssertEqual(h.memory.deleteCallCount, deletes)
+
+        let (other, k) = waitingBackspaceBeforeABC()
+        let before = k.memory.deleteCallCount
+        other.real.selectForward(graphemes: 3)
+        other.reporting = .live
+        k.space()
+        XCTAssertEqual(k.text, "see the  ")
+        XCTAssertEqual(k.memory.deleteCallCount, before)
+    }
+
+    /// The cursor is put somewhere else while Backspace waits, and the surface only passes
+    /// on the host's callback. The host then shows text the journal cannot place before the
+    /// cursor, and neither the undo nor a plain delete lands there.
+    func testACursorMovedWhileBackspaceWaitsCancelsItWithNothingDeleted() {
+        let (host, h) = waitingBackspaceBeforeABC()
+        let deletes = h.memory.deleteCallCount
+        host.real.moveCursor(toGraphemeOffset: 3)
+        host.reporting = .live
+        // The shadow itself still takes its retries to give up on the old position.
+        var outcomes: [YapShadowReconcileOutcome?] = []
+        for _ in 0..<5 {
+            let callback = h.hostCallback()
+            XCTAssertEqual(callback.events, [])
+            outcomes.append(callback.reconcile)
+        }
+        XCTAssertEqual(outcomes, [.lagging(retry: 1), .lagging(retry: 2), .rebuiltFromHost, .inSync, .inSync])
+        XCTAssertFalse(h.hostCallback().needsReconcileRetry)
+        XCTAssertEqual(h.text, "see the abc")
+        XCTAssertEqual(h.memory.deleteCallCount, deletes)
+        XCTAssertNil(h.coordinator.shadowEngine.lastAutoReplacement)
+        XCTAssertEqual(h.coordinator.shadowEngine.shadow.tail, "see")
+
+        // The same when the next thing to arrive is a key rather than a callback.
+        let (other, k) = waitingBackspaceBeforeABC()
+        let before = k.memory.deleteCallCount
+        other.real.moveCursor(toGraphemeOffset: 3)
+        other.reporting = .live
+        k.key("x")
+        XCTAssertEqual(k.text, "seex the abc")
+        XCTAssertEqual(k.memory.deleteCallCount, before)
+    }
+
+    func testACursorMoveTheSurfaceReportsCancelsTheWaitingBackspace() {
+        let (host, h) = waitingBackspaceBeforeABC()
+        let deletes = h.memory.deleteCallCount
+        host.real.moveCursor(toGraphemeOffset: 11)
+        host.reporting = .live
+        XCTAssertEqual(h.coordinator.handleCursorMoved(now: h.now + 0.1).events, [.cursorMoved])
+        for _ in 0..<4 {
+            let callback = h.hostCallback()
+            XCTAssertEqual(callback.events, [])
+            XCTAssertFalse(callback.needsReconcileRetry)
+        }
+        XCTAssertEqual(h.text, "see the abc")
+        XCTAssertEqual(h.memory.deleteCallCount, deletes)
+    }
+
+    /// With the cursor where it was and no selection, the waiting undo still runs.
+    func testAWaitingBackspaceStillUndoesOnceTheHostReportsAgain() {
+        let (host, h) = waitingBackspaceBeforeABC()
+        host.reporting = .live
+        XCTAssertEqual(h.hostCallback().events, [.undidReplacement])
+        XCTAssertEqual(h.text, "see tehabc")
     }
 
     /// The same host showing no context at all, which used to be trusted outright: the

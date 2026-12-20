@@ -527,6 +527,38 @@ final class YapBackspaceTrackpadEngineTests: XCTestCase {
         XCTAssertFalse(atTheEnd.stoppedForUnknownContext)
     }
 
+    /// Review finding R2-3: a context that is only a window of the text ends at text nobody
+    /// has seen, not at the start of the document.
+    func testRunningOutOfAWindowIsAStopAtUnknownTextNotTheStartOfTheDocument() {
+        var trackpad = activeTrackpad()
+        let step = trackpad.accumulate(
+            deltaX: -20, now: 0.5, contextBefore: "c", contextAfter: "", contextBeforeIsWindow: true
+        )
+        XCTAssertEqual(step.graphemeSteps, -1)
+        XCTAssertEqual(step.utf16Offset, -1)
+        XCTAssertTrue(step.stoppedForUnknownContext)
+        XCTAssertFalse(step.clamped)
+        XCTAssertTrue(step.firesSelectionHaptic, "the one step that was taken still ticks")
+
+        // A step that stays inside the window is an ordinary step.
+        var inside = activeTrackpad()
+        let within = inside.accumulate(
+            deltaX: -10, now: 0.5, contextBefore: "bc", contextAfter: "", contextBeforeIsWindow: true
+        )
+        XCTAssertEqual(within.graphemeSteps, -1)
+        XCTAssertFalse(within.stoppedForUnknownContext)
+        XCTAssertFalse(within.clamped)
+
+        // The window says nothing about the other side.
+        var right = activeTrackpad()
+        let pastTheEnd = right.accumulate(
+            deltaX: 30, now: 0.5, contextBefore: "c", contextAfter: "d", contextBeforeIsWindow: true
+        )
+        XCTAssertEqual(pastTheEnd.graphemeSteps, 1)
+        XCTAssertTrue(pastTheEnd.clamped)
+        XCTAssertFalse(pastTheEnd.stoppedForUnknownContext)
+    }
+
     func testNothingMovesUnlessTheTrackpadIsActive() {
         var idle = YapTrackpadEngine()
         XCTAssertEqual(idle.accumulate(deltaX: 100, now: 1, contextBefore: "abc", contextAfter: "def"), .none)

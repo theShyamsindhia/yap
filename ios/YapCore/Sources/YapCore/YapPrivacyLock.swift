@@ -28,6 +28,10 @@ public enum YapPrivacyLock {
     /// One line for wherever the switch is explained.
     public static let explanation = "Hides summaries and live transcripts in Yap, Yap Keyboard, and Live Activities."
 
+    /// For wherever Paired Mac Compute is explained: the two are separate. Privacy Lock is
+    /// about what shows on screen, not about where audio is processed.
+    public static let computeNote = "Privacy Lock hides live transcripts and summaries on screen. It doesn’t change where audio is processed: to keep audio on this iPhone, choose This iPhone Only."
+
     public static func effects(wasEnabled: Bool, isEnabled: Bool) -> YapPrivacyLockEffects {
         guard wasEnabled != isEnabled else { return .none }
         return YapPrivacyLockEffects(

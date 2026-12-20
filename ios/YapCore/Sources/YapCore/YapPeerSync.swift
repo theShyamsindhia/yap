@@ -16,6 +16,7 @@ import Security
 //   POST /v1/paste  YapMacPasteRequest, `Authorization: Bearer <token>` → YapMacPasteResponse
 //   GET  /v1/vibes  `Authorization: Bearer <token>` → YapVibesSnapshot
 //   GET  /v1/artwork/<id>  `Authorization: Bearer <token>`, `If-None-Match` → image bytes or 304
+//   /v1/compute/…   Paired Mac Compute; see `YapComputeModels.swift`
 //
 // All timestamps on the wire are seconds since 1970 as doubles. Merging is idempotent:
 // dictations and ambient turns are unioned by id; vocabulary, snippets and learned
@@ -35,12 +36,21 @@ public struct YapSyncPing: Codable, Equatable, Sendable {
     public var version: String
     public var macName: String
     public var pairingActive: Bool
+    /// The Mac offers Paired Mac Compute. `nil` from a Mac that does not know about it.
+    public var computeAvailable: Bool?
 
-    public init(app: String = YapPeerSyncConstants.appIdentifier, version: String = "1", macName: String, pairingActive: Bool) {
+    public init(
+        app: String = YapPeerSyncConstants.appIdentifier,
+        version: String = "1",
+        macName: String,
+        pairingActive: Bool,
+        computeAvailable: Bool? = nil
+    ) {
         self.app = app
         self.version = version
         self.macName = macName
         self.pairingActive = pairingActive
+        self.computeAvailable = computeAvailable
     }
 
     public init(from decoder: Decoder) throws {
@@ -56,6 +66,7 @@ public struct YapSyncPing: Codable, Equatable, Sendable {
         }
         macName = try c.decodeIfPresent(String.self, forKey: .macName) ?? "Mac"
         pairingActive = try c.decodeIfPresent(Bool.self, forKey: .pairingActive) ?? false
+        computeAvailable = try? c.decodeIfPresent(Bool.self, forKey: .computeAvailable)
     }
 
     public var isYap: Bool {
@@ -450,6 +461,8 @@ public struct YapSyncResponse: Codable, Equatable, Sendable {
     /// Every learned correction the Mac trusts, and the ones it stopped trusting as removals.
     /// `nil` from a Mac that does not sync them yet; an empty list when it has none.
     public var learnedCorrections: [YapSyncLearnedCorrection]?
+    /// What the Mac can do for Paired Mac Compute. `nil` from a Mac that does not offer it.
+    public var compute: YapMacComputeCapabilities?
 
     public init(
         deviceId: String = "",
@@ -462,7 +475,8 @@ public struct YapSyncResponse: Codable, Equatable, Sendable {
         serverTime: Double,
         macName: String,
         tailscaleHost: String? = nil,
-        learnedCorrections: [YapSyncLearnedCorrection]? = nil
+        learnedCorrections: [YapSyncLearnedCorrection]? = nil,
+        compute: YapMacComputeCapabilities? = nil
     ) {
         self.deviceId = deviceId
         self.deviceName = deviceName
@@ -475,6 +489,7 @@ public struct YapSyncResponse: Codable, Equatable, Sendable {
         self.macName = macName
         self.tailscaleHost = tailscaleHost
         self.learnedCorrections = learnedCorrections
+        self.compute = compute
     }
 
     public init(from decoder: Decoder) throws {
@@ -490,6 +505,8 @@ public struct YapSyncResponse: Codable, Equatable, Sendable {
         macName = try c.decodeIfPresent(String.self, forKey: .macName) ?? "Mac"
         tailscaleHost = try c.decodeIfPresent(String.self, forKey: .tailscaleHost)
         learnedCorrections = YapSyncLossy.list(c, .learnedCorrections)
+        // A summary Yap cannot read costs the summary, never the sync.
+        compute = try? c.decodeIfPresent(YapMacComputeCapabilities.self, forKey: .compute)
     }
 }
 
@@ -1087,6 +1104,10 @@ public struct YapSyncState: Codable, Equatable, Sendable {
     /// Ambient and meeting turns deleted on this iPhone, so a sync does not bring them back.
     /// Optional so that a state saved by an earlier build still decodes.
     public var deletedTurnIds: [UUID]?
+    /// Every Mac this iPhone is paired with, the Primary Sync Mac included. The fields above
+    /// describe that primary. `nil` in a state saved by a build that knew one Mac: read
+    /// `macs`, which shows that Mac too. See `YapComputeModels.swift`.
+    public var pairedMacs: [YapPairedMac]?
 
     public static let deletedLimit = 400
     /// The timeline holds up to 500 turns, and Clear Timeline deletes them all at once.
@@ -1147,7 +1168,9 @@ public struct YapSyncState: Codable, Equatable, Sendable {
             .filter { seen.insert($0).inserted }
     }
 
+    /// Forgets every paired Mac.
     public mutating func resetPairing() {
+        pairedMacs = nil
         endpoint = nil
         fallbackEndpoint = nil
         lastWorkingEndpoint = nil
@@ -1965,17 +1988,45 @@ public final class YapNetworkTransport: YapSyncTransport {
 // MARK: - Token Storage
 
 public protocol YapSyncTokenStoring: Sendable {
+    /// The one token of a build that paired with a single Mac. Kept so that pairing carries
+    /// over; every Mac paired since has its own, below.
     func loadToken() -> String?
     @discardableResult func saveToken(_ token: String) -> Bool
     func deleteToken()
+
+    /// The bearer token of one paired Mac.
+    func loadToken(for macID: UUID) -> String?
+    @discardableResult func saveToken(_ token: String, for macID: UUID) -> Bool
+    func deleteToken(for macID: UUID)
 }
 
 public final class YapInMemoryTokenStore: YapSyncTokenStoring, @unchecked Sendable {
     private let lock = NSLock()
     private var token: String?
+    private var macTokens: [UUID: String] = [:]
 
     public init(token: String? = nil) {
         self.token = token
+    }
+
+    public func loadToken(for macID: UUID) -> String? {
+        lock.lock()
+        defer { lock.unlock() }
+        return macTokens[macID]
+    }
+
+    @discardableResult
+    public func saveToken(_ token: String, for macID: UUID) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        macTokens[macID] = token
+        return true
+    }
+
+    public func deleteToken(for macID: UUID) {
+        lock.lock()
+        defer { lock.unlock() }
+        macTokens[macID] = nil
     }
 
     public func loadToken() -> String? {
@@ -2011,7 +2062,38 @@ public final class YapKeychainTokenStore: YapSyncTokenStoring {
         self.account = account
     }
 
-    private var baseQuery: [String: Any] {
+    public func loadToken() -> String? {
+        load(account: account)
+    }
+
+    @discardableResult
+    public func saveToken(_ token: String) -> Bool {
+        save(token, account: account)
+    }
+
+    public func deleteToken() {
+        delete(account: account)
+    }
+
+    public func loadToken(for macID: UUID) -> String? {
+        load(account: Self.account(account, for: macID))
+    }
+
+    @discardableResult
+    public func saveToken(_ token: String, for macID: UUID) -> Bool {
+        save(token, account: Self.account(account, for: macID))
+    }
+
+    public func deleteToken(for macID: UUID) {
+        delete(account: Self.account(account, for: macID))
+    }
+
+    /// Each Mac's token is its own Keychain item: "pairing-token.<mac id>".
+    static func account(_ base: String, for macID: UUID) -> String {
+        "\(base).\(macID.uuidString)"
+    }
+
+    private func baseQuery(account: String) -> [String: Any] {
         [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
@@ -2019,8 +2101,8 @@ public final class YapKeychainTokenStore: YapSyncTokenStoring {
         ]
     }
 
-    public func loadToken() -> String? {
-        var query = baseQuery
+    private func load(account: String) -> String? {
+        var query = baseQuery(account: account)
         query[kSecReturnData as String] = true
         query[kSecMatchLimit as String] = kSecMatchLimitOne
         var item: CFTypeRef?
@@ -2029,44 +2111,48 @@ public final class YapKeychainTokenStore: YapSyncTokenStoring {
            let token = String(data: data, encoding: .utf8) {
             return token
         }
-        return simulatorFallbackToken()
+        return simulatorFallbackToken(account: account)
     }
 
-    @discardableResult
-    public func saveToken(_ token: String) -> Bool {
+    private func save(_ token: String, account: String) -> Bool {
         let data = Data(token.utf8)
-        SecItemDelete(baseQuery as CFDictionary)
-        var attributes = baseQuery
+        let query = baseQuery(account: account)
+        SecItemDelete(query as CFDictionary)
+        var attributes = query
         attributes[kSecValueData as String] = data
         attributes[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
         if SecItemAdd(attributes as CFDictionary, nil) == errSecSuccess {
             return true
         }
-        return saveSimulatorFallback(token)
+        return saveSimulatorFallback(token, account: account)
     }
 
-    public func deleteToken() {
-        SecItemDelete(baseQuery as CFDictionary)
+    private func delete(account: String) {
+        SecItemDelete(baseQuery(account: account) as CFDictionary)
         #if os(iOS) && targetEnvironment(simulator)
-        UserDefaults.standard.removeObject(forKey: simulatorKey)
+        UserDefaults.standard.removeObject(forKey: simulatorKey(account: account))
         #endif
     }
 
     // Unsigned Simulator builds have no keychain access group, so `SecItemAdd` fails there.
     // Only in that case the token falls back to the app's own defaults.
-    private var simulatorKey: String { "yap.sync.simulatorToken.\(service)" }
+    private func simulatorKey(account: String) -> String {
+        account == self.account
+            ? "yap.sync.simulatorToken.\(service)"
+            : "yap.sync.simulatorToken.\(service).\(account)"
+    }
 
-    private func simulatorFallbackToken() -> String? {
+    private func simulatorFallbackToken(account: String) -> String? {
         #if os(iOS) && targetEnvironment(simulator)
-        return UserDefaults.standard.string(forKey: simulatorKey)
+        return UserDefaults.standard.string(forKey: simulatorKey(account: account))
         #else
         return nil
         #endif
     }
 
-    private func saveSimulatorFallback(_ token: String) -> Bool {
+    private func saveSimulatorFallback(_ token: String, account: String) -> Bool {
         #if os(iOS) && targetEnvironment(simulator)
-        UserDefaults.standard.set(token, forKey: simulatorKey)
+        UserDefaults.standard.set(token, forKey: simulatorKey(account: account))
         return true
         #else
         return false

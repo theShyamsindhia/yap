@@ -5,6 +5,8 @@ struct SettingsTabView: View {
     @EnvironmentObject private var model: YapAppModel
     @EnvironmentObject private var sync: YapSyncManager
 
+    @State private var isShowingSetupGuide = false
+
     var body: some View {
         NavigationStack {
             Form {
@@ -18,9 +20,14 @@ struct SettingsTabView: View {
             .navigationTitle("Settings")
             .navigationBarTitleDisplayMode(.large)
         }
+        .fullScreenCover(isPresented: $isShowingSetupGuide) {
+            OnboardingFlowView(isRerun: true)
+                .environmentObject(model)
+                .environmentObject(sync)
+        }
     }
 
-    // MARK: - Mac Sync, Action Button & Speech Models
+    // MARK: - Mac Sync, Compute, Action Button & Speech Models
 
     private var connectionsSection: some View {
         Section {
@@ -36,6 +43,18 @@ struct SettingsTabView: View {
                 }
             }
             .accessibilityIdentifier("settings_mac_sync")
+
+            // Where a dictation is turned into text: a paired Mac, or this iPhone.
+            NavigationLink {
+                ComputeSettingsView()
+            } label: {
+                LabeledContent {
+                    Text(sync.computeBadge)
+                } label: {
+                    YapRowLabel("Compute", systemImage: "bolt")
+                }
+            }
+            .accessibilityIdentifier("settings_compute")
 
             NavigationLink {
                 ActionButtonSetupView()
@@ -104,7 +123,7 @@ struct SettingsTabView: View {
         } header: {
             Text("Dictation")
         } footer: {
-            Text("Restarts are phrases like “at 3, wait no, 4”. Yap keeps the correction. Neural Formatting and AI Dictation Polish run on this iPhone, and a polish that changes what you said is thrown away.")
+            Text("Restarts are phrases like “at 3, wait no, 4”. Yap keeps the correction. Neural Formatting and AI Dictation Polish run on this iPhone, or on a paired Mac when Compute sends a dictation there, and a polish that changes what you said is thrown away.")
         }
     }
 
@@ -192,8 +211,15 @@ struct SettingsTabView: View {
         } header: {
             Text("Privacy")
         } footer: {
-            Text(YapPrivacyLock.explanation)
+            Text(privacyFooter)
         }
+    }
+
+    /// What Privacy Lock hides, and, while a paired Mac may be sent what is dictated, that
+    /// the lock is not what decides that.
+    private var privacyFooter: String {
+        guard sync.computeRoute.usesMac else { return YapPrivacyLock.explanation }
+        return "\(YapPrivacyLock.explanation) It doesn’t change where audio is processed: Mac Compute sends what you dictate to your own paired Mac. To keep audio on this iPhone, choose This iPhone Only in Compute."
     }
 
     private var aboutSection: some View {
@@ -203,8 +229,17 @@ struct SettingsTabView: View {
                 "Storage",
                 value: model.store.isUsingAppGroupContainer ? "Shared with Yap Keyboard" : "This app only"
             )
+            Button {
+                isShowingSetupGuide = true
+            } label: {
+                YapRowLabel("Run Setup Guide", systemImage: "sparkles.rectangle.stack")
+                    .foregroundStyle(YapTheme.textPrimary)
+            }
+            .accessibilityIdentifier("settings_run_setup_guide")
         } header: {
             Text("About")
+        } footer: {
+            Text("The setup guide walks through permissions, pairing a Mac, and the fastest ways to dictate.")
         }
     }
 

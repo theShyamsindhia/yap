@@ -52,6 +52,7 @@ public final class YapKeyboardSurfaceController: UIViewController {
         view.clipsToBounds = false
 
         hosting.view.backgroundColor = .clear
+        hosting.view.clipsToBounds = false
         // The chrome is laid out for exactly the height the keyboard asks for, so it must
         // not also be inset by safe areas or pushed about by keyboard avoidance.
         hosting.safeAreaRegions = []

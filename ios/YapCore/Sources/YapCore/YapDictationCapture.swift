@@ -19,6 +19,8 @@ public enum YapCaptureStopReason: String, CaseIterable, Sendable {
     case route
     /// The longest a single dictation may run.
     case maxDuration
+    /// Left paused for longer than a forgotten dictation may hold the microphone.
+    case pausedTooLong
     /// Cancel: nothing is kept.
     case cancel
 
@@ -156,6 +158,15 @@ public struct YapSpeechActivityTracker: Equatable, Sendable {
     /// The live transcript got longer: somebody is talking, whatever the levels say.
     public mutating func notePartialTextGrew(at time: TimeInterval) {
         noteVoice(at: time)
+    }
+
+    /// The recording carries on after a pause. The quiet before the pause is not held
+    /// against what comes now: the count toward the silence safety net starts again.
+    public mutating func noteResumed(at time: TimeInterval) {
+        isSpeaking = false
+        if heardSpeech {
+            lastVoiceAt = max(lastVoiceAt, time)
+        }
     }
 
     /// Seconds since speech was last detected. Zero while nobody has spoken.

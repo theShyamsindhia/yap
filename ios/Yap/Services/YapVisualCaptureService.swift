@@ -100,13 +100,20 @@ final class YapVisualCaptureService: ObservableObject {
                 self?.mediaSync.uploadPendingSoon(after: 0.6, reason: .afterSync)
             }
             .store(in: &subscriptions)
-        // The photos were sent to the Mac that was just unpaired. The next one has none.
+        // The photos were sent to the Mac whose pairing just ended: unpaired here, or a token
+        // it no longer takes. The next one may have none of them. What Privacy Lock hides of
+        // that Mac's covers is kept: its Vibes may still be on screen. `YapSyncManager`
+        // forgets that together with the Vibes, when the user unpairs.
         app.sync.$state
             .map(\.isPaired)
             .removeDuplicates()
             .dropFirst()
             .sink { [weak self] isPaired in
-                guard let self, !isPaired else { return }
+                guard let self else { return }
+                guard !isPaired else {
+                    self.mediaSync.pairingWasRestored()
+                    return
+                }
                 self.mediaSync.resetForNewPairing()
                 self.store.resetVisualMomentSync()
                 self.reload()

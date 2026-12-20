@@ -41,6 +41,8 @@
 		86F2B0DE78F579BEB34ABF36 /* YapCore in Frameworks */ = {isa = PBXBuildFile; productRef = 70FE0AA812CF05A2FA756D96 /* YapCore */; };
 		236A7CCE6D4FEBF74A474AA7 /* FluidAudio in Frameworks */ = {isa = PBXBuildFile; productRef = 8F23D00137E3F364E4BEBC4C /* FluidAudio */; };
 		C7A0A4000000000000000001 /* YapVision in Frameworks */ = {isa = PBXBuildFile; productRef = C7A0A3000000000000000001 /* YapVision */; };
+		C7A0A2000000000000000006 /* YapVisualCaptureTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = C7A0A1000000000000000006 /* YapVisualCaptureTests.swift */; };
+		C7A0A4000000000000000002 /* YapVision in Frameworks */ = {isa = PBXBuildFile; productRef = C7A0A3000000000000000002 /* YapVision */; };
 		705A3996EB2EF3FFF7CDA3A7 /* YapCore in Frameworks */ = {isa = PBXBuildFile; productRef = ADD796D0F0394A7862ADC3EF /* YapCore */; };
 		B0F65A758E6B533DBACC9409 /* YapCore in Frameworks */ = {isa = PBXBuildFile; productRef = 68C0586865BCE7590A071224 /* YapCore */; };
 		392F90CB464D84A3E4E31257 /* YapKeyboard.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = 1778EEBD4BB26D36A03803B1 /* YapKeyboard.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
@@ -201,6 +203,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				B0F65A758E6B533DBACC9409 /* YapCore in Frameworks */,
+				C7A0A4000000000000000002 /* YapVision in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -417,6 +420,7 @@
 			name = YapCoreTests;
 			packageProductDependencies = (
 				68C0586865BCE7590A071224 /* YapCore */,
+				C7A0A3000000000000000002 /* YapVision */,
 			);
 			productName = YapCoreTests;
 			productReference = 52809249494931068925CA93 /* YapCoreTests.xctest */;
@@ -595,6 +599,7 @@
 				B6B0A2000000000000000001 /* YapBuild6Tests.swift in Sources */,
 				B9E84A58D372CD44C4DF76DA /* YapMacFormatterTests.swift in Sources */,
 				9F3C782B0CACCAEF51F01350 /* YapDictationRewriterMacTests.swift in Sources */,
+				C7A0A2000000000000000006 /* YapVisualCaptureTests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -954,6 +959,11 @@
 			productName = FluidAudio;
 		};
 		C7A0A3000000000000000001 /* YapVision */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 2185270D5F04079B87144F3C /* XCLocalSwiftPackageReference "YapCore" */;
+			productName = YapVision;
+		};
+		C7A0A3000000000000000002 /* YapVision */ = {
 			isa = XCSwiftPackageProductDependency;
 			package = 2185270D5F04079B87144F3C /* XCLocalSwiftPackageReference "YapCore" */;
 			productName = YapVision;

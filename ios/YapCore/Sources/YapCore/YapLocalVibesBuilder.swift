@@ -44,6 +44,9 @@ public enum YapLocalVibesBuilder {
     ///   - privateCoverArtworkIDs: the Mac's artwork of days whose cover it made from a
     ///     photo Privacy Lock hides (`YapSharedStore.privateCoverArtworkIDs`). Left out of
     ///     Vibes while the lock is on.
+    ///   - privateCoverDays: the days such a photo was sent to the Mac to be the cover of
+    ///     (`YapSharedStore.privateCoverDays`). The Mac's cover of those days is left out of
+    ///     Vibes while the lock is on, answered for or not.
     ///   - calendar: the device calendar. Days are counted in the Mac's time zone when a
     ///     Mac snapshot names one, so a local day lines up with the Mac's day.
     public static func snapshot(
@@ -53,6 +56,7 @@ public enum YapLocalVibesBuilder {
         sessions: [YapMeetingSession] = [],
         visualMoments: [YapVisualMoment] = [],
         privateCoverArtworkIDs: Set<String> = [],
+        privateCoverDays: [YapPrivateCoverDay] = [],
         privacyLockEnabled: Bool,
         now: Date = Date(),
         calendar: Calendar = .current
@@ -80,6 +84,7 @@ public enum YapLocalVibesBuilder {
             moments: visualMoments,
             privacyLockEnabled: privacyLockEnabled,
             privateCoverArtworkIDs: privateCoverArtworkIDs,
+            privateCoverDays: privateCoverDays,
             now: now,
             calendar: calendar
         )

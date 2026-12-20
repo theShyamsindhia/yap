@@ -941,6 +941,14 @@ final class YapVisualCaptureTests: XCTestCase {
         YapHTTPResponse(status: status, body: Data(text.utf8))
     }
 
+    /// The id the photo in question was sent under.
+    private let sentID = "0A1B2C3D-0000-4000-8000-00000000ABCD"
+
+    /// What the Mac's answer means for the photo sent under `sentID`.
+    private func outcome(_ text: String, status: Int = 200) -> YapMediaUploadOutcome {
+        YapVisualMediaClient.outcome(for: json(text, status: status), sentID: sentID)
+    }
+
     func testTheMediaRequestIsExactlyWhatTheMacExpects() throws {
         let id = UUID(uuidString: "0A1B2C3D-0000-4000-8000-00000000ABCD")!
         let meeting = UUID(uuidString: "11111111-2222-4333-8444-555555555555")!
@@ -1013,23 +1021,25 @@ final class YapVisualCaptureTests: XCTestCase {
         )
         let byReason = try decoder.decode(YapMediaUploadResponse.self, from: Data(#"{"saved":false,"reason":"vaultLocked"}"#.utf8))
         XCTAssertTrue(byReason.vaultLocked)
-        XCTAssertFalse(byReason.saved)
-        // An answer with nothing in it saved nothing.
-        XCTAssertEqual(try decoder.decode(YapMediaUploadResponse.self, from: Data("{}".utf8)), YapMediaUploadResponse(saved: false))
+        XCTAssertEqual(byReason.saved, false)
+        // An answer with nothing in it does not say whether anything was saved.
+        XCTAssertEqual(try decoder.decode(YapMediaUploadResponse.self, from: Data("{}".utf8)), YapMediaUploadResponse(saved: nil))
+        XCTAssertNil(try decoder.decode(YapMediaUploadResponse.self, from: Data(#"{"saved":"true"}"#.utf8)).saved)
 
-        XCTAssertEqual(YapVisualMediaClient.outcome(for: json(#"{"saved":true}"#)), .saved)
-        XCTAssertEqual(YapVisualMediaClient.outcome(for: json(#"{"saved":true,"macName":"Studio","extra":1}"#)), .saved)
-        XCTAssertEqual(YapVisualMediaClient.outcome(for: json(#"{"saved":false,"vaultLocked":true}"#)), .vaultLocked)
-        XCTAssertEqual(YapVisualMediaClient.outcome(for: json(#"{"saved":false,"reason":"vaultLocked"}"#)), .vaultLocked)
-        XCTAssertEqual(YapVisualMediaClient.outcome(for: json(#"{"vaultLocked":true}"#, status: 423)), .vaultLocked)
-        XCTAssertEqual(YapVisualMediaClient.outcome(for: json(#"{"error":"Vault is locked"}"#, status: 423)), .vaultLocked)
-        XCTAssertEqual(YapVisualMediaClient.outcome(for: json(#"{"saved":false,"reason":"tooLarge"}"#)), .rejected(reason: "tooLarge"))
+        XCTAssertEqual(outcome(#"{"id":"\#(sentID)","saved":true}"#), .saved)
+        XCTAssertEqual(outcome(#"{"id":"\#(sentID)","saved":true,"macName":"Studio","extra":1}"#), .saved)
+        XCTAssertEqual(YapVisualMediaClient.outcome(for: json(#"{"saved":false,"vaultLocked":true}"#), sentID: sentID), .vaultLocked)
+        XCTAssertEqual(YapVisualMediaClient.outcome(for: json(#"{"saved":false,"reason":"vaultLocked"}"#), sentID: sentID), .vaultLocked)
+        XCTAssertEqual(YapVisualMediaClient.outcome(for: json(#"{"vaultLocked":true}"#, status: 423), sentID: sentID), .vaultLocked)
+        XCTAssertEqual(YapVisualMediaClient.outcome(for: json(#"{"error":"Vault is locked"}"#, status: 423), sentID: sentID), .vaultLocked)
+        // Only a status gives a photo up. A `200` that saved nothing is tried again.
+        XCTAssertEqual(outcome(#"{"id":"\#(sentID)","saved":false,"reason":"tooLarge"}"#), .transientFailure(reason: "tooLarge"))
         // Something answered that was not Yap. The photo is not at fault.
-        XCTAssertEqual(YapVisualMediaClient.outcome(for: json("<html>", status: 200)), .transientFailure(reason: "badResponse"))
-        XCTAssertEqual(YapVisualMediaClient.outcome(for: json(#"{"error":"Unauthorized"}"#, status: 401)), .unauthorized)
-        XCTAssertEqual(YapVisualMediaClient.outcome(for: json("", status: 403)), .unauthorized)
-        XCTAssertEqual(YapVisualMediaClient.outcome(for: json(#"{"error":"Not found"}"#, status: 404)), .unsupported)
-        XCTAssertEqual(YapVisualMediaClient.outcome(for: json("", status: 500)), .transientFailure(reason: "http_500"))
+        XCTAssertEqual(YapVisualMediaClient.outcome(for: json("<html>", status: 200), sentID: sentID), .transientFailure(reason: "badResponse"))
+        XCTAssertEqual(YapVisualMediaClient.outcome(for: json(#"{"error":"Unauthorized"}"#, status: 401), sentID: sentID), .unauthorized)
+        XCTAssertEqual(YapVisualMediaClient.outcome(for: json("", status: 403), sentID: sentID), .unauthorized)
+        XCTAssertEqual(YapVisualMediaClient.outcome(for: json(#"{"error":"Not found"}"#, status: 404), sentID: sentID), .unsupported)
+        XCTAssertEqual(YapVisualMediaClient.outcome(for: json("", status: 500), sentID: sentID), .transientFailure(reason: "http_500"))
 
         XCTAssertTrue(YapMediaUploadOutcome.saved.didSave)
         XCTAssertFalse(YapMediaUploadOutcome.saved.shouldRetry)
@@ -1047,13 +1057,14 @@ final class YapVisualCaptureTests: XCTestCase {
         let away = YapSyncEndpoint(host: "10.0.0.9", port: 48_391)
         let home = YapSyncEndpoint(host: "studio.local", port: 48_391)
         let never = YapSyncEndpoint(host: "unused.local", port: 48_391)
-        let transport = ScriptedTransport { endpoint in
-            if endpoint == away { throw YapPeerSyncError.unreachable("down") }
-            return YapHTTPResponse(status: 200, body: Data(#"{"saved":true}"#.utf8))
-        }
-        let client = YapVisualMediaClient(transport: transport, timeout: 20)
         let item = moment(.slide, ocr: "Roadmap")
         let upload = YapMediaUploadRequest(moment: item, jpegData: bytes(32))
+        let answer = Data(#"{"id":"\#(upload.id)","saved":true}"#.utf8)
+        let transport = ScriptedTransport { endpoint in
+            if endpoint == away { throw YapPeerSyncError.unreachable("down") }
+            return YapHTTPResponse(status: 200, body: answer)
+        }
+        let client = YapVisualMediaClient(transport: transport, timeout: 20)
 
         let result = await client.upload(upload, candidates: [away, home, never], token: "tok")
 
@@ -1406,7 +1417,8 @@ final class YapVisualCaptureTests: XCTestCase {
 
         // An artwork id or a validator that is not one is dropped, not kept.
         let odd = YapVisualMediaClient.result(
-            for: json(#"{"saved":true,"artworkId":"../etc/passwd","artworkEtag":"a\"b","dayCoverUpdated":true}"#)
+            for: json(#"{"id":"\#(sent)","saved":true,"artworkId":"../etc/passwd","artworkEtag":"a\"b","dayCoverUpdated":true}"#),
+            sentID: sent
         )
         XCTAssertEqual(odd.outcome, .saved)
         XCTAssertNil(odd.receipt?.artworkId)
@@ -1422,13 +1434,18 @@ final class YapVisualCaptureTests: XCTestCase {
             YapVisualMediaClient.outcome(for: json(#"{"id":"\#(other)","saved":true}"#), sentID: upload.id),
             .transientFailure(reason: "idMismatch")
         )
-        // The id reads the same in either case, and an answer without one is taken as it is.
+        // The id reads the same in either case. An answer without one is nobody's.
         XCTAssertEqual(
             YapVisualMediaClient.outcome(for: json(#"{"id":"\#(upload.id.lowercased())","saved":true}"#), sentID: upload.id),
             .saved
         )
-        XCTAssertEqual(YapVisualMediaClient.outcome(for: json(#"{"saved":true}"#), sentID: upload.id), .saved)
+        XCTAssertEqual(
+            YapVisualMediaClient.outcome(for: json(#"{"saved":true}"#), sentID: upload.id),
+            .transientFailure(reason: "idMissing")
+        )
         XCTAssertFalse(YapMediaUploadResponse(saved: true, id: other).answers(upload.id))
+        XCTAssertFalse(YapMediaUploadResponse(saved: true).answers(upload.id))
+        XCTAssertFalse(YapMediaUploadResponse(saved: true, id: "").answers(""))
         XCTAssertTrue(YapMediaUploadResponse(saved: true, id: "not-a-uuid").answers("not-a-uuid"))
 
         // Through the client: the wrong photo's answer does not mark this one as sent.
@@ -1473,10 +1490,12 @@ final class YapVisualCaptureTests: XCTestCase {
         XCTAssertEqual(after.macReceipt?.artworkEtag, "e-1")
         XCTAssertNotNil(after.syncedToMacAt)
 
-        // The next Mac has done nothing with it.
+        // The next Mac has done nothing with it. The cover the last one made of a private
+        // photo is still in the Vibes it sent, and stays hidden.
         store.resetVisualMomentSync()
         XCTAssertNil(store.loadVisualMoments().first?.macReceipt)
         XCTAssertEqual(store.pendingVisualMoments().map(\.id), [item.id])
+        XCTAssertEqual(store.privateCoverArtworkIDs(), [dayArtwork])
     }
 
     // MARK: - Failures That Pass and Failures That Do Not
@@ -1485,7 +1504,7 @@ final class YapVisualCaptureTests: XCTestCase {
         // The photo is at fault: sending it again changes nothing.
         for status in [400, 413, 415, 422] {
             XCTAssertEqual(
-                YapVisualMediaClient.outcome(for: json(#"{"error":"no"}"#, status: status)),
+                YapVisualMediaClient.outcome(for: json(#"{"error":"no"}"#, status: status), sentID: sentID),
                 .rejected(reason: "http_\(status)"), "\(status)"
             )
         }
@@ -1493,7 +1512,7 @@ final class YapVisualCaptureTests: XCTestCase {
 
         // The Mac was busy, or something broke: worth another try.
         for status in [408, 425, 429, 500, 501, 502, 503, 504, 507, 599] {
-            let outcome = YapVisualMediaClient.outcome(for: json("", status: status))
+            let outcome = YapVisualMediaClient.outcome(for: json("", status: status), sentID: sentID)
             XCTAssertEqual(outcome, .transientFailure(reason: "http_\(status)"), "\(status)")
             XCTAssertTrue(outcome.shouldRetry, "\(status)")
             XCTAssertNotEqual(outcome, .rejected(reason: "http_\(status)"), "\(status)")
@@ -1501,12 +1520,12 @@ final class YapVisualCaptureTests: XCTestCase {
         // Whatever else a proxy in between comes up with is not the photo's fault either.
         for status in [409, 410, 418, 451] {
             XCTAssertEqual(
-                YapVisualMediaClient.outcome(for: json("", status: status)), .transientFailure(reason: "http_\(status)")
+                YapVisualMediaClient.outcome(for: json("", status: status), sentID: sentID), .transientFailure(reason: "http_\(status)")
             )
         }
         // The Mac's own body for a 500.
         XCTAssertEqual(
-            YapVisualMediaClient.outcome(for: json(#"{"error":"Could not save media"}"#, status: 500)),
+            YapVisualMediaClient.outcome(for: json(#"{"error":"Could not save media"}"#, status: 500), sentID: sentID),
             .transientFailure(reason: "http_500")
         )
         XCTAssertFalse(YapMediaUploadOutcome.rejected(reason: "http_400").shouldRetry)
@@ -1845,9 +1864,785 @@ final class YapVisualCaptureTests: XCTestCase {
         store.clearVisualMoments()
         XCTAssertEqual(store.privateCoverArtworkIDs(), [dayArtwork, slideArt])
 
-        // Another Mac never had any of them.
+        // A pairing that ended leaves that Mac's Vibes here, and with them what to hide.
         store.resetVisualMomentSync()
+        XCTAssertEqual(store.privateCoverArtworkIDs(), [dayArtwork, slideArt])
+
+        // Unpaired by the user, its Vibes are thrown away. Another Mac never had any of them.
+        store.forgetMacVibes()
         XCTAssertEqual(store.privateCoverArtworkIDs(), [])
+        XCTAssertEqual(store.privateCoverDays(), [])
+    }
+
+    // MARK: - A Private Cover Stays Hidden, Whatever Happens to the Photo
+
+    /// Vibes as the Mac sends them, with one cover on each of `days`.
+    private func macVibes(_ days: [(date: String, artwork: String)]) -> YapVibesSnapshot {
+        YapVibesSnapshot(
+            generatedAt: YapVibesDates.iso(now), macName: "Studio", timeZone: "UTC",
+            days: days.map { YapVibesDay(date: $0.date, title: $0.date, caption: "On the board", artworkId: $0.artwork, artworkEtag: "e-1") }
+        )
+    }
+
+    /// Vibes as the Vibes tab builds them: with everything the store says to hide.
+    private func vibes(_ mac: YapVibesSnapshot, in store: YapSharedStore, locked: Bool) -> YapVibesSnapshot {
+        YapLocalVibesBuilder.snapshot(
+            mac: mac, turns: [], dictations: [], visualMoments: store.loadVisualMoments(),
+            privateCoverArtworkIDs: locked ? store.privateCoverArtworkIDs() : [],
+            privateCoverDays: locked ? store.privateCoverDays() : [],
+            privacyLockEnabled: locked, now: now, calendar: utc
+        )
+    }
+
+    func testAPrivateCoverDeletedWhileItIsOnItsWayStaysHiddenOnTheMacsDay() async throws {
+        let (store, cleanup) = makeStore()
+        defer { cleanup() }
+        let today = YapVibesDates.dayKey(for: now, calendar: utc)
+        let yesterday = YapVibesDates.dayKey(for: now.addingTimeInterval(-86_400), calendar: utc)
+        let painted = String(repeating: "ab", count: 16)
+        let board = moment(.whiteboard, minutesAgo: 20, ocr: "Layoff plan", caption: "Keep quiet", cover: true)
+        let jpeg = bytes(8)
+        store.addVisualMoment(board, jpegData: jpeg)
+        // Nothing has been sent, so there is nothing of it on the Mac to hide.
+        XCTAssertEqual(store.privateCoverDays(), [])
+
+        // The photo reaches the Mac, which makes it the day's cover. It is deleted here
+        // before the answer arrives, and the answer never does.
+        let endpoint = YapSyncEndpoint(host: "studio.local", port: 48_391)
+        let dayWasKnown = Counter()
+        let lost = ScriptedTransport { [store] _ in
+            // The day was written down before a byte left.
+            if store.privateCoverDays().map(\.dateKey) == [today] { dayWasKnown.increment() }
+            store.deleteVisualMoment(id: board.id)
+            throw YapPeerSyncError.badResponse
+        }
+        let pending = try XCTUnwrap(store.pendingVisualMoments().first)
+        let result = await YapVisualMediaClient(transport: lost)
+            .upload(store.mediaUploadRequest(for: pending, jpegData: jpeg), candidates: [endpoint], token: "tok")
+        XCTAssertEqual(dayWasKnown.value, 1)
+        XCTAssertEqual(lost.calls.count, 1)
+        XCTAssertEqual(result.outcome, .transientFailure(reason: "bad_response"))
+        var planner = YapVisualUploadPlanner()
+        planner.settle(result, for: pending, startedUnder: planner.pairingGeneration, in: store, now: now)
+
+        // No photo, no receipt, no artwork id. Only the day.
+        XCTAssertEqual(store.loadVisualMoments(), [])
+        XCTAssertEqual(store.privateCoverArtworkIDs(), [])
+        XCTAssertEqual(store.privateCoverDays(), [YapPrivateCoverDay(moment: board)])
+
+        // The Mac shows its copy as today's cover, under an artwork id this iPhone was
+        // never told. Locked, it is not shown; a day the Mac painted itself is.
+        let mac = macVibes([(today, dayArtwork), (yesterday, painted)])
+        let locked = vibes(mac, in: store, locked: true)
+        let hidden = try XCTUnwrap(locked.days.first { $0.date == today })
+        XCTAssertNil(hidden.artworkId)
+        XCTAssertNil(hidden.artworkEtag)
+        XCTAssertNil(hidden.caption)
+        XCTAssertNil(hidden.localCoverFilename)
+        XCTAssertFalse(locked.artworkToPrefetch().contains { $0.id == dayArtwork })
+        XCTAssertEqual(locked.days.first { $0.date == yesterday }?.artworkId, painted)
+        // The lock off, it is the Mac's cover like any other.
+        XCTAssertEqual(vibes(mac, in: store, locked: false).days.first { $0.date == today }?.artworkId, dayArtwork)
+
+        // It holds in a store opened later, by this process or the other one.
+        let reopened = YapSharedStore(
+            customContainerURL: store.containerURL,
+            customDefaults: UserDefaults(suiteName: "com.yap.tests.visual.\(UUID().uuidString)")!,
+            enableDarwinNotifications: false
+        )
+        XCTAssertEqual(reopened.privateCoverDays(), [YapPrivateCoverDay(moment: board)])
+        XCTAssertNil(vibes(mac, in: reopened, locked: true).days.first { $0.date == today }?.artworkId)
+    }
+
+    func testAPrivateCoversDayIsKeptThroughEveryWayAPhotoCanGo() async throws {
+        let (store, cleanup) = makeStore()
+        defer { cleanup() }
+        let endpoint = YapSyncEndpoint(host: "studio.local", port: 48_391)
+        func day(_ daysAgo: Double) -> String {
+            YapVibesDates.dayKey(for: now.addingTimeInterval(-daysAgo * 86_400), calendar: utc)
+        }
+        /// Sends `item` and loses the answer, as an upload called back does.
+        func sendAndLoseTheAnswer(_ item: YapVisualMoment) async {
+            store.addVisualMoment(item, jpegData: bytes(8))
+            let cut = ScriptedTransport { _ in throw CancellationError() }
+            let result = await YapVisualMediaClient(transport: cut)
+                .upload(store.mediaUploadRequest(for: item, jpegData: bytes(8)), candidates: [endpoint], token: "tok")
+            XCTAssertEqual(result.outcome, .transientFailure(reason: "cancelled"))
+        }
+
+        // A slide, an Ambient photo and a whiteboard, each sent as its day's cover with the
+        // answer lost. Then one is deleted, one is pruned, and the rest are cleared.
+        let slide = moment(.slide, minutesAgo: 10, ocr: "Budget", cover: true)
+        let ambient = moment(.ambientPhoto, minutesAgo: 60 * 24 + 10, cover: true)
+        let board = moment(.whiteboard, minutesAgo: 60 * 48 + 10, ocr: "Reorg", cover: true)
+        for item in [slide, ambient, board] {
+            await sendAndLoseTheAnswer(item)
+        }
+        XCTAssertEqual(Set(store.privateCoverDays().map(\.dateKey)), [day(0), day(1), day(2)])
+
+        store.deleteVisualMoment(id: slide.id)
+        XCTAssertEqual(store.pruneVisualMoments(maxCount: 1), [board.id])
+        store.clearVisualMoments()
+        XCTAssertEqual(store.loadVisualMoments(), [])
+        XCTAssertEqual(Set(store.privateCoverDays().map(\.dateKey)), [day(0), day(1), day(2)])
+        // A pairing that ended does not forget them either.
+        store.resetVisualMomentSync()
+        XCTAssertEqual(Set(store.privateCoverDays().map(\.dateKey)), [day(0), day(1), day(2)])
+
+        let mac = macVibes([(day(0), dayArtwork), (day(1), String(repeating: "d5", count: 16)), (day(2), String(repeating: "e6", count: 16))])
+        XCTAssertEqual(vibes(mac, in: store, locked: true).days.compactMap(\.artworkId), [])
+        XCTAssertEqual(vibes(mac, in: store, locked: false).days.compactMap(\.artworkId).count, 3)
+
+        // What is not private, or not a cover, is not written down: a picture taken to be
+        // the cover, and a whiteboard that is nobody's cover.
+        let (other, cleanupOther) = makeStore()
+        defer { cleanupOther() }
+        let view = moment(.dayCover, minutesAgo: 5, cover: true)
+        let notes = moment(.whiteboard, minutesAgo: 6, ocr: "Notes")
+        XCTAssertFalse(view.isPrivateCoverOnMac)
+        XCTAssertFalse(notes.isPrivateCoverOnMac)
+        XCTAssertTrue(slide.isPrivateCoverOnMac)
+        _ = other.mediaUploadRequest(for: view, jpegData: bytes(8))
+        _ = other.mediaUploadRequest(for: notes, jpegData: bytes(8))
+        XCTAssertEqual(other.privateCoverDays(), [])
+        // The request is the one the client sends, unchanged.
+        XCTAssertEqual(
+            other.mediaUploadRequest(for: slide, jpegData: bytes(8)), YapMediaUploadRequest(moment: slide, jpegData: bytes(8))
+        )
+        XCTAssertEqual(other.privateCoverDays(), [YapPrivateCoverDay(moment: slide)])
+    }
+
+    func testAnAnswerForADeletedPrivateCoverStillNamesWhatToHide() throws {
+        let (store, cleanup) = makeStore()
+        defer { cleanup() }
+        let today = YapVibesDates.dayKey(for: now, calendar: utc)
+        let board = moment(.whiteboard, minutesAgo: 20, ocr: "Layoff plan", cover: true)
+        store.addVisualMoment(board, jpegData: bytes(8))
+        _ = store.mediaUploadRequest(for: board, jpegData: bytes(8))
+        store.deleteVisualMoment(id: board.id)
+
+        // The answer arrives after all, for a photo that is gone: nothing to mark as sent,
+        // and the artwork it names is kept.
+        var planner = YapVisualUploadPlanner()
+        let saved = YapMediaUploadResult(
+            .saved, receipt: YapMediaReceipt(attachedTo: "meeting", artworkId: dayArtwork, artworkEtag: "e-9", dayCoverUpdated: true)
+        )
+        XCTAssertEqual(planner.settle(saved, for: board, startedUnder: planner.pairingGeneration, in: store, now: now), .carryOn)
+        XCTAssertEqual(store.loadVisualMoments(), [])
+        XCTAssertEqual(store.privateCoverArtworkIDs(), [dayArtwork])
+        XCTAssertEqual(store.privateCoverDays().map(\.dateKey), [today])
+
+        // A plain cover the Mac filed with an Ambient moment is private too, once it says so.
+        let view = moment(.dayCover, minutesAgo: 60 * 24, cover: true)
+        let viewArt = String(repeating: "f7", count: 16)
+        store.addVisualMoment(view, jpegData: bytes(8))
+        _ = store.mediaUploadRequest(for: view, jpegData: bytes(8))
+        XCTAssertEqual(store.privateCoverDays().map(\.dateKey), [today])
+        store.markVisualMomentSynced(
+            view, receipt: YapMediaReceipt(attachedTo: "ambient", artworkId: viewArt, dayCoverUpdated: true), at: now
+        )
+        XCTAssertEqual(store.privateCoverArtworkIDs(), [dayArtwork, viewArt])
+        XCTAssertEqual(store.privateCoverDays().count, 2)
+    }
+
+    func testAPrivateCoversDayIsTheMacsDayAsWellAsThisIPhones() {
+        // 23:30 on the 14th in Los Angeles is 07:30 on the 15th for a Mac counting in UTC.
+        var pacific = Calendar(identifier: .gregorian)
+        pacific.timeZone = TimeZone(identifier: "America/Los_Angeles")!
+        let late = YapVisualMoment(
+            capturedAt: now.addingTimeInterval(-1_800), kind: .whiteboard, useAsDayCover: true, calendar: pacific
+        )
+        let day = YapPrivateCoverDay(moment: late)
+        XCTAssertEqual(day.dateKey, "2027-01-14")
+        XCTAssertEqual(day.dayKeys(calendar: utc), ["2027-01-14", "2027-01-15"])
+        XCTAssertEqual(day.dayKeys(calendar: pacific), ["2027-01-14"])
+
+        // A second private cover that day widens the entry; there is still one.
+        let early = YapVisualMoment(
+            capturedAt: now.addingTimeInterval(-20 * 3_600), kind: .slide, useAsDayCover: true, calendar: pacific
+        )
+        XCTAssertEqual(early.dateKey, "2027-01-14")
+        let both = day.merged(with: YapPrivateCoverDay(moment: early))
+        XCTAssertEqual(both.earliest, early.capturedAt)
+        XCTAssertEqual(both.latest, late.capturedAt)
+        XCTAssertEqual(both.dayKeys(calendar: utc), ["2027-01-14", "2027-01-15"])
+
+        // It is written with its milliseconds and read back the same.
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        XCTAssertEqual(try decoder.decode([YapPrivateCoverDay].self, from: encoder.encode([both, day])), [both, day])
+    }
+
+    // MARK: - A Lost Pairing Is Not an Unpairing
+
+    func testALostPairingKeepsWhatPrivacyLockHidesWhileTheMacsVibesAreStillHere() throws {
+        let (store, cleanup) = makeStore()
+        defer { cleanup() }
+        func day(_ daysAgo: Double) -> String {
+            YapVibesDates.dayKey(for: now.addingTimeInterval(-daysAgo * 86_400), calendar: utc)
+        }
+        let slideArt = String(repeating: "d5", count: 16)
+        let lostArt = String(repeating: "e6", count: 16)
+        let painted = String(repeating: "ab", count: 16)
+
+        // Today: a whiteboard the Mac made the cover of, which is not the cover any more.
+        let board = moment(.whiteboard, minutesAgo: 20, ocr: "Layoff plan", cover: true)
+        store.addVisualMoment(board, jpegData: bytes(8))
+        _ = store.mediaUploadRequest(for: board, jpegData: bytes(8))
+        store.markVisualMomentSynced(
+            board, receipt: YapMediaReceipt(attachedTo: "meeting", artworkId: dayArtwork, dayCoverUpdated: true), at: now
+        )
+        let plain = try XCTUnwrap(store.updateVisualMoment(id: board.id) { $0.useAsDayCover = false })
+        store.markVisualMomentSynced(plain, receipt: YapMediaReceipt(attachedTo: "meeting"), at: now)
+        // Yesterday: a slide the Mac made the cover of, deleted here since.
+        let slide = moment(.slide, minutesAgo: 60 * 24 + 5, ocr: "Budget", cover: true)
+        store.addVisualMoment(slide, jpegData: bytes(8))
+        _ = store.mediaUploadRequest(for: slide, jpegData: bytes(8))
+        store.markVisualMomentSynced(slide, receipt: YapMediaReceipt(artworkId: slideArt, dayCoverUpdated: true), at: now)
+        store.deleteVisualMoment(id: slide.id)
+        // The day before: an Ambient photo sent as the cover and deleted before any answer.
+        let ambient = moment(.ambientPhoto, minutesAgo: 60 * 48 + 5, cover: true)
+        store.addVisualMoment(ambient, jpegData: bytes(8))
+        _ = store.mediaUploadRequest(for: ambient, jpegData: bytes(8))
+        store.deleteVisualMoment(id: ambient.id)
+
+        // The Vibes the Mac sent, kept for when it is out of reach.
+        let mac = macVibes([(day(0), dayArtwork), (day(1), slideArt), (day(2), lostArt), (day(3), painted)])
+        store.saveVibesSnapshot(mac)
+        var state = store.loadSyncState()
+        state.isPaired = true
+        store.saveSyncState(state)
+        XCTAssertEqual(vibes(mac, in: store, locked: true).days.compactMap(\.artworkId), [painted])
+
+        // The Mac refuses the token. `markNeedsPairing` says so, and the photos are pending
+        // again for whichever Mac is paired next. Nothing else happened.
+        state.isPaired = false
+        state.lastErrorMessage = "Your Mac no longer recognises this iPhone. Pair again."
+        store.saveSyncState(state)
+        store.resetVisualMomentSync()
+
+        XCTAssertEqual(store.pendingVisualMoments().map(\.id), [board.id])
+        XCTAssertNil(store.loadVisualMoments().first?.macReceipt)
+        // The Mac's Vibes are still here, and so is everything the lock hides in them.
+        let cached = try XCTUnwrap(store.loadVibesSnapshot())
+        XCTAssertEqual(cached, mac)
+        XCTAssertEqual(store.privateCoverArtworkIDs(), [dayArtwork, slideArt])
+        XCTAssertEqual(Set(store.privateCoverDays().map(\.dateKey)), [day(0), day(1), day(2)])
+        let locked = vibes(cached, in: store, locked: true)
+        XCTAssertEqual(locked.days.count, 4)
+        XCTAssertEqual(locked.days.compactMap(\.artworkId), [painted])
+        XCTAssertFalse(locked.artworkToPrefetch().contains { [dayArtwork, slideArt, lostArt].contains($0.id) })
+        // As often as the pairing is lost.
+        store.resetVisualMomentSync()
+        XCTAssertEqual(vibes(cached, in: store, locked: true).days.compactMap(\.artworkId), [painted])
+
+        // Unpaired by the user: the Vibes go, and only then what was known about them.
+        store.forgetMacVibes()
+        XCTAssertNil(store.loadVibesSnapshot())
+        XCTAssertEqual(store.privateCoverArtworkIDs(), [])
+        XCTAssertEqual(store.privateCoverDays(), [])
+        XCTAssertEqual(store.pendingVisualMoments().map(\.id), [board.id])
+    }
+
+    func testOnlyUnpairingForgetsTheMacsVibesInTheApp() throws {
+        // ios/YapCore/Tests/YapCoreTests/<this file> → ios/Yap/Services
+        let services = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("Yap/Services")
+        func code(_ name: String) throws -> String {
+            try String(contentsOf: services.appendingPathComponent(name), encoding: .utf8)
+                .components(separatedBy: .newlines)
+                .filter { !$0.trimmingCharacters(in: .whitespaces).hasPrefix("//") }
+                .joined(separator: "\n")
+        }
+        /// The body of the function declared with `signature`, up to the next declaration.
+        func body(of signature: String, in source: String) throws -> String {
+            let start = try XCTUnwrap(source.range(of: signature))
+            let rest = source[start.upperBound...]
+            let end = rest.range(of: "\n    }\n")?.lowerBound ?? rest.endIndex
+            return String(rest[..<end])
+        }
+
+        let manager = try code("YapSyncManager.swift")
+        // One place forgets, and it is the one that throws the Mac's Vibes and covers away.
+        XCTAssertEqual(manager.components(separatedBy: "store.forgetMacVibes()").count - 1, 1)
+        XCTAssertFalse(manager.contains("clearVibesSnapshot"))
+        let forget = try body(of: "private func forgetMacVibes()", in: manager)
+        XCTAssertTrue(forget.contains("store.forgetMacVibes()"))
+        XCTAssertTrue(forget.contains("artwork.removeAll()"))
+        XCTAssertTrue(try body(of: "func unpair()", in: manager).contains("forgetMacVibes()"))
+        // A refused token changes the pairing and nothing else.
+        let lost = try body(of: "private func markNeedsPairing(_ message: String)", in: manager)
+        XCTAssertTrue(lost.contains("next.isPaired = false"))
+        for forgetting in ["forgetMacVibes", "resetVisualMomentSync", "removeAll", "macVibes"] {
+            XCTAssertFalse(lost.contains(forgetting), forgetting)
+        }
+
+        // The photos follow the pairing without forgetting what the lock hides, and every
+        // photo is sent through the store, under the pairing its pass started with.
+        let service = try code("YapVisualCaptureService.swift")
+        XCTAssertTrue(service.contains("self.store.resetVisualMomentSync()"))
+        XCTAssertFalse(service.contains("forgetMacVibes"))
+        XCTAssertFalse(service.contains("forgettingPrivateCovers"))
+        let sync = try code("YapVisualMediaSync.swift")
+        XCTAssertTrue(sync.contains("store.mediaUploadRequest(for: moment, jpegData: jpeg)"))
+        XCTAssertFalse(sync.contains("YapMediaUploadRequest(moment:"))
+        XCTAssertTrue(sync.contains("planner.isCurrent(pairing)"))
+        XCTAssertTrue(sync.contains("planner.settle(result, for: moment, startedUnder: pairing, in: store"))
+        XCTAssertFalse(sync.contains("store.markVisualMomentSynced"))
+    }
+
+    // MARK: - A Refused Token Stops the Retries
+
+    func testARefusedTokenAfterABusyMacDoesNotSendThePhotoOverAndOver() {
+        var planner = YapVisualUploadPlanner()
+        let item = moment(.slide)
+        let other = moment(.whiteboard, minutesAgo: 3)
+
+        // 503: tried again in four seconds.
+        XCTAssertEqual(planner.record(.transientFailure(reason: "http_503"), for: item, now: now), .stop)
+        XCTAssertEqual(planner.retryDelay(for: [item], privacyLockEnabled: false, now: now), 4)
+        var clock = now.addingTimeInterval(4)
+        XCTAssertEqual(planner.batch(from: [item], privacyLockEnabled: false, now: clock), [item])
+
+        // 401 on that retry. Its timer has run out, and stays run out.
+        XCTAssertEqual(planner.record(.unauthorized, for: item, now: clock), .stop)
+        XCTAssertTrue(planner.isSuspendedForAuth)
+        for wait in [0, 0.5, 1, 4, 64, 3_600, 86_400] as [TimeInterval] {
+            let later = clock.addingTimeInterval(wait)
+            XCTAssertNil(planner.retryDelay(for: [item, other], privacyLockEnabled: false, now: later), "\(wait)")
+            XCTAssertEqual(planner.batch(from: [item, other], privacyLockEnabled: false, now: later), [], "\(wait)")
+        }
+
+        // The loop `YapVisualMediaSync` runs, replayed from the start for a minute of a Mac
+        // that answers 503 and then 401: a pass whenever the planner names a delay.
+        var replay = YapVisualUploadPlanner()
+        var answers: [YapMediaUploadOutcome] = [.transientFailure(reason: "http_503")]
+        var passes = 0
+        var delays: [TimeInterval] = []
+        clock = now
+        let end = now.addingTimeInterval(60)
+        var due: Date? = now
+        while let next = due, next <= end, passes < 1_000 {
+            clock = next
+            for photo in replay.batch(from: [item], privacyLockEnabled: false, now: clock) {
+                passes += 1
+                let answer = answers.isEmpty ? .unauthorized : answers.removeFirst()
+                if replay.record(answer, for: photo, now: clock) == .stop { break }
+            }
+            let delay = replay.retryDelay(for: [item], privacyLockEnabled: false, now: clock)
+            if let delay { delays.append(delay) }
+            due = delay.map { clock.addingTimeInterval($0) }
+        }
+        // Sent twice: once into the 503, once into the 401. Never every half second.
+        XCTAssertEqual(passes, 2)
+        XCTAssertEqual(delays, [4])
+        XCTAssertNil(due)
+
+        // Paired again: the photo is due at once, and the count of its failures is kept.
+        planner.resetAuthSuspension()
+        XCTAssertFalse(planner.isSuspendedForAuth)
+        XCTAssertEqual(planner.batch(from: [item, other], privacyLockEnabled: false, now: clock), [item, other])
+        XCTAssertEqual(planner.record(.transientFailure(reason: "http_503"), for: item, now: clock), .stop)
+        XCTAssertEqual(planner.retryDelay(for: [item], privacyLockEnabled: false, now: clock), 8)
+
+        // A sync that went through says the same, and so does a new pairing.
+        var synced = YapVisualUploadPlanner()
+        synced.record(.unauthorized, for: item, now: now)
+        XCTAssertEqual(synced.batch(from: [item], privacyLockEnabled: false, now: now), [])
+        synced.macWasReached()
+        XCTAssertEqual(synced.batch(from: [item], privacyLockEnabled: false, now: now), [item])
+        var repaired = YapVisualUploadPlanner()
+        repaired.record(.unauthorized, for: item, now: now)
+        repaired.reset()
+        XCTAssertFalse(repaired.isSuspendedForAuth)
+        XCTAssertEqual(repaired.batch(from: [item], privacyLockEnabled: false, now: now), [item])
+    }
+
+    // MARK: - A `200` Has to Say All of It
+
+    func testA200ThatDoesNotSayItAllIsTriedAgainNeverSavedNeverGivenUpOn() async throws {
+        // The four answers that were read as "saved" or as "never send this again".
+        XCTAssertEqual(outcome("{}"), .transientFailure(reason: "badResponse"))
+        XCTAssertEqual(outcome(#"{"saved":false}"#), .transientFailure(reason: "notSaved"))
+        XCTAssertEqual(outcome(#"{"id":123,"saved":true}"#), .transientFailure(reason: "idMissing"))
+        XCTAssertEqual(outcome(#"{"saved":true}"#), .transientFailure(reason: "idMissing"))
+
+        let other = "99999999-0000-4000-8000-000000000000"
+        let malformed = [
+            "{}",
+            #"{"saved":false}"#,
+            #"{"id":123,"saved":true}"#,
+            #"{"saved":true}"#,
+            // `saved` that is not `true` or `false`.
+            #"{"id":"\#(sentID)","saved":"true"}"#,
+            #"{"id":"\#(sentID)","saved":1}"#,
+            #"{"id":"\#(sentID)","saved":null}"#,
+            #"{"id":"\#(sentID)"}"#,
+            // `id` that is not the string the photo was sent under.
+            #"{"id":"","saved":true}"#,
+            #"{"id":null,"saved":true}"#,
+            #"{"id":["\#(sentID)"],"saved":true}"#,
+            #"{"id":true,"saved":true}"#,
+            #"{"id":"\#(other)","saved":true}"#,
+            #"{"id":"\#(sentID)-","saved":true}"#,
+            // Saved nothing, and not because of the vault.
+            #"{"id":"\#(sentID)","saved":false}"#,
+            #"{"id":"\#(sentID)","saved":false,"reason":"tooLarge"}"#,
+            // Not an object, not JSON, nothing.
+            "[]", "true", #""saved""#, "<html>", "",
+        ]
+        for body in malformed {
+            let result = YapVisualMediaClient.result(for: json(body), sentID: sentID)
+            guard case .transientFailure = result.outcome else {
+                XCTFail("\(body) → \(result.outcome)")
+                continue
+            }
+            XCTAssertFalse(result.outcome.didSave, body)
+            XCTAssertTrue(result.outcome.shouldRetry, body)
+            XCTAssertNil(result.receipt, body)
+            // The same on any other 2xx.
+            XCTAssertEqual(YapVisualMediaClient.outcome(for: json(body, status: 201), sentID: sentID), result.outcome, body)
+        }
+        // What the Mac does answer is still read as before.
+        XCTAssertEqual(outcome(#"{"id":"\#(sentID)","saved":true,"dayCoverUpdated":false}"#), .saved)
+        XCTAssertEqual(outcome(#"{"id":"\#(sentID)","saved":false,"reason":"vaultLocked","dayCoverUpdated":false}"#), .vaultLocked)
+        XCTAssertEqual(outcome(#"{"saved":false,"reason":"vaultLocked"}"#), .vaultLocked)
+        // And a status still gives a photo up.
+        XCTAssertEqual(outcome(#"{"error":"Too large"}"#, status: 413), .rejected(reason: "http_413"))
+
+        // Through the client, the store and the planner: the photo is not marked as sent,
+        // is not refused, and is sent again when its wait is over.
+        let (store, cleanup) = makeStore()
+        defer { cleanup() }
+        let item = moment(.slide, ocr: "Roadmap")
+        store.addVisualMoment(item, jpegData: bytes(8))
+        let endpoint = YapSyncEndpoint(host: "studio.local", port: 48_391)
+        var planner = YapVisualUploadPlanner()
+        var clock = now
+        for (index, body) in ["{}", #"{"saved":false}"#, #"{"id":123,"saved":true}"#, #"{"saved":true}"#].enumerated() {
+            let transport = ScriptedTransport { _ in YapHTTPResponse(status: 200, body: Data(body.utf8)) }
+            let pending = try XCTUnwrap(planner.batch(from: store.pendingVisualMoments(), privacyLockEnabled: false, now: clock).first, body)
+            let result = await YapVisualMediaClient(transport: transport)
+                .upload(store.mediaUploadRequest(for: pending, jpegData: bytes(8)), candidates: [endpoint], token: "tok")
+            XCTAssertEqual(
+                planner.settle(result, for: pending, startedUnder: planner.pairingGeneration, in: store, now: clock), .stop, body
+            )
+            XCTAssertEqual(store.pendingVisualMoments().map(\.id), [item.id], body)
+            XCTAssertNil(store.loadVisualMoments().first?.macReceipt, body)
+            let wait = try XCTUnwrap(planner.retryDelay(for: store.pendingVisualMoments(), privacyLockEnabled: false, now: clock), body)
+            XCTAssertEqual(wait, YapVisualUploadPlanner.retryDelay(afterFailure: index + 1), body)
+            clock = clock.addingTimeInterval(wait)
+        }
+        // The Mac's real answer, when it comes, is taken.
+        let pending = try XCTUnwrap(planner.batch(from: store.pendingVisualMoments(), privacyLockEnabled: false, now: clock).first)
+        let answer = Data(#"{"id":"\#(pending.uploadId.uuidString)","saved":true,"attachedTo":"meeting","dayCoverUpdated":false}"#.utf8)
+        let real = ScriptedTransport { _ in YapHTTPResponse(status: 200, body: answer) }
+        let result = await YapVisualMediaClient(transport: real)
+            .upload(store.mediaUploadRequest(for: pending, jpegData: bytes(8)), candidates: [endpoint], token: "tok")
+        XCTAssertEqual(planner.settle(result, for: pending, startedUnder: planner.pairingGeneration, in: store, now: clock), .carryOn)
+        XCTAssertEqual(store.pendingVisualMoments(), [])
+        XCTAssertEqual(store.loadVisualMoments().first?.macReceipt?.attachedTo, "meeting")
+    }
+
+    // MARK: - The Cover Chosen Last Is the Mac's Cover
+
+    /// The Mac's side of a day's cover (`PhoneSyncMedia.swift`): every upload under a new id
+    /// is kept, and one that wants to be the cover becomes it, over whatever was. It goes
+    /// by the kind and by the switch alike.
+    private final class CoverKeepingMac: YapSyncTransport, @unchecked Sendable {
+        private let lock = NSLock()
+        private var kept: [(id: String, kind: String, wantsDayCover: Bool)] = []
+        private var currentCover: String?
+
+        var uploads: [(id: String, kind: String, wantsDayCover: Bool)] {
+            lock.lock()
+            defer { lock.unlock() }
+            return kept
+        }
+
+        /// The id the photo that is the cover now was sent under.
+        var cover: String? {
+            lock.lock()
+            defer { lock.unlock() }
+            return currentCover
+        }
+
+        private func keep(_ body: MacMediaRequest) -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            let wantsDayCover = body.kind == "dayCover" || body.useAsDayCover
+            kept.append((body.id, body.kind, wantsDayCover))
+            if wantsDayCover { currentCover = body.id }
+            return wantsDayCover
+        }
+
+        func send(_ request: YapHTTPRequest, to endpoint: YapSyncEndpoint, timeout: TimeInterval) async throws -> YapHTTPResponse {
+            let body = try JSONDecoder().decode(MacMediaRequest.self, from: request.body)
+            let becameCover = keep(body)
+            let artwork = becameCover ? #","artworkId":"\#(String(repeating: "c4", count: 16))","artworkEtag":"e-1""# : ""
+            return YapHTTPResponse(status: 200, body: Data(
+                #"{"id":"\#(body.id)","saved":true,"attachedTo":"dayCover","dayCoverUpdated":\#(becameCover)\#(artwork)}"#.utf8
+            ))
+        }
+    }
+
+    /// Sends everything that is pending, as `YapVisualMediaSync` does, pass after pass.
+    private func sendEverything(in store: YapSharedStore, to mac: YapSyncTransport) async {
+        let endpoint = YapSyncEndpoint(host: "studio.local", port: 48_391)
+        let client = YapVisualMediaClient(transport: mac)
+        var planner = YapVisualUploadPlanner()
+        for _ in 0..<8 {
+            let batch = planner.batch(from: store.pendingVisualMoments(), privacyLockEnabled: false, now: now)
+            guard !batch.isEmpty else { return }
+            for moment in batch {
+                let result = await client.upload(
+                    store.mediaUploadRequest(for: moment, jpegData: bytes(8)), candidates: [endpoint], token: "tok"
+                )
+                let step = planner.settle(result, for: moment, startedUnder: planner.pairingGeneration, in: store, now: now)
+                if step != .carryOn { break }
+            }
+        }
+    }
+
+    func testAPhotoThatStoppedBeingTheCoverDoesNotTakeTheCoverBackOnTheMac() async throws {
+        let (store, cleanup) = makeStore()
+        defer { cleanup() }
+        let mac = CoverKeepingMac()
+        func stored(_ id: UUID) throws -> YapVisualMoment {
+            try XCTUnwrap(store.loadVisualMoments().first { $0.id == id })
+        }
+
+        // A is taken as the day's cover and goes to the Mac. B is an older photo of that day.
+        let b = moment(.ambientPhoto, minutesAgo: 60)
+        let a = moment(.dayCover, minutesAgo: 5, cover: true)
+        store.addVisualMoment(b, jpegData: bytes(8))
+        store.addVisualMoment(a, jpegData: bytes(8))
+        await sendEverything(in: store, to: mac)
+        XCTAssertEqual(store.pendingVisualMoments(), [])
+        XCTAssertEqual(mac.cover, a.uploadId.uuidString)
+
+        // B is chosen as the cover instead.
+        store.updateVisualMoment(id: b.id) { $0.useAsDayCover = true }
+        let demoted = try stored(a.id)
+        let chosen = try stored(b.id)
+        // A is a photo like any other now: not the cover by its switch, and not by its kind.
+        XCTAssertEqual(demoted.kind, .ambientPhoto)
+        XCTAssertFalse(demoted.useAsDayCover)
+        XCTAssertFalse(demoted.becomesCoverOnMac)
+        XCTAssertNotEqual(demoted.uploadId, a.uploadId)
+        XCTAssertNil(demoted.syncedToMacAt)
+        XCTAssertEqual(chosen.kind, .ambientPhoto)
+        XCTAssertTrue(chosen.useAsDayCover)
+        let request = YapMediaUploadRequest(moment: demoted, jpegData: bytes(8))
+        XCTAssertEqual(request.kind, "ambientPhoto")
+        XCTAssertFalse(request.useAsDayCover)
+        // B was taken first, and still goes last: the cover goes after what is not one.
+        XCTAssertLessThan(chosen.capturedAt, demoted.capturedAt)
+        XCTAssertEqual(store.pendingVisualMoments().map(\.id), [a.id, b.id])
+        XCTAssertEqual(
+            YapVisualUploadPlanner().batch(from: [chosen, demoted], privacyLockEnabled: false, now: now).map(\.id), [a.id, b.id]
+        )
+
+        await sendEverything(in: store, to: mac)
+        XCTAssertEqual(store.pendingVisualMoments(), [])
+        // The Mac was sent A again and did not make it the cover. B is the cover.
+        XCTAssertEqual(mac.uploads.map(\.id), [b.uploadId, a.uploadId, demoted.uploadId, chosen.uploadId].map(\.uuidString))
+        XCTAssertEqual(mac.uploads.map(\.wantsDayCover), [false, true, false, true])
+        XCTAssertEqual(mac.cover, chosen.uploadId.uuidString)
+        XCTAssertEqual(try stored(b.id).macReceipt?.dayCoverUpdated, true)
+        // On this iPhone too.
+        let vibes = YapLocalVibesBuilder.applyingDayCovers(
+            to: YapVibesSnapshot(generatedAt: YapVibesDates.iso(now), timeZone: "UTC"),
+            moments: store.loadVisualMoments(), privacyLockEnabled: false, now: now, calendar: utc
+        )
+        XCTAssertEqual(vibes.days.first?.localCoverFilename, b.imageFilename)
+    }
+
+    func testACoverSwitchedOffIsNotSentAsACoverByItsKind() async throws {
+        let (store, cleanup) = makeStore()
+        defer { cleanup() }
+        let mac = CoverKeepingMac()
+        // A newer photo is the cover on the Mac, then the user takes a `.dayCover` and
+        // switches it off again.
+        let view = moment(.dayCover, minutesAgo: 5, cover: true)
+        store.addVisualMoment(view, jpegData: bytes(8))
+        await sendEverything(in: store, to: mac)
+        let off = try XCTUnwrap(store.updateVisualMoment(id: view.id) { $0.useAsDayCover = false })
+        // What comes back is what was stored.
+        XCTAssertEqual(off, store.loadVisualMoments().first)
+        XCTAssertEqual(off.kind, .ambientPhoto)
+        XCTAssertFalse(off.becomesCoverOnMac)
+
+        await sendEverything(in: store, to: mac)
+        XCTAssertEqual(mac.uploads.map(\.wantsDayCover), [true, false])
+        XCTAssertEqual(mac.uploads.last?.kind, "ambientPhoto")
+        // Switched on again it is the cover, as the photo it now is.
+        let on = try XCTUnwrap(store.updateVisualMoment(id: view.id) { $0.useAsDayCover = true })
+        XCTAssertEqual(on.kind, .ambientPhoto)
+        XCTAssertTrue(on.becomesCoverOnMac)
+
+        // A record from before, a `.dayCover` with its switch off, is settled when the
+        // day's covers are next gone through, and sent again as what it is.
+        var old = moment(.dayCover, minutesAgo: 60 * 26)
+        old.syncedToMacAt = now
+        XCTAssertFalse(old.useAsDayCover)
+        store.saveVisualMomentRecords(store.loadVisualMomentRecords() + [old])
+        store.addVisualMoment(moment(.slide, minutesAgo: 1), jpegData: bytes(8))
+        let settled = try XCTUnwrap(store.loadVisualMoments().first { $0.id == old.id })
+        XCTAssertEqual(settled.kind, .ambientPhoto)
+        XCTAssertNil(settled.syncedToMacAt)
+        XCTAssertNotEqual(settled.uploadId, old.uploadId)
+    }
+
+    // MARK: - An Answer From a Mac That Is No Longer Paired
+
+    func testAnAnswerFromAMacThatIsNoLongerPairedIsNotTakenIn() throws {
+        let (store, cleanup) = makeStore()
+        defer { cleanup() }
+        let item = moment(.whiteboard, ocr: "Launch plan", cover: true)
+        store.addVisualMoment(item, jpegData: bytes(8))
+        var planner = YapVisualUploadPlanner()
+        planner.record(.transientFailure(reason: "http_503"), for: item, now: now)
+
+        // The photo is on its way when the Mac is unpaired.
+        let pairing = planner.pairingGeneration
+        XCTAssertTrue(planner.isCurrent(pairing))
+        planner.reset()
+        store.resetVisualMomentSync()
+        XCTAssertFalse(planner.isCurrent(pairing))
+        XCTAssertNotEqual(planner.pairingGeneration, pairing)
+
+        // Its answer arrives late: saved, with a receipt.
+        let late = YapMediaUploadResult(
+            .saved, receipt: YapMediaReceipt(attachedTo: "meeting", artworkId: dayArtwork, dayCoverUpdated: true)
+        )
+        let untouched = planner
+        XCTAssertNil(planner.settle(late, for: item, startedUnder: pairing, in: store, now: now))
+        // Nothing of it is kept: the photo still has to go to the Mac that is paired next.
+        XCTAssertEqual(store.pendingVisualMoments().map(\.id), [item.id])
+        XCTAssertNil(store.loadVisualMoments().first?.macReceipt)
+        XCTAssertNil(store.loadVisualMoments().first?.syncedToMacAt)
+        XCTAssertEqual(planner, untouched)
+        // Nor does a failure from that Mac count against the next one.
+        for outcome in [YapMediaUploadOutcome.unauthorized, .vaultLocked, .unsupported, .rejected(reason: "http_413"), .unreachable] {
+            XCTAssertNil(planner.settle(YapMediaUploadResult(outcome), for: item, startedUnder: pairing, in: store, now: now))
+        }
+        XCTAssertEqual(planner, untouched)
+        XCTAssertFalse(planner.isSuspendedForAuth)
+        XCTAssertNil(planner.pausedUntil)
+        XCTAssertEqual(planner.batch(from: store.pendingVisualMoments(), privacyLockEnabled: false, now: now).map(\.id), [item.id])
+
+        // Under the pairing there is now, the same answer is taken.
+        let current = try XCTUnwrap(store.pendingVisualMoments().first)
+        XCTAssertEqual(planner.settle(late, for: current, startedUnder: planner.pairingGeneration, in: store, now: now), .carryOn)
+        XCTAssertEqual(store.pendingVisualMoments(), [])
+        XCTAssertEqual(store.loadVisualMoments().first?.macReceipt?.coverArtworkId, dayArtwork)
+        // Only a reset moves on to the next pairing.
+        let before = planner.pairingGeneration
+        planner.record(.unauthorized, for: item, now: now)
+        planner.resetAuthSuspension()
+        planner.macWasReached()
+        XCTAssertEqual(planner.pairingGeneration, before)
+    }
+
+    // MARK: - A Photo's Time, Saved and Read Back
+
+    func testAPhotosTimeComesBackFromTheStoreToTheMillisecond() throws {
+        let (store, cleanup) = makeStore()
+        defer { cleanup() }
+        // 2027-01-15T07:55:00Z and 123.456 milliseconds: the camera does not wait for a second to end.
+        let taken = Date(timeIntervalSince1970: 1_799_999_700.123456)
+        let item = YapVisualMoment(capturedAt: taken, kind: .slide, ocrText: "Roadmap", calendar: utc)
+        // A moment's time is whole milliseconds from the start.
+        XCTAssertEqual(item.capturedAt, YapMediaTimestamp.rounded(taken))
+        XCTAssertEqual(YapMediaTimestamp.milliseconds(from: item.capturedAt), 1_799_999_700_123)
+        XCTAssertEqual(YapMediaTimestamp.string(from: item.capturedAt), "2027-01-15T07:55:00.123Z")
+
+        store.addVisualMoment(item, jpegData: bytes(8))
+        let loaded = try XCTUnwrap(store.loadVisualMoments().first)
+        // The moment read back is the moment that was saved, to the last bit.
+        XCTAssertEqual(loaded, item)
+        XCTAssertEqual(loaded.capturedAt.timeIntervalSinceReferenceDate, item.capturedAt.timeIntervalSinceReferenceDate)
+        XCTAssertEqual(YapMediaTimestamp.string(from: loaded.capturedAt), "2027-01-15T07:55:00.123Z")
+        // So it is the same bytes on the wire before and after, and the same version.
+        XCTAssertEqual(
+            try YapVisualMediaClient.httpRequest(token: "t", upload: YapMediaUploadRequest(moment: loaded, jpegData: bytes(8))).body,
+            try YapVisualMediaClient.httpRequest(token: "t", upload: YapMediaUploadRequest(moment: item, jpegData: bytes(8))).body
+        )
+        let onDisk = try String(
+            contentsOf: store.containerURL.appendingPathComponent("yap.shared.visualMoments.v1.json"), encoding: .utf8
+        )
+        XCTAssertTrue(onDisk.contains(#""capturedAt" : "2027-01-15T07:55:00.123Z""#), onDisk)
+
+        // The copy the camera handed back, never reloaded, marks the stored one as sent.
+        let sentAt = Date(timeIntervalSince1970: 1_800_000_000.987654)
+        store.markVisualMomentSynced(item, at: sentAt)
+        XCTAssertEqual(store.pendingVisualMoments(), [])
+        let synced = try XCTUnwrap(store.loadVisualMoments().first)
+        XCTAssertEqual(synced.syncedToMacAt, YapMediaTimestamp.rounded(sentAt))
+        XCTAssertEqual(YapMediaTimestamp.milliseconds(from: try XCTUnwrap(synced.syncedToMacAt)), 1_800_000_000_988)
+
+        // The other process reads the same file and gets the same moment.
+        let other = YapSharedStore(
+            customContainerURL: store.containerURL,
+            customDefaults: UserDefaults(suiteName: "com.yap.tests.visual.\(UUID().uuidString)")!,
+            enableDarwinNotifications: false
+        )
+        XCTAssertEqual(other.loadVisualMoments(), [synced])
+        // And saving what was read changes nothing, however often.
+        var again = synced
+        for _ in 0..<5 {
+            other.saveVisualMomentRecords(other.loadVisualMomentRecords())
+            again = try XCTUnwrap(other.loadVisualMoments().first)
+        }
+        XCTAssertEqual(again, synced)
+
+        // Every millisecond is written and read back as itself, either side of 1970.
+        for second in [0, 1, 59, 1_799_999_700, -1, -86_400] as [Int64] {
+            for fraction in [0, 1, 7, 49, 99, 100, 123, 249, 250, 499, 500, 501, 750, 998, 999] as [Int64] {
+                let milliseconds = second * 1000 + fraction
+                let date = YapMediaTimestamp.date(milliseconds: milliseconds)
+                let text = YapMediaTimestamp.string(from: date)
+                XCTAssertTrue(text.hasSuffix(String(format: ".%03dZ", Int(fraction))), text)
+                XCTAssertEqual(YapMediaTimestamp.date(from: text), date, text)
+                XCTAssertEqual(YapMediaTimestamp.milliseconds(from: date), milliseconds, text)
+                XCTAssertEqual(YapMediaTimestamp.rounded(date), date, text)
+                // The Mac reads the same instant out of it.
+                XCTAssertEqual(
+                    MacMediaRequest.parseISO8601(text).map(YapMediaTimestamp.milliseconds(from:)), milliseconds, text
+                )
+            }
+        }
+        // Less than half a millisecond either way is the same millisecond.
+        XCTAssertEqual(YapMediaTimestamp.string(from: Date(timeIntervalSince1970: 1_799_999_700.9996)), "2027-01-15T07:55:01.000Z")
+        XCTAssertEqual(YapMediaTimestamp.string(from: Date(timeIntervalSince1970: 1_799_999_700.9994)), "2027-01-15T07:55:00.999Z")
+        XCTAssertEqual(YapMediaTimestamp.string(from: Date(timeIntervalSince1970: -0.001)), "1969-12-31T23:59:59.999Z")
+
+        // A record from before, written in whole seconds by the store's own encoder, and one
+        // written as a number, are still read.
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let id = UUID()
+        let old = #"{"id":"\#(id.uuidString)","capturedAt":"2027-01-15T07:55:00Z","kind":"slide","syncedToMacAt":"2027-01-15T08:00:00Z"}"#
+        let before = try decoder.decode(YapVisualMoment.self, from: Data(old.utf8))
+        XCTAssertEqual(before.capturedAt, Date(timeIntervalSince1970: 1_799_999_700))
+        XCTAssertEqual(before.syncedToMacAt, now)
+        let numbered = #"{"id":"\#(id.uuidString)","capturedAt":821692500.25,"kind":"slide"}"#
+        XCTAssertEqual(
+            try JSONDecoder().decode(YapVisualMoment.self, from: Data(numbered.utf8)).capturedAt,
+            Date(timeIntervalSinceReferenceDate: 821_692_500.25)
+        )
+        // Whatever the encoder does with a date, a moment writes its own times.
+        for strategy in [JSONEncoder.DateEncodingStrategy.iso8601, .deferredToDate, .secondsSince1970] {
+            let encoder = JSONEncoder()
+            encoder.dateEncodingStrategy = strategy
+            let data = try encoder.encode(synced)
+            XCTAssertEqual(try decoder.decode(YapVisualMoment.self, from: data), synced)
+            XCTAssertEqual(try JSONDecoder().decode(YapVisualMoment.self, from: data), synced)
+        }
     }
 
     // MARK: - The Camera: Starting, and Not Starting

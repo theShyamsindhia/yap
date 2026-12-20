@@ -330,7 +330,7 @@ final class YapLiveActivityControlsTests: XCTestCase {
         XCTAssertTrue(YapLiveSessionMode.meeting.capturesTurns)
         XCTAssertEqual(
             YapLiveActivityAction.buttons(for: .meeting, showingCatchUp: presentation.showsCatchUp),
-            [.catchUp, .markMoment, .stopSession]
+            [.pauseSession, .catchUp, .markMoment, .stopSession]
         )
         let line = YapLiveActivityLine(YapLiveSessionSnapshot(mode: .meeting, startedAt: now))
         XCTAssertEqual(line.displayText(mode: .meeting), "Recording this meeting")
@@ -374,14 +374,21 @@ final class YapLiveActivityControlsTests: XCTestCase {
             YapLiveActivityAction.buttons(for: .ambient).map(\.buttonTitle),
             ["Catch-Up", "Meeting", "Mark", "Stop"]
         )
-        XCTAssertEqual(YapLiveActivityAction.buttons(for: .meeting), [.catchUp, .markMoment, .stopSession])
+        // A meeting has Pause where Ambient has Meeting (Build 7).
+        XCTAssertEqual(
+            YapLiveActivityAction.buttons(for: .meeting),
+            [.pauseSession, .catchUp, .markMoment, .stopSession]
+        )
         XCTAssertEqual(
             YapLiveActivityAction.buttons(for: .meeting, showingCatchUp: true).map(\.buttonTitle),
-            ["Live", "Mark", "Stop"]
+            ["Pause", "Live", "Mark", "Stop"]
         )
         // The voice bridge has nothing to switch to: its Catch-Up stays a link into Yap.
         XCTAssertEqual(YapLiveActivityAction.buttons(for: .voiceBridge, showingCatchUp: true), [.stopSession])
-        XCTAssertEqual(YapLiveActivityAction.buttons(for: .dictating), [.finishDictation, .cancelDictation])
+        XCTAssertEqual(
+            YapLiveActivityAction.buttons(for: .dictating),
+            [.pauseDictation, .finishDictation, .cancelDictation]
+        )
         XCTAssertEqual(YapLiveActivityAction.buttons(for: .completed), [])
     }
 

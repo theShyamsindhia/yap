@@ -208,8 +208,11 @@ final class YapBuild6Tests: XCTestCase {
         )
         XCTAssertNil(stopped.finishCountdown)
         XCTAssertNil(YapLiveSessionSnapshot.dictating(startedAt: now, partialText: "").finishCountdown)
-        // The buttons are unchanged: Done is still how a dictation is meant to end.
-        XCTAssertEqual(YapLiveActivityAction.buttons(for: .dictating), [.finishDictation, .cancelDictation])
+        // Done is still how a dictation is meant to end. Build 7 put Pause in front of it.
+        XCTAssertEqual(
+            YapLiveActivityAction.buttons(for: .dictating),
+            [.pauseDictation, .finishDictation, .cancelDictation]
+        )
     }
 
     func testIntentWaitsAreBounded() {
@@ -222,7 +225,7 @@ final class YapBuild6Tests: XCTestCase {
     func testStopReasonsAreTheOnesTheLogNames() {
         XCTAssertEqual(
             YapCaptureStopReason.allCases.map(\.rawValue),
-            ["user", "silence", "giveUp", "route", "maxDuration", "cancel"]
+            ["user", "silence", "giveUp", "route", "maxDuration", "pausedTooLong", "cancel"]
         )
     }
 

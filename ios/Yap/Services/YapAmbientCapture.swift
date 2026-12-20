@@ -30,6 +30,11 @@ final class YapAmbientCaptureBox: @unchecked Sendable {
     private var inputSampleRate: Double = 48_000
     private var isRunning = false
     private var isSuspended = false
+    /// The Pause button of a meeting recording. Kept apart from `isSuspended`, which a
+    /// dictation sets and clears as it comes and goes.
+    private var isHeld = false
+    /// The loudest buffer since the level was last read, for the meeting's waveform.
+    private var peakLevel: Double = 0
     private var continuation: AsyncStream<YapCapturedUtterance>.Continuation?
 
     init(config: YapUtteranceSegmenterConfig = YapUtteranceSegmenterConfig()) {
@@ -68,6 +73,8 @@ final class YapAmbientCaptureBox: @unchecked Sendable {
         segmenter.reset()
         isRunning = true
         isSuspended = false
+        isHeld = false
+        peakLevel = 0
         lock.unlock()
         previous?.finish()
         return stream
@@ -81,6 +88,8 @@ final class YapAmbientCaptureBox: @unchecked Sendable {
         self.continuation = nil
         isRunning = false
         isSuspended = false
+        isHeld = false
+        peakLevel = 0
         lock.unlock()
         if let last {
             continuation?.yield(Self.stamp(last, config: config))
@@ -114,10 +123,37 @@ final class YapAmbientCaptureBox: @unchecked Sendable {
         }
     }
 
+    /// A meeting recording was paused, or carries on. While it is held nothing is taken
+    /// in; what was being said when Pause was pressed is handed over first.
+    func setHeld(_ held: Bool) {
+        lock.lock()
+        let changed = isHeld != held
+        isHeld = held
+        let last = (changed && held && isRunning) ? segmenter.finish() : nil
+        if held {
+            peakLevel = 0
+        }
+        let continuation = self.continuation
+        lock.unlock()
+        if let last {
+            continuation?.yield(Self.stamp(last, config: config))
+        }
+    }
+
+    /// The loudest the microphone has been since this was last asked, on the same 0...1
+    /// scale as a dictation's level. Zero while nothing is being taken in.
+    func takeLevel() -> Double {
+        lock.lock()
+        defer { lock.unlock() }
+        let level = peakLevel
+        peakLevel = 0
+        return level
+    }
+
     /// Runs on the audio thread.
     func process(_ buffer: AVAudioPCMBuffer) {
         lock.lock()
-        let wanted = isRunning && !isSuspended
+        let wanted = isRunning && !isSuspended && !isHeld
         let converter = self.converter
         let targetFormat = self.targetFormat
         let ratio = 16_000.0 / inputSampleRate
@@ -141,9 +177,19 @@ final class YapAmbientCaptureBox: @unchecked Sendable {
         guard let data = output.floatChannelData?[0], output.frameLength > 0 else { return }
         let samples = UnsafeBufferPointer(start: data, count: Int(output.frameLength))
 
+        var sum: Double = 0
+        for value in samples {
+            sum += Double(value) * Double(value)
+        }
+        let level = min(1.0, max(0.05, (sum / Double(samples.count)).squareRoot() * 6.0))
+
         lock.lock()
-        // Capture may have stopped while this buffer was being converted.
-        let finished = (isRunning && !isSuspended) ? segmenter.append(samples) : []
+        // Capture may have stopped, or been paused, while this buffer was being converted.
+        let stillWanted = isRunning && !isSuspended && !isHeld
+        let finished = stillWanted ? segmenter.append(samples) : []
+        if stillWanted {
+            peakLevel = max(peakLevel, level)
+        }
         let continuation = self.continuation
         lock.unlock()
 

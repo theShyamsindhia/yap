@@ -110,6 +110,8 @@ final class YapAppModel: ObservableObject {
     /// Seconds until a quiet Action Button dictation finishes by itself, for its last few
     /// seconds. `nil` the rest of the time.
     @Published private(set) var finishCountdown: Int? = nil
+    /// Pause was pressed on the meeting recording.
+    @Published private(set) var isMeetingPaused: Bool = false
 
     // Marked Moments (Ambient & Meetings)
     @Published private(set) var bookmarks: [YapMomentBookmark] = []
@@ -174,6 +176,17 @@ final class YapAppModel: ObservableObject {
     /// The microphone could not be started for the Dynamic Island dictation in progress.
     private var islandStartFailed = false
     private var islandBackgroundTask: UIBackgroundTaskIdentifier = .invalid
+    /// How long the Dynamic Island dictation has recorded, and how long it was paused.
+    private var islandClock: YapRecordingClock?
+    /// The dictation's waveform strip, built from the microphone's level.
+    private var islandWaveform = YapWaveformMeter()
+    private var meetingClock: YapRecordingClock?
+    private var meetingWaveform = YapWaveformMeter()
+    private var meetingLevelTimer: Timer?
+    private var meetingLevelTicks = 0
+    #if targetEnvironment(simulator)
+    private var simulatedMeetingTicks = 0
+    #endif
     private var ambientStartedAt: Date?
     /// The session that just ended, so its last words still land in it.
     private var ambientEndedAt: Date?
@@ -235,8 +248,9 @@ final class YapAppModel: ObservableObject {
         setupLiveActivity()
         refreshKeyboardSetup()
         refreshSpeechVocabulary()
-        // Nothing is being dictated in a process that has only just started.
+        // Nothing is being dictated or recorded in a process that has only just started.
         publishDictationActivity(false)
+        publishMeetingActivity(false)
         notifier.activate()
         vibes.attach(to: self)
 
@@ -314,6 +328,14 @@ final class YapAppModel: ObservableObject {
         }
     }
 
+    /// Tells the Yap Meeting control whether a meeting is being recorded.
+    private func publishMeetingActivity(_ isRecording: Bool) {
+        guard store.setMeetingActive(isRecording) else { return }
+        if #available(iOS 18.0, *) {
+            ControlCenter.shared.reloadControls(ofKind: YapControlKind.meeting)
+        }
+    }
+
     /// Takes over settings another process saved: Yap Keyboard changes the Catch-Up window.
     private func adoptStoredSettings() {
         let loaded = store.loadSettings()
@@ -354,7 +376,9 @@ final class YapAppModel: ObservableObject {
     // MARK: - Deep Links
     // `yap://dictate`, `yap://quick-dictate`, `yap://island-dictate`, `yap://catchup`,
     // `yap://keyboard`, and from the Live Activity: `yap://mark-moment`, `yap://stop-session`,
-    // `yap://finish-dictation`, `yap://cancel-dictation`, `yap://live-session`.
+    // `yap://finish-dictation`, `yap://cancel-dictation`, `yap://pause-dictation`,
+    // `yap://resume-dictation`, `yap://pause-session`, `yap://resume-session`,
+    // `yap://live-session`.
 
     func handleIncomingURL(_ url: URL) {
         guard url.scheme?.lowercased() == "yap" else { return }
@@ -413,9 +437,19 @@ final class YapAppModel: ObservableObject {
             finishIslandDictation()
         case YapLiveActivityAction.cancelDictation.rawValue:
             cancelIslandDictation()
+        case YapLiveActivityAction.pauseDictation.rawValue:
+            setIslandDictationPaused(true)
+        case YapLiveActivityAction.resumeDictation.rawValue:
+            setIslandDictationPaused(false)
+        case YapLiveActivityAction.pauseSession.rawValue:
+            setMeetingPaused(true)
+        case YapLiveActivityAction.resumeSession.rawValue:
+            setMeetingPaused(false)
         case "live-session":
             // Tapping the Live Activity itself: show the session it belongs to.
-            if islandDictation != nil {
+            if case .completed(_, _, let completion) = islandDictation, completion.kind == .meetingSaved {
+                selectedTab = .ambient
+            } else if islandDictation != nil {
                 selectedTab = .dictate
             } else {
                 selectedTab = (activeMeeting != nil || isAmbientListening) ? .ambient : .dictate
@@ -523,6 +557,11 @@ final class YapAppModel: ObservableObject {
             preferredEngine: settings.speechEngine,
             autoStopAfterSilence: autoStop,
             giveUpIfSilentFor: giveUp,
+            // Nobody is looking at Yap during a Dynamic Island dictation, so it does not
+            // transcribe while the user talks: it records, meters the level for the
+            // waveform, and is transcribed once when it is stopped. In Yap and in Yap
+            // Keyboard the words still appear as they are spoken.
+            livePartials: !isIsland,
             onCaptureStarted: { [weak self] in
                 guard let self else { return }
                 self.islandCaptureStarted = true
@@ -549,6 +588,9 @@ final class YapAppModel: ObservableObject {
                     self.livePartialText = partial
                 }
                 self.audioLevel = level
+                if self.context?.isIsland == true {
+                    self.meterIslandLevel(level)
+                }
                 guard let requestId = self.context?.requestId else { return }
                 // Level-only updates are throttled; new words go out immediately.
                 let now = Date()
@@ -946,7 +988,13 @@ final class YapAppModel: ObservableObject {
         let began = Date()
         islandCaptureStarted = false
         islandStartFailed = false
+        islandClock = YapRecordingClock(startedAt: began)
+        islandWaveform = YapWaveformMeter(
+            interval: YapWaveformMeter.interval(lowPowerMode: ProcessInfo.processInfo.isLowPowerModeEnabled)
+        )
         islandDictation = .listening(startedAt: began)
+        // The Yap Dictate control lights up at once, not when the microphone is up.
+        publishDictationActivity(true)
         refreshLiveActivity()
         await liveActivity.settle()
         // Cancelled, or replaced, while the activity was being requested.
@@ -966,10 +1014,43 @@ final class YapAppModel: ObservableObject {
         return !islandStartFailed
     }
 
-    /// "Done" in the Live Activity.
+    /// "Done" in the Live Activity. A paused dictation is finished like any other: what
+    /// was recorded before and after its pauses is transcribed together.
     func finishIslandDictation() {
         guard case .listening = islandDictation, isDictating, context?.isIsland == true else { return }
         stopDictation()
+    }
+
+    /// "Pause" and "Resume" in the Live Activity. While it is paused nothing is added to
+    /// the recording and its clock stands still; the dictation itself stays open, so
+    /// Resume carries on into the same recording.
+    func setIslandDictationPaused(_ paused: Bool) {
+        guard case .listening = islandDictation, isDictating, context?.isIsland == true else { return }
+        guard islandClock?.isPaused != paused else { return }
+        speechService.setDictationPaused(paused)
+        let now = Date()
+        if paused {
+            islandClock?.pause(at: now)
+            islandWaveform.hold()
+        } else {
+            islandClock?.resume(at: now)
+        }
+        finishCountdown = nil
+        audioLevel = 0
+        yapLog(.island, paused ? "dictation.paused" : "dictation.resumed", [
+            "recorded_ms": islandClock.map { Int($0.elapsed(at: now) * 1000) }
+        ])
+        YapHaptics.light()
+        refreshLiveActivity()
+    }
+
+    /// One reading of the microphone's level, for the dictation's waveform. A finished
+    /// bar goes to the Live Activity straight away; that is at most every 0.4 seconds.
+    private func meterIslandLevel(_ level: Double) {
+        guard case .listening = islandDictation, islandClock?.isPaused != true else { return }
+        if islandWaveform.ingest(level: level, at: ProcessInfo.processInfo.systemUptime) {
+            refreshLiveActivity()
+        }
     }
 
     /// Waits until a stopped Action Button dictation has been delivered and its result is
@@ -1005,11 +1086,15 @@ final class YapAppModel: ObservableObject {
         guard islandDictation != nil else { return }
         if isDictating, context?.isIsland == true {
             cancelDictation()
+        } else if !(isDictating && context?.source == .actionButton) {
+            // Cancelled before the microphone was up: the control goes dark again too.
+            publishDictationActivity(false)
         }
         discardFinishingDictation { $0.isIsland }
         quickPasteTask?.cancel()
         islandEndTask?.cancel()
         islandDictation = nil
+        islandClock = nil
         refreshLiveActivity()
         releaseIslandBackgroundTime()
     }
@@ -1020,6 +1105,8 @@ final class YapAppModel: ObservableObject {
         // Recording is what kept Yap running in the background; the clean-up, the paste
         // and the result still have to happen.
         holdIslandBackgroundTime()
+        // Whatever the clock says now is what was recorded.
+        islandClock?.resume(at: Date())
         islandDictation = .finishing(startedAt: startedAt, text: livePartialText)
         refreshLiveActivity()
     }
@@ -1104,9 +1191,15 @@ final class YapAppModel: ObservableObject {
         return handled
     }
 
-    /// Shows the result for a few seconds, then ends the Live Activity.
+    /// Shows the result for a few seconds, then ends the Live Activity. The same for a
+    /// meeting that was just saved.
+    ///
+    /// The first time the activity shows a result it is sent with an alert, which opens
+    /// the Dynamic Island by itself: the user was not looking at Yap, and this is how they
+    /// learn that the text is on the clipboard.
     private func showIslandResult(startedAt: Date, text: String, completion: YapDictationCompletion) {
         holdIslandBackgroundTime()
+        islandClock = nil
         islandDictation = .completed(startedAt: startedAt, text: text, completion: completion)
         yapLog(.island, "dictation.result", ["kind": completion.kind.rawValue, "words": completion.wordCount])
         if completion.isSuccess {
@@ -1147,17 +1240,20 @@ final class YapAppModel: ObservableObject {
         case .listening(let startedAt):
             return .dictating(
                 startedAt: startedAt,
-                partialText: livePartialText,
                 isListening: true,
                 privacyLockEnabled: locked,
-                finishCountdown: finishCountdown
+                finishCountdown: finishCountdown,
+                waveform: islandWaveform.bars,
+                clock: islandClock
             )
-        case .finishing(let startedAt, let text):
+        case .finishing(let startedAt, _):
+            // No words until the result: the activity shows that it is working.
             return .dictating(
                 startedAt: startedAt,
-                partialText: text,
                 isListening: false,
-                privacyLockEnabled: locked
+                privacyLockEnabled: locked,
+                waveform: islandWaveform.bars,
+                clock: islandClock
             )
         case .completed(let startedAt, let text, let completion):
             return .completed(
@@ -1331,34 +1427,182 @@ final class YapAppModel: ObservableObject {
     }
 
     func toggleMeetingRecording() {
-        yapLog(.app, "meeting.toggle", ["on": activeMeeting == nil])
-        if var meeting = activeMeeting {
-            meeting.isActive = false
-            meeting.endedAt = Date()
-            if let idx = meetings.firstIndex(where: { $0.id == meeting.id }) {
-                meetings[idx] = meeting
-            } else {
-                meetings.insert(meeting, at: 0)
-            }
-            activeMeeting = nil
-            lastEndedMeeting = meeting
-            store.saveMeetings(meetings)
-            stopConversationCaptureIfIdle()
-            finalizeSession(named: "Meeting", startedAt: meeting.startedAt)
+        if activeMeeting != nil {
+            stopMeetingRecording()
         } else {
-            let formatter = DateFormatter()
-            formatter.timeStyle = .short
-            let meeting = YapMeetingSession(
-                title: "Meeting · \(formatter.string(from: Date()))",
-                startedAt: Date(),
-                isActive: true,
-                participants: ["You", "Maya", "Alex"]
-            )
-            activeMeeting = meeting
-            meetings.insert(meeting, at: 0)
-            store.saveMeetings(meetings)
-            ambientStatusMessage = nil
+            beginMeetingRecording()
             startConversationCapture()
+        }
+    }
+
+    /// Sets a meeting up as being recorded. The microphone is started by the caller.
+    private func beginMeetingRecording() {
+        guard activeMeeting == nil else { return }
+        yapLog(.app, "meeting.toggle", ["on": true])
+        let formatter = DateFormatter()
+        formatter.timeStyle = .short
+        let now = Date()
+        let meeting = YapMeetingSession(
+            title: "Meeting · \(formatter.string(from: now))",
+            startedAt: now,
+            isActive: true,
+            participants: ["You", "Maya", "Alex"]
+        )
+        activeMeeting = meeting
+        meetings.insert(meeting, at: 0)
+        store.saveMeetings(meetings)
+        ambientStatusMessage = nil
+        isMeetingPaused = false
+        meetingClock = YapRecordingClock(startedAt: now)
+        meetingWaveform = YapWaveformMeter(
+            interval: YapWaveformMeter.interval(lowPowerMode: ProcessInfo.processInfo.isLowPowerModeEnabled)
+        )
+        startMeetingLevelTimer()
+        publishMeetingActivity(true)
+    }
+
+    /// Stops the meeting and saves it.
+    ///
+    /// - Parameter announces: show "Meeting Saved" in the Live Activity, with the alert
+    ///   that opens the Dynamic Island. Not for a meeting that never got a microphone.
+    private func stopMeetingRecording(announces: Bool = true) {
+        guard var meeting = activeMeeting else { return }
+        yapLog(.app, "meeting.toggle", ["on": false, "paused": isMeetingPaused])
+        let now = Date()
+        meeting.isActive = false
+        meeting.endedAt = now
+        if let idx = meetings.firstIndex(where: { $0.id == meeting.id }) {
+            meetings[idx] = meeting
+        } else {
+            meetings.insert(meeting, at: 0)
+        }
+        let recorded = meetingClock?.elapsed(at: now) ?? now.timeIntervalSince(meeting.startedAt)
+        let turnCount = turns.filter { $0.sessionId == meeting.id }.count
+        if isMeetingPaused {
+            // Ambient Listening underneath, if it is on, hears again.
+            speechService.setAmbientCaptureHeld(false)
+        }
+        activeMeeting = nil
+        isMeetingPaused = false
+        meetingClock = nil
+        stopMeetingLevelTimer()
+        lastEndedMeeting = meeting
+        store.saveMeetings(meetings)
+        publishMeetingActivity(false)
+        stopConversationCaptureIfIdle()
+        finalizeSession(named: "Meeting", startedAt: meeting.startedAt)
+        // A dictation's own activity, if one is up, is not interrupted for this.
+        if announces, islandDictation == nil {
+            showIslandResult(
+                startedAt: meeting.startedAt,
+                text: "",
+                completion: .meetingSaved(turnCount: turnCount, duration: recorded)
+            )
+        }
+    }
+
+    /// "Pause" and "Resume" on a meeting recording, from its Live Activity or the Ambient
+    /// tab. While it is paused nothing that is said is taken in, by the meeting or by
+    /// Ambient Listening underneath it, and the meeting's clock stands still.
+    func setMeetingPaused(_ paused: Bool) {
+        guard activeMeeting != nil, isMeetingPaused != paused else { return }
+        isMeetingPaused = paused
+        let now = Date()
+        if paused {
+            meetingClock?.pause(at: now)
+            meetingWaveform.hold()
+        } else {
+            meetingClock?.resume(at: now)
+        }
+        speechService.setAmbientCaptureHeld(paused)
+        yapLog(.app, paused ? "meeting.paused" : "meeting.resumed", [
+            "recorded_ms": meetingClock.map { Int($0.elapsed(at: now) * 1000) }
+        ])
+        YapHaptics.light()
+        refreshLiveActivity()
+    }
+
+    /// Called by the Yap Meeting control, which says whether it wants a meeting recorded.
+    ///
+    /// Starting from the background has the same order as a Dynamic Island dictation: the
+    /// Live Activity first, all the way into ActivityKit, and only then the microphone.
+    /// Returns once both are up, or once the meeting has been stopped and saved.
+    func setMeetingRecording(active: Bool) async -> YapDictationIntentOutcome {
+        let isRunning = activeMeeting != nil
+        guard active != isRunning else {
+            // Already there. Make sure the control shows it.
+            publishMeetingActivity(isRunning)
+            return .unchanged
+        }
+        if !active {
+            stopMeetingRecording()
+            refreshLiveActivity()
+            await liveActivity.settle()
+            return .finished
+        }
+        beginMeetingRecording()
+        refreshLiveActivity()
+        await liveActivity.settle()
+        guard activeMeeting != nil else { return .unchanged }
+        #if targetEnvironment(simulator)
+        startConversationCapture()
+        return .started
+        #else
+        if let failure = await beginConversationCapture() {
+            conversationCaptureFailed(failure)
+            refreshLiveActivity()
+            await liveActivity.settle()
+            return .microphoneUnavailable
+        }
+        return .started
+        #endif
+    }
+
+    /// The microphone could not be had in the background and iOS has brought Yap forward
+    /// instead: the meeting is started from here, on the Ambient tab.
+    func startMeetingInForeground() {
+        yapLog(.app, "meeting.foreground_fallback")
+        selectedTab = .ambient
+        guard activeMeeting == nil else { return }
+        toggleMeetingRecording()
+    }
+
+    /// Reads the microphone's level a few times a second while a meeting is recorded,
+    /// for its waveform. A finished bar goes to the Live Activity.
+    private func startMeetingLevelTimer() {
+        stopMeetingLevelTimer()
+        meetingLevelTimer = Timer.scheduledTimer(withTimeInterval: 0.2, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.meterMeetingLevel()
+            }
+        }
+    }
+
+    private func stopMeetingLevelTimer() {
+        meetingLevelTimer?.invalidate()
+        meetingLevelTimer = nil
+    }
+
+    private func meterMeetingLevel() {
+        guard activeMeeting != nil else { return }
+        // Every ten minutes the Yap Meeting control is told again that this is still
+        // going on: a flag that is never renewed is taken for one a dead process left.
+        meetingLevelTicks += 1
+        if meetingLevelTicks % 3_000 == 0 {
+            store.setMeetingActive(true)
+        }
+        guard !isMeetingPaused else { return }
+        let level: Double
+        #if targetEnvironment(simulator)
+        // No microphone here: a level that moves like the scripted conversation.
+        simulatedMeetingTicks += 1
+        let phase = Double(simulatedMeetingTicks)
+        level = 0.12 + 0.6 * abs(sin(phase * 0.55) * cos(phase * 0.21))
+        #else
+        level = speechService.takeAmbientLevel()
+        #endif
+        if meetingWaveform.ingest(level: level, at: ProcessInfo.processInfo.systemUptime) {
+            refreshLiveActivity()
         }
     }
 
@@ -1372,27 +1616,37 @@ final class YapAppModel: ObservableObject {
         guard !speechService.isAmbientCapturing else { return }
         Task { @MainActor [weak self] in
             guard let self else { return }
-            let failure = await self.speechService.startAmbientCapture(
-                preferredEngine: { [weak self] in
-                    self?.settings.speechEngine ?? .appleOnDevice
-                },
-                onTurn: { [weak self] text, saidAt, acoustics in
-                    self?.appendCapturedTurn(text: text, saidAt: saidAt, acoustics: acoustics)
-                },
-                onSound: { [weak self] sounds, _ in
-                    // Heard with nobody talking: nothing for the timeline, but maybe an alert.
-                    self?.fireAmbientAlerts(text: "", soundTags: sounds.map(\.tag))
-                }
-            )
-            if let failure {
+            if let failure = await self.beginConversationCapture() {
                 self.conversationCaptureFailed(failure)
-            } else if !self.isAmbientListening, self.activeMeeting == nil {
-                // Turned off again while the microphone prompt was up.
-                self.speechService.stopAmbientCapture()
             }
         }
         #endif
     }
+
+    #if !targetEnvironment(simulator)
+    /// Brings the microphone up for Ambient Listening or a meeting. Returns why it could
+    /// not, or `nil` once audio is being taken in.
+    private func beginConversationCapture() async -> YapAmbientCaptureFailure? {
+        guard !speechService.isAmbientCapturing else { return nil }
+        let failure = await speechService.startAmbientCapture(
+            preferredEngine: { [weak self] in
+                self?.settings.speechEngine ?? .appleOnDevice
+            },
+            onTurn: { [weak self] text, saidAt, acoustics in
+                self?.appendCapturedTurn(text: text, saidAt: saidAt, acoustics: acoustics)
+            },
+            onSound: { [weak self] sounds, _ in
+                // Heard with nobody talking: nothing for the timeline, but maybe an alert.
+                self?.fireAmbientAlerts(text: "", soundTags: sounds.map(\.tag))
+            }
+        )
+        if failure == nil, !isAmbientListening, activeMeeting == nil {
+            // Turned off again while the microphone prompt was up.
+            speechService.stopAmbientCapture()
+        }
+        return failure
+    }
+    #endif
 
     private func stopConversationCaptureIfIdle() {
         guard !isAmbientListening, activeMeeting == nil else { return }
@@ -1411,7 +1665,8 @@ final class YapAppModel: ObservableObject {
             toggleAmbientListening()
         }
         if activeMeeting != nil {
-            toggleMeetingRecording()
+            // Nothing was recorded, so there is nothing to announce as saved.
+            stopMeetingRecording(announces: false)
         }
         ambientStatusMessage = failure.message
         YapHaptics.warning()
@@ -1686,6 +1941,12 @@ final class YapAppModel: ObservableObject {
         YapLiveActivityActionCenter.shared.foregroundDictation = { [weak self] in
             self?.continueDictationInForeground()
         }
+        YapLiveActivityActionCenter.shared.meetingSetter = { [weak self] active in
+            await self?.setMeetingRecording(active: active) ?? .appNotReady
+        }
+        YapLiveActivityActionCenter.shared.foregroundMeeting = { [weak self] in
+            self?.startMeetingInForeground()
+        }
         // Anything that changes what the activity shows publishes through this object:
         // a session starting or stopping, a new turn, Privacy Lock, the engine going away.
         liveActivityObservation = objectWillChange
@@ -1715,6 +1976,14 @@ final class YapAppModel: ObservableObject {
             await awaitIslandDelivery()
         case .cancelDictation:
             cancelIslandDictation()
+        case .pauseDictation:
+            setIslandDictationPaused(true)
+        case .resumeDictation:
+            setIslandDictationPaused(false)
+        case .pauseSession:
+            setMeetingPaused(true)
+        case .resumeSession:
+            setMeetingPaused(false)
         }
         refreshLiveActivity()
         await liveActivity.settle()
@@ -1804,8 +2073,10 @@ final class YapAppModel: ObservableObject {
                 sessionTurns = turns.filter { $0.timestamp >= start }
             }
             let latest = sessionTurns.last
-            // iOS can take the microphone away mid-session (a call, another app recording).
-            let isPaused = speechService.isAmbientCapturePaused
+            // Pause on the meeting's own activity, or iOS taking the microphone away
+            // mid-session (a call, another app recording).
+            let pausedByUser = mode == .meeting && isMeetingPaused
+            let isPaused = pausedByUser || speechService.isAmbientCapturePaused
             let snapshot = YapLiveSessionSnapshot(
                 mode: mode,
                 startedAt: start,
@@ -1814,7 +2085,10 @@ final class YapAppModel: ObservableObject {
                 turnCount: sessionTurns.count,
                 latestSpeaker: latest?.speaker,
                 latestText: latest?.text,
-                privacyLockEnabled: locked
+                privacyLockEnabled: locked,
+                pausedByUser: pausedByUser,
+                waveform: mode == .meeting ? meetingWaveform.bars : nil,
+                clock: mode == .meeting ? meetingClock : nil
             )
             return (snapshot, bookmarks.filter { $0.timestamp >= start }.count)
 
@@ -1849,7 +2123,12 @@ final class YapAppModel: ObservableObject {
         liveActivity.show(
             snapshot,
             bookmarkCount: bookmarkCount,
-            catchUp: liveActivityPresentation.showsCatchUp ? catchUpForLiveActivity() : nil
+            catchUp: liveActivityPresentation.showsCatchUp ? catchUpForLiveActivity() : nil,
+            // Sent along with a result. The manager uses it once, the moment the activity
+            // turns into that result.
+            alert: snapshot.completion.map {
+                YapLiveActivityAlert(completion: $0, privacyLockEnabled: snapshot.privacyLockEnabled)
+            }
         )
     }
 
@@ -1890,6 +2169,12 @@ final class YapAppModel: ObservableObject {
                 try? await Task.sleep(for: .seconds(4))
                 if Task.isCancelled { return }
                 guard let self, self.isAmbientListening || self.activeMeeting != nil else { return }
+                // A paused meeting takes nothing in.
+                while self.isMeetingPaused, !Task.isCancelled {
+                    try? await Task.sleep(for: .milliseconds(300))
+                }
+                if Task.isCancelled { return }
+                guard self.isAmbientListening || self.activeMeeting != nil else { return }
                 guard self.recordTurn(
                     speaker: entry.speaker,
                     rawText: entry.line,

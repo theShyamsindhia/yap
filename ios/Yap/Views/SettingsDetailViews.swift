@@ -5,8 +5,9 @@ import YapCore
 
 // MARK: - Action Button
 
-/// Settings → Action Button: whether it pastes on the Mac, how to assign Yap Dictate, and a
-/// way to try it.
+/// Settings → Action Button: whether it pastes on the Mac, how to assign Yap Dictate to
+/// the Action Button, how to put Yap Dictate and Yap Meeting in the Lock Screen's bottom
+/// corners, and a way to try it.
 struct ActionButtonSetupView: View {
     @EnvironmentObject private var model: YapAppModel
     @EnvironmentObject private var sync: YapSyncManager
@@ -50,7 +51,17 @@ struct ActionButtonSetupView: View {
                 }
                 .accessibilityIdentifier("action_button_try")
             } footer: {
-                Text("Press and hold the Action Button, then talk. Yap listens in the Dynamic Island while the app you're in stays on screen, stops after a short pause, and copies the cleaned-up text. Touch and hold the Dynamic Island for Done and Cancel.")
+                Text("Press and hold the Action Button, then talk. Yap records in the Dynamic Island while the app you're in stays on screen. Press again when you're done: Yap transcribes it, copies the cleaned-up text, and the Dynamic Island opens to say where it went. Touch and hold the Dynamic Island for Pause, Done and Cancel.")
+            }
+
+            Section {
+                YapRowLabel("Touch and hold the Lock Screen, then tap Customize", systemImage: "1.circle")
+                YapRowLabel("Tap a bottom corner shortcut, then choose a control", systemImage: "2.circle")
+                YapRowLabel("Search for Yap and pick Yap Dictate or Yap Meeting", systemImage: "3.circle")
+            } header: {
+                Text("Lock Screen Shortcuts")
+            } footer: {
+                Text("Yap Dictate and Yap Meeting sit in the Lock Screen's bottom corners like the flashlight. Touch and hold one to start; it stays lit while Yap records. Touch and hold again to finish a dictation, or to stop and save a meeting. Both are in Control Center's controls gallery too, so they work without an Action Button.")
             }
 
             Section {
@@ -58,8 +69,6 @@ struct ActionButtonSetupView: View {
                     .shortcutsLinkStyle(.automaticOutline)
                     .frame(maxWidth: .infinity)
                     .listRowBackground(Color.clear)
-            } footer: {
-                Text("Yap Dictate is also a control for Control Center and the Lock Screen, so it works without an Action Button too.")
             }
         }
         .navigationTitle("Action Button")

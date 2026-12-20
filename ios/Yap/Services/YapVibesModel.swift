@@ -53,14 +53,17 @@ final class YapVibesModel: ObservableObject {
         photos: [YapVisualMoment],
         privacyLockEnabled: Bool
     ) {
+        let store = app?.store ?? .shared
         let next = YapLocalVibesBuilder.snapshot(
             mac: mac,
             turns: turns,
             dictations: dictations,
             sessions: sessions,
             visualMoments: photos,
-            // The Mac's own copy of a private cover stays out of Vibes while the lock is on.
-            privateCoverArtworkIDs: privacyLockEnabled ? (app?.store ?? .shared).privateCoverArtworkIDs() : [],
+            // The Mac's own copy of a private cover stays out of Vibes while the lock is on:
+            // the ones it answered for, and the days one was sent for with no answer.
+            privateCoverArtworkIDs: privacyLockEnabled ? store.privateCoverArtworkIDs() : [],
+            privateCoverDays: privacyLockEnabled ? store.privateCoverDays() : [],
             privacyLockEnabled: privacyLockEnabled
         )
         // The time it was built changes every time for Vibes without a Mac; that alone is

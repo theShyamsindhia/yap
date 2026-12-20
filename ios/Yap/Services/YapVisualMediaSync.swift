@@ -106,13 +106,19 @@ final class YapVisualMediaSync {
         uploadAgainWhenDone = false
     }
 
-    /// The Mac was unpaired. Whichever is paired next has seen none of this.
+    /// The pairing is gone. Whichever Mac is paired next has seen none of this, and what a
+    /// photo still on its way comes back with is dropped (`pairingGeneration`).
     func resetForNewPairing() {
         scheduled?.cancel()
         scheduled = nil
         running?.cancel()
         uploadAgainWhenDone = false
         planner.reset()
+    }
+
+    /// This iPhone is paired again: photos the Mac refused the token for go as before.
+    func pairingWasRestored() {
+        planner.resetAuthSuspension()
     }
 
     /// Sends every pending photo that is due, oldest first, and marks the ones the Mac saved.
@@ -122,6 +128,9 @@ final class YapVisualMediaSync {
         guard state.isPaired, let token = tokens.loadToken() else { return }
         var candidates = state.endpointCandidates(extra: YapSyncEndpoint.parse(extraHost()))
         guard !candidates.isEmpty else { return }
+        // The pairing this pass belongs to. Unpairing while a photo is on its way moves on
+        // to the next one, and the answer to that photo is then no longer taken.
+        let pairing = planner.pairingGeneration
         let batch = planner.batch(from: store.pendingVisualMoments(), privacyLockEnabled: false, now: Date())
         guard !batch.isEmpty else {
             scheduleRetryIfNeeded()
@@ -162,12 +171,20 @@ final class YapVisualMediaSync {
                 continue
             }
             let startedAt = Date()
+            // Through the store: a private photo that becomes a cover has its day written
+            // down before it is sent.
             let result = await client.upload(
-                YapMediaUploadRequest(moment: moment, jpegData: jpeg),
+                store.mediaUploadRequest(for: moment, jpegData: jpeg),
                 candidates: candidates,
                 token: token
             )
             let outcome = result.outcome
+            guard planner.isCurrent(pairing) else {
+                // Unpaired meanwhile. Whatever that Mac answered, it is not the Mac's to say.
+                yapLog(.sync, "media.sync_stale", ["kind": moment.kind.rawValue])
+                sentWholeBatch = false
+                return
+            }
             if !outcome.didSave, Task.isCancelled || isPrivacyLockEnabled() {
                 // Called back, not failed: it counts against nothing and goes again later.
                 yapLog(.sync, "media.sync_paused", ["kind": moment.kind.rawValue])
@@ -186,11 +203,11 @@ final class YapVisualMediaSync {
                 candidates.insert(reached, at: 0)
             }
 
+            let step = planner.settle(result, for: moment, startedUnder: pairing, in: store, now: Date())
             if outcome.didSave {
-                store.markVisualMomentSynced(moment, receipt: result.receipt)
                 changed = true
             }
-            if planner.record(outcome, for: moment, now: Date()) == .stop {
+            if step != .carryOn {
                 sentWholeBatch = false
                 return
             }

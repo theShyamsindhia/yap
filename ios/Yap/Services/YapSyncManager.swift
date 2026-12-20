@@ -239,7 +239,10 @@ final class YapSyncManager: ObservableObject {
     }
 
     private func forgetMacVibes() {
-        store.clearVibesSnapshot()
+        // With the Vibes goes what was known about the covers that Mac made from private
+        // photos. This is the only place it does: a refused token (`markNeedsPairing`)
+        // leaves the Vibes on screen, and Privacy Lock still has those covers to hide.
+        store.forgetMacVibes()
         macVibes = nil
         lastVibesFetchAt = nil
         artworkUnreachableUntil = nil
@@ -752,6 +755,8 @@ final class YapSyncManager: ObservableObject {
         activity = .failed(message)
     }
 
+    /// The Mac no longer takes this iPhone's token, or the token is gone. The Mac's Vibes
+    /// and covers stay as they are, and so does everything Privacy Lock hides among them.
     private func markNeedsPairing(_ message: String) {
         var next = store.loadSyncState()
         next.isPaired = false

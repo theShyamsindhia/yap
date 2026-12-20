@@ -115,6 +115,7 @@ public final class YapSharedStore: @unchecked Sendable {
         case dictationActivity = "yap.shared.dictationActivity.v1"
         case visualMoments = "yap.shared.visualMoments.v1"
         case formerPrivateCovers = "yap.shared.formerPrivateCovers.v1"
+        case privateCoverDays = "yap.shared.privateCoverDays.v1"
     }
 
     public let appGroupID: String
@@ -671,8 +672,8 @@ public final class YapSharedStore: @unchecked Sendable {
         notifier?.post(.storeUpdated)
     }
 
-    /// The Mac's artwork of days whose cover it made from a private photo that has since
-    /// been deleted from this iPhone (`privateCoverArtworkIDs`).
+    /// The Mac's artwork of days whose cover it made from a private photo, kept apart from
+    /// the photos so it outlasts them (`privateCoverArtworkIDs`).
     func loadFormerPrivateCoverArtworkIDs() -> [String] {
         (load([String].self, for: .formerPrivateCovers) ?? []).filter(YapArtwork.isValidID)
     }
@@ -680,6 +681,16 @@ public final class YapSharedStore: @unchecked Sendable {
     func saveFormerPrivateCoverArtworkIDs(_ ids: [String]) {
         guard ids != loadFormerPrivateCoverArtworkIDs() else { return }
         save(ids, for: .formerPrivateCovers, mirrorToDefaults: false)
+    }
+
+    /// The days a private photo was sent to the Mac to be the cover of (`privateCoverDays`).
+    func loadPrivateCoverDayRecords() -> [YapPrivateCoverDay] {
+        load([YapPrivateCoverDay].self, for: .privateCoverDays) ?? []
+    }
+
+    func savePrivateCoverDayRecords(_ days: [YapPrivateCoverDay]) {
+        guard days != loadPrivateCoverDayRecords() else { return }
+        save(days, for: .privateCoverDays, mirrorToDefaults: false)
     }
 
     // MARK: - Low-Level Persistence

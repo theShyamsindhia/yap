@@ -10,10 +10,18 @@ import Foundation
 ///   - It failed for now (408, 425, 429, 5xx, a broken answer): tried again after 4, 8, 16,
 ///     32 and 64 seconds, then left until Yap starts again.
 ///   - The Mac's vault is locked, or it has no `/v1/media`: everything waits a while.
+///   - The Mac refused this iPhone's token (401, 403): nothing goes and nothing is tried
+///     again by itself until the pairing works again.
 ///   - No address answered: tried again a few times, then left for the next sync.
+///   - A day's cover goes after every photo that is not one, so the cover chosen last is
+///     the one the Mac ends up with.
 ///
 /// Everything is counted per version of a moment (`YapVisualMoment.uploadId`). A moment
 /// that was changed since is a new version and starts over.
+///
+/// Every pairing has a number (`pairingGeneration`). An upload remembers the one it was
+/// started under, and its result is dropped when the pairing has been reset since
+/// (`settle`): a Mac that is no longer paired has nothing to say about what was sent.
 public struct YapVisualUploadPlanner: Equatable, Sendable {
     /// The most photos sent in one pass, so a long backlog does not hold the radio for minutes.
     public static let batchLimit = 6
@@ -44,6 +52,12 @@ public struct YapVisualUploadPlanner: Equatable, Sendable {
     private var failures: [UUID: Failure] = [:]
     /// Passes in a row in which no address answered.
     private var unreachableStreak = 0
+    /// The Mac answered 401 or 403. Sending anything again gets the same answer, so nothing
+    /// goes, and no timer runs, until the pairing is seen to work (`resetAuthSuspension`).
+    public private(set) var isSuspendedForAuth = false
+    /// Goes up with every `reset()`. What an upload started under an earlier one came back
+    /// with is not taken in.
+    public private(set) var pairingGeneration = 0
 
     public init() {}
 
@@ -54,13 +68,15 @@ public struct YapVisualUploadPlanner: Equatable, Sendable {
         return min(retryMaxDelay, retryBaseDelay * pow(2, Double(min(retry, 16) - 1)))
     }
 
-    /// The photos to send now, oldest first: none while Privacy Lock is on or the Mac asked
-    /// for a pause, and never one that was refused, has used up its retries, or is still
-    /// waiting for its next one.
+    /// The photos to send now, in the order given with the day's covers last: none while
+    /// Privacy Lock is on, the Mac asked for a pause or it refused this iPhone's token, and
+    /// never one that was refused, has used up its retries, or is still waiting for its
+    /// next one.
     public func batch(from pending: [YapVisualMoment], privacyLockEnabled: Bool, now: Date) -> [YapVisualMoment] {
-        guard !privacyLockEnabled else { return [] }
+        guard !privacyLockEnabled, !isSuspendedForAuth else { return [] }
         if let pausedUntil, now < pausedUntil { return [] }
-        return Array(pending.lazy.filter { isDue($0, now: now) }.prefix(Self.batchLimit))
+        let due = YapVisualMoment.inUploadOrder(pending.filter { isDue($0, now: now) })
+        return Array(due.prefix(Self.batchLimit))
     }
 
     private func isDue(_ moment: YapVisualMoment, now: Date) -> Bool {
@@ -104,7 +120,10 @@ public struct YapVisualUploadPlanner: Equatable, Sendable {
             pausedUntil = now.addingTimeInterval(Self.unsupportedPause)
             return .stop
         case .unauthorized:
-            // The next sync finds out the pairing is gone.
+            // The next sync finds out the pairing is gone. Until then every photo would get
+            // the same answer, and one whose retry was already due would be sent again at
+            // once, over and over.
+            isSuspendedForAuth = true
             return .stop
         case .unreachable:
             unreachableStreak += 1
@@ -112,16 +131,50 @@ public struct YapVisualUploadPlanner: Equatable, Sendable {
         }
     }
 
-    /// A sync with the Mac went through: it is in reach again.
+    /// A sync with the Mac went through: it is in reach again, and it took the token.
     public mutating func macWasReached() {
         unreachableStreak = 0
+        resetAuthSuspension()
+    }
+
+    /// The pairing works again: photos go as before, and a retry that was waiting is due.
+    public mutating func resetAuthSuspension() {
+        isSuspendedForAuth = false
+    }
+
+    /// Whether an upload started under `generation` was started under the pairing there is
+    /// now.
+    public func isCurrent(_ generation: Int) -> Bool {
+        generation == pairingGeneration
+    }
+
+    /// Takes in the result of an upload that was started under `generation`: marks the
+    /// photo as sent in `store` when the Mac saved it, and says whether the pass goes on.
+    ///
+    /// `nil` when the pairing was reset since the upload started. That answer came from a
+    /// Mac that is no longer paired, perhaps after another one was: nothing is marked as
+    /// sent, no receipt is kept, and nothing is counted.
+    @discardableResult
+    public mutating func settle(
+        _ result: YapMediaUploadResult,
+        for moment: YapVisualMoment,
+        startedUnder generation: Int,
+        in store: YapSharedStore,
+        now: Date
+    ) -> Step? {
+        guard isCurrent(generation) else { return nil }
+        if result.outcome.didSave {
+            store.markVisualMomentSynced(moment, receipt: result.receipt, at: now)
+        }
+        return record(result.outcome, for: moment, now: now)
     }
 
     /// How long until another pass is worth it without anything else happening. `nil` when
     /// nothing is waiting on a timer: every photo went, or what is left waits for the lock to
-    /// come off, for the Mac's pause to end, or for the next sync.
+    /// come off, for the Mac's pause to end, for the pairing to work again, or for the next
+    /// sync.
     public func retryDelay(for pending: [YapVisualMoment], privacyLockEnabled: Bool, now: Date) -> TimeInterval? {
-        guard !privacyLockEnabled else { return nil }
+        guard !privacyLockEnabled, !isSuspendedForAuth else { return nil }
         if let pausedUntil, now < pausedUntil { return nil }
         var soonest: TimeInterval?
         var soonestRetry: TimeInterval?
@@ -146,8 +199,11 @@ public struct YapVisualUploadPlanner: Equatable, Sendable {
         return soonestRetry.map { max(0.5, $0) }
     }
 
-    /// Unpaired: the next Mac has seen none of this.
+    /// Unpaired: the next Mac has seen none of this, and whatever is still on its way to the
+    /// last one no longer counts.
     public mutating func reset() {
+        let next = pairingGeneration &+ 1
         self = YapVisualUploadPlanner()
+        pairingGeneration = next
     }
 }

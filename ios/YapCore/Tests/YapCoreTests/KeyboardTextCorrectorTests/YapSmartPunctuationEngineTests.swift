@@ -119,6 +119,60 @@ final class YapSmartPunctuationEngineTests: XCTestCase {
         ))
     }
 
+    /// Review finding: only `://`, `www.` and a complete `a@b.c` were recognised.
+    func testPlainDomainsAreCodeLike() {
+        for context in [
+            "apple.com", "see apple.com", "foo.io", "docs.dev", "open docs.dev/setup", "go to sub.example.co.uk",
+            "try my-site.org", "run localhost.test:8080", "see Apple.COM", "x1.dev?q=", "foo.io-", "foo.io--"
+        ] {
+            XCTAssertTrue(YapSmartPunctuationEngine.isCodeLike(contextBefore: context, traits: prose), context)
+        }
+        for context in [
+            "pi is 3.14", "version 2.0", "e.g.", "i.e.", "in the U.S", "at 5 p.m", "wait...what", "Hello.",
+            "the end. Next", "apple.com then ", "apple.", ".com", "a.b", "one-two", "-foo.io", "foo-.io",
+            "caf\u{e9}.com", "it's.fine", "5.5mm"
+        ] {
+            XCTAssertFalse(YapSmartPunctuationEngine.isCodeLike(contextBefore: context, traits: prose), context)
+        }
+    }
+
+    func testPartialEmailAddressesAreCodeLike() {
+        for context in ["name@", "mail name@", "user@host", "to first.last@", "raj@yap.app", "a@b"] {
+            XCTAssertTrue(YapSmartPunctuationEngine.isCodeLike(contextBefore: context, traits: prose), context)
+        }
+        // A handle is prose, and so is an address that has been finished with a space.
+        for context in ["meet @raj", "@", "ask @raj's", "mail name@ then ", "at 5"] {
+            XCTAssertFalse(YapSmartPunctuationEngine.isCodeLike(contextBefore: context, traits: prose), context)
+        }
+    }
+
+    func testPunctuationStaysStraightOnDomainsAndPartialEmailAddresses() {
+        XCTAssertEqual(typed("'", after: "apple.com"), "'")
+        XCTAssertEqual(typed("\"", after: "see foo.io"), "\"")
+        XCTAssertEqual(typed("'", after: "read docs.dev/it"), "'")
+        XCTAssertEqual(typed("'", after: "name@"), "'")
+        XCTAssertEqual(typed("\"", after: "mail user@host"), "\"")
+        XCTAssertEqual(typed("-", after: "foo.io-"), "-")
+        XCTAssertEqual(typed("-", after: "user@my-"), "-")
+        var engine = YapSmartPunctuationEngine()
+        let dash = edit("-", after: "apple.com-", engine: &engine)
+        XCTAssertEqual(dash.transform, YapPunctuationEdit.Transform.none)
+        XCTAssertEqual(dash.deleteBefore, 0)
+
+        // Prose around them is untouched.
+        XCTAssertEqual(typed("'", after: "don"), "’")
+        XCTAssertEqual(typed("\"", after: "visit apple.com "), "“")
+        XCTAssertEqual(typed("-", after: "well-"), "—")
+        XCTAssertEqual(typed("'", after: "ask @raj"), "’")
+        XCTAssertEqual(typed("\"", after: "it costs 3.14 he said"), "”")
+    }
+
+    func testTheFullStopIsSuppressedAfterADomainOrAPartialEmailAddress() {
+        XCTAssertEqual(secondSpace(after: "see apple.com"), .space)
+        XCTAssertEqual(secondSpace(after: "mail user@host"), .space)
+        XCTAssertEqual(secondSpace(after: "pi is 3.14"), .period(deleteBefore: 1, insert: ". "))
+    }
+
     // MARK: - Smart dash
 
     func testTwoHyphensBecomeAnEmDashByReplacingTheFirst() {
@@ -339,6 +393,22 @@ final class YapSmartPunctuationEngineTests: XCTestCase {
             let result = edit(mark, after: "Hello ", canEatAutoSpace: false, engine: &engine)
             XCTAssertFalse(result.ateAutoSpace, "\(mark)")
             XCTAssertEqual(result.deleteBefore, 0, "\(mark)")
+        }
+    }
+
+    func testAStraightQuoteDoesNotEatASpaceTheUserTyped() {
+        for mark in YapSmartPunctuationEngine.spaceEatingCharacters {
+            XCTAssertTrue(YapSmartPunctuationEngine.eatsAutoSpace(mark, typedByHand: false), String(mark))
+        }
+        for mark: Character in [".", ",", "!", "?", ";", ":", ")", "]", "}", "%", "’", "”"] {
+            XCTAssertTrue(YapSmartPunctuationEngine.eatsAutoSpace(mark, typedByHand: true), String(mark))
+        }
+        // After a space typed by hand, a straight quote is about to open a quotation.
+        XCTAssertFalse(YapSmartPunctuationEngine.eatsAutoSpace("\"", typedByHand: true))
+        XCTAssertFalse(YapSmartPunctuationEngine.eatsAutoSpace("'", typedByHand: true))
+        for other: Character in ["a", "1", "(", "-", " ", "“"] {
+            XCTAssertFalse(YapSmartPunctuationEngine.eatsAutoSpace(other, typedByHand: false), String(other))
+            XCTAssertFalse(YapSmartPunctuationEngine.eatsAutoSpace(other, typedByHand: true), String(other))
         }
     }
 

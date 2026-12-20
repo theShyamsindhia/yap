@@ -159,12 +159,53 @@ final class StaleHostBridge: YapTextInputBridge {
     func adjustTextPosition(byCharacterOffset offset: Int) { real.adjustTextPosition(byCharacterOffset: offset) }
 }
 
+/// A host that ignores some inserts without saying so, the way a full field or one that
+/// filters its input does. Deletes and cursor moves always go through, and what it reports
+/// is always the truth: the dropped text simply never shows up.
+final class DroppingHostBridge: YapTextInputBridge {
+    let real: YapInMemoryTextBridge
+    /// How many of the next `insertText` calls are ignored.
+    var insertsToDrop = 0
+    /// Every insert is ignored.
+    var dropsEveryInsert = false
+    /// Report no context on either side of the cursor, as a host that shows nothing does.
+    var reportsNoContext = false
+    private(set) var droppedInserts: [String] = []
+
+    init(text: String = "", documentIdentifier: String? = "dropping-host-document") {
+        real = YapInMemoryTextBridge(text: text, documentIdentifier: documentIdentifier)
+    }
+
+    var text: String { real.text }
+
+    var documentContextBeforeInput: String? { reportsNoContext ? nil : real.documentContextBeforeInput }
+    var documentContextAfterInput: String? { reportsNoContext ? nil : real.documentContextAfterInput }
+    var selectedText: String? { real.selectedText }
+    var hasText: Bool { real.hasText }
+    var documentIdentifier: String? { real.documentIdentifier }
+
+    func insertText(_ text: String) {
+        if dropsEveryInsert {
+            droppedInserts.append(text)
+        } else if insertsToDrop > 0 {
+            insertsToDrop -= 1
+            droppedInserts.append(text)
+        } else {
+            real.insertText(text)
+        }
+    }
+
+    func deleteBackward() { real.deleteBackward() }
+    func adjustTextPosition(byCharacterOffset offset: Int) { real.adjustTextPosition(byCharacterOffset: offset) }
+}
+
 /// Drives a coordinator the way the key deck does, with a clock the test controls.
 final class TypingHarness {
     let coordinator: YapTypingSessionCoordinator
     let bridge: any YapTextInputBridge
     let checker: MockSpellChecker
     private let staleHost: StaleHostBridge?
+    private let droppingHost: DroppingHostBridge?
     private(set) var now: TimeInterval
     /// Seconds between key presses.
     var keyInterval: TimeInterval = 0.12
@@ -176,11 +217,20 @@ final class TypingHarness {
         lexicon: [YapSupplementaryLexiconEntry] = [],
         learned: [YapLearnedCorrection] = [],
         staleHost: StaleHostBridge? = nil,
+        droppingHost: DroppingHostBridge? = nil,
         startingAt start: TimeInterval = 100
     ) {
         self.checker = checker
         self.staleHost = staleHost
-        let bridge: any YapTextInputBridge = staleHost ?? YapInMemoryTextBridge(text: text)
+        self.droppingHost = droppingHost
+        let bridge: any YapTextInputBridge
+        if let staleHost {
+            bridge = staleHost
+        } else if let droppingHost {
+            bridge = droppingHost
+        } else {
+            bridge = YapInMemoryTextBridge(text: text)
+        }
         self.bridge = bridge
         now = start
         coordinator = YapTypingSessionCoordinator(
@@ -195,12 +245,11 @@ final class TypingHarness {
 
     /// The real document, whatever the host reports.
     var text: String {
-        if let staleHost { return staleHost.text }
-        return (bridge as? YapInMemoryTextBridge)?.text ?? ""
+        memory.text
     }
 
     var memory: YapInMemoryTextBridge {
-        staleHost?.real ?? (bridge as! YapInMemoryTextBridge)
+        staleHost?.real ?? droppingHost?.real ?? (bridge as! YapInMemoryTextBridge)
     }
 
     func advance(_ seconds: TimeInterval) {

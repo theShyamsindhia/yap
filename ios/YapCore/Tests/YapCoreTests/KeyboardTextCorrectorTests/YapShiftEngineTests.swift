@@ -237,6 +237,43 @@ final class YapShiftEngineTests: XCTestCase {
         XCTAssertEqual(shift.state, .autoOnce)
     }
 
+    func testACancelledHoldIsNotATap() {
+        var shift = YapShiftEngine()
+        shift.beginHold()
+        XCTAssertTrue(shift.isUppercaseActive)
+        shift.cancelHold()
+        XCTAssertFalse(shift.isHeld)
+        XCTAssertFalse(shift.isUppercaseActive)
+        XCTAssertEqual(shift.state, .off, "a lifted finger would have armed Shift; a cancelled one does not")
+        // Nor is it the first half of a double tap.
+        shift.handleShiftTap(now: 1.0)
+        XCTAssertEqual(shift.state, .manualOnce)
+    }
+
+    func testACancelledHoldAfterAChordSpendsTheOneShotButKeepsCapsLock() {
+        var once = YapShiftEngine()
+        once.handleShiftTap(now: 1)
+        once.beginHold()
+        once.consumeForInsertedCharacter()
+        once.cancelHold()
+        XCTAssertEqual(once.state, .off)
+        XCTAssertFalse(once.isUppercaseActive)
+
+        var caps = YapShiftEngine()
+        caps.handleShiftTap(now: 1)
+        caps.handleShiftTap(now: 1.1)
+        caps.beginHold()
+        caps.consumeForInsertedCharacter()
+        caps.cancelHold()
+        XCTAssertEqual(caps.state, .capsLock)
+
+        // Cancelling when nothing is held changes nothing.
+        var idle = YapShiftEngine()
+        idle.handleShiftTap(now: 1)
+        idle.cancelHold()
+        XCTAssertEqual(idle.state, .manualOnce)
+    }
+
     func testFieldChangeResetsEverything() {
         var shift = YapShiftEngine()
         shift.handleShiftTap(now: 1)

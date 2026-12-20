@@ -148,16 +148,29 @@ public struct LastAutoReplacement: Equatable, Sendable, YapRedactedDebugOutput {
     }
 }
 
-/// A trailing space Yap added on its own, which the next punctuation mark may take away.
+/// A trailing space that went in together with a word Yap chose: a tapped suggestion, or a
+/// correction or text replacement made on Space. The next punctuation mark may take it away.
 public struct AutoSpaceMetadata: Equatable, Sendable, YapRedactedDebugOutput {
     public var active: Bool
+    /// The word that was inserted plus the space. Both the shadow and the host must end with
+    /// it before the space is deleted.
     public var expectedTail: String
+    /// The user pressed Space for it, and a correction or text replacement went in with that
+    /// space. `false` for the space a tapped suggestion adds on its own.
+    public var typedByHand: Bool
     public var documentID: String?
     public var cursorToken: UInt64
 
-    public init(active: Bool, expectedTail: String, documentID: String?, cursorToken: UInt64) {
+    public init(
+        active: Bool,
+        expectedTail: String,
+        typedByHand: Bool = false,
+        documentID: String?,
+        cursorToken: UInt64
+    ) {
         self.active = active
         self.expectedTail = expectedTail
+        self.typedByHand = typedByHand
         self.documentID = documentID
         self.cursorToken = cursorToken
     }
@@ -243,7 +256,7 @@ public enum YapShadowHostRelation: String, Sendable {
     case lagging
     /// The host shows something no pending edit explains.
     case contradictory
-    /// The host reports no context while the document has text.
+    /// The host reports no context, or an empty one, while the document has text.
     case unobservable
     /// The host reports an empty document.
     case emptyDocument
@@ -293,7 +306,8 @@ public enum YapShadowReconcileOutcome: Equatable, Sendable {
     /// The host is behind. Run another pass on the next run loop, and again after the idle
     /// interval.
     case lagging(retry: Int)
-    /// The host reports no context. The shadow is kept as it is.
+    /// The host reports no context, or an empty one, while the document has text. The shadow
+    /// is kept as it is.
     case unobservable
     /// The shadow was thrown away and rebuilt from the host. Undo records are gone.
     case rebuiltFromHost
@@ -310,28 +324,23 @@ public enum YapShadowReconcileOutcome: Equatable, Sendable {
 
 /// Whether a destructive edit may delete an expected tail.
 public enum YapTailVerification: String, Sendable {
-    /// The shadow and the host both end with the expected tail.
+    /// The shadow ends with the expected tail, and the host reports that it does too.
     case verified
-    /// The shadow ends with it, and the host cannot show enough to say: it reports no
-    /// context, or a window shorter than the tail that agrees with it.
-    case trustedLimitedHost
-    /// The shadow ends with it, and the host shows an earlier state of Yap's own edits.
-    case trustedLaggingHost
-    /// The shadow ends with it, but the host shows something unexplained. Reconcile first.
+    /// The shadow ends with it, but the host does not show it: the host is behind, reports no
+    /// context, shows a window too short to hold it, or shows something unexplained while
+    /// edits are pending. Nothing may be deleted on the shadow's word alone.
     case awaitingHost
     /// The tail is not there, or the record belongs to another document or cursor position.
     case mismatch
 
-    /// A replacement made while typing (autocorrect on Space, space-eating, a smart dash) may
-    /// go ahead: the tail came from Yap's own journal, so a host that is merely behind does
-    /// not cost the user a correction.
-    public var allowsInFlowEdit: Bool {
-        self == .verified || self == .trustedLimitedHost || self == .trustedLaggingHost
-    }
-
-    /// A Backspace undo may go ahead now. A lagging host waits for reconciliation instead.
-    public var allowsImmediateUndo: Bool {
-        self == .verified || self == .trustedLimitedHost
+    /// The exact tail may be deleted: an autocorrection, a text replacement, a double-space
+    /// full stop, a smart dash, an eaten space or a Backspace undo may go ahead.
+    ///
+    /// Only a tail the host itself shows qualifies. A host that drops an insert without saying
+    /// so (a full field, a field that filters its input) looks exactly like one that is a
+    /// callback behind, so the shadow's own journal is never enough to delete on.
+    public var allowsDestructiveEdit: Bool {
+        self == .verified
     }
 }
 
@@ -347,7 +356,8 @@ public struct YapTextShadowEngine: Sendable {
     /// Reconcile once this long has passed without an edit.
     public static let idleReconcileInterval: TimeInterval = 0.350
     /// A host that shows an earlier state of Yap's own edits is not held against the shadow
-    /// until it has had this long to catch up.
+    /// until it has had this long to catch up. The grace only delays a rebuild: it never
+    /// lets anything be deleted before the host shows it.
     public static let laggingHostGrace: TimeInterval = 0.350
     /// A mismatch that survives this many retries rebuilds the shadow from the host.
     public static let maxMismatchRetries = 2
@@ -486,9 +496,9 @@ public struct YapTextShadowEngine: Sendable {
         /// The host shows the current state. `strong` when it ends with the whole tail.
         case confirmed(strong: Bool)
         /// The host shows the state after pending operation `index`, or before the first one
-        /// when `index` is -1. `trusted` when that match is more than a coincidence.
-        /// `firstUnconfirmedAt` is when the oldest edit it does not show yet was made.
-        case stale(index: Int, trusted: Bool, firstUnconfirmedAt: TimeInterval)
+        /// when `index` is -1. `firstUnconfirmedAt` is when the oldest edit it does not show
+        /// yet was made.
+        case stale(index: Int, firstUnconfirmedAt: TimeInterval)
         case contradictory
         case unobservable
         case emptyDocument
@@ -503,10 +513,12 @@ public struct YapTextShadowEngine: Sendable {
             return .emptyDocument
         }
 
-        // Some hosts report an empty context right after a line break. That is a window too
-        // short to show anything, not a contradiction.
-        if proxy.isEmpty, hasText, shadow.tail.last?.isNewline ?? false {
-            return .confirmed(strong: false)
+        // Safari, web views and Notes report an empty context at a line or sentence break
+        // while the document still has text. That is a window too short to show anything: it
+        // neither confirms the tail nor contradicts it. Only an empty context together with
+        // `hasText == false` is an empty field.
+        if proxy.isEmpty, hasText, !shadow.tail.isEmpty {
+            return .unobservable
         }
 
         // Every state the journal knows, oldest first. The last is the current tail.
@@ -529,11 +541,7 @@ public struct YapTextShadowEngine: Sendable {
         }
         if let best {
             if best.index == last { return .confirmed(strong: true) }
-            return .stale(
-                index: best.index - 1,
-                trusted: true,
-                firstUnconfirmedAt: pending[best.index].timestamp
-            )
+            return .stale(index: best.index - 1, firstUnconfirmedAt: pending[best.index].timestamp)
         }
 
         // The host shows a window shorter than the tail that agrees with it.
@@ -541,7 +549,7 @@ public struct YapTextShadowEngine: Sendable {
             for index in stride(from: last, through: 0, by: -1) where states[index].hasSuffix(proxy) {
                 return index == last
                     ? .confirmed(strong: false)
-                    : .stale(index: index - 1, trusted: false, firstUnconfirmedAt: pending[index].timestamp)
+                    : .stale(index: index - 1, firstUnconfirmedAt: pending[index].timestamp)
             }
         }
         return .contradictory
@@ -550,9 +558,9 @@ public struct YapTextShadowEngine: Sendable {
     /// The text before the cursor to decide from, given what the host reports right now.
     ///
     /// The host is used when it ends with the shadow tail. When it shows an earlier state of
-    /// Yap's own edits the shadow is used. A `nil` context falls back to the shadow only for
-    /// the same document and cursor position, and is never read as an empty document while
-    /// `hasText` is true.
+    /// Yap's own edits the shadow is used. A `nil` or empty context falls back to the shadow
+    /// only for the same document and cursor position, and is never read as an empty document
+    /// while `hasText` is true.
     public func effectiveContextBefore(
         proxyBefore: String?,
         hasText: Bool,
@@ -681,7 +689,7 @@ public struct YapTextShadowEngine: Sendable {
             mismatchRetries = 0
             return .inSync
 
-        case .stale(let index, _, let firstUnconfirmedAt):
+        case .stale(let index, let firstUnconfirmedAt):
             if index >= 0 {
                 // The host caught up part of the way: those edits are confirmed.
                 shadow.pendingOperations.removeFirst(index + 1)
@@ -749,16 +757,16 @@ public struct YapTextShadowEngine: Sendable {
 
     /// Whether `expected` may be deleted from before the cursor.
     ///
-    /// The shadow must end with it, under the same document and cursor token. The host must
-    /// end with it too, unless it cannot show that much, or is behind by an edit made within
-    /// the grace period. A host that has ignored an edit for longer is not trusted.
+    /// The shadow must end with it, under the same document and cursor token, and the host's
+    /// own reported context must end with it too. A host that is behind, reports `nil` or an
+    /// empty context, or shows a window shorter than the tail has not confirmed it, however
+    /// recently the edit was made.
     public func verifyTail(
         _ expected: String,
         proxyBefore: String?,
         hasText: Bool,
         documentID: String?,
-        cursorToken: UInt64,
-        now: TimeInterval
+        cursorToken: UInt64
     ) -> YapTailVerification {
         guard isCurrent(documentID: documentID, cursorToken: cursorToken),
               !expected.isEmpty,
@@ -768,19 +776,13 @@ public struct YapTextShadowEngine: Sendable {
         if let proxyBefore, proxyBefore.hasSuffix(expected) { return .verified }
 
         switch match(proxyBefore: proxyBefore, hasText: hasText) {
-        case .confirmed(strong: true):
-            return .verified
-        case .confirmed(strong: false):
-            return .trustedLimitedHost
-        case .stale(_, let trusted, let firstUnconfirmedAt):
-            let isRecent = now - firstUnconfirmedAt < Self.laggingHostGrace
-            return trusted && isRecent ? .trustedLaggingHost : .awaitingHost
-        case .unobservable:
-            return hasBasis ? .trustedLimitedHost : .awaitingHost
-        case .contradictory:
-            return shadow.pendingOperations.isEmpty ? .mismatch : .awaitingHost
         case .emptyDocument:
             return .mismatch
+        case .contradictory:
+            // With nothing pending there is no lag to wait out: the host changed on its own.
+            return shadow.pendingOperations.isEmpty ? .mismatch : .awaitingHost
+        case .confirmed, .stale, .unobservable:
+            return .awaitingHost
         }
     }
 }

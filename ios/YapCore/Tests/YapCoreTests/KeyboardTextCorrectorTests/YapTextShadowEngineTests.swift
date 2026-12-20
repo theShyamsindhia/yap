@@ -30,16 +30,14 @@ final class YapTextShadowEngineTests: XCTestCase {
         _ engine: YapTextShadowEngine,
         _ expected: String,
         proxy: String?,
-        hasText: Bool = true,
-        now: TimeInterval = 1
+        hasText: Bool = true
     ) -> YapTailVerification {
         engine.verifyTail(
             expected,
             proxyBefore: proxy,
             hasText: hasText,
             documentID: doc,
-            cursorToken: engine.shadow.cursorToken,
-            now: now
+            cursorToken: engine.shadow.cursorToken
         )
     }
 
@@ -224,9 +222,81 @@ final class YapTextShadowEngineTests: XCTestCase {
         engine.recordInsert("\n", now: 1.1)
         let effective = context(engine, proxy: "", hasText: true)
         XCTAssertEqual(effective.text, "Hi\n")
-        XCTAssertEqual(effective.relation, .truncated)
-        XCTAssertEqual(engine.reconcile(proxyBefore: "", hasText: true, documentID: doc, now: 1.2), .inSync)
+        XCTAssertEqual(effective.relation, .unobservable)
+        XCTAssertEqual(engine.reconcile(proxyBefore: "", hasText: true, documentID: doc, now: 1.2), .unobservable)
         XCTAssertEqual(engine.shadow.tail, "Hi\n")
+    }
+
+    /// Review finding: Safari, web views and Notes report `""` while the document has text.
+    /// Only `""` or `nil` together with `hasText == false` is an empty field.
+    func testAnEmptyContextWhileTheDocumentHasTextKeepsTheShadowAndTheCapital() {
+        var engine = makeEngine()
+        engine.recordInsert("Hello. ", now: 1.0)
+        let token = engine.shadow.cursorToken
+        engine.lastAutoReplacement = LastAutoReplacement(
+            original: "Helo", replacement: "Hello", triggerSuffix: ". ", kind: .correction,
+            documentID: doc, cursorToken: token, timestamp: 1.0
+        )
+        engine.autoSpace = AutoSpaceMetadata(active: true, expectedTail: ". ", documentID: doc, cursorToken: token)
+
+        // However often the host says it, and however long after the edit.
+        for tick in 1...6 {
+            XCTAssertEqual(
+                engine.reconcile(proxyBefore: "", hasText: true, documentID: doc, now: 1.0 + Double(tick)),
+                .unobservable
+            )
+        }
+        XCTAssertEqual(engine.shadow.tail, "Hello. ", "the tail is not thrown away as a rewrite")
+        XCTAssertEqual(engine.shadow.pendingOperations.count, 1, "the journal is kept")
+        XCTAssertEqual(engine.shadow.cursorToken, token)
+        XCTAssertEqual(engine.mismatchRetries, 0)
+        XCTAssertNotNil(engine.lastAutoReplacement)
+        XCTAssertTrue(engine.autoSpace.active)
+        XCTAssertTrue(engine.tailStartsAtFieldStart, "the tail still starts where the field does")
+
+        let effective = context(engine, proxy: "", hasText: true)
+        XCTAssertEqual(effective.source, .shadow)
+        XCTAssertEqual(effective.relation, .unobservable)
+        XCTAssertEqual(effective.text, "Hello. ")
+        XCTAssertFalse(effective.isFieldStart)
+        let traits = YapTextFieldTraits()
+        XCTAssertTrue(YapAutoCapEvaluator.shouldCapitalize(
+            contextBefore: effective.text,
+            startsAtFieldStart: effective.startsAtFieldStart,
+            traits: traits,
+            policy: traits.policy
+        ), "the next sentence still starts with a capital")
+
+        // Mid-sentence it is just as little of a field start.
+        engine.recordInsert("ok", now: 8)
+        XCTAssertEqual(engine.reconcile(proxyBefore: "", hasText: true, documentID: doc, now: 9), .unobservable)
+        let mid = context(engine, proxy: "", hasText: true)
+        XCTAssertEqual(mid.text, "Hello. ok")
+        XCTAssertFalse(YapAutoCapEvaluator.shouldCapitalize(
+            contextBefore: mid.text, startsAtFieldStart: mid.startsAtFieldStart, traits: traits, policy: traits.policy
+        ))
+    }
+
+    func testAnEmptyContextWithTextAndNothingPendingIsNotARewriteEither() {
+        var engine = makeEngine(hostText: "Dear team. ")
+        let token = engine.shadow.cursorToken
+        XCTAssertTrue(engine.shadow.pendingOperations.isEmpty)
+        XCTAssertEqual(engine.reconcile(proxyBefore: "", hasText: true, documentID: doc, now: 5), .unobservable)
+        XCTAssertEqual(engine.shadow.tail, "Dear team. ")
+        XCTAssertEqual(engine.shadow.cursorToken, token)
+        XCTAssertEqual(context(engine, proxy: "", hasText: true).text, "Dear team. ")
+        // The same report with `hasText == false` is the field being emptied.
+        XCTAssertEqual(engine.reconcile(proxyBefore: "", hasText: false, documentID: doc, now: 6), .fieldReset)
+        XCTAssertEqual(engine.shadow.tail, "")
+        XCTAssertTrue(engine.tailStartsAtFieldStart)
+    }
+
+    func testAnEmptyContextWithTextNeverVerifiesATail() {
+        var engine = makeEngine(hostText: "see ")
+        engine.recordInsert("the ", now: 1)
+        let verdict = verify(engine, "the ", proxy: "", hasText: true)
+        XCTAssertEqual(verdict, .awaitingHost)
+        XCTAssertFalse(verdict.allowsDestructiveEdit)
     }
 
     func testAHostThatChangedOnItsOwnWithNothingPendingIsBelieved() {
@@ -394,45 +464,62 @@ final class YapTextShadowEngineTests: XCTestCase {
         var engine = makeEngine(hostText: "see ")
         engine.recordInsert("the ", now: 1)
         XCTAssertEqual(verify(engine, "the ", proxy: "see the "), .verified)
-        XCTAssertTrue(verify(engine, "the ", proxy: "see the ").allowsImmediateUndo)
+        XCTAssertTrue(verify(engine, "the ", proxy: "see the ").allowsDestructiveEdit)
+        // A window is enough when it holds the whole tail.
+        XCTAssertEqual(verify(engine, "the ", proxy: "the "), .verified)
     }
 
-    func testATailBehindANilOrShortWindowIsTrustedFromTheShadow() {
+    func testATailBehindANilOrShortWindowIsNotConfirmed() {
         var engine = makeEngine(hostText: "see ")
         engine.recordInsert("the ", now: 1)
-        XCTAssertEqual(verify(engine, "the ", proxy: nil), .trustedLimitedHost)
-        XCTAssertEqual(verify(engine, "the ", proxy: "e "), .trustedLimitedHost)
-        XCTAssertTrue(verify(engine, "the ", proxy: nil).allowsImmediateUndo)
-        XCTAssertTrue(verify(engine, "the ", proxy: "e ").allowsInFlowEdit)
+        for proxy in [nil, "e ", " ", ""] as [String?] {
+            let verdict = verify(engine, "the ", proxy: proxy)
+            XCTAssertEqual(verdict, .awaitingHost, "\(proxy ?? "nil")")
+            XCTAssertFalse(verdict.allowsDestructiveEdit)
+        }
     }
 
-    func testATailTheHostHasNotCaughtUpWithAllowsTypingEditsButNotUndo() {
+    func testATailTheHostHasNotCaughtUpWithIsNotConfirmedHoweverRecent() {
         var engine = makeEngine(hostText: "see te")
         engine.recordInsert("h", now: 1.0)
-        let verdict = verify(engine, "teh", proxy: "see te", now: 1.1)
-        XCTAssertEqual(verdict, .trustedLaggingHost)
-        XCTAssertTrue(verdict.allowsInFlowEdit)
-        XCTAssertFalse(verdict.allowsImmediateUndo)
+        // One callback behind, a moment after the edit: still nothing to delete on.
+        let verdict = verify(engine, "teh", proxy: "see te")
+        XCTAssertEqual(verdict, .awaitingHost)
+        XCTAssertFalse(verdict.allowsDestructiveEdit)
+        XCTAssertEqual(verify(engine, "teh", proxy: "see teh"), .verified)
     }
 
-    func testAHostThatHasIgnoredAnEditPastTheGracePeriodIsNotTrusted() {
+    /// Review finding: a host that drops an insert without saying so looks like one that is a
+    /// callback behind. Inside the old 350 ms grace the journal was trusted and three
+    /// characters of the user's own text were deleted.
+    func testAHostThatSilentlyDropsAnInsertNeverVerifiesTheTail() {
         var engine = makeEngine(hostText: "abc ")
-        engine.recordInsert("teh", now: 1.0)
-        // A full field drops the insert. Deleting three characters now would eat real text.
-        let verdict = verify(engine, "teh", proxy: "abc ", now: 1.4)
+        engine.recordInsert("t", now: 1.00)
+        engine.recordInsert("e", now: 1.05)
+        engine.recordInsert("h", now: 1.10)
+        XCTAssertEqual(engine.shadow.tail, "abc teh")
+        // The field is full and still reports what it held before.
+        let verdict = verify(engine, "teh", proxy: "abc ")
         XCTAssertEqual(verdict, .awaitingHost)
-        XCTAssertFalse(verdict.allowsInFlowEdit)
-        XCTAssertFalse(verdict.allowsImmediateUndo)
+        XCTAssertFalse(verdict.allowsDestructiveEdit)
+        // The same goes for one character: a hyphen or a space the host never showed.
+        XCTAssertFalse(verify(engine, "h", proxy: "abc ").allowsDestructiveEdit)
     }
 
     func testAContradictoryHostBlocksDestructiveEdits() {
         var engine = makeEngine(hostText: "see ")
         engine.recordInsert("teh", now: 1)
-        XCTAssertEqual(verify(engine, "teh", proxy: "something else", now: 1.01), .awaitingHost)
+        XCTAssertEqual(verify(engine, "teh", proxy: "something else"), .awaitingHost)
 
         var settled = makeEngine(hostText: "see teh")
         settled.autoSpace = .inactive
         XCTAssertEqual(verify(settled, "teh", proxy: "see tea"), .mismatch)
+    }
+
+    func testOnlyAVerifiedTailAllowsADestructiveEdit() {
+        XCTAssertTrue(YapTailVerification.verified.allowsDestructiveEdit)
+        XCTAssertFalse(YapTailVerification.awaitingHost.allowsDestructiveEdit)
+        XCTAssertFalse(YapTailVerification.mismatch.allowsDestructiveEdit)
     }
 
     func testAnAbsentTailAStaleTokenOrAnotherDocumentIsAMismatch() {
@@ -444,7 +531,7 @@ final class YapTextShadowEngineTests: XCTestCase {
         engine.recordCursorMove()
         XCTAssertEqual(
             engine.verifyTail(
-                "the ", proxyBefore: "see the ", hasText: true, documentID: doc, cursorToken: staleToken, now: 1
+                "the ", proxyBefore: "see the ", hasText: true, documentID: doc, cursorToken: staleToken
             ),
             .mismatch
         )
@@ -453,7 +540,7 @@ final class YapTextShadowEngineTests: XCTestCase {
         XCTAssertEqual(
             other.verifyTail(
                 "the ", proxyBefore: "see the ", hasText: true, documentID: "doc-2",
-                cursorToken: other.shadow.cursorToken, now: 1
+                cursorToken: other.shadow.cursorToken
             ),
             .mismatch
         )

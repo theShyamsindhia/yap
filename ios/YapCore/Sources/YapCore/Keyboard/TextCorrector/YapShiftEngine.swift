@@ -91,9 +91,16 @@ public struct YapShiftEngine: Equatable, Sendable {
         chordUsed = false
     }
 
-    /// The Shift touch was cancelled. Nothing changes.
+    /// The Shift touch was cancelled: the system took it away, or the finger slid off the
+    /// keyboard. The key is no longer held and no tap is counted. Letters typed while it was
+    /// down used it as a chord, so a one-shot Shift is spent exactly as when the finger lifts.
     public mutating func cancelHold() {
+        guard isHeld else { return }
         isHeld = false
+        if chordUsed {
+            state = stateBeforeHold == .capsLock ? .capsLock : .off
+            lastTapAt = nil
+        }
         chordUsed = false
     }
 

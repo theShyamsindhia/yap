@@ -235,9 +235,13 @@ public struct YapTrackpadStep: Equatable, Sendable {
     public var firesSelectionHaptic: Bool
     /// The cursor reached an end of the document and some movement was dropped.
     public var clamped: Bool
+    /// The text on the side the finger moved toward is not known, so nothing moved: the
+    /// width of the next grapheme cluster cannot be guessed.
+    public var stoppedForUnknownContext: Bool
 
     public static let none = YapTrackpadStep(
-        graphemeSteps: 0, utf16Offset: 0, firesSelectionHaptic: false, clamped: false
+        graphemeSteps: 0, utf16Offset: 0, firesSelectionHaptic: false, clamped: false,
+        stoppedForUnknownContext: false
     )
 }
 
@@ -354,7 +358,7 @@ public struct YapTrackpadEngine: Equatable, Sendable {
     /// - Parameters:
     ///   - deltaX: Points moved since the last call. Positive is to the right.
     ///   - contextBefore: The text before the cursor. `nil` when it is not known, in which
-    ///     case each step moves one UTF-16 unit. Empty means the start of the document.
+    ///     case nothing moves left. Empty means the start of the document.
     ///   - contextAfter: The text after the cursor, with the same meaning for `nil` and empty.
     public mutating func accumulate(
         deltaX: Double,
@@ -377,9 +381,11 @@ public struct YapTrackpadEngine: Equatable, Sendable {
         let movement = Self.utf16Offset(
             graphemeSteps: whole, contextBefore: contextBefore, contextAfter: contextAfter
         )
-        let clamped = movement.graphemeSteps != whole
-        if clamped {
-            // Travel past an end of the document is not saved up for the way back.
+        let unknown = whole > 0 ? contextAfter == nil : contextBefore == nil
+        let dropped = movement.graphemeSteps != whole
+        if dropped {
+            // Travel past an end of the document, or into text that is not known, is not
+            // saved up for the way back.
             residual = 0
         }
         var fires = false
@@ -392,13 +398,18 @@ public struct YapTrackpadEngine: Equatable, Sendable {
             graphemeSteps: movement.graphemeSteps,
             utf16Offset: movement.utf16Offset,
             firesSelectionHaptic: fires,
-            clamped: clamped
+            clamped: dropped && !unknown,
+            stoppedForUnknownContext: unknown
         )
     }
 
     /// Turns a number of grapheme clusters into the UTF-16 offset that crosses exactly those
     /// clusters, stopping at the end of what is known. An emoji is one step and as many
     /// UTF-16 units as it is wide.
+    ///
+    /// A `nil` context on the side being moved toward moves nothing. The next grapheme
+    /// cluster may be one UTF-16 unit or eleven, and an offset that lands inside an emoji
+    /// leaves the cursor where the next key would break it apart.
     public static func utf16Offset(
         graphemeSteps: Int,
         contextBefore: String?,
@@ -406,7 +417,7 @@ public struct YapTrackpadEngine: Equatable, Sendable {
     ) -> (graphemeSteps: Int, utf16Offset: Int) {
         guard graphemeSteps != 0 else { return (0, 0) }
         if graphemeSteps > 0 {
-            guard let contextAfter else { return (graphemeSteps, graphemeSteps) }
+            guard let contextAfter else { return (0, 0) }
             var moved = 0
             var offset = 0
             for character in contextAfter.prefix(graphemeSteps) {
@@ -415,7 +426,7 @@ public struct YapTrackpadEngine: Equatable, Sendable {
             }
             return (moved, offset)
         }
-        guard let contextBefore else { return (graphemeSteps, graphemeSteps) }
+        guard let contextBefore else { return (0, 0) }
         var moved = 0
         var offset = 0
         for character in contextBefore.suffix(-graphemeSteps) {

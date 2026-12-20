@@ -96,7 +96,7 @@ enum YapOnDeviceRewriter {
             // Greedy decoding: the Mac asks for temperature 0. The same text always gets the
             // same polish, and the model has no room to be creative.
             let options = GenerationOptions(
-                samplingMode: .greedy,
+                sampling: .greedy,
                 temperature: nil,
                 maximumResponseTokens: request.maxTokens
             )

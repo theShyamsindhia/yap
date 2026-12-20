@@ -268,7 +268,14 @@ final class YapSyncManager: ObservableObject {
             }
         }
         commit(next)
-        updateComputePreference { _ in }
+        // Pairing is not consent to send audio. On This iPhone Only nothing is switched on
+        // for the new Mac: Mac Sync says that Mac Compute is there to be turned on.
+        let isNewMac = existing == nil
+        updateComputePreference { preference in
+            if isNewMac {
+                preference.noteNewlyPairedMac()
+            }
+        }
         activity = .idle
         if settingsChanged {
             onDataMerged?()
@@ -1037,7 +1044,37 @@ extension YapSyncManager {
         if case .specificMac(let id) = mode {
             setComputeEnabled(true, for: id)
         }
-        updateComputePreference { $0.mode = mode }
+        updateComputePreference { $0.choose(mode) }
+    }
+
+    /// "Continue" or "Skip for Now" on the setup guide's "Pair your Mac" step: what its
+    /// picker showed is saved as the user's choice. With no Mac paired that is This iPhone
+    /// Only, so a Mac paired later is not used until they say so.
+    func settleOnboardingCompute(selection: YapComputeMode.Kind) {
+        var next = computePreference
+        next.settleOnboarding(selection: selection, pairedMacs: state.macs)
+        if next != computePreference {
+            computePreference = next
+        }
+        // Written even when it is what the default would have been: from here on the mode
+        // is one the user was shown and left, not one nobody chose.
+        store.saveComputePreference(next)
+        yapLog(.sync, "compute.preference", [
+            "mode": next.mode.kind.rawValue,
+            "macs": state.macs.count,
+            "fallback": next.fallbackToDeviceIfUnavailable,
+            "via": "onboarding"
+        ])
+    }
+
+    /// A Mac was paired while on This iPhone Only, and nothing has been decided about it.
+    var offersMacCompute: Bool {
+        computePreference.offersMacCompute(pairedMacs: state.macs)
+    }
+
+    /// The note in Mac Sync was sent away: This iPhone Only it stays.
+    func dismissMacComputeOffer() {
+        updateComputePreference { $0.macComputeOfferPending = false }
     }
 
     /// "Use for Compute" for one Mac.
@@ -1062,9 +1099,11 @@ extension YapSyncManager {
     /// "Auto · Mac Studio", "Mac Studio" or "This iPhone": where the next dictation is
     /// expected to be processed, going by the last check of each Mac.
     var computeBadge: String {
+        // A Mac that was busy when it was last asked is still where the next dictation is
+        // expected to go.
         let ready: Set<UUID>? = computeProbes.isEmpty
             ? nil
-            : Set(computeProbes.values.filter(\.isReady).map(\.macID))
+            : Set(computeProbes.values.filter(\.isUsable).map(\.macID))
         return YapComputeRouter.badge(preference: computePreference, pairedMacs: pairedMacs, reachable: ready)
     }
 
@@ -1145,8 +1184,8 @@ extension YapSyncManager {
         YapPairedMacComputeHook(
             isWanted: { [weak self] in self?.computeRoute.usesMac ?? false },
             prewarm: { [weak self] in self?.prewarmCompute() },
-            run: { [weak self] samples in
-                await self?.offloadDictation(samples16k: samples) ?? .runOnDevice
+            run: { [weak self] samples, deadline in
+                await self?.offloadDictation(samples16k: samples, deadline: deadline) ?? .runOnDevice
             }
         )
     }
@@ -1160,14 +1199,21 @@ extension YapSyncManager {
 
     /// Offers a finished dictation's audio to the paired Macs, in priority order.
     /// `.runOnDevice` means this iPhone does the work, which is never an error.
-    func offloadDictation(samples16k: [Float]) async -> YapComputeOffloadOutcome {
+    ///
+    /// - Parameter deadline: how long all of the Macs get between them. This returns by
+    ///   then whatever they are doing, so there is always time left to do it here.
+    func offloadDictation(
+        samples16k: [Float],
+        deadline: TimeInterval = YapComputeTiming.foregroundDeadline
+    ) async -> YapComputeOffloadOutcome {
         let macs = pairedMacs
         isOffloadingDictation = true
         let report = await compute.offload(
             samples16k: samples16k,
             settings: store.loadSettings(),
             preference: computePreference,
-            pairedMacs: macs
+            pairedMacs: macs,
+            deadline: deadline
         )
         isOffloadingDictation = false
         // The screen's idea of each Mac follows what just happened.
@@ -1182,6 +1228,8 @@ extension YapSyncManager {
             if probe.capabilities == nil {
                 probe.capabilities = macs.first { $0.id == result.macID }?.capabilities
             }
+            // It has just finished this dictation: whatever it was busy with is over.
+            probe.capabilities?.busy = false
             probes[result.macID] = probe
         }
         for attempt in report.attempts {

@@ -1962,13 +1962,21 @@ extension YapSpeechService {
     /// one that answers has done the recognition and the cleaning up, and the local models
     /// are not run at all. When none takes it (switched off, busy, out of reach, too
     /// slow), `onDevice` runs then, and the user never sees that a Mac was tried.
+    ///
+    /// All of the Macs together get one deadline, however many there are. A dictation that
+    /// finishes in the background, or inside an App Intent (the Action Button, the Dynamic
+    /// Island), has `YapIslandDictationTiming.finishSafetyCap` for everything: there the
+    /// Macs get half of it, so this iPhone's own recognizer and clean-up still fit in the
+    /// rest when no Mac answers.
     private func offerToPairedMac(id: UUID, samples: [Float], orElse onDevice: @escaping @MainActor () -> Void) {
         guard let compute = pairedMacCompute, samples.count >= 1_600, compute.isWanted() else {
             onDevice()
             return
         }
+        let isShortOfTime = UIApplication.shared.applicationState != .active || compute.finishesInsideIntent()
+        let deadline = YapComputeTiming.deadline(inBackground: isShortOfTime)
         Task { @MainActor in
-            let outcome = await compute.run(samples)
+            let outcome = await compute.run(samples, deadline)
             // Cancelled or replaced while the Mac was working: its answer is not wanted.
             guard let dictation = self.active, dictation.id == id else { return }
             switch outcome {

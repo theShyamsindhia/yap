@@ -3,9 +3,19 @@ import Foundation
 // The requests of Paired Mac Compute, and the order in which Macs are asked.
 //
 // A dictation is offered to each Mac of the route in turn. A Mac that is switched off for
-// compute (`403 disabled`), busy (`503 busy`), out of reach or too slow hands on to the
-// next; after the last one this iPhone does the work itself. Nothing here is ever shown as
-// an error: the worst case is a dictation that was transcribed on the iPhone.
+// compute (`403 disabled`), busy (`503 busy`), without its speech model (`503 unavailable`),
+// out of reach or too slow hands on to the next; after the last one this iPhone does the
+// work itself. Nothing here is ever shown as an error: the worst case is a dictation that
+// was transcribed on the iPhone.
+//
+// All of the Macs together get one deadline (`YapComputeTiming.deadline`). Each Mac's own
+// time is cut to what is left of it, and when it has passed the request in flight is
+// cancelled and this iPhone takes over, however many Macs had not been asked yet.
+//
+// What is sent is the dictation's audio, and it goes only to a Mac the user paired, over
+// their own network. Privacy Lock has no part in it: that hides transcripts and summaries
+// on screen. The one thing that keeps audio on this iPhone is This iPhone Only, with which
+// nothing in this file is ever reached.
 
 // MARK: - Failures
 
@@ -13,8 +23,10 @@ import Foundation
 public enum YapComputeFailure: Error, Equatable, Sendable {
     /// `403`: "Let paired iPhones use this Mac" is off there.
     case disabled
-    /// `503`: the Mac is in the middle of something else.
+    /// `503` with `code: "busy"`: the Mac is in the middle of something else.
     case busy
+    /// `503` with `code: "unavailable"`: the Mac's speech model is not loaded.
+    case unavailable
     /// The request went out and no answer came back in time.
     case timeout
     /// No address answered.
@@ -31,6 +43,7 @@ public enum YapComputeFailure: Error, Equatable, Sendable {
         switch self {
         case .disabled: return "disabled"
         case .busy: return "busy"
+        case .unavailable: return "unavailable"
         case .timeout: return "timeout"
         case .unreachable: return "unreachable"
         case .unauthorized: return "unauthorized"
@@ -45,12 +58,21 @@ public enum YapComputeFailure: Error, Equatable, Sendable {
         switch self {
         case .disabled: return "Compute is off on this Mac"
         case .busy: return "Busy"
+        case .unavailable: return "Speech model not loaded"
         case .timeout: return "Didn't answer in time"
         case .unreachable: return "Offline"
         case .unauthorized: return "Pair again"
         case .unsupported: return "Update Yap on this Mac"
         case .badResponse, .server: return "Not available"
         }
+    }
+
+    /// The same where the Mac has to be named: "Speech model not loaded on Mac Studio".
+    /// Every other reason already reads right beside the Mac's name.
+    public func summary(on macName: String) -> String {
+        let name = macName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard self == .unavailable, !name.isEmpty else { return summary }
+        return "\(summary) on \(name)"
     }
 }
 
@@ -113,6 +135,35 @@ public enum YapComputeTiming {
     /// What a check found is trusted for this long.
     public static let knownRouteLifetime: TimeInterval = 90
 
+    /// Everything spent on paired Macs for one dictation made with Yap in front, however
+    /// many of them are asked.
+    public static let foregroundDeadline: TimeInterval = 12.0
+    /// The same for a dictation that finishes in the background: from the Action Button or
+    /// the Dynamic Island, where an App Intent keeps Yap awake for
+    /// `YapIslandDictationTiming.finishSafetyCap` and no longer. Half of that is left for
+    /// this iPhone's own recognizer and clean-up when no Mac answers.
+    public static let backgroundDeadline: TimeInterval = 6.0
+    /// With less than this left of the deadline, the next Mac is not asked at all: it could
+    /// not connect, take the audio and answer in the time.
+    public static let minimumAttempt: TimeInterval = 0.8
+
+    /// How long the paired Macs get between them for one dictation.
+    public static func deadline(inBackground: Bool) -> TimeInterval {
+        inBackground ? backgroundDeadline : foregroundDeadline
+    }
+
+    /// How long the next Mac may take, with `remaining` left of the shared deadline: its
+    /// own `budget` or what is left, whichever is less. `nil` when too little is left to
+    /// ask it at all.
+    public static func attemptBudget(
+        remaining: TimeInterval,
+        budget: TimeInterval,
+        minimum: TimeInterval = minimumAttempt
+    ) -> TimeInterval? {
+        guard remaining >= minimum else { return nil }
+        return min(budget, remaining)
+    }
+
     /// The compute budget for `audioSeconds` of audio: eight seconds, and a little more for
     /// every second past the first fifteen.
     public static func budget(audioSeconds: Double) -> TimeInterval {
@@ -159,6 +210,8 @@ public struct YapMacComputeAPI: Sendable {
         switch (response.status, code) {
         case (_, "disabled"): return .disabled
         case (_, "busy"): return .busy
+        // The Mac is free, but has no speech model to transcribe with: not the same as busy.
+        case (503, "unavailable"): return .unavailable
         case (401, _): return .unauthorized
         case (403, _): return .disabled
         case (503, _), (429, _): return .busy
@@ -338,9 +391,20 @@ public struct YapMacComputeProbeResult: Equatable, Sendable {
         endpoint != nil
     }
 
-    /// Reachable, switched on, and its speech model is loaded.
-    public var isReady: Bool {
+    /// Reachable, switched on, and its speech model is loaded: a dictation can be sent
+    /// here, even if this very moment it would have to wait its turn.
+    public var isUsable: Bool {
         isReachable && failure == nil && (capabilities?.isUsable ?? false)
+    }
+
+    /// The Mac said it is dictating, or working for another iPhone, when it was asked.
+    public var isBusy: Bool {
+        failure == .busy || (isReachable && failure == nil && capabilities?.busy == true)
+    }
+
+    /// Usable, and free right now.
+    public var isReady: Bool {
+        isUsable && !isBusy
     }
 
     /// "Wi-Fi · 18 ms", "Tailscale · 44 ms", "Offline".
@@ -350,23 +414,45 @@ public struct YapMacComputeProbeResult: Equatable, Sendable {
         return "\(transport.label) · \(latencyMs) ms"
     }
 
-    /// "Ready", "Compute is off on this Mac", "Offline".
+    /// "Ready", "Busy", "Compute is off on this Mac", "Speech model not loaded", "Offline".
     public var status: String {
         if isReady { return "Ready" }
         if let failure { return failure.summary }
         guard let capabilities else { return isReachable ? "Not available" : "Offline" }
         if !capabilities.enabled { return YapComputeFailure.disabled.summary }
-        return capabilities.asrReady ? "Not available" : "Loading its speech model"
+        if !capabilities.asrReady { return YapComputeFailure.unavailable.summary }
+        return isBusy ? YapComputeFailure.busy.summary : "Not available"
     }
 
-    /// "Mac Studio · Ready · 28 ms · Gemma 4 E2B (MLX)".
+    /// Why this Mac is not ready, as `YapComputeFailure` puts it. `nil` when it is, or when
+    /// nothing more is known than that it is not.
+    public var reason: YapComputeFailure? {
+        if let failure { return failure }
+        guard isReachable, let capabilities else { return nil }
+        if !capabilities.enabled { return .disabled }
+        if !capabilities.asrReady { return .unavailable }
+        return isBusy ? .busy : nil
+    }
+
+    /// The word to show beside how the Mac is reached, when it is not simply ready:
+    /// "Busy". `nil` otherwise.
+    public var statePill: String? {
+        isBusy ? YapComputeFailure.busy.summary : nil
+    }
+
+    /// "Mac Studio · Ready · 28 ms · Gemma 4 E2B (MLX)", "Mac Studio · Busy · 28 ms",
+    /// "Speech model not loaded on Mac Studio · 28 ms".
     public var readout: String {
-        var parts = [macName, status]
+        var parts = reason == .unavailable
+            ? [YapComputeFailure.unavailable.summary(on: macName)]
+            : [macName, status]
         if isReachable, let latencyMs {
             parts.append("\(latencyMs) ms")
         }
-        if isReady, let model = capabilities?.llmModel ?? capabilities?.asrModel, !model.isEmpty {
-            parts.append(model)
+        if isReady, let capabilities, !capabilities.modelSummary.isEmpty {
+            // The polish model when this Mac polishes; otherwise its speech model, and that
+            // its polish is off.
+            parts.append(capabilities.polishModel ?? capabilities.modelSummary)
         }
         return parts.joined(separator: " · ")
     }
@@ -502,6 +588,9 @@ public struct YapComputeOffloadReport: Equatable, Sendable {
     public var unauthorizedMacIDs: [UUID]
     /// The address each Mac that answered was reached at.
     public var reachedEndpoints: [UUID: YapSyncEndpoint]
+    /// The time all of the Macs had between them ran out: the request in flight was
+    /// cancelled, and any Mac not asked yet was never asked.
+    public var deadlineReached: Bool
 
     public init(
         outcome: YapComputeOffloadOutcome,
@@ -510,7 +599,8 @@ public struct YapComputeOffloadReport: Equatable, Sendable {
         ms: Int = 0,
         audioSeconds: Double = 0,
         unauthorizedMacIDs: [UUID] = [],
-        reachedEndpoints: [UUID: YapSyncEndpoint] = [:]
+        reachedEndpoints: [UUID: YapSyncEndpoint] = [:],
+        deadlineReached: Bool = false
     ) {
         self.outcome = outcome
         self.attempts = attempts
@@ -519,15 +609,19 @@ public struct YapComputeOffloadReport: Equatable, Sendable {
         self.audioSeconds = audioSeconds
         self.unauthorizedMacIDs = unauthorizedMacIDs
         self.reachedEndpoints = reachedEndpoints
+        self.deadlineReached = deadlineReached
     }
 
-    /// `ok`, or why the iPhone did the work: `disabled`, `busy`, `timeout`, and
-    /// `fallback_local` for a Mac that was simply not there.
+    /// `ok`, or why the iPhone did the work: `disabled`, `busy`, `unavailable`, `timeout`
+    /// (one Mac's own, or the deadline they share), and `fallback_local` for a Mac that
+    /// was simply not there.
     public var logResult: String {
         if case .processed = outcome { return "ok" }
+        if deadlineReached { return "timeout" }
         switch attempts.last?.failure {
         case .disabled?: return "disabled"
         case .busy?: return "busy"
+        case .unavailable?: return "unavailable"
         case .timeout?: return "timeout"
         default: return "fallback_local"
         }
@@ -548,31 +642,40 @@ public struct YapComputeOffloadReport: Equatable, Sendable {
             "ms": ms,
             "audio_s": (audioSeconds * 10).rounded() / 10,
             "tried": attempts.count + (outcome.result == nil ? 0 : 1),
-            "fallback": outcome == .runOnDevice
+            "fallback": outcome == .runOnDevice,
+            "deadline": deadlineReached
         ]
     }
 }
 
-/// Offers one dictation to the Macs of a route, in order.
+/// Offers one dictation to the Macs of a route, in order, inside one deadline.
 public struct YapComputeOffloader: Sendable {
     private let api: YapMacComputeAPI
     private let connectTimeout: TimeInterval
     private let reachTimeout: TimeInterval
+    private let minimumAttempt: TimeInterval
 
     public init(
         api: YapMacComputeAPI,
         connectTimeout: TimeInterval = YapComputeTiming.connectTimeout,
-        reachTimeout: TimeInterval = YapComputeTiming.reachTimeout
+        reachTimeout: TimeInterval = YapComputeTiming.reachTimeout,
+        minimumAttempt: TimeInterval = YapComputeTiming.minimumAttempt
     ) {
         self.api = api
         self.connectTimeout = connectTimeout
         self.reachTimeout = reachTimeout
+        self.minimumAttempt = minimumAttempt
     }
 
     /// - Parameters:
     ///   - knownEndpoints: where a Mac answered a moment ago (the check made while the user
     ///     was still talking), so finding it again costs nothing.
     ///   - unreachable: Macs that same check found out of reach. They are not waited for.
+    ///   - budget: how long one Mac may take. It is never more than what is left of
+    ///     `deadline`.
+    ///   - deadline: how long all of the Macs get between them, from now. When it passes,
+    ///     whatever is in flight is cancelled and this returns, so the caller can run the
+    ///     dictation on this iPhone. See `YapComputeTiming.deadline(inBackground:)`.
     ///   - encode: packs the audio in a format. `nil` when that format cannot be made, in
     ///     which case raw PCM is sent instead.
     public func run(
@@ -584,9 +687,12 @@ public struct YapComputeOffloader: Sendable {
         knownEndpoints: [UUID: YapSyncEndpoint] = [:],
         unreachable: Set<UUID> = [],
         budget: TimeInterval? = nil,
-        encode: @Sendable (YapOffloadWireFormat) async -> Data?
+        deadline: TimeInterval = YapComputeTiming.foregroundDeadline,
+        encode: @escaping @Sendable (YapOffloadWireFormat) async -> Data?
     ) async -> YapComputeOffloadReport {
         let startedAt = Date()
+        let clock = ContinuousClock()
+        let deadlineAt = clock.now.advanced(by: .milliseconds(Int((max(0, deadline) * 1000).rounded())))
         var report = YapComputeOffloadReport(
             outcome: .runOnDevice,
             targetCount: route.macs.count,
@@ -595,47 +701,85 @@ public struct YapComputeOffloader: Sendable {
         func elapsed(since date: Date = startedAt) -> Int {
             Int((Date().timeIntervalSince(date) * 1000).rounded())
         }
+        /// Seconds left of the deadline every Mac shares.
+        func remaining() -> TimeInterval {
+            let left = clock.now.duration(to: deadlineAt)
+            return max(0, Double(left.components.seconds) + Double(left.components.attoseconds) / 1e18)
+        }
         guard route.usesMac else { return report }
 
         var encoded: [YapOffloadWireFormat: Data] = [:]
         let computeBudget = budget ?? YapComputeTiming.budget(audioSeconds: audioSeconds)
+        let api = api
 
-        for mac in route.macs {
+        macs: for mac in route.macs {
             let attemptStartedAt = Date()
             guard !mac.token.isEmpty else {
                 report.attempts.append(YapComputeAttempt(macID: mac.id, failure: .unauthorized))
                 continue
             }
+            if knownEndpoints[mac.id] == nil, unreachable.contains(mac.id) {
+                report.attempts.append(YapComputeAttempt(macID: mac.id, failure: .unreachable))
+                continue
+            }
+            // Too little of the deadline is left for this Mac, or for any after it.
+            guard remaining() >= minimumAttempt else {
+                report.deadlineReached = true
+                break
+            }
+
             // Where is it? The answer from a moment ago if there is one; otherwise every
             // address is asked at once.
             let endpoint: YapSyncEndpoint
             if let known = knownEndpoints[mac.id] {
                 endpoint = known
-            } else if unreachable.contains(mac.id) {
-                report.attempts.append(YapComputeAttempt(macID: mac.id, failure: .unreachable))
-                continue
-            } else if let reached = await api.firstReachable(mac.endpointCandidates(), timeout: reachTimeout) {
-                endpoint = reached.endpoint
             } else {
-                report.attempts.append(YapComputeAttempt(macID: mac.id, failure: .unreachable, ms: elapsed(since: attemptStartedAt)))
-                continue
+                let reach = min(reachTimeout, remaining())
+                let candidates = mac.endpointCandidates()
+                let found = await Self.within(reach) {
+                    await api.firstReachable(candidates, timeout: reach)
+                }
+                guard let reached = found ?? nil else {
+                    report.attempts.append(YapComputeAttempt(macID: mac.id, failure: .unreachable, ms: elapsed(since: attemptStartedAt)))
+                    continue
+                }
+                endpoint = reached.endpoint
             }
             let transport = YapComputeTransport.classify(endpoint, mac: mac)
 
             // The audio, in a format this Mac reads. Packed once and kept for the next Mac.
             var format = route.audioFormat.wireFormat(audioSeconds: audioSeconds, capabilities: mac.capabilities)
             if encoded[format] == nil {
-                encoded[format] = await encode(format)
+                let wanted = format
+                encoded[format] = await Self.within(remaining()) { await encode(wanted) } ?? nil
             }
             if encoded[format] == nil, format != .pcm16k {
                 format = .pcm16k
                 if encoded[format] == nil {
-                    encoded[format] = await encode(format)
+                    encoded[format] = await Self.within(remaining()) { await encode(.pcm16k) } ?? nil
                 }
             }
             guard let audio = encoded[format], !audio.isEmpty else {
                 report.attempts.append(YapComputeAttempt(macID: mac.id, failure: .badResponse, transport: transport))
                 continue
+            }
+
+            // What this Mac may take: its own budget, or what is left for all of them.
+            guard let time = YapComputeTiming.attemptBudget(
+                remaining: remaining(),
+                budget: computeBudget,
+                minimum: minimumAttempt
+            ) else {
+                // It was found, and there is no time left to wait for its answer.
+                report.reachedEndpoints[mac.id] = endpoint
+                report.attempts.append(YapComputeAttempt(
+                    macID: mac.id,
+                    failure: .timeout,
+                    transport: transport,
+                    ms: elapsed(since: attemptStartedAt)
+                ))
+                report.deadlineReached = true
+                break
             }
 
             let request = YapComputeTranscribeRequest(
@@ -645,24 +789,34 @@ public struct YapComputeOffloader: Sendable {
                 settings: settings,
                 style: style
             )
-            let answer = await api.transcribe(
-                endpoint,
-                token: mac.token,
-                request: request,
-                timeout: computeBudget,
-                connectTimeout: connectTimeout
-            )
+            let token = mac.token
+            let connect = min(connectTimeout, time)
+            // The transport is told how long it has, and is cancelled when that has passed
+            // whether or not it kept to it: the connection is closed, and nothing waits on
+            // a Mac that has gone quiet.
+            let answered = await Self.within(time) {
+                await api.transcribe(
+                    endpoint,
+                    token: token,
+                    request: request,
+                    timeout: time,
+                    connectTimeout: connect
+                )
+            }
+            let answer = answered ?? .failure(.timeout)
             switch answer {
             case .success(let response):
                 report.reachedEndpoints[mac.id] = endpoint
                 let name = response.macName.flatMap { $0.isEmpty ? nil : $0 } ?? mac.macName
+                // A Mac with its polish switched off did not polish, whatever model it has.
+                let polishModel = response.llmModel ?? mac.capabilities?.polishModel
                 let result = YapRemoteComputeResult(
                     rawText: response.rawText,
                     formattedText: response.formattedText,
                     macID: mac.id,
                     macName: name,
                     asrModel: response.asrModel ?? mac.capabilities?.asrModel,
-                    llmModel: response.llmModel ?? mac.capabilities?.llmModel,
+                    llmModel: polishModel,
                     polishApplied: response.polishApplied,
                     audioSeconds: response.audioSeconds ?? audioSeconds,
                     timings: response.timingsMs,
@@ -671,7 +825,7 @@ public struct YapComputeOffloader: Sendable {
                     processedBy: YapProcessedBy.mac(
                         name: name,
                         asrModel: response.asrModel ?? mac.capabilities?.asrModel,
-                        llmModel: response.llmModel ?? mac.capabilities?.llmModel,
+                        llmModel: polishModel,
                         polishApplied: response.polishApplied
                     )
                 )
@@ -692,6 +846,11 @@ public struct YapComputeOffloader: Sendable {
                     transport: transport,
                     ms: elapsed(since: attemptStartedAt)
                 ))
+                if failure == .timeout, remaining() < minimumAttempt {
+                    // Not only this Mac's own time: the deadline all of them share.
+                    report.deadlineReached = true
+                    break macs
+                }
             }
         }
 
@@ -700,5 +859,91 @@ public struct YapComputeOffloader: Sendable {
             report.outcome = .unavailable(macName: chosen.macName)
         }
         return report
+    }
+
+    // MARK: The Deadline
+
+    /// Runs `work` and returns what it made, or `nil` once `seconds` have passed. `work` is
+    /// then cancelled, which closes the connection it is waiting on, and this returns at
+    /// once without waiting for it to wind down. Cancelling the caller cancels `work` too.
+    static func within<Value: Sendable>(
+        _ seconds: TimeInterval,
+        _ work: @escaping @Sendable () async -> Value
+    ) async -> Value? {
+        guard seconds > 0 else { return nil }
+        let race = Race<Value>()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Value?, Never>) in
+                guard race.begin(continuation) else { return }
+                let job = Task {
+                    let value = await work()
+                    race.finish(value)
+                }
+                let timer = Task {
+                    try? await Task.sleep(nanoseconds: UInt64((seconds * 1_000_000_000).rounded()))
+                    guard !Task.isCancelled else { return }
+                    race.finish(nil)
+                }
+                race.attach(job: job, timer: timer)
+            }
+        } onCancel: {
+            race.finish(nil)
+        }
+    }
+
+    /// Whichever of the work and the timer finishes first resumes the caller, once; the
+    /// other is cancelled.
+    private final class Race<Value: Sendable>: @unchecked Sendable {
+        private let lock = NSLock()
+        private var continuation: CheckedContinuation<Value?, Never>?
+        private var job: Task<Void, Never>?
+        private var timer: Task<Void, Never>?
+        private var isOver = false
+
+        /// `false` when the caller was cancelled before the race began.
+        func begin(_ continuation: CheckedContinuation<Value?, Never>) -> Bool {
+            lock.lock()
+            if isOver {
+                lock.unlock()
+                continuation.resume(returning: nil)
+                return false
+            }
+            self.continuation = continuation
+            lock.unlock()
+            return true
+        }
+
+        func attach(job: Task<Void, Never>, timer: Task<Void, Never>) {
+            lock.lock()
+            let over = isOver
+            if !over {
+                self.job = job
+                self.timer = timer
+            }
+            lock.unlock()
+            if over {
+                job.cancel()
+                timer.cancel()
+            }
+        }
+
+        func finish(_ value: Value?) {
+            lock.lock()
+            guard !isOver else {
+                lock.unlock()
+                return
+            }
+            isOver = true
+            let pending = continuation
+            let job = job
+            let timer = timer
+            continuation = nil
+            self.job = nil
+            self.timer = nil
+            lock.unlock()
+            job?.cancel()
+            timer?.cancel()
+            pending?.resume(returning: value)
+        }
     }
 }

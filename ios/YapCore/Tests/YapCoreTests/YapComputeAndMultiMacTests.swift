@@ -130,6 +130,83 @@ final class YapComputeAndMultiMacTests: XCTestCase {
         Data("audio-\(format.rawValue)".utf8)
     }
 
+    /// A transport whose Macs take their time. It pays no attention to the timeout it is
+    /// given: only being cancelled makes it stop early, which is what a deadline has to do
+    /// to a Mac that has gone quiet. It remembers what it was asked, and what was cut off.
+    private final class SlowTransport: YapSyncTransport, @unchecked Sendable {
+        /// What a Mac does with the audio: wait this long, then answer or never answer.
+        struct Behavior {
+            var delay: TimeInterval
+            var answer: YapHTTPResponse?
+        }
+
+        private let lock = NSLock()
+        private var asked: [(host: String, timeout: TimeInterval, connectTimeout: TimeInterval)] = []
+        private var cutOff: [String] = []
+        private let ping: String
+        private let behavior: @Sendable (String) -> Behavior
+
+        init(ping: String, behavior: @escaping @Sendable (String) -> Behavior) {
+            self.ping = ping
+            self.behavior = behavior
+        }
+
+        /// The transcribe requests, in order: who was asked, and how long they were given.
+        var transcribes: [(host: String, timeout: TimeInterval, connectTimeout: TimeInterval)] {
+            lock.lock()
+            defer { lock.unlock() }
+            return asked
+        }
+
+        /// The Macs whose request was cancelled while they were still working.
+        var cancelled: [String] {
+            lock.lock()
+            defer { lock.unlock() }
+            return cutOff
+        }
+
+        func send(_ request: YapHTTPRequest, to endpoint: YapSyncEndpoint, timeout: TimeInterval) async throws -> YapHTTPResponse {
+            try await send(request, to: endpoint, timeout: timeout, connectTimeout: timeout)
+        }
+
+        func send(
+            _ request: YapHTTPRequest,
+            to endpoint: YapSyncEndpoint,
+            timeout: TimeInterval,
+            connectTimeout: TimeInterval
+        ) async throws -> YapHTTPResponse {
+            guard request.path == "/v1/compute/transcribe" else {
+                return YapHTTPResponse(status: 200, body: Data(ping.utf8))
+            }
+            noteAsked(endpoint.name, timeout: timeout, connectTimeout: connectTimeout)
+            let behavior = behavior(endpoint.name)
+            do {
+                try await Task.sleep(nanoseconds: UInt64(behavior.delay * 1_000_000_000))
+            } catch {
+                noteCutOff(endpoint.name)
+                throw error
+            }
+            guard let answer = behavior.answer else { throw YapPeerSyncError.timedOut }
+            return answer
+        }
+
+        private func noteAsked(_ host: String, timeout: TimeInterval, connectTimeout: TimeInterval) {
+            lock.lock()
+            defer { lock.unlock() }
+            asked.append((host, timeout, connectTimeout))
+        }
+
+        private func noteCutOff(_ host: String) {
+            lock.lock()
+            defer { lock.unlock() }
+            cutOff.append(host)
+        }
+    }
+
+    private func isStudio(_ host: String) -> Bool {
+        host == "Mac Studio" || host == "192.168.1.20"
+    }
+
     // MARK: - Migration of a Single-Mac Pairing
 
     func testLegacySingleMacStateShowsItsMacWithoutBeingRewritten() throws {
@@ -810,7 +887,9 @@ final class YapComputeAndMultiMacTests: XCTestCase {
         XCTAssertEqual(report.targetCount, 1)
         XCTAssertEqual(report.logResult, "ok")
         XCTAssertEqual(report.logTransport, "wifi")
-        XCTAssertEqual(report.reachedEndpoints[studioID]?.kind, .bonjour)
+        // Both of its addresses answer the ping at once, so either may be the one that was
+        // used: what matters is that it is one of this Mac's own.
+        XCTAssertTrue(report.reachedEndpoints[studioID].map(studio().isReached(at:)) ?? false)
 
         // A short clip goes as raw PCM, sent once, over the address that answered the ping.
         XCTAssertEqual(transport.paths.filter { $0 == "/v1/compute/transcribe" }.count, 1)
@@ -1156,6 +1235,564 @@ final class YapComputeAndMultiMacTests: XCTestCase {
         tokens.deleteToken()
         XCTAssertNil(tokens.loadToken())
         XCTAssertEqual(tokens.loadToken(for: bookID), "book")
+    }
+
+    // MARK: - One Deadline for Every Mac
+
+    func testTheDeadlineIsSharedAndLeavesRoomForThisIPhone() {
+        XCTAssertEqual(YapComputeTiming.backgroundDeadline, 6, accuracy: 0.001)
+        XCTAssertEqual(YapComputeTiming.foregroundDeadline, 12, accuracy: 0.001)
+        XCTAssertEqual(YapComputeTiming.deadline(inBackground: true), 6, accuracy: 0.001)
+        XCTAssertEqual(YapComputeTiming.deadline(inBackground: false), 12, accuracy: 0.001)
+        XCTAssertEqual(YapComputeTiming.minimumAttempt, 0.8, accuracy: 0.001)
+        // An App Intent keeps Yap awake for twelve seconds. Half of them are left for this
+        // iPhone's own recognizer and clean-up when no Mac answers.
+        XCTAssertLessThanOrEqual(
+            YapComputeTiming.backgroundDeadline,
+            YapIslandDictationTiming.finishSafetyCap / 2
+        )
+
+        // One Mac's time is its own budget or what is left, whichever is less.
+        XCTAssertEqual(YapComputeTiming.attemptBudget(remaining: 6, budget: 8), 6)
+        XCTAssertEqual(YapComputeTiming.attemptBudget(remaining: 6, budget: 30), 6)
+        XCTAssertEqual(YapComputeTiming.attemptBudget(remaining: 12, budget: 8), 8)
+        XCTAssertEqual(YapComputeTiming.attemptBudget(remaining: 2.5, budget: 8), 2.5)
+        XCTAssertEqual(YapComputeTiming.attemptBudget(remaining: 0.8, budget: 8), 0.8)
+        XCTAssertNil(YapComputeTiming.attemptBudget(remaining: 0.79, budget: 8), "too little left to ask another Mac")
+        XCTAssertNil(YapComputeTiming.attemptBudget(remaining: 0, budget: 30))
+
+        // Two Macs that would take 8 s and 30 s get 6 s between them, not 38: the first has
+        // all six, and nothing is left for the second.
+        var remaining = YapComputeTiming.backgroundDeadline
+        var spent: TimeInterval = 0
+        for budget in [8.0, 30.0] {
+            guard let time = YapComputeTiming.attemptBudget(remaining: remaining, budget: budget) else { break }
+            spent += time
+            remaining -= time
+        }
+        XCTAssertEqual(spent, 6, accuracy: 0.001)
+    }
+
+    func testTwoSlowMacsUnderASixSecondCapAreCutOffAtTheDeadlineAndThisIPhoneTakesOver() async {
+        // The Mac Studio would take 8 s and the MacBook 30 s. Neither keeps to the timeout
+        // it is given, so only the deadline can stop them.
+        let transport = SlowTransport(ping: ping) { [isStudio] host in
+            SlowTransport.Behavior(delay: isStudio(host) ? 8 : 30, answer: nil)
+        }
+        let route = YapComputeRouter.route(
+            preference: YapComputePreference(macPriorityOrder: [studioID, bookID]),
+            pairedMacs: [studio(), book()]
+        )
+        let offloader = YapComputeOffloader(api: YapMacComputeAPI(transport: transport), connectTimeout: 0.2, reachTimeout: 0.2)
+
+        let startedAt = Date()
+        let report = await offloader.run(
+            route: route,
+            audioSeconds: 4,
+            settings: YapSettings(),
+            deadline: YapComputeTiming.backgroundDeadline,
+            encode: pcmOnly
+        )
+        let took = Date().timeIntervalSince(startedAt)
+
+        XCTAssertEqual(report.outcome, .runOnDevice, "no error: this iPhone does the work")
+        XCTAssertGreaterThan(took, 5.5, "the first Mac had the whole deadline")
+        XCTAssertLessThan(took, 7.5, "6 s for both, not 8 s + 30 s")
+        XCTAssertTrue(report.deadlineReached)
+        XCTAssertEqual(report.attempts.map(\.macID), [studioID], "the second Mac was never asked")
+        XCTAssertEqual(report.attempts.map(\.failure), [.timeout])
+        XCTAssertEqual(report.logResult, "timeout")
+        XCTAssertEqual(report.targetCount, 2)
+
+        // One request went out, with no more time than the deadline, and it was cancelled.
+        let sent = transport.transcribes
+        XCTAssertEqual(sent.count, 1)
+        XCTAssertTrue(sent.first.map { isStudio($0.host) } ?? false)
+        XCTAssertLessThanOrEqual(sent.first?.timeout ?? .infinity, 6.0)
+        XCTAssertLessThanOrEqual(sent.first?.connectTimeout ?? .infinity, 0.2)
+        // Cancelling is asynchronous: give the request a moment to notice.
+        for _ in 0..<50 where transport.cancelled.isEmpty {
+            try? await Task.sleep(nanoseconds: 20_000_000)
+        }
+        XCTAssertEqual(transport.cancelled.count, 1, "the request in flight was cancelled, not left running")
+    }
+
+    func testTheSecondMacGetsOnlyWhatIsLeftOfTheDeadline() async {
+        // The Mac Studio says it is busy after a second. The MacBook then has what is left
+        // of 3 s, not a budget of its own, and is cut off when that has passed.
+        let transport = SlowTransport(ping: ping) { [isStudio] host in
+            isStudio(host)
+                ? SlowTransport.Behavior(delay: 1.0, answer: YapHTTPResponse(status: 503, body: Data(#"{"code":"busy"}"#.utf8)))
+                : SlowTransport.Behavior(delay: 30, answer: nil)
+        }
+        let route = YapComputeRouter.route(
+            preference: YapComputePreference(macPriorityOrder: [studioID, bookID]),
+            pairedMacs: [studio(), book()]
+        )
+        let offloader = YapComputeOffloader(
+            api: YapMacComputeAPI(transport: transport),
+            connectTimeout: 0.2,
+            reachTimeout: 0.2,
+            minimumAttempt: 0.2
+        )
+
+        let startedAt = Date()
+        let report = await offloader.run(route: route, audioSeconds: 4, settings: YapSettings(), deadline: 3.0, encode: pcmOnly)
+        let took = Date().timeIntervalSince(startedAt)
+
+        XCTAssertEqual(report.outcome, .runOnDevice)
+        XCTAssertGreaterThan(took, 2.5)
+        XCTAssertLessThan(took, 4.5, "3 s for both, whatever each would have taken")
+        XCTAssertEqual(report.attempts.map(\.macID), [studioID, bookID])
+        XCTAssertEqual(report.attempts.map(\.failure), [.busy, .timeout])
+        XCTAssertTrue(report.deadlineReached)
+        XCTAssertEqual(report.logResult, "timeout")
+
+        let sent = transport.transcribes
+        XCTAssertEqual(sent.count, 2)
+        XCTAssertLessThanOrEqual(sent.first?.timeout ?? .infinity, 3.0)
+        XCTAssertLessThanOrEqual(sent.last?.timeout ?? .infinity, 2.05, "the second the first Mac took is gone")
+        XCTAssertGreaterThan(sent.last?.timeout ?? 0, 0)
+    }
+
+    func testAMacIsNotAskedWithTooLittleOfTheDeadlineLeft() async {
+        // The first Mac uses up most of the time. What is left is under the least a Mac
+        // needs, so the second is skipped and this iPhone starts at once.
+        let transport = SlowTransport(ping: ping) { [isStudio] host in
+            isStudio(host)
+                ? SlowTransport.Behavior(delay: 1.5, answer: YapHTTPResponse(status: 503, body: Data(#"{"code":"busy"}"#.utf8)))
+                : SlowTransport.Behavior(delay: 0, answer: YapHTTPResponse(status: 200, body: Data(self.okTranscript.utf8)))
+        }
+        let route = YapComputeRouter.route(
+            preference: YapComputePreference(macPriorityOrder: [studioID, bookID]),
+            pairedMacs: [studio(), book()]
+        )
+        let offloader = YapComputeOffloader(
+            api: YapMacComputeAPI(transport: transport),
+            connectTimeout: 0.2,
+            reachTimeout: 0.2,
+            minimumAttempt: 0.8
+        )
+        // 2 s for both: the first takes 1.5 s of them, and 0.5 s is under the 0.8 s a Mac needs.
+        let report = await offloader.run(route: route, audioSeconds: 4, settings: YapSettings(), deadline: 2.0, encode: pcmOnly)
+
+        XCTAssertEqual(report.outcome, .runOnDevice)
+        XCTAssertEqual(report.attempts.map(\.failure), [.busy])
+        XCTAssertTrue(report.deadlineReached)
+        XCTAssertEqual(transport.transcribes.count, 1, "the MacBook would have answered, and was not asked")
+
+        // With the whole foreground deadline, the same two Macs end with the MacBook's text.
+        let relaxed = await offloader.run(route: route, audioSeconds: 4, settings: YapSettings(), encode: pcmOnly)
+        XCTAssertEqual(relaxed.outcome.result?.macID, bookID)
+        XCTAssertFalse(relaxed.deadlineReached)
+    }
+
+    func testWorkIsCutOffAtItsTimeAndReturnsAtOnce() async {
+        let quick = await YapComputeOffloader.within(2) { 42 }
+        XCTAssertEqual(quick, 42)
+
+        let startedAt = Date()
+        let slow: Int? = await YapComputeOffloader.within(0.15) {
+            try? await Task.sleep(nanoseconds: 5_000_000_000)
+            return 7
+        }
+        XCTAssertNil(slow)
+        XCTAssertLessThan(Date().timeIntervalSince(startedAt), 2.0)
+
+        // Work that does not stop when it is cancelled is still not waited for.
+        let stubborn: Int? = await YapComputeOffloader.within(0.15) {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                DispatchQueue.global().asyncAfter(deadline: .now() + 1.5) { continuation.resume() }
+            }
+            return 9
+        }
+        XCTAssertNil(stubborn)
+        let none: Int? = await YapComputeOffloader.within(0) { 1 }
+        XCTAssertNil(none, "no time, no work")
+    }
+
+    // MARK: - Polish Switched Off, and a Busy Mac
+
+    func testCapabilitiesSayWhenPolishIsOffAndWhenTheMacIsBusy() throws {
+        let body = """
+        {"enabled":true,"macName":"Mac Studio","macModel":"Apple M4 Max","asrModel":"Parakeet TDT v3","asrReady":true,\
+        "formatterReady":true,"repairReady":true,"llmModel":"Gemma 4 E2B (MLX)","llmRunning":false,"llmInstalled":true,\
+        "llmEnabled":false,"supportsAudioFormats":["m4a","wav","pcm16k"],"busy":true}
+        """
+        let off = try JSONDecoder().decode(YapMacComputeCapabilities.self, from: json(body))
+        XCTAssertEqual(off.llmEnabled, false)
+        XCTAssertEqual(off.busy, true)
+        XCTAssertEqual(off.llmModel, "Gemma 4 E2B (MLX)", "what the Mac has is kept; it is just not shown as doing the work")
+        XCTAssertNil(off.polishModel)
+        XCTAssertEqual(off.modelSummary, "Parakeet TDT v3 · Mac AI Polish off")
+        XCTAssertTrue(off.isUsable, "a busy Mac is still one to send a dictation to")
+        XCTAssertEqual(try JSONDecoder().decode(YapMacComputeCapabilities.self, from: JSONEncoder().encode(off)), off)
+
+        // Polish on, and free.
+        let on = try JSONDecoder().decode(
+            YapMacComputeCapabilities.self,
+            from: json(body.replacingOccurrences(of: #""llmEnabled":false"#, with: #""llmEnabled":true"#)
+                .replacingOccurrences(of: #""busy":true"#, with: #""busy":false"#))
+        )
+        XCTAssertEqual(on.llmEnabled, true)
+        XCTAssertEqual(on.busy, false)
+        XCTAssertEqual(on.polishModel, "Gemma 4 E2B (MLX)")
+        XCTAssertEqual(on.modelSummary, "Parakeet TDT v3 · Gemma 4 E2B (MLX)")
+
+        // A Mac from before it said either: nothing is assumed, and nothing changes.
+        let older = try JSONDecoder().decode(
+            YapMacComputeCapabilities.self,
+            from: json(#"{"enabled":true,"asrModel":"Parakeet TDT v3","llmModel":"Gemma 4 E2B (MLX)"}"#)
+        )
+        XCTAssertNil(older.llmEnabled)
+        XCTAssertNil(older.busy)
+        XCTAssertEqual(older.polishModel, "Gemma 4 E2B (MLX)")
+        XCTAssertEqual(older.modelSummary, "Parakeet TDT v3 · Gemma 4 E2B (MLX)")
+        let written = try XCTUnwrap(String(data: JSONEncoder().encode(older), encoding: .utf8))
+        XCTAssertFalse(written.contains("llmEnabled") || written.contains("busy"), "what was not said is not made up")
+
+        // A field of the wrong kind costs that field only.
+        let odd = try JSONDecoder().decode(
+            YapMacComputeCapabilities.self,
+            from: json(#"{"enabled":true,"llmEnabled":"no","busy":3,"asrModel":"Parakeet TDT v3"}"#)
+        )
+        XCTAssertNil(odd.llmEnabled)
+        XCTAssertNil(odd.busy)
+        XCTAssertTrue(odd.isUsable)
+
+        // Polish off and no model at all, and polish off with nothing known of the speech model.
+        XCTAssertEqual(
+            YapMacComputeCapabilities(enabled: true, macName: "Mac", asrModel: "Parakeet v3", llmEnabled: false).modelSummary,
+            "Parakeet v3 · Mac AI Polish off"
+        )
+        XCTAssertEqual(
+            YapMacComputeCapabilities(enabled: true, macName: "Mac", llmModel: "Gemma", llmEnabled: false).modelSummary,
+            "Mac AI Polish off"
+        )
+        XCTAssertNil(YapMacComputeCapabilities(enabled: true, macName: "Mac", llmModel: "  ").polishModel)
+    }
+
+    func testABusyMacShowsBusyAndIsNotCalledReady() async {
+        func probe(_ capabilities: String) async -> YapMacComputeProbeResult {
+            let transport = HostTransport { [ping] _, request in
+                request.path == "/v1/ping"
+                    ? YapHTTPResponse(status: 200, body: Data(ping.utf8))
+                    : YapHTTPResponse(status: 200, body: Data(capabilities.utf8))
+            }
+            let clock = Clock(times: [0, 10, 10.028, 10.028])
+            return await YapMacComputeAPI(transport: transport).probe(studio(), reachTimeout: 0.2, now: { clock.next() })
+        }
+
+        let busy = await probe("""
+        {"enabled":true,"macName":"Mac Studio","asrModel":"Parakeet TDT v3","asrReady":true,\
+        "llmModel":"Gemma 4 E2B (MLX)","llmEnabled":true,"busy":true}
+        """)
+        XCTAssertTrue(busy.isReachable)
+        XCTAssertTrue(busy.isBusy)
+        XCTAssertFalse(busy.isReady, "busy is not ready")
+        XCTAssertTrue(busy.isUsable, "the next dictation is still expected to go there")
+        XCTAssertEqual(busy.status, "Busy")
+        XCTAssertEqual(busy.statePill, "Busy")
+        XCTAssertEqual(busy.reason, .busy)
+        XCTAssertEqual(busy.pill, "Wi-Fi · 28 ms")
+        XCTAssertEqual(busy.readout, "Mac Studio · Busy · 28 ms")
+
+        // Ready, with its polish switched off: the speech model is what is named.
+        let polishOff = await probe("""
+        {"enabled":true,"macName":"Mac Studio","asrModel":"Parakeet TDT v3","asrReady":true,\
+        "llmModel":"Gemma 4 E2B (MLX)","llmInstalled":true,"llmEnabled":false,"busy":false}
+        """)
+        XCTAssertTrue(polishOff.isReady)
+        XCTAssertFalse(polishOff.isBusy)
+        XCTAssertNil(polishOff.statePill)
+        XCTAssertNil(polishOff.reason)
+        XCTAssertEqual(polishOff.status, "Ready")
+        XCTAssertEqual(polishOff.readout, "Mac Studio · Ready · 28 ms · Parakeet TDT v3 · Mac AI Polish off")
+        XCTAssertFalse(polishOff.readout.contains("Gemma"))
+
+        // A Mac that answered a dictation with `503 busy` shows the same.
+        var refused = polishOff
+        refused.failure = .busy
+        XCTAssertTrue(refused.isBusy)
+        XCTAssertFalse(refused.isReady)
+        XCTAssertFalse(refused.isUsable)
+        XCTAssertEqual(refused.statePill, "Busy")
+    }
+
+    func testAMacWithPolishOffIsNotCreditedWithItsLanguageModel() async {
+        // The Mac has Gemma installed and switched off, and its answer names no polish model.
+        var mac = studio()
+        mac.capabilities?.llmEnabled = false
+        let transport = HostTransport { [ping] _, request in
+            request.path == "/v1/ping"
+                ? YapHTTPResponse(status: 200, body: Data(ping.utf8))
+                : YapHTTPResponse(status: 200, body: Data(#"{"rawText":"ship it","formattedText":"Ship it.","asrModel":"Parakeet TDT v3","polishApplied":false}"#.utf8))
+        }
+        let route = YapComputeRouter.route(preference: YapComputePreference(), pairedMacs: [mac])
+        let report = await offloader(transport).run(route: route, audioSeconds: 2, settings: YapSettings(), encode: pcmOnly)
+        XCTAssertEqual(report.outcome.result?.processedBy, "Mac Studio · Parakeet TDT v3")
+        XCTAssertNil(report.outcome.result?.llmModel)
+        XCTAssertFalse(report.deadlineReached)
+    }
+
+    // MARK: - 503: Busy, or No Speech Model
+
+    func testA503SaysWhetherTheMacIsBusyOrHasNoSpeechModel() async {
+        let unavailable = answer(503, #"{"error":"The speech model is not ready on this Mac","code":"unavailable"}"#)
+        let busy = answer(503, #"{"error":"Mac is busy dictating","code":"busy"}"#)
+        XCTAssertEqual(YapMacComputeAPI.failure(for: unavailable), .unavailable)
+        XCTAssertEqual(YapMacComputeAPI.failure(for: busy), .busy)
+        XCTAssertNotEqual(YapComputeFailure.unavailable, .busy)
+        XCTAssertEqual(YapMacComputeAPI.failure(for: answer(503, #"{"code":"UNAVAILABLE"}"#)), .unavailable)
+        XCTAssertEqual(YapMacComputeAPI.failure(for: answer(503, "")), .busy, "a 503 that does not say is taken as busy, as before")
+        XCTAssertEqual(YapMacComputeAPI.failure(for: answer(503, #"{"code":"something_new"}"#)), .busy)
+        XCTAssertEqual(YapMacComputeAPI.failure(for: answer(500, #"{"code":"unavailable"}"#)), .server(500), "only a 503 means it")
+
+        XCTAssertEqual(YapComputeFailure.unavailable.logValue, "unavailable")
+        XCTAssertEqual(YapComputeFailure.unavailable.summary, "Speech model not loaded")
+        XCTAssertEqual(YapComputeFailure.unavailable.summary(on: "Mac Studio"), "Speech model not loaded on Mac Studio")
+        XCTAssertEqual(YapComputeFailure.unavailable.summary(on: "  "), "Speech model not loaded")
+        XCTAssertEqual(YapComputeFailure.busy.summary(on: "Mac Studio"), "Busy")
+        XCTAssertEqual(YapComputeFailure.busy.summary, "Busy")
+
+        // A Mac without its speech model hands on to the next one, like a busy one does.
+        let handsOn = HostTransport { [ping, okTranscript, isStudio] host, request in
+            if request.path == "/v1/ping" { return YapHTTPResponse(status: 200, body: Data(ping.utf8)) }
+            return isStudio(host)
+                ? YapHTTPResponse(status: 503, body: Data(#"{"code":"unavailable"}"#.utf8))
+                : YapHTTPResponse(status: 200, body: Data(okTranscript.replacingOccurrences(of: "Mac Studio", with: "Raj’s MacBook Pro").utf8))
+        }
+        let route = YapComputeRouter.route(
+            preference: YapComputePreference(macPriorityOrder: [studioID, bookID]),
+            pairedMacs: [studio(), book()]
+        )
+        var report = await offloader(handsOn).run(route: route, audioSeconds: 4, settings: YapSettings(), encode: pcmOnly)
+        XCTAssertEqual(report.outcome.result?.macID, bookID)
+        XCTAssertEqual(report.attempts.map(\.failure), [.unavailable])
+        XCTAssertEqual(report.logResult, "ok")
+
+        // Neither has one: this iPhone does the work, and the log says why.
+        let neither = HostTransport { [ping] _, request in
+            request.path == "/v1/ping"
+                ? YapHTTPResponse(status: 200, body: Data(ping.utf8))
+                : YapHTTPResponse(status: 503, body: Data(#"{"code":"unavailable"}"#.utf8))
+        }
+        report = await offloader(neither).run(route: route, audioSeconds: 4, settings: YapSettings(), encode: pcmOnly)
+        XCTAssertEqual(report.outcome, .runOnDevice, "no error: the iPhone does the work")
+        XCTAssertEqual(report.attempts.map(\.failure), [.unavailable, .unavailable])
+        XCTAssertEqual(report.logResult, "unavailable")
+        XCTAssertFalse(report.deadlineReached)
+        XCTAssertEqual(report.reachedEndpoints.count, 2, "they answered: their addresses are good")
+
+        // One of each, in order.
+        let mixed = HostTransport { [ping, isStudio] host, request in
+            if request.path == "/v1/ping" { return YapHTTPResponse(status: 200, body: Data(ping.utf8)) }
+            return YapHTTPResponse(status: 503, body: Data((isStudio(host) ? #"{"code":"unavailable"}"# : #"{"code":"busy"}"#).utf8))
+        }
+        report = await offloader(mixed).run(route: route, audioSeconds: 4, settings: YapSettings(), encode: pcmOnly)
+        XCTAssertEqual(report.outcome, .runOnDevice)
+        XCTAssertEqual(report.attempts.map(\.failure), [.unavailable, .busy])
+        XCTAssertEqual(report.logResult, "busy")
+
+        // Test Compute Connection names the Mac: "Speech model not loaded on Mac Studio".
+        let checked = await YapMacComputeAPI(transport: neither).probe(studio(), reachTimeout: 0.1)
+        XCTAssertEqual(checked.failure, .unavailable)
+        XCTAssertTrue(checked.isReachable)
+        XCTAssertFalse(checked.isReady)
+        XCTAssertFalse(checked.isBusy)
+        XCTAssertEqual(checked.status, "Speech model not loaded")
+        XCTAssertTrue(checked.readout.hasPrefix("Speech model not loaded on Mac Studio"))
+        // The same when its capabilities say so themselves.
+        var loading = YapMacComputeProbeResult(
+            macID: studioID,
+            macName: "Mac Studio",
+            endpoint: YapSyncEndpoint(host: "192.168.1.20", port: 4455),
+            transport: .wifi,
+            latencyMs: 28,
+            capabilities: YapMacComputeCapabilities(enabled: true, macName: "Mac Studio", asrReady: false)
+        )
+        XCTAssertEqual(loading.reason, .unavailable)
+        XCTAssertEqual(loading.status, "Speech model not loaded")
+        XCTAssertEqual(loading.readout, "Speech model not loaded on Mac Studio · 28 ms")
+        loading.capabilities?.asrReady = true
+        XCTAssertEqual(loading.readout, "Mac Studio · Ready · 28 ms")
+    }
+
+    // MARK: - Compute Mode in the Setup Guide
+
+    func testSkippingTheGuideWithNoMacSavesThisIPhoneOnly() {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("YapOnboardingCompute-\(UUID().uuidString)", isDirectory: true)
+        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let suiteName = "com.yap.tests.onboarding-compute.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer {
+            try? FileManager.default.removeItem(at: directory)
+            defaults.removePersistentDomain(forName: suiteName)
+        }
+        func openStore() -> YapSharedStore {
+            YapSharedStore(customContainerURL: directory, customDefaults: defaults, enableDarwinNotifications: false)
+        }
+
+        // Someone new: nothing is saved, which reads as Automatic.
+        let store = openStore()
+        XCTAssertEqual(store.loadComputePreference().mode, .automatic)
+
+        // The "Pair your Mac" step with no Mac paired shows This iPhone Only, and "Skip for
+        // Now" saves exactly that.
+        var preference = store.loadComputePreference()
+        let shown = YapOnboardingPolicy.computeSelection(
+            saved: preference.mode, hasPairedMac: false, choice: nil, pairedFirstMacInGuide: false
+        )
+        XCTAssertEqual(shown, .thisDeviceOnly)
+        preference.settleOnboarding(selection: shown, pairedMacs: [])
+        XCTAssertEqual(preference.mode, .thisDeviceOnly)
+        XCTAssertFalse(preference.macComputeOfferPending)
+        store.saveComputePreference(preference)
+        store.markOnboardingCompleted()
+
+        // It is on file: another launch reads it, not the default.
+        let relaunched = openStore()
+        XCTAssertEqual(relaunched.loadComputePreference().mode, .thisDeviceOnly)
+        XCTAssertEqual(relaunched.loadComputePreference(), preference)
+        XCTAssertTrue(relaunched.hasCompletedOnboarding)
+
+        // A Mac paired later, in Settings, is not sent anything: the mode is untouched and
+        // Mac Sync offers to turn Mac Compute on.
+        var later = relaunched.loadComputePreference()
+        later.noteNewlyPairedMac()
+        later.prune(to: [studio()])
+        XCTAssertEqual(later.mode, .thisDeviceOnly, "pairing is not consent to send audio")
+        XCTAssertFalse(YapComputeRouter.route(preference: later, pairedMacs: [studio()]).usesMac)
+        XCTAssertTrue(later.offersMacCompute(pairedMacs: [studio()]))
+        XCTAssertEqual(YapComputeRouter.badge(preference: later, pairedMacs: [studio()]), "This iPhone")
+        relaunched.saveComputePreference(later)
+        XCTAssertTrue(openStore().loadComputePreference().macComputeOfferPending, "the offer is still there next time")
+
+        // Sent away: This iPhone Only it stays, and it is not offered again.
+        var dismissed = later
+        dismissed.macComputeOfferPending = false
+        XCTAssertFalse(dismissed.offersMacCompute(pairedMacs: [studio()]))
+        XCTAssertEqual(dismissed.mode, .thisDeviceOnly)
+
+        // Taken up in Settings → Compute: that answers it, and the Mac is used.
+        var accepted = later
+        accepted.choose(.automatic)
+        XCTAssertFalse(accepted.offersMacCompute(pairedMacs: [studio()]))
+        XCTAssertTrue(YapComputeRouter.route(preference: accepted, pairedMacs: [studio()]).usesMac)
+
+        // Unpaired again before anything was decided: there is nothing left to offer.
+        var unpaired = later
+        unpaired.prune(to: [])
+        XCTAssertFalse(unpaired.macComputeOfferPending)
+        XCTAssertEqual(unpaired.mode, .thisDeviceOnly)
+    }
+
+    func testPairingInTheGuideShowsAutomaticAndContinueSavesWhatIsShown() {
+        // The first Mac is paired on the step: the picker moves to Automatic, whatever was
+        // saved, where it can be seen.
+        for saved in [YapComputeMode.automatic, .thisDeviceOnly] {
+            XCTAssertEqual(
+                YapOnboardingPolicy.computeSelection(saved: saved, hasPairedMac: true, choice: nil, pairedFirstMacInGuide: true),
+                .automatic
+            )
+        }
+        // It can be moved straight back, and back again.
+        XCTAssertEqual(
+            YapOnboardingPolicy.computeSelection(saved: .automatic, hasPairedMac: true, choice: .thisDeviceOnly, pairedFirstMacInGuide: true),
+            .thisDeviceOnly
+        )
+        XCTAssertEqual(
+            YapOnboardingPolicy.computeSelection(saved: .thisDeviceOnly, hasPairedMac: true, choice: .automatic, pairedFirstMacInGuide: false),
+            .automatic
+        )
+        // The guide run again with a Mac already paired shows what is saved.
+        XCTAssertEqual(
+            YapOnboardingPolicy.computeSelection(saved: .thisDeviceOnly, hasPairedMac: true, choice: nil, pairedFirstMacInGuide: false),
+            .thisDeviceOnly
+        )
+        XCTAssertEqual(
+            YapOnboardingPolicy.computeSelection(saved: .specificMac(studioID), hasPairedMac: true, choice: nil, pairedFirstMacInGuide: false),
+            .specificMac
+        )
+        // With no Mac nothing but this iPhone can be shown, whatever was tapped before.
+        XCTAssertEqual(
+            YapOnboardingPolicy.computeSelection(saved: .automatic, hasPairedMac: false, choice: .automatic, pairedFirstMacInGuide: true),
+            .thisDeviceOnly
+        )
+
+        // Continue saves what was showing.
+        var preference = YapComputePreference(mode: .thisDeviceOnly, macComputeOfferPending: true)
+        preference.settleOnboarding(selection: .automatic, pairedMacs: [studio()])
+        XCTAssertEqual(preference.mode, .automatic)
+        XCTAssertFalse(preference.macComputeOfferPending, "a choice made in the guide answers the offer")
+        XCTAssertEqual(preference.macPriorityOrder, [studioID])
+
+        preference = YapComputePreference()
+        preference.settleOnboarding(selection: .thisDeviceOnly, pairedMacs: [studio()])
+        XCTAssertEqual(preference.mode, .thisDeviceOnly, "paired for sync, and nothing sent for compute")
+        XCTAssertFalse(preference.offersMacCompute(pairedMacs: [studio()]), "it was decided right there")
+        XCTAssertFalse(YapComputeRouter.route(preference: preference, pairedMacs: [studio()]).usesMac)
+
+        // A Mac chosen by name before is kept; the guide never picks one itself.
+        preference = YapComputePreference(mode: .specificMac(studioID))
+        preference.settleOnboarding(selection: .specificMac, pairedMacs: [studio(), book()])
+        XCTAssertEqual(preference.mode, .specificMac(studioID))
+        XCTAssertEqual(
+            YapOnboardingPolicy.computeMode(leavingWith: .specificMac, saved: .automatic, hasPairedMac: true),
+            .automatic
+        )
+        XCTAssertEqual(
+            YapOnboardingPolicy.computeMode(leavingWith: .automatic, saved: .automatic, hasPairedMac: false),
+            .thisDeviceOnly
+        )
+    }
+
+    func testPairingAMacOutsideTheGuideNeverChangesTheMode() throws {
+        var deviceOnly = YapComputePreference(mode: .thisDeviceOnly)
+        deviceOnly.noteNewlyPairedMac()
+        XCTAssertEqual(deviceOnly.mode, .thisDeviceOnly)
+        XCTAssertTrue(deviceOnly.macComputeOfferPending)
+
+        // Already on Automatic: there is nothing to offer.
+        var automatic = YapComputePreference()
+        automatic.noteNewlyPairedMac()
+        XCTAssertEqual(automatic.mode, .automatic)
+        XCTAssertFalse(automatic.macComputeOfferPending)
+        XCTAssertFalse(automatic.offersMacCompute(pairedMacs: [studio()]))
+
+        // A preference saved by a build from before the offer still reads.
+        let older = try JSONDecoder().decode(
+            YapComputePreference.self,
+            from: json(#"{"mode":{"kind":"thisDeviceOnly"},"fallbackToDeviceIfUnavailable":true,"macPriorityOrder":[]}"#)
+        )
+        XCTAssertEqual(older.mode, .thisDeviceOnly)
+        XCTAssertFalse(older.macComputeOfferPending)
+        var kept = deviceOnly
+        kept.prune(to: [studio()])
+        XCTAssertEqual(try JSONDecoder().decode(YapComputePreference.self, from: JSONEncoder().encode(kept)), kept)
+    }
+
+    // MARK: - Pairing PIN
+
+    func testThePairingPINIsSubmittedByItsSixthDigit() {
+        XCTAssertEqual(YapPairingPIN.length, 6)
+        XCTAssertEqual(YapPairingPIN.digits(in: "123456"), "123456")
+        XCTAssertEqual(YapPairingPIN.digits(in: "123 456"), "123456", "pasted with a space")
+        XCTAssertEqual(YapPairingPIN.digits(in: "123-456\n"), "123456")
+        XCTAssertEqual(YapPairingPIN.digits(in: "PIN: 12345678"), "123456", "no more than six")
+        XCTAssertEqual(YapPairingPIN.digits(in: "12a3"), "123")
+        XCTAssertEqual(YapPairingPIN.digits(in: "١٢٣٤٥٦"), "123456", "a number pad that writes its digits another way")
+        XCTAssertEqual(YapPairingPIN.digits(in: ""), "")
+        XCTAssertEqual(YapPairingPIN.digits(in: "½⑩"), "")
+
+        XCTAssertFalse(YapPairingPIN.submitsAutomatically("12345", isPairing: false), "five digits wait for the sixth")
+        XCTAssertTrue(YapPairingPIN.submitsAutomatically("123456", isPairing: false), "the sixth digit pairs")
+        XCTAssertFalse(YapPairingPIN.submitsAutomatically("123456", isPairing: true), "never twice at once")
+        XCTAssertFalse(YapPairingPIN.submitsAutomatically("", isPairing: false), "a cleared field after a wrong PIN submits nothing")
+        XCTAssertFalse(YapPairingPIN.isComplete("12 456"))
+        XCTAssertFalse(YapPairingPIN.isComplete("١٢٣٤٥٦"), "not until it is written the Mac's way")
+        XCTAssertTrue(YapPairingPIN.isComplete(YapPairingPIN.digits(in: "١٢٣٤٥٦")))
     }
 
     // MARK: - Onboarding

@@ -58,7 +58,14 @@ struct YapRootView: View {
         // takes in someone who was already using Yap when the guide arrived, and has never
         // been through it. Skip is how they say they don't need it, and it is not shown
         // at launch again.
-        .fullScreenCover(isPresented: $isShowingOnboarding) {
+        //
+        // "Auto-Start on App Open" waits for the guide: it is asked once the guide is off
+        // the screen, finished or skipped, and not before. Someone who updates with the
+        // switch on gets the guide first and Ambient Listening after it. Asking is safe to
+        // repeat: it starts nothing that is already on, and only once per launch.
+        .fullScreenCover(isPresented: $isShowingOnboarding, onDismiss: {
+            model.startAmbientAtLaunchIfAsked()
+        }) {
             OnboardingFlowView()
                 .environmentObject(model)
                 .environmentObject(model.sync)

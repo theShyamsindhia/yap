@@ -16,16 +16,20 @@ final class YapVibesModel: ObservableObject {
     func attach(to app: YapAppModel) {
         self.app = app
         subscriptions.removeAll()
-        let locked = app.$settings.map(\.privacyLockEnabled).removeDuplicates()
+        // Privacy Lock and "Real-Photo Day Covers": the two settings Vibes is built from.
+        let switches = app.$settings
+            .map { Switches(privacyLockEnabled: $0.privacyLockEnabled, useRealPhotoDayCovers: $0.useRealPhotoDayCovers) }
+            .removeDuplicates()
         // The values come from the publishers, not from the model: `@Published` announces a
         // change before it is stored. Nothing is debounced, so turning Privacy Lock on takes
-        // the summaries off the screen in the same pass.
-        Publishers.CombineLatest4(app.$turns, app.$history, app.$meetings, locked)
+        // the summaries off the screen in the same pass, and turning "Real-Photo Day Covers"
+        // off takes the photos off the covers.
+        Publishers.CombineLatest4(app.$turns, app.$history, app.$meetings, switches)
             .combineLatest(app.sync.$macVibes, YapVisualCaptureService.shared.$moments)
             .sink { [weak self] local, mac, photos in
                 self?.rebuild(
                     mac: mac, turns: local.0, dictations: local.1, sessions: local.2, photos: photos,
-                    privacyLockEnabled: local.3
+                    switches: local.3
                 )
             }
             .store(in: &subscriptions)
@@ -41,8 +45,16 @@ final class YapVibesModel: ObservableObject {
             dictations: app.history,
             sessions: app.meetings,
             photos: YapVisualCaptureService.shared.moments,
-            privacyLockEnabled: app.settings.privacyLockEnabled
+            switches: Switches(
+                privacyLockEnabled: app.settings.privacyLockEnabled,
+                useRealPhotoDayCovers: app.settings.useRealPhotoDayCovers
+            )
         )
+    }
+
+    private struct Switches: Equatable {
+        var privacyLockEnabled: Bool
+        var useRealPhotoDayCovers: Bool
     }
 
     private func rebuild(
@@ -51,8 +63,9 @@ final class YapVibesModel: ObservableObject {
         dictations: [YapDictationItem],
         sessions: [YapMeetingSession],
         photos: [YapVisualMoment],
-        privacyLockEnabled: Bool
+        switches: Switches
     ) {
+        let privacyLockEnabled = switches.privacyLockEnabled
         let store = app?.store ?? .shared
         let next = YapLocalVibesBuilder.snapshot(
             mac: mac,
@@ -64,7 +77,9 @@ final class YapVibesModel: ObservableObject {
             // the ones it answered for, and the days one was sent for with no answer.
             privateCoverArtworkIDs: privacyLockEnabled ? store.privateCoverArtworkIDs() : [],
             privateCoverDays: privacyLockEnabled ? store.privateCoverDays() : [],
-            privacyLockEnabled: privacyLockEnabled
+            privacyLockEnabled: privacyLockEnabled,
+            // Off: no photo is a day's cover, here or as the Mac's copy of it.
+            useRealPhotoDayCovers: switches.useRealPhotoDayCovers
         )
         // The time it was built changes every time for Vibes without a Mac; that alone is
         // not worth redrawing the page for.

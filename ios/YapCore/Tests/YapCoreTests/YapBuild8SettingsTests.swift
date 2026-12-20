@@ -455,4 +455,554 @@ final class YapBuild8SettingsTests: XCTestCase {
         XCTAssertFalse(pruned.thinClientStreamingEnabled, "choosing a mode does not turn streaming back on")
         XCTAssertFalse(pruned.skipEagerLocalModelLoad)
     }
+
+    // MARK: - Auto-Start on App Open
+
+    /// The switch is asked at launch, or once the setup guide is off the screen. Whichever
+    /// comes first is the one look there is.
+    func testAmbientAutoStartsOncePerLaunch() {
+        var autoStart = YapAmbientAutoStart()
+        XCTAssertFalse(autoStart.wasConsidered)
+        XCTAssertTrue(autoStart.consider(
+            isEnabled: true, isAmbientListening: false, isMeetingActive: false, isMicrophoneOrScreenTaken: false
+        ))
+        XCTAssertTrue(autoStart.wasConsidered)
+        // Asked again, after the guide is dismissed or by a second scene: nothing more.
+        XCTAssertFalse(autoStart.consider(
+            isEnabled: true, isAmbientListening: false, isMeetingActive: false, isMicrophoneOrScreenTaken: false
+        ))
+    }
+
+    func testAmbientAutoStartNeverStartsWhatIsAlreadyOn() {
+        var listening = YapAmbientAutoStart()
+        XCTAssertFalse(listening.consider(
+            isEnabled: true, isAmbientListening: true, isMeetingActive: false, isMicrophoneOrScreenTaken: false
+        ))
+        var meeting = YapAmbientAutoStart()
+        XCTAssertFalse(meeting.consider(
+            isEnabled: true, isAmbientListening: false, isMeetingActive: true, isMicrophoneOrScreenTaken: false
+        ))
+        var dictating = YapAmbientAutoStart()
+        XCTAssertFalse(dictating.consider(
+            isEnabled: true, isAmbientListening: false, isMeetingActive: false, isMicrophoneOrScreenTaken: true
+        ))
+        // The look was used up each time: Ambient does not come on a while into using Yap.
+        for var used in [listening, meeting, dictating] {
+            XCTAssertTrue(used.wasConsidered)
+            XCTAssertFalse(used.consider(
+                isEnabled: true, isAmbientListening: false, isMeetingActive: false, isMicrophoneOrScreenTaken: false
+            ))
+        }
+    }
+
+    /// With the switch off nothing is used up, so turning it on during the setup guide
+    /// still counts when the guide is dismissed.
+    func testAmbientAutoStartWaitsForTheSwitch() {
+        var autoStart = YapAmbientAutoStart()
+        XCTAssertFalse(autoStart.consider(
+            isEnabled: false, isAmbientListening: false, isMeetingActive: false, isMicrophoneOrScreenTaken: false
+        ))
+        XCTAssertFalse(autoStart.wasConsidered)
+        XCTAssertTrue(autoStart.consider(
+            isEnabled: true, isAmbientListening: false, isMeetingActive: false, isMicrophoneOrScreenTaken: false
+        ))
+    }
+
+    // MARK: - Resume After Calls & Dictation
+
+    private func afterInterruption(
+        autoResume: Bool,
+        ambient: Bool = true,
+        meeting: Bool = false,
+        bridge: Bool = false,
+        systemAllowsResume: Bool = true
+    ) -> YapAmbientResumePolicy.Decision {
+        YapAmbientResumePolicy.afterInterruption(
+            autoResume: autoResume,
+            isAmbientListening: ambient,
+            isMeetingActive: meeting,
+            keepsBridgeWarm: bridge,
+            systemAllowsResume: systemAllowsResume
+        )
+    }
+
+    func testAmbientIsPickedUpAgainAfterACallWhenTheSwitchIsOn() {
+        XCTAssertEqual(
+            afterInterruption(autoResume: true),
+            .init(endsAmbientListening: false, revivesEngine: true)
+        )
+        // The default.
+        XCTAssertEqual(
+            afterInterruption(autoResume: YapSettings().autoResumeAmbientAfterInterruption),
+            .init(endsAmbientListening: false, revivesEngine: true)
+        )
+    }
+
+    func testAmbientEndsAfterACallWhenTheSwitchIsOff() {
+        // Not left paused, and the microphone is not brought back for it.
+        XCTAssertEqual(
+            afterInterruption(autoResume: false),
+            .init(endsAmbientListening: true, revivesEngine: false)
+        )
+    }
+
+    /// iOS does not always allow the audio to resume. Nothing is started then, and with
+    /// the switch off Ambient Listening still ends: coming back to Yap must not start it.
+    func testWhenIOSDoesNotAllowResumingNothingIsStarted() {
+        XCTAssertEqual(
+            afterInterruption(autoResume: true, systemAllowsResume: false),
+            .init(endsAmbientListening: false, revivesEngine: false)
+        )
+        XCTAssertEqual(
+            afterInterruption(autoResume: false, systemAllowsResume: false),
+            .init(endsAmbientListening: true, revivesEngine: false)
+        )
+    }
+
+    /// The switch is about Ambient Listening. A meeting being recorded carries on after
+    /// the call, and so does the keyboard's voice bridge.
+    func testAMeetingAndTheVoiceBridgeCarryOnWithTheSwitchOff() {
+        XCTAssertEqual(
+            afterInterruption(autoResume: false, ambient: true, meeting: true),
+            .init(endsAmbientListening: true, revivesEngine: true),
+            "Ambient underneath the meeting ends; the meeting gets its microphone back"
+        )
+        XCTAssertEqual(
+            afterInterruption(autoResume: false, ambient: false, meeting: true),
+            .init(endsAmbientListening: false, revivesEngine: true)
+        )
+        XCTAssertEqual(
+            afterInterruption(autoResume: false, ambient: true, bridge: true),
+            .init(endsAmbientListening: true, revivesEngine: true)
+        )
+        XCTAssertEqual(
+            afterInterruption(autoResume: false, ambient: false, bridge: true),
+            .init(endsAmbientListening: false, revivesEngine: true)
+        )
+    }
+
+    func testNothingIsEndedOrStartedWhenNothingWasRunning() {
+        for autoResume in [true, false] {
+            XCTAssertEqual(
+                afterInterruption(autoResume: autoResume, ambient: false),
+                .init(endsAmbientListening: false, revivesEngine: false)
+            )
+        }
+    }
+
+    /// While an interruption is unanswered the capture takes nothing in, whatever brings
+    /// the microphone back; answered, it does again.
+    func testAnInterruptedCaptureTakesNothingInUntilItIsAnswered() {
+        var gate = YapCaptureGate()
+        gate.begin()
+        XCTAssertTrue(gate.admitsAudio)
+        XCTAssertTrue(gate.setPaused(true, reason: .interruption))
+        XCTAssertFalse(gate.admitsAudio)
+        // A dictation during the call comes and goes; the capture is still held.
+        gate.setPaused(true, reason: .dictation)
+        gate.setPaused(false, reason: .dictation)
+        XCTAssertFalse(gate.admitsAudio)
+        XCTAssertTrue(gate.setPaused(false, reason: .interruption))
+        XCTAssertTrue(gate.admitsAudio)
+        // Ended instead: there is nothing left to lift.
+        gate.setPaused(true, reason: .interruption)
+        gate.end()
+        XCTAssertFalse(gate.setPaused(false, reason: .interruption))
+        XCTAssertFalse(gate.admitsAudio)
+    }
+
+    // MARK: - Real-Photo Day Covers
+
+    private var utc: Calendar {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(identifier: "UTC")!
+        return calendar
+    }
+
+    private let coverNow = Date(timeIntervalSince1970: 1_800_000_000)
+    private let teal = YapVibesPalette(
+        dominant: YapVibesRGBColor(r: 0.1, g: 0.6, b: 0.6),
+        secondary: YapVibesRGBColor(r: 0.0, g: 0.3, b: 0.4),
+        accent: YapVibesRGBColor(r: 0.5, g: 0.9, b: 0.9)
+    )
+    private let macPalette = YapVibesPalette(
+        dominant: YapVibesRGBColor(r: 0.8, g: 0.2, b: 0.2),
+        secondary: YapVibesRGBColor(r: 0.4, g: 0.1, b: 0.1),
+        accent: YapVibesRGBColor(r: 1, g: 0.6, b: 0.6)
+    )
+
+    private func coverMoment(
+        _ kind: YapVisualMomentKind,
+        daysAgo: Int = 0,
+        caption: String? = nil,
+        ocr: String? = nil,
+        receipt: YapMediaReceipt? = nil
+    ) -> YapVisualMoment {
+        let takenAt = coverNow.addingTimeInterval(-Double(daysAgo) * 86_400 - 600)
+        var moment = YapVisualMoment(
+            capturedAt: takenAt,
+            kind: kind,
+            // The day on this iPhone, which is in UTC here wherever the tests are run.
+            dateKey: YapVibesDates.dayKey(for: takenAt, calendar: utc),
+            caption: caption,
+            ocrText: ocr,
+            useAsDayCover: true,
+            dominantPalette: teal
+        )
+        moment.macReceipt = receipt
+        return moment
+    }
+
+    private func dayKey(daysAgo: Int) -> String {
+        YapVibesDates.dayKey(for: coverNow.addingTimeInterval(-Double(daysAgo) * 86_400), calendar: utc)
+    }
+
+    private func covers(
+        mac: YapVibesSnapshot?,
+        moments: [YapVisualMoment],
+        useRealPhotoDayCovers: Bool,
+        privacyLockEnabled: Bool = false
+    ) -> YapVibesSnapshot {
+        YapLocalVibesBuilder.snapshot(
+            mac: mac, turns: [], dictations: [], visualMoments: moments,
+            privacyLockEnabled: privacyLockEnabled,
+            useRealPhotoDayCovers: useRealPhotoDayCovers,
+            now: coverNow, calendar: utc
+        )
+    }
+
+    /// The default leaves everything as it was: the switch is on, and the photo is the cover.
+    func testAPhotoIsTheCoverWhileRealPhotoDayCoversIsOn() throws {
+        let photo = coverMoment(.dayCover, caption: "Team lunch")
+        let asBefore = YapLocalVibesBuilder.snapshot(
+            mac: nil, turns: [], dictations: [], visualMoments: [photo],
+            privacyLockEnabled: false, now: coverNow, calendar: utc
+        )
+        let on = covers(mac: nil, moments: [photo], useRealPhotoDayCovers: true)
+        XCTAssertEqual(on, asBefore)
+        let day = try XCTUnwrap(on.days.first)
+        XCTAssertEqual(day.localCoverFilename, photo.imageFilename)
+        XCTAssertEqual(day.palette, teal)
+        XCTAssertEqual(day.caption, "Team lunch")
+    }
+
+    /// Off, the photo is not a cover: the day keeps what the Mac painted for it, its
+    /// colors and its caption, and names no file on this iPhone.
+    func testWithRealPhotoDayCoversOffADayKeepsTheMacsPaintedCover() throws {
+        let painted = String(repeating: "ab", count: 16)
+        let mac = YapVibesSnapshot(
+            generatedAt: YapVibesDates.iso(coverNow), macName: "Studio", timeZone: "UTC",
+            days: [YapVibesDay(
+                date: dayKey(daysAgo: 0), title: "Today", caption: "Painted by the Mac", turnCount: 12,
+                palette: macPalette, artworkId: painted, artworkEtag: "v1", artworkSource: "home"
+            )]
+        )
+        let photo = coverMoment(.dayCover, caption: "Team lunch")
+
+        let off = covers(mac: mac, moments: [photo], useRealPhotoDayCovers: false)
+        let day = try XCTUnwrap(off.days.first)
+        XCTAssertNil(day.localCoverFilename)
+        XCTAssertEqual(day.artworkId, painted)
+        XCTAssertEqual(day.artworkEtag, "v1")
+        XCTAssertEqual(day.palette, macPalette, "the Mac's colors, not the photo's")
+        XCTAssertEqual(day.caption, "Painted by the Mac")
+        XCTAssertEqual(day.turnCount, 12)
+
+        // On, the same day shows the photo.
+        let on = covers(mac: mac, moments: [photo], useRealPhotoDayCovers: true)
+        XCTAssertEqual(on.days.first?.localCoverFilename, photo.imageFilename)
+        XCTAssertEqual(on.days.first?.palette, teal)
+    }
+
+    /// With no Mac there is no painted cover: a day that has only a photo is not made for
+    /// it, and one that is there already shows its own colors.
+    func testWithRealPhotoDayCoversOffAPhotoMakesNoDayOfItsOwn() {
+        let photo = coverMoment(.dayCover, caption: "Team lunch")
+        let off = covers(mac: nil, moments: [photo], useRealPhotoDayCovers: false)
+        XCTAssertTrue(off.days.isEmpty)
+        XCTAssertEqual(off, covers(mac: nil, moments: [], useRealPhotoDayCovers: false))
+        XCTAssertFalse(covers(mac: nil, moments: [photo], useRealPhotoDayCovers: true).days.isEmpty)
+    }
+
+    /// Sent to the Mac, the photo became the Mac's cover of that day, and the Mac names it
+    /// like any painted one. Off, that copy is not shown either.
+    func testWithRealPhotoDayCoversOffTheMacsCopyOfThePhotoIsLeftOutToo() throws {
+        let photoArt = String(repeating: "cd", count: 16)
+        let painted = String(repeating: "ab", count: 16)
+        let mac = YapVibesSnapshot(
+            generatedAt: YapVibesDates.iso(coverNow), macName: "Studio", timeZone: "UTC",
+            days: [
+                YapVibesDay(
+                    date: dayKey(daysAgo: 0), title: "Today", caption: "A photo from your iPhone.", turnCount: 9,
+                    palette: macPalette, artworkId: photoArt, artworkEtag: "e-9", artworkSource: "home"
+                ),
+                YapVibesDay(
+                    date: dayKey(daysAgo: 1), title: "Yesterday", caption: "Painted by the Mac",
+                    palette: macPalette, artworkId: painted, artworkEtag: "v1", artworkSource: "home"
+                ),
+            ]
+        )
+        let photo = coverMoment(.dayCover, receipt: YapMediaReceipt(
+            attachedTo: "day", artworkId: photoArt, artworkEtag: "e-9", dayCoverUpdated: true
+        ))
+
+        let off = covers(mac: mac, moments: [photo], useRealPhotoDayCovers: false)
+        let today = try XCTUnwrap(off.days.first { $0.date == dayKey(daysAgo: 0) })
+        XCTAssertNil(today.localCoverFilename)
+        XCTAssertNil(today.artworkId)
+        XCTAssertNil(today.artworkEtag)
+        XCTAssertNil(today.artworkSource)
+        XCTAssertNil(today.caption)
+        // The day is still there, drawn in the colors it came with.
+        XCTAssertEqual(today.title, "Today")
+        XCTAssertEqual(today.turnCount, 9)
+        XCTAssertEqual(today.palette, macPalette)
+        XCTAssertFalse(off.artworkToPrefetch().contains { $0.id == photoArt })
+        // A day the Mac painted is left alone.
+        let yesterday = try XCTUnwrap(off.days.first { $0.date == dayKey(daysAgo: 1) })
+        XCTAssertEqual(yesterday.artworkId, painted)
+        XCTAssertEqual(yesterday.caption, "Painted by the Mac")
+
+        // A photo that is the cover no longer says nothing about the day's cover now.
+        var former = photo
+        former.useAsDayCover = false
+        former.kind = .ambientPhoto
+        let afterwards = covers(mac: mac, moments: [former], useRealPhotoDayCovers: false)
+        XCTAssertEqual(afterwards.days.first { $0.date == dayKey(daysAgo: 0) }?.artworkId, photoArt)
+
+        // On, the Mac's copy is named as before.
+        let on = covers(mac: mac, moments: [photo], useRealPhotoDayCovers: true)
+        XCTAssertEqual(on.days.first { $0.date == dayKey(daysAgo: 0) }?.artworkId, photoArt)
+    }
+
+    /// Privacy Lock hides the same things whichever way the switch is: the Mac's copy of
+    /// a private photo, by its artwork and by its day, and what was said about it.
+    func testPrivacyLockHidesTheSameCoversWithRealPhotoDayCoversOff() throws {
+        let boardArt = String(repeating: "ef", count: 16)
+        let painted = String(repeating: "ab", count: 16)
+        let goneArt = String(repeating: "12", count: 16)
+        let mac = YapVibesSnapshot(
+            generatedAt: YapVibesDates.iso(coverNow), macName: "Studio", timeZone: "UTC",
+            days: [
+                YapVibesDay(
+                    date: dayKey(daysAgo: 0), title: "Today", caption: "Layoff plan",
+                    palette: macPalette, artworkId: boardArt, artworkEtag: "e-1", artworkSource: "home"
+                ),
+                YapVibesDay(
+                    date: dayKey(daysAgo: 1), title: "Yesterday", caption: "Painted by the Mac",
+                    palette: macPalette, artworkId: painted, artworkEtag: "v1", artworkSource: "home"
+                ),
+                // A private photo that is no longer on this iPhone.
+                YapVibesDay(
+                    date: dayKey(daysAgo: 2), title: "Before", caption: "Salaries",
+                    palette: macPalette, artworkId: goneArt, artworkEtag: "v2", artworkSource: "home"
+                ),
+            ]
+        )
+        let board = coverMoment(.whiteboard, caption: "Keep quiet", ocr: "Layoff plan", receipt: YapMediaReceipt(
+            attachedTo: "meeting", artworkId: boardArt, artworkEtag: "e-1", dayCoverUpdated: true
+        ))
+        XCTAssertTrue(board.isHiddenByPrivacyLock)
+
+        func locked(_ useRealPhotoDayCovers: Bool) -> YapVibesSnapshot {
+            YapLocalVibesBuilder.snapshot(
+                mac: mac, turns: [], dictations: [], visualMoments: [board],
+                privateCoverArtworkIDs: [goneArt],
+                privacyLockEnabled: true,
+                useRealPhotoDayCovers: useRealPhotoDayCovers,
+                now: coverNow, calendar: utc
+            )
+        }
+        for snapshot in [locked(false), locked(true)] {
+            let today = try XCTUnwrap(snapshot.days.first { $0.date == dayKey(daysAgo: 0) })
+            XCTAssertNil(today.localCoverFilename)
+            XCTAssertNil(today.artworkId)
+            XCTAssertNil(today.caption)
+            let before = try XCTUnwrap(snapshot.days.first { $0.date == dayKey(daysAgo: 2) })
+            XCTAssertNil(before.artworkId)
+            XCTAssertNil(before.caption)
+            let yesterday = try XCTUnwrap(snapshot.days.first { $0.date == dayKey(daysAgo: 1) })
+            XCTAssertEqual(yesterday.artworkId, painted)
+            XCTAssertTrue(snapshot.ambientLocked)
+        }
+        // The one difference the switch makes under the lock: the photo's colors.
+        XCTAssertEqual(locked(true).days.first { $0.date == dayKey(daysAgo: 0) }?.palette, teal)
+        XCTAssertEqual(locked(false).days.first { $0.date == dayKey(daysAgo: 0) }?.palette, macPalette)
+    }
+
+    /// A picture taken to be a cover is the one photo Privacy Lock leaves on a day. With
+    /// the switch off it is not shown, locked or not.
+    func testAPlainCoverTheLockAllowsIsStillLeftOutWithTheSwitchOff() {
+        let view = coverMoment(.dayCover, caption: "Do not show")
+        XCTAssertFalse(view.isHiddenByPrivacyLock)
+        let lockedOn = covers(mac: nil, moments: [view], useRealPhotoDayCovers: true, privacyLockEnabled: true)
+        XCTAssertEqual(lockedOn.days.first?.localCoverFilename, view.imageFilename)
+        XCTAssertNil(lockedOn.days.first?.caption)
+
+        for locked in [true, false] {
+            let off = covers(mac: nil, moments: [view], useRealPhotoDayCovers: false, privacyLockEnabled: locked)
+            XCTAssertTrue(off.days.allSatisfy { $0.localCoverFilename == nil })
+        }
+    }
+
+    /// A day the Mac has heard of a private cover for is hidden under the lock even when
+    /// the Mac has not answered yet, with the switch off as with it on.
+    func testADayAPrivateCoverWasSentForStaysHiddenWithTheSwitchOff() throws {
+        let unanswered = String(repeating: "34", count: 16)
+        let mac = YapVibesSnapshot(
+            generatedAt: YapVibesDates.iso(coverNow), macName: "Studio", timeZone: "UTC",
+            days: [YapVibesDay(
+                date: dayKey(daysAgo: 0), title: "Today", caption: "Board notes",
+                palette: macPalette, artworkId: unanswered, artworkEtag: "v1", artworkSource: "home"
+            )]
+        )
+        let board = coverMoment(.whiteboard, ocr: "Board notes")
+        let snapshot = YapLocalVibesBuilder.snapshot(
+            mac: mac, turns: [], dictations: [], visualMoments: [],
+            privateCoverDays: [YapPrivateCoverDay(moment: board)],
+            privacyLockEnabled: true,
+            useRealPhotoDayCovers: false,
+            now: coverNow, calendar: utc
+        )
+        let day = try XCTUnwrap(snapshot.days.first)
+        XCTAssertNil(day.artworkId)
+        XCTAssertNil(day.caption)
+        XCTAssertNil(day.localCoverFilename)
+    }
+
+    // MARK: - Save Snaps to Photos
+
+    func testAPhotoIsSavedToPhotosOnlyWithTheSwitchOnAndTheLockOff() {
+        XCTAssertNil(YapPhotosSavePolicy.refusal(saveSnapsToPhotos: true, privacyLockEnabled: false))
+        XCTAssertEqual(YapPhotosSavePolicy.refusal(saveSnapsToPhotos: false, privacyLockEnabled: false), .settingOff)
+        XCTAssertEqual(YapPhotosSavePolicy.refusal(saveSnapsToPhotos: true, privacyLockEnabled: true), .privacyLock)
+        XCTAssertEqual(YapPhotosSavePolicy.refusal(saveSnapsToPhotos: false, privacyLockEnabled: true), .privacyLock)
+        // Off by default: nothing leaves Yap unasked.
+        XCTAssertEqual(YapPhotosSavePolicy.refusal(for: YapSettings()), .settingOff)
+        XCTAssertEqual(
+            Set(YapPhotosSavePolicy.Refusal.allCases.map(\.rawValue)),
+            ["setting_off", "privacy_lock", "cancelled"]
+        )
+    }
+
+    /// The settings a save is asked against, changed from the test as the user would.
+    private final class LiveSettings: @unchecked Sendable {
+        private let lock = NSLock()
+        private var settings: YapSettings
+
+        init(saveSnapsToPhotos: Bool = true, privacyLockEnabled: Bool = false) {
+            settings = YapSettings(privacyLockEnabled: privacyLockEnabled, saveSnapsToPhotos: saveSnapsToPhotos)
+        }
+
+        var value: YapSettings {
+            lock.lock()
+            defer { lock.unlock() }
+            return settings
+        }
+
+        func change(_ edit: (inout YapSettings) -> Void) {
+            lock.lock()
+            edit(&settings)
+            lock.unlock()
+        }
+    }
+
+    func testNoSaveToPhotosBeginsUnderPrivacyLockOrWithTheSwitchOff() {
+        let locked = LiveSettings(privacyLockEnabled: true)
+        XCTAssertNil(YapPhotoSaveGate(settings: { locked.value }).begin())
+        let off = LiveSettings(saveSnapsToPhotos: false)
+        XCTAssertNil(YapPhotoSaveGate(settings: { off.value }).begin())
+
+        let on = LiveSettings()
+        let gate = YapPhotoSaveGate(settings: { on.value })
+        XCTAssertNotNil(gate.begin())
+        XCTAssertEqual(gate.pendingCount, 1)
+    }
+
+    /// Privacy Lock comes on while iOS is asking for permission, or while the Photos
+    /// library has the change: the save is asked again at each step and told no.
+    func testPrivacyLockTurnedOnMidSaveStopsItAtItsNextStep() throws {
+        let settings = LiveSettings()
+        let gate = YapPhotoSaveGate(settings: { settings.value })
+        let ticket = try XCTUnwrap(gate.begin())
+        XCTAssertNil(gate.refusal(for: ticket), "before the permission prompt")
+
+        settings.change { $0.privacyLockEnabled = true }
+        // The setting alone stops it, before anything has been told to cancel.
+        XCTAssertEqual(gate.refusal(for: ticket), .privacyLock, "before the change is handed over")
+        XCTAssertEqual(gate.refusal(for: ticket), .privacyLock, "inside the change block")
+    }
+
+    /// Called off when the lock came on, a save stays called off: the lock being turned
+    /// off again before its next step does not let it through.
+    func testASaveCalledOffByPrivacyLockStaysCalledOff() throws {
+        let settings = LiveSettings()
+        let gate = YapPhotoSaveGate(settings: { settings.value })
+        let first = try XCTUnwrap(gate.begin())
+        let second = try XCTUnwrap(gate.begin())
+        XCTAssertEqual(gate.pendingCount, 2)
+
+        settings.change { $0.privacyLockEnabled = true }
+        XCTAssertEqual(gate.cancelAll(), 2)
+        XCTAssertEqual(gate.pendingCount, 0)
+        XCTAssertEqual(gate.cancelAll(), 0)
+
+        settings.change { $0.privacyLockEnabled = false }
+        XCTAssertEqual(gate.refusal(for: first), .cancelled)
+        XCTAssertEqual(gate.refusal(for: second), .cancelled)
+
+        // A photo taken after the lock is off again is saved like any other.
+        let later = try XCTUnwrap(gate.begin())
+        XCTAssertNil(gate.refusal(for: later))
+        gate.finish(later)
+        XCTAssertEqual(gate.pendingCount, 0)
+        XCTAssertEqual(gate.refusal(for: later), .cancelled, "a finished save has no further step")
+    }
+
+    func testTurningSaveSnapsOffMidSaveStopsItToo() throws {
+        let settings = LiveSettings()
+        let gate = YapPhotoSaveGate(settings: { settings.value })
+        let ticket = try XCTUnwrap(gate.begin())
+        settings.change { $0.saveSnapsToPhotos = false }
+        XCTAssertEqual(gate.refusal(for: ticket), .settingOff)
+    }
+
+    /// The gate reads the settings as they are saved, so a lock set from Yap Keyboard, in
+    /// another process, stops a save here before the app has taken the change over.
+    func testTheGateFollowsSettingsSavedInTheSharedStore() throws {
+        let (store, cleanup) = makeStore()
+        defer { cleanup() }
+        var settings = store.loadSettings()
+        settings.saveSnapsToPhotos = true
+        store.saveSettings(settings)
+
+        let gate = YapPhotoSaveGate(settings: { store.loadSettings() })
+        let ticket = try XCTUnwrap(gate.begin())
+        XCTAssertNil(gate.refusal(for: ticket))
+
+        settings.privacyLockEnabled = true
+        store.saveSettings(settings)
+        XCTAssertEqual(gate.refusal(for: ticket), .privacyLock)
+        XCTAssertNil(gate.begin())
+    }
+
+    /// The Photos library runs its change block on a queue of its own, while the main
+    /// thread may be turning the lock on.
+    func testTheGateIsAskedFromManyThreadsAtOnce() {
+        let settings = LiveSettings()
+        let gate = YapPhotoSaveGate(settings: { settings.value })
+        let tickets = (0..<64).compactMap { _ in gate.begin() }
+        XCTAssertEqual(tickets.count, 64)
+        DispatchQueue.concurrentPerform(iterations: 64) { index in
+            if index == 32 {
+                settings.change { $0.privacyLockEnabled = true }
+                gate.cancelAll()
+            }
+            _ = gate.refusal(for: tickets[index])
+            gate.finish(tickets[index])
+        }
+        XCTAssertEqual(gate.pendingCount, 0)
+        XCTAssertTrue(tickets.allSatisfy { gate.refusal(for: $0) == .cancelled })
+        XCTAssertNil(gate.begin())
+    }
 }

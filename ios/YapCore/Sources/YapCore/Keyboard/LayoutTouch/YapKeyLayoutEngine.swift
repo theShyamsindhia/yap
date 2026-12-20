@@ -37,6 +37,8 @@ public enum YapKeyLayoutEngine {
     public static let ribbonDomainCellRange: ClosedRange<CGFloat> = 54...62
     public static let ribbonVerticalTolerance: CGFloat = 90
     public static let ribbonCancelMargin: CGFloat = 14
+    /// How far a default cell's middle may be from its key's and still count as centred.
+    public static let ribbonCentringTolerance: CGFloat = 0.01
 
     static let letterRows: [[String]] = [
         ["q", "w", "e", "r", "t", "y", "u", "i", "o", "p"],
@@ -65,7 +67,8 @@ public enum YapKeyLayoutEngine {
         let layer = request.keyboardType.resolvedLayer(request.layer)
         var metrics = YapKeyboardMetrics.resolve(availableWidth: width, isCompactLandscape: request.isCompactLandscape)
         let returnKey = YapReturnKeyState(
-            type: request.returnKeyType, isEnabled: request.returnKeyEnabled, compact: metrics.isCompact
+            type: request.returnKeyType, keyboardType: request.keyboardType,
+            isEnabled: request.returnKeyEnabled, compact: metrics.isCompact
         )
 
         let naturalHeight = metrics.naturalHeight
@@ -146,9 +149,12 @@ public enum YapKeyLayoutEngine {
     /// The row of alternates over a long-pressed key. Nil when the key offers none.
     ///
     /// A key in the left half grows the row to its right, one in the right half to its
-    /// left, with the default item over the key. When the side margins leave no room for
-    /// that, the row is pushed inward and the default item moves along it to stay over the
-    /// key, the rest wrapping round to its other side.
+    /// left, with the default item centred over the key. When the side margins leave no
+    /// room for that, a row of domains narrows its cells to the least their range allows,
+    /// and if that is not enough, or the cells are single characters sized to their key,
+    /// the default item moves along the row, the rest wrapping round to its other side.
+    /// Only a row that cannot be centred at all, such as nine cells on a 320 pt deck or a
+    /// key hard against the side margin, is left with its default cell off-centre.
     public static func alternateRibbonGeometry(
         for key: YapKeySpec,
         in snapshot: YapKeyLayoutSnapshot,
@@ -194,8 +200,22 @@ public enum YapKeyLayoutEngine {
         // The end nearest the key first, then one cell further in at a time.
         let slots = expandsRight ? Array(0..<fan.count) : Array((0..<fan.count).reversed())
         var chosen: (slot: Int, items: [String], cells: [CGRect])?
+        // Centred on the key with as few items wrapped as possible: at the usual widths if
+        // they fit, and for domains at the narrowest permitted before another is wrapped.
+        let widthChoices = source.contains(where: YapKeyAlternates.isDomain) ? [false, true] : [false]
+        centred: for slot in slots {
+            for narrowest in widthChoices {
+                let candidate = arrangement(slot: slot, narrowest: narrowest)
+                if abs(candidate.cells[slot].midX - cap.midX) <= ribbonCentringTolerance {
+                    chosen = (slot, candidate.items, candidate.cells)
+                    break centred
+                }
+            }
+        }
+        // No arrangement centres it. Settle for the default cell being over the key's
+        // middle, and failing that for the one that comes nearest.
         var nearest: (slot: Int, items: [String], cells: [CGRect], distance: CGFloat)?
-        search: for narrowest in [false, true] {
+        search: for narrowest in [false, true] where chosen == nil {
             for slot in slots {
                 let candidate = arrangement(slot: slot, narrowest: narrowest)
                 let cell = candidate.cells[slot]

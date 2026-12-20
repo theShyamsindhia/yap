@@ -221,6 +221,72 @@ final class YapTouchArbiterTests: XCTestCase {
         XCTAssertEqual(script.log.characterCommits.map(\.base), ["t", "h"])
     }
 
+    func testARolledFingerIsScoredAgainstTheLetterTheOlderFingerJustTyped() {
+        var script = YapTouchScript()
+        let g = script.snapshot.typing("g")
+        let h = script.snapshot.typing("h")
+        // 4 pt left of H's keycap, in the gap that belongs to G.
+        let sliver = CGPoint(x: h.visualFrame.minX - 4, y: g.visualFrame.midY)
+        XCTAssertEqual(script.snapshot.hitKey(at: sliver)?.id, g.id)
+
+        // The field ends in "a" as far as the host has said: after "a" the sliver is G.
+        script.arbiter.hitboxContext.previousCharacter = "a"
+        XCTAssertEqual(
+            YapAdaptiveHitboxEngine.resolveTouchDown(at: sliver, in: script.snapshot, context: script.arbiter.hitboxContext).key?.id,
+            g.id
+        )
+
+        // T is down and is typed by the finger that lands in the sliver. That finger is
+        // scored after "t", so it is H: "th", not "tg".
+        script.down(1, "t", time: 0)
+        let second = script.down(2, at: sliver, time: 0.03)
+        XCTAssertEqual(second.first, .typed("t", key: .character("t"), touchID: 1))
+        XCTAssertEqual(script.arbiter.hitboxContext.previousCharacter, "t")
+        XCTAssertEqual(script.arbiter.touches[1].currentKey, h.id)
+        XCTAssertEqual(second[4], .highlight(touchID: 2, key: h.id))
+        script.up(2, time: 0.06)
+        script.up(1, time: 0.09)
+        XCTAssertEqual(script.text, "th")
+        XCTAssertEqual(script.arbiter.hitboxContext.previousCharacter, "h")
+
+        // With nothing older to type first, the host's own context stands.
+        script.arbiter.hitboxContext.previousCharacter = "a"
+        script.down(3, at: sliver, time: 1)
+        XCTAssertEqual(script.up(3, time: 1.05).committedText, "g")
+    }
+
+    func testARolledFingerDoesNotInheritAStaleWordState() {
+        var script = YapTouchScript()
+        let space = script.snapshot.required(.space)
+        // 1 pt above Space's touch area: Space only while the word so far is a whole one.
+        let above = CGPoint(x: space.visualFrame.midX, y: space.hitFrame.minY - 1)
+        let letter = script.snapshot.hitKey(at: above)!
+        XCTAssertEqual(letter.role, .character)
+        script.arbiter.hitboxContext = YapAdaptiveHitboxContext(previousCharacter: "e", wordState: .completeValidWord)
+        XCTAssertEqual(
+            YapAdaptiveHitboxEngine.resolveTouchDown(at: above, in: script.snapshot, context: script.arbiter.hitboxContext).key?.id,
+            .space
+        )
+
+        // "the" was whole, but R is typed first by rollover: "ther" is not known to be.
+        script.down(1, "r", time: 0)
+        let second = script.down(2, at: above, time: 0.03)
+        XCTAssertEqual(second.committedText, "r")
+        XCTAssertEqual(script.arbiter.hitboxContext.wordState, .unknown)
+        XCTAssertEqual(script.arbiter.hitboxContext.previousCharacter, "r")
+        XCTAssertEqual(script.arbiter.touches[1].role, .character)
+        XCTAssertFalse(second.contains(.feedback(.keyDown(.space))))
+        script.up(2, time: 0.06)
+        script.up(1, time: 0.09)
+        XCTAssertFalse(script.log.contains(.commitSpace(touchID: 2)))
+
+        // Space and Return move the context on as well.
+        script.tap(3, key: .space, time: 1)
+        XCTAssertEqual(script.arbiter.hitboxContext.previousCharacter, " ")
+        script.tap(4, key: .return, time: 2)
+        XCTAssertEqual(script.arbiter.hitboxContext.previousCharacter, "\n")
+    }
+
     // MARK: - Shift
 
     func testAHeldShiftCapitalisesEveryLetterUntilItLifts() {
@@ -252,20 +318,105 @@ final class YapTouchArbiterTests: XCTestCase {
         XCTAssertEqual(script.text, "ABTHc")
     }
 
-    func testALetterStillDownWhenShiftLiftsIsTypedAsACapitalFirst() {
+    func testALetterStillDownWhenShiftLiftsIsNotHurriedAndKeepsItsCapital() {
         var script = YapTouchScript()
         script.down(1, key: .shift, time: 0)
         script.down(2, "t", time: 0.1)
-        let lift = script.up(1, time: 0.2)
-        XCTAssertEqual(lift, [
-            .typed("T", key: .character("t"), touchID: 2, base: "t"),
-            .highlight(touchID: 2, key: nil),
-            .dismissCallout(touchID: 2, linger: 0),
+        // Shift lifting types nothing: T is still under its own finger.
+        XCTAssertEqual(script.up(1, time: 0.2), [
             .highlight(touchID: 1, key: nil),
             .shiftHoldEnded(touchID: 1, wasChord: true)
         ])
-        XCTAssertEqual(script.up(2, time: 0.3), [])
+        XCTAssertEqual(script.text, "")
+        XCTAssertFalse(script.arbiter.isShiftHeld)
+        XCTAssertEqual(script.arbiter.touches.map(\.id), [2])
+        XCTAssertFalse(script.arbiter.touches[0].committed)
+        XCTAssertEqual(script.arbiter.touches[0].currentKey, .character("t"))
+
+        // It types on its own lift, an ordinary one, and says Shift was held for it.
+        XCTAssertEqual(script.up(2, time: 0.3), [
+            .typed("T", key: .character("t"), touchID: 2, base: "t", chord: true),
+            .highlight(touchID: 2, key: nil),
+            .dismissCallout(touchID: 2, linger: 0.065)
+        ])
         XCTAssertEqual(script.text, "T")
+    }
+
+    func testShiftLiftingLetsALetterPressedUnderItSlideToAnotherKey() {
+        // Shift↓ e↓ Shift↑ slide(e→r) r↑ types R, once.
+        var script = YapTouchScript()
+        let e = script.snapshot.typing("e")
+        let r = script.snapshot.typing("r")
+        script.down(1, key: .shift, time: 0)
+        script.down(2, "e", time: 0.05)
+
+        let shiftUp = script.up(1, time: 0.10)
+        XCTAssertEqual(shiftUp, [.highlight(touchID: 1, key: nil), .shiftHoldEnded(touchID: 1, wasChord: true)])
+        XCTAssertFalse(shiftUp.hasCommit)
+        XCTAssertEqual(script.arbiter.touches.map(\.id), [2])
+        XCTAssertEqual(script.arbiter.touches[0].currentKey, e.id)
+        XCTAssertFalse(script.arbiter.touches[0].committed)
+
+        // The finger goes on being followed, and still shows a capital.
+        XCTAssertEqual(script.move(2, toKey: "r", time: 0.15), [
+            .highlight(touchID: 2, key: r.id),
+            .updateCallout(touchID: 2, geometry: YapKeyLayoutEngine.calloutGeometry(for: r, in: script.snapshot)!, label: "R")
+        ])
+        XCTAssertEqual(script.up(2, time: 0.20), [
+            .typed("R", key: r.id, touchID: 2, base: "r", chord: true),
+            .highlight(touchID: 2, key: nil),
+            .dismissCallout(touchID: 2, linger: 0.065)
+        ])
+        XCTAssertEqual(script.text, "R")
+        XCTAssertEqual(script.log.characterCommits.count, 1)
+        XCTAssertFalse(script.arbiter.isUppercase)
+        script.tap(3, "a", time: 1)
+        XCTAssertEqual(script.text, "Ra")
+    }
+
+    func testALetterHeldPastShiftCanStillBeDraggedOffOrOpenItsAlternates() {
+        // Dragged off the keyboard after Shift lifts: nothing is typed.
+        var dragged = YapTouchScript()
+        dragged.down(1, key: .shift, time: 0)
+        dragged.down(2, "e", time: 0.05)
+        dragged.up(1, time: 0.10)
+        let escape = dragged.move(2, to: CGPoint(x: 100, y: dragged.snapshot.deckTop - 40), time: 0.15)
+        XCTAssertEqual(escape, [.highlight(touchID: 2, key: nil), .dismissCallout(touchID: 2, linger: 0)])
+        XCTAssertEqual(dragged.up(2, time: 0.20), [])
+        XCTAssertEqual(dragged.text, "")
+        XCTAssertFalse(dragged.log.hasCommit)
+
+        // Held on: its alternates open 375 ms after it landed, as capitals.
+        var held = YapTouchScript()
+        held.down(1, key: .shift, time: 0)
+        held.down(2, "e", time: 0.05)
+        held.up(1, time: 0.10)
+        XCTAssertEqual(held.arbiter.nextDeadline, 0.425)
+        XCTAssertEqual(held.tick(0.424), [])
+        guard case .openAlternates(2, let ribbon, 0)? = held.tick(0.425).last else { return XCTFail("did not open") }
+        XCTAssertEqual(ribbon.items.joined(), "EÈÉÊËĒĖĘ")
+        held.move(2, to: CGPoint(x: ribbon.cellFrames[2].midX, y: ribbon.keyFrame.midY), time: 0.5)
+        XCTAssertEqual(held.up(2, time: 0.6).committedText, "É")
+        XCTAssertEqual(held.text, "É")
+    }
+
+    func testTheLetterAfterOneHeldPastShiftIsLowercase() {
+        // Shift↓ t↓ Shift↑ h↓: T by rollover, still a capital, and H lands lowercase.
+        var script = YapTouchScript()
+        script.arbiter.shiftMode = .once
+        script.down(1, key: .shift, time: 0)
+        script.down(2, "t", time: 0.05)
+        script.up(1, time: 0.10)
+        // The chord used the one-letter Shift up, though T has not been typed yet.
+        XCTAssertEqual(script.arbiter.shiftMode, .off)
+        let second = script.down(3, "h", time: 0.15)
+        XCTAssertEqual(second.first, .typed("T", key: .character("t"), touchID: 2, base: "t", chord: true))
+        guard case .showCallout(3, _, "h")? = second.last else { return XCTFail("\(second)") }
+        script.up(3, time: 0.20)
+        XCTAssertEqual(script.up(2, time: 0.25), [])
+        XCTAssertEqual(script.text, "Th")
+        // A letter tapped while Shift is still down needs no such mark: the host knows.
+        XCTAssertEqual(script.log.characterCommits.map(\.isShiftChord), [true, false])
     }
 
     func testSpaceStillDownWhenShiftLiftsWaitsForItsOwnLift() {
@@ -461,16 +612,81 @@ final class YapTouchArbiterTests: XCTestCase {
         XCTAssertEqual(script.text, "12 3")
     }
 
-    func testASymbolStillHeldWhen123LiftsIsTypedBeforeTheLayerGoesBack() {
+    func testLifting123GoesBackToLettersAtOnceAndASymbolStillHeldKeepsItsSymbol() {
+        var script = YapTouchScript()
+        let u = script.snapshot.typing("u")
+        script.down(1, key: .layerToggle, time: 0)
+        let seven = script.snapshot.typing("7")
+        XCTAssertEqual(seven.visualFrame, u.visualFrame)
+        script.down(2, "7", time: 0.1)
+
+        // Letters are back the moment 123 lifts. Nothing is typed by that.
+        XCTAssertEqual(script.up(1, time: 0.2), [
+            .highlight(touchID: 1, key: nil),
+            .layerChanged(.letters, cause: .chordEnded)
+        ])
+        XCTAssertEqual(script.arbiter.layer, .letters)
+        XCTAssertEqual(script.text, "")
+        // The finger still holds the 7 it pressed, not the U now drawn under it.
+        XCTAssertEqual(script.arbiter.touches[0].currentKey, seven.id)
+        XCTAssertEqual(script.move(2, to: CGPoint(x: seven.visualFrame.midX + 2, y: seven.visualFrame.midY - 2), time: 0.25), [])
+        XCTAssertEqual(script.arbiter.touches[0].currentKey, seven.id)
+
+        let lift = script.up(2, time: 0.3)
+        XCTAssertEqual(lift, [
+            .typed("7", key: seven.id, touchID: 2),
+            .highlight(touchID: 2, key: nil),
+            .dismissCallout(touchID: 2, linger: 0.065)
+        ])
+        XCTAssertEqual(lift.layerChanges, [])
+        XCTAssertEqual(script.text, "7")
+        XCTAssertEqual(script.arbiter.layer, .letters)
+    }
+
+    func testTheFingerAfterAHeld123LiftsLandsOnLetters() {
+        // 123↓ 7↓ 123↑ Q-position↓ 7↑ Q-position↑ types "7q", never "71".
+        var script = YapTouchScript()
+        let qPosition = script.snapshot.center("q")
+        script.down(1, key: .layerToggle, time: 0)
+        XCTAssertEqual(script.snapshot.center("1"), qPosition)
+        script.down(2, "7", time: 0.10)
+        XCTAssertEqual(script.up(1, time: 0.15).layerChanges, [.letters])
+
+        let next = script.down(3, at: qPosition, time: 0.20)
+        // 7 goes first, by rollover, and the new finger is on Q.
+        XCTAssertEqual(next.first, .typed("7", key: .character("7"), touchID: 2))
+        XCTAssertEqual(next.characterCommits.count, 1)
+        XCTAssertEqual(next.layerChanges, [])
+        XCTAssertEqual(script.arbiter.touches.last?.currentKey, .character("q"))
+        guard case .showCallout(3, _, "q")? = next.last else { return XCTFail("\(next)") }
+
+        XCTAssertEqual(script.up(2, time: 0.25), [])
+        XCTAssertEqual(script.up(3, time: 0.30).committedText, "q")
+        XCTAssertEqual(script.text, "7q")
+        XCTAssertEqual(script.arbiter.layer, .letters)
+        XCTAssertEqual(script.log.layerChanges, [.numbers, .letters])
+
+        // The same with 7 lifted before the next finger lands.
+        var lifted = YapTouchScript()
+        lifted.down(1, key: .layerToggle, time: 0)
+        lifted.down(2, "7", time: 0.10)
+        lifted.up(1, time: 0.15)
+        XCTAssertEqual(lifted.up(2, time: 0.20).committedText, "7")
+        lifted.tap(3, "q", time: 0.25)
+        XCTAssertEqual(lifted.text, "7q")
+    }
+
+    func testASymbolHeldPastItsLayerFollowsASlideOntoTheLettersNowShowing() {
         var script = YapTouchScript()
         script.down(1, key: .layerToggle, time: 0)
         script.down(2, "7", time: 0.1)
-        XCTAssertEqual(script.up(1, time: 0.2).layerChanges, [])
-        XCTAssertEqual(script.arbiter.layer, .numbers)
-        let lift = script.up(2, time: 0.3)
-        XCTAssertEqual(lift.committedText, "7")
-        XCTAssertEqual(lift.layerChanges, [.letters])
-        XCTAssertEqual(script.text, "7")
+        script.up(1, time: 0.2)
+        // Off its own keycap it picks up what is under it now: I, where 8 was.
+        let i = script.snapshot.typing("i")
+        let slide = script.move(2, toKey: "i", time: 0.25)
+        XCTAssertEqual(slide.first, .highlight(touchID: 2, key: i.id))
+        XCTAssertEqual(script.up(2, time: 0.3).committedText, "i")
+        XCTAssertEqual(script.text, "i")
     }
 
     func testADigitPressedRightAfterSpaceIsStillADigit() {
@@ -486,15 +702,292 @@ final class YapTouchArbiterTests: XCTestCase {
         XCTAssertEqual(script.text, " 4")
     }
 
-    func testAFieldThatOpensOnNumbersStaysThereAfterSpace() {
+    func testAFieldThatOpensOnNumbersGoesBackToLettersLikeAnyOther() {
         var script = YapTouchScript(YapKeyLayoutRequest(availableWidth: 390, keyboardType: .numbersAndPunctuation))
+        // The field opens on numbers, and digits and ordinary punctuation stay there.
         XCTAssertEqual(script.arbiter.layer, .numbers)
         script.tap(1, "1", time: 0)
-        XCTAssertEqual(script.tap(2, key: .space, time: 1).layerChanges, [])
-        XCTAssertEqual(script.tap(3, "'", time: 2).layerChanges, [])
-        script.tap(4, "2", time: 3)
-        XCTAssertEqual(script.text, "1 '2")
+        script.tap(2, "?", time: 1)
         XCTAssertEqual(script.arbiter.layer, .numbers)
+
+        // Space.
+        let space = script.tap(3, key: .space, time: 2)
+        XCTAssertEqual(space.committedText, " ")
+        XCTAssertEqual(space.last, .layerChanged(.letters, cause: .autoReturn))
+        XCTAssertEqual(script.arbiter.layer, .letters)
+        script.tap(4, "a", time: 3)
+
+        // Return.
+        XCTAssertEqual(script.tap(5, key: .layerToggle, time: 4).layerChanges, [.numbers])
+        let enter = script.tap(6, key: .return, time: 5)
+        XCTAssertEqual(enter.committedText, "\n")
+        XCTAssertEqual(enter.last, .layerChanged(.letters, cause: .autoReturn))
+
+        // An apostrophe.
+        script.tap(7, key: .layerToggle, time: 6)
+        let apostrophe = script.tap(8, "'", time: 7)
+        XCTAssertEqual(apostrophe.committedText, "'")
+        XCTAssertEqual(apostrophe.last, .layerChanged(.letters, cause: .autoReturn))
+
+        // The typing engine's own verdict.
+        script.tap(9, key: .layerToggle, time: 8)
+        XCTAssertEqual(script.arbiter.layer, .numbers)
+        XCTAssertEqual(script.arbiter.requestReturnToLetters(), [.layerChanged(.letters, cause: .autoReturn)])
+        XCTAssertEqual(script.arbiter.layer, .letters)
+        // Asked again on letters it has nothing to do.
+        XCTAssertEqual(script.arbiter.requestReturnToLetters(), [])
+
+        // And from the symbols layer too.
+        script.tap(10, key: .layerToggle, time: 9)
+        script.tap(11, key: .symbolToggle, time: 10)
+        XCTAssertEqual(script.arbiter.layer, .symbols)
+        XCTAssertEqual(script.tap(12, key: .space, time: 11).layerChanges, [.letters])
+
+        XCTAssertEqual(script.text, "1? a\n' ")
+        // Going back to letters is not leaving the field: a resize keeps letters.
+        var resized = script.arbiter.layoutRequest
+        resized.availableWidth = 430
+        XCTAssertEqual(script.arbiter.updateLayout(resized), [])
+        XCTAssertEqual(script.arbiter.layer, .letters)
+    }
+
+    func testAKeypadHasNoLettersToGoBackTo() {
+        for type in [YapKeyboardType.numberPad, .decimalPad, .phonePad, .asciiCapableNumberPad] {
+            var script = YapTouchScript(YapKeyLayoutRequest(availableWidth: 390, keyboardType: type))
+            script.tap(1, "5", time: 0)
+            XCTAssertEqual(script.arbiter.requestReturnToLetters(), [], "\(type)")
+            XCTAssertEqual(script.arbiter.layer, .numberPad, "\(type)")
+        }
+    }
+
+    // MARK: - Nested layer keys
+
+    func testCancellingNestedLayerKeysGoesBackToTheLayerTheFirstCameFrom() {
+        // ABC → 123↓ → #+=↓ → cancelAll() is ABC again, not numbers.
+        var script = YapTouchScript()
+        script.down(1, key: .layerToggle, time: 0)
+        script.down(2, key: .symbolToggle, time: 0.1)
+        XCTAssertEqual(script.arbiter.layer, .symbols)
+        XCTAssertEqual(script.arbiter.restingLayer, .letters)
+        XCTAssertEqual(script.arbiter.touches.map(\.role), [.layerChord(origin: .letters), .layerChord(origin: .numbers)])
+
+        let cancelled = script.cancelAll()
+        XCTAssertEqual(cancelled.layerChanges, [.letters])
+        XCTAssertTrue(cancelled.contains(.layerChanged(.letters, cause: .cancelled)))
+        XCTAssertFalse(cancelled.hasCommit)
+        XCTAssertEqual(script.arbiter.layer, .letters)
+        XCTAssertEqual(script.arbiter.layoutRequest.layer, .letters)
+        XCTAssertEqual(script.tick(5), [])
+        script.tap(3, "a", time: 6)
+        XCTAssertEqual(script.text, "a")
+        XCTAssertEqual(script.arbiter.layer, .letters)
+    }
+
+    func testNestedLayerKeysCancelledOneAtATimeUnwindToLetters() {
+        // The older key first: the newer keeps its layer up and inherits where to go back to.
+        var older = YapTouchScript()
+        older.down(1, key: .layerToggle, time: 0)
+        older.down(2, key: .symbolToggle, time: 0.1)
+        XCTAssertEqual(older.arbiter.touchCancelled(YapTouchEvent(touchID: 1, point: .zero, timestamp: 0.2)).layerChanges, [])
+        XCTAssertEqual(older.arbiter.layer, .symbols)
+        XCTAssertEqual(older.arbiter.restingLayer, .letters)
+        XCTAssertEqual(
+            older.arbiter.touchCancelled(YapTouchEvent(touchID: 2, point: .zero, timestamp: 0.3)),
+            [.highlight(touchID: 2, key: nil), .layerChanged(.letters, cause: .cancelled)]
+        )
+        XCTAssertEqual(older.arbiter.layer, .letters)
+
+        // The newer key first: back to numbers under the 123 still held, then to letters.
+        var newer = YapTouchScript()
+        newer.down(1, key: .layerToggle, time: 0)
+        newer.down(2, key: .symbolToggle, time: 0.1)
+        XCTAssertEqual(newer.arbiter.touchCancelled(YapTouchEvent(touchID: 2, point: .zero, timestamp: 0.2)).layerChanges, [.numbers])
+        XCTAssertEqual(newer.arbiter.restingLayer, .letters)
+        XCTAssertEqual(newer.arbiter.touchCancelled(YapTouchEvent(touchID: 1, point: .zero, timestamp: 0.3)).layerChanges, [.letters])
+        XCTAssertEqual(newer.arbiter.layer, .letters)
+
+        // Dragged off the keyboard, the older key first.
+        var dragged = YapTouchScript()
+        dragged.down(1, key: .layerToggle, time: 0)
+        dragged.down(2, key: .symbolToggle, time: 0.1)
+        let off = CGPoint(x: 40, y: dragged.snapshot.deckTop - 60)
+        XCTAssertEqual(dragged.move(1, to: off, time: 0.2).layerChanges, [])
+        XCTAssertEqual(dragged.move(2, to: off, time: 0.3).layerChanges, [.letters])
+        XCTAssertEqual(dragged.up(1, time: 0.4), [])
+        XCTAssertEqual(dragged.up(2, time: 0.5), [])
+        XCTAssertEqual(dragged.arbiter.layer, .letters)
+    }
+
+    func testNestedLayerKeysGoBackToLettersWhenTheLastOneLifts() {
+        // 123↓ → #+=↓ → [ → requestReturnToLetters() → 123↑ → #+=↑ ends on ABC.
+        var script = YapTouchScript()
+        script.down(1, key: .layerToggle, time: 0)
+        script.down(2, key: .symbolToggle, time: 0.1)
+        XCTAssertEqual(script.tap(3, "[", time: 0.2).committedText, "[")
+        XCTAssertEqual(script.arbiter.requestReturnToLetters(), [])
+        XCTAssertEqual(script.arbiter.layer, .symbols)
+
+        // 123 lifting leaves the symbols up: #+= is still held.
+        XCTAssertEqual(script.up(1, time: 0.4), [.highlight(touchID: 1, key: nil)])
+        XCTAssertEqual(script.arbiter.layer, .symbols)
+        XCTAssertEqual(script.arbiter.restingLayer, .letters)
+        script.tap(4, "]", time: 0.5)
+
+        XCTAssertEqual(script.up(2, time: 0.7), [
+            .highlight(touchID: 2, key: nil),
+            .layerChanged(.letters, cause: .chordEnded)
+        ])
+        XCTAssertEqual(script.arbiter.layer, .letters)
+        XCTAssertEqual(script.arbiter.layoutRequest.layer, .letters)
+        XCTAssertEqual(script.text, "[]")
+        XCTAssertEqual(script.log.layerChanges, [.numbers, .symbols, .letters])
+        script.tap(5, "a", time: 1)
+        XCTAssertEqual(script.text, "[]a")
+    }
+
+    func testNestedLayerKeysUnwindOneLayerAtATimeWhenTheNewerLiftsFirst() {
+        for askForLetters in [false, true] {
+            var script = YapTouchScript()
+            script.down(1, key: .layerToggle, time: 0)
+            script.down(2, key: .symbolToggle, time: 0.1)
+            script.tap(3, "[", time: 0.2)
+            if askForLetters {
+                XCTAssertEqual(script.arbiter.requestReturnToLetters(), [])
+            }
+            XCTAssertEqual(script.up(2, time: 0.4).layerChanges, [.numbers], "\(askForLetters)")
+            script.tap(4, "1", time: 0.5)
+            XCTAssertEqual(script.up(1, time: 0.7).layerChanges, [.letters], "\(askForLetters)")
+            XCTAssertEqual(script.text, "[1")
+        }
+
+        // Without the typing engine's verdict the older key lifting first ends on ABC too.
+        var plain = YapTouchScript()
+        plain.down(1, key: .layerToggle, time: 0)
+        plain.down(2, key: .symbolToggle, time: 0.1)
+        plain.tap(3, "[", time: 0.2)
+        XCTAssertEqual(plain.up(1, time: 0.4).layerChanges, [])
+        XCTAssertEqual(plain.up(2, time: 0.5).layerChanges, [.letters])
+
+        // The verdict alone, with nothing typed under either key, still ends on ABC.
+        var verdict = YapTouchScript()
+        verdict.down(1, key: .layerToggle, time: 0)
+        verdict.down(2, key: .symbolToggle, time: 0.1)
+        XCTAssertEqual(verdict.arbiter.requestReturnToLetters(), [])
+        XCTAssertEqual(verdict.up(1, time: 0.4).layerChanges, [])
+        XCTAssertEqual(verdict.up(2, time: 0.5).layerChanges, [.letters])
+
+        // Two taps, with nothing typed and nothing asked, are two taps: symbols stay.
+        var taps = YapTouchScript()
+        taps.down(1, key: .layerToggle, time: 0)
+        taps.down(2, key: .symbolToggle, time: 0.1)
+        XCTAssertEqual(taps.up(1, time: 0.2).layerChanges, [])
+        XCTAssertEqual(taps.up(2, time: 0.3).layerChanges, [])
+        XCTAssertEqual(taps.arbiter.layer, .symbols)
+        XCTAssertEqual(taps.arbiter.restingLayer, .symbols)
+    }
+
+    func testALayoutUpdateNeverBringsBackALayerThatWasOnlyHeld() {
+        // 123 held, the deck resizes: the copied request must not make numbers stick.
+        var held = YapTouchScript()
+        held.down(1, key: .layerToggle, time: 0)
+        XCTAssertEqual(held.arbiter.layer, .numbers)
+        var request = held.arbiter.layoutRequest
+        XCTAssertEqual(request.layer, .letters)
+        request.availableWidth = 430
+        XCTAssertEqual(held.arbiter.updateLayout(request), [
+            .highlight(touchID: 1, key: nil),
+            .layerChanged(.letters, cause: .external)
+        ])
+        XCTAssertTrue(held.arbiter.touches.isEmpty)
+        XCTAssertEqual(held.arbiter.layer, .letters)
+        XCTAssertEqual(held.arbiter.snapshot.size.width, 430)
+        XCTAssertEqual(held.up(1, time: 0.2), [])
+        XCTAssertEqual(held.arbiter.layer, .letters)
+
+        // The same with the request the snapshot was laid out from, which names numbers.
+        var fromSnapshot = YapTouchScript()
+        fromSnapshot.down(1, key: .layerToggle, time: 0)
+        var stale = fromSnapshot.arbiter.snapshot.request
+        XCTAssertEqual(stale.layer, .numbers)
+        stale.availableWidth = 430
+        XCTAssertEqual(fromSnapshot.arbiter.updateLayout(stale).layerChanges, [.letters])
+        XCTAssertEqual(fromSnapshot.arbiter.layer, .letters)
+
+        // Copied while 123 was held, used once every finger is gone.
+        var after = YapTouchScript()
+        after.down(1, key: .layerToggle, time: 0)
+        var copy = after.arbiter.layoutRequest
+        XCTAssertEqual(after.cancelAll().layerChanges, [.letters])
+        XCTAssertTrue(after.arbiter.touches.isEmpty)
+        copy.returnKeyType = .send
+        XCTAssertEqual(after.arbiter.updateLayout(copy), [])
+        XCTAssertEqual(after.arbiter.layer, .letters)
+        copy.availableWidth = 430
+        XCTAssertEqual(after.arbiter.updateLayout(copy), [])
+        XCTAssertEqual(after.arbiter.layer, .letters)
+
+        // Two nested keys held.
+        var nested = YapTouchScript()
+        nested.down(1, key: .layerToggle, time: 0)
+        nested.down(2, key: .symbolToggle, time: 0.1)
+        var both = nested.arbiter.layoutRequest
+        XCTAssertEqual(both.layer, .letters)
+        both.availableWidth = 430
+        XCTAssertEqual(nested.arbiter.updateLayout(both).layerChanges, [.letters])
+        XCTAssertEqual(nested.arbiter.layer, .letters)
+
+        // Two nested keys held, and a request copied when only the first was: it names
+        // the numbers that 123 put up, which are no more the deck's own than the symbols.
+        var between = YapTouchScript()
+        between.down(1, key: .layerToggle, time: 0)
+        var numbers = between.arbiter.snapshot.request
+        XCTAssertEqual(numbers.layer, .numbers)
+        between.down(2, key: .symbolToggle, time: 0.1)
+        // Moving nothing, it leaves both keys held and the symbols up.
+        numbers.returnKeyType = .send
+        XCTAssertEqual(between.arbiter.updateLayout(numbers), [])
+        XCTAssertEqual(between.arbiter.layer, .symbols)
+        XCTAssertEqual(between.arbiter.touches.count, 2)
+        // Moving the keys, it drops both and the deck is back on letters.
+        numbers.availableWidth = 430
+        XCTAssertEqual(between.arbiter.updateLayout(numbers).layerChanges, [.letters])
+        XCTAssertEqual(between.arbiter.layer, .letters)
+    }
+
+    func testALayoutUpdateThatMovesNothingLeavesAHeldLayerAlone() {
+        var script = YapTouchScript()
+        script.down(1, key: .layerToggle, time: 0)
+        // Return is relabelled under the hold. The copy says letters; numbers stay up.
+        var relabel = script.arbiter.layoutRequest
+        relabel.returnKeyType = .send
+        XCTAssertEqual(script.arbiter.updateLayout(relabel), [])
+        XCTAssertEqual(script.arbiter.layer, .numbers)
+        XCTAssertEqual(script.arbiter.snapshot.returnKey.label, "Send")
+        XCTAssertEqual(script.arbiter.touches.count, 1)
+        script.move(1, toKey: "5", time: 0.1)
+        let lift = script.up(1, time: 0.2)
+        XCTAssertEqual(lift.committedText, "5")
+        XCTAssertEqual(lift.layerChanges, [.letters])
+
+        // A layer chosen by a tap is the deck's own and survives a resize.
+        script.tap(2, key: .layerToggle, time: 1)
+        var resized = script.arbiter.layoutRequest
+        XCTAssertEqual(resized.layer, .numbers)
+        resized.availableWidth = 430
+        XCTAssertEqual(script.arbiter.updateLayout(resized), [])
+        XCTAssertEqual(script.arbiter.layer, .numbers)
+
+        // A layer the deck is not on is still a request for it.
+        resized.layer = .symbols
+        XCTAssertEqual(script.arbiter.updateLayout(resized), [.layerChanged(.symbols, cause: .external)])
+        // And a copied request for a new kind of field opens on that field's own layer.
+        var email = script.arbiter.layoutRequest
+        XCTAssertEqual(email.layer, .symbols)
+        email.keyboardType = .emailAddress
+        XCTAssertEqual(script.arbiter.updateLayout(email), [.layerChanged(.letters, cause: .external)])
+        var numeric = script.arbiter.layoutRequest
+        numeric.keyboardType = .numbersAndPunctuation
+        XCTAssertEqual(script.arbiter.updateLayout(numeric), [.layerChanged(.numbers, cause: .external)])
     }
 
     // MARK: - Slide retargeting
@@ -533,27 +1026,103 @@ final class YapTouchArbiterTests: XCTestCase {
         XCTAssertEqual(script.up(1, time: 0.8).committedText, "s")
     }
 
-    func testAFingerMustCrossTheBoundaryByFourPointsToRetarget() {
+    func testAFingerMustBeFourPointsInsideTheNextKeycapToRetarget() {
         var script = YapTouchScript()
         let e = script.snapshot.typing("e")
         let r = script.snapshot.typing("r")
         let y = e.visualFrame.midY
         script.down(1, "e", time: 0)
-        // 2 pt into R's side: still E.
-        XCTAssertEqual(script.move(1, to: CGPoint(x: e.hitFrame.maxX + 2, y: y), time: 0.02), [])
+        // Off E's keycap, across the gap and past where R's touch area begins: still E.
+        for x in [e.visualFrame.maxX + 1, e.hitFrame.maxX + 2, e.hitFrame.maxX + 4.5, r.visualFrame.minX - 0.5] {
+            XCTAssertEqual(script.move(1, to: CGPoint(x: x, y: y), time: 0.02), [], "\(x)")
+            XCTAssertEqual(script.arbiter.touches[0].currentKey, e.id, "\(x)")
+        }
+        // On R's keycap but not yet 4 pt inside it: still E.
+        XCTAssertEqual(script.move(1, to: CGPoint(x: r.visualFrame.minX + 0.5, y: y), time: 0.03), [])
+        XCTAssertEqual(script.move(1, to: CGPoint(x: r.visualFrame.minX + 3.9, y: y), time: 0.04), [])
         XCTAssertEqual(script.arbiter.touches[0].currentKey, e.id)
-        XCTAssertEqual(script.move(1, to: CGPoint(x: e.hitFrame.maxX + 3.9, y: y), time: 0.04), [])
-        // 4.5 pt in: R.
-        XCTAssertFalse(script.move(1, to: CGPoint(x: e.hitFrame.maxX + 4.5, y: y), time: 0.06).isEmpty)
+        // 4.5 pt inside: R.
+        XCTAssertFalse(script.move(1, to: CGPoint(x: r.visualFrame.minX + 4.5, y: y), time: 0.06).isEmpty)
         XCTAssertEqual(script.arbiter.touches[0].currentKey, r.id)
-        // And the same going back: 2 pt onto E's side is still R.
-        XCTAssertEqual(script.move(1, to: CGPoint(x: r.hitFrame.minX - 2, y: y), time: 0.08), [])
-        XCTAssertEqual(script.arbiter.touches[0].currentKey, r.id)
-        XCTAssertFalse(script.move(1, to: CGPoint(x: r.hitFrame.minX - 4.5, y: y), time: 0.10).isEmpty)
+
+        // And the same going back: the gap and the rim of E's keycap are still R.
+        for x in [r.visualFrame.minX - 2, r.hitFrame.minX - 4.5, e.visualFrame.maxX - 0.5, e.visualFrame.maxX - 3.9] {
+            XCTAssertEqual(script.move(1, to: CGPoint(x: x, y: y), time: 0.08), [], "\(x)")
+            XCTAssertEqual(script.arbiter.touches[0].currentKey, r.id, "\(x)")
+        }
+        XCTAssertFalse(script.move(1, to: CGPoint(x: e.visualFrame.maxX - 4.5, y: y), time: 0.10).isEmpty)
         XCTAssertEqual(script.arbiter.touches[0].currentKey, e.id)
-        XCTAssertEqual(script.up(1, time: 0.12).committedText, "e")
+
+        // Down a row it is the keycap below that counts, 4 pt in, not the row boundary.
+        let d = script.snapshot.typing("d")
+        let x = d.visualFrame.midX
+        for dy in [e.visualFrame.maxY + 2, e.hitFrame.maxY + 4.5, d.visualFrame.minY + 3.9] {
+            XCTAssertEqual(script.move(1, to: CGPoint(x: x, y: dy), time: 0.11), [], "\(dy)")
+            XCTAssertEqual(script.arbiter.touches[0].currentKey, e.id, "\(dy)")
+        }
+        XCTAssertFalse(script.move(1, to: CGPoint(x: x, y: d.visualFrame.minY + 4.5), time: 0.12).isEmpty)
+        XCTAssertEqual(script.arbiter.touches[0].currentKey, d.id)
+
+        XCTAssertEqual(script.up(1, time: 0.14).committedText, "d")
         XCTAssertFalse(script.log.dropFirst(3).contains { if case .feedback = $0 { return true } else { return false } })
         XCTAssertTrue((3...5).contains(YapTouchArbiter.retargetHysteresis))
+    }
+
+    func testSlidingFromMTowardsDeleteKeepsMUntilFourPointsInsideDelete() {
+        var script = YapTouchScript()
+        let m = script.snapshot.typing("m")
+        let delete = script.snapshot.required(.delete)
+        let y = m.visualFrame.midY
+        // Delete's touch area starts in the wide gutter, well short of its keycap.
+        XCTAssertLessThan(delete.hitFrame.minX + 4.5, delete.visualFrame.minX)
+        script.down(1, "m", time: 0)
+        for x in [
+            m.visualFrame.maxX + 1, delete.hitFrame.minX + 0.5, delete.hitFrame.minX + 4.5,
+            delete.visualFrame.minX - 0.5, delete.visualFrame.minX + 0.5, delete.visualFrame.minX + 3.9
+        ] {
+            XCTAssertEqual(script.move(1, to: CGPoint(x: x, y: y), time: 0.05), [], "\(x)")
+            XCTAssertEqual(script.arbiter.touches[0].currentKey, m.id, "\(x)")
+        }
+        // 4.5 pt inside Delete's keycap M is let go. Delete itself is not pressed.
+        XCTAssertEqual(
+            script.move(1, to: CGPoint(x: delete.visualFrame.minX + 4.5, y: y), time: 0.10),
+            [.highlight(touchID: 1, key: nil), .dismissCallout(touchID: 1, linger: 0)]
+        )
+        XCTAssertNil(script.arbiter.touches[0].currentKey)
+
+        // Coming back, M is not picked up again until the finger is 4 pt inside it.
+        for x in [delete.visualFrame.minX - 1, m.visualFrame.maxX + 1, m.visualFrame.maxX - 3.9] {
+            XCTAssertEqual(script.move(1, to: CGPoint(x: x, y: y), time: 0.15), [], "\(x)")
+            XCTAssertNil(script.arbiter.touches[0].currentKey, "\(x)")
+        }
+        let back = script.move(1, to: CGPoint(x: m.visualFrame.maxX - 4.5, y: y), time: 0.20)
+        guard case .showCallout(1, _, "m")? = back.last else { return XCTFail("\(back)") }
+        XCTAssertEqual(script.up(1, time: 0.25).committedText, "m")
+        XCTAssertEqual(script.text, "m")
+        XCTAssertFalse(script.log.contains(.backspaceDown(touchID: 1)))
+        XCTAssertEqual(script.log.filter(\.isKeyDownFeedback).count, 1)
+    }
+
+    func testSlideCaptureFramesAreKeycapsLessTheHysteresisAndReachTheDeckEdges() {
+        for width in yapPortraitWidths {
+            for layer in [YapKeyboardLayer.letters, .numbers, .symbols] {
+                let snapshot = YapKeyLayoutEngine.layout(YapKeyLayoutRequest(availableWidth: width, layer: layer))
+                for key in snapshot.keys {
+                    let capture = YapTouchArbiter.slideCaptureFrame(of: key)
+                    let cap = key.visualFrame
+                    let name = "\(width) \(layer) \(key.id)"
+                    // Never beyond the key's own touch area, and never onto another keycap.
+                    XCTAssertTrue(key.hitFrame.insetBy(dx: -0.001, dy: -0.001).contains(capture), name)
+                    for other in snapshot.keys where other.id != key.id {
+                        XCTAssertFalse(capture.intersects(other.visualFrame), "\(name) reaches \(other.id)")
+                    }
+                    XCTAssertEqual(capture.minX, key.edgeFlags.contains(.left) ? 0 : cap.minX + 4, accuracy: 0.001, name)
+                    XCTAssertEqual(capture.maxX, key.edgeFlags.contains(.right) ? width : cap.maxX - 4, accuracy: 0.001, name)
+                    XCTAssertEqual(capture.minY, key.edgeFlags.contains(.top) ? snapshot.deckTop : cap.minY + 4, accuracy: 0.001, name)
+                    XCTAssertEqual(capture.maxY, key.edgeFlags.contains(.bottom) ? snapshot.deckBottom : cap.maxY - 4, accuracy: 0.001, name)
+                }
+            }
+        }
     }
 
     func testASlidingFingerIsFollowedByGeometryNotByLanguage() {
@@ -593,6 +1162,92 @@ final class YapTouchArbiterTests: XCTestCase {
         XCTAssertFalse(back.hasClick)
         XCTAssertEqual(script.up(2, time: 1.15).committedText, "z")
         XCTAssertEqual(script.text, "z")
+    }
+
+    func testALetterFingerRestingOnAFunctionKeyNeverTypesAfterAYoungerFinger() {
+        // a₁↓ → Shift₁ → h₂↓ → t₁ → h₂↑ → t₁↑ types "h", never "ht".
+        var script = YapTouchScript()
+        let h = script.snapshot.typing("h")
+        script.down(1, "a", time: 0)
+        script.move(1, to: script.snapshot.center(of: .shift), time: 0.05)
+        XCTAssertNil(script.arbiter.touches[0].currentKey)
+        XCTAssertFalse(script.arbiter.touches[0].cancelled)
+
+        // The younger finger lands while the older has nothing to type: its turn is gone.
+        XCTAssertEqual(script.down(2, "h", time: 0.10), [
+            .feedback(.keyDown(.character)),
+            .highlight(touchID: 2, key: h.id),
+            .showCallout(touchID: 2, geometry: YapKeyLayoutEngine.calloutGeometry(for: h, in: script.snapshot)!, label: "h")
+        ])
+        XCTAssertTrue(script.arbiter.touches[0].cancelled)
+
+        // Sliding onto T shows nothing and will type nothing.
+        XCTAssertEqual(script.move(1, toKey: "t", time: 0.15), [])
+        XCTAssertNil(script.arbiter.touches[0].currentKey)
+        XCTAssertEqual(script.up(2, time: 0.20).committedText, "h")
+        XCTAssertEqual(script.up(1, time: 0.25), [])
+        XCTAssertEqual(script.text, "h")
+        XCTAssertEqual(script.log.characterCommits.map(\.touchID), [2])
+        XCTAssertTrue(script.arbiter.touches.isEmpty)
+        XCTAssertNil(script.arbiter.nextDeadline)
+    }
+
+    func testAnyYoungerKeyEndsTheTurnOfALetterFingerRestingOnAFunctionKey() {
+        let younger: [(YapKeyID, String)] = [(.space, " "), (.return, "\n"), (.delete, ""), (.shift, ""), (.layerToggle, "")]
+        for (key, typed) in younger {
+            var script = YapTouchScript()
+            let m = script.snapshot.center("m")
+            script.down(1, "a", time: 0)
+            script.move(1, to: script.snapshot.center(of: .delete), time: 0.05)
+            script.down(2, key: key, time: 0.10)
+            XCTAssertTrue(script.arbiter.touches[0].cancelled, "\(key)")
+            XCTAssertEqual(script.move(1, to: m, time: 0.15), [], "\(key)")
+            script.up(2, time: 0.20)
+            XCTAssertEqual(script.up(1, time: 0.25), [], "\(key)")
+            XCTAssertEqual(script.text, typed, "\(key)")
+            XCTAssertTrue(script.log.characterCommits.isEmpty, "\(key)")
+        }
+
+        // Back on a letter before the younger finger lands, it is an ordinary rollover.
+        var rolled = YapTouchScript()
+        rolled.down(1, "a", time: 0)
+        rolled.move(1, to: rolled.snapshot.center(of: .shift), time: 0.05)
+        rolled.move(1, toKey: "t", time: 0.08)
+        XCTAssertEqual(rolled.down(2, "h", time: 0.10).committedText, "t")
+        rolled.up(2, time: 0.20)
+        rolled.up(1, time: 0.25)
+        XCTAssertEqual(rolled.text, "th")
+    }
+
+    func testAHeldShiftOr123ThatHasBeenTypedPastNoLongerTypesBySliding() {
+        // Shift↓ a-tap, then the Shift finger slides to Z: "A" only, never "AZ".
+        var shift = YapTouchScript()
+        shift.down(1, key: .shift, time: 0)
+        shift.tap(2, "a", time: 0.1)
+        XCTAssertEqual(shift.move(1, toKey: "z", time: 0.3), [])
+        XCTAssertNil(shift.arbiter.touches[0].currentKey)
+        // It is still Shift while it is down.
+        XCTAssertTrue(shift.arbiter.isShiftHeld)
+        shift.tap(3, "b", time: 0.4)
+        XCTAssertEqual(shift.up(1, time: 0.6), [.highlight(touchID: 1, key: nil), .shiftHoldEnded(touchID: 1, wasChord: true)])
+        XCTAssertEqual(shift.text, "AB")
+
+        var layer = YapTouchScript()
+        layer.down(1, key: .layerToggle, time: 0)
+        layer.tap(2, "1", time: 0.1)
+        XCTAssertEqual(layer.move(1, toKey: "5", time: 0.3), [])
+        let lift = layer.up(1, time: 0.4)
+        XCTAssertFalse(lift.hasCommit)
+        XCTAssertEqual(lift.layerChanges, [.letters])
+        XCTAssertEqual(layer.text, "1")
+
+        // Dragged off the keyboard it is still dropped.
+        var dropped = YapTouchScript()
+        dropped.down(1, key: .shift, time: 0)
+        dropped.tap(2, "a", time: 0.1)
+        let escape = dropped.move(1, to: CGPoint(x: 20, y: dropped.snapshot.deckTop - 40), time: 0.3)
+        XCTAssertEqual(escape, [.highlight(touchID: 1, key: nil), .shiftHoldCancelled(touchID: 1)])
+        XCTAssertFalse(dropped.arbiter.isShiftHeld)
     }
 
     // MARK: - Drag-off
@@ -735,22 +1390,57 @@ final class YapTouchArbiterTests: XCTestCase {
         XCTAssertEqual(script.log.filter { $0 == .feedback(.keyDown(.character)) }.count, 1)
     }
 
-    func testLeavingTheAlternatesTypesNothing() {
+    func testLeavingTheAlternatesDismissesThemForGood() {
         var script = YapTouchScript()
         let e = script.snapshot.typing("e")
+        let y = e.visualFrame.midY
         script.down(1, "e", time: 0)
         guard case .openAlternates(_, let ribbon, _)? = script.tick(0.4).last else { return XCTFail("did not open") }
+        XCTAssertTrue((12...16).contains(ribbon.cancelMargin))
 
-        // Past the end by more than the margin.
-        let away = script.move(1, to: CGPoint(x: ribbon.frame.maxX + 20, y: e.visualFrame.midY), time: 0.5)
-        XCTAssertEqual(away, [.updateAlternates(touchID: 1, selectedIndex: nil)])
-        // Back on a cell it selects again.
-        XCTAssertEqual(script.move(1, to: CGPoint(x: ribbon.cellFrames[1].midX, y: e.visualFrame.midY), time: 0.55).first, .updateAlternates(touchID: 1, selectedIndex: 1))
-        // More than 90 pt below the row.
-        script.move(1, to: CGPoint(x: ribbon.cellFrames[1].midX, y: ribbon.frame.maxY + 95), time: 0.6)
-        let lift = script.up(1, time: 0.7)
-        XCTAssertEqual(lift, [.highlight(touchID: 1, key: nil), .dismissAlternates(touchID: 1)])
+        // Within the margin past the end, the finger is still on the last cell.
+        XCTAssertEqual(script.move(1, to: CGPoint(x: ribbon.frame.maxX + ribbon.cancelMargin - 1, y: y), time: 0.45), [
+            .updateAlternates(touchID: 1, selectedIndex: ribbon.items.count - 1),
+            .feedback(.alternateSelectionChanged)
+        ])
+        // Past the margin the row goes, and the touch with it.
+        let away = script.move(1, to: CGPoint(x: ribbon.frame.maxX + ribbon.cancelMargin + 1, y: y), time: 0.5)
+        XCTAssertEqual(away, [.highlight(touchID: 1, key: nil), .dismissAlternates(touchID: 1)])
+        XCTAssertTrue(script.arbiter.touches[0].cancelled)
+        XCTAssertNil(script.arbiter.nextDeadline)
+
+        // Sliding back over where the row was, or back to the key, revives nothing.
+        XCTAssertEqual(script.move(1, to: CGPoint(x: ribbon.cellFrames[1].midX, y: y), time: 0.55), [])
+        XCTAssertEqual(script.move(1, to: CGPoint(x: ribbon.cellFrames[3].midX, y: ribbon.frame.midY), time: 0.58), [])
+        XCTAssertEqual(script.move(1, toKey: "e", time: 0.6), [])
+        XCTAssertEqual(script.tick(2), [])
+        XCTAssertEqual(script.up(1, time: 2.1), [])
         XCTAssertEqual(script.text, "")
+        XCTAssertFalse(script.log.hasCommit)
+
+        // More than 90 pt below the row is leaving it too.
+        script.down(2, "e", time: 3)
+        guard case .openAlternates(_, let second, _)? = script.tick(3.4).last else { return XCTFail("did not open") }
+        script.move(2, to: CGPoint(x: second.cellFrames[1].midX, y: y), time: 3.45)
+        XCTAssertEqual(
+            script.move(2, to: CGPoint(x: second.cellFrames[1].midX, y: second.frame.maxY + 95), time: 3.5),
+            [.highlight(touchID: 2, key: nil), .dismissAlternates(touchID: 2)]
+        )
+        XCTAssertEqual(script.move(2, to: CGPoint(x: second.cellFrames[1].midX, y: y), time: 3.55), [])
+        XCTAssertEqual(script.up(2, time: 3.6), [])
+        // A finger that lands meanwhile has nothing of the dropped one to type first.
+        script.down(3, "e", time: 4)
+        script.tick(4.4)
+        script.move(3, to: CGPoint(x: ribbon.frame.minX - ribbon.cancelMargin - 1, y: y), time: 4.5)
+        XCTAssertEqual(script.down(4, "r", time: 4.6).committedText, "")
+        script.up(4, time: 4.7)
+        XCTAssertEqual(script.up(3, time: 4.8), [])
+        XCTAssertEqual(script.text, "r")
+
+        // Every row that opened was dismissed once, and none was ever shown with no cell.
+        XCTAssertEqual(script.log.filter { if case .openAlternates = $0 { return true } else { return false } }.count, 3)
+        XCTAssertEqual(script.log.filter { if case .dismissAlternates = $0 { return true } else { return false } }.count, 3)
+        XCTAssertFalse(script.log.contains { if case .updateAlternates(_, nil) = $0 { return true } else { return false } })
     }
 
     func testAlternatesAreCapitalsUnderShiftAndCapsLockSurvives() {
@@ -958,6 +1648,42 @@ final class YapTouchArbiterTests: XCTestCase {
         XCTAssertEqual(script.text, "a")
         XCTAssertFalse(script.log.contains { if case .commitReturn = $0 { return true } else { return false } })
         XCTAssertEqual(script.log.filter(\.isKeyDownFeedback).count, 1)
+    }
+
+    func testADisabledReturnStillEndsSpacesWaitForTheTrackpad() {
+        // Space↓, a disabled Return↓ 20 ms later, and the clock at 400 ms: no trackpad.
+        var script = YapTouchScript(YapKeyLayoutRequest(availableWidth: 390, returnKeyType: .send, returnKeyEnabled: false))
+        script.down(1, key: .space, time: 0)
+        XCTAssertEqual(script.arbiter.nextDeadline, 0.380)
+
+        // The disabled key itself: no click, no haptic, no highlight, nothing typed.
+        XCTAssertEqual(script.down(2, key: .return, time: 0.020), [])
+        XCTAssertEqual(script.arbiter.touches.map(\.id), [1])
+        XCTAssertNil(script.arbiter.touches[0].trackpadDeadline)
+        XCTAssertNil(script.arbiter.nextDeadline)
+
+        XCTAssertEqual(script.tick(0.400), [])
+        XCTAssertFalse(script.arbiter.isTrackpadActive)
+        XCTAssertEqual(script.arbiter.touches[0].role, .spacebar(isTrackpad: false))
+        XCTAssertEqual(script.up(2, time: 0.450), [])
+        XCTAssertEqual(script.tick(1), [])
+
+        // Space is still a Space: the disabled key did not type it early either.
+        XCTAssertFalse(script.arbiter.touches[0].committed)
+        XCTAssertEqual(script.up(1, time: 1.1), [.commitSpace(touchID: 1), .highlight(touchID: 1, key: nil)])
+        XCTAssertEqual(script.text, " ")
+        XCTAssertEqual(script.log.filter(\.isKeyDownFeedback).count, 1)
+        XCTAssertFalse(script.log.contains { effect in
+            switch effect {
+            case .commitReturn, .trackpadBegan, .feedback(.trackpadActivated), .keycapLabelsDimmed: return true
+            default: return false
+            }
+        })
+
+        // Without the second finger the same hold does become the trackpad.
+        var alone = YapTouchScript(YapKeyLayoutRequest(availableWidth: 390, returnKeyType: .send, returnKeyEnabled: false))
+        alone.down(1, key: .space, time: 0)
+        XCTAssertTrue(alone.tick(0.400).contains(.trackpadBegan(touchID: 1)))
     }
 
     func testReturnTypesOnlyWhileTheFingerIsStillOnIt() {

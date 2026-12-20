@@ -7,7 +7,8 @@ import Foundation
 //
 // The rule that keeps two-thumb typing in order: a key shows it is pressed the moment a
 // finger lands, and types when the finger lifts, unless another finger lands first. Then the
-// older key types at once, before the new finger is dealt with.
+// older key types at once, before the new finger is dealt with. An older finger with nothing
+// to type at that moment has had its turn: it never types after the newer one.
 //
 // The arbiter knows gestures, not text. It reports that Shift was held or tapped and leaves
 // what that does to the Shift state, to capitals and to the cursor with whoever owns the
@@ -62,15 +63,26 @@ public struct YapActiveTouch: Equatable, Sendable {
     public internal(set) var modifierConsumed = false
     public internal(set) var alternateOpened = false
 
-    /// The character key this finger would type on lift.
+    /// The character key this finger would type on lift. The whole key is kept, not its
+    /// name, so the finger still types it after the deck has gone to another layer.
     var currentSpec: YapKeySpec?
-    /// The key whose touch area the finger is in, and that area, for slide hysteresis.
+    /// The key the finger is on and its keycap as it was when the finger took it, for slide
+    /// hysteresis.
     var regionID: YapKeyID?
     var regionFrame: CGRect?
+    /// The touch area of the Return, Globe or Mic key this finger pressed.
+    var targetFrame: CGRect?
     var highlightedKey: YapKeyID?
     var calloutVisible = false
     /// Whether this finger's letter is a capital, settled when it landed.
     var uppercase = false
+    /// A finger was holding Shift when this one landed.
+    var landedUnderShift = false
+    /// That Shift has since been let go: this finger's letter is still its capital.
+    var shiftChordLatched = false
+    /// A Shift or layer finger that another finger has typed past. It stays a modifier and
+    /// no longer picks up a character by sliding.
+    var slideExpired = false
     var alternateDeadline: TimeInterval?
     var trackpadDeadline: TimeInterval?
     var longPressDeadline: TimeInterval?
@@ -135,7 +147,8 @@ public struct YapCharacterCommit: Equatable, Sendable {
     /// The key's character without Shift, or the alternate exactly as it was picked: for a
     /// host whose typing engine applies Shift itself.
     public var base: String
-    /// The key was reached by sliding off Shift.
+    /// Shift counts for this key whatever Shift is doing by now: the key was reached by
+    /// sliding off Shift, or it was pressed under a held Shift that was let go first.
     public var isShiftChord: Bool
     /// Picked from a row of alternates.
     public var isAlternate: Bool
@@ -176,7 +189,8 @@ public enum YapTouchEffect: Equatable, Sendable {
     /// when another finger took over or the touch was cancelled.
     case dismissCallout(touchID: UInt64, linger: TimeInterval)
     case openAlternates(touchID: UInt64, geometry: YapAlternateRibbonGeometry, selectedIndex: Int)
-    /// A different cell is selected, or none once the finger has left the row.
+    /// A different cell is selected. `selectedIndex` is never nil: a finger that leaves the
+    /// row gets `.dismissAlternates` instead, and the row does not come back.
     case updateAlternates(touchID: UInt64, selectedIndex: Int?)
     case dismissAlternates(touchID: UInt64)
     case commitCharacter(YapCharacterCommit)
@@ -240,7 +254,7 @@ public struct YapTouchArbiter: Sendable {
     public static let trackpadLabelFadeIn: TimeInterval = 0.120
     /// How long a callout stays after an ordinary lift.
     public static let calloutLinger: TimeInterval = 0.065
-    /// How far past a key's touch area a sliding finger must go before the next key takes it.
+    /// How far into another key's keycap a sliding finger must go before that key takes it.
     public static let retargetHysteresis: CGFloat = 4
     /// A finger this far above the deck has left the keyboard.
     public static let cancelAbove: CGFloat = 28
@@ -249,11 +263,14 @@ public struct YapTouchArbiter: Sendable {
 
     // MARK: State
 
-    public private(set) var layoutRequest: YapKeyLayoutRequest
+    /// The deck as last asked for, on the layer it is showing.
+    private var displayRequest: YapKeyLayoutRequest
     /// The layout touches are resolved against. Redraw from this after `.layerChanged`.
     public private(set) var snapshot: YapKeyLayoutSnapshot
     /// What the hitbox engine may use. Update the previous character and word state after
-    /// every edit; they are read once per touch-down.
+    /// every edit; they are read once per touch-down. In between, the arbiter keeps the
+    /// previous character up to date with what it types itself, so a finger that lands
+    /// while an older one is still down is scored against the letter that one just typed.
     public var hitboxContext: YapAdaptiveHitboxContext
     /// How Shift stands. Set it from the Shift state after every change. Within one event
     /// the arbiter works out for itself that a letter uses up `.once`.
@@ -269,13 +286,42 @@ public struct YapTouchArbiter: Sendable {
     public init(layout request: YapKeyLayoutRequest, hitboxContext: YapAdaptiveHitboxContext? = nil) {
         var resolved = request
         resolved.layer = request.keyboardType.resolvedLayer(request.layer)
-        self.layoutRequest = resolved
+        self.displayRequest = resolved
         self.snapshot = YapKeyLayoutEngine.layout(resolved)
         self.hitboxContext = hitboxContext ?? YapAdaptiveHitboxContext(keyboardType: request.keyboardType)
     }
 
+    /// The layer on screen.
     public var layer: YapKeyboardLayer {
         snapshot.layer
+    }
+
+    /// The layer the deck falls back to if the fingers now down are dropped: the one under
+    /// a held `123` or `#+=`, not the one that key is showing.
+    public var restingLayer: YapKeyboardLayer {
+        for touch in touches where !touch.cancelled {
+            if case .layerChord(let origin) = touch.role { return origin }
+        }
+        return pendingLayer ?? snapshot.layer
+    }
+
+    /// Whether `layer` is one the deck is already on or is due back on: the one showing,
+    /// or one under a held `123` or `#+=`. Naming such a layer asks for nothing new.
+    private func isOwnLayer(_ layer: YapKeyboardLayer) -> Bool {
+        if layer == snapshot.layer || layer == pendingLayer { return true }
+        return touches.contains { touch in
+            if case .layerChord(let origin) = touch.role { return !touch.cancelled && origin == layer }
+            return false
+        }
+    }
+
+    /// The deck as last asked for, on its resting layer. A layer that is only up while
+    /// `123` or `#+=` is held is never in here, so a copy of this can be changed and handed
+    /// to `updateLayout` at any time without bringing that layer back.
+    public var layoutRequest: YapKeyLayoutRequest {
+        var request = displayRequest
+        request.layer = restingLayer
+        return request
     }
 
     public var isShiftHeld: Bool {
@@ -380,26 +426,38 @@ public struct YapTouchArbiter: Sendable {
     // MARK: Layout and layer from outside
 
     /// New bounds or field traits. Fingers are dropped only when keys actually move: a
-    /// change to Return's label or to whether it is enabled leaves them alone. A nil
-    /// `layer` keeps the current layer, or picks the field's initial one for a new
-    /// keyboard type.
+    /// change to Return's label or to whether it is enabled leaves them alone.
+    ///
+    /// The request's `layer` counts only when it asks for something new. Nil, the layer on
+    /// screen and any layer under a held `123` or `#+=` all mean "as you were": within one
+    /// field the deck keeps its layer, and a new keyboard type opens on its own initial
+    /// layer. So a copy of `layoutRequest` or of `snapshot.request`, changed and handed
+    /// back, never brings back a layer that was only up while `123` or `#+=` was held: if
+    /// this call drops that finger, the deck goes back to its resting layer.
     public mutating func updateLayout(_ request: YapKeyLayoutRequest) -> [YapTouchEffect] {
         var effects: [YapTouchEffect] = []
-        let typeChanged = request.keyboardType != layoutRequest.keyboardType
+        let typeChanged = request.keyboardType != displayRequest.keyboardType
+        var asked: YapKeyboardLayer?
+        if let layer = request.layer.map(request.keyboardType.resolvedLayer), !isOwnLayer(layer) {
+            asked = layer
+        } else if typeChanged {
+            asked = request.keyboardType.initialLayer
+        }
+
         var probe = request
-        probe.layer = request.layer ?? (typeChanged ? nil : snapshot.layer)
-        var current = snapshot.layer
-        if !probe.hasSameGeometry(as: layoutRequest) {
+        probe.layer = displayRequest.layer
+        var layer = snapshot.layer
+        if asked != nil || !probe.hasSameGeometry(as: displayRequest) {
             effects += cancelTouches()
-            // A layer key that was cancelled just now hands back the layer it came from.
-            current = pendingLayer ?? snapshot.layer
+            // A layer key cancelled just now has handed back the layer under it.
+            layer = asked ?? pendingLayer ?? snapshot.layer
             pendingLayer = nil
         }
 
         var resolved = request
-        resolved.layer = request.keyboardType.resolvedLayer(request.layer ?? (typeChanged ? nil : current))
+        resolved.layer = request.keyboardType.resolvedLayer(layer)
         let previousLayer = snapshot.layer
-        layoutRequest = resolved
+        displayRequest = resolved
         snapshot = YapKeyLayoutEngine.layout(resolved)
         hitboxContext.keyboardType = request.keyboardType
         if snapshot.layer != previousLayer {
@@ -412,12 +470,13 @@ public struct YapTouchArbiter: Sendable {
     public mutating func setLayer(_ layer: YapKeyboardLayer) -> [YapTouchEffect] {
         var effects = cancelTouches()
         pendingLayer = nil
-        effects += applyLayer(layoutRequest.keyboardType.resolvedLayer(layer), cause: .external)
+        effects += applyLayer(displayRequest.keyboardType.resolvedLayer(layer), cause: .external)
         return effects
     }
 
     /// Asks for the letters layer the way Space does: now if no key is waiting to type,
-    /// otherwise as soon as the keys still held have typed, and when a held `123` lifts.
+    /// otherwise as soon as the keys still held have typed. Under a held `123` or `#+=` the
+    /// layer stays until the last of them lifts, and goes to letters then.
     /// Safe to call for a typing engine's own "back to letters" verdict; it never drops a
     /// finger.
     public mutating func requestReturnToLetters() -> [YapTouchEffect] {
@@ -433,20 +492,28 @@ public struct YapTouchArbiter: Sendable {
         // While Space is a trackpad the keycaps are blank and nothing else is typed.
         guard !isTrackpadActive else { return [] }
 
-        // The finger aimed at the layout that was on screen, so resolve the key before
-        // anything an older finger commits can change it.
-        let point = snapshot.clampedToDeck(event.point)
-        let resolution = YapAdaptiveHitboxEngine.resolveTouchDown(at: point, in: snapshot, context: hitboxContext)
-        guard let key = resolution.key, key.role != .blank else { return [] }
-        // A disabled Return is not a key press at all: no click, no haptic, no effect.
-        if key.role == .return, !key.isEnabled { return [] }
+        // The finger aimed at the layout that was on screen. Keep hold of it: what an older
+        // finger types below may change the layer.
+        let aimed = snapshot
+        let point = aimed.clampedToDeck(event.point)
+        guard let geometric = aimed.hitKey(at: point) else { return [] }
+        // A second finger anywhere on the deck means Space is not being held still, even a
+        // finger on a key that does nothing.
+        cancelTrackpadCandidacy()
+        // A blank cell or a disabled Return is not a key press at all: no click, no haptic,
+        // no effect. Language never turns a touch into either or away from either, so plain
+        // geometry settles it before anything is typed.
+        guard geometric.role != .blank else { return [] }
+        if geometric.role == .return, !geometric.isEnabled { return [] }
 
         var effects = commitPending()
+        // Scored only now: the letter before this one is whatever the older fingers have
+        // just typed, not what the field held before they landed.
+        let resolution = YapAdaptiveHitboxEngine.resolveTouchDown(at: point, in: aimed, context: hitboxContext)
+        guard let key = resolution.key else { return effects }
         let isAlone = touches.isEmpty
         let touchID = event.touchID
         for index in touches.indices {
-            // A second finger means Space is being typed, not held.
-            touches[index].trackpadDeadline = nil
             if touches[index].role == .backspace, !touches[index].backspaceEnded, !touches[index].cancelled {
                 touches[index].backspaceEnded = true
                 effects.append(.backspaceUp(touchID: touches[index].id))
@@ -459,7 +526,7 @@ public struct YapTouchArbiter: Sendable {
             beganPoint: event.point, currentPoint: event.point, startKey: key.id, role: .character
         )
         touch.regionID = key.id
-        touch.regionFrame = key.hitFrame
+        touch.regionFrame = key.visualFrame
 
         let isModifier = key.role == .shift || key.role.isLayerToggle
         if !isModifier {
@@ -476,6 +543,7 @@ public struct YapTouchArbiter: Sendable {
             touch.role = .character
             touch.currentSpec = key
             touch.uppercase = isUppercase
+            touch.landedUnderShift = isShiftHeld
             effects.append(.feedback(.keyDown(.character)))
             effects.append(.highlight(touchID: touchID, key: key.id))
             touch.highlightedKey = key.id
@@ -500,7 +568,7 @@ public struct YapTouchArbiter: Sendable {
             // The key under the finger now belongs to the new layer.
             let under = snapshot.hitKey(at: point)
             touch.regionID = under?.id
-            touch.regionFrame = under?.hitFrame
+            touch.regionFrame = under?.visualFrame
             touch.highlightedKey = under?.id
             effects.append(.highlight(touchID: touchID, key: under?.id))
             insert(touch)
@@ -523,6 +591,7 @@ public struct YapTouchArbiter: Sendable {
 
         case .return, .globe, .mic:
             touch.role = .action(key.id)
+            touch.targetFrame = key.hitFrame
             touch.highlightedKey = key.id
             if key.role == .globe {
                 touch.longPressDeadline = event.timestamp + Self.globeLongPressDelay
@@ -543,23 +612,38 @@ public struct YapTouchArbiter: Sendable {
         touches.insert(touch, at: position)
     }
 
+    /// A second finger has landed: Space is being typed, not held still for the trackpad.
+    private mutating func cancelTrackpadCandidacy() {
+        for index in touches.indices {
+            touches[index].trackpadDeadline = nil
+        }
+    }
+
     /// The rollover rule. Everything older fingers were about to type is typed now, oldest
-    /// first, so a new finger can never get ahead of them.
-    ///
-    /// - Parameter charactersOnly: Leave Space and Return waiting for their own lift.
-    private mutating func commitPending(charactersOnly: Bool = false) -> [YapTouchEffect] {
+    /// first, so a new finger can never get ahead of them. An older finger with nothing to
+    /// type right now gives up its turn for good: were it to slide onto a character later,
+    /// that character would come out after the new finger's.
+    private mutating func commitPending() -> [YapTouchEffect] {
         var effects: [YapTouchEffect] = []
         for index in touches.indices where !touches[index].committed && !touches[index].cancelled {
             switch touches[index].role {
-            case .character, .shiftChord, .layerChord:
+            case .character:
+                // A character finger resting on a function key is dropped.
+                effects += touches[index].currentSpec != nil
+                    ? commitCharacter(at: index, linger: 0)
+                    : cancelTouch(at: index)
+            case .shiftChord, .layerChord:
                 if touches[index].currentSpec != nil {
                     effects += commitCharacter(at: index, linger: 0)
+                } else {
+                    // A held Shift or layer key goes on being held, as a modifier only.
+                    touches[index].slideExpired = true
                 }
             case .alternatePicker:
                 effects += commitAlternate(at: index)
-            case .spacebar(isTrackpad: false) where !charactersOnly:
+            case .spacebar(isTrackpad: false):
                 effects += commitSpace(at: index)
-            case .action(.return) where !charactersOnly:
+            case .action(.return):
                 if touches[index].insideTarget {
                     effects += commitReturn(at: index)
                 }
@@ -582,6 +666,10 @@ public struct YapTouchArbiter: Sendable {
         switch touches[index].role {
         case .character, .shiftChord, .layerChord:
             guard !touches[index].committed else { return [] }
+            if touches[index].slideExpired {
+                // Still dropped by leaving the keyboard, like any held key.
+                return hasLeftKeyboard(event.point) ? cancelTouch(at: index) : []
+            }
             return retarget(at: index, event: event)
 
         case .alternatePicker:
@@ -594,14 +682,17 @@ public struct YapTouchArbiter: Sendable {
                 guard travel >= Self.retargetHysteresis else { return [] }
                 touches[index].ribbonTracking = true
             }
-            let selection = ribbon.selectedIndex(at: event.point)
+            guard let selection = ribbon.selectedIndex(at: event.point) else {
+                // Out past the margin the row is gone for good. Nothing is typed, and
+                // sliding back to where it was brings nothing back.
+                return cancelTouch(at: index)
+            }
             guard selection != touches[index].ribbonSelection else { return [] }
             touches[index].ribbonSelection = selection
-            var effects: [YapTouchEffect] = [.updateAlternates(touchID: touches[index].id, selectedIndex: selection)]
-            if selection != nil {
-                effects.append(.feedback(.alternateSelectionChanged))
-            }
-            return effects
+            return [
+                .updateAlternates(touchID: touches[index].id, selectedIndex: selection),
+                .feedback(.alternateSelectionChanged)
+            ]
 
         case .spacebar(isTrackpad: true):
             let deltaX = event.point.x - touches[index].trackpadLastX
@@ -626,7 +717,7 @@ public struct YapTouchArbiter: Sendable {
         case .action(let keyID):
             guard !touches[index].committed else { return [] }
             if hasLeftKeyboard(event.point) { return cancelTouch(at: index) }
-            guard let frame = touches[index].regionFrame else { return [] }
+            guard let frame = touches[index].targetFrame else { return [] }
             let inside = frame.insetBy(dx: -Self.retargetHysteresis, dy: -Self.retargetHysteresis)
                 .contains(snapshot.clampedToDeck(event.point))
             guard inside != touches[index].insideTarget else { return [] }
@@ -637,6 +728,42 @@ public struct YapTouchArbiter: Sendable {
         }
     }
 
+    /// The part of a keycap a sliding finger must reach before the key takes it: the drawn
+    /// keycap, less `retargetHysteresis` on every side that faces another key. A side on
+    /// the deck's edge runs out to the edge instead, bezel and all.
+    static func slideCaptureFrame(of key: YapKeySpec) -> CGRect {
+        let cap = key.visualFrame
+        // A keycap squeezed very small still keeps half of itself.
+        let dx = min(retargetHysteresis, cap.width / 4)
+        let dy = min(retargetHysteresis, cap.height / 4)
+        let minX = key.edgeFlags.contains(.left) ? key.hitFrame.minX : cap.minX + dx
+        let maxX = key.edgeFlags.contains(.right) ? key.hitFrame.maxX : cap.maxX - dx
+        let minY = key.edgeFlags.contains(.top) ? key.hitFrame.minY : cap.minY + dy
+        let maxY = key.edgeFlags.contains(.bottom) ? key.hitFrame.maxY : cap.maxY - dy
+        return CGRect(x: minX, y: minY, width: maxX - minX, height: maxY - minY)
+    }
+
+    /// The key a sliding finger has moved onto, or nil while it keeps the one it has.
+    ///
+    /// Keycaps decide, not touch areas. The finger keeps its key across the gap to the next
+    /// one and until it is `retargetHysteresis` inside that keycap, and the same coming
+    /// back. Only a finger that turns up between keycaps well away from its own, having
+    /// skipped whatever lay between, is placed by touch area.
+    private func slideTarget(at point: CGPoint, for touch: YapActiveTouch) -> YapKeySpec? {
+        // Still on the keycap it took, wherever that is now: the deck may have gone back to
+        // letters under a finger that is still holding a number.
+        if let own = touch.regionFrame, own.contains(point) { return nil }
+        if let entered = snapshot.keys.first(where: { Self.slideCaptureFrame(of: $0).contains(point) }) {
+            return entered.id == touch.regionID ? nil : entered
+        }
+        // Between keycaps. No gap on the deck is wider than this.
+        let metrics = snapshot.metrics
+        let reach = max(metrics.keyGap, metrics.rowGap, metrics.widenedGutter) + Self.retargetHysteresis
+        if let own = touch.regionFrame, own.insetBy(dx: -reach, dy: -reach).contains(point) { return nil }
+        guard let nearest = snapshot.hitKey(at: point), nearest.id != touch.regionID else { return nil }
+        return nearest
+    }
+
     /// Follows a sliding finger from key to key. A character finger picks up whatever
     /// character it slides onto; a Shift or layer finger does the same and types it on lift.
     private mutating func retarget(at index: Int, event: YapTouchEvent) -> [YapTouchEffect] {
@@ -644,15 +771,9 @@ public struct YapTouchArbiter: Sendable {
         // reached the bezel, and still counts as on the edge key.
         if hasLeftKeyboard(event.point) { return cancelTouch(at: index) }
         let point = snapshot.clampedToDeck(event.point)
-        if let frame = touches[index].regionFrame,
-           frame.insetBy(dx: -Self.retargetHysteresis, dy: -Self.retargetHysteresis).contains(point) {
-            return []
-        }
-        guard let target = snapshot.hitKey(at: point) else { return [] }
-        let changed = target.id != touches[index].regionID
+        guard let target = slideTarget(at: point, for: touches[index]) else { return [] }
         touches[index].regionID = target.id
-        touches[index].regionFrame = target.hitFrame
-        guard changed else { return [] }
+        touches[index].regionFrame = target.visualFrame
 
         let touchID = touches[index].id
         var effects: [YapTouchEffect] = []
@@ -716,11 +837,13 @@ public struct YapTouchArbiter: Sendable {
             if !touch.committed, touch.currentSpec != nil {
                 effects += commitCharacter(at: index, linger: Self.calloutLinger)
             }
-            // A letter pressed under Shift and still down is typed now, while Shift counts.
-            effects += commitPending(charactersOnly: true)
             effects += clearPresentation(at: index, linger: 0)
             let wasChord = touches[index].modifierConsumed
             touches.remove(at: index)
+            // A letter pressed under Shift and still down is not hurried: it goes on
+            // sliding, opening alternates or being dragged off, and types its capital
+            // whenever it does type.
+            latchShiftChord()
             if wasChord, shiftMode == .once {
                 // Typing under a held Shift uses up a one-letter Shift as well.
                 shiftMode = .off
@@ -738,8 +861,8 @@ public struct YapTouchArbiter: Sendable {
             if case .layerChord(let stored) = touches[index].role { origin = stored }
             touches.remove(at: index)
             if wasChord {
-                pendingLayer = origin
-                pendingLayerCause = .chordEnded
+                // Whatever came after this finger in `touches` now starts at `index`.
+                handBackLayer(origin, youngerFrom: index, cause: .chordEnded)
             }
 
         case .spacebar(isTrackpad: true):
@@ -784,7 +907,8 @@ public struct YapTouchArbiter: Sendable {
     private mutating func commitCharacter(at index: Int, linger: TimeInterval) -> [YapTouchEffect] {
         guard let key = touches[index].currentSpec, let base = key.output else { return [] }
         let touch = touches[index]
-        let isShiftChord = touch.role == .shiftChord
+        let isModifierSlide = touch.role == .shiftChord || touch.isLayerChord
+        let isShiftChord = touch.role == .shiftChord || touch.shiftChordLatched
         // A finger sliding off Shift types a capital. Any other finger types what it
         // showed when it landed.
         let shifted: Bool
@@ -801,7 +925,7 @@ public struct YapTouchArbiter: Sendable {
         effects += clearPresentation(at: index, linger: linger)
         touches[index].committed = true
         touches[index].alternateDeadline = nil
-        if isShiftChord || touch.isLayerChord {
+        if isModifierSlide {
             touches[index].modifierConsumed = true
             touches[index].currentSpec = nil
         }
@@ -833,6 +957,7 @@ public struct YapTouchArbiter: Sendable {
         effects += clearPresentation(at: index, linger: 0)
         touches[index].committed = true
         touches[index].trackpadDeadline = nil
+        noteTyped(" ")
         requestLetters()
         return effects
     }
@@ -846,11 +971,22 @@ public struct YapTouchArbiter: Sendable {
         var effects: [YapTouchEffect] = [.commitReturn(touchID: touches[index].id)]
         effects += clearPresentation(at: index, linger: 0)
         touches[index].committed = true
+        noteTyped("\n")
         requestLetters()
         return effects
     }
 
+    /// Keeps the hitbox engine's idea of the text before the cursor in step with what has
+    /// just been typed, until the host says how the field really stands. Whether the word
+    /// so far is a whole one is not the arbiter's to know.
+    private mutating func noteTyped(_ text: String) {
+        guard let last = text.last else { return }
+        hitboxContext.previousCharacter = last
+        hitboxContext.wordState = .unknown
+    }
+
     private mutating func afterTyping(_ text: String) {
+        noteTyped(text)
         // A letter uses up a one-letter Shift, unless a finger is holding Shift down.
         if shiftMode == .once, !isShiftHeld, text.count == 1, text.first?.isLetter == true {
             shiftMode = .off
@@ -861,12 +997,16 @@ public struct YapTouchArbiter: Sendable {
     }
 
     /// Space, Return and an apostrophe send the numbers and symbols layers back to letters.
-    /// A held layer key goes back to letters when it lifts instead.
+    /// Under held layer keys the oldest of them is told instead: every one of them then
+    /// gives its layer up when it lifts, and the deck is on letters once the last has.
     private mutating func requestLetters() {
-        guard layoutRequest.keyboardType.returnsToLettersAutomatically else { return }
-        if let held = touches.firstIndex(where: { $0.isLayerChord && !$0.cancelled }) {
-            touches[held].role = .layerChord(origin: .letters)
-            touches[held].modifierConsumed = true
+        guard displayRequest.keyboardType.returnsToLettersAutomatically else { return }
+        let held = touches.indices.filter { touches[$0].isLayerChord && !touches[$0].cancelled }
+        if let oldest = held.first {
+            touches[oldest].role = .layerChord(origin: .letters)
+            for index in held {
+                touches[index].modifierConsumed = true
+            }
         } else if snapshot.layer != .letters {
             pendingLayer = .letters
             pendingLayerCause = .autoReturn
@@ -948,14 +1088,35 @@ public struct YapTouchArbiter: Sendable {
             effects.append(.keycapLabelsDimmed(false))
         case .layerChord(let origin):
             // The layer changed when the key went down. Cancelling takes that back.
-            pendingLayer = origin
-            pendingLayerCause = .cancelled
+            handBackLayer(origin, youngerFrom: index + 1, cause: .cancelled)
         case .shiftChord:
+            latchShiftChord()
             effects.append(.shiftHoldCancelled(touchID: touch.id))
         default:
             break
         }
         return effects
+    }
+
+    /// A layer key that lifted after typing, or was cancelled, gives up its layer for the
+    /// one it came from. While a layer key pressed after it is still held, that key's layer
+    /// stays up and it inherits where to go back to, so two nested holds end on the layer
+    /// the first one started from. Otherwise the deck goes back now.
+    private mutating func handBackLayer(_ origin: YapKeyboardLayer, youngerFrom start: Int, cause: YapLayerChangeCause) {
+        if let heir = touches.indices.first(where: { $0 >= start && touches[$0].isLayerChord && !touches[$0].cancelled }) {
+            touches[heir].role = .layerChord(origin: origin)
+        } else {
+            pendingLayer = origin
+            pendingLayerCause = cause
+        }
+    }
+
+    /// Shift has gone. Letters that landed under it and are still down keep their capital,
+    /// and say so when they type.
+    private mutating func latchShiftChord() {
+        for index in touches.indices where touches[index].isPendingCharacter && touches[index].landedUnderShift {
+            touches[index].shiftChordLatched = true
+        }
     }
 
     private mutating func cancelTouches() -> [YapTouchEffect] {
@@ -1010,22 +1171,23 @@ public struct YapTouchArbiter: Sendable {
 
     private mutating func applyLayer(_ layer: YapKeyboardLayer, cause: YapLayerChangeCause) -> [YapTouchEffect] {
         guard layer != snapshot.layer else { return [] }
-        layoutRequest.layer = layer
-        snapshot = YapKeyLayoutEngine.layout(layoutRequest)
-        // Keys moved under any finger still down, so each finds its place afresh.
-        for index in touches.indices where touches[index].role == .character {
-            touches[index].regionID = nil
-            touches[index].regionFrame = nil
-        }
+        displayRequest.layer = layer
+        snapshot = YapKeyLayoutEngine.layout(displayRequest)
+        // A finger still down keeps the key it has, and that key's old keycap as its
+        // place: it types what it pressed, and finds a new key only by sliding off.
         return [.layerChanged(layer, cause: cause)]
     }
 
-    /// Shows a layer that was waiting for held keys to lift. A key pressed on the numbers
-    /// layer still types its number even though Space, pressed just before it, has asked
-    /// for letters.
+    /// Shows the layer the deck is due to go back to.
+    ///
+    /// A layer key that has lifted or been cancelled takes its layer with it at once: a key
+    /// still held from that layer types what it pressed, and the next finger lands on the
+    /// layer the user now sees. Only Space's own "back to letters" waits for the keys
+    /// pressed alongside it, so a number rolled straight after Space is still on the
+    /// numbers it was aimed at.
     private mutating func settle() -> [YapTouchEffect] {
         guard let layer = pendingLayer else { return [] }
-        if touches.contains(where: { $0.isPendingCharacter }) { return [] }
+        if pendingLayerCause == .autoReturn, touches.contains(where: { $0.isPendingCharacter }) { return [] }
         pendingLayer = nil
         return applyLayer(layer, cause: pendingLayerCause)
     }

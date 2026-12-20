@@ -67,9 +67,20 @@ public enum YapKeyboardType: Int, CaseIterable, Codable, Hashable, Sendable {
     }
 
     /// Whether Space, Return and an apostrophe send the numbers and symbols layers back to
-    /// letters. A field that opens on numbers stays there.
+    /// letters. Every deck with letters does, a field that opens on numbers included: only
+    /// its first layer differs. The keypads have no letters to go back to.
     public var returnsToLettersAutomatically: Bool {
-        initialLayer == .letters
+        !isKeypad
+    }
+
+    /// What Return is in a field that asks for nothing in particular: a URL field goes and
+    /// a web search searches.
+    public var defaultReturnKeyType: YapReturnKeyType {
+        switch self {
+        case .URL: return .go
+        case .webSearch: return .search
+        default: return .default
+        }
     }
 
     /// Whether a touch near a key boundary may be nudged by what letter is likely next.
@@ -100,6 +111,12 @@ public enum YapReturnKeyType: Int, CaseIterable, Codable, Hashable, Sendable {
     /// An unknown raw value falls back to `.default`.
     public init(uiReturnKeyTypeRawValue rawValue: Int) {
         self = YapReturnKeyType(rawValue: rawValue) ?? .default
+    }
+
+    /// The type Return is drawn as in a field of `keyboardType`. Only `.default` gives way
+    /// to what the field's keyboard type implies; anything the field asked for stands.
+    public func resolved(for keyboardType: YapKeyboardType) -> YapReturnKeyType {
+        self == .default ? keyboardType.defaultReturnKeyType : self
     }
 
     /// What the key says. `compact` is a deck too narrow for "Emergency Call".
@@ -140,18 +157,26 @@ public struct YapReturnKeyState: Equatable, Hashable, Sendable {
     /// Label opacity of a disabled Return.
     public static let disabledLabelOpacity: Double = 0.35
 
+    /// The type the key is drawn as: the field's own, or what its keyboard type implies
+    /// when the field asked for `.default`.
     public var type: YapReturnKeyType
     public var label: String
     public var fill: YapReturnKeyFill
     public var isEnabled: Bool
     public var labelOpacity: Double
 
-    public init(type: YapReturnKeyType = .default, isEnabled: Bool = true, compact: Bool = false) {
-        self.type = type
-        self.label = type.label(compact: compact)
+    public init(
+        type: YapReturnKeyType = .default,
+        keyboardType: YapKeyboardType = .default,
+        isEnabled: Bool = true,
+        compact: Bool = false
+    ) {
+        let resolved = type.resolved(for: keyboardType)
+        self.type = resolved
+        self.label = resolved.label(compact: compact)
         self.isEnabled = isEnabled
         // A disabled Return drops its blue so it does not look pressable.
-        self.fill = isEnabled ? type.fill : .functionKey
+        self.fill = isEnabled ? resolved.fill : .functionKey
         self.labelOpacity = isEnabled ? 1 : Self.disabledLabelOpacity
     }
 
@@ -164,6 +189,7 @@ public struct YapReturnKeyState: Equatable, Hashable, Sendable {
 
     public static func resolve(
         type: YapReturnKeyType,
+        keyboardType: YapKeyboardType = .default,
         enablesReturnKeyAutomatically: Bool,
         shadowHasText: Bool,
         proxyHasText: Bool,
@@ -171,6 +197,7 @@ public struct YapReturnKeyState: Equatable, Hashable, Sendable {
     ) -> YapReturnKeyState {
         YapReturnKeyState(
             type: type,
+            keyboardType: keyboardType,
             isEnabled: isEnabled(
                 enablesReturnKeyAutomatically: enablesReturnKeyAutomatically,
                 hasText: shadowHasText || proxyHasText
@@ -702,7 +729,7 @@ public struct YapAlternateRibbonGeometry: Equatable, Sendable {
     public var cornerRadius: CGFloat
     /// How far above or below the row a finger may wander and still select.
     public var verticalTolerance: CGFloat
-    /// How far past either end a finger may go before nothing is selected.
+    /// How far past either end a finger may go before it has left the row.
     public var cancelMargin: CGFloat
 
     public init(

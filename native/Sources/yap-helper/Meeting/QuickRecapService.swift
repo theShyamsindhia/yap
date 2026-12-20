@@ -71,6 +71,8 @@ struct QuickRecapTurn: Identifiable, Equatable, Sendable {
     var sessionOffsetSeconds: Double
     /// Transcribed on demand from Ambient audio that has not been committed (no speaker labels yet).
     var isLiveTail: Bool = false
+    /// A whiteboard, slide or photo synced from an iPhone: its caption and recognised text, not speech.
+    var isSyncedMedia: Bool = false
 }
 
 struct QuickRecapCacheKey: Hashable, Sendable {
@@ -244,16 +246,24 @@ enum QuickRecapCollector {
         liveAmbient: LiveAmbientRecapInput? = nil,
         meetingsRoot: URL = MeetingStore.rootDirectory,
         ambientVaultEnabled: Bool = false,
-        isSessionEncrypted: (URL) -> Bool = { AmbientVault.isSessionEncrypted(in: $0) }
+        isSessionEncrypted: (URL) -> Bool = { AmbientVault.isSessionEncrypted(in: $0) },
+        syncedMediaRoot: URL? = nil
     ) -> QuickRecapActivitySnapshot {
         let collected = collectTurns(
             windowSeconds: window.seconds, now: now, activeMeeting: activeMeeting, liveAmbient: liveAmbient,
             meetingsRoot: meetingsRoot, ambientVaultEnabled: ambientVaultEnabled,
             isSessionEncrypted: isSessionEncrypted)
+        // Whiteboards, slides and photos an iPhone snapped in the window (see `PhoneSyncMedia.swift`).
+        let media = syncedMediaRoot.map {
+            PhoneSyncMediaRecap.turns(
+                root: $0, windowSeconds: window.seconds, now: now,
+                ambientLocked: ambientVaultEnabled || liveAmbient?.isVaultLocked == true,
+                meetingsRoot: meetingsRoot, isSessionEncrypted: isSessionEncrypted)
+        } ?? []
         return makeSnapshot(
             window: window,
             now: now,
-            turns: collected.turns,
+            turns: media.isEmpty ? collected.turns : sorted(collected.turns + media),
             lockedAmbientCount: collected.lockedAmbientCount,
             ambientIsEnabled: liveAmbient?.isEnabled ?? false,
             activeMeetingSessionId: activeMeeting?.sessionId,
@@ -288,8 +298,9 @@ enum QuickRecapCollector {
         }
 
         // Live-tail turns carry a placeholder label, not a diarized speaker: count them only
-        // when nothing else was heard.
-        let labeled = allTurns.contains(where: { !$0.isLiveTail }) ? allTurns.filter { !$0.isLiveTail } : allTurns
+        // when nothing else was heard. A synced photo is nobody speaking at all.
+        let spoken = allTurns.filter { !$0.isSyncedMedia }
+        let labeled = spoken.contains(where: { !$0.isLiveTail }) ? spoken.filter { !$0.isLiveTail } : spoken
         let distinctSpeakers = Set(
             labeled
                 .map { $0.speakerLabel.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
@@ -298,6 +309,7 @@ enum QuickRecapCollector {
 
         let primaryTurn: QuickRecapTurn? =
             allTurns.last(where: \.isLiveMeeting)
+            ?? spoken.last
             ?? allTurns.last
         // A live-tail turn of an episode with no committed slice has no session folder yet.
         let primarySessionId = primaryTurn.flatMap { $0.sessionId.isEmpty ? nil : $0.sessionId }

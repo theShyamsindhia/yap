@@ -2014,6 +2014,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             }
         )
         let service = PhoneSyncService(host: host, model: store.phoneSync)
+        // Photos from `POST /v1/media`: where they belong, and what the Ambient Vault keeps out.
+        service.engine.media.environment = { [weak self] in
+            var environment = PhoneSyncMediaEnvironment()
+            guard let self else { return environment }
+            let (vaultEnabled, liveMeeting) = await MainActor.run {
+                (self.config.ambientEncryptWithSecureEnclave, self.meetingController.liveRecapInput())
+            }
+            let liveAmbient = self.ambientController.liveRecapInput()
+            environment.ambientVaultLocked = vaultEnabled || liveAmbient.isVaultLocked
+            environment.activeMeeting = liveMeeting.map { .init(id: $0.sessionId, startedAt: $0.startedAt) }
+            if let document = liveAmbient.activeDocument,
+               let started = QuickRecapCollector.parseISO8601(document.createdAt)
+            {
+                environment.liveAmbient = .init(id: document.id, startedAt: started)
+            }
+            environment.dayCoverChanged = { [weak self] _ in
+                DispatchQueue.main.async {
+                    self?.store?.homeCoverRevision += 1
+                    self?.store?.refreshCachedHomeCover()
+                }
+            }
+            return environment
+        }
         phoneSync = service
         service.apply(enabled: config.phoneSyncEnabled)
     }
@@ -2031,7 +2054,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         quickRecapLiveTail = liveTail
         quickRecapController.collectSnapshot = { [weak self] window, onTranscribingLiveAudio in
             guard let self else {
-                return QuickRecapCollector.collect(window: window, meetingsRoot: MeetingStore.rootDirectory)
+                return QuickRecapCollector.collect(
+                    window: window, meetingsRoot: MeetingStore.rootDirectory,
+                    syncedMediaRoot: PhoneSyncMedia.rootDirectory)
             }
             let ambientCtrl = self.ambientController
             // A manual meeting streams its own live segments every 1.5 s, so only Ambient has a
@@ -2050,7 +2075,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                             activeMeeting: liveMeeting,
                             liveAmbient: liveAmbient,
                             meetingsRoot: MeetingStore.rootDirectory,
-                            ambientVaultEnabled: vaultEnabled
+                            ambientVaultEnabled: vaultEnabled,
+                            syncedMediaRoot: PhoneSyncMedia.rootDirectory
                         )
                         return (snapshot, liveAmbient)
                     }.value
@@ -6380,6 +6406,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         let dayKey = HomeDayCoverEvolution.dayKey(for: now)
         let manifest = HomeDayCoverEvolution.loadManifest(dayKey: dayKey)
             ?? HomeDayCoverManifest(dayKey: dayKey, aesthetic: config.homeCoverAesthetic)
+        // A photo chosen on the iPhone stays the day's cover until the user changes it.
+        guard !PhoneSyncMediaDayCover.isPhoto(manifest.currentEntry) else { return }
 
         let context = HomeDayCoverEvolution.TriggerContext(
             now: now,
@@ -6491,6 +6519,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                     }
                 )
                 guard !Task.isCancelled else { return }
+                // A photo that arrived from the iPhone while this was painting keeps the day.
+                if !manual, PhoneSyncMediaDayCover.currentIsPhoto(dayKey: dayKey) { return }
 
                 var updated = existingManifest ?? HomeDayCoverManifest(dayKey: dayKey, aesthetic: aesthetic)
                 HomeDayCoverEvolution.recordVersion(

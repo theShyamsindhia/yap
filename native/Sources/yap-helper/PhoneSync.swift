@@ -1671,8 +1671,10 @@ struct PhoneSyncHTTPAccumulator {
             guard !raw.isEmpty, raw.count <= 10, raw.unicodeScalars.allSatisfy({ ("0"..."9").contains($0) }),
                   let length = Int(raw)
             else { return .failure(status: 400, message: "Malformed Content-Length") }
-            guard length <= PhoneSyncProtocol.maxBodyBytes else {
-                return .failure(status: 413, message: "Request body is larger than 2 MB")
+            // Photos for `/v1/media` may be larger than everything else.
+            let limit = PhoneSyncMedia.bodyLimit(forPath: path)
+            guard length <= limit else {
+                return .failure(status: 413, message: "Request body is larger than \(limit / (1024 * 1024)) MB")
             }
             contentLength = length
         } else if method == "POST" || method == "PUT" || method == "PATCH" {
@@ -1724,6 +1726,8 @@ final class PhoneSyncEngine: @unchecked Sendable {
 
     let pairing: PhoneSyncPairing
     let devices: PhoneSyncDeviceStore
+    /// Photos an iPhone sends to `POST /v1/media`. See `PhoneSyncMedia.swift`.
+    let media = PhoneSyncMediaStore()
     /// Called (on any thread) when the pairing code or the paired devices changed.
     var onChange: (() -> Void)?
 
@@ -1784,6 +1788,8 @@ final class PhoneSyncEngine: @unchecked Sendable {
             }
             return .json(200, PhoneSyncLogsResponse(
                 written: keepDiagnosticLogs(body.lines, deviceName: body.deviceName, device: device)))
+        case PhoneSyncMedia.path:
+            return await media.respond(to: request, device: authenticate(request), now: host.now())
         case "/v1/paste":
             guard request.method == "POST" else { return .error(405, "Method not allowed", headers: ["Allow": "POST"]) }
             guard let device = authenticate(request) else {

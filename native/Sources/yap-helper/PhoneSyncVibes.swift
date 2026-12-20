@@ -1205,7 +1205,11 @@ final class PhoneSyncVibesStore: @unchecked Sendable {
         }
 
         var days: [PhoneSyncVibeDay] = []
-        for (index, key) in dayKeys.enumerated() where !tallies[index].isEmpty {
+        // A day with nothing else in it is still listed when a photo from an iPhone is its cover.
+        for (index, key) in dayKeys.enumerated()
+        where !tallies[index].isEmpty
+            || PhoneSyncMediaDayCover.holdsPhoto(dayKey: key, in: environment.homeCovers, among: homeFiles)
+        {
             let tally = tallies[index]
             let yours = tally.yoursPlain
             let felt = yours.total > 0 ? yours : tally.conversation

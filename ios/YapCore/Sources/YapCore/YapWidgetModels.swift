@@ -30,6 +30,8 @@ public enum YapWidgetKind {
 public enum YapWidgetPrivacy {
     /// The title of a locked widget.
     public static let lockedTitle = "Locked in Yap"
+    /// On a day Today's Vibe draws without its cover.
+    public static let lockIsOn = "Privacy Lock is on"
     /// In place of one paired computer's name.
     public static let computerLabel = "Paired computer"
     /// In place of the names of the models a paired computer runs.
@@ -616,7 +618,8 @@ public struct YapVibesWidgetSnapshot: Equatable, Sendable {
     /// The last seven days, oldest first.
     public var dailyChillPoints: [YapVibesDailyPoint]
     /// A file the extension can read: a photo taken in Yap, or a cover mirrored for the
-    /// widgets. `nil` for a cover Privacy Lock hides.
+    /// widgets. Always `nil` with Privacy Lock on, here and on every one of `recentDays`.
+    /// The widget reads `drawableArtworkFileURL`, never this.
     public var artworkFileURL: URL?
     public var palette: YapVibesPalette
     public var recentDays: [YapVibesWidgetDayTile]
@@ -660,6 +663,23 @@ public struct YapVibesWidgetSnapshot: Equatable, Sendable {
     /// Nothing is left to show that the lock allows: the widget draws its lock instead.
     public var showsLockedPlaceholder: Bool {
         isEmpty && (isPrivacyLocked || isAmbientLocked)
+    }
+
+    /// Privacy Lock is on and there is a day to show: every cover is drawn as the day's
+    /// colors under a lock, and no picture is read.
+    public var showsRedactedCovers: Bool {
+        isPrivacyLocked && !isEmpty
+    }
+
+    /// The cover the widget may read. The builder hands over none with Privacy Lock on,
+    /// and this holds whatever the snapshot was given: locked, there is no file to read.
+    public var drawableArtworkFileURL: URL? {
+        isPrivacyLocked ? nil : artworkFileURL
+    }
+
+    /// The same for one of `recentDays`.
+    public func drawableArtworkFileURL(for day: YapVibesWidgetDayTile) -> URL? {
+        isPrivacyLocked ? nil : day.artworkFileURL
     }
 
     /// "Today" becomes "Yesterday" at midnight.

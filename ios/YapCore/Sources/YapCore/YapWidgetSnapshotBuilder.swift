@@ -342,10 +342,18 @@ public enum YapWidgetSnapshotBuilder {
         )
     }
 
+    /// With Privacy Lock on, Today's Vibe is a day in its colors and nothing else that
+    /// could be a picture or a sentence: no cover at all (not a photo taken in Yap, not a
+    /// cover the lock hides, and not one a paired computer painted from nothing private),
+    /// no caption, and no title a computer or a model wrote. What is left is the date, the
+    /// moods, the chill score and the sounds.
+    ///
     /// - Parameters:
-    ///   - localCoverURL: the file of a photo taken in Yap, by its file name.
+    ///   - localCoverURL: the file of a photo taken in Yap, by its file name. Never asked
+    ///     with Privacy Lock on.
     ///   - mirroredArtworkURL: the copy of a paired computer's cover kept for the widgets,
-    ///     by its artwork id. Never asked for an id in `privateCoverArtworkIDs`.
+    ///     by its artwork id. Never asked for an id in `privateCoverArtworkIDs`, and never
+    ///     asked at all with Privacy Lock on.
     public static func vibes(
         mac: YapVibesSnapshot?,
         turns: [YapTranscriptTurn],
@@ -377,14 +385,18 @@ public enum YapWidgetSnapshotBuilder {
         )
         let dayCalendar = vibesCalendar(calendar, timeZone: vibes.timeZone)
 
+        // With the lock on there is no cover: of a day, of a tile or of the persona. Which
+        // covers are private is not asked, so one that is can never be let through by
+        // mistake, and no file is so much as named.
         func mirrored(_ id: String?) -> URL? {
-            guard showArtwork, let id, YapArtwork.isValidID(id), !privateCoverArtworkIDs.contains(id) else {
+            guard !privacyLockEnabled, showArtwork, let id, YapArtwork.isValidID(id),
+                  !privateCoverArtworkIDs.contains(id) else {
                 return nil
             }
             return mirroredArtworkURL(id)
         }
         func artwork(of day: YapVibesDay) -> URL? {
-            guard showArtwork else { return nil }
+            guard !privacyLockEnabled, showArtwork else { return nil }
             // The photo itself first. `YapLocalVibesBuilder` names none the lock hides.
             if let filename = day.localCoverFilename, YapVisualMoment.isValidImageFilename(filename),
                let url = localCoverURL(filename) {
@@ -392,8 +404,18 @@ public enum YapWidgetSnapshotBuilder {
             }
             return mirrored(day.artworkId)
         }
+        /// A paired computer's palette is the colors of a cover. With the lock on a day is
+        /// drawn in the colors of its mood instead, which are worked out here.
         func palette(of day: YapVibesDay) -> YapVibesPalette {
-            day.palette ?? vibes.persona?.palette ?? YapLocalVibesBuilder.palette(for: day.vibeMood, seed: day.date)
+            let ofMood = YapLocalVibesBuilder.palette(for: day.vibeMood, seed: day.date)
+            return privacyLockEnabled ? ofMood : day.palette ?? vibes.persona?.palette ?? ofMood
+        }
+        /// With the lock on a day is called by its date, worked out here from the day and
+        /// not read from what a paired computer sent: "Friday, Jan 15".
+        func title(of day: YapVibesDay) -> String {
+            guard privacyLockEnabled else { return day.title }
+            guard let date = YapVibesDates.date(fromDayKey: day.date, calendar: dayCalendar) else { return day.date }
+            return YapVibesDates.dayTitle(for: date, calendar: dayCalendar)
         }
         func sounds(_ tags: [YapVibesSoundTag]) -> [YapVibesSoundTag] {
             Array(tags.prefix(YapVibesWidgetSnapshot.soundLimit))
@@ -412,7 +434,7 @@ public enum YapWidgetSnapshotBuilder {
             YapVibesWidgetDayTile(
                 date: day.date,
                 label: dayLabel(forDayKey: day.date, now: now, calendar: dayCalendar),
-                title: day.title,
+                title: title(of: day),
                 mood: day.vibeMood,
                 chillScore: day.chillScore,
                 artworkFileURL: artwork(of: day),
@@ -433,8 +455,10 @@ public enum YapWidgetSnapshotBuilder {
         case .todayCover, .recentGallery:
             guard let day = vibes.days.first else { break }
             snapshot.isEmpty = false
-            snapshot.featuredTitle = day.title
-            snapshot.featuredSubtitle = subtitle(caption: day.caption, archetype: day.archetype, title: day.title)
+            snapshot.featuredTitle = title(of: day)
+            snapshot.featuredSubtitle = subtitle(
+                caption: day.caption, archetype: day.archetype, title: snapshot.featuredTitle
+            )
             snapshot.dayLabel = dayLabel(forDayKey: day.date, now: now, calendar: dayCalendar)
             snapshot.dayKey = day.date
             snapshot.chillScore = day.chillScore
@@ -447,7 +471,9 @@ public enum YapWidgetSnapshotBuilder {
         case .persona:
             let window = vibes.trends.last30Days.isEmpty ? vibes.trends.last7Days : vibes.trends.last30Days
             let persona = vibes.persona
-            let title = persona?.title ?? window.archetype?.title ?? ""
+            // The persona's own name is written by a model. With the lock on it goes by
+            // its archetype, which is one of a fixed few and worked out from moods.
+            let title = (privacyLockEnabled ? nil : persona?.title) ?? window.archetype?.title ?? ""
             snapshot.dayLabel = "Voice Persona"
             guard !title.isEmpty || window.chillScore != nil else { break }
             snapshot.isEmpty = false
@@ -462,7 +488,8 @@ public enum YapWidgetSnapshotBuilder {
             snapshot.moodShares = window.moods
             snapshot.topSounds = sounds(window.topSounds)
             snapshot.artworkFileURL = mirrored(persona?.artworkId)
-            snapshot.palette = persona?.palette ?? YapLocalVibesBuilder.palette(for: window.vibeMood, seed: "persona")
+            let ofMood = YapLocalVibesBuilder.palette(for: window.vibeMood, seed: "persona")
+            snapshot.palette = privacyLockEnabled ? ofMood : persona?.palette ?? ofMood
 
         case .weeklyMoods:
             let week = vibes.trends.last7Days

@@ -85,7 +85,15 @@ public final class YapTypingSessionCoordinator {
         ".", ",", "!", "?", ";", ":", ")", "]", "}", "\"", "”"
     ]
 
-    private var deferredBackspaceAttempts: Int?
+    /// A Backspace that found an undo the host did not show yet, and the cursor position it
+    /// was pressed at. It deletes nothing anywhere else.
+    private struct DeferredBackspace {
+        var attempts: Int
+        var documentID: String?
+        var cursorToken: UInt64
+    }
+
+    private var deferredBackspace: DeferredBackspace?
     private var quickTypeGeneration: UInt64 = 0
 
     /// Text is selected. An insert replaces it and a delete removes it, so nothing may
@@ -95,6 +103,9 @@ public final class YapTypingSessionCoordinator {
     }
     private var reconcilesSinceLocalEdit = 0
     private var trackpadBefore: String?
+    /// `trackpadBefore` is only the end of the text before the cursor: the host showed a
+    /// window, and what lies before it has not been seen. Its start is not the field's start.
+    private var trackpadBeforeIsWindow = false
     private var trackpadAfter: String?
 
     public init(
@@ -413,7 +424,11 @@ public final class YapTypingSessionCoordinator {
             } else {
                 // The host does not show the replacement. Wait for it rather than guess: if it
                 // never does, this Backspace becomes one plain delete, never the undo.
-                deferredBackspaceAttempts = 0
+                deferredBackspace = DeferredBackspace(
+                    attempts: 0,
+                    documentID: shadowEngine.shadow.documentID,
+                    cursorToken: shadowEngine.shadow.cursorToken
+                )
                 events = [.deferredBackspace]
             }
         } else {
@@ -424,7 +439,7 @@ public final class YapTypingSessionCoordinator {
         return finish(
             events,
             nextBackspaceDelay: delay,
-            needsReconcileRetry: deferredBackspaceAttempts != nil
+            needsReconcileRetry: deferredBackspace != nil
         )
     }
 
@@ -583,7 +598,7 @@ public final class YapTypingSessionCoordinator {
         prepare(now: now)
         backspace.end()
         trackpad.activate(now: now)
-        trackpadBefore = trackpadContextBefore()
+        readTrackpadContextBefore()
         trackpadAfter = bridge.documentContextAfterInput
         return finish([], reevaluatesAutoCap: false, refreshesQuickType: false)
     }
@@ -597,14 +612,18 @@ public final class YapTypingSessionCoordinator {
         // that reports late cannot skew the offsets. It is read again only at its edges, and
         // while a side is not known at all. A side that stays unknown moves nothing.
         if deltaX < 0, trackpadBefore?.isEmpty ?? true {
-            trackpadBefore = trackpadContextBefore()
+            readTrackpadContextBefore()
         }
         if deltaX > 0, trackpadAfter?.isEmpty ?? true {
             trackpadAfter = bridge.documentContextAfterInput
         }
 
         let step = trackpad.accumulate(
-            deltaX: deltaX, now: now, contextBefore: trackpadBefore, contextAfter: trackpadAfter
+            deltaX: deltaX,
+            now: now,
+            contextBefore: trackpadBefore,
+            contextAfter: trackpadAfter,
+            contextBeforeIsWindow: trackpadBeforeIsWindow
         )
         guard step.utf16Offset != 0 else {
             return finish([], trackpadStep: step, reevaluatesAutoCap: false, refreshesQuickType: false)
@@ -615,7 +634,7 @@ public final class YapTypingSessionCoordinator {
         editGeneration &+= 1
         shift.handleCursorMove()
         punctuation.reset()
-        deferredBackspaceAttempts = nil
+        deferredBackspace = nil
         advanceTrackpadView(by: step.graphemeSteps)
         return finish([.cursorMoved], trackpadStep: step, reevaluatesAutoCap: false, refreshesQuickType: false)
     }
@@ -625,6 +644,7 @@ public final class YapTypingSessionCoordinator {
     public func handleTrackpadEnded(now: TimeInterval) -> YapTypingResult {
         trackpad.end()
         trackpadBefore = nil
+        trackpadBeforeIsWindow = false
         trackpadAfter = nil
         let outcome = reconcile(now: now)
         return finish([], reconcile: outcome)
@@ -640,6 +660,9 @@ public final class YapTypingSessionCoordinator {
             beginSession(now: now, resetCorrector: true)
             return finish([.wiped], reconcile: .rebuiltFromHost)
         }
+        // Before the journal is reconciled: a rebuild makes the shadow agree with whatever
+        // the host shows, and a cursor that moved would no longer be told apart.
+        cancelDeferredBackspaceIfTheCursorChanged()
         let outcome = reconcile(now: now)
         reconcilesSinceLocalEdit += 1
 
@@ -647,7 +670,7 @@ public final class YapTypingSessionCoordinator {
         if let settled = settleDeferredBackspace(now: now) {
             events.append(settled)
         }
-        var needsRetry = deferredBackspaceAttempts != nil
+        var needsRetry = deferredBackspace != nil
         if case .lagging = outcome, reconcilesSinceLocalEdit <= YapTextShadowEngine.maxMismatchRetries {
             needsRetry = true
         }
@@ -667,7 +690,7 @@ public final class YapTypingSessionCoordinator {
         editGeneration &+= 1
         shift.handleCursorMove()
         punctuation.reset()
-        deferredBackspaceAttempts = nil
+        deferredBackspace = nil
         let outcome = reconcile(now: now)
         return finish([.cursorMoved], reconcile: outcome)
     }
@@ -711,8 +734,9 @@ public final class YapTypingSessionCoordinator {
         backspace.end()
         trackpad = YapTrackpadEngine()
         shift.handleFieldChange()
-        deferredBackspaceAttempts = nil
+        deferredBackspace = nil
         trackpadBefore = nil
+        trackpadBeforeIsWindow = false
         trackpadAfter = nil
         quickType = .empty
         return finish([.wiped], reevaluatesAutoCap: false, refreshesQuickType: false)
@@ -727,9 +751,10 @@ public final class YapTypingSessionCoordinator {
         backspace.end()
         trackpad = YapTrackpadEngine()
         shift.handleFieldChange()
-        deferredBackspaceAttempts = nil
+        deferredBackspace = nil
         reconcilesSinceLocalEdit = 0
         trackpadBefore = nil
+        trackpadBeforeIsWindow = false
         trackpadAfter = nil
         if resetCorrector { corrector.resetSession() }
         reconcile(now: now)
@@ -987,11 +1012,40 @@ public final class YapTypingSessionCoordinator {
         }
     }
 
+    /// A waiting Backspace belongs to the place it was pressed at. Once text is selected,
+    /// the document or the cursor has changed, or the host shows something before the cursor
+    /// that the journal cannot place, there is no such place any more: the key press is
+    /// dropped and the undo is forfeited, with nothing deleted.
+    ///
+    /// A selection matters most. The first `deleteBackward` of an undo would remove the
+    /// selection, and the rest would eat into the text before it.
+    @discardableResult
+    private func cancelDeferredBackspaceIfTheCursorChanged() -> Bool {
+        guard let deferred = deferredBackspace else { return false }
+        let isWhereItWasPressed = !hasSelection
+            && bridge.documentIdentifier == deferred.documentID
+            && shadowEngine.isCurrent(documentID: deferred.documentID, cursorToken: deferred.cursorToken)
+            && shadowEngine.hostContextIsExplained(
+                proxyBefore: bridge.documentContextBeforeInput,
+                hasText: bridge.hasText,
+                documentID: bridge.documentIdentifier
+            )
+        guard !isWhereItWasPressed else { return false }
+        cancelDeferredBackspace()
+        return true
+    }
+
+    private func cancelDeferredBackspace() {
+        deferredBackspace = nil
+        shadowEngine.invalidateTransientRecords()
+    }
+
     /// A Backspace is still waiting and another action arrived: settle it now, as an undo if
-    /// the host has caught up and as one plain delete if it has not.
+    /// the host has caught up and as one plain delete if it has not. Nothing is deleted when
+    /// the cursor is no longer where the key was pressed.
     private func flushDeferredBackspace(now: TimeInterval) {
-        guard deferredBackspaceAttempts != nil else { return }
-        deferredBackspaceAttempts = nil
+        guard deferredBackspace != nil, !cancelDeferredBackspaceIfTheCursorChanged() else { return }
+        deferredBackspace = nil
         if let undo = pendingUndo(), verify(undo.expectedTail).allowsDestructiveEdit {
             _ = perform(undo, now: now)
         } else {
@@ -1000,35 +1054,52 @@ public final class YapTypingSessionCoordinator {
     }
 
     /// After a reconciliation: perform the waiting undo once the host shows the expected
-    /// tail, and fall back to one plain delete when it never does.
+    /// tail, and fall back to one plain delete when it never does. With text selected
+    /// neither happens: both would delete the selection.
     private func settleDeferredBackspace(now: TimeInterval) -> YapTypingResult.Event? {
-        guard let attempts = deferredBackspaceAttempts else { return nil }
+        guard let deferred = deferredBackspace else { return nil }
+        guard !hasSelection else {
+            cancelDeferredBackspace()
+            return nil
+        }
         if let undo = pendingUndo() {
             let verification = verify(undo.expectedTail)
             if verification.allowsDestructiveEdit {
-                deferredBackspaceAttempts = nil
+                deferredBackspace = nil
                 return perform(undo, now: now)
             }
-            if verification != .mismatch, attempts + 1 < YapTextShadowEngine.maxMismatchRetries {
-                deferredBackspaceAttempts = attempts + 1
+            if verification != .mismatch, deferred.attempts + 1 < YapTextShadowEngine.maxMismatchRetries {
+                deferredBackspace?.attempts += 1
                 return nil
             }
         }
-        deferredBackspaceAttempts = nil
+        deferredBackspace = nil
         return plainDelete(now: now)
     }
 
-    /// The text before the cursor that the trackpad may measure a step against: what the
-    /// host itself reports, or the longer shadow tail when the host shows a window that
-    /// agrees with it. `nil` when the host shows nothing, or something the shadow has not
-    /// seen it confirm. The widths of text the host does not show are never guessed.
-    private func trackpadContextBefore() -> String? {
+    /// Reads the text before the cursor that the trackpad may measure a step against: only
+    /// what the host itself reports there. `nil` when the host shows nothing, or something
+    /// the shadow has not seen it confirm. The widths of text the host does not show are
+    /// never guessed.
+    ///
+    /// A host that shows a window shorter than the shadow tail has confirmed that window and
+    /// no more. The rest of the tail is the shadow's own belief, and an insert the host
+    /// dropped without saying so sits in it unnoticed: "ab👍" with a dropped "x" and then "c"
+    /// is "ab👍xc" to the shadow and "ab👍c" to the host. Two steps left measured against the
+    /// shadow are two UTF-16 units, which in the host end inside the emoji. So the walk stops
+    /// where the window does, and reads the host again from there.
+    private func readTrackpadContextBefore() {
         let current = context()
         switch current.relation {
-        case .confirmed, .truncated, .emptyDocument:
-            return current.text
+        case .confirmed, .emptyDocument:
+            trackpadBefore = current.text
+            trackpadBeforeIsWindow = false
+        case .truncated:
+            trackpadBefore = bridge.documentContextBeforeInput
+            trackpadBeforeIsWindow = true
         case .lagging, .contradictory, .unobservable:
-            return nil
+            trackpadBefore = nil
+            trackpadBeforeIsWindow = false
         }
     }
 
@@ -1038,6 +1109,8 @@ public final class YapTypingSessionCoordinator {
     private func advanceTrackpadView(by graphemeSteps: Int) {
         if graphemeSteps > 0, let after = trackpadAfter {
             let moved = after.prefix(graphemeSteps)
+            // With nothing known before the cursor, what was just crossed is all that is.
+            if trackpadBefore == nil { trackpadBeforeIsWindow = true }
             trackpadBefore = (trackpadBefore ?? "") + moved
             trackpadAfter = String(after.dropFirst(moved.count))
         } else if graphemeSteps < 0, let before = trackpadBefore {

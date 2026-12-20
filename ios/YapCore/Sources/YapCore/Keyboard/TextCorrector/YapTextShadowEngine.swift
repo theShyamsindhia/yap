@@ -495,6 +495,10 @@ public struct YapTextShadowEngine: Sendable {
     private enum Match {
         /// The host shows the current state. `strong` when it ends with the whole tail.
         case confirmed(strong: Bool)
+        /// The host shows a window shorter than the tail. The tail ends the way the window
+        /// does, and so does the tail as it was before pending operation `firstUnconfirmed`
+        /// finished: the window cannot tell which of them it is showing.
+        case ambiguousWindow(firstUnconfirmed: Int)
         /// The host shows the state after pending operation `index`, or before the first one
         /// when `index` is -1. `firstUnconfirmedAt` is when the oldest edit it does not show
         /// yet was made.
@@ -502,6 +506,18 @@ public struct YapTextShadowEngine: Sendable {
         case contradictory
         case unobservable
         case emptyDocument
+    }
+
+    /// The tails a pending replacement passes through between its deletion and its insertion,
+    /// each with the index of that operation. A host that takes the deletion and drops the
+    /// insertion (a full field, a field that filters its input) stops there, showing the text
+    /// that came before the replaced word.
+    private func halfAppliedStates() -> [(tail: String, operation: Int)] {
+        shadow.pendingOperations.enumerated().compactMap { index, operation in
+            guard operation.kind == .replace, !operation.deleted.isEmpty, !operation.inserted.isEmpty
+            else { return nil }
+            return (String(operation.beforeTail.dropLast(operation.deleted.count)), index)
+        }
     }
 
     private func match(proxyBefore: String?, hasText: Bool) -> Match {
@@ -521,14 +537,20 @@ public struct YapTextShadowEngine: Sendable {
             return .unobservable
         }
 
-        // Every state the journal knows, oldest first. The last is the current tail.
+        // Every state the journal knows, oldest first. The last is the current tail. State
+        // `index` is the tail before pending operation `index`.
         var states = [pending.first?.beforeTail ?? shadow.tail]
         states.append(contentsOf: pending.map(\.afterTail))
         let last = states.count - 1
+        let halfApplied = halfAppliedStates()
+
+        func stale(firstUnconfirmed: Int) -> Match {
+            .stale(index: firstUnconfirmed - 1, firstUnconfirmedAt: pending[firstUnconfirmed].timestamp)
+        }
 
         // The host ends with a journal state. The longest such state is the most specific:
         // "aaa" then a delete leaves "aa", and a host still showing "aaa" is behind, not current.
-        var best: (index: Int, length: Int)?
+        var best: (firstUnconfirmed: Int, length: Int)?
         for (index, state) in states.enumerated() {
             // An empty state fits any host, so an earlier one only counts when the host is
             // empty too. The current one counts always: nothing is known, and the host is adopted.
@@ -539,18 +561,34 @@ public struct YapTextShadowEngine: Sendable {
                 best = (index, length)
             }
         }
+        // A replacement the host took half of. It only counts where no whole state fits as well.
+        for half in halfApplied {
+            if half.tail.isEmpty, !proxy.isEmpty { continue }
+            guard YapTextClass.ends(proxy, with: half.tail) else { continue }
+            let length = half.tail.count
+            if best == nil || length > best!.length {
+                best = (half.operation, length)
+            }
+        }
         if let best {
-            if best.index == last { return .confirmed(strong: true) }
-            return .stale(index: best.index - 1, firstUnconfirmedAt: pending[best.index].timestamp)
+            if best.firstUnconfirmed == last { return .confirmed(strong: true) }
+            return stale(firstUnconfirmed: best.firstUnconfirmed)
         }
 
         // The host shows a window shorter than the tail that agrees with it.
         if !proxy.isEmpty {
-            for index in stride(from: last, through: 0, by: -1) where states[index].hasSuffix(proxy) {
-                return index == last
-                    ? .confirmed(strong: false)
-                    : .stale(index: index - 1, firstUnconfirmedAt: pending[index].timestamp)
+            // Every earlier state that ends the way the window does, by the first operation
+            // the host would not have finished if that is the state it shows.
+            var earlier = states.indices.dropLast().filter { states[$0].hasSuffix(proxy) }
+            earlier.append(contentsOf: halfApplied.filter { $0.tail.hasSuffix(proxy) }.map(\.operation))
+
+            if states[last].hasSuffix(proxy) {
+                // "xxteh" then " teh" typed into a full field: a window of "teh" is what the
+                // host shows whether the second word arrived or not.
+                if let oldest = earlier.min() { return .ambiguousWindow(firstUnconfirmed: oldest) }
+                return .confirmed(strong: false)
             }
+            if let newest = earlier.max() { return stale(firstUnconfirmed: newest) }
         }
         return .contradictory
     }
@@ -623,7 +661,7 @@ public struct YapTextShadowEngine: Sendable {
                 startsAtFieldStart: tailStartsAtFieldStart && proxy == shadow.tail,
                 relation: .confirmed
             )
-        case .confirmed(strong: false):
+        case .confirmed(strong: false), .ambiguousWindow:
             return shadowOnly(.truncated)
         case .stale:
             return shadowOnly(.lagging)
@@ -688,6 +726,14 @@ public struct YapTextShadowEngine: Sendable {
             hasBasis = true
             mismatchRetries = 0
             return .inSync
+
+        case .ambiguousWindow(let firstUnconfirmed):
+            // The window agrees with the tail, and just as well with the tail before some of
+            // the pending edits. The edits it cannot tell apart stay in the journal, so
+            // nothing is deleted on their word until the host shows more.
+            shadow.pendingOperations.removeFirst(firstUnconfirmed)
+            shadow.lastHostSync = now
+            return .lagging(retry: mismatchRetries)
 
         case .stale(let index, let firstUnconfirmedAt):
             if index >= 0 {
@@ -757,10 +803,16 @@ public struct YapTextShadowEngine: Sendable {
 
     /// Whether `expected` may be deleted from before the cursor.
     ///
-    /// The shadow must end with it, under the same document and cursor token, and the host's
-    /// own reported context must end with it too. A host that is behind, reports `nil` or an
+    /// The shadow must end with it, under the same document and cursor token, and the host
+    /// must show the current tail: the journal is consulted first, and the host's own text
+    /// second. A host that is behind, shows a pending edit half done, reports `nil` or an
     /// empty context, or shows a window shorter than the tail has not confirmed it, however
     /// recently the edit was made.
+    ///
+    /// The host ending with `expected` is not enough by itself. Text from before a pending
+    /// edit can end the same way: "xxteh" in a full field after " teh" was typed and dropped,
+    /// or "see the " after a replacement by "the " was dropped. Deleting on that match takes
+    /// the user's earlier text, so a host that shows an earlier state is never `verified`.
     public func verifyTail(
         _ expected: String,
         proxyBefore: String?,
@@ -773,16 +825,44 @@ public struct YapTextShadowEngine: Sendable {
               shadow.tail.hasSuffix(expected)
         else { return .mismatch }
 
-        if let proxyBefore, proxyBefore.hasSuffix(expected) { return .verified }
-
         switch match(proxyBefore: proxyBefore, hasText: hasText) {
+        case .confirmed(strong: true):
+            // The host ends with the whole tail, and the tail ends with `expected`.
+            return .verified
+        case .confirmed(strong: false):
+            // A window that fits the current tail and no earlier one. It must still be long
+            // enough to show all of `expected`.
+            return (proxyBefore ?? "").hasSuffix(expected) ? .verified : .awaitingHost
         case .emptyDocument:
             return .mismatch
         case .contradictory:
             // With nothing pending there is no lag to wait out: the host changed on its own.
             return shadow.pendingOperations.isEmpty ? .mismatch : .awaitingHost
-        case .confirmed, .stale, .unobservable:
+        case .ambiguousWindow, .stale, .unobservable:
             return .awaitingHost
+        }
+    }
+
+    /// Whether the host shows something the journal can place before the cursor: the current
+    /// tail, an earlier state of a pending edit, a window that agrees with one of them, or
+    /// nothing at all.
+    ///
+    /// `false` means the text before the cursor is not what Yap left there and not what it
+    /// was on the way: the cursor moved, the host rewrote its text, or the document is
+    /// another one. A key press that was waiting for the host no longer has a place to land.
+    public func hostContextIsExplained(
+        proxyBefore: String?,
+        hasText: Bool,
+        documentID: String?
+    ) -> Bool {
+        guard isEnabled, documentID == shadow.documentID else { return false }
+        switch match(proxyBefore: proxyBefore, hasText: hasText) {
+        case .confirmed, .ambiguousWindow, .stale, .unobservable:
+            return true
+        case .emptyDocument:
+            return shadow.tail.isEmpty
+        case .contradictory:
+            return false
         }
     }
 }

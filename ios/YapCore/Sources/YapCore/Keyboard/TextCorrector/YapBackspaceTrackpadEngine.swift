@@ -235,7 +235,8 @@ public struct YapTrackpadStep: Equatable, Sendable {
     public var firesSelectionHaptic: Bool
     /// The cursor reached an end of the document and some movement was dropped.
     public var clamped: Bool
-    /// The text on the side the finger moved toward is not known, so nothing moved: the
+    /// The text on the side the finger moved toward is not known, or is known only part of
+    /// the way: the cursor stopped where the known text does, or did not move at all. The
     /// width of the next grapheme cluster cannot be guessed.
     public var stoppedForUnknownContext: Bool
 
@@ -360,11 +361,15 @@ public struct YapTrackpadEngine: Equatable, Sendable {
     ///   - contextBefore: The text before the cursor. `nil` when it is not known, in which
     ///     case nothing moves left. Empty means the start of the document.
     ///   - contextAfter: The text after the cursor, with the same meaning for `nil` and empty.
+    ///   - contextBeforeIsWindow: `contextBefore` is only the end of the text before the
+    ///     cursor, and what lies before it is not known. Running out of it is then a stop at
+    ///     unknown text, not the start of the document.
     public mutating func accumulate(
         deltaX: Double,
         now: TimeInterval,
         contextBefore: String?,
-        contextAfter: String?
+        contextAfter: String?,
+        contextBeforeIsWindow: Bool = false
     ) -> YapTrackpadStep {
         guard phase == .active else { return .none }
         let elapsed = now - lastEventAt
@@ -381,8 +386,10 @@ public struct YapTrackpadEngine: Equatable, Sendable {
         let movement = Self.utf16Offset(
             graphemeSteps: whole, contextBefore: contextBefore, contextAfter: contextAfter
         )
-        let unknown = whole > 0 ? contextAfter == nil : contextBefore == nil
         let dropped = movement.graphemeSteps != whole
+        let unknown = whole > 0
+            ? contextAfter == nil
+            : contextBefore == nil || (dropped && contextBeforeIsWindow)
         if dropped {
             // Travel past an end of the document, or into text that is not known, is not
             // saved up for the way back.

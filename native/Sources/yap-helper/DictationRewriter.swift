@@ -182,7 +182,8 @@ enum DictationRewriter {
         priority: String? = nil,
         requestGroup: String? = nil,
         requestSeq: Int? = nil,
-        draftHint: String? = nil
+        draftHint: String? = nil,
+        logsRejectedWords: Bool = true
     ) async -> String {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return text }
@@ -233,9 +234,15 @@ enum DictationRewriter {
         case .accept:
             return cleaned
         case .reject(let reason):
-            Log.info("dictation rewriter: rejected edit (\(reason)); keeping baseline text")
+            Log.info("dictation rewriter: rejected edit (\(logsRejectedWords ? reason : rejectionCode(reason))); keeping baseline text")
             return text
         }
+    }
+
+    /// The rule that turned an edit down, without the word it tripped on: `dropped_number:42`
+    /// is `dropped_number`. For text whose words must not reach the log.
+    static func rejectionCode(_ reason: String) -> String {
+        String(reason.prefix { $0 != ":" })
     }
 
     // MARK: - Deterministic Safety Validator

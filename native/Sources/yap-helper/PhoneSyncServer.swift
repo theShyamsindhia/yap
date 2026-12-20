@@ -187,6 +187,12 @@ final class YapPhoneSyncServer: @unchecked Sendable {
     static let requestTimeout: TimeInterval = 15
     /// How long answering and sending the reply may take.
     static let responseTimeout: TimeInterval = 30
+    /// The same for a transcription, which decodes and recognizes up to ten minutes of audio,
+    /// and for a polish, which may take a long text a piece at a time.
+    static let computeResponseTimeout: TimeInterval = 120
+    /// A paired iPhone sending more than `maxBodyBytes` of audio gets this many times as long
+    /// to send it, since a tailnet over a mobile network is slow uphill.
+    static let largeBodyTimeoutFactor: Double = 4
 
     /// Called on the server's queue whenever `status` changes.
     var onStatus: ((Status) -> Void)?
@@ -211,13 +217,19 @@ final class YapPhoneSyncServer: @unchecked Sendable {
     /// Touched only on `queue`.
     private final class Session: @unchecked Sendable {
         let connection: NWConnection
-        var accumulator = PhoneSyncHTTPAccumulator()
+        var accumulator: PhoneSyncHTTPAccumulator
         var deadline: DispatchWorkItem?
         var answering = false
         var closed = false
+        /// The request announced a large body and was given longer to send it.
+        var extended = false
+        /// A transcription or polish being worked on for this caller, stopped if the session ends
+        /// first: the speech model is not kept busy for an answer nobody will get.
+        var work: Task<Void, Never>?
 
-        init(_ connection: NWConnection) {
+        init(_ connection: NWConnection, bodyLimit: @escaping PhoneSyncHTTPAccumulator.BodyLimit) {
             self.connection = connection
+            accumulator = PhoneSyncHTTPAccumulator(bodyLimit: bodyLimit)
         }
     }
 
@@ -368,7 +380,8 @@ final class YapPhoneSyncServer: @unchecked Sendable {
             connection.cancel()
             return
         }
-        let session = Session(connection)
+        let engine = engine
+        let session = Session(connection) { engine.bodyLimit(for: $0) }
         sessions[ObjectIdentifier(session)] = session
         connection.stateUpdateHandler = { [weak self, weak session] state in
             guard let self, let session else { return }
@@ -381,11 +394,16 @@ final class YapPhoneSyncServer: @unchecked Sendable {
                 break
             }
         }
-        setDeadline(session, after: requestTimeout) { [weak self, weak session] in
+        setRequestDeadline(session, after: requestTimeout)
+        connection.start(queue: queue)
+    }
+
+    /// How long the caller has left to finish sending its request.
+    private func setRequestDeadline(_ session: Session, after seconds: TimeInterval) {
+        setDeadline(session, after: seconds) { [weak self, weak session] in
             guard let self, let session, !session.answering else { return }
             self.send(.error(408, "Request timed out"), on: session)
         }
-        connection.start(queue: queue)
     }
 
     private func setDeadline(_ session: Session, after seconds: TimeInterval, _ action: @escaping () -> Void) {
@@ -410,6 +428,13 @@ final class YapPhoneSyncServer: @unchecked Sendable {
                 if isComplete || error != nil {
                     self.close(session)
                 } else {
+                    if !session.extended,
+                       (session.accumulator.announcedBodyBytes ?? 0) > PhoneSyncProtocol.maxBodyBytes
+                    {
+                        // Only a paired iPhone is let past `maxBodyBytes`, so only it gets longer.
+                        session.extended = true
+                        self.setRequestDeadline(session, after: self.requestTimeout * Self.largeBodyTimeoutFactor)
+                    }
                     self.receive(session)
                 }
             }
@@ -429,18 +454,22 @@ final class YapPhoneSyncServer: @unchecked Sendable {
         let local = request.path == "/v1/pair"
             ? known.flatMap { PhoneSyncNetwork.pairingHost(dialed: dialed, addresses: $0) } : nil
         let info = PhoneSyncConnectionInfo(localHost: local, port: port, tailscaleHost: known?.tailscale)
-        setDeadline(session, after: Self.responseTimeout) { [weak self, weak session] in
+        let isCompute = request.path == PhoneSyncComputeRoute.transcribe || request.path == PhoneSyncComputeRoute.polish
+        setDeadline(session, after: isCompute ? Self.computeResponseTimeout : Self.responseTimeout) {
+            [weak self, weak session] in
             guard let self, let session else { return }
             self.close(session)
         }
         let engine = engine
-        Task.detached(priority: .utility) { [weak self, weak session] in
+        // Syncing is background work. A transcription or a polish has someone waiting for it.
+        let work = Task.detached(priority: isCompute ? .userInitiated : .utility) { [weak self, weak session] in
             let response = await engine.respond(to: request, connection: info)
             self?.queue.async {
                 guard let self, let session, !session.closed else { return }
                 self.send(response, on: session, keepDeadline: true)
             }
         }
+        if isCompute { session.work = work }
     }
 
     private func send(_ response: PhoneSyncHTTPResponse, on session: Session, keepDeadline: Bool = false) {
@@ -465,6 +494,8 @@ final class YapPhoneSyncServer: @unchecked Sendable {
         session.closed = true
         session.deadline?.cancel()
         session.deadline = nil
+        session.work?.cancel()
+        session.work = nil
         session.connection.stateUpdateHandler = nil
         session.connection.cancel()
         sessions.removeValue(forKey: ObjectIdentifier(session))

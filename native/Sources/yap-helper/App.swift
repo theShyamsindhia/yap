@@ -147,6 +147,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         didSet {
             if !phase.isIdle && oldValue.isIdle {
                 dictationActivityToken = ResourceUsageMonitor.shared.beginActivity(.dictation)
+                // A paired iPhone borrowing the recognizer or the LLM gives them back at once.
+                phoneSync?.engine.interactiveDictationBegan()
             }
             if case .recording = phase, oldValue.isIdle {
                 dictationSpanStartUptime = ProcessInfo.processInfo.systemUptime
@@ -2011,11 +2013,53 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                 environment.ambientArtwork = config.ambientAlbumArtEnabled
                 environment.vibeArtwork = config.vibeAlbumArtEnabled
                 return environment
-            }
+            },
+            compute: phoneSyncComputeHost()
         )
         let service = PhoneSyncService(host: host, model: store.phoneSync)
         phoneSync = service
         service.apply(enabled: config.phoneSyncEnabled)
+    }
+
+    /// This Mac's speech model and local LLM, as a paired iPhone may borrow them.
+    private func phoneSyncComputeHost() -> PhoneSyncComputeHost {
+        PhoneSyncComputeHost(
+            isReady: { [weak self] in self?.state.modelReady ?? false },
+            status: { [weak self] in
+                guard let self else { return PhoneSyncComputeStatus() }
+                let now = await MainActor.run {
+                    (model: ModelID(rawValue: self.state.model), ready: self.state.modelReady,
+                     localPolish: self.config.localPolish)
+                }
+                return await PhoneSyncComputePipeline.status(
+                    model: now.model, asrReady: now.ready, localPolish: now.localPolish)
+            },
+            isInteractiveDictationActive: { [weak self] in
+                guard let self else { return false }
+                return !self.phase.isIdle
+            },
+            transcribe: { [weak self] job in
+                guard let self else { throw PhoneSyncComputeFailure.unavailable }
+                // Dictation owns the recognizer: an iPhone only gets it while this Mac is idle.
+                let context: PhoneSyncComputePipeline.Context? = try await MainActor.run {
+                    guard self.state.modelReady else { return nil }
+                    guard self.phase.isIdle else { throw PhoneSyncComputeFailure.busy }
+                    self.refreshEnrolledSpeakerNamesIfStale()
+                    self.personalVocabulary.refreshIfNeeded()
+                    return PhoneSyncComputePipeline.Context(
+                        transcriber: self.transcriber, config: self.config, learned: self.learnedRules,
+                        speakerTerms: self.enrolledSpeakerNameTerms,
+                        personalTerms: self.personalVocabulary.cachedTerms())
+                }
+                guard let context else { throw PhoneSyncComputeFailure.unavailable }
+                return try await PhoneSyncComputePipeline.transcribe(job, context: context)
+            },
+            polish: { [weak self] job in
+                guard let self else { return PhoneSyncPolishOutput(text: job.text) }
+                let localPolish = await MainActor.run { self.config.localPolish }
+                return await PhoneSyncComputePipeline.polish(job, localPolish: localPolish)
+            }
+        )
     }
 
     private func configureQuickRecap() {

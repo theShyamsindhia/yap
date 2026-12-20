@@ -192,11 +192,14 @@ final class YapAppModel: ObservableObject {
     /// counts as running from the press that asked for it, so a second On does not start
     /// another one and Off calls it off.
     private var islandStart = YapIslandStartGate()
-    /// What the Yap Dictate and Yap Meeting controls were last told, and when.
+    /// What the Yap Dictate, Yap Meeting and Yap Ambient controls were last told, and when.
     private var dictationControl = YapControlActivityPublisher()
     private var meetingControl = YapControlActivityPublisher()
+    private var ambientControl = YapControlActivityPublisher()
     /// Writes the Yap Dictate control's flag again while a dictation is recording or paused.
     private var dictationHeartbeat: Timer?
+    /// Writes the Yap Ambient control's flag again while Ambient Listening is on.
+    private var ambientHeartbeat: Timer?
     private var islandBackgroundTask: UIBackgroundTaskIdentifier = .invalid
     /// How long the Dynamic Island dictation has recorded, and how long it was paused.
     private var islandClock: YapRecordingClock?
@@ -261,6 +264,9 @@ final class YapAppModel: ObservableObject {
         // A call, or another app recording: the meeting's clock stands still for it.
         speechService.onAmbientCapturePausedChanged = { [weak self] paused in
             self?.setMeetingClockPaused(paused, reason: .interruption)
+            // Paused for a call or carrying on after one, Ambient Listening is still on:
+            // the control is told again, which is exactly when its flag gets old.
+            self?.renewAmbientActivity(force: true)
         }
         sync.isAutoSyncEnabled = { [weak self] in
             self?.settings.autoSyncEnabled ?? true
@@ -288,6 +294,7 @@ final class YapAppModel: ObservableObject {
         // Nothing is being dictated or recorded in a process that has only just started.
         publishDictationActivity(false)
         publishMeetingActivity(false)
+        publishAmbientActivity(false)
         notifier.activate()
         vibes.attach(to: self)
         YapVisualCaptureService.shared.attach(to: self)
@@ -390,6 +397,60 @@ final class YapAppModel: ObservableObject {
         if needsReload || forcesReload, #available(iOS 18.0, *) {
             ControlCenter.shared.reloadControls(ofKind: YapControlKind.meeting)
         }
+    }
+
+    /// Tells the Yap Ambient control whether Ambient Listening is on. See
+    /// `publishDictationActivity`. While it is on the flag is written again once a
+    /// minute, so that it is never taken for one a process that is gone left behind.
+    private func publishAmbientActivity(_ isListening: Bool, forcesReload: Bool = false) {
+        let changed = store.setAmbientActive(isListening)
+        let needsReload = ambientControl.publish(isListening, storeChanged: changed)
+        if needsReload || forcesReload, #available(iOS 18.0, *) {
+            ControlCenter.shared.reloadControls(ofKind: YapControlKind.ambient)
+        }
+        if isListening {
+            startAmbientHeartbeat()
+        } else {
+            stopAmbientHeartbeat()
+        }
+    }
+
+    private func startAmbientHeartbeat() {
+        guard ambientHeartbeat == nil else { return }
+        ambientHeartbeat = Timer.scheduledTimer(
+            withTimeInterval: YapControlActivityPublisher.renewalInterval / 2,
+            repeats: true
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.renewAmbientActivity()
+            }
+        }
+    }
+
+    private func stopAmbientHeartbeat() {
+        ambientHeartbeat?.invalidate()
+        ambientHeartbeat = nil
+    }
+
+    /// Writes the Yap Ambient control's flag again: once a minute for as long as Ambient
+    /// Listening is on, and at once (`force`) whenever what it is doing changes without
+    /// it going off. That is a meeting started on top of it, paused, carried on with or
+    /// stopped, and iOS taking the microphone for a call or giving it back.
+    private func renewAmbientActivity(force: Bool = false) {
+        guard isAmbientListening else {
+            stopAmbientHeartbeat()
+            return
+        }
+        guard force || ambientControl.isRenewalDue() else { return }
+        publishAmbientActivity(true)
+    }
+
+    /// Ambient Listening and the meeting recording, as the controls and shortcuts see them.
+    private var sessionControlState: YapSessionControlState {
+        YapSessionControlState(
+            isAmbientListening: isAmbientListening,
+            isMeetingRecording: activeMeeting != nil
+        )
     }
 
     /// An Action Button dictation is recording, paused, being transcribed, or on its way
@@ -1651,23 +1712,95 @@ final class YapAppModel: ObservableObject {
     // MARK: - Ambient & Meetings
 
     func toggleAmbientListening() {
-        isAmbientListening.toggle()
-        settings.ambientListeningEnabled = isAmbientListening
+        if isAmbientListening {
+            endAmbientListening()
+        } else {
+            beginAmbientListening()
+            startConversationCapture()
+        }
+    }
+
+    /// Sets Ambient Listening up as on. The microphone is started by the caller.
+    private func beginAmbientListening() {
+        isAmbientListening = true
+        settings.ambientListeningEnabled = true
         saveSettings()
 
-        yapLog(.app, "ambient.toggle", ["on": isAmbientListening])
-        if isAmbientListening {
-            ambientStartedAt = Date()
-            ambientEndedAt = nil
-            ambientStatusMessage = nil
-            startConversationCapture()
-        } else {
-            let startedAt = ambientStartedAt
-            ambientStartedAt = nil
-            ambientEndedAt = Date()
-            stopConversationCaptureIfIdle()
-            finalizeSession(named: "Ambient Session", startedAt: startedAt)
+        yapLog(.app, "ambient.toggle", ["on": true])
+        ambientStartedAt = Date()
+        ambientEndedAt = nil
+        ambientStatusMessage = nil
+        publishAmbientActivity(true)
+    }
+
+    /// Turns Ambient Listening off, and nothing else. A meeting that is being recorded
+    /// on top of it keeps the microphone (`stopConversationCaptureIfIdle`) and goes on.
+    private func endAmbientListening() {
+        isAmbientListening = false
+        settings.ambientListeningEnabled = false
+        saveSettings()
+
+        yapLog(.app, "ambient.toggle", ["on": false, "meeting": activeMeeting != nil])
+        let startedAt = ambientStartedAt
+        ambientStartedAt = nil
+        ambientEndedAt = Date()
+        publishAmbientActivity(false)
+        stopConversationCaptureIfIdle()
+        finalizeSession(named: "Ambient Session", startedAt: startedAt)
+    }
+
+    /// Called by the Yap Ambient control and the Ambient Listening shortcut, which say
+    /// whether they want it started, stopped or toggled.
+    ///
+    /// Starting from the background has the same order as a meeting started there
+    /// (`setMeetingRecording`): the Live Activity first, all the way into ActivityKit, and
+    /// only then the microphone. Returns once both are up, or once it is off.
+    ///
+    /// Only Ambient Listening is ever touched (`YapSessionControlPolicy.ambient`). Off
+    /// under a meeting that is being recorded leaves the meeting recording; on under one
+    /// joins the microphone the meeting already has.
+    func runAmbientListening(_ action: YapSessionToggleAction) async -> YapDictationIntentOutcome {
+        guard let step = YapSessionControlPolicy.ambient(action, in: sessionControlState) else {
+            // Already there. The control was just pressed: make sure it shows it.
+            publishAmbientActivity(isAmbientListening, forcesReload: true)
+            return .unchanged
         }
+        guard step == .startAmbient else {
+            endAmbientListening()
+            refreshLiveActivity()
+            await liveActivity.settle()
+            return .finished
+        }
+        beginAmbientListening()
+        let startedAt = ambientStartedAt
+        refreshLiveActivity()
+        await liveActivity.settle()
+        // Turned off again while the Live Activity was coming up.
+        guard isAmbientListening, ambientStartedAt == startedAt else { return .unchanged }
+        #if targetEnvironment(simulator)
+        startConversationCapture()
+        return .started
+        #else
+        if let failure = await beginConversationCapture() {
+            conversationCaptureFailed(failure)
+            refreshLiveActivity()
+            await liveActivity.settle()
+            return .microphoneUnavailable
+        }
+        // Turned off again while the microphone was coming up. That is not a microphone
+        // that failed: Yap is not brought forward for it.
+        guard isAmbientListening, ambientStartedAt == startedAt else { return .unchanged }
+        return .started
+        #endif
+    }
+
+    /// The microphone could not be had in the background and iOS has brought Yap forward
+    /// instead: Ambient Listening is turned on from here, on the Ambient tab.
+    func startAmbientInForeground() {
+        yapLog(.app, "ambient.foreground_fallback")
+        selectedTab = .ambient
+        guard !isAmbientListening else { return }
+        toggleAmbientListening()
     }
 
     func toggleMeetingRecording() {
@@ -1737,6 +1870,8 @@ final class YapAppModel: ObservableObject {
         speechService.setCaptureMeeting(meeting.id)
         startMeetingLevelTimer()
         publishMeetingActivity(true)
+        // Ambient Listening, if on, carries on underneath: its control stays lit.
+        renewAmbientActivity(force: true)
         return true
     }
 
@@ -1781,6 +1916,8 @@ final class YapAppModel: ObservableObject {
         stopMeetingLevelTimer()
         store.saveMeetings(meetings)
         publishMeetingActivity(false)
+        // Back to Ambient Listening, if that is on underneath.
+        renewAmbientActivity(force: true)
         // What was being said is cut here and handed over as this meeting's last
         // utterance. Nothing said after this is.
         speechService.setCaptureMeeting(nil)
@@ -1863,8 +2000,10 @@ final class YapAppModel: ObservableObject {
         }
         // Before the microphone is up this is remembered, and the capture begins paused.
         speechService.setAmbientCaptureHeld(paused)
-        // Still being recorded, paused or not: the control is told again.
+        // Still being recorded, paused or not: the control is told again. So is Yap
+        // Ambient: Ambient Listening underneath is held with the meeting, and still on.
         publishMeetingActivity(true)
+        renewAmbientActivity(force: true)
         yapLog(.app, paused ? "meeting.paused" : "meeting.resumed", [
             "recorded_ms": meetingClock.map { Int($0.elapsed(at: now) * 1000) }
         ])
@@ -1943,6 +2082,40 @@ final class YapAppModel: ObservableObject {
         guard activeMeeting?.id == meetingID else { return .unchanged }
         return .started
         #endif
+    }
+
+    /// Called by the Meeting Notes shortcut, which says whether it wants a meeting
+    /// started, stopped or toggled.
+    ///
+    /// Started while Ambient Listening is on, the meeting is recorded on the microphone
+    /// Ambient already has: the same step as "Meeting" on the Ambient Live Activity
+    /// (`startMeetingFromAmbient`), with nothing to wait for but the activity. Otherwise
+    /// it is `setMeetingRecording`, which brings the Live Activity and the microphone up
+    /// in that order, or stops the meeting and returns once it is saved. Ambient
+    /// Listening is never turned off from here (`YapSessionControlPolicy.meeting`).
+    func runMeetingRecording(_ action: YapSessionToggleAction) async -> YapDictationIntentOutcome {
+        let state = sessionControlState
+        switch YapSessionControlPolicy.meeting(action, in: state) {
+        case .none:
+            // Already there. Make sure the control shows it.
+            publishMeetingActivity(state.isMeetingRecording)
+            return .unchanged
+        case .promoteAmbientToMeeting:
+            startMeetingFromAmbient()
+            // Turned down while a dictation has the microphone, or while the meeting
+            // before this one is still being saved.
+            guard activeMeeting != nil else { return .unchanged }
+            refreshLiveActivity()
+            await liveActivity.settle()
+            return .started
+        case .startMeeting:
+            return await setMeetingRecording(active: true)
+        case .stopMeeting:
+            return await setMeetingRecording(active: false)
+        case .startAmbient, .stopAmbient:
+            // Never what a meeting is asked to do.
+            return .unchanged
+        }
     }
 
     /// The microphone could not be had in the background and iOS has brought Yap forward
@@ -2336,6 +2509,15 @@ final class YapAppModel: ObservableObject {
         }
         YapLiveActivityActionCenter.shared.foregroundMeeting = { [weak self] in
             self?.startMeetingInForeground()
+        }
+        YapLiveActivityActionCenter.shared.meetingRunner = { [weak self] action in
+            await self?.runMeetingRecording(action) ?? .appNotReady
+        }
+        YapLiveActivityActionCenter.shared.ambientRunner = { [weak self] action in
+            await self?.runAmbientListening(action) ?? .appNotReady
+        }
+        YapLiveActivityActionCenter.shared.foregroundAmbient = { [weak self] in
+            self?.startAmbientInForeground()
         }
         // Anything that changes what the activity shows publishes through this object:
         // a session starting or stopping, a new turn, Privacy Lock, the engine going away.

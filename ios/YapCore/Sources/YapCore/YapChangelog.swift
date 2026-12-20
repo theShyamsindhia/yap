@@ -1,0 +1,636 @@
+import Foundation
+
+// What's New: every build of Yap for iPhone and what it brought, kept in the app so it can
+// be read without a network, and the mark of how far the user has read.
+//
+// A build adds one entry at the top of `YapChangelog.entries`. Nothing else has to change:
+// Settings shows its dot when the running build has an entry newer than the one last seen.
+
+// MARK: - Entries
+
+/// What part of Yap a change is about. It picks the symbol beside the change.
+public enum YapChangelogCategory: String, Codable, CaseIterable, Sendable {
+    case app
+    case keyboard
+    case dictation
+    case ambient
+    case meetings
+    case liveActivity
+    case shortcuts
+    case mac
+    case compute
+    case sync
+    case vibes
+    case capture
+    case privacy
+    case design
+    case models
+
+    public var title: String {
+        switch self {
+        case .app: return "App"
+        case .keyboard: return "Keyboard"
+        case .dictation: return "Dictation"
+        case .ambient: return "Ambient"
+        case .meetings: return "Meetings"
+        case .liveActivity: return "Live Activity"
+        case .shortcuts: return "Shortcuts"
+        case .mac: return "Mac"
+        case .compute: return "Compute"
+        case .sync: return "Sync"
+        case .vibes: return "Vibes"
+        case .capture: return "Photos"
+        case .privacy: return "Privacy"
+        case .design: return "Design"
+        case .models: return "Models"
+        }
+    }
+
+    /// An SF Symbol that every system Yap runs on has.
+    public var symbolName: String {
+        switch self {
+        case .app: return "sparkles"
+        case .keyboard: return "keyboard"
+        case .dictation: return "mic"
+        case .ambient: return "waveform"
+        case .meetings: return "person.2.wave.2"
+        case .liveActivity: return "rectangle.inset.topleading.filled"
+        case .shortcuts: return "square.stack.3d.up"
+        case .mac: return "desktopcomputer"
+        case .compute: return "cpu"
+        case .sync: return "arrow.triangle.2.circlepath"
+        case .vibes: return "music.note"
+        case .capture: return "camera"
+        case .privacy: return "lock"
+        case .design: return "paintbrush"
+        case .models: return "square.stack.3d.down.right"
+        }
+    }
+}
+
+/// One thing a build brought.
+public struct YapChangelogHighlight: Codable, Equatable, Hashable, Identifiable, Sendable {
+    public var title: String
+    public var detail: String
+    public var category: YapChangelogCategory
+
+    public init(_ title: String, _ detail: String, category: YapChangelogCategory) {
+        self.title = title
+        self.detail = detail
+        self.category = category
+    }
+
+    public var id: String { title }
+}
+
+/// One build of Yap for iPhone.
+public struct YapChangelogEntry: Codable, Equatable, Hashable, Identifiable, Sendable {
+    /// "0.1.87".
+    public var version: String
+    public var build: Int
+    /// The day the build was made, as `2026-12-20`.
+    public var date: String
+    /// The build in one line.
+    public var headline: String
+    public var highlights: [YapChangelogHighlight]
+
+    public init(version: String, build: Int, date: String, headline: String, highlights: [YapChangelogHighlight]) {
+        self.version = version
+        self.build = build
+        self.date = date
+        self.headline = headline
+        self.highlights = highlights
+    }
+
+    public var id: String { label }
+
+    /// "0.1.87 (8)": how a build is written everywhere, and how it is remembered.
+    public var label: String {
+        "\(version) (\(build))"
+    }
+
+    public var marker: YapChangelogVersion {
+        YapChangelogVersion(version: version, build: build)
+    }
+
+    /// `date` as a day, at noon UTC so it is the same day wherever it is read. `nil` when
+    /// `date` is not a day.
+    public var day: Date? {
+        let parts = date.split(separator: "-").compactMap { Int($0) }
+        guard parts.count == 3 else { return nil }
+        var components = DateComponents()
+        components.year = parts[0]
+        components.month = parts[1]
+        components.day = parts[2]
+        components.hour = 12
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(identifier: "UTC") ?? .current
+        guard let day = calendar.date(from: components),
+              calendar.component(.month, from: day) == parts[1],
+              calendar.component(.day, from: day) == parts[2] else { return nil }
+        return day
+    }
+}
+
+/// A version and a build that can be put in order: 0.1.9 comes before 0.1.10, and of two
+/// builds of one version the higher number is the later.
+public struct YapChangelogVersion: Comparable, Equatable, Hashable, Sendable {
+    public var components: [Int]
+    /// `nil` when only a version is known. It then stands for every build of that version.
+    public var build: Int?
+
+    public init(version: String, build: Int? = nil) {
+        self.components = version
+            .split(separator: ".")
+            .map { Int($0.prefix(while: \.isNumber)) ?? 0 }
+        self.build = build
+    }
+
+    /// Reads "0.1.87 (8)", "0.1.87" and "0.1.87 (8) beta". `nil` when no number leads.
+    public init?(label: String) {
+        let trimmed = label.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let first = trimmed.first, first.isNumber else { return nil }
+        let version = String(trimmed.prefix(while: { $0.isNumber || $0 == "." }))
+        var build: Int?
+        if let open = trimmed.firstIndex(of: "("), let close = trimmed[open...].firstIndex(of: ")") {
+            build = Int(trimmed[trimmed.index(after: open)..<close].trimmingCharacters(in: .whitespaces))
+        }
+        self.init(version: version, build: build)
+    }
+
+    public var versionString: String {
+        components.map(String.init).joined(separator: ".")
+    }
+
+    /// "0.1.87 (8)", or "0.1.87" when the build is not known.
+    public var label: String {
+        build.map { "\(versionString) (\($0))" } ?? versionString
+    }
+
+    private static func compare(_ a: [Int], _ b: [Int]) -> Int {
+        for index in 0..<max(a.count, b.count) {
+            let x = index < a.count ? a[index] : 0
+            let y = index < b.count ? b[index] : 0
+            if x != y { return x < y ? -1 : 1 }
+        }
+        return 0
+    }
+
+    public static func == (a: YapChangelogVersion, b: YapChangelogVersion) -> Bool {
+        compare(a.components, b.components) == 0 && a.build == b.build
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        var trimmed = components
+        while trimmed.last == 0 { trimmed.removeLast() }
+        hasher.combine(trimmed)
+        hasher.combine(build)
+    }
+
+    public static func < (a: YapChangelogVersion, b: YapChangelogVersion) -> Bool {
+        let order = compare(a.components, b.components)
+        if order != 0 { return order < 0 }
+        // Of one version, a build is later than another only when both are known.
+        guard let x = a.build, let y = b.build else { return false }
+        return x < y
+    }
+
+    /// The same version, and the same build where both say which.
+    public func matches(_ other: YapChangelogVersion) -> Bool {
+        guard Self.compare(components, other.components) == 0 else { return false }
+        guard let build, let theirs = other.build else { return true }
+        return build == theirs
+    }
+}
+
+// MARK: - The History
+
+public enum YapChangelog {
+    /// Every build, the newest first.
+    public static let entries: [YapChangelogEntry] = [
+        YapChangelogEntry(
+            version: "0.1.87",
+            build: 8,
+            date: "2026-12-20",
+            headline: "A full keyboard, your Mac’s sessions on your iPhone, and dictation that streams to your Mac.",
+            highlights: [
+                YapChangelogHighlight(
+                    "Native ABC Keyboard",
+                    "Yap Keyboard has a full letter layout that looks and feels like the built-in one, so you can type and dictate without switching keyboards.",
+                    category: .keyboard
+                ),
+                YapChangelogHighlight(
+                    "Ambient and Meeting Shortcuts",
+                    "Start or stop Ambient Listening and a meeting recording from Shortcuts, and from a control on the Lock Screen.",
+                    category: .shortcuts
+                ),
+                YapChangelogHighlight(
+                    "Your Mac’s Sessions, Live",
+                    "A meeting or Ambient session running on a paired Mac shows as a Live Activity on this iPhone. Pause it, mark a moment, catch up or stop it without going to the Mac.",
+                    category: .liveActivity
+                ),
+                YapChangelogHighlight(
+                    "Streaming to Your Mac",
+                    "With a paired Mac in reach, your voice streams to it while you talk and its models do the work, so this iPhone does not load its own. If the Mac drops out, Yap finishes on this iPhone.",
+                    category: .compute
+                ),
+                YapChangelogHighlight(
+                    "What’s New",
+                    "This page. A dot in Settings tells you when a new build has something to read.",
+                    category: .app
+                )
+            ]
+        ),
+        YapChangelogEntry(
+            version: "0.1.86",
+            build: 7,
+            date: "2026-12-20",
+            headline: "Record first and transcribe after, more than one Mac, and photos.",
+            highlights: [
+                YapChangelogHighlight(
+                    "Record First, Transcribe After",
+                    "A dictation from the Action Button, Control Center or the Lock Screen records while you talk and is transcribed in one pass when you stop. Pause and Resume keep everything you said.",
+                    category: .dictation
+                ),
+                YapChangelogHighlight(
+                    "A Live Activity That Looks Like a Recording",
+                    "A waveform, a clock and Pause, Done and Cancel for a dictation; Pause, Catch-Up, Mark and Stop for a meeting. The result opens the Dynamic Island by itself.",
+                    category: .liveActivity
+                ),
+                YapChangelogHighlight(
+                    "Several Macs",
+                    "Pair more than one Mac. One of them is the Primary Sync Mac, where history, vocabulary, Vibes and Auto-Paste go.",
+                    category: .mac
+                ),
+                YapChangelogHighlight(
+                    "Paired Mac Compute",
+                    "Any paired Mac can transcribe and polish a dictation with its own models. Choose Automatic, a specific Mac, or This iPhone Only.",
+                    category: .compute
+                ),
+                YapChangelogHighlight(
+                    "Photos",
+                    "A camera for whiteboards, slides, Ambient moments and Vibes day covers, sent to your Mac, with a Yap Snap control to open it.",
+                    category: .capture
+                ),
+                YapChangelogHighlight(
+                    "Yap Meeting Control",
+                    "A second control for Control Center and the Lock Screen that starts a meeting recording and stops and saves it.",
+                    category: .meetings
+                ),
+                YapChangelogHighlight(
+                    "Setup Guide",
+                    "A guide for new installs that pairs your Mac and asks where your voice should be processed.",
+                    category: .app
+                )
+            ]
+        ),
+        YapChangelogEntry(
+            version: "0.1.85",
+            build: 6,
+            date: "2026-12-19",
+            headline: "Action Button, keyboard and Mac dictation that hold up.",
+            highlights: [
+                YapChangelogHighlight(
+                    "Press to Start, Press to Stop",
+                    "An Action Button dictation starts on one press and stops on the next, and no longer hangs, loses its audio or ends in the middle of a sentence.",
+                    category: .dictation
+                ),
+                YapChangelogHighlight(
+                    "Unhurried Stopping",
+                    "The short pause cut-off is gone. Seven seconds of quiet after speech shows a countdown before a dictation finishes, with better voice detection behind it.",
+                    category: .dictation
+                ),
+                YapChangelogHighlight(
+                    "Typed at Your Cursor",
+                    "With Yap Keyboard on screen, an Action Button dictation is typed where the cursor is, with one-tap Undo and no app switch.",
+                    category: .keyboard
+                ),
+                YapChangelogHighlight(
+                    "Faster Paste to Your Mac",
+                    "Every address of your Mac is checked while you talk, and the paste goes to the one that answers.",
+                    category: .mac
+                ),
+                YapChangelogHighlight(
+                    "Stay Ready For",
+                    "Keep the voice bridge warm for 2, 5, 10, 15 or 30 minutes.",
+                    category: .keyboard
+                )
+            ]
+        ),
+        YapChangelogEntry(
+            version: "0.1.84",
+            build: 5,
+            date: "2026-12-19",
+            headline: "The Mac’s dictation clean-up, sounds and moods, Ambient Alerts and Vibes.",
+            highlights: [
+                YapChangelogHighlight(
+                    "Five-Stage Dictation Clean-Up",
+                    "The formatter Yap for Mac uses, on-device models for fillers, punctuation, paragraphs and abandoned sentences, and a light polish that is kept only when it is safe.",
+                    category: .dictation
+                ),
+                YapChangelogHighlight(
+                    "Sounds and Moods",
+                    "Ambient and meeting turns show the sounds that were heard, such as laughter, a doorbell or an alarm, and a mood.",
+                    category: .ambient
+                ),
+                YapChangelogHighlight(
+                    "Ambient Alerts",
+                    "A notification when a word you watch for is said or a sound you watch for is heard. With Privacy Lock on it never shows what was said.",
+                    category: .ambient
+                ),
+                YapChangelogHighlight(
+                    "Vibes",
+                    "A new tab with your voice persona, the last 7 or 30 days, and covers for your days and meetings from your Mac.",
+                    category: .vibes
+                ),
+                YapChangelogHighlight(
+                    "Learned Corrections",
+                    "Sound-alike corrections sync both ways with your Mac, and Settings lists them.",
+                    category: .sync
+                ),
+                YapChangelogHighlight(
+                    "Speech Models",
+                    "Settings lists every on-device engine and whether it is in use.",
+                    category: .models
+                )
+            ]
+        ),
+        YapChangelogEntry(
+            version: "0.1.83",
+            build: 4,
+            date: "2026-12-19",
+            headline: "One control per job, a safer keyboard, and logs you can read on your Mac.",
+            highlights: [
+                YapChangelogHighlight(
+                    "A Tidier App",
+                    "Every screen was gone over: one switch for Voice Bridge, and simpler Dictate, Ambient, Settings and Mac Sync pages.",
+                    category: .design
+                ),
+                YapChangelogHighlight(
+                    "A Safer Keyboard",
+                    "Undo only removes text the keyboard wrote, and a finished dictation goes in by itself only in the field it was asked for.",
+                    category: .keyboard
+                ),
+                YapChangelogHighlight(
+                    "Privacy Lock",
+                    "One switch in Settings that hides transcripts and summaries, in Live Activities too, and stops a summary being read aloud.",
+                    category: .privacy
+                ),
+                YapChangelogHighlight(
+                    "A Microphone for Dictation",
+                    "A dictation, Ambient, a meeting and the voice bridge each have their own symbol in the Dynamic Island.",
+                    category: .liveActivity
+                ),
+                YapChangelogHighlight(
+                    "Diagnostic Logs on Your Mac",
+                    "What this iPhone did can be read on your Mac. Events only, never what was said.",
+                    category: .sync
+                )
+            ]
+        ),
+        YapChangelogEntry(
+            version: "0.1.82",
+            build: 3,
+            date: "2026-12-19",
+            headline: "Dictate from the Dynamic Island without opening Yap.",
+            highlights: [
+                YapChangelogHighlight(
+                    "Dictation Without Opening Yap",
+                    "An Action Button dictation records from the Dynamic Island, and a Yap Dictate control starts one from Control Center.",
+                    category: .dictation
+                ),
+                YapChangelogHighlight(
+                    "Catch-Up in the Live Activity",
+                    "Catch-Up bullets and a Start Meeting button inside the Live Activity.",
+                    category: .liveActivity
+                ),
+                YapChangelogHighlight(
+                    "Real Microphone Capture",
+                    "Ambient and meetings capture turns from the microphone with voice activity detection.",
+                    category: .ambient
+                ),
+                YapChangelogHighlight(
+                    "Tailscale Fills Itself In",
+                    "Your Mac’s Tailscale address is filled in under Away From This Wi-Fi when you pair or sync.",
+                    category: .mac
+                ),
+                YapChangelogHighlight(
+                    "A Quieter Voice Ready",
+                    "The Voice Ready activity is a small badge that stays out of the way.",
+                    category: .liveActivity
+                )
+            ]
+        ),
+        YapChangelogEntry(
+            version: "0.1.81",
+            build: 2,
+            date: "2026-12-19",
+            headline: "A redesigned keyboard, Mac Sync with Auto-Paste, model tiers and Live Activities.",
+            highlights: [
+                YapChangelogHighlight(
+                    "Redesigned Keyboard and App",
+                    "Yap Keyboard and the app were rebuilt to look and behave like built-in ones, with a voice bridge that stays warm in the background.",
+                    category: .design
+                ),
+                YapChangelogHighlight(
+                    "Hold to Dictate",
+                    "Hold the voice key to dictate, or have the keyboard listen as soon as it appears.",
+                    category: .keyboard
+                ),
+                YapChangelogHighlight(
+                    "Mac Sync and Auto-Paste",
+                    "Pair with a 6-digit PIN over Wi-Fi or Tailscale. History, vocabulary and snippets sync, and an Action Button dictation pastes straight into your Mac.",
+                    category: .mac
+                ),
+                YapChangelogHighlight(
+                    "Model Tiers",
+                    "Core, Smart and Studio speech models, with storage you can see and manage.",
+                    category: .models
+                ),
+                YapChangelogHighlight(
+                    "Live Activities",
+                    "Interactive Live Activities in the Dynamic Island and on the Lock Screen, and model downloads that finish in the background.",
+                    category: .liveActivity
+                )
+            ]
+        ),
+        YapChangelogEntry(
+            version: "0.1.80",
+            build: 1,
+            date: "2026-12-19",
+            headline: "Yap comes to iPhone.",
+            highlights: [
+                YapChangelogHighlight(
+                    "Yap for iPhone",
+                    "The first build: a native app and a lightweight dictation keyboard.",
+                    category: .app
+                ),
+                YapChangelogHighlight(
+                    "On-Device Speech",
+                    "Parakeet runs on this iPhone, with Apple’s on-device speech as a fallback and local clean-up of fillers and restarts.",
+                    category: .dictation
+                ),
+                YapChangelogHighlight(
+                    "Ambient and Meetings",
+                    "Keep a timeline of what was said around you, or record a meeting.",
+                    category: .ambient
+                ),
+                YapChangelogHighlight(
+                    "Quick Catch-Up in the Keyboard",
+                    "A summary of the last 5, 10 or 15 minutes, right from the keyboard.",
+                    category: .keyboard
+                )
+            ]
+        )
+    ]
+
+    public static var latest: YapChangelogEntry? {
+        entries.first
+    }
+
+    /// `entries` with the newest in front, whatever order they were written in.
+    public static func sorted(_ entries: [YapChangelogEntry]) -> [YapChangelogEntry] {
+        entries.sorted { $0.marker > $1.marker }
+    }
+
+    /// The entry for the running build: the one with its version, and of several the one
+    /// with its build. `nil` for a version the history does not have, which then has no
+    /// "Current" mark.
+    public static func current(
+        version: String?,
+        build: String? = nil,
+        in entries: [YapChangelogEntry] = YapChangelog.entries
+    ) -> YapChangelogEntry? {
+        guard let running = running(version: version, build: build) else { return nil }
+        let sameVersion = entries.filter { $0.marker.matches(YapChangelogVersion(version: running.versionString)) }
+        // A build of this version made again under a higher number is still this version.
+        return sameVersion.first { $0.marker.matches(running) } ?? sameVersion.first
+    }
+
+    /// What `CFBundleShortVersionString` and `CFBundleVersion` say, as something to compare.
+    public static func running(version: String?, build: String?) -> YapChangelogVersion? {
+        guard let version, var marker = YapChangelogVersion(label: version) else { return nil }
+        if let build, let number = Int(build.trimmingCharacters(in: .whitespaces)) {
+            marker.build = number
+        }
+        return marker
+    }
+
+    /// Entries newer than `seen`, the newest first. All of them when nothing was seen.
+    public static func entries(
+        newerThan seen: YapChangelogVersion?,
+        in entries: [YapChangelogEntry] = YapChangelog.entries
+    ) -> [YapChangelogEntry] {
+        guard let seen else { return entries }
+        return entries.filter { $0.marker > seen }
+    }
+
+    // MARK: Search
+
+    /// The entries that have something to do with `query`, with only the changes that match.
+    ///
+    /// A build can be asked for by name: "0.1.86", "0.1.86 (7)" and "build 7" find that
+    /// build with everything in it. Anything else is looked for in the changes: every word
+    /// of the query has to be in one, in any order and whatever its case or accents, so
+    /// "mac paste" finds Auto-Paste. A build whose headline alone has the words is shown
+    /// whole.
+    public static func search(
+        _ query: String,
+        in entries: [YapChangelogEntry] = YapChangelog.entries
+    ) -> [YapChangelogEntry] {
+        let words = fold(query).split(whereSeparator: { $0.isWhitespace }).map(String.init)
+        guard !words.isEmpty else { return entries }
+
+        let phrase = words.joined(separator: " ")
+        let named = entries.filter { entry in
+            entry.version.hasPrefix(phrase)
+                || fold(entry.label) == phrase
+                || "build \(entry.build)" == phrase
+                || "v\(entry.version)" == phrase
+        }
+        if !named.isEmpty { return named }
+
+        return entries.compactMap { entry in
+            let matching = entry.highlights.filter { highlight in
+                let text = fold("\(entry.version) \(highlight.title) \(highlight.detail) \(highlight.category.title)")
+                return words.allSatisfy { text.contains($0) }
+            }
+            guard matching.isEmpty else {
+                var found = entry
+                found.highlights = matching
+                return found
+            }
+            let headline = fold("\(entry.version) \(entry.headline)")
+            return words.allSatisfy { headline.contains($0) } ? entry : nil
+        }
+    }
+
+    private static func fold(_ text: String) -> String {
+        text.folding(options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive], locale: nil)
+            .replacingOccurrences(of: "\u{2019}", with: "'")
+    }
+}
+
+// MARK: - What Has Been Read
+
+/// Remembers the newest build whose entry the user has seen, so Settings can show a dot
+/// when a build with more to read is installed.
+///
+/// On an iPhone where What's New was never opened, everything up to the running build is
+/// unread. An app that would rather not greet a new user with a dot calls `markSeen` when
+/// its setup guide ends.
+public struct YapChangelogTracker {
+    /// `String`, a build as "0.1.87 (8)".
+    public static let lastSeenKey = "yap.lastSeenChangelogVersion"
+
+    private let defaults: UserDefaults
+    private let entries: [YapChangelogEntry]
+
+    public init(defaults: UserDefaults = .standard, entries: [YapChangelogEntry] = YapChangelog.entries) {
+        self.defaults = defaults
+        self.entries = YapChangelog.sorted(entries)
+    }
+
+    /// "0.1.86 (7)", or `nil` when What's New was never opened.
+    public var lastSeenChangelogVersion: String? {
+        guard let stored = defaults.string(forKey: Self.lastSeenKey),
+              YapChangelogVersion(label: stored) != nil else { return nil }
+        return stored
+    }
+
+    private var lastSeen: YapChangelogVersion? {
+        lastSeenChangelogVersion.flatMap(YapChangelogVersion.init(label:))
+    }
+
+    /// Entries the running build has and the user has not seen, the newest first. An entry
+    /// for a build newer than the one running is never among them.
+    public func unreadEntries(runningVersion: String?, build: String? = nil) -> [YapChangelogEntry] {
+        let known = inRunningBuild(runningVersion: runningVersion, build: build)
+        guard let lastSeen else { return known }
+        return known.filter { $0.marker > lastSeen }
+    }
+
+    public func hasUnread(runningVersion: String?, build: String? = nil) -> Bool {
+        !unreadEntries(runningVersion: runningVersion, build: build).isEmpty
+    }
+
+    /// What's New was opened: everything the running build has is read. The mark never
+    /// moves back, so going back to an older build and forward again shows nothing twice.
+    public func markSeen(runningVersion: String?, build: String? = nil) {
+        guard let newest = inRunningBuild(runningVersion: runningVersion, build: build).first?.marker else { return }
+        if let lastSeen, lastSeen >= newest { return }
+        defaults.set(newest.label, forKey: Self.lastSeenKey)
+    }
+
+    /// Forgets what was read. For tests and for "Reset" in a debug menu.
+    public func reset() {
+        defaults.removeObject(forKey: Self.lastSeenKey)
+    }
+
+    /// The entries up to and including the running build. A running version that cannot be
+    /// read is taken to be the newest one there is an entry for.
+    private func inRunningBuild(runningVersion: String?, build: String?) -> [YapChangelogEntry] {
+        guard let running = YapChangelog.running(version: runningVersion, build: build) else { return entries }
+        return entries.filter { $0.marker <= running }
+    }
+}

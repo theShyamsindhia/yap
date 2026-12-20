@@ -135,10 +135,32 @@ final class YapIslandDictationTests: XCTestCase {
         let line = YapLiveActivityLine(locked)
         XCTAssertTrue(line.isRedacted)
         XCTAssertEqual(line.displayText(mode: .completed), "Privacy Lock enabled")
-        // Where it went is not what was said, so the title stays.
-        XCTAssertEqual(locked.completion?.title, "Pasted into Slack on Studio")
-        XCTAssertFalse(locked.completion?.title.contains("keyboard") ?? true)
-        XCTAssertFalse(locked.completion?.detail.contains("keyboard") ?? true)
+
+        // The snapshot is what Yap knows. What it hands to ActivityKit is the content
+        // state, and there the result says that the text was pasted and nothing more:
+        // "Pasted into Slack on Studio" names the app the user was writing in and the
+        // computer it is on, and the word count says how much.
+        let stored = YapLiveActivityContent(locked)
+        XCTAssertTrue(stored.isPrivacyLocked)
+        XCTAssertEqual(stored.completion?.kind, .pastedOnMac)
+        XCTAssertEqual(stored.completion?.title, "Pasted")
+        XCTAssertEqual(stored.completion?.detail, "Also copied to clipboard")
+        XCTAssertNil(stored.completion?.appName)
+        XCTAssertNil(stored.completion?.macName)
+        XCTAssertEqual(stored.completion?.wordCount, 0)
+        XCTAssertEqual(stored.turnCount, 0)
+        XCTAssertEqual(stored.titleText, "Pasted")
+        for shown in [stored.titleText, stored.bodyText, stored.completion?.detail ?? ""] {
+            XCTAssertFalse(shown.contains("Slack"), shown)
+            XCTAssertFalse(shown.contains("Studio"), shown)
+            XCTAssertFalse(shown.contains("keyboard"), shown)
+            XCTAssertNil(shown.rangeOfCharacter(from: .decimalDigits), shown)
+        }
+
+        // Unlocked, the same result says where it went.
+        let shownOpen = YapLiveActivityContent(open)
+        XCTAssertEqual(shownOpen.completion?.title, "Pasted into Slack on Studio")
+        XCTAssertEqual(shownOpen.completion?.wordCount, 9)
     }
 
     func testCompletionSurvivesCoding() throws {

@@ -628,31 +628,37 @@ final class YapBuild7Tests: XCTestCase {
         }
     }
 
-    func testPrivacyLockLeavesOutCountsAndAppNames() {
+    /// With Privacy Lock on the banner says what happened and nothing about it: not how
+    /// many words, not which app, and not which computer either. "Pasted on Studio" told
+    /// whoever picked up the phone where the text had gone.
+    func testPrivacyLockLeavesOutCountsAppNamesAndComputerNames() {
         let text = "one two three four five"
         let copied = YapLiveActivityAlert(completion: YapDictationCompletion(outcome: nil, text: text), privacyLockEnabled: true)
-        XCTAssertEqual(copied.title, "Copied to Clipboard")
-        XCTAssertEqual(copied.body, "Last note copied")
+        XCTAssertEqual(copied.title, "Copied")
+        XCTAssertEqual(copied.body, "Saved to Yap history")
 
         let pasted = YapLiveActivityAlert(
             completion: YapDictationCompletion(outcome: .pasted(appName: "Messages", macName: "Studio"), text: text),
             privacyLockEnabled: true
         )
-        XCTAssertEqual(pasted.title, "Pasted on Studio")
+        XCTAssertEqual(pasted.title, "Pasted")
         XCTAssertEqual(pasted.body, "Also copied to clipboard")
+        XCTAssertFalse(pasted.title.contains("Studio"))
         XCTAssertFalse(pasted.body.contains("Messages"))
 
         let typed = YapLiveActivityAlert(completion: .insertedInKeyboard(text: text), privacyLockEnabled: true)
+        XCTAssertEqual(typed.title, "Inserted")
         XCTAssertEqual(typed.body, "Also copied to clipboard")
 
         let saved = YapLiveActivityAlert(
             completion: .meetingSaved(turnCount: 12, duration: 300),
             privacyLockEnabled: true
         )
-        XCTAssertEqual(saved.title, "Meeting Saved")
+        XCTAssertEqual(saved.title, "Meeting saved")
         XCTAssertEqual(saved.body, "Saved to Yap")
 
         for alert in [copied, pasted, typed, saved] {
+            XCTAssertNil(alert.title.rangeOfCharacter(from: .decimalDigits), alert.title)
             XCTAssertNil(alert.body.rangeOfCharacter(from: .decimalDigits), alert.body)
         }
     }

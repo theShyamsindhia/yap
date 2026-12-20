@@ -1,6 +1,7 @@
 import ActivityKit
 import AppIntents
 import Foundation
+import WidgetKit
 import YapCore
 
 // Compiled into both Yap and the YapLiveActivity widget extension. Nothing here may
@@ -20,28 +21,8 @@ struct YapLiveActivityAttributes: ActivityAttributes {
 
 // MARK: - Buttons
 
-/// What became of a press of the Action Button, the Yap Dictate or Yap Meeting control,
-/// or the Shortcuts action.
-enum YapDictationIntentOutcome: Equatable {
-    /// Recording has started and the Live Activity is up.
-    case started
-    /// The dictation was finished and its text has been delivered, or the meeting was
-    /// stopped and saved.
-    case finished
-    /// Yap is on screen, so its own listening sheet took over.
-    case openedInApp
-    /// Nothing to do: asked to stop with nothing running, or to start while already running.
-    case unchanged
-    /// The microphone could not be started from the background.
-    case microphoneUnavailable
-    /// Yap had not finished launching.
-    case appNotReady
-
-    /// Yap has to come forward to be able to dictate at all.
-    var needsForeground: Bool {
-        self == .microphoneUnavailable || self == .appNotReady
-    }
-}
+// What became of a press (`YapDictationIntentOutcome`) and what an intent may do about it
+// (`YapControlIntentPolicy`) live in YapCore, where they are unit tested.
 
 /// Runs the Live Activity's buttons. `LiveActivityIntent`s execute inside the Yap app
 /// process, so the handler the app installs here reaches the running session directly.
@@ -107,16 +88,46 @@ final class YapLiveActivityActionCenter {
         return outcome
     }
 
+    /// What an intent does once the app has answered, or has not been there to answer.
+    ///
+    /// Only a request to turn something **on** may start a recording. A control that
+    /// asks for off in a process iOS has only just launched finds no app model, and used
+    /// to be treated like any other "not ready": Yap was brought forward and started
+    /// recording. Off now never starts anything. With nobody to ask, it clears the flag a
+    /// process that is gone left in the App Group and has the control redrawn; pressing it
+    /// again changes nothing.
+    ///
+    /// - Parameters:
+    ///   - requestedOn: what the control asked for. The Action Button's toggle passes
+    ///     `true`: with nothing running, a press means start.
+    ///   - kind: the control that is redrawn, `YapControlKind.dictate` or `.meeting`.
+    func followUp<Intent: AppIntent>(
+        _ intent: Intent,
+        after outcome: YapDictationIntentOutcome,
+        requestedOn: Bool,
+        kind: String
+    ) async {
+        switch YapControlIntentPolicy.followUp(requestedOn: requestedOn, outcome: outcome) {
+        case .none:
+            return
+        case .clearStaleFlag:
+            let changed = YapSharedStore.shared.setControlActive(kind, false)
+            yapLog(.island, "intent.off_without_app", ["kind": kind, "was_on": changed])
+            if #available(iOS 18.0, *) {
+                ControlCenter.shared.reloadControls(ofKind: kind)
+            }
+        case .continueInForeground:
+            await continueInForeground(intent, startsMeeting: kind == YapControlKind.meeting)
+        }
+    }
+
     /// The microphone could not be had in the background. Brings Yap forward, where it
     /// can, and starts the dictation on its listening sheet (or the meeting, for the Yap
     /// Meeting control). Where iOS will not do that (or the user says no) the Live
     /// Activity is left saying so, and tapping it opens Yap.
-    func continueInForegroundIfNeeded<Intent: AppIntent>(
-        _ intent: Intent,
-        after outcome: YapDictationIntentOutcome,
-        startsMeeting: Bool = false
-    ) async {
-        guard outcome.needsForeground else { return }
+    ///
+    /// Only ever reached for a request to start: see `followUp`.
+    private func continueInForeground<Intent: AppIntent>(_ intent: Intent, startsMeeting: Bool) async {
         guard #available(iOS 26.0, *) else {
             yapLog(.island, "intent.foreground_unsupported")
             return
@@ -270,7 +281,8 @@ struct YapQuickDictateIntent: LiveActivityIntent {
     func perform() async throws -> some IntentResult {
         let center = YapLiveActivityActionCenter.shared
         let outcome = await center.toggleDictation()
-        await center.continueInForegroundIfNeeded(self, after: outcome)
+        // A toggle in a process that has only just started has nothing to finish.
+        await center.followUp(self, after: outcome, requestedOn: true, kind: YapControlKind.dictate)
         return .result()
     }
 }
@@ -303,8 +315,11 @@ struct YapSetDictationIntent: SetValueIntent, LiveActivityIntent, AudioRecording
     @MainActor
     func perform() async throws -> some IntentResult {
         let center = YapLiveActivityActionCenter.shared
-        let outcome = await center.setDictation(active: value)
-        await center.continueInForegroundIfNeeded(self, after: outcome)
+        // The value the control asked for goes all the way through: only `true` may
+        // bring Yap forward and start a recording there.
+        let requestedOn = value
+        let outcome = await center.setDictation(active: requestedOn)
+        await center.followUp(self, after: outcome, requestedOn: requestedOn, kind: YapControlKind.dictate)
         return .result()
     }
 }
@@ -399,8 +414,9 @@ struct YapSetMeetingIntent: SetValueIntent, LiveActivityIntent, AudioRecordingIn
     @MainActor
     func perform() async throws -> some IntentResult {
         let center = YapLiveActivityActionCenter.shared
-        let outcome = await center.setMeeting(active: value)
-        await center.continueInForegroundIfNeeded(self, after: outcome, startsMeeting: true)
+        let requestedOn = value
+        let outcome = await center.setMeeting(active: requestedOn)
+        await center.followUp(self, after: outcome, requestedOn: requestedOn, kind: YapControlKind.meeting)
         return .result()
     }
 }

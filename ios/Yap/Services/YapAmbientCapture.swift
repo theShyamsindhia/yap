@@ -12,34 +12,35 @@ struct YapCapturedUtterance: Sendable {
     var utterance: YapUtterance
     /// When it began being said.
     var startedAt: Date
+    /// The meeting that was being recorded when it was said; `nil` for Ambient Listening.
+    /// Stamped here, as the audio comes in, and never looked up afterwards.
+    var meetingId: UUID?
 }
 
 /// Receives every microphone buffer while Ambient Listening or a meeting recording is on,
-/// resamples it to 16 kHz and runs it through `YapUtteranceSegmenter`. Only speech is
-/// kept, and only until it has been handed over, so memory stays flat for hours.
+/// resamples it to 16 kHz and runs it through `YapAmbientCaptureCore`: the gate that says
+/// whether audio is taken in, the segmenter, and the meeting each utterance is for. Only
+/// speech is kept, and only until it has been handed over, so memory stays flat for hours.
 final class YapAmbientCaptureBox: @unchecked Sendable {
     /// Utterances waiting to be transcribed. If recognition ever falls this far behind,
     /// the oldest is dropped instead of letting audio pile up.
     private static let pendingLimit = 6
 
+    /// Utterances cut and not yet turned into a turn, per meeting. Whoever saves a
+    /// meeting waits here for its last words.
+    let drains = YapDrainTracker<UUID?>()
+
     private let config: YapUtteranceSegmenterConfig
     private let lock = NSLock()
-    private var segmenter: YapUtteranceSegmenter
+    private var core: YapAmbientCaptureCore
     private var converter: AVAudioConverter?
     private var targetFormat: AVAudioFormat?
     private var inputSampleRate: Double = 48_000
-    private var isRunning = false
-    private var isSuspended = false
-    /// The Pause button of a meeting recording. Kept apart from `isSuspended`, which a
-    /// dictation sets and clears as it comes and goes.
-    private var isHeld = false
-    /// The loudest buffer since the level was last read, for the meeting's waveform.
-    private var peakLevel: Double = 0
     private var continuation: AsyncStream<YapCapturedUtterance>.Continuation?
 
     init(config: YapUtteranceSegmenterConfig = YapUtteranceSegmenterConfig()) {
         self.config = config
-        self.segmenter = YapUtteranceSegmenter(config: config)
+        self.core = YapAmbientCaptureCore(config: config)
     }
 
     /// Called before the tap is installed, so the converter matches the hardware format.
@@ -62,7 +63,12 @@ final class YapAmbientCaptureBox: @unchecked Sendable {
     }
 
     /// Starts segmenting. The stream ends when `end()` is called.
-    func begin() -> AsyncStream<YapCapturedUtterance> {
+    ///
+    /// - Parameter reasons: the pauses that already hold: a meeting that was paused
+    ///   before the microphone was up, a dictation that has the microphone right now.
+    ///   They take effect in the same step that turns the capture on, under the lock the
+    ///   audio thread takes, so not one buffer is taken in between the two.
+    func begin(pausedFor reasons: Set<YapRecordingPauseReason>) -> AsyncStream<YapCapturedUtterance> {
         let (stream, continuation) = AsyncStream.makeStream(
             of: YapCapturedUtterance.self,
             bufferingPolicy: .bufferingNewest(Self.pendingLimit)
@@ -70,11 +76,7 @@ final class YapAmbientCaptureBox: @unchecked Sendable {
         lock.lock()
         let previous = self.continuation
         self.continuation = continuation
-        segmenter.reset()
-        isRunning = true
-        isSuspended = false
-        isHeld = false
-        peakLevel = 0
+        core.begin(pausedFor: reasons)
         lock.unlock()
         previous?.finish()
         return stream
@@ -83,17 +85,11 @@ final class YapAmbientCaptureBox: @unchecked Sendable {
     /// Stops segmenting and hands over whatever was being said.
     func end() {
         lock.lock()
-        let last = isRunning ? segmenter.finish() : nil
+        let last = core.end()
         let continuation = self.continuation
         self.continuation = nil
-        isRunning = false
-        isSuspended = false
-        isHeld = false
-        peakLevel = 0
         lock.unlock()
-        if let last {
-            continuation?.yield(Self.stamp(last, config: config))
-        }
+        deliver(last, to: continuation)
         continuation?.finish()
     }
 
@@ -101,43 +97,34 @@ final class YapAmbientCaptureBox: @unchecked Sendable {
     /// and start clean when audio comes back.
     func flush() {
         lock.lock()
-        let last = isRunning ? segmenter.finish() : nil
+        let last = core.flush()
         let continuation = self.continuation
         lock.unlock()
-        if let last {
-            continuation?.yield(Self.stamp(last, config: config))
-        }
+        deliver(last, to: continuation)
     }
 
-    /// While a dictation is using the microphone its words belong to the dictation, not to
-    /// the conversation timeline.
-    func setSuspended(_ suspended: Bool) {
+    /// Pauses the capture for `reason`, or lifts that pause: the Pause button of a
+    /// meeting (`.user`), or a dictation taking the microphone (`.dictation`), whose words
+    /// belong to the dictation and not to the conversation. What was being said when the
+    /// capture stopped taking audio in is handed over first.
+    ///
+    /// Does nothing before `begin`: what the capture starts as is given to `begin`.
+    func setPaused(_ paused: Bool, reason: YapRecordingPauseReason) {
         lock.lock()
-        let changed = isSuspended != suspended
-        isSuspended = suspended
-        let last = (changed && suspended && isRunning) ? segmenter.finish() : nil
+        let last = core.setPaused(paused, reason: reason)
         let continuation = self.continuation
         lock.unlock()
-        if let last {
-            continuation?.yield(Self.stamp(last, config: config))
-        }
+        deliver(last, to: continuation)
     }
 
-    /// A meeting recording was paused, or carries on. While it is held nothing is taken
-    /// in; what was being said when Pause was pressed is handed over first.
-    func setHeld(_ held: Bool) {
+    /// A meeting recording started (`id`) or stopped (`nil`). What was being said is cut
+    /// here and handed over under the meeting it was said in.
+    func setMeeting(_ id: UUID?) {
         lock.lock()
-        let changed = isHeld != held
-        isHeld = held
-        let last = (changed && held && isRunning) ? segmenter.finish() : nil
-        if held {
-            peakLevel = 0
-        }
+        let last = core.setMeeting(id)
         let continuation = self.continuation
         lock.unlock()
-        if let last {
-            continuation?.yield(Self.stamp(last, config: config))
-        }
+        deliver(last, to: continuation)
     }
 
     /// The loudest the microphone has been since this was last asked, on the same 0...1
@@ -145,15 +132,13 @@ final class YapAmbientCaptureBox: @unchecked Sendable {
     func takeLevel() -> Double {
         lock.lock()
         defer { lock.unlock() }
-        let level = peakLevel
-        peakLevel = 0
-        return level
+        return core.takeLevel()
     }
 
     /// Runs on the audio thread.
     func process(_ buffer: AVAudioPCMBuffer) {
         lock.lock()
-        let wanted = isRunning && !isSuspended && !isHeld
+        let wanted = core.admitsAudio
         let converter = self.converter
         let targetFormat = self.targetFormat
         let ratio = 16_000.0 / inputSampleRate
@@ -184,28 +169,50 @@ final class YapAmbientCaptureBox: @unchecked Sendable {
         let level = min(1.0, max(0.05, (sum / Double(samples.count)).squareRoot() * 6.0))
 
         lock.lock()
-        // Capture may have stopped, or been paused, while this buffer was being converted.
-        let stillWanted = isRunning && !isSuspended && !isHeld
-        let finished = stillWanted ? segmenter.append(samples) : []
-        if stillWanted {
-            peakLevel = max(peakLevel, level)
-        }
+        // Capture may have stopped, or been paused, while this buffer was being
+        // converted: the core looks again and takes nothing in if so.
+        let finished = core.append(samples, level: level)
         let continuation = self.continuation
         lock.unlock()
 
-        for utterance in finished {
-            continuation?.yield(Self.stamp(utterance, config: config))
+        for captured in finished {
+            deliver(captured, to: continuation)
+        }
+    }
+
+    /// Hands one utterance to whoever transcribes them, and counts it as on its way.
+    private func deliver(
+        _ captured: YapAmbientCaptureCore.Captured?,
+        to continuation: AsyncStream<YapCapturedUtterance>.Continuation?
+    ) {
+        guard let captured, let continuation else { return }
+        drains.begin(captured.meetingId)
+        switch continuation.yield(Self.stamp(captured, config: config)) {
+        case .enqueued:
+            break
+        case .dropped(let lost):
+            // Recognition fell behind and this one fell off the end of the queue.
+            drains.end(lost.meetingId)
+        case .terminated:
+            drains.end(captured.meetingId)
+        @unknown default:
+            drains.end(captured.meetingId)
         }
     }
 
     /// Works out when the utterance began from the moment it was handed over.
-    private static func stamp(_ utterance: YapUtterance, config: YapUtteranceSegmenterConfig) -> YapCapturedUtterance {
+    private static func stamp(
+        _ captured: YapAmbientCaptureCore.Captured,
+        config: YapUtteranceSegmenterConfig
+    ) -> YapCapturedUtterance {
+        let utterance = captured.utterance
         // An utterance that ended on a pause is handed over once the pause has run its
         // length; the short pad of quiet kept at its end is already part of its duration.
         let waited = utterance.reason == .silence ? max(0, config.silenceToFlush - config.trailingPad) : 0
         return YapCapturedUtterance(
             utterance: utterance,
-            startedAt: Date().addingTimeInterval(-(utterance.duration + waited))
+            startedAt: Date().addingTimeInterval(-(utterance.duration + waited)),
+            meetingId: captured.meetingId
         )
     }
 }
@@ -255,6 +262,13 @@ enum YapUtteranceRecognizer {
         return recognizer.isAvailable && recognizer.supportsOnDeviceRecognition
     }
 
+    /// Whether a dictation that was only recorded can be read once it is stopped: Apple's
+    /// recognizer is allowed and there, on this iPhone or not.
+    static var canReadDictation: Bool {
+        guard SFSpeechRecognizer.authorizationStatus() == .authorized else { return false }
+        return makeRecognizer()?.isAvailable == true
+    }
+
     private static func makeRecognizer() -> SFSpeechRecognizer? {
         SFSpeechRecognizer(locale: Locale(identifier: "en-US")) ?? SFSpeechRecognizer()
     }
@@ -293,12 +307,18 @@ enum YapUtteranceRecognizer {
 
     /// Returns `nil` when on-device recognition is not available or nothing was recognized.
     ///
-    /// - Parameter prefersModern: try the newer dictation model first. Dictations do;
-    ///   Ambient and meeting turns stay with the recognizer they have always used.
+    /// - Parameters:
+    ///   - prefersModern: try the newer dictation model first. Dictations do; Ambient
+    ///     and meeting turns stay with the recognizer they have always used.
+    ///   - requiresOnDevice: skip the audio if this iPhone cannot recognize it itself.
+    ///     Always so for Ambient and meetings. A dictation that only records passes
+    ///     `false`: it is read here once it is stopped, by the recognizer a live
+    ///     dictation would have streamed to, which is on-device wherever iOS has it.
     static func transcribe(
         _ utterance: YapUtterance,
         timeout: TimeInterval = 20,
-        prefersModern: Bool = false
+        prefersModern: Bool = false,
+        requiresOnDevice: Bool = true
     ) async -> String? {
         if prefersModern, let text = await transcribeModern(utterance) {
             return text
@@ -306,7 +326,7 @@ enum YapUtteranceRecognizer {
         guard SFSpeechRecognizer.authorizationStatus() == .authorized,
               let recognizer = makeRecognizer(),
               recognizer.isAvailable,
-              recognizer.supportsOnDeviceRecognition,
+              recognizer.supportsOnDeviceRecognition || !requiresOnDevice,
               !utterance.samples.isEmpty,
               let format = AVAudioFormat(
                   commonFormat: .pcmFormatFloat32,
@@ -331,8 +351,9 @@ enum YapUtteranceRecognizer {
         let request = SFSpeechAudioBufferRecognitionRequest()
         request.shouldReportPartialResults = false
         request.addsPunctuation = true
-        // Audio is never sent to Apple: if this iPhone cannot recognize it, it is skipped.
-        request.requiresOnDeviceRecognition = true
+        // Recognized on this iPhone wherever it can be. Ambient and meeting audio is
+        // skipped where it cannot (`requiresOnDevice`), and never leaves the iPhone.
+        request.requiresOnDeviceRecognition = recognizer.supportsOnDeviceRecognition
         request.contextualStrings = YapSpeechVocabulary.shared.strings
         request.append(buffer)
         request.endAudio()

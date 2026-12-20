@@ -26,6 +26,12 @@ private enum VibeWindow: Hashable {
     case month
 }
 
+/// The parts of the Vibes tab a widget's link can ask for.
+private enum VibeAnchor: Hashable {
+    case persona
+    case trends
+}
+
 private struct VibesScreen: View {
     @ObservedObject var vibes: YapVibesModel
     @EnvironmentObject private var model: YapAppModel
@@ -33,6 +39,8 @@ private struct VibesScreen: View {
 
     @State private var path: [VibeRoute] = []
     @State private var window: VibeWindow = .week
+    /// The part of the page a widget's link asked for, until it has been scrolled to.
+    @State private var requestedAnchor: VibeAnchor?
 
     /// How many of each are on the tab itself; the rest are behind "See All".
     private static let carouselDays = 10
@@ -45,16 +53,25 @@ private struct VibesScreen: View {
     var body: some View {
         NavigationStack(path: $path) {
             GeometryReader { proxy in
-                ScrollView {
-                    if snapshot.isEmpty {
-                        emptyState
-                            .frame(minHeight: proxy.size.height)
-                    } else {
-                        content
+                ScrollViewReader { scroller in
+                    ScrollView {
+                        if snapshot.isEmpty {
+                            emptyState
+                                .frame(minHeight: proxy.size.height)
+                        } else {
+                            content
+                        }
                     }
-                }
-                .refreshable {
-                    await refresh()
+                    .refreshable {
+                        await refresh()
+                    }
+                    .onChange(of: requestedAnchor) { _, anchor in
+                        guard let anchor else { return }
+                        requestedAnchor = nil
+                        withAnimation {
+                            scroller.scrollTo(anchor, anchor: .top)
+                        }
+                    }
                 }
             }
             .background(YapTheme.background)
@@ -68,6 +85,26 @@ private struct VibesScreen: View {
             // A new day may have started since the page was last built.
             vibes.refresh()
         }
+        // `yap://vibes`, with `?day=` or `?focus=`. Asked for again when this tab is first
+        // drawn: a link that launched Yap got here before the tab did.
+        .onChange(of: model.widgetDestination, initial: true) { _, destination in
+            guard case .vibes(let day, let focus) = destination else { return }
+            model.widgetDestination = nil
+            open(day: day, focus: focus)
+        }
+    }
+
+    /// Shows what a widget's link named: a day's own page, or the persona or the trends
+    /// on this one. A day Vibes has nothing for opens the tab as it is.
+    private func open(day: String?, focus: YapWidgetLink.VibesFocus?) {
+        if let day, snapshot.days.contains(where: { $0.date == day }) {
+            path = [.day(day)]
+            return
+        }
+        path = []
+        guard let focus, !snapshot.isEmpty else { return }
+        // The persona is written by a paired Mac. Without one the page starts at the trends.
+        requestedAnchor = focus == .persona && snapshot.persona != nil ? .persona : .trends
     }
 
     private func refresh() async {
@@ -101,10 +138,12 @@ private struct VibesScreen: View {
             if let persona = snapshot.persona {
                 VibePersonaHero(persona: persona)
                     .padding(.horizontal, 20)
+                    .id(VibeAnchor.persona)
             }
 
             VibeOverviewCard(trends: snapshot.trends, snapshot: snapshot, window: $window)
                 .padding(.horizontal, 20)
+                .id(VibeAnchor.trends)
 
             if !snapshot.days.isEmpty {
                 daysSection

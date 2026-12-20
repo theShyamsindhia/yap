@@ -47,6 +47,16 @@ final class YapLiveActivityActionCenter {
     var meetingSetter: ((Bool) async -> YapDictationIntentOutcome)?
     /// Starts the meeting recording from the Ambient tab, once Yap has come forward.
     var foregroundMeeting: (() -> Void)?
+    /// Starts, stops or toggles a meeting recording for the Shortcuts action. Started
+    /// while Ambient Listening is on, the meeting is recorded on the microphone Ambient
+    /// already has; stopped, it is saved before this returns.
+    var meetingRunner: ((YapSessionToggleAction) async -> YapDictationIntentOutcome)?
+    /// Starts, stops or toggles Ambient Listening, for the Yap Ambient control and the
+    /// Shortcuts action. Starting returns once the Live Activity and the microphone are
+    /// up. Stopping only ever stops Ambient Listening: a meeting goes on being recorded.
+    var ambientRunner: ((YapSessionToggleAction) async -> YapDictationIntentOutcome)?
+    /// Turns Ambient Listening on from the Ambient tab, once Yap has come forward.
+    var foregroundAmbient: (() -> Void)?
 
     private init() {}
 
@@ -88,6 +98,24 @@ final class YapLiveActivityActionCenter {
         return outcome
     }
 
+    func runMeeting(_ action: YapSessionToggleAction) async -> YapDictationIntentOutcome {
+        let ready = await waitForApp()
+        yapLog(.island, "intent.run_meeting", ["action": action.rawValue, "has_app": ready])
+        guard ready, let meetingRunner else { return .appNotReady }
+        let outcome = await meetingRunner(action)
+        yapLog(.island, "intent.meeting_done", ["outcome": String(describing: outcome)])
+        return outcome
+    }
+
+    func runAmbient(_ action: YapSessionToggleAction) async -> YapDictationIntentOutcome {
+        let ready = await waitForApp()
+        yapLog(.island, "intent.run_ambient", ["action": action.rawValue, "has_app": ready])
+        guard ready, let ambientRunner else { return .appNotReady }
+        let outcome = await ambientRunner(action)
+        yapLog(.island, "intent.ambient_done", ["outcome": String(describing: outcome)])
+        return outcome
+    }
+
     /// What an intent does once the app has answered, or has not been there to answer.
     ///
     /// Only a request to turn something **on** may start a recording. A control that
@@ -100,7 +128,8 @@ final class YapLiveActivityActionCenter {
     /// - Parameters:
     ///   - requestedOn: what the control asked for. The Action Button's toggle passes
     ///     `true`: with nothing running, a press means start.
-    ///   - kind: the control that is redrawn, `YapControlKind.dictate` or `.meeting`.
+    ///   - kind: the control that is redrawn, `YapControlKind.dictate`, `.meeting` or
+    ///     `.ambient`. It is also what Yap starts once it has come forward.
     func followUp<Intent: AppIntent>(
         _ intent: Intent,
         after outcome: YapDictationIntentOutcome,
@@ -117,17 +146,17 @@ final class YapLiveActivityActionCenter {
                 ControlCenter.shared.reloadControls(ofKind: kind)
             }
         case .continueInForeground:
-            await continueInForeground(intent, startsMeeting: kind == YapControlKind.meeting)
+            await continueInForeground(intent, kind: kind)
         }
     }
 
     /// The microphone could not be had in the background. Brings Yap forward, where it
-    /// can, and starts the dictation on its listening sheet (or the meeting, for the Yap
-    /// Meeting control). Where iOS will not do that (or the user says no) the Live
-    /// Activity is left saying so, and tapping it opens Yap.
+    /// can, and starts the dictation on its listening sheet (or the meeting or Ambient
+    /// Listening, for their controls and shortcuts). Where iOS will not do that (or the
+    /// user says no) the Live Activity is left saying so, and tapping it opens Yap.
     ///
     /// Only ever reached for a request to start: see `followUp`.
-    private func continueInForeground<Intent: AppIntent>(_ intent: Intent, startsMeeting: Bool) async {
+    private func continueInForeground<Intent: AppIntent>(_ intent: Intent, kind: String) async {
         guard #available(iOS 26.0, *) else {
             yapLog(.island, "intent.foreground_unsupported")
             return
@@ -136,10 +165,10 @@ final class YapLiveActivityActionCenter {
             try await intent.continueInForeground(nil, alwaysConfirm: false)
             yapLog(.island, "intent.foreground", ["has_app": foregroundDictation != nil])
             if await waitForApp() {
-                if startsMeeting {
-                    foregroundMeeting?()
-                } else {
-                    foregroundDictation?()
+                switch kind {
+                case YapControlKind.meeting: foregroundMeeting?()
+                case YapControlKind.ambient: foregroundAmbient?()
+                default: foregroundDictation?()
                 }
             }
         } catch {
@@ -420,6 +449,188 @@ struct YapSetMeetingIntent: SetValueIntent, LiveActivityIntent, AudioRecordingIn
         return .result()
     }
 }
+
+// MARK: - Ambient Listening and Meetings from a Control or a Shortcut
+
+/// What the Yap Ambient control runs: turns Ambient Listening on with only the Live
+/// Activity showing, or off again.
+///
+/// Off only ever turns Ambient Listening off. A meeting that is being recorded on top of
+/// it keeps the microphone and goes on recording. On while a meeting is being recorded
+/// joins the microphone the meeting has: Ambient Listening is what is left once the
+/// meeting is stopped.
+///
+/// Like every App Intent here, its title and description must not name a product or
+/// feature of the platform's maker (ITMS-90626).
+@available(iOS 18.0, *)
+struct YapSetAmbientIntent: SetValueIntent, LiveActivityIntent, AudioRecordingIntent {
+    static let title: LocalizedStringResource = "Set Yap Ambient Listening"
+    static let description = IntentDescription("Turns Ambient Listening on with Yap in a Live Activity, or turns it off again.")
+    static let isDiscoverable: Bool = false
+    static let openAppWhenRun: Bool = false
+
+    @available(iOS 26.0, *)
+    static var supportedModes: IntentModes {
+        [.background, .foreground(.dynamic)]
+    }
+
+    /// `true` starts listening; `false` stops.
+    @Parameter(title: "Listening")
+    var value: Bool
+
+    init() {}
+
+    @MainActor
+    func perform() async throws -> some IntentResult {
+        let center = YapLiveActivityActionCenter.shared
+        // Only `true` may bring Yap forward and start anything there.
+        let requestedOn = value
+        let outcome = await center.runAmbient(requestedOn ? .start : .stop)
+        await center.followUp(self, after: outcome, requestedOn: requestedOn, kind: YapControlKind.ambient)
+        return .result()
+    }
+}
+
+/// What a shortcut does to Ambient Listening or to a meeting recording.
+enum YapToggleActionOption: String, AppEnum {
+    case toggle
+    case start
+    case stop
+
+    static let typeDisplayRepresentation: TypeDisplayRepresentation = "Action"
+    static let caseDisplayRepresentations: [YapToggleActionOption: DisplayRepresentation] = [
+        .toggle: "Toggle",
+        .start: "Start",
+        .stop: "Stop"
+    ]
+
+    /// The same choice in YapCore, where what it does is decided and unit tested.
+    var sessionAction: YapSessionToggleAction {
+        switch self {
+        case .toggle: return .toggle
+        case .start: return .start
+        case .stop: return .stop
+        }
+    }
+}
+
+/// "Toggle Ambient Listening": the Shortcuts action, and so anything a shortcut can be
+/// put on. Turns Ambient Listening on in the background with only its Live Activity
+/// showing, or off again; Yap stays closed.
+///
+/// Stop (and a toggle that stops) only ever ends Ambient Listening, never a meeting that
+/// is being recorded on top of it.
+///
+/// Compiled into the widget extension along with everything else in this file. iOS runs
+/// `perform()` in the Yap app process: that is what `LiveActivityIntent` and
+/// `AudioRecordingIntent` (below) ask for.
+struct YapToggleAmbientIntent: LiveActivityIntent {
+    static let title: LocalizedStringResource = "Toggle Ambient Listening"
+    static let description = IntentDescription(
+        "Starts, stops, or toggles Ambient Listening in the background with a Live Activity.",
+        categoryName: "Ambient"
+    )
+    static let isDiscoverable: Bool = true
+    /// Never brings Yap forward: whatever app is on screen stays there.
+    static let openAppWhenRun: Bool = false
+
+    /// Runs in the background, and may ask to come forward if the microphone cannot be
+    /// started there.
+    @available(iOS 26.0, *)
+    static var supportedModes: IntentModes {
+        [.background, .foreground(.dynamic)]
+    }
+
+    @Parameter(title: "Action", default: .toggle)
+    var action: YapToggleActionOption
+
+    static var parameterSummary: some ParameterSummary {
+        Summary("\(\.$action) Ambient Listening")
+    }
+
+    init() {}
+
+    init(action: YapToggleActionOption) {
+        self.action = action
+    }
+
+    /// Returns once Ambient Listening and its Live Activity are up, or once it is off.
+    @MainActor
+    func perform() async throws -> some IntentResult {
+        let center = YapLiveActivityActionCenter.shared
+        let requested = action.sessionAction
+        let outcome = await center.runAmbient(requested)
+        // In a process that has only just started nothing is running: a toggle there
+        // means start, and a stop never starts anything.
+        await center.followUp(
+            self,
+            after: outcome,
+            requestedOn: requested.wantsActiveFromCold,
+            kind: YapControlKind.ambient
+        )
+        return .result()
+    }
+}
+
+/// Lets the intent start the microphone while Yap is in the background. iOS keeps it
+/// going for as long as the Live Activity started in `perform()` is showing.
+@available(iOS 18.0, *)
+extension YapToggleAmbientIntent: AudioRecordingIntent {}
+
+/// "Toggle Meeting Notes": the Shortcuts action for a meeting recording. Starts one in
+/// the background with only its Live Activity showing, or stops and saves the one that is
+/// running; Yap stays closed.
+///
+/// Started while Ambient Listening is on, the meeting is recorded on the microphone
+/// Ambient already has, exactly like "Meeting" on the Ambient Live Activity
+/// (`YapStartMeetingLiveIntent`). Stopping it leaves Ambient Listening on.
+struct YapToggleMeetingIntent: LiveActivityIntent {
+    static let title: LocalizedStringResource = "Toggle Meeting Notes"
+    static let description = IntentDescription(
+        "Starts, stops, or toggles meeting recording and notes in the background with a Live Activity.",
+        categoryName: "Meetings"
+    )
+    static let isDiscoverable: Bool = true
+    static let openAppWhenRun: Bool = false
+
+    @available(iOS 26.0, *)
+    static var supportedModes: IntentModes {
+        [.background, .foreground(.dynamic)]
+    }
+
+    @Parameter(title: "Action", default: .toggle)
+    var action: YapToggleActionOption
+
+    static var parameterSummary: some ParameterSummary {
+        Summary("\(\.$action) Meeting Notes")
+    }
+
+    init() {}
+
+    init(action: YapToggleActionOption) {
+        self.action = action
+    }
+
+    /// Returns once the meeting is being recorded, or once it has been stopped and saved:
+    /// iOS keeps Yap awake for exactly as long as this has not returned.
+    @MainActor
+    func perform() async throws -> some IntentResult {
+        let center = YapLiveActivityActionCenter.shared
+        let requested = action.sessionAction
+        let outcome = await center.runMeeting(requested)
+        await center.followUp(
+            self,
+            after: outcome,
+            requestedOn: requested.wantsActiveFromCold,
+            kind: YapControlKind.meeting
+        )
+        return .result()
+    }
+}
+
+/// Keeps the recording going in the background while its Live Activity is showing.
+@available(iOS 18.0, *)
+extension YapToggleMeetingIntent: AudioRecordingIntent {}
 
 /// "Cancel" on the dictation Live Activity: nothing is kept.
 struct CancelDictationLiveIntent: LiveActivityIntent {

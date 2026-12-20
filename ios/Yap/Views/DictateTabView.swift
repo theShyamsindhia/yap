@@ -15,6 +15,8 @@ struct DictateTabView: View {
 
     /// How long a touch has to stay down to count as a hold instead of a tap.
     private static let holdThreshold: Duration = .milliseconds(220)
+    /// The dictation the Recent Dictations widget was tapped on.
+    @State private var openedDictationID: UUID?
 
     var body: some View {
         NavigationStack {
@@ -71,6 +73,21 @@ struct DictateTabView: View {
             .task {
                 // So the caption under the microphone says where a dictation would go now.
                 sync.checkComputeIfStale()
+            }
+            .navigationDestination(item: $openedDictationID) { id in
+                if let item = model.history.first(where: { $0.id == id }) {
+                    DictationDetailView(item: item)
+                }
+            }
+        }
+        // `yap://history`, and `?id=` for one dictation in full. Asked for again when this
+        // tab is first drawn: a link that launched Yap got here before the tab did.
+        .onChange(of: model.widgetDestination, initial: true) { _, destination in
+            guard case .history(let id) = destination else { return }
+            model.widgetDestination = nil
+            // One that has been deleted since the widget was drawn, or none: the list.
+            openedDictationID = id.flatMap { id in
+                model.history.contains(where: { $0.id == id }) ? id : nil
             }
         }
     }

@@ -239,6 +239,190 @@ final class YapRemoteMacAndChangelogTests: XCTestCase {
         XCTAssertEqual(hidden.macName, "Mac Studio")
     }
 
+    // MARK: - Remote Status Under Privacy Lock
+
+    /// A meeting whose every word would be a leak.
+    private let secretStatus = """
+    {"macId":"studio-1","macName":"Mac Studio","mode":"meeting","isPaused":true,"startedAt":1766200000,\
+    "markCount":4,"vaultLocked":false,"recentLine":"The merger closes on the ninth.","catchUpWindowMinutes":10,\
+    "catchUpBullets":["Merger closes on the ninth","Layoffs follow in March"],"updatedAt":1766200300.5}
+    """
+
+    private let secretWords = ["merger", "closes", "ninth", "layoffs", "march"]
+
+    /// None of the words of `secretStatus` is anywhere in these bytes.
+    private func assertNoSecretWords(in data: Data, file: StaticString = #filePath, line: UInt = #line) {
+        let text = String(decoding: data, as: UTF8.self).lowercased()
+        for word in secretWords {
+            XCTAssertFalse(text.contains(word), "\"\(word)\" is in: \(text)", file: file, line: line)
+        }
+    }
+
+    /// Nor in this status: not in its fields, not in anything else it holds, and not in
+    /// what it is written as, with Privacy Lock on or off by then.
+    private func assertNoSecretWords(in status: YapRemoteMacStatus?, file: StaticString = #filePath, line: UInt = #line) throws {
+        let status = try XCTUnwrap(status, file: file, line: line)
+        XCTAssertTrue(status.isPrivacyRedacted, file: file, line: line)
+        XCTAssertNil(status.recentLine, file: file, line: line)
+        XCTAssertEqual(status.catchUpBullets, [], file: file, line: line)
+        assertNoSecretWords(in: Data(String(reflecting: status).utf8), file: file, line: line)
+        assertNoSecretWords(in: try JSONEncoder().encode(status), file: file, line: line)
+        assertNoSecretWords(in: try status.encode(privacyLocked: false), file: file, line: line)
+        assertNoSecretWords(in: try status.encode(privacyLocked: true), file: file, line: line)
+    }
+
+    func testAStatusRedactedForPrivacyLockStaysRedacted() throws {
+        let status = try decode(YapRemoteMacStatus.self, secretStatus)
+        XCTAssertFalse(status.isPrivacyRedacted)
+        XCTAssertFalse(status.hidesWords(privacyLocked: false))
+        // A status with its words is written as a Mac writes it: no mark in it.
+        XCTAssertNil(try object(JSONEncoder().encode(status))["privacyRedacted"])
+        XCTAssertEqual(status.presented(privacyLocked: false), status)
+
+        let hidden = status.presented(privacyLocked: true)
+        try assertNoSecretWords(in: hidden)
+        XCTAssertEqual(hidden, status.redacted())
+        XCTAssertNotEqual(hidden, status)
+        // The Mac's vault is the Mac's business: Privacy Lock does not claim it was locked.
+        XCTAssertFalse(hidden.vaultLocked)
+        // It hides its words whatever Privacy Lock is by now.
+        XCTAssertTrue(hidden.hidesWords(privacyLocked: false))
+        try assertNoSecretWords(in: hidden.presented(privacyLocked: false))
+
+        // Kept with an ordinary encoder and read back with an ordinary decoder, as a cache
+        // or a Live Activity's state would: still redacted, still wordless.
+        let kept = try JSONEncoder().encode(hidden)
+        XCTAssertEqual(try object(kept)["privacyRedacted"] as? Bool, true)
+        let reread = try JSONDecoder().decode(YapRemoteMacStatus.self, from: kept)
+        XCTAssertEqual(reread, hidden)
+        try assertNoSecretWords(in: reread)
+        try assertNoSecretWords(in: try roundTrip(try roundTrip(reread)))
+
+        // Words written onto it afterwards do not stay, and do not leave.
+        var edited = hidden
+        edited.recentLine = "The merger closes on the ninth."
+        edited.catchUpBullets = ["Layoffs follow in March"]
+        try assertNoSecretWords(in: edited)
+        XCTAssertEqual(edited, hidden)
+
+        // A stored status that carries the mark and words all the same, from a file that
+        // was put together by hand or by a build that got it wrong: the words are not read.
+        var tampered = try object(Data(secretStatus.utf8))
+        tampered["privacyRedacted"] = true
+        let forged = try JSONDecoder().decode(YapRemoteMacStatus.self, from: JSONSerialization.data(withJSONObject: tampered))
+        try assertNoSecretWords(in: forged)
+        XCTAssertEqual(forged, hidden)
+
+        // Built as redacted, it never has any.
+        let built = YapRemoteMacStatus(
+            macName: "Mac",
+            mode: .meeting,
+            isPrivacyRedacted: true,
+            recentLine: "The merger closes on the ninth.",
+            catchUpBullets: ["Layoffs follow in March"]
+        )
+        try assertNoSecretWords(in: built)
+
+        // What is not a word is all still there.
+        XCTAssertEqual(reread.macId, "studio-1")
+        XCTAssertEqual(reread.macName, "Mac Studio")
+        XCTAssertEqual(reread.mode, .meeting)
+        XCTAssertTrue(reread.isPaused)
+        XCTAssertEqual(reread.startedAt, 1_766_200_000)
+        XCTAssertEqual(reread.markCount, 4)
+        XCTAssertEqual(reread.catchUpWindowMinutes, 10)
+        XCTAssertEqual(reread.updatedAt, 1_766_200_300.5)
+        XCTAssertEqual(reread.title, "Meeting · Paused")
+    }
+
+    func testALockedVaultStillKeepsNoWordsOnceLockedLater() {
+        // The vault is locked on a status that had words: they go with it.
+        var status = YapRemoteMacStatus(macName: "Mac", mode: .ambient, recentLine: "the secret plan", catchUpBullets: ["secret one"])
+        XCTAssertEqual(status.recentLine, "the secret plan")
+        status.vaultLocked = true
+        XCTAssertNil(status.recentLine)
+        XCTAssertEqual(status.catchUpBullets, [])
+        XCTAssertFalse(status.isPrivacyRedacted)
+    }
+
+    func testEncodingUnderPrivacyLockWritesNoWords() throws {
+        let status = try decode(YapRemoteMacStatus.self, secretStatus)
+
+        // The status itself still has its words: it is the writing that leaves them out.
+        let locked = try status.encode(privacyLocked: true)
+        XCTAssertEqual(status.recentLine, "The merger closes on the ninth.")
+        assertNoSecretWords(in: locked)
+        let written = try object(locked)
+        XCTAssertNil(written["recentLine"])
+        XCTAssertEqual(written["catchUpBullets"] as? [String], [])
+        XCTAssertEqual(written["privacyRedacted"] as? Bool, true)
+        XCTAssertEqual(written["mode"] as? String, "meeting")
+        XCTAssertEqual(written["markCount"] as? Int, 4)
+        XCTAssertEqual(written["startedAt"] as? Double, 1_766_200_000)
+        XCTAssertEqual(written["macName"] as? String, "Mac Studio")
+        XCTAssertEqual(written["vaultLocked"] as? Bool, false)
+
+        // Read back with Privacy Lock off again, it is what `presented(privacyLocked: true)` gives.
+        let reread = try YapRemoteMacStatus.decode(from: locked, privacyLocked: false)
+        XCTAssertEqual(reread, status.presented(privacyLocked: true))
+        try assertNoSecretWords(in: reread)
+
+        // Without the lock it is the status, word for word.
+        let open = try status.encode(privacyLocked: false)
+        XCTAssertEqual(try YapRemoteMacStatus.decode(from: open, privacyLocked: false), status)
+        XCTAssertEqual(try object(open)["recentLine"] as? String, "The merger closes on the ninth.")
+        XCTAssertNil(try object(open)["privacyRedacted"])
+
+        // A status inside something else is written the same way by a coder that is told.
+        let encoder = JSONEncoder()
+        encoder.userInfo[YapRemoteMacStatus.privacyLockedUserInfoKey] = true
+        let answer = YapRemoteMacActionResponse(ok: true, message: "Marked", status: status)
+        let nested = try encoder.encode(answer)
+        assertNoSecretWords(in: nested)
+        XCTAssertEqual(try object(nested)["message"] as? String, "Marked")
+        assertNoSecretWords(in: try encoder.encode(["studio": status, "book": status]))
+        assertNoSecretWords(in: try encoder.encode([status, status]))
+    }
+
+    func testDecodingUnderPrivacyLockReadsNoWords() throws {
+        let bytes = Data(secretStatus.utf8)
+
+        let locked = try YapRemoteMacStatus.decode(from: bytes, privacyLocked: true)
+        try assertNoSecretWords(in: locked)
+        XCTAssertFalse(locked.vaultLocked)
+        XCTAssertEqual(locked.mode, .meeting)
+        XCTAssertTrue(locked.isPaused)
+        XCTAssertEqual(locked.markCount, 4)
+        XCTAssertEqual(locked.startedAt, 1_766_200_000)
+        XCTAssertEqual(locked.catchUpWindowMinutes, 10)
+        XCTAssertEqual(locked.macName, "Mac Studio")
+        XCTAssertEqual(locked, try decode(YapRemoteMacStatus.self, secretStatus).presented(privacyLocked: true))
+
+        // Privacy Lock off: exactly what an ordinary decoder reads.
+        let open = try YapRemoteMacStatus.decode(from: bytes, privacyLocked: false)
+        XCTAssertEqual(open, try decode(YapRemoteMacStatus.self, secretStatus))
+        XCTAssertEqual(open.catchUpBullets, ["Merger closes on the ninth", "Layoffs follow in March"])
+        XCTAssertFalse(open.isPrivacyRedacted)
+
+        // What was kept under the lock does not get its words back when it is read without.
+        let kept = try locked.encode(privacyLocked: false)
+        try assertNoSecretWords(in: try YapRemoteMacStatus.decode(from: kept, privacyLocked: false))
+
+        // An answer to an action carries a status too.
+        let answer = Data(#"{"ok":true,"message":"Paused","status":\#(secretStatus)}"#.utf8)
+        let lockedAnswer = try YapRemoteMacActionResponse.decode(from: answer, privacyLocked: true)
+        XCTAssertTrue(lockedAnswer.ok)
+        XCTAssertEqual(lockedAnswer.message, "Paused")
+        try assertNoSecretWords(in: lockedAnswer.status)
+        XCTAssertEqual(lockedAnswer.status?.markCount, 4)
+        let openAnswer = try YapRemoteMacActionResponse.decode(from: answer, privacyLocked: false)
+        XCTAssertEqual(openAnswer.status?.recentLine, "The merger closes on the ninth.")
+
+        // What is not a status is not one under the lock either.
+        XCTAssertThrowsError(try YapRemoteMacStatus.decode(from: Data("[]".utf8), privacyLocked: true))
+        XCTAssertThrowsError(try YapRemoteMacActionResponse.decode(from: bytes, privacyLocked: true))
+    }
+
     // MARK: - Remote Actions
 
     func testActionKindsAreSpelledAsTheMacReadsThem() {
@@ -418,6 +602,88 @@ final class YapRemoteMacAndChangelogTests: XCTestCase {
         XCTAssertEqual(status.macName, "Mac Studio")
         XCTAssertEqual(status.macId, studioID.uuidString)
         XCTAssertEqual(status.mode, .ambient)
+    }
+
+    // MARK: - The API: Privacy Lock
+
+    func testFetchRemoteStatusUnderPrivacyLockBringsBackNoWords() async throws {
+        let body = secretStatus
+        let transport = RecordingTransport { _, _ in YapHTTPResponse(status: 200, body: Data(body.utf8)) }
+        let api = YapRemoteMacAPI(transport: transport)
+
+        let locked = try await api.fetchRemoteStatus(from: studio(), windowMinutes: 10, includeCatchUp: true, privacyLocked: true)
+        try assertNoSecretWords(in: locked)
+        // The session itself is still there to show.
+        XCTAssertEqual(locked.mode, .meeting)
+        XCTAssertTrue(locked.isPaused)
+        XCTAssertEqual(locked.markCount, 4)
+        XCTAssertEqual(locked.startedAt, 1_766_200_000)
+        XCTAssertEqual(locked.macName, "Mac Studio")
+        XCTAssertEqual(locked.title, "Meeting · Paused")
+        // And it stays wordless on its way into a cache and out of it.
+        try assertNoSecretWords(in: try roundTrip(locked))
+        try assertNoSecretWords(in: locked.presented(privacyLocked: false))
+        // Catch-Up nobody may read was not asked for.
+        XCTAssertEqual(transport.paths, ["/v1/remote/status?windowMinutes=10&includeCatchUp=false"])
+
+        // A Mac that leaves out its name is filled in, and the words stay out.
+        let nameless = RecordingTransport { _, _ in
+            YapHTTPResponse(status: 200, body: Data(#"{"mode":"ambient","startedAt":7,"recentLine":"The merger closes on the ninth."}"#.utf8))
+        }
+        let filled = try await YapRemoteMacAPI(transport: nameless).fetchRemoteStatus(from: studio(), privacyLocked: true)
+        try assertNoSecretWords(in: filled)
+        XCTAssertEqual(filled.macName, "Mac Studio")
+        XCTAssertEqual(filled.macId, studioID.uuidString)
+
+        // Privacy Lock off, and by default: the words, and Catch-Up when it is asked for.
+        let open = try await api.fetchRemoteStatus(from: studio(), windowMinutes: 10, includeCatchUp: true, privacyLocked: false)
+        XCTAssertFalse(open.isPrivacyRedacted)
+        XCTAssertEqual(open.recentLine, "The merger closes on the ninth.")
+        XCTAssertEqual(open.catchUpBullets, ["Merger closes on the ninth", "Layoffs follow in March"])
+        let byDefault = try await api.fetchRemoteStatus(from: studio(), windowMinutes: 10, includeCatchUp: true)
+        XCTAssertEqual(byDefault, open)
+        XCTAssertEqual(transport.paths.suffix(2), [
+            "/v1/remote/status?windowMinutes=10&includeCatchUp=true",
+            "/v1/remote/status?windowMinutes=10&includeCatchUp=true"
+        ])
+
+        // What goes wrong goes wrong the same way under the lock.
+        let off = RecordingTransport { _, _ in YapHTTPResponse(status: 403, body: Data(#"{"code":"disabled"}"#.utf8)) }
+        let offAPI = YapRemoteMacAPI(transport: off)
+        await assertThrows(.disabled) { try await offAPI.fetchRemoteStatus(from: self.studio(), privacyLocked: true) }
+        let garbled = RecordingTransport { _, _ in YapHTTPResponse(status: 200, body: Data("not json".utf8)) }
+        let garbledAPI = YapRemoteMacAPI(transport: garbled)
+        await assertThrows(.badResponse) { try await garbledAPI.fetchRemoteStatus(from: self.studio(), privacyLocked: true) }
+    }
+
+    func testSendRemoteActionUnderPrivacyLockBringsBackNoWords() async throws {
+        let body = #"{"ok":true,"message":"Here is your Catch-Up","status":\#(secretStatus)}"#
+        let transport = RecordingTransport { _, _ in YapHTTPResponse(status: 200, body: Data(body.utf8)) }
+        let api = YapRemoteMacAPI(transport: transport)
+
+        let locked = try await api.sendRemoteAction(.catchUp, windowMinutes: 10, to: studio(), privacyLocked: true)
+        XCTAssertTrue(locked.ok)
+        XCTAssertEqual(locked.message, "Here is your Catch-Up")
+        try assertNoSecretWords(in: locked.status)
+        XCTAssertEqual(locked.status?.mode, .meeting)
+        XCTAssertEqual(locked.status?.markCount, 4)
+        assertNoSecretWords(in: try JSONEncoder().encode(locked))
+        // The Mac was still told what to do.
+        XCTAssertEqual(try object(transport.requests[0].body)["action"] as? String, "catchUp")
+        XCTAssertEqual(try object(transport.requests[0].body)["windowMinutes"] as? Int, 10)
+
+        // A refusal that brings a status along is read the same way.
+        let refusal = #"{"ok":false,"message":"A meeting is already running","status":\#(secretStatus)}"#
+        let conflict = RecordingTransport { _, _ in YapHTTPResponse(status: 409, body: Data(refusal.utf8)) }
+        let refused = try await YapRemoteMacAPI(transport: conflict).sendRemoteAction(.startMeeting, to: studio(), privacyLocked: true)
+        XCTAssertFalse(refused.ok)
+        XCTAssertEqual(refused.message, "A meeting is already running")
+        try assertNoSecretWords(in: refused.status)
+
+        // Privacy Lock off, and by default: the words.
+        let open = try await api.sendRemoteAction(.catchUp, windowMinutes: 10, to: studio())
+        XCTAssertEqual(open.status?.isPrivacyRedacted, false)
+        XCTAssertEqual(open.status?.catchUpBullets, ["Merger closes on the ninth", "Layoffs follow in March"])
     }
 
     // MARK: - The API: Local Network First, Then Tailscale
@@ -744,6 +1010,101 @@ final class YapRemoteMacAndChangelogTests: XCTestCase {
         XCTAssertTrue(preference.shouldMirror(macID: studioID, status: status(.meeting, startedAt: sessionB)))
     }
 
+    func testTwoStartsAreOneSessionOnlyWhenLessThanASecondApart() {
+        let mac = studioID.uuidString
+        XCTAssertEqual(YapRemoteLiveMirrorPreference.sameSessionTolerance, 1.0)
+
+        // A start as a Mac reports it today, and a small one where every sum below is exact.
+        for dismissedAt in [1_766_200_000.0, 4_096.0] {
+            // A Mac whose clock ran ahead reports the start later; one that ran behind, earlier.
+            for direction in [1.0, -1.0] {
+                var preference = YapRemoteLiveMirrorPreference()
+                preference.dismiss(macID: mac, sessionStartedAt: dismissedAt)
+
+                // 0.99 s apart: the same session, still dismissed.
+                let inside = dismissedAt + direction * 0.99
+                XCTAssertLessThan(abs(inside - dismissedAt), 1.0)
+                XCTAssertTrue(preference.isDismissed(macID: mac, sessionStartedAt: inside))
+                XCTAssertFalse(preference.shouldMirror(macID: mac, sessionStartedAt: inside))
+                XCTAssertFalse(preference.shouldMirror(macID: studioID, status: status(.meeting, startedAt: inside)))
+
+                // Exactly 1.0 s apart: "less than" a second it is not. A different session.
+                let boundary = dismissedAt + direction * 1.0
+                XCTAssertEqual(abs(boundary - dismissedAt), 1.0)
+                XCTAssertFalse(preference.isDismissed(macID: mac, sessionStartedAt: boundary))
+                XCTAssertTrue(preference.shouldMirror(macID: mac, sessionStartedAt: boundary))
+                XCTAssertTrue(preference.shouldMirror(macID: studioID, status: status(.meeting, startedAt: boundary)))
+
+                // 1.01 s apart: a different session.
+                let outside = dismissedAt + direction * 1.01
+                XCTAssertGreaterThan(abs(outside - dismissedAt), 1.0)
+                XCTAssertFalse(preference.isDismissed(macID: mac, sessionStartedAt: outside))
+                XCTAssertTrue(preference.shouldMirror(macID: mac, sessionStartedAt: outside))
+                XCTAssertTrue(preference.shouldMirror(macID: studioID, status: status(.meeting, startedAt: outside)))
+
+                // Asking changed nothing.
+                XCTAssertEqual(preference.dismissedSessionStartedAtByMac, [mac: dismissedAt])
+            }
+        }
+
+        // The last start there is before a second is up, and the first after it: 2⁻³⁰ s
+        // to either side of the line, sums a `Double` holds exactly.
+        let sliver = 1.0 / Double(1 << 30)
+        var preference = YapRemoteLiveMirrorPreference()
+        preference.dismiss(macID: mac, sessionStartedAt: 4_096)
+        for direction in [1.0, -1.0] {
+            XCTAssertEqual(abs((4_096 + direction * (1 - sliver)) - 4_096), 1 - sliver)
+            XCTAssertTrue(preference.isDismissed(macID: mac, sessionStartedAt: 4_096 + direction * (1 - sliver)))
+            XCTAssertFalse(preference.isDismissed(macID: mac, sessionStartedAt: 4_096 + direction * (1 + sliver)))
+        }
+    }
+
+    func testAStatusExactlyASecondOffEndsTheDismissalAndOneJustInsideKeepsIt() {
+        let mac = studioID.uuidString
+        let dismissedAt: Double = 1_766_200_000
+
+        for direction in [1.0, -1.0] {
+            // 0.99 s: the dismissal stands, and what was written for it is not moved.
+            var kept = YapRemoteLiveMirrorPreference()
+            kept.dismiss(macID: mac, sessionStartedAt: dismissedAt)
+            XCTAssertFalse(kept.note(status(.meeting, startedAt: dismissedAt + direction * 0.99), macID: mac))
+            XCTAssertEqual(kept.dismissedSessionStartedAtByMac, [mac: dismissedAt])
+
+            // 1.0 s and 1.01 s: another session is running, and the dismissal is over.
+            for delta in [1.0, 1.01] {
+                var ended = YapRemoteLiveMirrorPreference()
+                ended.dismiss(macID: mac, sessionStartedAt: dismissedAt)
+                XCTAssertTrue(ended.note(status(.meeting, startedAt: dismissedAt + direction * delta), macID: mac), "\(direction * delta)")
+                XCTAssertEqual(ended.dismissedSessionStartedAtByMac, [:], "\(direction * delta)")
+            }
+        }
+
+        // The same from what the Macs answered to what is shown.
+        var preference = YapRemoteLiveMirrorPreference()
+        preference.dismiss(macID: mac, sessionStartedAt: dismissedAt)
+        func select(_ delta: Double) -> YapRemoteMacPollResult {
+            let session = YapRemoteMacSession(
+                macID: studioID,
+                macName: "Mac Studio",
+                status: status(.meeting, startedAt: dismissedAt + delta)
+            )
+            return YapRemoteMacSessionSelector.select([.answered(session)], preference: preference)
+        }
+        for delta in [0.99, -0.99] {
+            let result = select(delta)
+            XCTAssertEqual(result.sessions.count, 1, "\(delta)")
+            XCTAssertNil(result.mirrored, "\(delta)")
+            XCTAssertFalse(result.preferenceChanged, "\(delta)")
+            XCTAssertEqual(result.preference, preference, "\(delta)")
+        }
+        for delta in [1.0, -1.0, 1.01, -1.01] {
+            let result = select(delta)
+            XCTAssertEqual(result.mirrored?.macID, studioID, "\(delta)")
+            XCTAssertTrue(result.preferenceChanged, "\(delta)")
+            XCTAssertEqual(result.preference.dismissedSessionStartedAtByMac, [:], "\(delta)")
+        }
+    }
+
     func testTheEndOfASessionEndsItsDismissal() {
         let mac = studioID.uuidString
         var preference = YapRemoteLiveMirrorPreference()
@@ -999,6 +1360,80 @@ final class YapRemoteMacAndChangelogTests: XCTestCase {
         // And it does not come back by itself.
         let after = await poller.poll(macs: [studio()], preference: preference, now: start.addingTimeInterval(22))
         XCTAssertTrue(after.sessions.isEmpty)
+    }
+
+    func testThePollerKeepsNoWordsUnderPrivacyLock() async throws {
+        let withWords = try decode(YapRemoteMacStatus.self, secretStatus)
+        let script = Script()
+        script.set(studioID, .success(withWords))
+        let privacyLock = LockedFlag(false)
+        let poller = YapRemoteMacSessionPoller(grace: 20, privacyLocked: { privacyLock.value }) { mac in
+            try script.fetch(mac)
+        }
+        let start = Date(timeIntervalSince1970: 10_000)
+        let preference = YapRemoteLiveMirrorPreference()
+
+        // Privacy Lock off: the latest line is there to show.
+        let open = await poller.poll(macs: [studio()], preference: preference, now: start)
+        XCTAssertEqual(open.mirrored?.status.recentLine, "The merger closes on the ninth.")
+        XCTAssertEqual(open.mirrored?.status.isPrivacyRedacted, false)
+
+        // It comes on, and the Mac misses a round. What is remembered of the session is
+        // shown without the words it was remembered with.
+        privacyLock.value = true
+        script.set(studioID, .failure(.timeout))
+        let remembered = await poller.poll(macs: [studio()], preference: preference, now: start.addingTimeInterval(2))
+        XCTAssertEqual(remembered.mirrored?.isStale, true)
+        XCTAssertEqual(remembered.mirrored?.status.mode, .meeting)
+        XCTAssertEqual(remembered.mirrored?.status.markCount, 4)
+        try assertNoSecretWords(in: remembered.mirrored?.status)
+
+        // And they are gone from what the poller keeps: with the lock off again and the
+        // Mac still quiet, there is nothing to bring back.
+        privacyLock.value = false
+        let stillQuiet = await poller.poll(macs: [studio()], preference: preference, now: start.addingTimeInterval(4))
+        XCTAssertEqual(stillQuiet.mirrored?.isStale, true)
+        try assertNoSecretWords(in: stillQuiet.mirrored?.status)
+
+        // A fetch that knows nothing of Privacy Lock and answers with words: under the
+        // lock, none of them is in the result.
+        privacyLock.value = true
+        script.set(studioID, .success(withWords))
+        let answered = await poller.poll(macs: [studio()], preference: preference, now: start.addingTimeInterval(6))
+        XCTAssertEqual(answered.sessions.count, 1)
+        XCTAssertEqual(answered.mirrored?.isStale, false)
+        for session in answered.sessions + answered.mirrorCandidates {
+            try assertNoSecretWords(in: session.status)
+        }
+
+        // Only asking the Mac again with the lock off brings words back.
+        privacyLock.value = false
+        let reopened = await poller.poll(macs: [studio()], preference: preference, now: start.addingTimeInterval(8))
+        XCTAssertEqual(reopened.mirrored?.status.recentLine, "The merger closes on the ninth.")
+    }
+
+    func testThePollerAsksItsAPIUnderPrivacyLock() async throws {
+        let body = secretStatus
+        let transport = RecordingTransport { _, _ in YapHTTPResponse(status: 200, body: Data(body.utf8)) }
+        let privacyLock = LockedFlag(true)
+        let poller = YapRemoteMacSessionPoller(
+            api: YapRemoteMacAPI(transport: transport),
+            windowMinutes: 10,
+            includeCatchUp: true,
+            privacyLocked: { privacyLock.value }
+        )
+        let preference = YapRemoteLiveMirrorPreference()
+
+        let locked = await poller.poll(macs: [studio()], preference: preference)
+        XCTAssertEqual(locked.mirrored?.status.mode, .meeting)
+        try assertNoSecretWords(in: locked.mirrored?.status)
+        XCTAssertEqual(transport.paths, ["/v1/remote/status?windowMinutes=10&includeCatchUp=false"])
+
+        // The lock is read every round, not once when the poller was made.
+        privacyLock.value = false
+        let open = await poller.poll(macs: [studio()], preference: preference)
+        XCTAssertEqual(open.mirrored?.status.catchUpBullets, ["Merger closes on the ninth", "Layoffs follow in March"])
+        XCTAssertEqual(transport.paths.last, "/v1/remote/status?windowMinutes=10&includeCatchUp=true")
     }
 
     func testARefusedTokenEndsTheSessionAtOnce() async {
@@ -1338,6 +1773,280 @@ final class YapRemoteMacAndChangelogTests: XCTestCase {
         // A limit of nothing still makes progress, a sample at a time.
         let tiny = YapAudioStreamChunker.Configuration(maxChunkBytes: 0)
         XCTAssertGreaterThanOrEqual(tiny.samplesPerChunk, 1)
+    }
+
+    /// Feeds `samples` in uneven buffers, as a microphone would, and returns every piece.
+    private func pieces(
+        of samples: [Float],
+        from chunker: inout YapAudioStreamChunker,
+        buffer: Int = 257
+    ) -> [YapComputeStreamChunkRequest] {
+        var chunks: [YapComputeStreamChunkRequest] = []
+        var offset = 0
+        var round = 0
+        while offset < samples.count {
+            let size = min(buffer + round % 7, samples.count - offset)
+            // Silence now and then: `false` is a byte longer than `true` on the wire.
+            chunks += chunker.append(Array(samples[offset..<(offset + size)]), isSpeech: round % 3 != 0)
+            offset += size
+            round += 1
+        }
+        if let rest = chunker.finish() { chunks.append(rest) }
+        return chunks
+    }
+
+    /// The whole request of every piece is inside `limit`, weighs exactly what the chunker
+    /// counted, and reads back as the piece it was made from.
+    private func assertEveryRequestFits(
+        _ chunks: [YapComputeStreamChunkRequest],
+        of chunker: YapAudioStreamChunker,
+        limit: Int,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) throws {
+        XCTAssertEqual(chunker.configuration.maxChunkBytes, limit, file: file, line: line)
+        for chunk in chunks {
+            let body = try YapRemoteMacAPI.streamChunkRequest(token: "t", body: chunk).body
+            XCTAssertLessThanOrEqual(body.count, limit, "piece \(chunk.seq)", file: file, line: line)
+            // The envelope was measured with the longest sequence number (19 digits) and
+            // `false`; this piece's own are shorter by that much, and the rest is its audio.
+            let spared = (19 - String(chunk.seq).utf8.count) + (chunk.isSpeech ? 1 : 0)
+            XCTAssertEqual(
+                body.count,
+                chunker.requestEnvelopeBytes - spared + chunk.audioBase64.utf8.count,
+                "piece \(chunk.seq)",
+                file: file,
+                line: line
+            )
+            XCTAssertEqual(try JSONDecoder().decode(YapComputeStreamChunkRequest.self, from: body), chunk, file: file, line: line)
+        }
+    }
+
+    func testAPieceWithALongSessionIdStaysInsideASmallLimit() throws {
+        // An id twenty times the length of one of Yap's own, under the smallest limit there is.
+        let sessionId = String(repeating: "s", count: 720)
+        let configuration = YapAudioStreamChunker.Configuration(chunkSeconds: 1, maxChunkBytes: 1_024)
+        XCTAssertEqual(configuration.maxChunkBytes, 1_024)
+        var chunker = YapAudioStreamChunker(sessionId: sessionId, mode: .dictation, configuration: configuration)
+
+        // The fields alone are most of the limit, and far more than the room usually left for them.
+        XCTAssertEqual(
+            chunker.requestEnvelopeBytes,
+            #"{"sessionId":"","seq":9223372036854775807,"mode":"dictation","format":"pcm16k","sampleRate":16000,"audioBase64":"","isSpeech":false}"#.utf8.count + 720
+        )
+        XCTAssertEqual(chunker.requestEnvelopeBytes, 852)
+        XCTAssertGreaterThan(chunker.requestEnvelopeBytes, YapAudioStreamChunker.Configuration.envelopeBytes)
+        XCTAssertTrue(chunker.fitsMaxChunkBytes)
+        // 172 bytes are left: 43 groups of four Base64 characters, 129 bytes of audio, 64 samples.
+        XCTAssertEqual(chunker.samplesPerChunk, 64)
+        // Counting only the usual 512 would have let 192 through, and every request over the limit.
+        XCTAssertEqual(configuration.samplesPerChunk, 192)
+        XCTAssertEqual(configuration.samplesPerChunk(envelopeBytes: chunker.requestEnvelopeBytes), 64)
+
+        // Enough pieces for the sequence number to grow from one digit to four.
+        let samples = audio(64 * 1_100 + 31)
+        let chunks = pieces(of: samples, from: &chunker)
+        XCTAssertEqual(chunks.count, 1_101)
+        XCTAssertEqual(chunks.map(\.seq), Array(0..<1_101))
+        XCTAssertTrue(chunks.contains { $0.isSpeech } && chunks.contains { !$0.isSpeech })
+        try assertEveryRequestFits(chunks, of: chunker, limit: 1_024)
+        // A full piece is as large as the limit allows. Under the longest sequence number
+        // its 64 samples (172 characters) fill the limit to the byte, and a 65th (176)
+        // would be over it.
+        XCTAssertEqual(chunker.requestEnvelopeBytes + 172, 1_024)
+        let fullest = try XCTUnwrap(chunks.map { try YapRemoteMacAPI.streamChunkRequest(token: "t", body: $0).body.count }.max())
+        // Here the numbers have four digits of the nineteen, so the heaviest is fifteen under.
+        XCTAssertEqual(fullest, 1_024 - 15)
+        // Nothing was lost to make them fit.
+        XCTAssertEqual(chunks.compactMap(\.audio).reduce(Data(), +), YapComputeAudio.pcm16(samples))
+        XCTAssertEqual(chunks.dropLast().map { $0.audio?.count }, Array(repeating: 128, count: 1_100))
+        XCTAssertEqual(chunks.last?.audio?.count, 62)
+    }
+
+    func testAnIdThatNeedsEscapingIsWeighedAsItIsSent() throws {
+        // Quotes, backslashes, a line break, a slash, and letters of more than one byte:
+        // what JSON makes of them is longer than the id, and that is what counts.
+        let sessionId = String(repeating: "\"séance\" \\ a/b\n🎙️ ", count: 40)
+        let configuration = YapAudioStreamChunker.Configuration(chunkSeconds: 0.25, maxChunkBytes: 2_048)
+        for mode in YapComputeStreamMode.allCases {
+            var chunker = YapAudioStreamChunker(sessionId: sessionId, mode: mode, configuration: configuration)
+            XCTAssertGreaterThan(chunker.requestEnvelopeBytes, sessionId.utf8.count + 100)
+            XCTAssertLessThan(chunker.requestEnvelopeBytes, 2_048)
+            XCTAssertTrue(chunker.fitsMaxChunkBytes)
+            XCTAssertLessThan(chunker.samplesPerChunk, 4_000)
+
+            let samples = audio(chunker.samplesPerChunk * 120 + 5)
+            let chunks = pieces(of: samples, from: &chunker, buffer: 61)
+            XCTAssertEqual(chunks.count, 121)
+            try assertEveryRequestFits(chunks, of: chunker, limit: 2_048)
+            XCTAssertTrue(chunks.allSatisfy { $0.sessionId == sessionId && $0.mode == mode })
+            XCTAssertEqual(chunks.compactMap(\.audio).reduce(Data(), +), YapComputeAudio.pcm16(samples))
+        }
+    }
+
+    func testALimitTooSmallToBeUsefulIsRaisedToTheMinimum() throws {
+        typealias Configuration = YapAudioStreamChunker.Configuration
+        XCTAssertEqual(Configuration.minimumMaxChunkBytes, 1_024)
+        XCTAssertEqual(Configuration.minimumMaxChunkBytes, 2 * Configuration.envelopeBytes)
+
+        for asked in [Int.min, -1, 0, 1, 100, 512, 1_023] {
+            XCTAssertEqual(Configuration(maxChunkBytes: asked).maxChunkBytes, 1_024, "\(asked)")
+        }
+        XCTAssertEqual(Configuration(maxChunkBytes: 1_024).maxChunkBytes, 1_024)
+        XCTAssertEqual(Configuration(maxChunkBytes: 1_025).maxChunkBytes, 1_025)
+        // Set afterwards, it is raised all the same.
+        var configuration = Configuration()
+        configuration.maxChunkBytes = 7
+        XCTAssertEqual(configuration.maxChunkBytes, 1_024)
+        configuration.maxChunkBytes = 4_096
+        XCTAssertEqual(configuration.maxChunkBytes, 4_096)
+
+        // At the minimum, a stream under one of Yap's own ids has 512 bytes for its fields,
+        // which weigh far less, and 512 for sound: 192 samples a piece.
+        let tiny = Configuration(chunkSeconds: 1, maxChunkBytes: 0)
+        var chunker = YapAudioStreamChunker(sessionId: UUID().uuidString, mode: .meeting, configuration: tiny)
+        XCTAssertLessThan(chunker.requestEnvelopeBytes, Configuration.envelopeBytes)
+        XCTAssertTrue(chunker.fitsMaxChunkBytes)
+        XCTAssertEqual(chunker.samplesPerChunk, 192)
+        XCTAssertEqual(chunker.samplesPerChunk, tiny.samplesPerChunk)
+        let samples = audio(192 * 12 + 7)
+        let chunks = pieces(of: samples, from: &chunker)
+        XCTAssertEqual(chunks.count, 13)
+        try assertEveryRequestFits(chunks, of: chunker, limit: 1_024)
+        XCTAssertEqual(chunks.compactMap(\.audio).reduce(Data(), +), YapComputeAudio.pcm16(samples))
+
+        // The standard streams are sized as they always were: their own fields are well
+        // inside the room left for them.
+        for mode in YapComputeStreamMode.allCases {
+            let standard = YapAudioStreamChunker(sessionId: UUID().uuidString, mode: mode)
+            XCTAssertLessThan(standard.requestEnvelopeBytes, Configuration.envelopeBytes)
+            XCTAssertEqual(standard.samplesPerChunk, standard.configuration.samplesPerChunk)
+            XCTAssertTrue(standard.fitsMaxChunkBytes)
+        }
+    }
+
+    func testAnIdLongerThanTheLimitStillMovesAndSaysItDoesNotFit() throws {
+        // Where the limit can be kept, it is: these fields leave room for exactly one sample.
+        let configuration = YapAudioStreamChunker.Configuration(chunkSeconds: 1, maxChunkBytes: 1_024)
+        let bare = YapAudioStreamChunker.requestEnvelopeBytes(sessionId: "", mode: .dictation, sampleRate: 16_000)
+        XCTAssertEqual(bare, 132)
+        var snug = YapAudioStreamChunker(
+            sessionId: String(repeating: "s", count: 1_024 - bare - 4),
+            configuration: configuration
+        )
+        XCTAssertEqual(snug.requestEnvelopeBytes, 1_020)
+        XCTAssertTrue(snug.fitsMaxChunkBytes)
+        XCTAssertEqual(snug.samplesPerChunk, 1)
+        let few = audio(12)
+        let snugChunks = pieces(of: few, from: &snug, buffer: 5)
+        XCTAssertEqual(snugChunks.count, 12)
+        try assertEveryRequestFits(snugChunks, of: snug, limit: 1_024)
+
+        // One byte more and there is no room for any: nothing can make such a piece fit.
+        var over = YapAudioStreamChunker(
+            sessionId: String(repeating: "s", count: 1_024 - bare - 3),
+            configuration: configuration
+        )
+        XCTAssertFalse(over.fitsMaxChunkBytes)
+        XCTAssertEqual(over.samplesPerChunk, 1)
+        // The audio is not held back for it: a sample a piece, all of it, in order.
+        let overChunks = pieces(of: few, from: &over, buffer: 5)
+        XCTAssertEqual(overChunks.map(\.seq), Array(0..<12))
+        XCTAssertEqual(overChunks.compactMap(\.audio).reduce(Data(), +), YapComputeAudio.pcm16(few))
+        XCTAssertEqual(over.fallbackSamples, few)
+
+        var absurd = YapAudioStreamChunker(sessionId: String(repeating: "s", count: 5_000), configuration: configuration)
+        XCTAssertFalse(absurd.fitsMaxChunkBytes)
+        XCTAssertEqual(pieces(of: few, from: &absurd, buffer: 5).count, 12)
+    }
+
+    // MARK: - 16-Bit PCM, Byte by Byte
+
+    /// What each sample has to be on the wire, worked out by hand: a signed 16-bit number
+    /// of 32 767 to the unit, low byte first.
+    private let pcmCases: [(sample: Float, bytes: [UInt8], value: Int16)] = [
+        (-1.0, [0x01, 0x80], -32_767),
+        (0.0, [0x00, 0x00], 0),
+        (1.0, [0xFF, 0x7F], 32_767),
+        // Louder than full scale is full scale.
+        (-2.5, [0x01, 0x80], -32_767),
+        (2.5, [0xFF, 0x7F], 32_767),
+        // What is not a number, and what has no end, is silence and not a bang.
+        (.nan, [0x00, 0x00], 0),
+        (.infinity, [0x00, 0x00], 0),
+        (-.infinity, [0x00, 0x00], 0),
+        // Halfway rounds away from nought: 16 383.5 becomes 16 384.
+        (0.5, [0x00, 0x40], 16_384),
+        (-0.5, [0x00, 0xC0], -16_384),
+        // The two bytes are told apart: 0x0102 is 258, low byte 0x02 first.
+        (258.0 / 32_767.0, [0x02, 0x01], 258),
+        (-258.0 / 32_767.0, [0xFE, 0xFE], -258),
+        (1.0 / 32_767.0, [0x01, 0x00], 1),
+        (-1.0 / 32_767.0, [0xFF, 0xFF], -1),
+        (-0.0, [0x00, 0x00], 0),
+        (.leastNonzeroMagnitude, [0x00, 0x00], 0),
+        (.greatestFiniteMagnitude, [0xFF, 0x7F], 32_767),
+        (-.greatestFiniteMagnitude, [0x01, 0x80], -32_767)
+    ]
+
+    /// Reads 16-bit little-endian PCM the way a Mac does, with nothing of `YapComputeAudio` in it.
+    private func int16s(littleEndian bytes: [UInt8]) -> [Int16] {
+        stride(from: 0, to: bytes.count - 1, by: 2).map { index in
+            Int16(bitPattern: UInt16(bytes[index]) | (UInt16(bytes[index + 1]) << 8))
+        }
+    }
+
+    func testPCM16IsSignedSixteenBitLowByteFirst() {
+        for (sample, bytes, value) in pcmCases {
+            XCTAssertEqual([UInt8](YapComputeAudio.pcm16([sample])), bytes, "\(sample)")
+            XCTAssertEqual(int16s(littleEndian: [UInt8](YapComputeAudio.pcm16([sample]))), [value], "\(sample)")
+        }
+        // Together, in order, two bytes a sample and nothing around them.
+        let all = [UInt8](YapComputeAudio.pcm16(pcmCases.map(\.sample)))
+        XCTAssertEqual(all, pcmCases.flatMap(\.bytes))
+        XCTAssertEqual(all.count, pcmCases.count * 2)
+        XCTAssertEqual(int16s(littleEndian: all), pcmCases.map(\.value))
+        XCTAssertEqual([UInt8](YapComputeAudio.pcm16([])), [])
+        // The lowest number sixteen bits hold is never sent: the scale is the same both ways.
+        XCTAssertFalse(int16s(littleEndian: all).contains(.min))
+    }
+
+    func testAPieceCarriesThoseBytesInBase64() throws {
+        // Three samples a piece, so a piece is six bytes and eight characters, cut mid-stream.
+        var chunker = YapAudioStreamChunker(sessionId: "s-pcm", configuration: .init(chunkSeconds: 3.0 / 16_000))
+        XCTAssertEqual(chunker.samplesPerChunk, 3)
+
+        var chunks = chunker.append([-1.0, 0.0, 1.0, -2.5])
+        chunks += chunker.append([2.5, .nan, .infinity])
+        chunks += chunker.append([-.infinity])
+        if let rest = chunker.finish() { chunks.append(rest) }
+        XCTAssertEqual(chunks.map(\.seq), [0, 1, 2])
+
+        // 01 80 00 00 FF 7F · 01 80 FF 7F 00 00 · 00 00 00 00, encoded by hand.
+        XCTAssertEqual(chunks.map(\.audioBase64), ["AYAAAP9/", "AYD/fwAA", "AAAAAA=="])
+        XCTAssertEqual(chunks.map { $0.audio.map { [UInt8]($0) } }, [
+            [0x01, 0x80, 0x00, 0x00, 0xFF, 0x7F],
+            [0x01, 0x80, 0xFF, 0x7F, 0x00, 0x00],
+            [0x00, 0x00, 0x00, 0x00]
+        ])
+        let heard = try chunks.flatMap { int16s(littleEndian: [UInt8](try XCTUnwrap($0.audio))) }
+        XCTAssertEqual(heard, [-32_767, 0, 32_767, -32_767, 32_767, 0, 0, 0])
+
+        // And they reach the Mac as they are: the slash of Base64 is not escaped on the way.
+        let body = try YapRemoteMacAPI.streamChunkRequest(token: "t", body: chunks[0]).body
+        XCTAssertTrue(String(decoding: body, as: UTF8.self).contains(#""audioBase64":"AYAAAP9/""#))
+        let received = try XCTUnwrap(try JSONDecoder().decode(YapComputeStreamChunkRequest.self, from: body).audio)
+        XCTAssertEqual([UInt8](received), [0x01, 0x80, 0x00, 0x00, 0xFF, 0x7F])
+
+        // Every case, through the chunker, a sample at a time and all at once.
+        for (sample, bytes, _) in pcmCases {
+            var single = YapAudioStreamChunker(sessionId: "s-pcm")
+            XCTAssertEqual(single.append([sample]), [])
+            XCTAssertEqual(single.finish()?.audio.map { [UInt8]($0) }, bytes, "\(sample)")
+        }
+        var whole = YapAudioStreamChunker(sessionId: "s-pcm")
+        _ = whole.append(pcmCases.map(\.sample))
+        XCTAssertEqual(whole.finish()?.audio.map { [UInt8]($0) }, pcmCases.flatMap(\.bytes))
     }
 
     func testSequenceNumbersOnlyGoUp() {

@@ -97,11 +97,17 @@ public struct YapRemoteMacAPI: Sendable {
     private static func post<Body: Encodable>(_ path: String, token: String, body: Body) throws -> YapHTTPRequest {
         var headers = authorization(token)
         headers["Content-Type"] = "application/json"
+        return YapHTTPRequest(method: "POST", path: path, headers: headers, body: try encodedBody(body))
+    }
+
+    /// A body exactly as it goes to a Mac. `YapAudioStreamChunker` weighs a piece with this
+    /// same encoder, so what it counted is what is sent.
+    static func encodedBody<Body: Encodable>(_ body: Body) throws -> Data {
         // Base64 is full of slashes. Left as they are, a piece of audio weighs what the
         // chunker counted on, and not a slash more.
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.withoutEscapingSlashes]
-        return YapHTTPRequest(method: "POST", path: path, headers: headers, body: try encoder.encode(body))
+        return try encoder.encode(body)
     }
 
     // MARK: A Mac's Session
@@ -112,15 +118,21 @@ public struct YapRemoteMacAPI: Sendable {
     ///   - windowMinutes: how far back Quick Catch-Up looks, when it is asked for.
     ///   - includeCatchUp: have the Mac write Catch-Up into the answer. It can take the
     ///     Mac's language model a while, so the request is given longer.
+    ///   - privacyLocked: this iPhone's Privacy Lock, as the store has it at the moment of
+    ///     asking. With it on, Catch-Up is not asked for, nothing that was said is decoded
+    ///     from the answer, and the status comes back `isPrivacyRedacted`.
     public func fetchRemoteStatus(
         from mac: YapPairedMac,
         windowMinutes: Int = 5,
-        includeCatchUp: Bool = false
+        includeCatchUp: Bool = false,
+        privacyLocked: Bool = false
     ) async throws -> YapRemoteMacStatus {
+        // Catch-Up nobody may read is not worth the Mac's while, nor a place on the wire.
+        let includeCatchUp = includeCatchUp && !privacyLocked
         let request = Self.statusRequest(token: mac.token, windowMinutes: windowMinutes, includeCatchUp: includeCatchUp)
         let timeout = includeCatchUp ? YapRemoteMacTiming.catchUpTimeout : YapRemoteMacTiming.statusTimeout
         let response = try await exchange(request, with: mac, timeout: timeout)
-        let status = try Self.answer(YapRemoteMacStatus.self, in: response)
+        let status = try Self.answer(YapRemoteMacStatus.self, in: response, privacyLocked: privacyLocked)
         return Self.filledIn(status, from: mac)
     }
 
@@ -129,10 +141,16 @@ public struct YapRemoteMacAPI: Sendable {
     ///
     /// An answer with `ok: false` is returned, not thrown: the Mac heard the request and
     /// says in `message` why it did not act on it.
+    ///
+    /// - Parameter privacyLocked: this iPhone's Privacy Lock, as the store has it at the
+    ///   moment of asking. The action is sent all the same; with the lock on, nothing that
+    ///   was said is decoded from the status in the answer, which comes back
+    ///   `isPrivacyRedacted`.
     public func sendRemoteAction(
         _ action: YapRemoteMacActionKind,
         windowMinutes: Int? = nil,
-        to mac: YapPairedMac
+        to mac: YapPairedMac,
+        privacyLocked: Bool = false
     ) async throws -> YapRemoteMacActionResponse {
         let body = YapRemoteMacActionRequest(
             action: action,
@@ -146,13 +164,14 @@ public struct YapRemoteMacAPI: Sendable {
         if let failure = YapMacComputeAPI.failure(for: response) {
             // A refusal with a reason in it ("No meeting is running") is still an answer.
             if case .server = failure,
-               let refusal = try? JSONDecoder().decode(YapRemoteMacActionResponse.self, from: response.body),
+               let refusal = try? YapRemoteMacActionResponse.decode(from: response.body, privacyLocked: privacyLocked),
                !refusal.ok {
                 return Self.filledIn(refusal, from: mac)
             }
             throw failure
         }
-        return Self.filledIn(try Self.answer(YapRemoteMacActionResponse.self, in: response), from: mac)
+        let answer = try Self.answer(YapRemoteMacActionResponse.self, in: response, privacyLocked: privacyLocked)
+        return Self.filledIn(answer, from: mac)
     }
 
     // MARK: Streaming Compute
@@ -280,8 +299,17 @@ public struct YapRemoteMacAPI: Sendable {
         throw YapComputeFailure.unreachable
     }
 
-    private static func answer<Answer: Decodable>(_ type: Answer.Type, in response: YapHTTPResponse) throws -> Answer {
-        try YapMacComputeAPI.decode(type, from: response).get()
+    /// What a Mac answered, or the failure its status stands for. With `privacyLocked` a
+    /// status in the answer is read without its words.
+    private static func answer<Answer: Decodable>(
+        _ type: Answer.Type,
+        in response: YapHTTPResponse,
+        privacyLocked: Bool = false
+    ) throws -> Answer {
+        if let failure = YapMacComputeAPI.failure(for: response) { throw failure }
+        let decoder = YapRemoteMacStatus.decoder(privacyLocked: privacyLocked)
+        guard let answer = try? decoder.decode(type, from: response.body) else { throw YapComputeFailure.badResponse }
+        return answer
     }
 
     /// A Mac that leaves out its name or id is the Mac that was asked.
@@ -395,15 +423,26 @@ public struct YapRemoteMacPollResult: Equatable, Sendable {
 /// shows. It keeps what each Mac said last, so that one answer lost on the way does not
 /// take a meeting off the screen. It stores nothing and starts no timer: whoever owns it
 /// calls `poll` as often as `YapRemoteMacTiming.pollInterval(hasActiveSession:)` says.
+///
+/// With this iPhone's Privacy Lock on, nothing a Mac heard is in what `poll` returns or in
+/// what the poller keeps, a session it remembers from before the lock came on included.
 public actor YapRemoteMacSessionPoller {
     public typealias Fetch = @Sendable (YapPairedMac) async throws -> YapRemoteMacStatus
+    /// Whether Privacy Lock is on right now: what the store says, read each time it is asked.
+    public typealias PrivacyLock = @Sendable () -> Bool
 
     private let fetch: Fetch
+    private let privacyLocked: PrivacyLock
     private let grace: TimeInterval
     private var lastSeen: [UUID: (session: YapRemoteMacSession, at: Date)] = [:]
 
-    public init(grace: TimeInterval = YapRemoteMacTiming.sessionGrace, fetch: @escaping Fetch) {
+    public init(
+        grace: TimeInterval = YapRemoteMacTiming.sessionGrace,
+        privacyLocked: @escaping PrivacyLock = { false },
+        fetch: @escaping Fetch
+    ) {
         self.fetch = fetch
+        self.privacyLocked = privacyLocked
         self.grace = grace
     }
 
@@ -411,10 +450,17 @@ public actor YapRemoteMacSessionPoller {
         api: YapRemoteMacAPI,
         windowMinutes: Int = 5,
         includeCatchUp: Bool = false,
-        grace: TimeInterval = YapRemoteMacTiming.sessionGrace
+        grace: TimeInterval = YapRemoteMacTiming.sessionGrace,
+        privacyLocked: @escaping PrivacyLock = { false }
     ) {
-        self.init(grace: grace) { mac in
-            try await api.fetchRemoteStatus(from: mac, windowMinutes: windowMinutes, includeCatchUp: includeCatchUp)
+        self.init(grace: grace, privacyLocked: privacyLocked) { mac in
+            // Asked as each request is made, so the words are never read under the lock.
+            try await api.fetchRemoteStatus(
+                from: mac,
+                windowMinutes: windowMinutes,
+                includeCatchUp: includeCatchUp,
+                privacyLocked: privacyLocked()
+            )
         }
     }
 
@@ -458,10 +504,22 @@ public actor YapRemoteMacSessionPoller {
         let paired = Set(macs.map(\.id))
         lastSeen = lastSeen.filter { paired.contains($0.key) }
 
+        // Read once the Macs have answered: a lock that came on while they were asked
+        // counts, for what they just said and for what was kept from before.
+        let locked = privacyLocked()
+        if locked {
+            lastSeen = lastSeen.mapValues { seen in
+                var session = seen.session
+                session.status = session.status.redacted()
+                return (session, seen.at)
+            }
+        }
+
         var observations: [YapRemoteMacSessionSelector.Observation] = []
         for mac in targets {
             switch answers[mac.id] {
-            case .success(let status):
+            case .success(let answered):
+                let status = answered.presented(privacyLocked: locked)
                 let session = YapRemoteMacSession(
                     macID: mac.id,
                     macName: status.macName.isEmpty ? mac.macName : status.macName,
@@ -561,8 +619,9 @@ public enum YapRemoteMacSessionSelector {
 ///
 /// The audio goes in as it comes off the microphone: 16 kHz mono floats, any number at a
 /// time. What comes out is numbered, 16-bit PCM in Base64, about a second each for a
-/// dictation and never more than 128 KB as a request. Whatever is fed in also stays in
-/// `fallbackSamples`,
+/// dictation and never more than `Configuration.maxChunkBytes` (128 KB) as a request: the
+/// whole JSON body, session id and all, as `YapRemoteMacAPI.streamChunkRequest` writes it.
+/// Whatever is fed in also stays in `fallbackSamples`,
 /// so if the Mac lets go in the middle of a sentence, this iPhone's own recognizer reads
 /// the whole dictation from its first word and nothing has to be said again.
 public struct YapAudioStreamChunker: Sendable {
@@ -570,16 +629,26 @@ public struct YapAudioStreamChunker: Sendable {
         public var sampleRate: Int
         /// How much audio one piece holds.
         public var chunkSeconds: Double
-        /// The most one piece may weigh on the wire, in bytes: its Base64 audio and the
-        /// few fields around it.
-        public var maxChunkBytes: Int
+        /// The most one piece may weigh on the wire, in bytes: the whole body of its
+        /// request, the Base64 audio and every field around it. Never less than
+        /// `minimumMaxChunkBytes`: a smaller limit is raised to that.
+        public var maxChunkBytes: Int {
+            didSet { maxChunkBytes = max(Self.minimumMaxChunkBytes, maxChunkBytes) }
+        }
         /// How much audio is kept for this iPhone to fall back on. Past it the oldest goes.
         public var maxFallbackSeconds: Double
 
         public static let defaultMaxChunkBytes = 128 * 1024
-        /// Room left in a piece for everything that is not audio: the session id, the
-        /// sequence number and the JSON that holds them.
+        /// The least room set aside in a piece for everything that is not audio: the
+        /// session id, the sequence number and the JSON that holds them. A stream whose
+        /// fields weigh more than this sets aside what they weigh:
+        /// `YapAudioStreamChunker.requestEnvelopeBytes`.
         public static let envelopeBytes = 512
+        /// The smallest `maxChunkBytes` there is: `envelopeBytes` for the fields and as
+        /// much again for sound. Under a kilobyte a piece would be nearly all envelope.
+        public static let minimumMaxChunkBytes = 2 * envelopeBytes
+        /// One sample is two bytes, and two bytes are four characters of Base64.
+        static let base64BytesPerSample = 4
 
         public init(
             sampleRate: Int = YapComputeAudio.sampleRate,
@@ -589,7 +658,7 @@ public struct YapAudioStreamChunker: Sendable {
         ) {
             self.sampleRate = max(1, sampleRate)
             self.chunkSeconds = chunkSeconds
-            self.maxChunkBytes = maxChunkBytes
+            self.maxChunkBytes = max(Self.minimumMaxChunkBytes, maxChunkBytes)
             self.maxFallbackSeconds = maxFallbackSeconds
         }
 
@@ -604,16 +673,36 @@ public struct YapAudioStreamChunker: Sendable {
             }
         }
 
-        /// The most samples a piece can hold inside `maxChunkBytes`: three bytes of audio
-        /// become four of Base64, and a sample is two bytes.
-        public var maxSamplesPerChunk: Int {
-            let audioBytes = max(4, maxChunkBytes - Self.envelopeBytes)
+        /// The most samples a piece can hold inside `maxChunkBytes` when everything in its
+        /// request that is not audio weighs `envelopeBytes`: three bytes of audio become
+        /// four of Base64, and a sample is two bytes. At least `Configuration.envelopeBytes`
+        /// is set aside whatever is passed, and at least one sample is let through, so that
+        /// a stream whose fields alone are over the limit still moves (`fits` says so).
+        public func maxSamplesPerChunk(envelopeBytes: Int) -> Int {
+            let audioBytes = max(0, maxChunkBytes - max(Self.envelopeBytes, envelopeBytes))
             return max(1, (audioBytes / 4) * 3 / 2)
         }
 
-        public var samplesPerChunk: Int {
+        /// The same for a stream whose fields weigh no more than `Configuration.envelopeBytes`,
+        /// as they do under any id Yap makes. No stream holds more in a piece than this.
+        public var maxSamplesPerChunk: Int {
+            maxSamplesPerChunk(envelopeBytes: Self.envelopeBytes)
+        }
+
+        public func samplesPerChunk(envelopeBytes: Int) -> Int {
             let wanted = Int((chunkSeconds * Double(sampleRate)).rounded())
-            return max(1, min(wanted, maxSamplesPerChunk))
+            return max(1, min(wanted, maxSamplesPerChunk(envelopeBytes: envelopeBytes)))
+        }
+
+        public var samplesPerChunk: Int {
+            samplesPerChunk(envelopeBytes: Self.envelopeBytes)
+        }
+
+        /// A request whose fields weigh `envelopeBytes` has room for a sample of audio
+        /// inside `maxChunkBytes`. `false` only for a session id about as long as the
+        /// limit itself; then no piece can be made small enough.
+        public func fits(envelopeBytes: Int) -> Bool {
+            maxChunkBytes - max(Self.envelopeBytes, envelopeBytes) >= Self.base64BytesPerSample
         }
 
         public var maxFallbackSamples: Int {
@@ -624,6 +713,13 @@ public struct YapAudioStreamChunker: Sendable {
     public let sessionId: String
     public let mode: YapComputeStreamMode
     public let configuration: Configuration
+    /// What a piece's request weighs before any audio is in it, in bytes: the JSON of this
+    /// stream's own session id, mode and sample rate, measured with the encoder that sends
+    /// it, with the longest sequence number there is. No piece's fields weigh more.
+    public let requestEnvelopeBytes: Int
+    /// How many samples a full piece of this stream holds: `chunkSeconds` of them, or as
+    /// many as leave the whole request inside `maxChunkBytes`.
+    public let samplesPerChunk: Int
 
     /// The number the next piece gets. Also how many pieces have been cut.
     public private(set) var nextSeq = 0
@@ -642,9 +738,44 @@ public struct YapAudioStreamChunker: Sendable {
         mode: YapComputeStreamMode = .dictation,
         configuration: Configuration? = nil
     ) {
+        let configuration = configuration ?? .standard(for: mode)
+        let envelope = Self.requestEnvelopeBytes(sessionId: sessionId, mode: mode, sampleRate: configuration.sampleRate)
         self.sessionId = sessionId
         self.mode = mode
-        self.configuration = configuration ?? .standard(for: mode)
+        self.configuration = configuration
+        self.requestEnvelopeBytes = envelope
+        self.samplesPerChunk = configuration.samplesPerChunk(envelopeBytes: envelope)
+    }
+
+    // MARK: What a Piece Weighs
+
+    /// The bytes of `POST /v1/compute/stream/chunk` that are not audio, for a stream with
+    /// this id: the request is encoded as it will be sent, with no audio in it. It is
+    /// measured at its heaviest, with the longest sequence number and `isSpeech: false`,
+    /// so a piece's real request is this and its Base64, or a few bytes under.
+    public static func requestEnvelopeBytes(sessionId: String, mode: YapComputeStreamMode, sampleRate: Int) -> Int {
+        let empty = YapComputeStreamChunkRequest(
+            sessionId: sessionId,
+            seq: .max,
+            mode: mode,
+            format: YapOffloadWireFormat.pcm16k.rawValue,
+            sampleRate: sampleRate,
+            audioBase64: "",
+            isSpeech: false
+        )
+        if let body = try? YapRemoteMacAPI.encodedBody(empty) {
+            return body.count
+        }
+        // Not reached: a request of strings and numbers always encodes. Were it to be, every
+        // byte of the id is counted as the six of a `\u` escape, the most JSON makes of one.
+        return Configuration.envelopeBytes + sessionId.utf8.count * 6
+    }
+
+    /// Every piece of this stream stays inside `maxChunkBytes` as a request. `false` when
+    /// the session id alone leaves no room for a sample; the pieces are then a sample
+    /// each, and over the limit by as much as the id is.
+    public var fitsMaxChunkBytes: Bool {
+        configuration.fits(envelopeBytes: requestEnvelopeBytes)
     }
 
     // MARK: Feeding Audio In
@@ -659,7 +790,7 @@ public struct YapAudioStreamChunker: Sendable {
         totalSampleCount += samples.count
         keep(samples)
 
-        let size = configuration.samplesPerChunk
+        let size = samplesPerChunk
         var chunks: [YapComputeStreamChunkRequest] = []
         var offset = 0
         while offset < samples.count {

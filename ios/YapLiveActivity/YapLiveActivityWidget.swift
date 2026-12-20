@@ -429,6 +429,7 @@ private struct YapRemoteTrailing: View {
     var body: some View {
         HStack(spacing: 6) {
             YapLiveTimer(state: state)
+                .frame(maxWidth: .infinity, alignment: .trailing)
                 .opacity(isStale ? 0.6 : 1)
                 .accessibilityHint(isStale ? "May be out of date" : "")
             // Nothing asks to be pressed on the Always-On display.
@@ -596,10 +597,12 @@ private struct YapRemoteLockScreenView: View {
                         .layoutPriority(1)
                 }
                 Spacer(minLength: 8)
+                // A timer's text takes all the width it is offered, which would leave the
+                // computer's name none: it is held to what a clock needs.
                 YapRemoteTrailing(identity: identity, state: state, isStale: isStale)
                     .font(.subheadline.weight(.medium))
                     .foregroundStyle(.white)
-                    .layoutPriority(2)
+                    .frame(maxWidth: 112, alignment: .trailing)
             }
             .frame(height: 24)
             if isLuminanceReduced {

@@ -151,12 +151,14 @@ struct RemoteMacSessionBanner: View {
     }
 
     private var actions: some View {
-        // Four pills are wider than a small iPhone: they scroll rather than shrink.
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) {
-                ForEach(buttons, id: \.self) { button in
-                    pill(button)
-                }
+        // All four in one row where they fit. On a narrower iPhone Stop becomes its red
+        // square alone, then "Start Meeting" becomes "Meeting"; only after that do they scroll.
+        ViewThatFits(in: .horizontal) {
+            pillRow(compactStop: false, shortTitles: false)
+            pillRow(compactStop: true, shortTitles: false)
+            pillRow(compactStop: true, shortTitles: true)
+            ScrollView(.horizontal, showsIndicators: false) {
+                pillRow(compactStop: true, shortTitles: true)
             }
         }
         .disabled(pendingButton != nil)
@@ -164,17 +166,38 @@ struct RemoteMacSessionBanner: View {
         .animation(.snappy(duration: 0.2), value: pendingButton)
     }
 
-    private func pill(_ button: YapRemoteMacActivityButton) -> some View {
+    private func pillRow(compactStop: Bool, shortTitles: Bool) -> some View {
+        HStack(spacing: 6) {
+            ForEach(buttons, id: \.self) { button in
+                pill(button, iconOnly: compactStop && button == .stop, shortTitle: shortTitles)
+            }
+        }
+    }
+
+    private func title(for button: YapRemoteMacActivityButton, short: Bool) -> String {
+        button == .startMeeting && !short ? "Start Meeting" : button.title
+    }
+
+    private func pill(_ button: YapRemoteMacActivityButton, iconOnly: Bool, shortTitle: Bool) -> some View {
         Button {
             onButton?(button)
         } label: {
-            Label(button == .startMeeting ? "Start Meeting" : button.title, systemImage: button.symbolName)
-                .font(.footnote.weight(.medium))
-                .lineLimit(1)
-                .foregroundStyle(button == .stop ? YapTheme.danger : YapTheme.textPrimary)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 6)
-                .background(Color(uiColor: .secondarySystemFill), in: Capsule())
+            Group {
+                if iconOnly {
+                    Image(systemName: button.symbolName)
+                } else {
+                    Label(title(for: button, short: shortTitle), systemImage: button.symbolName)
+                        .labelStyle(YapCompactPillLabelStyle())
+                }
+            }
+            .font(.footnote.weight(.medium))
+            .lineLimit(1)
+            .fixedSize()
+            .foregroundStyle(button == .stop ? YapTheme.danger : YapTheme.textPrimary)
+            .padding(.horizontal, 10)
+            .frame(height: 30)
+            .background(Color(uiColor: .secondarySystemFill), in: Capsule())
+            .contentShape(Capsule())
         }
         // Plain, so each pill takes its own tap instead of the whole row.
         .buttonStyle(.plain)
@@ -207,6 +230,17 @@ struct RemoteMacSessionBanner: View {
             }
         case .off, .unavailable, nil:
             EmptyView()
+        }
+    }
+}
+
+/// A pill's symbol and word, closer together than a list row's label puts them.
+private struct YapCompactPillLabelStyle: LabelStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        HStack(spacing: 4) {
+            configuration.icon
+                .imageScale(.small)
+            configuration.title
         }
     }
 }

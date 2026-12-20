@@ -123,6 +123,8 @@ final class YapAppModel: ObservableObject {
                 }
             } else {
                 catchUpMacOverride = nil
+                // The next time it is opened, the Mac is asked afresh.
+                macCatchUpShown = nil
                 // Closed: back to this iPhone's own summary, which costs nothing to keep.
                 if shownCatchUpSource != .thisDevice {
                     refreshCatchUp()
@@ -161,6 +163,11 @@ final class YapAppModel: ObservableObject {
     /// The Mac that is being asked for Catch-Up right now, for which window, and the
     /// ticket its answer is good for. It is not asked the same thing twice at once.
     private var macCatchUpRequest: (macID: UUID, window: YapCatchUpWindow, ticket: Int)?
+    /// The Mac whose Catch-Up the sheet is showing, for which window, and since when.
+    private var macCatchUpShown: (macID: UUID, window: YapCatchUpWindow, at: Date)?
+    /// A Mac's Catch-Up is kept this long before that Mac is asked to write another: a
+    /// sync, or a setting saved while the sheet is open, is not a reason to.
+    private static let macCatchUpFreshFor: TimeInterval = 30
     #if DEBUG
     /// "Show Sample Mac Session" is on: the card shows a made-up session, with no Mac
     /// behind it and no buttons.
@@ -2846,6 +2853,12 @@ final class YapAppModel: ObservableObject {
         remoteMac.onChange = { [weak self] in
             self?.remoteMacSessionsChanged()
         }
+        // A Mac just answered, so it is in reach: what it can do is kept fresh as well
+        // (at most one check every 45 s), so that a dictation started minutes after Yap
+        // was opened still knows whether that Mac takes a stream.
+        remoteMac.onRoundAnswered = { [weak self] in
+            self?.sync.refreshThinClientReadiness()
+        }
         // A button on the Mac's Live Activity, pressed with Yap closed. It runs here, in
         // the app's process, and returns once the activity shows what came of it.
         YapLiveActivityActionCenter.shared.remoteHandler = { [weak self] button, computerID, sessionID in
@@ -2853,13 +2866,15 @@ final class YapAppModel: ObservableObject {
             await self.remoteMac.perform(button, macID: macID, sessionID: sessionID)
         }
         syncRemoteMacMirrorSwitch()
-        // Pairing or unpairing changes who there is to ask.
+        // Pairing or unpairing changes who there is to ask. `@Published` announces a
+        // change before it is stored, so whether a Mac is paired is read from the value
+        // that is handed over, not from `sync`, which still has the one before it.
         sync.$state
             .map { $0.macs.map(\.id) }
             .removeDuplicates()
             .dropFirst()
-            .sink { [weak self] _ in
-                self?.followRemoteMacSessions()
+            .sink { [weak self] ids in
+                self?.followRemoteMacSessions(isPaired: !ids.isEmpty)
             }
             .store(in: &widgetObservations)
         followRemoteMacSessions()
@@ -2867,8 +2882,11 @@ final class YapAppModel: ObservableObject {
 
     /// Asks the paired Macs now and keeps asking, or stops when none is paired. Called when
     /// Yap opens, each time it comes forward, and when a Mac is paired or removed.
-    private func followRemoteMacSessions() {
-        if sync.isPaired {
+    ///
+    /// - Parameter isPaired: whether a Mac is paired, where the caller knows better than
+    ///   `sync` does at that moment.
+    private func followRemoteMacSessions(isPaired: Bool? = nil) {
+        if isPaired ?? sync.isPaired {
             remoteMac.start()
         } else {
             remoteMac.stop()
@@ -2894,7 +2912,13 @@ final class YapAppModel: ObservableObject {
         guard !isShowingSampleMacSession else { return }
         #endif
         let featured = remoteMac.featured
-        if featured != remoteMacSession {
+        let looksTheSame: Bool
+        switch (featured, remoteMacSession) {
+        case (nil, nil): looksTheSame = true
+        case (let new?, let old?): looksTheSame = new.showsSame(as: old)
+        default: looksTheSame = false
+        }
+        if !looksTheSame {
             remoteMacSession = featured
         }
         let mirror = remoteMac.mirrorState
@@ -3342,6 +3366,7 @@ final class YapAppModel: ObservableObject {
             return
         }
         macCatchUpRequest = nil
+        macCatchUpShown = nil
         // A summary asked for earlier is out of date from here on.
         let ticket = summaryTickets.issue()
 
@@ -3396,6 +3421,12 @@ final class YapAppModel: ObservableObject {
            summaryTickets.isCurrent(asking.ticket) {
             return
         }
+        // Or it answered a moment ago, and that answer is what the sheet shows.
+        if !locked, let shown = macCatchUpShown, shown.macID == macID, shown.window == window,
+           Date().timeIntervalSince(shown.at) < Self.macCatchUpFreshFor {
+            return
+        }
+        macCatchUpShown = nil
         // A summary asked for earlier is out of date from here on.
         let ticket = summaryTickets.issue()
         let name = remoteMac.sessions.first { $0.macID == macID }?.macName ?? "your paired Mac"
@@ -3416,6 +3447,9 @@ final class YapAppModel: ObservableObject {
             // Dropped if the window changed, the sheet was closed or the lock went on meanwhile.
             guard self.summaryTickets.isCurrent(ticket), !self.settings.privacyLockEnabled else { return }
             self.catchUpSummary = fetched ?? local
+            if fetched != nil {
+                self.macCatchUpShown = (macID, window, Date())
+            }
         }
     }
 

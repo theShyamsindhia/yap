@@ -1423,6 +1423,10 @@ final class YapSpeechService: NSObject, ObservableObject {
             "generation": ambientStartGeneration
         ])
         YapNeuralPipeline.prewarmForConversation()
+        // Where what is heard will be recognized, said before the first word is: on a
+        // paired Mac that takes streams, or here.
+        pairedMacCompute?.refreshReadiness()
+        noteAmbientStreamTarget(pairedMacCompute?.streamTargetName())
 
         // Paused from the first buffer if it is meant to be: a meeting paused while the
         // microphone was coming up, or a dictation that has it.
@@ -1549,6 +1553,7 @@ final class YapSpeechService: NSObject, ObservableObject {
             noteAmbientStreamTarget(nil)
             return nil
         }
+        noteAmbientStreamTarget(handle.macName)
         let stream = handle.stream
         let samples = utterance.samples
         let startedAt = CFAbsoluteTimeGetCurrent()
@@ -1830,6 +1835,14 @@ final class YapSpeechService: NSObject, ObservableObject {
             isEngineHot = true
             // The scripted phrase stands in for whichever engine a real dictation would use.
             active?.engine = canUseParakeet(preferredEngine) ? .parakeetLocal : .appleOnDevice
+            // The Simulator has no microphone to feed a stream from while "talking". One
+            // is opened all the same, and the stand-in audio goes over it when the
+            // dictation is stopped: the same chunk, finish and cancel requests, and the
+            // same fallback, as on an iPhone.
+            if usesPairedMac, let stream = pairedMacCompute?.openStream(.dictation) {
+                dictationStream = stream
+                streamFedSamples = 0
+            }
             startSimulatorDemoStream(id: id)
             startLevelTimer()
             onCaptureStarted?()

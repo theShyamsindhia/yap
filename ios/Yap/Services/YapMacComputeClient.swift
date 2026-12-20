@@ -22,6 +22,9 @@ struct YapPairedMacComputeHook {
     /// Listening or a meeting. `nil` when nothing is to be streamed: the switch is off, no
     /// Mac that takes streams is ready and in reach, or the one that is was just busy.
     var openStream: @MainActor (YapComputeStreamMode) -> YapThinClientStreamHandle? = { _ in nil }
+    /// The Mac a stream opened now would go to, by name. `nil` when none would be opened.
+    /// Asking opens nothing.
+    var streamTargetName: @MainActor () -> String? = { nil }
     /// A stream is over. With a failure, that Mac is left alone for a moment; without one,
     /// it is known to be there and free.
     var streamEnded: @MainActor (_ macID: UUID, _ failure: YapComputeFailure?) -> Void = { _, _ in }

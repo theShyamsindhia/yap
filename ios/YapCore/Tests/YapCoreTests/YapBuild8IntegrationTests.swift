@@ -790,6 +790,76 @@ final class YapBuild8IntegrationTests: XCTestCase {
         XCTAssertEqual(paused.elapsed(at: Date(timeIntervalSince1970: 1_766_209_999)), 300, "it stands still while paused")
     }
 
+    func testAPausedSessionsClockStandsWhereThePauseWasFirstSeen() throws {
+        var clock = YapRemoteMacPauseClock()
+        func answered(paused: Bool, at updatedAt: Double, startedAt: Double = 1_766_200_000) -> YapRemoteMacSession {
+            var answer = session(startedAt: startedAt)
+            answer.status.isPaused = paused
+            answer.status.updatedAt = updatedAt
+            return answer
+        }
+        let start = 1_766_200_000.0
+
+        // Running: every answer is taken as it comes.
+        XCTAssertEqual(clock.settle([answered(paused: false, at: start + 60)]).first?.status.updatedAt, start + 60)
+
+        // Paused at 1:30. The computer goes on answering every two seconds, and each
+        // answer has a later `updatedAt`: the clock stays at 1:30.
+        var shown = clock.settle([answered(paused: true, at: start + 90)])
+        XCTAssertEqual(shown.first?.elapsed(at: Date(timeIntervalSince1970: start + 500)), 90)
+        for later in [92.0, 94, 180, 400] {
+            shown = clock.settle([answered(paused: true, at: start + later)])
+            XCTAssertEqual(shown.first?.status.updatedAt, start + 90)
+            XCTAssertEqual(shown.first?.elapsed(at: Date(timeIntervalSince1970: start + later)), 90)
+            let content = try XCTUnwrap(YapLiveActivityContent.remoteMac(try XCTUnwrap(shown.first).status, privacyLocked: false))
+            XCTAssertEqual(content.frozenElapsed, 90)
+        }
+        // Nothing changes between those answers, so nothing is redrawn for them.
+        XCTAssertEqual(clock.settle([answered(paused: true, at: start + 402)]), shown)
+
+        // Resumed: the clock runs again, and a second pause is held where it is seen.
+        XCTAssertEqual(clock.settle([answered(paused: false, at: start + 410)]).first?.status.updatedAt, start + 410)
+        XCTAssertEqual(clock.settle([answered(paused: true, at: start + 600)]).first?.status.updatedAt, start + 600)
+        XCTAssertEqual(clock.settle([answered(paused: true, at: start + 700)]).first?.status.updatedAt, start + 600)
+
+        // Another session, on this computer or another, has a pause of its own.
+        let next = answered(paused: true, at: start + 9_100, startedAt: start + 9_000)
+        XCTAssertEqual(clock.settle([next]).first?.status.updatedAt, start + 9_100)
+        // The session that is over is forgotten: a pause there is not carried into this one.
+        XCTAssertEqual(clock.settle([]), [])
+        XCTAssertEqual(clock.settle([answered(paused: true, at: start + 800)]).first?.status.updatedAt, start + 800)
+    }
+
+    func testAnAnswerThatShowsNothingNewIsNotAChange() {
+        var first = session()
+        first.status.updatedAt = 1_766_200_100
+        var second = first
+        second.status.updatedAt = 1_766_200_102
+        // Running: only the computer's clock moved, and nothing drawn depends on it.
+        XCTAssertNotEqual(first, second)
+        XCTAssertTrue(first.showsSame(as: second))
+
+        // Anything that is drawn is a change.
+        var line = second
+        line.status.recentLine = "Something new was said."
+        XCTAssertFalse(first.showsSame(as: line))
+        var marked = second
+        marked.status.markCount += 1
+        XCTAssertFalse(first.showsSame(as: marked))
+        var stale = second
+        stale.isStale = true
+        XCTAssertFalse(first.showsSame(as: stale))
+        XCTAssertFalse(first.showsSame(as: session(startedAt: 1_766_209_000)))
+
+        // Paused, the stamp is where the clock stands.
+        var paused = first
+        paused.status.isPaused = true
+        var pausedLater = paused
+        pausedLater.status.updatedAt = 1_766_200_150
+        XCTAssertFalse(paused.showsSame(as: pausedLater))
+        XCTAssertFalse(first.showsSame(as: paused))
+    }
+
     // MARK: - Buttons Go to That Computer
 
     func testEachButtonIsOneActionOnTheComputer() {
@@ -838,6 +908,11 @@ final class YapBuild8IntegrationTests: XCTestCase {
         for parameter in ["var control: String", "var computer: String", "var session: String"] {
             XCTAssertTrue(intent.contains(parameter), parameter)
         }
+
+        // Pause on a session that is already paused is not sent: the computer has one
+        // action for both, and it would resume it.
+        let perform = block(in: code(try source("Yap/Services/YapRemoteMacSessionService.swift")), from: "func perform(_ button: YapRemoteMacActivityButton, macID: UUID, sessionID: String) async {")
+        XCTAssertTrue(perform.contains("known.status.isPaused == wantsPaused"))
 
         // The app carries it to that computer, with Privacy Lock as the store has it then.
         let service = code(try source("Yap/Services/YapRemoteMacSessionService.swift"))
@@ -1031,6 +1106,12 @@ final class YapBuild8IntegrationTests: XCTestCase {
         // Asked for on a computer's card, it is that computer's, whoever else is listening.
         XCTAssertTrue(whose.contains("if let asked = catchUpMacOverride, remoteMac.sessions.contains(where: { $0.macID == asked }) {\n            return .pairedComputer(asked)"))
         XCTAssertTrue(model.contains("showCatchUp(fromMac: session.macID)"))
+
+        // A Mac that was just paired is asked straight away. `@Published` announces the
+        // new pairing before `sync` has it, so the observer goes by the value it is handed.
+        let follow = block(in: model, from: "private func setupRemoteMacSessions() {")
+        XCTAssertTrue(follow.contains(".sink { [weak self] ids in\n                self?.followRemoteMacSessions(isPaired: !ids.isEmpty)"))
+        XCTAssertTrue(model.contains("if isPaired ?? sync.isPaired {\n            remoteMac.start()"))
 
         // The card is at the top of the Ambient tab, with its controls.
         let tab = code(try source("Yap/Views/AmbientTabView.swift"))
@@ -1565,6 +1646,18 @@ final class YapBuild8IntegrationTests: XCTestCase {
         XCTAssertTrue(onMac.contains("compute.streamEnded(handle.macID, failure)"))
         XCTAssertTrue(onMac.contains("return nil"))
 
+        // The Ambient tab says where the audio goes from the moment listening starts, and
+        // makes no claim about the connection that is not true of it: Yap Sync is not
+        // encrypted on the local network.
+        let begin = block(in: speech, from: "private func beginAmbientCapture(")
+        XCTAssertTrue(begin.contains("noteAmbientStreamTarget(pairedMacCompute?.streamTargetName())"))
+        XCTAssertTrue(onMac.contains("noteAmbientStreamTarget(handle.macName)"))
+        let tab = code(try source("Yap/Views/AmbientTabView.swift"))
+        let line = block(in: tab, from: "private var privacyLine: String {")
+        XCTAssertTrue(line.contains("Streaming live audio straight to \\(mac) over your own network."))
+        XCTAssertFalse(line.localizedCaseInsensitiveContains("encrypted"))
+        XCTAssertTrue(code(try source("YapCore/Sources/YapCore/YapPeerSync.swift")).contains("NWConnection(to: target, using: .tcp)"))
+
         // The sync manager decides from the two switches, and backs off a Mac that let go.
         let manager = code(try source("Yap/Services/YapSyncManager.swift"))
         let open = block(in: manager, from: "func openThinClientStream(mode: YapComputeStreamMode) -> YapThinClientStreamHandle? {")
@@ -1572,6 +1665,10 @@ final class YapBuild8IntegrationTests: XCTestCase {
         XCTAssertTrue(open.contains("transport: .remoteMac(mac, api: api)"))
         let ended = block(in: manager, from: "func thinClientStreamEnded(macID: UUID, failure: YapComputeFailure?) {")
         XCTAssertTrue(ended.contains("thinClientBackoff.noteFailure(failure, macID: macID)"))
+        // What a Mac can do is checked again while it keeps answering, so a dictation
+        // started long after Yap was opened still knows whether that Mac takes a stream.
+        let wiring = code(try source("Yap/Services/YapDictationBridge.swift"))
+        XCTAssertTrue(wiring.contains("remoteMac.onRoundAnswered = { [weak self] in\n            self?.sync.refreshThinClientReadiness()"))
         // The formatting models wait with the speech model.
         let model = code(try source("Yap/Services/YapDictationBridge.swift"))
         XCTAssertTrue(model.contains("if sync.skipsEagerLocalModelLoad {"))

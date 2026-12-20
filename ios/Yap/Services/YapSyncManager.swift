@@ -1265,6 +1265,15 @@ extension YapSyncManager {
         checkComputeIfStale(maxAge: Self.thinClientCheckAge)
     }
 
+    /// The Mac a live stream would go to right now, by name; `nil` when none would be opened.
+    var thinClientStreamTargetName: String? {
+        guard let macID = thinClientPlan.streamingMacID, thinClientBackoff.allows(macID: macID),
+              let mac = pairedMacs.first(where: { $0.id == macID }), !mac.token.isEmpty else {
+            return nil
+        }
+        return mac.macName
+    }
+
     /// Opens a live stream to the Mac the plan names. `nil` leaves everything as it was
     /// before streaming existed: the finished recording is offered to a Mac, or read here.
     func openThinClientStream(mode: YapComputeStreamMode) -> YapThinClientStreamHandle? {
@@ -1327,6 +1336,7 @@ extension YapSyncManager {
                 await self?.offloadDictation(samples16k: samples, deadline: deadline) ?? .runOnDevice
             },
             openStream: { [weak self] mode in self?.openThinClientStream(mode: mode) },
+            streamTargetName: { [weak self] in self?.thinClientStreamTargetName },
             streamEnded: { [weak self] macID, failure in
                 self?.thinClientStreamEnded(macID: macID, failure: failure)
             },

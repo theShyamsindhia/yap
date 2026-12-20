@@ -1266,20 +1266,24 @@ final class PhoneSyncMediaStore: @unchecked Sendable {
         // read again here, on the queue, before anything is looked up or written.
         var environment = snapshot.current()
         let dateKey = upload.dateKey ?? PhoneSyncVibes.dayKey(for: upload.capturedAt, calendar: environment.calendar)
+
+        // The vault decides before anything is looked up, decoded or written. A photo of an
+        // Ambient moment, its caption and its text stay off this Mac while Ambient is sealed.
+        // Where the photo belongs is worked out from what was just read, never from when the
+        // request arrived, and never from where a copy sent earlier was kept: the vault may
+        // have been locked, or the photo's session sealed, since that copy was written.
+        var target = PhoneSyncMediaTarget.resolve(upload, environment: environment)
+        if environment.vaultWithholds(upload, at: target) { return declined(upload) }
+
         if let earlier = PhoneSyncMediaFiles.record(id: upload.id, root: environment.root, preferring: dateKey) {
-            // A locked vault says nothing about an Ambient photo, not even that it has one.
+            // A locked vault says nothing about an Ambient photo, not even that it has one: not
+            // of one that belongs to the vault now (just asked), nor of one kept as the vault's.
             if environment.vaultWithholds(kind: earlier.kind, attachment: earlier.attachedTo, sessionId: earlier.sessionId) {
                 return declined(upload)
             }
             Log.info("phone sync: visual media already saved kind=\(earlier.kind)")
             return .json(200, Self.response(for: earlier, echoing: upload.echoedID, environment: environment))
         }
-
-        // The vault decides before anything is decoded or written. A photo of an Ambient moment,
-        // its caption and its text stay off this Mac while Ambient is sealed. Where the photo
-        // belongs is worked out from what was just read, never from when the request arrived.
-        var target = PhoneSyncMediaTarget.resolve(upload, environment: environment)
-        if environment.vaultWithholds(upload, at: target) { return declined(upload) }
 
         // The copy that is kept: upright, bounded, and without the camera's location or tags.
         guard let photo = PhoneSyncMediaImage.normalized(upload.image, format: upload.format) else {

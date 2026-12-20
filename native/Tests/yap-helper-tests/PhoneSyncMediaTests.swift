@@ -808,8 +808,15 @@ final class PhoneSyncMediaTests: XCTestCase {
         ]))
         XCTAssertGreaterThan(payload.count, PhoneSyncProtocol.maxBodyBytes)
 
-        let (unauthorized, _) = try await send("POST", "/v1/media", token: nil, body: payload)
-        XCTAssertEqual(unauthorized.statusCode, 401)
+        // Nobody unpaired is read from once refused: it is answered from its headers and hung up
+        // on with its 4 MB still on the way. It reads the 401 or finds the connection gone.
+        do {
+            let (unauthorized, _) = try await send("POST", "/v1/media", token: nil, body: payload)
+            XCTAssertEqual(unauthorized.statusCode, 401)
+        } catch let error as URLError {
+            XCTAssertEqual(error.code, .networkConnectionLost, "hung up on, not left waiting: \(error)")
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: rig.root.path), "and nothing of it was kept")
         let (response, data) = try await send("POST", "/v1/media", token: token, body: payload)
         XCTAssertEqual(response.statusCode, 200, String(decoding: data, as: UTF8.self))
         XCTAssertEqual(response.value(forHTTPHeaderField: "Cache-Control"), "no-store")
@@ -1370,16 +1377,36 @@ final class PhoneSyncMediaTests: XCTestCase {
         XCTAssertTrue(browser.reply.hasPrefix("HTTP/1.1 403 Forbidden\r\n"), browser.reply)
         XCTAssertEqual(browser.sent, 0)
 
-        // A caller that sends its 4 MB anyway, as URLSession does, still gets the 401 to read.
+        // A caller that sends its 4 MB anyway, as URLSession does, is answered and hung up on:
+        // nobody unpaired is read from a moment longer, since each one that was would hold one
+        // of the server's eight places. It reads the 401, or finds the connection gone under
+        // what it was still sending. It is never waited for, and never has a place afterwards.
         var request = URLRequest(url: URL(string: "http://127.0.0.1:\(port)/v1/media")!)
         request.httpMethod = "POST"
         request.timeoutInterval = 20
         request.httpBody = Data(repeating: 0x41, count: fourMegabytes)
         let session = URLSession(configuration: .ephemeral)
         defer { session.finishTasksAndInvalidate() }
-        let (data, response) = try await session.data(for: request)
-        XCTAssertEqual((response as? HTTPURLResponse)?.statusCode, 401)
-        XCTAssertEqual(String(decoding: data, as: UTF8.self), #"{"error":"Unauthorized"}"#)
+        let asked = Date()
+        do {
+            let (data, response) = try await session.data(for: request)
+            XCTAssertEqual((response as? HTTPURLResponse)?.statusCode, 401)
+            XCTAssertEqual(String(decoding: data, as: UTF8.self), #"{"error":"Unauthorized"}"#)
+        } catch let error as URLError {
+            XCTAssertEqual(error.code, .networkConnectionLost, "hung up on, not left waiting: \(error)")
+        }
+        XCTAssertLessThan(Date().timeIntervalSince(asked), 10)
+        for _ in 0..<600 where server.openConnections != 0 { try await Task.sleep(nanoseconds: 5_000_000) }
+        XCTAssertEqual(server.openConnections, 0, "and it holds no place")
+
+        // A paired iPhone that sends more than a photo may be, and sends it anyway, is the one
+        // caller still read from for a moment: its 413 reaches it.
+        var tooLarge = request
+        tooLarge.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        tooLarge.httpBody = Data(repeating: 0x41, count: PhoneSyncMedia.maxBodyBytes + 64 * 1024)
+        let (told, reply) = try await session.data(for: tooLarge)
+        XCTAssertEqual((reply as? HTTPURLResponse)?.statusCode, 413)
+        XCTAssertEqual(String(decoding: told, as: UTF8.self), #"{"error":"Request body is larger than 10 MB"}"#)
 
         // The paired iPhone is still waited for: with only its headers sent, nothing is said yet.
         let paired = try rawExchange(
@@ -1899,6 +1926,109 @@ final class PhoneSyncMediaTests: XCTestCase {
         rig.box.media.live = { .init(ambientVaultLocked: false) }
         let unlocked = try await upload(rig, token: token, try body(id: opened.id, ["kind": "ambientPhoto"]))
         XCTAssertTrue(unlocked.saved)
+    }
+
+    /// A photo sent again is judged by where it belongs now, before the copy kept earlier is
+    /// looked for: the vault's answer comes first, and what was kept is not read back past it.
+    func testAPhotoSentAgainIsJudgedByWhereItBelongsNowBeforeTheKeptCopyIsLookedFor() async throws {
+        let rig = makeRig()
+        let token = try await pair(rig)
+        let meeting = PhoneSyncMediaEnvironment.Session(id: "live-meeting", startedAt: t0.addingTimeInterval(-300))
+        let episode = PhoneSyncMediaEnvironment.Session(id: "ambient-live", startedAt: t0.addingTimeInterval(-200))
+
+        /// The sessions and the vault as they are, and how often the store asked.
+        final class Now: @unchecked Sendable {
+            private let lock = NSLock()
+            private var state: PhoneSyncMediaEnvironment.Live
+            private var reads = 0
+            init(_ state: PhoneSyncMediaEnvironment.Live) { self.state = state }
+            func read() -> PhoneSyncMediaEnvironment.Live {
+                lock.withLock {
+                    reads += 1
+                    return state
+                }
+            }
+            func set(_ next: PhoneSyncMediaEnvironment.Live) {
+                lock.withLock {
+                    state = next
+                    reads = 0
+                }
+            }
+            var timesRead: Int { lock.withLock { reads } }
+        }
+
+        // A whiteboard is kept with the meeting being recorded, as its day's cover. The vault is open.
+        let now = Now(.init(ambientVaultLocked: false, activeMeeting: meeting))
+        rig.box.media.live = { now.read() }
+        let board = try body(["caption": "Roadmap", "ocrText": "Q3: ship sync", "useAsDayCover": true])
+        let first = try await upload(rig, token: token, board)
+        XCTAssertTrue(first.saved)
+        XCTAssertEqual(first.attachedTo, "meeting")
+        XCTAssertEqual(first.sessionId, "live-meeting")
+        XCTAssertTrue(first.dayCoverUpdated)
+        XCTAssertNotNil(first.artworkId)
+        let kept = files(under: tmp.appendingPathComponent("rig"))
+        let sidecar = rig.root.appendingPathComponent(today).appendingPathComponent("\(first.id).json")
+        let stamp = try XCTUnwrap(PhoneSyncFileStamp.of(sidecar))
+
+        // Sent again while nothing has changed (the iPhone never heard the reply): the same answer.
+        now.set(.init(ambientVaultLocked: false, activeMeeting: meeting))
+        let echoed = try await upload(rig, token: token, board)
+        XCTAssertEqual(echoed, first)
+        XCTAssertEqual(now.timesRead, 1, "one look at the sessions and the vault, before the copy was looked for")
+
+        // The meeting ends, Ambient picks up and the vault is locked. Sent again now, the
+        // whiteboard is an Ambient moment's: the vault declines it, and says nothing of the copy
+        // this Mac kept, not which meeting it went with nor that it was a day's cover.
+        now.set(.init(ambientVaultLocked: true, liveAmbient: episode))
+        let log = try await capturingLog {
+            let retried = try await upload(rig, token: token, board)
+            XCTAssertEqual(
+                retried,
+                PhoneSyncMediaResponse(id: first.id, saved: false, reason: "vaultLocked", dayCoverUpdated: false))
+        }
+        XCTAssertTrue(log.contains("phone sync: visual media declined (vaultLocked) kind=whiteboard"), log)
+        XCTAssertFalse(log.contains("already saved"), log)
+        XCTAssertEqual(now.timesRead, 1, "declined on the first look: nothing was looked up, decoded or staged")
+        // The copy kept while it was a meeting's is left exactly as it was.
+        XCTAssertEqual(files(under: tmp.appendingPathComponent("rig")), kept)
+        XCTAssertEqual(PhoneSyncFileStamp.of(sidecar), stamp)
+        XCTAssertEqual(rig.box.coverChanges, [today], "the cover changed once, when the photo was first kept")
+
+        // The same under a lowercase identifier, and with the Ambient episode over as well.
+        now.set(.init(ambientVaultLocked: true))
+        var lowercased = board
+        lowercased["id"] = first.id.lowercased()
+        let loose = try await upload(rig, token: token, lowercased)
+        XCTAssertFalse(loose.saved)
+        XCTAssertEqual(loose.reason, "vaultLocked")
+        XCTAssertNil(loose.attachedTo)
+        XCTAssertNil(loose.sessionId)
+        XCTAssertNil(loose.artworkId)
+
+        // The vault opens: the copy is found again and answered for as it was kept.
+        now.set(.init(ambientVaultLocked: false, liveAmbient: episode))
+        let reopened = try await upload(rig, token: token, board)
+        XCTAssertEqual(reopened, first)
+        XCTAssertEqual(files(under: tmp.appendingPathComponent("rig")), kept, "and nothing was kept twice")
+
+        // A slide kept with a finished meeting it names, whose session is sealed afterwards: the
+        // vault's switch is off, and still nothing is said of the copy.
+        let review = try writeSession(id: "review-1", startedSecondsAgo: 600, isAmbient: false, in: rig.meetings)
+        now.set(.init(ambientVaultLocked: false))
+        let slide = try body(["kind": "slide", "meetingId": "review-1", "caption": "Pricing"])
+        let shown = try await upload(rig, token: token, slide)
+        XCTAssertTrue(shown.saved)
+        XCTAssertEqual(shown.attachedTo, "meeting")
+        XCTAssertEqual(shown.sessionId, "review-1")
+        let again = try await upload(rig, token: token, slide)
+        XCTAssertEqual(again, shown)
+        let withSlide = files(under: rig.root)
+        try seal(review)
+        let sealed = try await upload(rig, token: token, slide)
+        XCTAssertEqual(
+            sealed, PhoneSyncMediaResponse(id: shown.id, saved: false, reason: "vaultLocked", dayCoverUpdated: false))
+        XCTAssertEqual(files(under: rig.root), withSlide)
     }
 
     func testALockedVaultTakesNoAmbientPhotoWhateverItNamesButStillTakesMeetingsAndCovers() async throws {

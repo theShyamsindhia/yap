@@ -196,9 +196,11 @@ final class YapPhoneSyncServer: @unchecked Sendable {
     /// What a large upload hears while another one has the room: the same `busy` a compute
     /// endpoint gives, so the iPhone tries another Mac or works on the device.
     static let largeBodyBusy = PhoneSyncHTTPResponse.computeError(503, "Server busy", code: "busy")
-    /// How long a caller that was refused before it finished sending is still read from, so the
-    /// refusal reaches it instead of a reset. Nothing read in that time is kept.
-    static let lingerTimeout: TimeInterval = 3
+    /// How long a paired iPhone that was refused before it finished sending is still read from,
+    /// so the refusal reaches it instead of a reset. Nothing read in that time is kept. Nobody
+    /// else is read from at all once refused: each of them would hold one of `maxConnections`
+    /// places for as long, and eight of them all of iPhone Sync.
+    static let lingerTimeout: TimeInterval = 1
 
     /// Called on the server's queue whenever `status` changes.
     var onStatus: ((Status) -> Void)?
@@ -275,6 +277,11 @@ final class YapPhoneSyncServer: @unchecked Sendable {
     /// How many large bodies the server holds right now. Tests only.
     var heldLargeBodies: Int {
         queue.sync { largeBodies }
+    }
+
+    /// How many of `maxConnections` places are taken right now. Tests only.
+    var openConnections: Int {
+        queue.sync { sessions.count }
     }
 
     func start() {
@@ -453,7 +460,9 @@ final class YapPhoneSyncServer: @unchecked Sendable {
                 guard self.largeBodies < PhoneSyncProtocol.maxLargeBodies else {
                     Log.info("phone sync: large upload declined (busy)")
                     // Told from its headers alone: the body it is sending is dropped, not kept.
-                    self.send(Self.largeBodyBusy, on: session, lingering: true)
+                    // Only a paired iPhone's headers get a request this far, so it is read from
+                    // a moment longer and hears `busy` rather than a reset.
+                    self.send(Self.largeBodyBusy, on: session, refused: .drain)
                     return
                 }
                 self.largeBodies += 1
@@ -467,9 +476,13 @@ final class YapPhoneSyncServer: @unchecked Sendable {
             case .failure(let status, let message):
                 let headers = status == 401 ? ["WWW-Authenticate": "Bearer"] : [:]
                 // Refused, perhaps with a body still on its way: answer now and keep none of it.
-                self.send(.error(status, message, headers: headers), on: session, lingering: true)
+                // A paired iPhone told its body is too large is read from a moment longer, so
+                // the 413 reaches it. Anyone else is hung up on as soon as the reply is sent.
+                let paired = session.accumulator.oversized.map { self.engine.isPairedCaller($0) } ?? false
+                self.send(.error(status, message, headers: headers), on: session, refused: paired ? .drain : .hangUp)
             case .refusal(let response):
-                self.send(response, on: session, lingering: true)
+                // 401 or 403 for who is asking: nobody this Mac knows, so nothing more is read.
+                self.send(response, on: session, refused: .hangUp)
             case .incomplete:
                 if isComplete || error != nil {
                     self.close(session)
@@ -511,12 +524,22 @@ final class YapPhoneSyncServer: @unchecked Sendable {
         if isCompute { session.work = work }
     }
 
+    /// What becomes of a caller that is refused before it has finished sending.
+    private enum Refused {
+        /// Closed the moment the reply is sent. For anyone who is not a paired iPhone.
+        case hangUp
+        /// Read from and ignored for up to `lingerTimeout`. For a paired iPhone alone.
+        case drain
+    }
+
     private func send(
-        _ response: PhoneSyncHTTPResponse, on session: Session, keepDeadline: Bool = false, lingering: Bool = false
+        _ response: PhoneSyncHTTPResponse, on session: Session, keepDeadline: Bool = false, refused: Refused? = nil
     ) {
         guard !session.closed else { return }
         session.answering = true
-        if lingering {
+        let lingering = refused == .drain
+        if refused != nil {
+            // Drained or not, a refused caller has its place no longer than this.
             setDeadline(session, after: Self.lingerTimeout) { [weak self, weak session] in
                 guard let self, let session else { return }
                 self.close(session)
@@ -538,8 +561,8 @@ final class YapPhoneSyncServer: @unchecked Sendable {
         if lingering { discard(session) }
     }
 
-    /// Reads and throws away what a refused caller is still sending, until it stops or the
-    /// linger deadline closes the connection. Not one byte of it is kept.
+    /// Reads and throws away what a refused paired iPhone is still sending, until it stops or
+    /// the linger deadline closes the connection. Not one byte of it is kept.
     private func discard(_ session: Session) {
         session.connection.receive(minimumIncompleteLength: 1, maximumLength: 64 * 1024) {
             [weak self, weak session] _, _, isComplete, error in

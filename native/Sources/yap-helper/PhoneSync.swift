@@ -1636,6 +1636,10 @@ struct PhoneSyncHTTPAccumulator {
     /// How many bytes are being held. Once a request is refused this stops growing.
     var bufferedBytes: Int { buffer.count }
 
+    /// The request line and headers of a request answered 413 for the body it announced, and of
+    /// no other. The server asks who sent it: only a paired iPhone is read from any longer.
+    private(set) var oversized: PhoneSyncHTTPRequest?
+
     mutating func append(_ data: Data) -> Result {
         if let finished { return finished }
         buffer.append(data)
@@ -1661,6 +1665,9 @@ struct PhoneSyncHTTPAccumulator {
                 return .failure(status: status, message: message)
             case .refusal(let response):
                 return .refusal(response)
+            case .tooLarge(let request, let limit):
+                oversized = request
+                return .failure(status: 413, message: "Request body is larger than \(limit / (1024 * 1024)) MB")
             case .success(let request, let contentLength):
                 head = Head(
                     request: request, bodyStart: terminator.upperBound - buffer.startIndex,
@@ -1680,6 +1687,8 @@ struct PhoneSyncHTTPAccumulator {
         case success(PhoneSyncHTTPRequest, contentLength: Int)
         case failure(status: Int, message: String)
         case refusal(PhoneSyncHTTPResponse)
+        /// The body it announced is over `limit`, and nothing else is wrong with who sent it.
+        case tooLarge(PhoneSyncHTTPRequest, limit: Int)
     }
 
     private static let tokenCharacters = CharacterSet(
@@ -1764,7 +1773,7 @@ struct PhoneSyncHTTPAccumulator {
                 // A web page or an unpaired caller hears 403 or 401, as it would have with a
                 // small body: the size of what it sent tells it nothing about this Mac.
                 if let response = refusal?(request) { return .refusal(response) }
-                return .failure(status: 413, message: "Request body is larger than \(limit / (1024 * 1024)) MB")
+                return .tooLarge(request, limit: limit)
             }
             contentLength = length
         } else if method == "POST" || method == "PUT" || method == "PATCH" {
@@ -2202,6 +2211,12 @@ final class PhoneSyncEngine: @unchecked Sendable {
         guard head.headers["origin"] == nil else { return .error(403, "Forbidden") }
         guard Self.needsPairedDevice(head.path), authenticate(head) == nil else { return nil }
         return .error(401, "Unauthorized", headers: ["WWW-Authenticate": "Bearer"])
+    }
+
+    /// Whether these headers are a paired iPhone's own: its token, and no web page's `Origin`.
+    /// What the server asks before it reads on from a caller it has refused. Any thread.
+    func isPairedCaller(_ head: PhoneSyncHTTPRequest) -> Bool {
+        head.headers["origin"] == nil && authenticate(head) != nil
     }
 
     /// The endpoints `respond` answers only for a paired iPhone.

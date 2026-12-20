@@ -1,26 +1,253 @@
+import Combine
 import SwiftUI
 import UIKit
 import YapCore
 
+/// The kinds of field the sandbox can pretend to be, one per keyboard layout.
+enum KeyboardSandboxField: String, CaseIterable, Identifiable {
+    case standard = "Default"
+    case url = "URL"
+    case email = "Email"
+    case search = "Search"
+    case numbers = "Numbers"
+    case decimal = "Decimal"
+
+    var id: String { rawValue }
+
+    var keyboardType: YapKeyboardType {
+        switch self {
+        case .standard: return .default
+        case .url: return .URL
+        case .email: return .emailAddress
+        case .search: return .webSearch
+        case .numbers: return .numberPad
+        case .decimal: return .decimalPad
+        }
+    }
+
+    var keyboardKind: YapKeyboardKind {
+        switch self {
+        case .standard: return .default
+        case .url: return .url
+        case .email: return .emailAddress
+        case .search: return .webSearch
+        case .numbers: return .numberPad
+        case .decimal: return .decimalPad
+        }
+    }
+}
+
+/// The sandbox's text field: a document held in memory, with a cursor. The keyboard types
+/// into it through the same bridge protocol it uses for a real app's field.
+final class KeyboardSandboxDocument: YapTextInputBridge {
+    let storage = YapInMemoryTextBridge(documentIdentifier: KeyboardSandboxField.standard.rawValue)
+    /// Called before and after the keyboard changes the text or moves the cursor.
+    var willChange: (() -> Void)?
+    var didChange: (() -> Void)?
+
+    var documentContextBeforeInput: String? { storage.documentContextBeforeInput }
+    var documentContextAfterInput: String? { storage.documentContextAfterInput }
+    var selectedText: String? { storage.selectedText }
+    var hasText: Bool { storage.hasText }
+    var documentIdentifier: String? { storage.documentIdentifier }
+
+    func insertText(_ text: String) {
+        willChange?()
+        storage.insertText(text)
+        didChange?()
+    }
+
+    func deleteBackward() {
+        willChange?()
+        storage.deleteBackward()
+        didChange?()
+    }
+
+    func adjustTextPosition(byCharacterOffset offset: Int) {
+        storage.adjustTextPosition(byCharacterOffset: offset)
+        didChange?()
+    }
+}
+
+/// Everything the keyboard sandbox keeps: its document, the typing session the real
+/// keyboard uses, and which field and appearance it is trying out.
+@MainActor
+final class KeyboardSandboxModel: ObservableObject {
+    @Published private(set) var textBefore = ""
+    @Published private(set) var textAfter = ""
+    @Published private(set) var canUndo = false
+    @Published var note: String?
+    /// The bar offers Copy and Insert Again for the dictation that was just inserted.
+    @Published var showsResultActions = false
+    @Published var isQwerty = false
+    @Published var drawerOpen = false
+    @Published var field = KeyboardSandboxField.standard {
+        didSet {
+            guard field != oldValue else { return }
+            // A different field is a different document: the keyboard starts clean in it.
+            document.storage.documentIdentifier = field.rawValue
+            session.begin(field: fieldContext)
+            session.isDeckActive = true
+        }
+    }
+    @Published var appearance = YapKeyboardAppearanceMode.default {
+        didSet {
+            guard appearance != oldValue else { return }
+            session.hostDidChange(field: fieldContext)
+        }
+    }
+
+    let document = KeyboardSandboxDocument()
+    let session: YapKeyboardTypingSession
+
+    private var undoStack: [(text: String, cursor: Int)] = []
+    private var snapshotTakenThisTurn = false
+    private var sessionChanges: AnyCancellable?
+
+    init() {
+        session = YapKeyboardTypingSession(
+            bridge: document,
+            settings: YapKeyboardRuntimeSettings(),
+            field: YapKeyboardFieldContext(showsGlobe: false, showsMic: true)
+        )
+        document.willChange = { [weak self] in self?.pushUndoSnapshot() }
+        document.didChange = { [weak self] in self?.refresh() }
+        session.onLocalEdit = { [weak self] in
+            guard let self, self.showsResultActions else { return }
+            self.showsResultActions = false
+        }
+        // The panel's height and backdrop follow the session, so its changes redraw the page.
+        sessionChanges = session.objectWillChange.sink { [weak self] _ in
+            self?.objectWillChange.send()
+        }
+        isQwerty = session.isDeckActive
+    }
+
+    var text: String { textBefore + textAfter }
+
+    var wordCount: Int {
+        text.split(whereSeparator: { $0.isWhitespace || $0.isNewline }).count
+    }
+
+    private var fieldContext: YapKeyboardFieldContext {
+        YapKeyboardFieldContext(
+            keyboardType: field.keyboardType,
+            appearance: appearance,
+            traits: YapTextFieldTraits(keyboardKind: field.keyboardKind),
+            showsGlobe: false,
+            showsMic: true
+        )
+    }
+
+    /// Dark or light as the pretend field asks, or as the app is when it says nothing.
+    func scheme(fallback: ColorScheme) -> ColorScheme {
+        appearance.isDark(fallbackIsDark: fallback == .dark) ? .dark : .light
+    }
+
+    /// The keyboard's height, from its own width.
+    var keyboardHeight: CGFloat {
+        YapKeyboardMetrics.height(isQwerty: isQwerty, drawerOpen: drawerOpen, width: session.surfaceWidth)
+    }
+
+    // MARK: Edits that do not come from the letter keys
+
+    /// A dictation, a snippet, Catch-Up, or the voice deck's own Space and Return.
+    func insert(_ text: String) {
+        pushUndoSnapshot()
+        document.storage.insertText(text)
+        externalEditHappened()
+    }
+
+    func deleteBackward() {
+        guard document.storage.hasText else { return }
+        pushUndoSnapshot()
+        document.storage.deleteBackward()
+        externalEditHappened()
+    }
+
+    func deleteWord() {
+        let count = YapBackspaceEngine.wordDeletionLength(in: document.storage.textBeforeCursor)
+        guard count > 0 else { return }
+        pushUndoSnapshot()
+        for _ in 0..<count {
+            document.storage.deleteBackward()
+        }
+        externalEditHappened()
+    }
+
+    func clear() {
+        pushUndoSnapshot()
+        document.storage.setText("")
+        showsResultActions = false
+        externalEditHappened()
+    }
+
+    /// "Reset Text": the text and everything Undo remembers.
+    func reset() {
+        document.storage.setText("")
+        undoStack = []
+        canUndo = false
+        showsResultActions = false
+        note = nil
+        externalEditHappened()
+    }
+
+    func undo() {
+        guard let previous = undoStack.popLast() else { return }
+        document.storage.setText(previous.text, cursorGraphemeOffset: previous.cursor)
+        canUndo = !undoStack.isEmpty
+        externalEditHappened()
+    }
+
+    func flash(_ message: String) {
+        note = message
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(1.4))
+            if self?.note == message {
+                self?.note = nil
+            }
+        }
+    }
+
+    private func externalEditHappened() {
+        refresh()
+        session.noteExternalEdit()
+    }
+
+    private func refresh() {
+        let before = document.storage.textBeforeCursor
+        let after = document.storage.selection + document.storage.textAfterCursor
+        if textBefore != before { textBefore = before }
+        if textAfter != after { textAfter = after }
+    }
+
+    /// One snapshot per turn of the run loop: a correction is several deletes and an
+    /// insert, and Undo should take it back as one step.
+    private func pushUndoSnapshot() {
+        guard !snapshotTakenThisTurn else { return }
+        snapshotTakenThisTurn = true
+        DispatchQueue.main.async { [weak self] in
+            self?.snapshotTakenThisTurn = false
+        }
+        undoStack.append((document.storage.text, document.storage.cursorGraphemeOffset))
+        if undoStack.count > 25 {
+            undoStack.removeFirst()
+        }
+        if !canUndo { canUndo = true }
+    }
+}
+
 /// Settings → Keyboard → Keyboard Sandbox: the keyboard itself, to try out without leaving
-/// Yap. It is the same keyboard that appears in other apps.
+/// Yap. It is the same keyboard that appears in other apps: the SwiftUI bar and voice deck,
+/// the UIKit multi-touch key deck over it, and the callout overlay on top
+/// (`YapKeyboardSurfaceController`), typing into a document held in memory.
 ///
 /// The tab bar is hidden while this is on screen, so the keyboard sits at the bottom edge
 /// the way it does in any app, with nothing stacked under it.
 struct KeyboardSandboxView: View {
     @EnvironmentObject private var model: YapAppModel
     @Environment(\.colorScheme) private var colorScheme
-
-    @State private var sandboxText: String = ""
-    @State private var undoStack: [String] = []
-    @State private var keyboardHeight: CGFloat = YapKeyboardMetrics.voiceDeckHeight
-    @State private var note: String? = nil
-    /// The bar offers Copy and Insert Again for the dictation that was just inserted.
-    @State private var showsResultActions = false
-
-    private var wordCount: Int {
-        sandboxText.split(whereSeparator: { $0.isWhitespace || $0.isNewline }).count
-    }
+    @StateObject private var sandbox = KeyboardSandboxModel()
 
     var body: some View {
         List {
@@ -34,14 +261,18 @@ struct KeyboardSandboxView: View {
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
                 Button("Reset Text") {
-                    resetText()
+                    sandbox.reset()
                 }
-                .disabled(sandboxText.isEmpty && undoStack.isEmpty)
+                .disabled(sandbox.text.isEmpty && !sandbox.canUndo)
                 .accessibilityIdentifier("keyboard_sandbox_reset")
             }
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
             keyboardPanel
+        }
+        .onAppear {
+            // The Mic key on the letter deck: back to voice, and listen.
+            sandbox.session.onMicTap = { startSandboxDictation(.tap) }
         }
         .onDisappear {
             // Leaving with the microphone open would leave a dictation with nowhere to go.
@@ -58,12 +289,15 @@ struct KeyboardSandboxView: View {
             ScrollView {
                 // Read-only on purpose: the system keyboard would cover the one being tried out.
                 Group {
-                    if sandboxText.isEmpty {
+                    if sandbox.text.isEmpty {
                         Text("Type on the keys, hold the mic and talk, or tap it for hands-free.")
                             .foregroundStyle(.tertiary)
                     } else {
-                        Text(sandboxText)
-                            .foregroundStyle(.primary)
+                        // The cursor is drawn in, so the space bar's trackpad can be seen
+                        // moving it.
+                        Text(sandbox.textBefore).foregroundStyle(.primary)
+                            + Text("|").foregroundStyle(.tint)
+                            + Text(sandbox.textAfter).foregroundStyle(.primary)
                     }
                 }
                 .font(.body)
@@ -72,27 +306,25 @@ struct KeyboardSandboxView: View {
             .frame(minHeight: 96, maxHeight: 168)
             .accessibilityElement(children: .ignore)
             .accessibilityLabel("Sandbox text")
-            .accessibilityValue(sandboxText)
+            .accessibilityValue(sandbox.text)
             .accessibilityIdentifier("keyboard_sandbox_editor")
 
-            if !sandboxText.isEmpty {
+            if !sandbox.text.isEmpty {
                 HStack {
-                    Text("\(wordCount) words")
+                    Text("\(sandbox.wordCount) words")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                         .monospacedDigit()
                     Spacer()
                     Button("Copy") {
-                        model.copyToClipboard(sandboxText)
-                        flash("Copied")
+                        model.copyToClipboard(sandbox.text)
+                        sandbox.flash("Copied")
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
                     .accessibilityIdentifier("keyboard_sandbox_copy")
                     Button("Clear") {
-                        pushUndoSnapshot()
-                        sandboxText = ""
-                        showsResultActions = false
+                        sandbox.clear()
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
@@ -100,9 +332,48 @@ struct KeyboardSandboxView: View {
                 }
                 .font(.subheadline)
             }
+
+            fieldSwitcher
+
+            Picker("Keyboard Appearance", selection: $sandbox.appearance) {
+                Text("Auto").tag(YapKeyboardAppearanceMode.default)
+                Text("Light").tag(YapKeyboardAppearanceMode.light)
+                Text("Dark").tag(YapKeyboardAppearanceMode.dark)
+            }
+            .pickerStyle(.segmented)
+            .accessibilityIdentifier("keyboard_sandbox_appearance")
         } footer: {
-            Text("This is the same keyboard that appears in other apps. Nothing typed here is kept.")
+            Text("This is the same keyboard that appears in other apps. Pick a field type to see the keys an app would get for it. Nothing typed here is kept.")
         }
+    }
+
+    /// One pill per kind of field: each brings up the letter keys laid out for it.
+    private var fieldSwitcher: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(KeyboardSandboxField.allCases) { field in
+                    let isOn = sandbox.field == field
+                    Button {
+                        if isOn {
+                            sandbox.session.isDeckActive = true
+                        } else {
+                            sandbox.field = field
+                        }
+                    } label: {
+                        Text(field.rawValue)
+                            .font(.subheadline.weight(isOn ? .semibold : .regular))
+                            .foregroundStyle(isOn ? Color.white : Color.primary)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
+                            .background(isOn ? Color.accentColor : Color(uiColor: .tertiarySystemFill), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityAddTraits(isOn ? .isSelected : [])
+                    .accessibilityIdentifier("keyboard_sandbox_field_\(field.rawValue.lowercased())")
+                }
+            }
+        }
+        .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 0))
     }
 
     /// Whether dictating from the keyboard in another app would work right now.
@@ -137,21 +408,37 @@ struct KeyboardSandboxView: View {
 
     // MARK: - Live Keyboard
 
+    /// The whole keyboard, stacked as it is in the extension: SwiftUI bar and voice deck,
+    /// the UIKit key deck over it, and the callout overlay on top.
     private var keyboardPanel: some View {
-        let palette = YapKeyboardPalette.resolve(colorScheme)
-        return YapKeyboardView(
+        let palette = YapKeyboardPalette.resolve(sandbox.scheme(fallback: colorScheme))
+        return YapKeyboardSurfaceRepresentable(session: sandbox.session) {
+            keyboardChrome
+        }
+        .frame(height: sandbox.keyboardHeight)
+        .padding(.horizontal, 3)
+        .padding(.top, 6)
+        .padding(.bottom, 4)
+        // The keyboard's own backdrop, edge to edge and down under the home indicator, the
+        // way a keyboard sits in any app. The tab bar is hidden on this page.
+        .background(palette.backdrop.ignoresSafeArea(edges: .bottom))
+    }
+
+    private var keyboardChrome: some View {
+        YapKeyboardView(
             phase: model.sandboxPhase,
             liveText: model.livePartialText,
             audioLevel: model.audioLevel,
-            note: note,
-            showsResultActions: showsResultActions && model.sandboxLastResult != nil,
+            note: sandbox.note,
+            showsResultActions: sandbox.showsResultActions && model.sandboxLastResult != nil,
             needsInputModeSwitchKey: false,
-            canUndo: !undoStack.isEmpty,
+            canUndo: sandbox.canUndo,
             snippets: model.settings.activeSnippets,
             turns: model.turns,
             privacyLockEnabled: model.settings.privacyLockEnabled,
             defaultCatchUpWindow: model.settings.defaultCatchUpWindow,
             paintsBackdrop: false,
+            typing: sandbox.session,
             actions: YapKeyboardActions(
                 onVoiceTap: {
                     if model.sandboxPhase.isListening {
@@ -178,114 +465,52 @@ struct KeyboardSandboxView: View {
                     }
                 },
                 onInsertText: {
-                    showsResultActions = false
-                    insertIntoSandbox($0)
+                    sandbox.showsResultActions = false
+                    sandbox.insert($0)
                 },
                 onDeleteBackward: {
-                    showsResultActions = false
-                    deleteLastCharacter()
+                    sandbox.showsResultActions = false
+                    sandbox.deleteBackward()
                 },
                 onDeleteWord: {
-                    showsResultActions = false
-                    deleteLastWord()
+                    sandbox.showsResultActions = false
+                    sandbox.deleteWord()
                 },
                 onNewLine: {
-                    showsResultActions = false
-                    insertIntoSandbox("\n")
+                    sandbox.showsResultActions = false
+                    sandbox.insert("\n")
                 },
-                onUndo: { performUndo() },
+                onUndo: { sandbox.undo() },
                 onCopyLast: {
                     if let last = model.sandboxLastResult {
                         model.copyToClipboard(last)
-                        flash("Copied")
+                        sandbox.flash("Copied")
                     }
                 },
                 onInsertLastAgain: {
                     if let last = model.sandboxLastResult {
-                        insertIntoSandbox(last + " ")
-                        flash("Inserted")
+                        sandbox.insert(last + " ")
+                        sandbox.flash("Inserted")
                     }
                 },
                 onCatchUpWindowChange: { model.setCatchUpWindow($0) },
                 onNextKeyboard: nil,
                 onLayoutChange: { isQwerty, drawerOpen in
                     withAnimation(.snappy(duration: 0.2)) {
-                        keyboardHeight = YapKeyboardMetrics.height(isQwerty: isQwerty, drawerOpen: drawerOpen)
+                        sandbox.isQwerty = isQwerty
+                        sandbox.drawerOpen = drawerOpen
                     }
                 }
             )
         )
-        .frame(height: keyboardHeight)
-        .padding(.horizontal, 3)
-        .padding(.top, 6)
-        .padding(.bottom, 4)
-        // The keyboard's own backdrop, edge to edge and down under the home indicator, the
-        // way a keyboard sits in any app. The tab bar is hidden on this page.
-        .background(palette.backdrop.ignoresSafeArea(edges: .bottom))
     }
 
     private func startSandboxDictation(_ trigger: YapDictationTrigger) {
-        showsResultActions = false
+        sandbox.showsResultActions = false
         model.sandboxStart(trigger: trigger) { dictated in
-            insertIntoSandbox(dictated + " ")
-            showsResultActions = true
-            flash(model.settings.autoCopyDictations ? "Inserted · Copied" : "Inserted")
+            sandbox.insert(dictated + " ")
+            sandbox.showsResultActions = true
+            sandbox.flash(model.settings.autoCopyDictations ? "Inserted · Copied" : "Inserted")
         }
-    }
-
-    // MARK: - Sandbox Text Helpers
-
-    private func flash(_ message: String) {
-        note = message
-        Task { @MainActor in
-            try? await Task.sleep(for: .seconds(1.4))
-            if note == message {
-                note = nil
-            }
-        }
-    }
-
-    private func pushUndoSnapshot() {
-        undoStack.append(sandboxText)
-        if undoStack.count > 25 {
-            undoStack.removeFirst()
-        }
-    }
-
-    private func insertIntoSandbox(_ text: String) {
-        pushUndoSnapshot()
-        sandboxText.append(text)
-    }
-
-    private func deleteLastCharacter() {
-        guard !sandboxText.isEmpty else { return }
-        pushUndoSnapshot()
-        sandboxText.removeLast()
-    }
-
-    private func deleteLastWord() {
-        guard !sandboxText.isEmpty else { return }
-        pushUndoSnapshot()
-        var s = sandboxText
-        while let last = s.last, last.isWhitespace {
-            s.removeLast()
-        }
-        while let last = s.last, !last.isWhitespace {
-            s.removeLast()
-        }
-        sandboxText = s
-    }
-
-    private func performUndo() {
-        guard let previous = undoStack.popLast() else { return }
-        sandboxText = previous
-    }
-
-    /// "Reset Text": the editor and everything Undo remembers.
-    private func resetText() {
-        sandboxText = ""
-        undoStack = []
-        showsResultActions = false
-        note = nil
     }
 }

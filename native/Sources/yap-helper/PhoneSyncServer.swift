@@ -187,6 +187,9 @@ final class YapPhoneSyncServer: @unchecked Sendable {
     static let requestTimeout: TimeInterval = 15
     /// How long answering and sending the reply may take.
     static let responseTimeout: TimeInterval = 30
+    /// How long a caller that was refused before it finished sending is still read from, so the
+    /// refusal reaches it instead of a reset. Nothing read in that time is kept.
+    static let lingerTimeout: TimeInterval = 3
 
     /// Called on the server's queue whenever `status` changes.
     var onStatus: ((Status) -> Void)?
@@ -211,13 +214,14 @@ final class YapPhoneSyncServer: @unchecked Sendable {
     /// Touched only on `queue`.
     private final class Session: @unchecked Sendable {
         let connection: NWConnection
-        var accumulator = PhoneSyncHTTPAccumulator()
+        var accumulator: PhoneSyncHTTPAccumulator
         var deadline: DispatchWorkItem?
         var answering = false
         var closed = false
 
-        init(_ connection: NWConnection) {
+        init(_ connection: NWConnection, admission: @escaping PhoneSyncHTTPAccumulator.Admission) {
             self.connection = connection
+            accumulator = PhoneSyncHTTPAccumulator(admission: admission)
         }
     }
 
@@ -368,7 +372,8 @@ final class YapPhoneSyncServer: @unchecked Sendable {
             connection.cancel()
             return
         }
-        let session = Session(connection)
+        // A photo's larger body is taken only from a paired iPhone: asked once the headers are in.
+        let session = Session(connection) { [engine] in engine.refusalBeforeBody(of: $0) }
         sessions[ObjectIdentifier(session)] = session
         connection.stateUpdateHandler = { [weak self, weak session] state in
             guard let self, let session else { return }
@@ -405,7 +410,9 @@ final class YapPhoneSyncServer: @unchecked Sendable {
             case .request(let request):
                 self.answer(request, on: session)
             case .failure(let status, let message):
-                self.send(.error(status, message), on: session)
+                let headers = status == 401 ? ["WWW-Authenticate": "Bearer"] : [:]
+                // Refused, perhaps with a body still on its way: answer now and keep none of it.
+                self.send(.error(status, message, headers: headers), on: session, lingering: true)
             case .incomplete:
                 if isComplete || error != nil {
                     self.close(session)
@@ -443,10 +450,17 @@ final class YapPhoneSyncServer: @unchecked Sendable {
         }
     }
 
-    private func send(_ response: PhoneSyncHTTPResponse, on session: Session, keepDeadline: Bool = false) {
+    private func send(
+        _ response: PhoneSyncHTTPResponse, on session: Session, keepDeadline: Bool = false, lingering: Bool = false
+    ) {
         guard !session.closed else { return }
         session.answering = true
-        if !keepDeadline {
+        if lingering {
+            setDeadline(session, after: Self.lingerTimeout) { [weak self, weak session] in
+                guard let self, let session else { return }
+                self.close(session)
+            }
+        } else if !keepDeadline {
             setDeadline(session, after: Self.responseTimeout) { [weak self, weak session] in
                 guard let self, let session else { return }
                 self.close(session)
@@ -454,10 +468,27 @@ final class YapPhoneSyncServer: @unchecked Sendable {
         }
         session.connection.send(
             content: response.serialized(), contentContext: .finalMessage, isComplete: true,
-            completion: .contentProcessed { [weak self, weak session] _ in
+            completion: .contentProcessed { [weak self, weak session] error in
                 guard let self, let session else { return }
-                self.close(session)
+                // Closing with unread bytes waiting resets the connection, and the caller may
+                // never see the reply. So what it is still sending is read and dropped.
+                if !lingering || error != nil { self.close(session) }
             })
+        if lingering { discard(session) }
+    }
+
+    /// Reads and throws away what a refused caller is still sending, until it stops or the
+    /// linger deadline closes the connection. Not one byte of it is kept.
+    private func discard(_ session: Session) {
+        session.connection.receive(minimumIncompleteLength: 1, maximumLength: 64 * 1024) {
+            [weak self, weak session] _, _, isComplete, error in
+            guard let self, let session, !session.closed else { return }
+            if isComplete || error != nil {
+                self.close(session)
+            } else {
+                self.discard(session)
+            }
+        }
     }
 
     private func close(_ session: Session) {

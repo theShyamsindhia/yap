@@ -1569,9 +1569,28 @@ struct PhoneSyncHTTPAccumulator {
         var contentLength: Int
     }
 
+    /// Why a request is turned away as soon as its headers are read, before any of its body.
+    struct Refusal: Equatable, Sendable {
+        var status: Int
+        var message: String
+    }
+
+    /// Asked once, when the headers of a request to `/v1/media` have arrived: nil when the
+    /// caller is a paired iPhone, otherwise what to tell it. Only a caller let through here may
+    /// send the 10 MB body photos are allowed. With nothing to ask, nobody may.
+    typealias Admission = @Sendable (PhoneSyncHTTPRequest) -> Refusal?
+
+    private let admission: Admission?
     private var buffer = Data()
     private var head: Head?
     private var finished: Result?
+
+    init(admission: Admission? = nil) {
+        self.admission = admission
+    }
+
+    /// How many bytes are being held. Once a request is refused this stops growing.
+    var bufferedBytes: Int { buffer.count }
 
     mutating func append(_ data: Data) -> Result {
         if let finished { return finished }
@@ -1588,7 +1607,7 @@ struct PhoneSyncHTTPAccumulator {
                 return buffer.count > PhoneSyncProtocol.maxHeaderBytes
                     ? .failure(status: 431, message: "Request headers are too large") : .incomplete
             }
-            switch Self.parseHead(buffer.subdata(in: buffer.startIndex..<terminator.lowerBound)) {
+            switch Self.parseHead(buffer.subdata(in: buffer.startIndex..<terminator.lowerBound), admission: admission) {
             case .failure(let status, let message):
                 return .failure(status: status, message: message)
             case .success(let request, let contentLength):
@@ -1618,7 +1637,7 @@ struct PhoneSyncHTTPAccumulator {
         !text.isEmpty && text.unicodeScalars.allSatisfy(tokenCharacters.contains)
     }
 
-    private static func parseHead(_ data: Data) -> HeadResult {
+    private static func parseHead(_ data: Data, admission: Admission?) -> HeadResult {
         guard let text = String(data: data, encoding: .utf8),
               text.unicodeScalars.allSatisfy({ $0.value >= 0x20 && $0.value != 0x7F || $0 == "\r" || $0 == "\n" || $0 == "\t" })
         else { return .failure(status: 400, message: "Malformed request") }
@@ -1666,13 +1685,23 @@ struct PhoneSyncHTTPAccumulator {
         }
 
         let method = parts[0]
+        let request = PhoneSyncHTTPRequest(method: method, path: path, headers: headers)
+        // Photos for `/v1/media` may be larger than everything else, but only from a paired
+        // iPhone. Who is asking is settled here, from the headers alone, so a stranger is
+        // answered at once and none of what it sends after them is kept.
+        var admitted = false
+        if path == PhoneSyncMedia.path, let admission {
+            if let refusal = admission(request) {
+                return .failure(status: refusal.status, message: refusal.message)
+            }
+            admitted = true
+        }
         var contentLength = 0
         if let raw = headers["content-length"] {
             guard !raw.isEmpty, raw.count <= 10, raw.unicodeScalars.allSatisfy({ ("0"..."9").contains($0) }),
                   let length = Int(raw)
             else { return .failure(status: 400, message: "Malformed Content-Length") }
-            // Photos for `/v1/media` may be larger than everything else.
-            let limit = PhoneSyncMedia.bodyLimit(forPath: path)
+            let limit = PhoneSyncMedia.bodyLimit(forPath: path, method: method, authorized: admitted)
             guard length <= limit else {
                 return .failure(status: 413, message: "Request body is larger than \(limit / (1024 * 1024)) MB")
             }
@@ -1680,8 +1709,7 @@ struct PhoneSyncHTTPAccumulator {
         } else if method == "POST" || method == "PUT" || method == "PATCH" {
             return .failure(status: 411, message: "Content-Length is required")
         }
-        return .success(
-            PhoneSyncHTTPRequest(method: method, path: path, headers: headers), contentLength: contentLength)
+        return .success(request, contentLength: contentLength)
     }
 }
 
@@ -1816,6 +1844,16 @@ final class PhoneSyncEngine: @unchecked Sendable {
                 id: id, ifNoneMatch: request.headers["if-none-match"],
                 environment: await host.vibesEnvironment(), now: host.now())
         }
+    }
+
+    /// What the socket asks when the headers of a `/v1/media` request have arrived and none of
+    /// its body has been kept: nil for a paired iPhone, otherwise the refusal to send at once.
+    /// The same two checks `respond` makes, made early enough that an unpaired caller cannot
+    /// have this Mac hold megabytes for it. Any thread.
+    func refusalBeforeBody(of request: PhoneSyncHTTPRequest) -> PhoneSyncHTTPAccumulator.Refusal? {
+        guard request.headers["origin"] == nil else { return .init(status: 403, message: "Forbidden") }
+        guard authenticate(request) != nil else { return .init(status: 401, message: "Unauthorized") }
+        return nil
     }
 
     private func authenticate(_ request: PhoneSyncHTTPRequest) -> PhoneSyncDevice? {

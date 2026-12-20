@@ -11,9 +11,11 @@ import Foundation
 //   - Dictations reach the Mac with every sync and are counted there. Only the ones made
 //     after the Mac's snapshot was generated are added, so nothing is counted twice.
 //   - Turns and dictations that came from the Mac are left out: the Mac already counted them.
+//   - A photo taken in Yap and chosen as a day's cover is that day's cover, over the Mac's.
 //
 // With Privacy Lock on, nothing that was said is shown: meeting summaries and highlights are
-// removed, and every Ambient moment heard on this iPhone becomes a "Locked moment" with no
+// removed, a day's cover made from a photo with writing in it or of an Ambient moment is left
+// out, and every Ambient moment heard on this iPhone becomes a "Locked moment" with no
 // moods, sounds or words, exactly as the Mac lists a moment its Ambient Vault has sealed.
 
 public enum YapLocalVibesBuilder {
@@ -37,6 +39,14 @@ public enum YapLocalVibesBuilder {
     /// - Parameters:
     ///   - mac: the last `GET /v1/vibes` answer, or `nil` when no Mac is paired.
     ///   - sessions: meetings recorded on this iPhone, for their titles.
+    ///   - visualMoments: photos taken in Yap. One chosen as a day's cover becomes that
+    ///     day's album art (`applyingDayCovers`).
+    ///   - privateCoverArtworkIDs: the Mac's artwork of days whose cover it made from a
+    ///     photo Privacy Lock hides (`YapSharedStore.privateCoverArtworkIDs`). Left out of
+    ///     Vibes while the lock is on.
+    ///   - privateCoverDays: the days such a photo was sent to the Mac to be the cover of
+    ///     (`YapSharedStore.privateCoverDays`). The Mac's cover of those days is left out of
+    ///     Vibes while the lock is on, answered for or not.
     ///   - calendar: the device calendar. Days are counted in the Mac's time zone when a
     ///     Mac snapshot names one, so a local day lines up with the Mac's day.
     public static func snapshot(
@@ -44,6 +54,9 @@ public enum YapLocalVibesBuilder {
         turns: [YapTranscriptTurn],
         dictations: [YapDictationItem],
         sessions: [YapMeetingSession] = [],
+        visualMoments: [YapVisualMoment] = [],
+        privateCoverArtworkIDs: Set<String> = [],
+        privateCoverDays: [YapPrivateCoverDay] = [],
         privacyLockEnabled: Bool,
         now: Date = Date(),
         calendar: Calendar = .current
@@ -66,7 +79,15 @@ public enum YapLocalVibesBuilder {
             now: now,
             calendar: calendar
         )
-        let merged = merge(mac: mac, local: local, now: now, calendar: calendar)
+        let merged = applyingDayCovers(
+            to: merge(mac: mac, local: local, now: now, calendar: calendar),
+            moments: visualMoments,
+            privacyLockEnabled: privacyLockEnabled,
+            privateCoverArtworkIDs: privateCoverArtworkIDs,
+            privateCoverDays: privateCoverDays,
+            now: now,
+            calendar: calendar
+        )
         return privacyLockEnabled ? redacted(merged) : merged
     }
 

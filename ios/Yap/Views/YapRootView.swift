@@ -71,6 +71,8 @@ struct YapRootView: View {
                 isShowingOnboarding = true
             }
         }
+        // Yap's camera, wherever it was asked for.
+        .modifier(YapCameraCaptureHost())
     }
 }
 

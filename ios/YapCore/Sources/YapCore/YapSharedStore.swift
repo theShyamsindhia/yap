@@ -116,6 +116,9 @@ public final class YapSharedStore: @unchecked Sendable {
         case meetingActivity = "yap.shared.meetingActivity.v1"
         case computePreference = "yap.shared.computePreference.v1"
         case onboarding = "yap.shared.onboarding.v1"
+        case visualMoments = "yap.shared.visualMoments.v1"
+        case formerPrivateCovers = "yap.shared.formerPrivateCovers.v1"
+        case privateCoverDays = "yap.shared.privateCoverDays.v1"
     }
 
     public let appGroupID: String
@@ -128,6 +131,13 @@ public final class YapSharedStore: @unchecked Sendable {
     private let decoder: JSONDecoder
     private let lock = NSLock()
     private let notifier: YapDarwinNotifier?
+    /// The photo records as last read, and the state of their file then.
+    private var visualMomentCache: (stamp: VisualMomentFileStamp, moments: [YapVisualMoment])?
+
+    private struct VisualMomentFileStamp: Equatable {
+        var modified: Date
+        var bytes: Int
+    }
 
     public init(
         appGroupID: String = YapSharedStore.defaultAppGroupID,
@@ -752,6 +762,58 @@ public final class YapSharedStore: @unchecked Sendable {
         lock.lock()
         removeUnlocked(for: .bookmarks)
         lock.unlock()
+    }
+
+    // MARK: - Visual Moments
+    // The records only. Their photos, the limits and everything built on these two are in
+    // `YapVisualCaptureModels.swift`.
+
+    /// Catch-Up asks for these with every turn and every time Yap Keyboard draws its
+    /// drawer, so the file is only read again when it has changed: here, or in the other
+    /// process.
+    func loadVisualMomentRecords() -> [YapVisualMoment] {
+        lock.lock()
+        defer { lock.unlock() }
+        let values = try? fileURL(for: .visualMoments)
+            .resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey])
+        let stamp = values?.contentModificationDate.map {
+            VisualMomentFileStamp(modified: $0, bytes: values?.fileSize ?? 0)
+        }
+        if let stamp, let cached = visualMomentCache, cached.stamp == stamp {
+            return cached.moments
+        }
+        let moments = loadUnlocked([YapVisualMoment].self, for: .visualMoments) ?? []
+        visualMomentCache = stamp.map { ($0, moments) }
+        return moments
+    }
+
+    func saveVisualMomentRecords(_ moments: [YapVisualMoment]) {
+        save(moments, for: .visualMoments, mirrorToDefaults: false)
+        lock.lock()
+        visualMomentCache = nil
+        lock.unlock()
+        notifier?.post(.storeUpdated)
+    }
+
+    /// The Mac's artwork of days whose cover it made from a private photo, kept apart from
+    /// the photos so it outlasts them (`privateCoverArtworkIDs`).
+    func loadFormerPrivateCoverArtworkIDs() -> [String] {
+        (load([String].self, for: .formerPrivateCovers) ?? []).filter(YapArtwork.isValidID)
+    }
+
+    func saveFormerPrivateCoverArtworkIDs(_ ids: [String]) {
+        guard ids != loadFormerPrivateCoverArtworkIDs() else { return }
+        save(ids, for: .formerPrivateCovers, mirrorToDefaults: false)
+    }
+
+    /// The days a private photo was sent to the Mac to be the cover of (`privateCoverDays`).
+    func loadPrivateCoverDayRecords() -> [YapPrivateCoverDay] {
+        load([YapPrivateCoverDay].self, for: .privateCoverDays) ?? []
+    }
+
+    func savePrivateCoverDayRecords(_ days: [YapPrivateCoverDay]) {
+        guard days != loadPrivateCoverDayRecords() else { return }
+        save(days, for: .privateCoverDays, mirrorToDefaults: false)
     }
 
     // MARK: - Low-Level Persistence

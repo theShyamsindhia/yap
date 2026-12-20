@@ -558,9 +558,16 @@ private struct VibeDayCard: View {
                 palette: day.displayPalette,
                 glyph: day.glyph,
                 glyphSize: 44,
-                cornerRadius: 14
+                cornerRadius: 14,
+                localCoverFilename: day.localCoverFilename
             )
             .frame(width: Self.width, height: Self.width)
+            .overlay(alignment: .topTrailing) {
+                // The cover is a photo taken that day, not painted art.
+                if day.localCoverFilename != nil {
+                    YapRealPhotoBadge()
+                }
+            }
 
             VStack(alignment: .leading, spacing: 2) {
                 Text(label)
@@ -757,7 +764,8 @@ struct VibeAllDaysView: View {
                         palette: day.displayPalette,
                         glyph: day.glyph,
                         glyphSize: 20,
-                        cornerRadius: 10
+                        cornerRadius: 10,
+                        localCoverFilename: day.localCoverFilename
                     )
                     .frame(width: 56, height: 56)
                     VStack(alignment: .leading, spacing: 3) {

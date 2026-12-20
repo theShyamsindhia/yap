@@ -121,7 +121,8 @@ final class YapAppModel: ObservableObject {
 
     let store: YapSharedStore
     let formatter = YapTextFormatter()
-    let recapEngine = YapQuickRecapEngine()
+    /// Catch-Up reads the text of recent whiteboard and slide photos along with the turns.
+    let recapEngine = YapQuickRecapEngine(visualMomentSource: { YapSharedStore.shared.loadVisualMoments() })
     let speechService = YapSpeechService()
     let sync: YapSyncManager
     let modelStorage: YapModelStorageManager
@@ -153,6 +154,8 @@ final class YapAppModel: ObservableObject {
         var privacyLockEnabled: Bool
         /// Turns drop out of the window as time passes, even when nobody speaks.
         var minute: Int
+        /// A photo's text is part of the summary.
+        var visualRevision: Int
     }
 
     private var context: DictationContext?
@@ -239,6 +242,7 @@ final class YapAppModel: ObservableObject {
         publishDictationActivity(false)
         notifier.activate()
         vibes.attach(to: self)
+        YapVisualCaptureService.shared.attach(to: self)
 
         let info = Bundle.main.infoDictionary
         yapLog(.app, "launch", [
@@ -353,7 +357,7 @@ final class YapAppModel: ObservableObject {
 
     // MARK: - Deep Links
     // `yap://dictate`, `yap://quick-dictate`, `yap://island-dictate`, `yap://catchup`,
-    // `yap://keyboard`, and from the Live Activity: `yap://mark-moment`, `yap://stop-session`,
+    // `yap://keyboard`, `yap://camera`, and from the Live Activity: `yap://mark-moment`, `yap://stop-session`,
     // `yap://finish-dictation`, `yap://cancel-dictation`, `yap://live-session`.
 
     func handleIncomingURL(_ url: URL) {
@@ -399,6 +403,8 @@ final class YapAppModel: ObservableObject {
             showCatchUp()
         case "keyboard":
             selectedTab = .keyboard
+        case "camera":
+            YapVisualCaptureService.shared.openCamera(from: .link)
         #if DEBUG
         case "neural-self-test":
             // Runs each bundled Core ML model once and logs the outcome. Debug builds only.
@@ -1742,7 +1748,8 @@ final class YapAppModel: ObservableObject {
             latestTurn: turns.last?.id,
             window: settings.defaultCatchUpWindow,
             privacyLockEnabled: settings.privacyLockEnabled,
-            minute: Int(now.timeIntervalSince1970 / 60)
+            minute: Int(now.timeIntervalSince1970 / 60),
+            visualRevision: YapVisualCaptureService.shared.revision
         )
         if let current = liveActivityCatchUp, current.key == key {
             return current.value

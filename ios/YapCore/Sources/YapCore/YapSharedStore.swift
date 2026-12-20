@@ -113,6 +113,7 @@ public final class YapSharedStore: @unchecked Sendable {
         case keyboardDelivery = "yap.shared.keyboardDelivery.v1"
         case keyboardDeliveryAck = "yap.shared.keyboardDeliveryAck.v1"
         case dictationActivity = "yap.shared.dictationActivity.v1"
+        case visualMoments = "yap.shared.visualMoments.v1"
     }
 
     public let appGroupID: String
@@ -125,6 +126,13 @@ public final class YapSharedStore: @unchecked Sendable {
     private let decoder: JSONDecoder
     private let lock = NSLock()
     private let notifier: YapDarwinNotifier?
+    /// The photo records as last read, and the state of their file then.
+    private var visualMomentCache: (stamp: VisualMomentFileStamp, moments: [YapVisualMoment])?
+
+    private struct VisualMomentFileStamp: Equatable {
+        var modified: Date
+        var bytes: Int
+    }
 
     public init(
         appGroupID: String = YapSharedStore.defaultAppGroupID,
@@ -629,6 +637,37 @@ public final class YapSharedStore: @unchecked Sendable {
         lock.lock()
         removeUnlocked(for: .bookmarks)
         lock.unlock()
+    }
+
+    // MARK: - Visual Moments
+    // The records only. Their photos, the limits and everything built on these two are in
+    // `YapVisualCaptureModels.swift`.
+
+    /// Catch-Up asks for these with every turn and every time Yap Keyboard draws its
+    /// drawer, so the file is only read again when it has changed: here, or in the other
+    /// process.
+    func loadVisualMomentRecords() -> [YapVisualMoment] {
+        lock.lock()
+        defer { lock.unlock() }
+        let values = try? fileURL(for: .visualMoments)
+            .resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey])
+        let stamp = values?.contentModificationDate.map {
+            VisualMomentFileStamp(modified: $0, bytes: values?.fileSize ?? 0)
+        }
+        if let stamp, let cached = visualMomentCache, cached.stamp == stamp {
+            return cached.moments
+        }
+        let moments = loadUnlocked([YapVisualMoment].self, for: .visualMoments) ?? []
+        visualMomentCache = stamp.map { ($0, moments) }
+        return moments
+    }
+
+    func saveVisualMomentRecords(_ moments: [YapVisualMoment]) {
+        save(moments, for: .visualMoments, mirrorToDefaults: false)
+        lock.lock()
+        visualMomentCache = nil
+        lock.unlock()
+        notifier?.post(.storeUpdated)
     }
 
     // MARK: - Low-Level Persistence

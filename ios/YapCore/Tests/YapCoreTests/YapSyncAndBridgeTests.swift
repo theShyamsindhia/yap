@@ -73,7 +73,7 @@ final class YapSyncAndBridgeTests: XCTestCase {
 
         XCTAssertEqual(
             Set(root.keys),
-            ["deviceId", "deviceName", "since", "dictations", "vocabulary", "snippets", "ambientTurns"]
+            ["deviceId", "deviceName", "since", "dictations", "vocabulary", "snippets", "ambientTurns", "learnedCorrections"]
         )
         XCTAssertEqual(root["deviceId"] as? String, "device-1")
         XCTAssertEqual(root["since"] as? Double, 1_734_500_000)

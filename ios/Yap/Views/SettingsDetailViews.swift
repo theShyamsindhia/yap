@@ -365,3 +365,136 @@ struct SnippetsSettingsView: View {
         }
     }
 }
+
+// MARK: - Learned Corrections
+
+/// Settings → Learned Corrections: the sound-alikes Yap for Mac has learned from the edits
+/// made after dictating, synced here so the iPhone's dictations get them too. Forgetting one
+/// turns it off on the Mac as well.
+struct LearnedCorrectionsView: View {
+    @EnvironmentObject private var model: YapAppModel
+    @EnvironmentObject private var sync: YapSyncManager
+
+    var body: some View {
+        Group {
+            if model.learnedCorrections.isEmpty {
+                emptyState
+            } else {
+                list
+            }
+        }
+        .navigationTitle("Learned Corrections")
+        .navigationBarTitleDisplayMode(.inline)
+        .refreshable {
+            // In a task of its own: the list redraws when the sync lands, and SwiftUI
+            // cancels a refresh action whose view was redrawn.
+            let sync = sync
+            await Task { await sync.syncNow(full: false) }.value
+        }
+    }
+
+    private var list: some View {
+        List {
+            Section {
+                ForEach(model.learnedCorrections) { correction in
+                    LearnedCorrectionRow(correction: correction)
+                        // A full swipe is not enough: forgetting also mutes it on the Mac.
+                        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                            Button(role: .destructive) {
+                                YapHaptics.light()
+                                withAnimation {
+                                    model.forgetLearnedCorrection(correction)
+                                }
+                            } label: {
+                                Label("Forget", systemImage: "trash")
+                            }
+                            .accessibilityIdentifier("learned_forget_button")
+                        }
+                }
+            } footer: {
+                Text(footer)
+            }
+        }
+        .accessibilityIdentifier("learned_corrections_list")
+    }
+
+    private var footer: String {
+        let mac = sync.state.macName ?? "your Mac"
+        return "Yap learns these on \(mac) from the edits you make after dictating. Swipe one to forget it. It is then turned off on \(mac) too, and Yap won't learn it again by itself."
+    }
+
+    private var emptyState: some View {
+        ContentUnavailableView {
+            Label("No Learned Corrections", systemImage: "wand.and.stars")
+        } description: {
+            Text(sync.isPaired
+                ? "When you fix a word after dictating on your Mac, Yap learns it and brings it here."
+                : "Yap for Mac learns from the words you fix after dictating. Pair your Mac to bring what it has learned to this iPhone.")
+        } actions: {
+            if !sync.isPaired {
+                NavigationLink {
+                    MacSyncView()
+                } label: {
+                    Text("Pair Mac")
+                }
+                .buttonStyle(.bordered)
+                .accessibilityIdentifier("learned_pair_mac")
+            }
+        }
+        .accessibilityIdentifier("learned_corrections_empty")
+    }
+}
+
+private struct LearnedCorrectionRow: View {
+    let correction: YapLearnedCorrection
+
+    var body: some View {
+        HStack(alignment: .center, spacing: 12) {
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Text(correction.heard)
+                        .foregroundStyle(.secondary)
+                    Image(systemName: "arrow.right")
+                        .font(.footnote.weight(.semibold))
+                        .foregroundStyle(.tertiary)
+                        .accessibilityHidden(true)
+                    Text(correction.intended)
+                        .fontWeight(.medium)
+                }
+                .lineLimit(1)
+                if let detail {
+                    Text(detail)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+            }
+            Spacer(minLength: 8)
+            if let kind = correction.kind {
+                Text(kind.displayLabel)
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(Color(uiColor: .tertiarySystemFill), in: Capsule())
+            }
+        }
+        .padding(.vertical, 2)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(spoken)
+    }
+
+    /// A contextual correction says where it applies; the others apply everywhere.
+    private var detail: String? {
+        guard correction.isContextual else { return nil }
+        let words = (correction.contextBefore + correction.contextAfter).prefix(4)
+        return words.isEmpty ? "Only where the sentence fits" : "Near " + words.joined(separator: ", ")
+    }
+
+    private var spoken: String {
+        var parts = ["\(correction.heard) becomes \(correction.intended)"]
+        if let kind = correction.kind { parts.append(kind.displayLabel) }
+        if let detail { parts.append(detail) }
+        return parts.joined(separator: ", ")
+    }
+}

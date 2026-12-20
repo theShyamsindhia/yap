@@ -307,10 +307,13 @@ public enum YapDictationPipeline {
     /// The less certain learned corrections whose heard word is still in the text.
     private static func pendingHints(for result: YapDictationResult, options: YapDictationOptions) -> [YapLearnedHint] {
         guard result.hintCount > 0 else { return [] }
-        return YapLearnedCorrections.apply(
-            options.learned.filter { $0.confidence < YapLearnedCorrection.autoApplyConfidence },
-            to: result.text
-        ).hints
+        // Stage 4 already replaced what was safe to replace, so only a correction it left
+        // alone can be a hint: one the Mac is not sure of yet, or a contextual one whose
+        // context was not there. One that would replace outright is never offered again.
+        return YapLearnedCorrections.hints(
+            options.learned.filter { $0.isContextual || $0.confidence < $0.applyConfidence },
+            in: result.text
+        )
     }
 
     private static func decide(

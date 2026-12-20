@@ -19,6 +19,13 @@ struct YapRootView: View {
                 }
                 .tag(YapTab.ambient)
 
+            VibesTabView()
+                .tint(YapTheme.control)
+                .tabItem {
+                    Label("Vibes", systemImage: "sparkles")
+                }
+                .tag(YapTab.vibes)
+
             KeyboardTabView()
                 .tint(YapTheme.control)
                 .tabItem {

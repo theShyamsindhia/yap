@@ -345,6 +345,12 @@ public enum YapMoodTag: String, Codable, CaseIterable, Sendable {
     }
 }
 
+/// Where a turn was recorded, when that is not this iPhone.
+public enum YapTurnOrigin: String, Codable, Sendable {
+    /// Arrived from the paired Mac through Yap Sync.
+    case mac
+}
+
 public struct YapTranscriptTurn: Identifiable, Codable, Equatable, Sendable {
     public let id: UUID
     public var speaker: String
@@ -357,6 +363,9 @@ public struct YapTranscriptTurn: Identifiable, Codable, Equatable, Sendable {
     /// How sure the mood analyzer was, 0 to 1. `nil` for a mood that was not measured (a
     /// turn from an older build, a sample conversation).
     public var moodConfidence: Double?
+    /// `nil` for a turn heard on this iPhone. A turn the Mac sent is already counted in the
+    /// Mac's own Vibes, so the iPhone's leave it out.
+    public var origin: YapTurnOrigin?
 
     public init(
         id: UUID = UUID(),
@@ -367,7 +376,8 @@ public struct YapTranscriptTurn: Identifiable, Codable, Equatable, Sendable {
         sessionId: UUID? = nil,
         soundTags: [YapSoundTag] = [],
         moodTag: YapMoodTag? = nil,
-        moodConfidence: Double? = nil
+        moodConfidence: Double? = nil,
+        origin: YapTurnOrigin? = nil
     ) {
         self.id = id
         self.speaker = speaker
@@ -378,6 +388,7 @@ public struct YapTranscriptTurn: Identifiable, Codable, Equatable, Sendable {
         self.soundTags = soundTags
         self.moodTag = moodTag
         self.moodConfidence = moodConfidence
+        self.origin = origin
     }
 
     /// Tolerant decoding: a turn saved by an older build has no confidence, and a turn
@@ -396,6 +407,7 @@ public struct YapTranscriptTurn: Identifiable, Codable, Equatable, Sendable {
         let rawMood = try? c.decodeIfPresent(String.self, forKey: .moodTag)
         moodTag = rawMood.flatMap(YapMoodTag.init(rawValue:))
         moodConfidence = try? c.decodeIfPresent(Double.self, forKey: .moodConfidence)
+        origin = (try? c.decodeIfPresent(String.self, forKey: .origin)).flatMap(YapTurnOrigin.init(rawValue:))
     }
 }
 

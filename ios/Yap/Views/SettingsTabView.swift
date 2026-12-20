@@ -162,8 +162,19 @@ struct SettingsTabView: View {
                 }
             }
             .accessibilityIdentifier("settings_snippets")
+
+            NavigationLink {
+                LearnedCorrectionsView()
+            } label: {
+                LabeledContent {
+                    Text("\(model.learnedCorrections.count)")
+                } label: {
+                    YapRowLabel("Learned Corrections", systemImage: "wand.and.stars")
+                }
+            }
+            .accessibilityIdentifier("settings_learned_corrections")
         } footer: {
-            Text("Vocabulary and snippets sync with your Mac.")
+            Text("Vocabulary, snippets and learned corrections sync with your Mac.")
         }
     }
 

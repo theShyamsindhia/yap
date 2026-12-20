@@ -104,6 +104,7 @@ public final class YapSharedStore: @unchecked Sendable {
         case bookmarks = "yap.shared.bookmarks.v1"
         case keyboardSetup = "yap.shared.keyboardSetup.v1"
         case learnedCorrections = "yap.shared.learnedCorrections.v1"
+        case vibes = "yap.shared.vibes.v1"
     }
 
     public let appGroupID: String
@@ -281,6 +282,45 @@ public final class YapSharedStore: @unchecked Sendable {
     /// Adds or updates one correction; the newer of the two wins.
     public func upsertLearnedCorrection(_ correction: YapLearnedCorrection) {
         saveLearnedCorrections(loadLearnedCorrections() + [correction])
+    }
+
+    /// The corrections to show and to use: no tombstones, most confident first.
+    public func loadActiveLearnedCorrections() -> [YapLearnedCorrection] {
+        loadLearnedCorrections()
+            .filter(\.isUsable)
+            .sorted {
+                if $0.confidence != $1.confidence { return $0.confidence > $1.confidence }
+                return $0.id < $1.id
+            }
+    }
+
+    /// "Forget": leaves a tombstone that the next sync sends to the Mac, where it mutes the
+    /// correction for good. Returns `false` when there is no such correction to forget.
+    @discardableResult
+    public func forgetLearnedCorrection(id: String, now: Date = YapSyncClock.now()) -> Bool {
+        var corrections = loadLearnedCorrections()
+        guard let index = corrections.firstIndex(where: { $0.id == id && !$0.deleted }) else { return false }
+        corrections[index] = corrections[index].forgotten(now: now)
+        saveLearnedCorrections(corrections)
+        return true
+    }
+
+    // MARK: - Vibes
+
+    /// The Vibes the paired Mac last sent, kept so the Vibes tab opens with something on it
+    /// away from the Mac. `nil` until a first sync, and again after unpairing.
+    public func loadVibesSnapshot() -> YapVibesSnapshot? {
+        load(YapVibesSnapshot.self, for: .vibes)
+    }
+
+    public func saveVibesSnapshot(_ snapshot: YapVibesSnapshot) {
+        save(snapshot, for: .vibes, mirrorToDefaults: false)
+    }
+
+    public func clearVibesSnapshot() {
+        lock.lock()
+        removeUnlocked(for: .vibes)
+        lock.unlock()
     }
 
     // MARK: - Keyboard IPC Bridge

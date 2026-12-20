@@ -9,6 +9,8 @@ enum YapTab: Int, Hashable {
     case ambient = 1
     case keyboard = 2
     case settings = 3
+    /// Sits between Ambient and Keyboard in the tab bar.
+    case vibes = 4
 }
 
 /// The Action Button "Dictate & Copy" sheet.
@@ -107,6 +109,8 @@ final class YapAppModel: ObservableObject {
 
     // Marked Moments (Ambient & Meetings)
     @Published private(set) var bookmarks: [YapMomentBookmark] = []
+    /// Sound-alikes learned on the Mac and synced here, without the forgotten ones.
+    @Published private(set) var learnedCorrections: [YapLearnedCorrection] = []
 
     // Keyboard Sandbox
     @Published var sandboxLastResult: String? = nil
@@ -119,6 +123,8 @@ final class YapAppModel: ObservableObject {
     let modelStorage: YapModelStorageManager
     let liveActivity = YapLiveActivityManager()
     let notifier = YapLocalNotifier.shared
+    /// What the Vibes tab shows; follows this model and `sync`.
+    let vibes = YapVibesModel()
     private let moodAnalyzer = YapMoodAnalyzer()
     /// Remembers when each Ambient Alert rule last fired.
     private var alertEngine = YapAmbientAlertEngine()
@@ -183,6 +189,7 @@ final class YapAppModel: ObservableObject {
         self.turns = loadedTurns
         self.meetings = store.loadMeetings()
         self.bookmarks = store.loadBookmarks()
+        self.learnedCorrections = store.loadActiveLearnedCorrections()
         self.selectedCatchUpWindow = loadedSettings.defaultCatchUpWindow
         self.catchUpSummary = recapEngine.summarize(
             turns: loadedTurns,
@@ -222,6 +229,7 @@ final class YapAppModel: ObservableObject {
         setupLiveActivity()
         refreshKeyboardSetup()
         notifier.activate()
+        vibes.attach(to: self)
 
         let info = Bundle.main.infoDictionary
         yapLog(.app, "launch", [
@@ -275,6 +283,7 @@ final class YapAppModel: ObservableObject {
         turns = store.loadTurns()
         history = store.loadHistory()
         bookmarks = store.loadBookmarks()
+        learnedCorrections = store.loadActiveLearnedCorrections()
         refreshKeyboardSetup()
         refreshCatchUp()
     }
@@ -1864,6 +1873,16 @@ final class YapAppModel: ObservableObject {
         settings.snippets[index].updatedAt = YapSyncClock.now()
         saveSettings()
         sync.requestAutoSync()
+    }
+
+    /// "Forget" in Settings → Learned Corrections. The correction stops being used here at
+    /// once, and the next sync tells the Mac, which mutes it there for good.
+    func forgetLearnedCorrection(_ correction: YapLearnedCorrection) {
+        guard store.forgetLearnedCorrection(id: correction.id) else { return }
+        learnedCorrections = store.loadActiveLearnedCorrections()
+        // What is forgotten is a word, so the log says only that one was.
+        yapLog(.app, "learned.forget", ["kind": correction.kind?.rawValue, "left": learnedCorrections.count])
+        sync.requestAutoSync(after: 0.3)
     }
 
     // MARK: - Darwin Cross-Process Bridge

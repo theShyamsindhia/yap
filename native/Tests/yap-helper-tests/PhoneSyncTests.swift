@@ -254,6 +254,7 @@ final class PhoneSyncTests: XCTestCase {
             historyChanged: { app.historyReloads += 1 },
             recentTurns: recentTurns ?? { _ in app.turns },
             macName: { "Raj’s MacBook Pro" },
+            macId: { PhoneSyncTests.macId },
             fallbackHost: { "192.168.1.20" },
             now: { clock.now },
             pasteEnvironment: mac.environment,
@@ -299,6 +300,8 @@ final class PhoneSyncTests: XCTestCase {
     }
 
     private let connection = PhoneSyncConnectionInfo(localHost: "192.168.1.20", port: 48391)
+    /// What tells the rig's Mac from another, never this Mac's own.
+    private static let macId = "5F1C0A7E-3B2D-5C4E-9A6F-0D1E2B3C4A5F"
 
     private func request(
         _ method: String, _ path: String, token: String? = nil, json: Any? = nil
@@ -496,7 +499,8 @@ final class PhoneSyncTests: XCTestCase {
         let hit = await rig.engine.respond(to: try request("POST", "/v1/pair", json: pairBody), connection: connection)
         XCTAssertEqual(hit.status, 200)
         let json = try object(hit)
-        XCTAssertEqual(Set(json.keys), ["token", "macName", "host", "port"])
+        XCTAssertEqual(Set(json.keys), ["token", "macName", "host", "port", "macId"])
+        XCTAssertEqual(json["macId"] as? String, Self.macId)
         let token = try XCTUnwrap(json["token"] as? String)
         XCTAssertEqual(token.count, 64)
         XCTAssertTrue(token.allSatisfy { "0123456789abcdef".contains($0) })
@@ -621,7 +625,7 @@ final class PhoneSyncTests: XCTestCase {
                 "host": "mac.local:48391", "authorization": "Bearer abc", "content-type": "application/json",
                 "content-length": "13",
             ],
-            body: Data("{\"since\":0.5}".utf8))
+            body: Data("{\"since\":0.5}".utf8), query: "x=1")
         XCTAssertEqual(parse([whole]), .request(expected))
         XCTAssertEqual(parse(whole.map(String.init)), .request(expected), "one byte at a time")
 
@@ -808,7 +812,7 @@ final class PhoneSyncTests: XCTestCase {
         XCTAssertEqual(synced.status, 200)
         XCTAssertEqual(
             Set(synced.json.keys),
-            ["dictations", "vocabulary", "snippets", "ambientTurns", "serverTime", "macName", "tailscaleHost", "compute"])
+            ["dictations", "vocabulary", "snippets", "ambientTurns", "serverTime", "macName", "tailscaleHost", "compute", "macId"])
         XCTAssertEqual(synced.json["tailscaleHost"] as? String, "100.101.102.103")
         XCTAssertEqual(synced.json["serverTime"] as? Double, t0.timeIntervalSince1970)
         XCTAssertEqual(synced.json["macName"] as? String, "Raj’s MacBook Pro")
@@ -2102,14 +2106,14 @@ final class PhoneSyncTests: XCTestCase {
         let paired = await rig.engine.respond(to: try request("POST", "/v1/pair", json: pairBody), connection: onTailnet)
         XCTAssertEqual(paired.status, 200)
         let pairJSON = try object(paired)
-        XCTAssertEqual(Set(pairJSON.keys), ["token", "macName", "host", "port", "tailscaleHost"])
+        XCTAssertEqual(Set(pairJSON.keys), ["token", "macName", "host", "port", "tailscaleHost", "macId"])
         XCTAssertEqual(pairJSON["tailscaleHost"] as? String, "100.101.102.103")
         XCTAssertEqual(pairJSON["host"] as? String, "192.168.1.20", "the address it paired on is still its own field")
         XCTAssertEqual(pairJSON["port"] as? Int, 48391)
         let token = try XCTUnwrap(pairJSON["token"] as? String)
         XCTAssertEqual(
             String(decoding: paired.body, as: UTF8.self),
-            #"{"host":"192.168.1.20","macName":"Raj’s MacBook Pro","port":48391,"tailscaleHost":"100.101.102.103","token":"\#(token)"}"#)
+            #"{"host":"192.168.1.20","macId":"\#(Self.macId)","macName":"Raj’s MacBook Pro","port":48391,"tailscaleHost":"100.101.102.103","token":"\#(token)"}"#)
 
         // POST /v1/sync, Tailscale connected.
         let synced = await rig.engine.respond(
@@ -2117,7 +2121,7 @@ final class PhoneSyncTests: XCTestCase {
         XCTAssertEqual(synced.status, 200)
         XCTAssertEqual(
             Set(try object(synced).keys),
-            ["dictations", "vocabulary", "snippets", "ambientTurns", "serverTime", "macName", "tailscaleHost", "compute"])
+            ["dictations", "vocabulary", "snippets", "ambientTurns", "serverTime", "macName", "tailscaleHost", "compute", "macId"])
         XCTAssertEqual(try object(synced)["tailscaleHost"] as? String, "100.101.102.103")
         XCTAssertTrue(String(decoding: synced.body, as: UTF8.self).hasSuffix(#","tailscaleHost":"100.101.102.103","vocabulary":[]}"#))
         XCTAssertEqual(
@@ -2129,12 +2133,12 @@ final class PhoneSyncTests: XCTestCase {
             to: try request("POST", "/v1/sync", token: token, json: syncBody), connection: offTailnet)
         XCTAssertEqual(
             Set(try object(plainSync).keys),
-            ["dictations", "vocabulary", "snippets", "ambientTurns", "serverTime", "macName", "compute"])
+            ["dictations", "vocabulary", "snippets", "ambientTurns", "serverTime", "macName", "compute", "macId"])
         XCTAssertFalse(String(decoding: plainSync.body, as: UTF8.self).contains("tailscaleHost"))
         XCTAssertNil(try JSONDecoder().decode(YapSyncResponse.self, from: plainSync.body).tailscaleHost)
         rig.engine.pairing.begin()
         let plainPair = await rig.engine.respond(to: try request("POST", "/v1/pair", json: pairBody), connection: offTailnet)
-        XCTAssertEqual(Set(try object(plainPair).keys), ["token", "macName", "host", "port"])
+        XCTAssertEqual(Set(try object(plainPair).keys), ["token", "macName", "host", "port", "macId"])
         XCTAssertFalse(String(decoding: plainPair.body, as: UTF8.self).contains("tailscaleHost"))
         let again = try XCTUnwrap(try object(plainPair)["token"] as? String)
 
@@ -2179,7 +2183,7 @@ final class PhoneSyncTests: XCTestCase {
         rig.engine.pairing.begin()
         let plainPair = try await http("POST", "/v1/pair", port: plainPort, json: pairBody)
         XCTAssertEqual(plainPair.status, 200)
-        XCTAssertEqual(Set(plainPair.json.keys), ["token", "macName", "host", "port"])
+        XCTAssertEqual(Set(plainPair.json.keys), ["token", "macName", "host", "port", "macId"])
         let token = try XCTUnwrap(plainPair.json["token"] as? String)
         let plainSync = try await http("POST", "/v1/sync", port: plainPort, token: token, json: syncBody)
         XCTAssertEqual(plainSync.status, 200)
@@ -4069,7 +4073,8 @@ final class PhoneSyncTests: XCTestCase {
 
     private let capabilityKeys: Set<String> = [
         "enabled", "macName", "macModel", "asrModel", "asrReady", "formatterReady", "repairReady", "llmModel",
-        "llmRunning", "llmInstalled", "llmEnabled", "supportsAudioFormats", "busy",
+        "llmRunning", "llmInstalled", "llmEnabled", "supportsAudioFormats", "busy", "supportsStreaming",
+        "supportsRemoteSession",
     ]
     private let transcribeKeys: Set<String> = [
         "rawText", "formattedText", "macName", "asrModel", "llmModel", "polishApplied", "audioSeconds", "timingsMs",

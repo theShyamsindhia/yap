@@ -43,6 +43,22 @@ enum PhoneSyncProtocol {
     /// first byte of the body to the end of the answer. With one, everything iPhones have
     /// sent this Mac is never more than a single `maxComputeBodyBytes` and a few small bodies.
     static let maxLargeBodies = 1
+    /// The most one piece of a stream may send (`POST /v1/compute/stream/chunk`). No more than
+    /// `maxBodyBytes`, so a piece never needs one of `maxLargeBodies` and is never held beside
+    /// more than `maxConnections` others of its size.
+    static let maxStreamChunkBodyBytes = 2 * 1024 * 1024
+    /// How many streams this Mac holds at once, for every paired iPhone together.
+    static let maxStreamSessions = 2
+    /// The most audio a dictation stream holds until it is finished.
+    static let maxStreamDictationSeconds: TimeInterval = 60
+    /// The most audio one piece of a stream may be once decoded. An Ambient or meeting stream
+    /// holds no more than this at any moment: a piece is recognized and dropped.
+    static let maxStreamChunkSeconds: TimeInterval = 30
+    /// A stream nobody has added to, finished or cancelled for this long is dropped.
+    static let streamIdleTimeout: TimeInterval = 45
+    /// How much new audio a dictation stream gathers before its preview is recognized again.
+    static let streamPreviewSeconds: TimeInterval = 0.5
+    static let maxStreamSessionIDLength = 64
 }
 
 struct YapSyncDictation: Codable, Equatable, Sendable {
@@ -251,6 +267,9 @@ struct YapSyncResponse: Codable, Equatable, Sendable {
     var macName: String
     /// This Mac's Tailscale address without a port, left out when Tailscale is not connected.
     var tailscaleHost: String?
+    /// What tells this Mac from another one with the same name, the same in `/v1/pair`,
+    /// `/v1/sync` and `/v1/remote/status`. Left out by a Mac from before it said so.
+    var macId: String?
     /// Every learned correction this Mac trusts, and the ones it stopped trusting as removals.
     /// Always there from a Mac that syncs them, empty when it has none.
     var learnedCorrections: [PhoneSyncCorrectionHint]?
@@ -283,6 +302,9 @@ struct YapSyncPairResponse: Codable, Equatable, Sendable {
     var port: Int
     /// This Mac's Tailscale address without a port, left out when Tailscale is not connected.
     var tailscaleHost: String?
+    /// What tells this Mac from another one with the same name. Left out by a Mac from before
+    /// it said so.
+    var macId: String?
 }
 
 /// `POST /v1/logs` body: diagnostic lines from a paired iPhone, for `iphone.log`.
@@ -1500,6 +1522,8 @@ struct PhoneSyncHTTPRequest: Equatable, Sendable {
     /// Header names lowercased.
     var headers: [String: String] = [:]
     var body = Data()
+    /// What followed `?` in the request target, as it was sent. Nil when there was none.
+    var query: String?
 }
 
 struct PhoneSyncHTTPResponse: Equatable, Sendable {
@@ -1546,6 +1570,7 @@ struct PhoneSyncHTTPResponse: Equatable, Sendable {
         case 404: return "Not Found"
         case 405: return "Method Not Allowed"
         case 408: return "Request Timeout"
+        case 409: return "Conflict"
         case 411: return "Length Required"
         case 413: return "Content Too Large"
         case 431: return "Request Header Fields Too Large"
@@ -1720,6 +1745,10 @@ struct PhoneSyncHTTPAccumulator {
             return .failure(status: 400, message: "Malformed request target")
         }
         let path = String(target.prefix { $0 != "?" && $0 != "#" })
+        var query: String?
+        if let mark = target.firstIndex(where: { $0 == "?" || $0 == "#" }), target[mark] == "?" {
+            query = String(target[target.index(after: mark)...].prefix { $0 != "#" })
+        }
 
         var headers: [String: String] = [:]
         guard lines.count - 1 <= 100 else {
@@ -1748,7 +1777,7 @@ struct PhoneSyncHTTPAccumulator {
         }
 
         let method = parts[0]
-        let request = PhoneSyncHTTPRequest(method: method, path: path, headers: headers)
+        let request = PhoneSyncHTTPRequest(method: method, path: path, headers: headers, query: query)
         // Photos for `/v1/media` may be larger than everything else, but only from a paired
         // iPhone. Who is asking is settled here, from the headers alone, so a stranger is
         // answered at once and none of what it sends after them is kept.
@@ -1804,6 +1833,8 @@ final class PhoneSyncEngine: @unchecked Sendable {
         /// Recent Ambient and meeting turns, already cleared against the Ambient Vault.
         var recentTurns: (Date) async -> [YapSyncAmbientTurn] = { _ in [] }
         var macName: () -> String = { PhoneSyncNetwork.macName }
+        /// What tells this Mac from another one with the same name. Only a paired iPhone hears it.
+        var macId: () -> String = { PhoneSyncNetwork.macID }
         var fallbackHost: () -> String? = { PhoneSyncNetwork.addresses().preferred }
         var now: () -> Date = Date.init
         /// What has keyboard focus on this Mac. Until the app supplies the real thing there is
@@ -1822,6 +1853,8 @@ final class PhoneSyncEngine: @unchecked Sendable {
         var vibesEnvironment: () async -> PhoneSyncVibesEnvironment = { PhoneSyncVibesEnvironment() }
         /// This Mac's speech models and local LLM, for compute offload.
         var compute = PhoneSyncComputeHost()
+        /// The meeting or Ambient session on this Mac, for an iPhone to watch and steer.
+        var remote = PhoneSyncRemoteHost()
     }
 
     let pairing: PhoneSyncPairing
@@ -1831,7 +1864,7 @@ final class PhoneSyncEngine: @unchecked Sendable {
     /// Called (on any thread) when the pairing code or the paired devices changed.
     var onChange: (() -> Void)?
 
-    private let host: Host
+    let host: Host
     private let stateURL: URL
     private let diagnosticLog: PhoneSyncDiagnosticLog
     /// Main thread only.
@@ -1842,6 +1875,8 @@ final class PhoneSyncEngine: @unchecked Sendable {
     let vibes = PhoneSyncVibesStore()
     /// Transcriptions and polishes in flight for paired iPhones.
     let computeJobs = PhoneSyncComputeJobs()
+    /// Audio paired iPhones are sending a piece at a time. See `PhoneSyncCompute.swift`.
+    let streams: PhoneSyncStreamStore
     private let persistQueue = DispatchQueue(label: "yap.phone-sync.state", qos: .utility)
 
     init(
@@ -1856,9 +1891,11 @@ final class PhoneSyncEngine: @unchecked Sendable {
         self.stateURL = stateURL
         self.diagnosticLog = diagnosticLog
         self.pairing = pairing ?? PhoneSyncPairing(now: host.now)
+        streams = PhoneSyncStreamStore(now: host.now)
     }
 
     var macName: String { PhoneSyncText.clean(host.macName(), limit: 64) }
+    var macId: String { PhoneSyncText.clean(host.macId(), limit: 64) }
 
     func respond(to request: PhoneSyncHTTPRequest, connection: PhoneSyncConnectionInfo) async -> PhoneSyncHTTPResponse {
         // Yap on iPhone never sends `Origin`; a web page does. That keeps a page open in some
@@ -1931,6 +1968,24 @@ final class PhoneSyncEngine: @unchecked Sendable {
                 return .error(401, "Unauthorized", headers: ["WWW-Authenticate": "Bearer"])
             }
             return await computePolish(request)
+        case PhoneSyncComputeRoute.streamChunk, PhoneSyncComputeRoute.streamFinish, PhoneSyncComputeRoute.streamCancel:
+            guard request.method == "POST" else { return .error(405, "Method not allowed", headers: ["Allow": "POST"]) }
+            guard let device = authenticate(request) else {
+                return .error(401, "Unauthorized", headers: ["WWW-Authenticate": "Bearer"])
+            }
+            return await computeStream(request, device: device)
+        case PhoneSyncRemoteRoute.status:
+            guard request.method == "GET" else { return .error(405, "Method not allowed", headers: ["Allow": "GET"]) }
+            guard authenticate(request) != nil else {
+                return .error(401, "Unauthorized", headers: ["WWW-Authenticate": "Bearer"])
+            }
+            return await remoteStatus(request)
+        case PhoneSyncRemoteRoute.action:
+            guard request.method == "POST" else { return .error(405, "Method not allowed", headers: ["Allow": "POST"]) }
+            guard authenticate(request) != nil else {
+                return .error(401, "Unauthorized", headers: ["WWW-Authenticate": "Bearer"])
+            }
+            return await remoteAction(request)
         default:
             guard request.path.hasPrefix(PhoneSyncArtwork.pathPrefix) else { return .error(404, "Not found") }
             guard request.method == "GET" else { return .error(405, "Method not allowed", headers: ["Allow": "GET"]) }
@@ -1956,7 +2011,7 @@ final class PhoneSyncEngine: @unchecked Sendable {
         return nil
     }
 
-    private func authenticate(_ request: PhoneSyncHTTPRequest) -> PhoneSyncDevice? {
+    func authenticate(_ request: PhoneSyncHTTPRequest) -> PhoneSyncDevice? {
         guard let header = request.headers["authorization"] else { return nil }
         let parts = header.split(separator: " ", omittingEmptySubsequences: true)
         guard parts.count == 2, parts[0].caseInsensitiveCompare("Bearer") == .orderedSame else { return nil }
@@ -1983,7 +2038,7 @@ final class PhoneSyncEngine: @unchecked Sendable {
         onChange?()
         return .json(200, YapSyncPairResponse(
             token: token, macName: macName, host: connection.localHost ?? host.fallbackHost() ?? "",
-            port: Int(connection.port), tailscaleHost: Self.tailscaleHost(connection)))
+            port: Int(connection.port), tailscaleHost: Self.tailscaleHost(connection), macId: macId))
     }
 
     /// The Tailscale address to report, and only ever a bare `100.64.0.0/10` address.
@@ -2071,7 +2126,8 @@ final class PhoneSyncEngine: @unchecked Sendable {
         return YapSyncResponse(
             dictations: outbound, vocabulary: shared.vocabulary, snippets: shared.snippets,
             ambientTurns: Array(turns.suffix(PhoneSyncProtocol.maxAmbientTurns)), serverTime: stamp,
-            macName: macName, tailscaleHost: Self.tailscaleHost(connection), learnedCorrections: shared.learned,
+            macName: macName, tailscaleHost: Self.tailscaleHost(connection), macId: macId,
+            learnedCorrections: shared.learned,
             compute: await computeCapabilities(enabled: shared.config.phoneSyncComputeEnabled))
     }
 
@@ -2190,13 +2246,15 @@ final class PhoneSyncEngine: @unchecked Sendable {
 
     /// The most body bytes a request may announce. Only a paired iPhone gets more than
     /// `maxBodyBytes`, and only for audio to be transcribed (16 MB) or a photo (10 MB), so nobody
-    /// else can make this Mac hold either. Called on the server's queue, before any of the body
-    /// is read.
+    /// else can make this Mac hold either. A piece of a stream gets no more than anything else
+    /// (2 MB), whoever sends it. Called on the server's queue, before any of the body is read.
     func bodyLimit(for head: PhoneSyncHTTPRequest) -> Int {
         let larger: Int
         switch head.path {
         case PhoneSyncComputeRoute.transcribe: larger = PhoneSyncProtocol.maxComputeBodyBytes
         case PhoneSyncMedia.path: larger = PhoneSyncMedia.maxBodyBytes
+        case PhoneSyncComputeRoute.streamChunk:
+            return min(PhoneSyncProtocol.maxStreamChunkBodyBytes, PhoneSyncProtocol.maxBodyBytes)
         default: return PhoneSyncProtocol.maxBodyBytes
         }
         guard head.method == "POST", head.headers["origin"] == nil, authenticate(head) != nil
@@ -2223,7 +2281,9 @@ final class PhoneSyncEngine: @unchecked Sendable {
     static func needsPairedDevice(_ path: String) -> Bool {
         switch path {
         case "/v1/sync", "/v1/logs", "/v1/paste", "/v1/vibes", PhoneSyncMedia.path,
-             PhoneSyncComputeRoute.capabilities, PhoneSyncComputeRoute.transcribe, PhoneSyncComputeRoute.polish:
+             PhoneSyncComputeRoute.capabilities, PhoneSyncComputeRoute.transcribe, PhoneSyncComputeRoute.polish,
+             PhoneSyncComputeRoute.streamChunk, PhoneSyncComputeRoute.streamFinish, PhoneSyncComputeRoute.streamCancel,
+             PhoneSyncRemoteRoute.status, PhoneSyncRemoteRoute.action:
             return true
         default:
             return path.hasPrefix(PhoneSyncArtwork.pathPrefix)
@@ -2231,7 +2291,8 @@ final class PhoneSyncEngine: @unchecked Sendable {
     }
 
     /// A dictation started on this Mac: it gets the recognizer and the LLM to itself, and any
-    /// iPhone that was being served hears `busy`. Any thread.
+    /// iPhone that was being served hears `busy`: one sending a whole take, one streaming a
+    /// piece, one asking for a catch-up. Any thread.
     func interactiveDictationBegan() {
         let stopped = computeJobs.cancelAll()
         if stopped > 0 { Log.info("phone sync: compute stopped for a dictation on this Mac (\(stopped))") }
@@ -2251,14 +2312,15 @@ final class PhoneSyncEngine: @unchecked Sendable {
 
     private static let computeDisabled = PhoneSyncHTTPResponse.computeError(
         403, "Compute offload is disabled on this Mac", code: "disabled")
-    private static let computeBusy = PhoneSyncHTTPResponse.computeError(503, "Mac is busy dictating", code: "busy")
+    static let computeBusy = PhoneSyncHTTPResponse.computeError(503, "Mac is busy dictating", code: "busy")
 
     /// Takes the one slot there is, waiting briefly for a dictation on this Mac to end and for
     /// an earlier job to finish. Nil when this Mac is still busy after that. The slot is taken
     /// before this Mac is asked whether it is dictating: a dictation that starts in between
     /// finds the job in the slot and stops it, rather than finding nothing and missing it.
-    private func admitCompute(_ kind: PhoneSyncComputeJobs.Kind) async -> UUID? {
-        let deadline = Date().addingTimeInterval(max(0, host.compute.busyWait))
+    /// `wait` zero asks once: the slot is taken if it is free this instant, or not at all.
+    func admitCompute(_ kind: PhoneSyncComputeJobs.Kind, wait: TimeInterval? = nil) async -> UUID? {
+        let deadline = Date().addingTimeInterval(max(0, wait ?? host.compute.busyWait))
         while true {
             if let id = computeJobs.begin(kind) {
                 let dictating = await MainActor.run { host.compute.isInteractiveDictationActive() }
@@ -2270,7 +2332,7 @@ final class PhoneSyncEngine: @unchecked Sendable {
         }
     }
 
-    private enum ComputeOutcome<Output> {
+    enum ComputeOutcome<Output> {
         case finished(Output)
         /// Stopped for a dictation on this Mac.
         case interrupted
@@ -2326,14 +2388,16 @@ final class PhoneSyncEngine: @unchecked Sendable {
     /// request stops it. Being stopped is answered at once, without waiting for a step that
     /// cannot be cut short to notice; the slot is given back only when the work has really let
     /// go of the recognizer and the LLM, so the next job never runs beside the last one.
-    private func runCompute<Output: Sendable>(
-        _ id: UUID, _ work: @escaping (_ checkpoint: @escaping @Sendable () async throws -> Void) async throws -> Output
+    func runCompute<Output: Sendable>(
+        _ id: UUID, priority: TaskPriority = .userInitiated,
+        _ work: @escaping (_ checkpoint: @escaping @Sendable () async throws -> Void) async throws -> Output
     ) async -> ComputeOutcome<Output> {
         let jobs = computeJobs
         let checkpoint = computeCheckpoint(id)
         let reply = ComputeReply<Output>()
-        // Not at the server's background priority: an iPhone is waiting for the text.
-        let task = Task.detached(priority: .userInitiated) {
+        // Not at the server's background priority: an iPhone is waiting for the text. Only a
+        // preview nobody waits on runs lower.
+        let task = Task.detached(priority: priority) {
             let result: Result<Output, Error>
             do {
                 try await checkpoint()
@@ -2364,7 +2428,7 @@ final class PhoneSyncEngine: @unchecked Sendable {
 
     /// Why a job stopped short, for the log: the request itself was dropped (its iPhone went
     /// away, or iPhone Sync was turned off), or a dictation on this Mac took over.
-    private static func interruption() -> String {
+    static func interruption() -> String {
         Task.isCancelled ? "stopped (the request ended first)" : "declined (busy)"
     }
 
@@ -2475,7 +2539,7 @@ final class PhoneSyncEngine: @unchecked Sendable {
 
     private struct ComputeAudioTooLarge: Error {}
 
-    private static func transcribeFailure(_ error: Error) -> PhoneSyncHTTPResponse {
+    static func transcribeFailure(_ error: Error) -> PhoneSyncHTTPResponse {
         switch error {
         case is ComputeAudioTooLarge:
             return .computeError(413, "Audio is larger than 12 MB", code: "too_large")

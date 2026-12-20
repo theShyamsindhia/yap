@@ -12,6 +12,16 @@ enum PhoneSyncComputeRoute {
     static let capabilities = "/v1/compute/capabilities"
     static let transcribe = "/v1/compute/transcribe"
     static let polish = "/v1/compute/polish"
+    /// One piece of audio from an iPhone that is using this Mac as its recognizer while it records.
+    static let streamChunk = "/v1/compute/stream/chunk"
+    static let streamFinish = "/v1/compute/stream/finish"
+    static let streamCancel = "/v1/compute/stream/cancel"
+
+    /// The endpoints that take the recognizer or the LLM: answered at a waiting caller's
+    /// priority, given longer to answer, and stopped when their caller goes away.
+    static func isWork(_ path: String) -> Bool {
+        path == transcribe || path == polish || path == streamChunk || path == streamFinish
+    }
 }
 
 /// How `audioBase64` in a transcribe request is encoded.
@@ -76,6 +86,12 @@ struct PhoneSyncComputeCapabilities: Codable, Equatable, Sendable {
     /// This Mac is dictating, or already working for an iPhone, so a request sent now would
     /// hear `busy`. Left out by a Mac from before it said so.
     var busy: Bool?
+    /// This Mac takes audio a piece at a time (`/v1/compute/stream/…`). Left out by a Mac from
+    /// before it did.
+    var supportsStreaming: Bool?
+    /// This Mac answers `/v1/remote/status` and `/v1/remote/action`. Left out by a Mac from
+    /// before it did.
+    var supportsRemoteSession: Bool?
 
     init(enabled: Bool, macName: String, status: PhoneSyncComputeStatus, busy: Bool = false) {
         self.enabled = enabled
@@ -91,6 +107,8 @@ struct PhoneSyncComputeCapabilities: Codable, Equatable, Sendable {
         llmInstalled = status.llmInstalled
         llmEnabled = status.llmEnabled
         supportsAudioFormats = PhoneSyncAudioFormat.allCases.map(\.rawValue)
+        supportsStreaming = true
+        supportsRemoteSession = true
     }
 
     /// Whether a transcription sent now would be taken.
@@ -112,6 +130,8 @@ struct PhoneSyncComputeCapabilities: Codable, Equatable, Sendable {
         try c.encode(llmEnabled, forKey: .llmEnabled)
         try c.encode(supportsAudioFormats, forKey: .supportsAudioFormats)
         try c.encode(busy ?? false, forKey: .busy)
+        try c.encode(supportsStreaming ?? false, forKey: .supportsStreaming)
+        try c.encode(supportsRemoteSession ?? false, forKey: .supportsRemoteSession)
     }
 }
 
@@ -225,6 +245,11 @@ struct PhoneSyncComputeOptions: Equatable, Sendable {
     var style = DictationStyle.standard
     var formatting = Formatter.Options.all
     var enablePolish = true
+    /// The recognizer and nothing after it. For a transcript of a conversation, where "period"
+    /// is a word somebody said, and for a preview of a take that is still being spoken.
+    var recognizeOnly = false
+
+    static let recognizeOnly = PhoneSyncComputeOptions(enablePolish: false, recognizeOnly: true)
 
     /// The LLM punctuates, capitalizes and removes fillers, so it only runs while the iPhone
     /// wants all three: a polish that undid a switch that is off would be a bug. The same rule
@@ -238,6 +263,9 @@ struct PhoneSyncTranscribeJob: Sendable {
     /// 16 kHz mono.
     var samples: [Float]
     var options = PhoneSyncComputeOptions()
+    /// The language the iPhone says was spoken, as a tag like `en` or `pt-BR`. The speech models
+    /// this Mac has work the language out themselves, so today nothing reads it.
+    var language: String?
     /// Asked before each step that takes the recognizer or the LLM. Throws when the job was
     /// stopped or a dictation has started on this Mac, so the step is never entered.
     var checkpoint: @Sendable () async throws -> Void = {}
@@ -303,6 +331,9 @@ final class PhoneSyncComputeJobs: @unchecked Sendable {
     enum Kind: Hashable, Sendable {
         case transcribe
         case polish
+        /// A Quick Catch-Up asked for from an iPhone: the recognizer for audio not yet
+        /// transcribed, then the LLM.
+        case recap
     }
 
     private let lock = NSLock()
@@ -369,6 +400,23 @@ final class PhoneSyncComputeJobs: @unchecked Sendable {
         return 1
     }
 
+    /// Stops the job `id`, and only it: a stream that was cancelled gives up the work it had
+    /// under way. False when that job does not hold the slot, or was already told to stop.
+    @discardableResult
+    func cancel(_ id: UUID) -> Bool {
+        lock.lock()
+        guard running?.id == id, !stopped else {
+            lock.unlock()
+            return false
+        }
+        stopped = true
+        let stop = cancel
+        cancel = nil
+        lock.unlock()
+        stop?()
+        return true
+    }
+
     /// The kind of job in the slot, nil when it is free.
     var current: Kind? {
         lock.lock()
@@ -427,10 +475,96 @@ enum PhoneSyncAudioDecoder {
         }
     }
 
-    private static func check(frames: Int, sampleRate: Double) throws {
+    /// One piece of a stream as 16 kHz mono samples, held to `maxSeconds` before and while it
+    /// is decoded. A piece may be shorter than anything worth recognizing: it is part of a take.
+    static func decodeStream(
+        _ data: Data, format: PhoneSyncStreamAudioFormat, sampleRate: Double?, maxSeconds: TimeInterval,
+        temporaryDirectory: URL = FileManager.default.temporaryDirectory
+    ) throws -> [Float] {
+        switch format {
+        case .pcm16:
+            return try pcm16(data, sampleRate: sampleRate ?? self.sampleRate, maxSeconds: maxSeconds)
+        case .wav, .m4a:
+            return try file(
+                data, pathExtension: format.rawValue, directory: temporaryDirectory, minSeconds: 0,
+                maxSeconds: maxSeconds)
+        }
+    }
+
+    private static func check(
+        frames: Int, sampleRate: Double, minSeconds: TimeInterval = PhoneSyncAudioDecoder.minSeconds,
+        maxSeconds: TimeInterval = PhoneSyncAudioDecoder.maxSeconds
+    ) throws {
         let seconds = Double(frames) / sampleRate
-        guard seconds >= minSeconds else { throw Failure.tooShort }
+        guard frames > 0, seconds >= minSeconds else { throw Failure.tooShort }
         guard seconds <= maxSeconds else { throw Failure.tooLong }
+    }
+
+    /// Raw little-endian Int16 mono at `rate`, as 16 kHz samples. The rate is checked before
+    /// anything is sized by it, and the length before anything is converted.
+    static func pcm16(_ data: Data, sampleRate rate: Double, maxSeconds: TimeInterval) throws -> [Float] {
+        guard data.count % 2 == 0, rate.isFinite, sourceSampleRates.contains(rate) else { throw Failure.invalid }
+        let count = data.count / 2
+        try check(frames: count, sampleRate: rate, minSeconds: 0, maxSeconds: maxSeconds)
+        var words = [Int16](repeating: 0, count: count)
+        _ = words.withUnsafeMutableBytes { data.copyBytes(to: $0) }
+        let samples = words.map { Float(Int16(littleEndian: $0)) / 32768 }
+        return rate == sampleRate ? samples : try resample(samples, from: rate)
+    }
+
+    /// Where the converter's input block has got to in the samples it is fed from.
+    private final class Cursor {
+        var offset = 0
+    }
+
+    /// Mono samples at `rate` as 16 kHz, a block at a time: no buffer here is sized by the rate.
+    static func resample(_ samples: [Float], from rate: Double) throws -> [Float] {
+        guard sourceSampleRates.contains(rate),
+              let source = AVAudioFormat(
+                  commonFormat: .pcmFormatFloat32, sampleRate: rate, channels: 1, interleaved: false),
+              let target = AVAudioFormat(
+                  commonFormat: .pcmFormatFloat32, sampleRate: sampleRate, channels: 1, interleaved: false),
+              let converter = AVAudioConverter(from: source, to: target)
+        else { throw Failure.invalid }
+        let (inputFrames, outputFrames) = chunkFrames(sourceRate: rate)
+        let expected = Int((Double(samples.count) * sampleRate / rate).rounded(.up))
+        var converted: [Float] = []
+        converted.reserveCapacity(min(maxReservedSamples, expected + 1_024))
+        let cursor = Cursor()
+        while true {
+            try Task.checkCancellation()
+            guard let output = AVAudioPCMBuffer(pcmFormat: target, frameCapacity: outputFrames) else {
+                throw Failure.invalid
+            }
+            var problem: NSError?
+            let status = converter.convert(to: output, error: &problem) { _, inputStatus in
+                let left = samples.count - cursor.offset
+                guard left > 0, let input = AVAudioPCMBuffer(pcmFormat: source, frameCapacity: inputFrames),
+                      let channel = input.floatChannelData
+                else {
+                    inputStatus.pointee = .endOfStream
+                    return nil
+                }
+                let frames = min(left, Int(inputFrames))
+                samples.withUnsafeBufferPointer { buffer in
+                    guard let base = buffer.baseAddress else { return }
+                    channel[0].update(from: base + cursor.offset, count: frames)
+                }
+                input.frameLength = AVAudioFrameCount(frames)
+                cursor.offset += frames
+                inputStatus.pointee = .haveData
+                return input
+            }
+            guard status != .error, problem == nil else { throw Failure.invalid }
+            let frames = Int(output.frameLength)
+            if frames > 0, let data = output.floatChannelData {
+                converted.append(contentsOf: UnsafeBufferPointer(start: data[0], count: frames))
+            }
+            // Never more than was asked for, whatever the converter makes of its input.
+            guard converted.count <= expected + Int(sampleRate) else { throw Failure.invalid }
+            if status == .endOfStream || (frames == 0 && cursor.offset >= samples.count) { break }
+        }
+        return converted
     }
 
     /// Raw little-endian Int16 at 16 kHz mono: straight to samples, nothing touches the disk.
@@ -448,7 +582,9 @@ enum PhoneSyncAudioDecoder {
     /// an iPhone said is left on disk, whichever way this returns and even if Yap is killed
     /// halfway through. `written` is told where the file is while it still has a name (tests).
     static func file(
-        _ data: Data, pathExtension: String, directory: URL, written: (URL) -> Void = { _ in }
+        _ data: Data, pathExtension: String, directory: URL,
+        minSeconds: TimeInterval = PhoneSyncAudioDecoder.minSeconds,
+        maxSeconds: TimeInterval = PhoneSyncAudioDecoder.maxSeconds, written: (URL) -> Void = { _ in }
     ) throws -> [Float] {
         let url = directory.appendingPathComponent("yap-compute-\(UUID().uuidString).\(pathExtension)")
         let descriptor = open(url.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
@@ -470,7 +606,7 @@ enum PhoneSyncAudioDecoder {
             throw Failure.invalid
         }
         unlink(url.path)
-        return try resample(file)
+        return try resample(file, minSeconds: minSeconds, maxSeconds: maxSeconds)
     }
 
     /// What the converter's input block shares with the loop around it.
@@ -480,7 +616,10 @@ enum PhoneSyncAudioDecoder {
     }
 
     /// Reads `file` to the end as 16 kHz mono, a block at a time.
-    static func resample(_ file: AVAudioFile) throws -> [Float] {
+    static func resample(
+        _ file: AVAudioFile, minSeconds: TimeInterval = PhoneSyncAudioDecoder.minSeconds,
+        maxSeconds: TimeInterval = PhoneSyncAudioDecoder.maxSeconds
+    ) throws -> [Float] {
         let source = file.processingFormat
         let channels = Int(source.channelCount)
         // Before anything is allocated: the rate decides how big every buffer below is.
@@ -488,7 +627,8 @@ enum PhoneSyncAudioDecoder {
             throw Failure.invalid
         }
         // The length is known before anything is decoded, so ten hours is refused at once.
-        try check(frames: Int(file.length), sampleRate: source.sampleRate)
+        try check(
+            frames: Int(file.length), sampleRate: source.sampleRate, minSeconds: minSeconds, maxSeconds: maxSeconds)
         // The rate changes here and the channels are averaged below, so a stereo file is the
         // mean of its two sides and never just the left one.
         guard let target = AVAudioFormat(
@@ -545,7 +685,7 @@ enum PhoneSyncAudioDecoder {
             guard samples.count <= limit else { throw Failure.tooLong }
             if status == .endOfStream || (status == .inputRanDry && feed.ended) || (frames == 0 && feed.ended) { break }
         }
-        try check(frames: samples.count, sampleRate: sampleRate)
+        try check(frames: samples.count, sampleRate: sampleRate, minSeconds: minSeconds, maxSeconds: maxSeconds)
         return samples
     }
 }
@@ -630,6 +770,10 @@ enum PhoneSyncComputePipeline {
             asrMs: milliseconds(since: asrStarted))
         try Task.checkCancellation()
         try await job.checkpoint()
+        if job.options.recognizeOnly {
+            output.formattedText = transcript.text
+            return output
+        }
 
         let neuralStarted = Date()
         let formatted = format(transcript, profile: profile, itn: config.enableITN, options: job.options.formatting)
@@ -747,5 +891,905 @@ enum PhoneSyncComputePipeline {
         }
         if start < words.count { pieces.append(words[start...].joined(separator: " ")) }
         return pieces
+    }
+}
+
+// MARK: - Streams (shared with the iPhone's `YapPeerSyncClient`)
+
+// An iPhone that records a dictation, an Ambient episode or a meeting can send its audio here
+// a piece at a time and never run a speech model of its own. A dictation gathers on this Mac
+// until the iPhone says it is finished; an Ambient or meeting piece is recognized as it arrives
+// and dropped, so hours of it hold nothing here. Every piece is small, every stream is bounded,
+// and one nobody finishes is forgotten by itself.
+
+/// What a stream is for, which decides whether its audio gathers.
+enum PhoneSyncStreamMode: String, CaseIterable, Sendable {
+    /// Gathers until `finish`, then goes through the dictation pipeline once, whole.
+    case dictation
+    /// Each piece is a stretch of speech: recognized at once, never kept.
+    case ambient
+    case meeting
+
+    var gathers: Bool { self == .dictation }
+}
+
+/// How `audioBase64` in a piece of a stream is encoded.
+enum PhoneSyncStreamAudioFormat: String, CaseIterable, Sendable {
+    /// Raw mono little-endian Int16 samples at the request's `sampleRate`, no header.
+    case pcm16
+    case wav
+    /// AAC in an MPEG-4 file.
+    case m4a
+
+    /// `pcm16k`, the name `/v1/compute/transcribe` gives the same samples at 16 kHz, is taken too.
+    init?(wire: String) {
+        let name = wire.lowercased()
+        if let format = PhoneSyncStreamAudioFormat(rawValue: name) {
+            self = format
+        } else if name == PhoneSyncAudioFormat.pcm16k.rawValue {
+            self = .pcm16
+        } else {
+            return nil
+        }
+    }
+}
+
+/// `POST /v1/compute/stream/chunk` body. `isSpeech` is the only field that may be left out.
+struct PhoneSyncStreamChunkRequest: Decodable, Equatable, Sendable {
+    var sessionId: String
+    /// Counts up within a stream. One at or below the last one taken is acknowledged and ignored.
+    var seq: Int
+    var mode: String
+    var format: String
+    var sampleRate: Double?
+    var audioBase64: String
+    /// What the iPhone's own voice detector made of this piece. False means nobody spoke, so
+    /// nothing is recognized for it.
+    var isSpeech: Bool?
+}
+
+/// `POST /v1/compute/stream/chunk` reply for a dictation: the piece was added.
+struct PhoneSyncStreamDictationChunk: Codable, Equatable, Sendable {
+    var sessionId: String
+    var seq: Int
+    /// What the take so far reads as, when this Mac had a moment to look. Empty until then, and
+    /// never the last word: `finish` recognizes the whole take again.
+    var partialText: String
+    /// Bytes of audio this piece added. Zero for one sent twice.
+    var acceptedBytes: Int
+    var bufferedSeconds: Double
+    /// True for a piece this Mac already had. Left out otherwise.
+    var duplicate: Bool?
+}
+
+/// `POST /v1/compute/stream/chunk` reply for Ambient or a meeting: what the piece said.
+struct PhoneSyncStreamSpeechChunk: Codable, Equatable, Sendable {
+    var sessionId: String
+    var seq: Int
+    var text: String
+    var durationSeconds: Double
+    var elapsedMs: Int
+    /// True for a piece this Mac already had. Left out otherwise.
+    var duplicate: Bool?
+}
+
+/// `POST /v1/compute/stream/finish` body. Only `sessionId` and `mode` are required.
+struct PhoneSyncStreamFinishRequest: Decodable, Equatable, Sendable {
+    var sessionId: String
+    var mode: String
+    /// False for the recognizer's words as they are. Otherwise the whole dictation pipeline.
+    var applyPolish: Bool?
+    var language: String?
+}
+
+/// `POST /v1/compute/stream/finish` reply. The stream is gone whatever this says.
+struct PhoneSyncStreamFinishResponse: Codable, Equatable, Sendable {
+    var sessionId: String
+    var rawText: String
+    var polishedText: String
+    /// The speech model, and the local LLM after a `+` when it changed the text.
+    var modelUsed: String
+    var elapsedMs: Int
+    var audioSeconds: Double
+    var polishApplied: Bool
+}
+
+/// `POST /v1/compute/stream/cancel` body.
+struct PhoneSyncStreamCancelRequest: Decodable, Equatable, Sendable {
+    var sessionId: String
+}
+
+/// `POST /v1/compute/stream/cancel` reply. `cancelled` false means there was nothing to cancel.
+struct PhoneSyncStreamCancelResponse: Codable, Equatable, Sendable {
+    var sessionId: String
+    var cancelled: Bool
+}
+
+enum PhoneSyncStream {
+    /// A stream's name as the iPhone chose it: letters, digits, `-` and `_` (a UUID is one),
+    /// at most 64 of them. Anything else is refused, never cleaned up into something it was not.
+    static func sessionID(_ raw: String) -> String? {
+        let bytes = raw.utf8
+        guard !bytes.isEmpty, bytes.count <= PhoneSyncProtocol.maxStreamSessionIDLength,
+              bytes.allSatisfy({ byte in
+                  (byte >= 0x30 && byte <= 0x39) || (byte >= 0x41 && byte <= 0x5A) || (byte >= 0x61 && byte <= 0x7A)
+                      || byte == 0x2D || byte == 0x5F
+              })
+        else { return nil }
+        return raw
+    }
+
+    /// A language tag like `en` or `pt-BR`, or nil for anything that is not one.
+    static func language(_ raw: String) -> String? {
+        let bytes = raw.utf8
+        guard (2...35).contains(bytes.count),
+              bytes.allSatisfy({ byte in
+                  (byte >= 0x30 && byte <= 0x39) || (byte >= 0x41 && byte <= 0x5A) || (byte >= 0x61 && byte <= 0x7A)
+                      || byte == 0x2D
+              })
+        else { return nil }
+        return raw
+    }
+
+    static func seconds(_ samples: Int) -> Double {
+        (Double(samples) / PhoneSyncAudioDecoder.sampleRate * 100).rounded() / 100
+    }
+
+    /// What `yap.log` hears when a stream ends. Numbers and nothing else.
+    static func finishLogLine(mode: PhoneSyncStreamMode, audioSeconds: Double, words: Int, ms: Int) -> String {
+        "phone sync: stream \(mode.rawValue) finished \(String(format: "%.1f", audioSeconds))s audio → "
+            + "\(words) words in \(ms)ms"
+    }
+
+    /// The same for one Ambient or meeting piece.
+    static func chunkLogLine(mode: PhoneSyncStreamMode, audioSeconds: Double, words: Int, ms: Int) -> String {
+        "phone sync: stream \(mode.rawValue) piece \(String(format: "%.1f", audioSeconds))s audio → "
+            + "\(words) words in \(ms)ms"
+    }
+}
+
+/// The streams this Mac holds: at most `maxSessions` of them, each an iPhone's own, each bounded,
+/// and each dropped after `idleTimeout` with nobody adding to it. Audio is the only thing here
+/// worth anything, and it is in exactly one place at a time: a stream's buffer, or the one job
+/// finishing it.
+final class PhoneSyncStreamStore: @unchecked Sendable {
+    /// A stream belongs to the iPhone that started it. Another paired iPhone that guesses its
+    /// name finds nothing under it.
+    struct Key: Hashable, Sendable {
+        var deviceId: String
+        var sessionId: String
+    }
+
+    /// What a stream has taken so far, as a request finds it.
+    struct State: Equatable, Sendable {
+        var lastSeq: Int?
+        var bufferedSamples = 0
+        var partialText = ""
+        /// What the last Ambient or meeting piece said, for that piece sent again.
+        var lastReply: Reply?
+    }
+
+    struct Reply: Equatable, Sendable {
+        var text: String
+        var seconds: Double
+    }
+
+    struct Ticket: Sendable {
+        /// Which stream of this name: a new one under an old name has another.
+        var token: UUID
+        var state: State
+    }
+
+    enum Opened {
+        case stream(Ticket)
+        /// The stream is there, and is of another kind.
+        case wrongMode
+        /// `maxSessions` streams are held already.
+        case full
+    }
+
+    enum Appended: Equatable {
+        case added(State, previewDue: Bool)
+        case duplicate(State)
+        /// The stream would hold more than `maxSeconds`. Nothing was added.
+        case tooLong
+        /// The stream was cancelled, finished or dropped meanwhile.
+        case gone
+    }
+
+    enum Taken {
+        /// The stream's audio, now only here, and the job it had under way.
+        case stream(samples: [Float], job: UUID?)
+        case wrongMode
+        case missing
+    }
+
+    private final class Session {
+        let token = UUID()
+        let mode: PhoneSyncStreamMode
+        var samples: [Float] = []
+        var state = State()
+        /// How much of `samples` the preview in `state.partialText` has read.
+        var previewedSamples = 0
+        var touchedAt: Date
+        /// Requests working on this stream right now. One with any is not dropped as idle.
+        var requests = 0
+        /// The compute job a request has under way for it.
+        var job: UUID?
+
+        init(mode: PhoneSyncStreamMode, now: Date) {
+            self.mode = mode
+            touchedAt = now
+        }
+
+        /// Overwrites the audio before letting go of it. The buffer is this stream's alone
+        /// (a preview reads a copy of its own), so nothing is copied to do it.
+        func wipe() {
+            samples.withUnsafeMutableBufferPointer { buffer in
+                buffer.update(repeating: 0)
+            }
+            samples = []
+            state = State()
+            previewedSamples = 0
+        }
+    }
+
+    let maxSessions: Int
+    let idleTimeout: TimeInterval
+    let maxSamples: Int
+    private let now: () -> Date
+    private let lock = NSLock()
+    private var sessions: [Key: Session] = [:]
+    /// Streams being finished: out of `sessions`, their audio with the one job that has it. Each
+    /// still counts as one of `maxSessions` until that job is done, so finishing a stream is
+    /// not a way to hold more audio here than two streams' worth.
+    private var finishing: [Key: UUID?] = [:]
+    /// Streams cancelled while they were being finished.
+    private var cancelledFinishes: Set<Key> = []
+    private var sweepPending = false
+
+    init(
+        now: @escaping () -> Date = Date.init, maxSessions: Int = PhoneSyncProtocol.maxStreamSessions,
+        idleTimeout: TimeInterval = PhoneSyncProtocol.streamIdleTimeout,
+        maxSeconds: TimeInterval = PhoneSyncProtocol.maxStreamDictationSeconds
+    ) {
+        self.now = now
+        self.maxSessions = maxSessions
+        self.idleTimeout = idleTimeout
+        maxSamples = Int(maxSeconds * PhoneSyncAudioDecoder.sampleRate)
+    }
+
+    // MARK: Reading (tests, and the log)
+
+    /// How many streams are held, the ones being finished included.
+    var count: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return sessions.count + finishing.count
+    }
+
+    /// Samples held in every stream's buffer together.
+    var bufferedSamples: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return sessions.values.reduce(0) { $0 + $1.samples.count }
+    }
+
+    func state(of key: Key) -> State? {
+        lock.lock()
+        defer { lock.unlock() }
+        return sessions[key]?.state
+    }
+
+    /// Whether the stream a request was working on is still there, and still that one.
+    func holds(_ key: Key, token: UUID) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return sessions[key]?.token == token
+    }
+
+    // MARK: A request's turn
+
+    /// Finds the stream or starts it, and counts the request as working on it until `close`.
+    /// Streams nobody touched for `idleTimeout` are dropped first, so one of them never keeps
+    /// a new one out.
+    func open(_ key: Key, mode: PhoneSyncStreamMode) -> Opened {
+        let now = now()
+        lock.lock()
+        defer { lock.unlock() }
+        evictLocked(now: now)
+        if let session = sessions[key] {
+            guard session.mode == mode else { return .wrongMode }
+            session.requests += 1
+            session.touchedAt = now
+            return .stream(Ticket(token: session.token, state: session.state))
+        }
+        // A stream being finished under this name is still that stream until it is done.
+        guard finishing[key] == nil, sessions.count + finishing.count < maxSessions else { return .full }
+        let session = Session(mode: mode, now: now)
+        session.requests = 1
+        sessions[key] = session
+        scheduleSweepLocked()
+        return .stream(Ticket(token: session.token, state: session.state))
+    }
+
+    /// The request is done with the stream. One that never took a piece (its first was refused)
+    /// is not kept: a stream exists from the first piece this Mac accepted.
+    func close(_ key: Key, token: UUID) {
+        let now = now()
+        lock.lock()
+        defer { lock.unlock() }
+        guard let session = sessions[key], session.token == token else { return }
+        session.requests = max(0, session.requests - 1)
+        session.touchedAt = now
+        if session.requests == 0, session.state.lastSeq == nil {
+            session.wipe()
+            sessions[key] = nil
+        }
+    }
+
+    /// Adds a piece to a dictation, unless it was sent before or there is no room for it.
+    func append(_ key: Key, token: UUID, seq: Int, samples: [Float]) -> Appended {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let session = sessions[key], session.token == token else { return .gone }
+        if let last = session.state.lastSeq, seq <= last { return .duplicate(session.state) }
+        guard session.samples.count + samples.count <= maxSamples else { return .tooLong }
+        session.samples.append(contentsOf: samples)
+        session.state.lastSeq = seq
+        session.state.bufferedSamples = session.samples.count
+        let unread = session.samples.count - session.previewedSamples
+        let due = Double(unread) >= PhoneSyncProtocol.streamPreviewSeconds * PhoneSyncAudioDecoder.sampleRate
+        return .added(session.state, previewDue: due)
+    }
+
+    /// A copy of a dictation's audio for a preview to read: its own memory, so the stream's
+    /// buffer stays the stream's alone and can be overwritten in place when it is dropped.
+    func previewAudio(_ key: Key, token: UUID) -> [Float]? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let session = sessions[key], session.token == token, !session.samples.isEmpty else { return nil }
+        return session.samples.withUnsafeBufferPointer { Array($0) }
+    }
+
+    /// Keeps a preview, unless a later one got there first or the stream is gone.
+    @discardableResult
+    func setPartial(_ key: Key, token: UUID, text: String, coveredSamples: Int) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let session = sessions[key], session.token == token, coveredSamples >= session.previewedSamples
+        else { return false }
+        session.previewedSamples = coveredSamples
+        session.state.partialText = text
+        return true
+    }
+
+    /// Remembers what an Ambient or meeting piece said, so the same piece sent again is
+    /// answered without being recognized again. False when the stream is gone.
+    func record(_ key: Key, token: UUID, seq: Int, reply: Reply) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let session = sessions[key], session.token == token else { return false }
+        if let last = session.state.lastSeq, seq <= last { return true }
+        session.state.lastSeq = seq
+        session.state.lastReply = reply
+        return true
+    }
+
+    /// Notes the compute job a request started for the stream, so cancelling the stream stops
+    /// it. False when the stream is gone: the job is the caller's to give back.
+    func beginWork(_ key: Key, token: UUID, job: UUID) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let session = sessions[key], session.token == token else { return false }
+        session.job = job
+        return true
+    }
+
+    func endWork(_ key: Key, token: UUID, job: UUID) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let session = sessions[key], session.token == token, session.job == job else { return }
+        session.job = nil
+    }
+
+    // MARK: The end of a stream
+
+    /// Takes the stream out, audio and all, in one step: from here on only the caller has it,
+    /// and a piece that arrives late finds no stream to add to. The stream keeps its place
+    /// among `maxSessions` until `finished`.
+    func take(_ key: Key, mode: PhoneSyncStreamMode) -> Taken {
+        let now = now()
+        lock.lock()
+        defer { lock.unlock() }
+        evictLocked(now: now)
+        guard let session = sessions[key] else { return .missing }
+        guard session.mode == mode else { return .wrongMode }
+        sessions[key] = nil
+        finishing[key] = .some(nil)
+        let samples = session.samples
+        session.samples = []
+        return .stream(samples: samples, job: session.job)
+    }
+
+    /// The compute job finishing the stream, so cancelling the stream stops that too. False
+    /// when the stream was cancelled before the job got its turn: the job is not to start.
+    func setFinishJob(_ key: Key, job: UUID) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard finishing[key] != nil, !cancelledFinishes.contains(key) else { return false }
+        finishing[key] = .some(job)
+        return true
+    }
+
+    /// The stream was cancelled while it was being finished.
+    func finishWasCancelled(_ key: Key) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return cancelledFinishes.contains(key)
+    }
+
+    /// The stream is finished and its audio let go of: its place is free.
+    func finished(_ key: Key) {
+        lock.lock()
+        defer { lock.unlock() }
+        finishing[key] = nil
+        cancelledFinishes.remove(key)
+    }
+
+    /// Drops the stream and overwrites its audio. Returns whether there was one, and the
+    /// compute job it had under way, for the caller to stop.
+    func cancel(_ key: Key) -> (found: Bool, job: UUID?) {
+        lock.lock()
+        defer { lock.unlock() }
+        if let session = sessions[key] {
+            let job = session.job
+            session.wipe()
+            sessions[key] = nil
+            return (true, job)
+        }
+        if let job = finishing[key] {
+            cancelledFinishes.insert(key)
+            return (true, job)
+        }
+        return (false, nil)
+    }
+
+    /// Drops every stream, as when compute offload is switched off. Returns the jobs to stop.
+    func purge() -> [UUID] {
+        lock.lock()
+        defer { lock.unlock() }
+        var jobs = sessions.values.compactMap(\.job) + finishing.values.compactMap { $0 }
+        jobs = Array(Set(jobs))
+        for session in sessions.values { session.wipe() }
+        sessions.removeAll()
+        cancelledFinishes.formUnion(finishing.keys)
+        return jobs
+    }
+
+    /// Drops the streams nobody has touched for `idleTimeout`, and returns how many that was.
+    @discardableResult
+    func evictExpired() -> Int {
+        let now = now()
+        lock.lock()
+        defer { lock.unlock() }
+        return evictLocked(now: now)
+    }
+
+    @discardableResult
+    private func evictLocked(now: Date) -> Int {
+        let expired = sessions.filter { $0.value.requests == 0 && now.timeIntervalSince($0.value.touchedAt) >= idleTimeout }
+        for (key, session) in expired {
+            session.wipe()
+            sessions[key] = nil
+        }
+        if !expired.isEmpty { Log.info("phone sync: dropped \(expired.count) idle stream(s)") }
+        return expired.count
+    }
+
+    /// One look later on, so a stream its iPhone walked away from is dropped without anyone
+    /// having to ask for anything. Scheduled only while there is a stream to drop.
+    private func scheduleSweepLocked() {
+        guard !sweepPending, !sessions.isEmpty else { return }
+        sweepPending = true
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + idleTimeout + 0.5) { [weak self] in
+            guard let self else { return }
+            let now = self.now()
+            self.lock.lock()
+            self.sweepPending = false
+            self.evictLocked(now: now)
+            self.scheduleSweepLocked()
+            self.lock.unlock()
+        }
+    }
+}
+
+// MARK: - Streams: the endpoints
+
+extension PhoneSyncEngine {
+    /// "Allow iPhone compute offload" is off: 503, and `disabled` for the iPhone to act on.
+    static let streamDisabled = PhoneSyncHTTPResponse.computeError(
+        503, "Compute offload is disabled on this Mac", code: "disabled")
+    private static let streamCancelled = PhoneSyncHTTPResponse.computeError(
+        409, "The stream was cancelled", code: "cancelled")
+    private static let streamWrongMode = PhoneSyncHTTPResponse.computeError(
+        409, "The stream was started in another mode", code: "mode_mismatch")
+    private static let streamNotReady = PhoneSyncHTTPResponse.computeError(
+        503, "The speech model is not ready on this Mac", code: "unavailable")
+
+    /// `POST /v1/compute/stream/{chunk,finish,cancel}` from a paired iPhone.
+    func computeStream(_ request: PhoneSyncHTTPRequest, device: PhoneSyncDevice) async -> PhoneSyncHTTPResponse {
+        switch request.path {
+        case PhoneSyncComputeRoute.streamChunk: return await streamChunk(request, device: device)
+        case PhoneSyncComputeRoute.streamFinish: return await streamFinish(request, device: device)
+        default: return streamCancel(request, device: device)
+        }
+    }
+
+    /// Drops every stream and stops what was being done for them.
+    func stopStreams() {
+        for job in streams.purge() { computeJobs.cancel(job) }
+    }
+
+    private func streamKey(_ sessionId: String, device: PhoneSyncDevice) -> PhoneSyncStreamStore.Key {
+        PhoneSyncStreamStore.Key(deviceId: device.deviceId.lowercased(), sessionId: sessionId)
+    }
+
+    private static func decodeFailure(_ error: Error) -> PhoneSyncHTTPResponse {
+        switch error {
+        case PhoneSyncAudioDecoder.Failure.tooShort:
+            return .computeError(400, "The piece holds no audio", code: "audio_too_short")
+        case PhoneSyncAudioDecoder.Failure.tooLong:
+            let limit = Int(PhoneSyncProtocol.maxStreamChunkSeconds)
+            return .computeError(400, "A piece is at most \(limit) seconds of audio", code: "audio_too_long")
+        case PhoneSyncAudioDecoder.Failure.storage:
+            Log.info("phone sync: stream piece failed (storage)")
+            return .computeError(500, "Transcription failed on this Mac", code: "failed")
+        default:
+            return .computeError(400, "The audio could not be read", code: "invalid_audio")
+        }
+    }
+
+    /// One piece of a stream. A dictation's is added to what the stream holds; an Ambient or
+    /// meeting one is recognized now and dropped. Either way the audio is only in memory, and
+    /// the log hears how long it was, never what was said.
+    private func streamChunk(_ request: PhoneSyncHTTPRequest, device: PhoneSyncDevice) async -> PhoneSyncHTTPResponse {
+        let started = Date()
+        guard request.body.count <= PhoneSyncProtocol.maxStreamChunkBodyBytes else {
+            return .computeError(413, "Request body is larger than 2 MB", code: "too_large")
+        }
+        let allowed = await MainActor.run {
+            (enabled: host.readConfig().phoneSyncComputeEnabled, ready: host.compute.isReady())
+        }
+        guard allowed.enabled else {
+            stopStreams()
+            return Self.streamDisabled
+        }
+        guard var body = try? JSONDecoder().decode(PhoneSyncStreamChunkRequest.self, from: request.body) else {
+            return .computeError(400, "Invalid JSON body", code: "invalid_request")
+        }
+        guard let sessionId = PhoneSyncStream.sessionID(body.sessionId) else {
+            return .computeError(400, "sessionId must be 1 to 64 letters, digits, - or _", code: "invalid_session")
+        }
+        guard body.seq >= 0 else {
+            return .computeError(400, "seq must not be negative", code: "invalid_request")
+        }
+        guard let mode = PhoneSyncStreamMode(rawValue: body.mode.lowercased()) else {
+            return .computeError(400, "Unsupported mode", code: "unsupported_mode")
+        }
+        guard let format = PhoneSyncStreamAudioFormat(wire: body.format) else {
+            return .computeError(400, "Unsupported audio format", code: "unsupported_format")
+        }
+        // Before anything is decoded: the rate decides how much room the samples will take.
+        if format == .pcm16 {
+            guard let rate = body.sampleRate, rate.isFinite, rate == rate.rounded(),
+                  PhoneSyncAudioDecoder.sourceSampleRates.contains(rate)
+            else {
+                return .computeError(
+                    400, "pcm16 audio needs a sampleRate from 8000 to 192000", code: "invalid_request")
+            }
+        }
+        guard !body.audioBase64.isEmpty else {
+            return .computeError(400, "audioBase64 is empty", code: "invalid_audio")
+        }
+        guard allowed.ready else { return Self.streamNotReady }
+
+        // The stream is found or started before the audio is decoded, so a third stream is
+        // turned away without this Mac doing any work for it.
+        let key = streamKey(sessionId, device: device)
+        let ticket: PhoneSyncStreamStore.Ticket
+        switch streams.open(key, mode: mode) {
+        case .stream(let opened): ticket = opened
+        case .wrongMode: return Self.streamWrongMode
+        case .full:
+            Log.info("phone sync: stream declined (\(streams.maxSessions) held already)")
+            return .computeError(503, "This Mac is already taking \(streams.maxSessions) streams", code: "busy")
+        }
+        defer { streams.close(key, token: ticket.token) }
+
+        // A piece this Mac already has is acknowledged as it was, and nothing is decoded.
+        if let last = ticket.state.lastSeq, body.seq <= last {
+            return Self.duplicate(sessionId: sessionId, seq: body.seq, mode: mode, state: ticket.state, started: started)
+        }
+
+        let encoded = body.audioBase64
+        body.audioBase64 = ""
+        let samples: [Float]
+        let bytes: Int
+        do {
+            guard let audio = Data(base64Encoded: encoded, options: .ignoreUnknownCharacters), !audio.isEmpty else {
+                throw PhoneSyncAudioDecoder.Failure.invalid
+            }
+            bytes = audio.count
+            samples = try PhoneSyncAudioDecoder.decodeStream(
+                audio, format: format, sampleRate: body.sampleRate, maxSeconds: PhoneSyncProtocol.maxStreamChunkSeconds,
+                temporaryDirectory: host.compute.temporaryDirectory)
+        } catch {
+            return Self.decodeFailure(error)
+        }
+
+        if mode.gathers {
+            return await streamGather(
+                key, ticket: ticket, sessionId: sessionId, body: body, samples: samples, bytes: bytes, started: started)
+        }
+        return await streamRecognize(
+            key, ticket: ticket, sessionId: sessionId, mode: mode, body: body, samples: samples, started: started)
+    }
+
+    private static func duplicate(
+        sessionId: String, seq: Int, mode: PhoneSyncStreamMode, state: PhoneSyncStreamStore.State, started: Date
+    ) -> PhoneSyncHTTPResponse {
+        if mode.gathers {
+            return .json(200, PhoneSyncStreamDictationChunk(
+                sessionId: sessionId, seq: seq, partialText: state.partialText, acceptedBytes: 0,
+                bufferedSeconds: PhoneSyncStream.seconds(state.bufferedSamples), duplicate: true))
+        }
+        // The last piece sent again hears what it said. An older one was answered long ago.
+        let reply = seq == state.lastSeq ? state.lastReply : nil
+        return .json(200, PhoneSyncStreamSpeechChunk(
+            sessionId: sessionId, seq: seq, text: reply?.text ?? "", durationSeconds: reply?.seconds ?? 0,
+            elapsedMs: PhoneSyncComputePipeline.milliseconds(since: started), duplicate: true))
+    }
+
+    /// A dictation's piece: added to the stream, and the take so far looked at when this Mac has
+    /// nothing else to do. Being added needs neither the recognizer nor the LLM, so a dictation
+    /// on this Mac does not turn a piece away. It only means no preview.
+    private func streamGather(
+        _ key: PhoneSyncStreamStore.Key, ticket: PhoneSyncStreamStore.Ticket, sessionId: String,
+        body: PhoneSyncStreamChunkRequest, samples: [Float], bytes: Int, started: Date
+    ) async -> PhoneSyncHTTPResponse {
+        switch streams.append(key, token: ticket.token, seq: body.seq, samples: samples) {
+        case .gone:
+            return Self.streamCancelled
+        case .duplicate(let state):
+            return Self.duplicate(sessionId: sessionId, seq: body.seq, mode: .dictation, state: state, started: started)
+        case .tooLong:
+            let limit = Int(PhoneSyncProtocol.maxStreamDictationSeconds)
+            return .computeError(400, "A dictation stream holds at most \(limit) seconds", code: "audio_too_long")
+        case .added(let state, let previewDue):
+            var partial = state.partialText
+            if previewDue, body.isSpeech != false, let text = await streamPreview(key, token: ticket.token) {
+                partial = text
+            }
+            // Cancelled while the preview ran: the piece went with the rest of the stream.
+            guard streams.holds(key, token: ticket.token) else { return Self.streamCancelled }
+            return .json(200, PhoneSyncStreamDictationChunk(
+                sessionId: sessionId, seq: body.seq, partialText: partial, acceptedBytes: bytes,
+                bufferedSeconds: PhoneSyncStream.seconds(state.bufferedSamples)))
+        }
+    }
+
+    /// What the take so far reads as, if the one compute slot is free this instant. It never
+    /// waits for the slot, runs below everything a person is waiting for, and is stopped the
+    /// moment a dictation starts on this Mac. Nil when there was no preview to be had.
+    private func streamPreview(_ key: PhoneSyncStreamStore.Key, token: UUID) async -> String? {
+        guard let id = await admitCompute(.transcribe, wait: 0) else { return nil }
+        guard streams.beginWork(key, token: token, job: id), let audio = streams.previewAudio(key, token: token)
+        else {
+            computeJobs.end(id)
+            return nil
+        }
+        let compute = host.compute
+        let covered = audio.count
+        let outcome = await runCompute(id, priority: .utility) { checkpoint in
+            try await compute.transcribe(
+                PhoneSyncTranscribeJob(samples: audio, options: .recognizeOnly, checkpoint: checkpoint))
+        }
+        streams.endWork(key, token: token, job: id)
+        guard case .finished(let output) = outcome else { return nil }
+        let text = output.rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+        return streams.setPartial(key, token: token, text: text, coveredSamples: covered) ? text : nil
+    }
+
+    /// An Ambient or meeting piece: recognized now, with the one compute slot, and dropped. This
+    /// Mac dictating means `busy` and nothing kept: the iPhone still has the piece, and sends it
+    /// again or recognizes it itself.
+    private func streamRecognize(
+        _ key: PhoneSyncStreamStore.Key, ticket: PhoneSyncStreamStore.Ticket, sessionId: String,
+        mode: PhoneSyncStreamMode, body: PhoneSyncStreamChunkRequest, samples: [Float], started: Date
+    ) async -> PhoneSyncHTTPResponse {
+        let seconds = PhoneSyncStream.seconds(samples.count)
+        func answer(_ text: String) -> PhoneSyncHTTPResponse {
+            guard streams.record(
+                key, token: ticket.token, seq: body.seq, reply: PhoneSyncStreamStore.Reply(text: text, seconds: seconds))
+            else { return Self.streamCancelled }
+            return .json(200, PhoneSyncStreamSpeechChunk(
+                sessionId: sessionId, seq: body.seq, text: text, durationSeconds: seconds,
+                elapsedMs: PhoneSyncComputePipeline.milliseconds(since: started)))
+        }
+        // Nobody spoke, or there is too little to make a word of: nothing to ask the recognizer.
+        if body.isSpeech == false || Double(samples.count) < PhoneSyncAudioDecoder.minSeconds * PhoneSyncAudioDecoder.sampleRate {
+            return answer("")
+        }
+        guard let id = await admitCompute(.transcribe) else {
+            Log.info("phone sync: stream \(mode.rawValue) piece declined (busy)")
+            return Self.computeBusy
+        }
+        guard streams.beginWork(key, token: ticket.token, job: id) else {
+            computeJobs.end(id)
+            return Self.streamCancelled
+        }
+        let compute = host.compute
+        let outcome = await runCompute(id) { checkpoint in
+            try await compute.transcribe(
+                PhoneSyncTranscribeJob(samples: samples, options: .recognizeOnly, checkpoint: checkpoint))
+        }
+        streams.endWork(key, token: ticket.token, job: id)
+        switch outcome {
+        case .finished(let output):
+            let text = output.rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+            let reply = answer(text)
+            if reply.status == 200 {
+                Log.info(PhoneSyncStream.chunkLogLine(
+                    mode: mode, audioSeconds: seconds, words: PhoneSyncText.wordCount(text),
+                    ms: PhoneSyncComputePipeline.milliseconds(since: started)))
+            }
+            return reply
+        case .interrupted:
+            // Stopped because its stream was cancelled, or because this Mac started dictating.
+            guard streams.holds(key, token: ticket.token) else { return Self.streamCancelled }
+            Log.info("phone sync: stream \(mode.rawValue) piece \(Self.interruption())")
+            return Self.computeBusy
+        case .failed(let error):
+            return Self.transcribeFailure(error)
+        }
+    }
+
+    /// The end of a stream. The stream is taken out whole before anything else happens, so its
+    /// audio is in one place, here, and is gone when this returns, whatever it returns. A
+    /// dictation goes through the pipeline once, as a take sent whole would; an Ambient or
+    /// meeting stream has nothing left to recognize, since each piece was answered as it came.
+    private func streamFinish(_ request: PhoneSyncHTTPRequest, device: PhoneSyncDevice) async -> PhoneSyncHTTPResponse {
+        let started = Date()
+        let allowed = await MainActor.run {
+            (enabled: host.readConfig().phoneSyncComputeEnabled, ready: host.compute.isReady())
+        }
+        guard allowed.enabled else {
+            stopStreams()
+            return Self.streamDisabled
+        }
+        guard let body = try? JSONDecoder().decode(PhoneSyncStreamFinishRequest.self, from: request.body) else {
+            return .computeError(400, "Invalid JSON body", code: "invalid_request")
+        }
+        guard let sessionId = PhoneSyncStream.sessionID(body.sessionId) else {
+            return .computeError(400, "sessionId must be 1 to 64 letters, digits, - or _", code: "invalid_session")
+        }
+        guard let mode = PhoneSyncStreamMode(rawValue: body.mode.lowercased()) else {
+            return .computeError(400, "Unsupported mode", code: "unsupported_mode")
+        }
+        var language: String?
+        if let raw = body.language, !raw.isEmpty {
+            guard let tag = PhoneSyncStream.language(raw) else {
+                return .computeError(400, "language must be a tag like en or pt-BR", code: "invalid_request")
+            }
+            language = tag
+        }
+
+        let key = streamKey(sessionId, device: device)
+        let audio: PhoneSyncStreamAudio
+        switch streams.take(key, mode: mode) {
+        case .missing:
+            return .computeError(404, "No such stream", code: "unknown_session")
+        case .wrongMode:
+            return Self.streamWrongMode
+        case .stream(let samples, let job):
+            audio = PhoneSyncStreamAudio(samples)
+            // A preview still running for it gives the slot back to the take itself.
+            if let job { computeJobs.cancel(job) }
+        }
+        defer {
+            audio.discard()
+            streams.finished(key)
+        }
+
+        let seconds = PhoneSyncStream.seconds(audio.count)
+        func done(_ output: PhoneSyncTranscribeOutput?) -> PhoneSyncHTTPResponse {
+            let ms = PhoneSyncComputePipeline.milliseconds(since: started)
+            let polished = output?.polishApplied ?? false
+            var model = output?.asrModel ?? ""
+            if polished, let llm = output?.llmModel, !llm.isEmpty { model += model.isEmpty ? llm : " + \(llm)" }
+            Log.info(PhoneSyncStream.finishLogLine(
+                mode: mode, audioSeconds: seconds, words: PhoneSyncText.wordCount(output?.formattedText ?? ""), ms: ms))
+            return .json(200, PhoneSyncStreamFinishResponse(
+                sessionId: sessionId, rawText: output?.rawText ?? "", polishedText: output?.formattedText ?? "",
+                modelUsed: model, elapsedMs: ms, audioSeconds: seconds, polishApplied: polished))
+        }
+        // Nothing gathered, or nothing long enough to hold a word: an empty take, not an error.
+        guard mode.gathers, Double(audio.count) >= PhoneSyncAudioDecoder.minSeconds * PhoneSyncAudioDecoder.sampleRate
+        else { return done(nil) }
+        guard allowed.ready else { return Self.streamNotReady }
+        guard let id = await admitCompute(.transcribe) else {
+            Log.info("phone sync: stream finish declined (busy)")
+            return Self.computeBusy
+        }
+        guard streams.setFinishJob(key, job: id) else {
+            computeJobs.end(id)
+            return Self.streamCancelled
+        }
+
+        let compute = host.compute
+        let options = body.applyPolish == false ? PhoneSyncComputeOptions.recognizeOnly : PhoneSyncComputeOptions()
+        let outcome = await runCompute(id) { checkpoint async throws -> PhoneSyncTranscribeOutput in
+            // The job takes the audio and nothing else keeps it, so it is gone when the job is.
+            guard let samples = audio.take() else { throw CancellationError() }
+            return try await compute.transcribe(
+                PhoneSyncTranscribeJob(samples: samples, options: options, language: language, checkpoint: checkpoint))
+        }
+        switch outcome {
+        case .finished(let output):
+            return done(output)
+        case .interrupted:
+            guard !streams.finishWasCancelled(key) else { return Self.streamCancelled }
+            Log.info("phone sync: stream finish \(Self.interruption())")
+            return Self.computeBusy
+        case .failed(let error):
+            return Self.transcribeFailure(error)
+        }
+    }
+
+    /// Drops a stream at once: its audio is overwritten and let go of, and whatever was being
+    /// done for it is stopped. Answered even with compute offload switched off, since letting
+    /// go of audio is never something to refuse.
+    private func streamCancel(_ request: PhoneSyncHTTPRequest, device: PhoneSyncDevice) -> PhoneSyncHTTPResponse {
+        guard let body = try? JSONDecoder().decode(PhoneSyncStreamCancelRequest.self, from: request.body) else {
+            return .computeError(400, "Invalid JSON body", code: "invalid_request")
+        }
+        guard let sessionId = PhoneSyncStream.sessionID(body.sessionId) else {
+            return .computeError(400, "sessionId must be 1 to 64 letters, digits, - or _", code: "invalid_session")
+        }
+        let (found, job) = streams.cancel(streamKey(sessionId, device: device))
+        if let job { computeJobs.cancel(job) }
+        if found { Log.info("phone sync: stream cancelled") }
+        return .json(200, PhoneSyncStreamCancelResponse(sessionId: sessionId, cancelled: found))
+    }
+}
+
+/// The audio of a stream being finished. The job takes it and nothing else keeps it; if no job
+/// ever does, it is overwritten and let go of here.
+final class PhoneSyncStreamAudio: @unchecked Sendable {
+    private let lock = NSLock()
+    private var samples: [Float]?
+    let count: Int
+
+    init(_ samples: [Float]) {
+        self.samples = samples
+        count = samples.count
+    }
+
+    func take() -> [Float]? {
+        lock.lock()
+        defer { lock.unlock() }
+        let taken = samples
+        samples = nil
+        return taken
+    }
+
+    func discard() {
+        lock.lock()
+        defer { lock.unlock() }
+        samples?.withUnsafeMutableBufferPointer { buffer in
+            buffer.update(repeating: 0)
+        }
+        samples = nil
     }
 }

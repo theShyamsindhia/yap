@@ -341,7 +341,9 @@ enum QuickRecapCollector {
 
     /// The turns of the last `windowSeconds`, oldest first, across the live meeting, the live
     /// Ambient episode and saved sessions, and how many Ambient sessions in that span stayed
-    /// locked. Vault-encrypted sessions are counted, never read.
+    /// locked. Vault-encrypted sessions are counted, never read. With `scansSavedSessions` off
+    /// only the live meeting and the open Ambient episode are read, both already in memory, and
+    /// the disk is not touched: what iPhone Remote asks for every few seconds.
     static func collectTurns(
         windowSeconds: TimeInterval,
         now: Date = Date(),
@@ -349,7 +351,8 @@ enum QuickRecapCollector {
         liveAmbient: LiveAmbientRecapInput? = nil,
         meetingsRoot: URL = MeetingStore.rootDirectory,
         ambientVaultEnabled: Bool = false,
-        isSessionEncrypted: (URL) -> Bool = { AmbientVault.isSessionEncrypted(in: $0) }
+        isSessionEncrypted: (URL) -> Bool = { AmbientVault.isSessionEncrypted(in: $0) },
+        scansSavedSessions: Bool = true
     ) -> (turns: [QuickRecapTurn], lockedAmbientCount: Int) {
         let windowStart = now.addingTimeInterval(-windowSeconds)
         let upperSlack = now.addingTimeInterval(30)
@@ -408,7 +411,7 @@ enum QuickRecapCollector {
 
         // 3. Persisted recent sessions on disk (Meetings + Ambient episodes overlapping the window).
         let fm = FileManager.default
-        let dirs = (try? fm.contentsOfDirectory(
+        let dirs = !scansSavedSessions ? [] : (try? fm.contentsOfDirectory(
             at: meetingsRoot,
             includingPropertiesForKeys: [.isDirectoryKey, .contentModificationDateKey],
             options: [.skipsHiddenFiles]

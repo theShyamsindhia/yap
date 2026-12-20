@@ -85,6 +85,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     private let collab = CollabService()
     /// iPhone Sync (`_yap-sync._tcp`); nothing listens until `phoneSyncEnabled` is on.
     private var phoneSync: PhoneSyncService?
+    /// Moments pinned since Always-On Ambient was last switched on, for iPhone Remote's count.
+    private var ambientMarkCount = 0
     /// Local event hooks (`~/.config/yap/hooks.json`). Only this daemon emits hook events.
     private let hookEngine = HookEngine()
     private let lylaEngine = HookEngine(
@@ -939,15 +941,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         store.onForgetAmbient = { [weak self] window in
             self?.forgetAmbient(window)
         }
-        store.onPinAmbientNow = { [weak self] in
-            self?.ambientController.pinNow { [weak self] sessionId in
-                guard let self else { return }
-                if sessionId != nil { self.store?.reloadMeetings() }
-                if self.config.hud && self.phase.isIdle && !self.speaker.isSpeaking {
-                    self.hud.flash(symbol: "bookmark.fill", "Saved", detail: "Last clip kept on your Ambient Timeline", for: 1.8)
-                }
-            }
-        }
+        store.onPinAmbientNow = { [weak self] in self?.pinAmbientNow() }
         store.onForgetAmbientMoment = { [weak self] id in
             self?.ambientSearch?.reset()
             self?.quickRecapLiveTail?.clearCache()
@@ -2020,7 +2014,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                 environment.vibeArtwork = config.vibeAlbumArtEnabled
                 return environment
             },
-            compute: phoneSyncComputeHost()
+            compute: phoneSyncComputeHost(),
+            remote: phoneSyncRemoteHost()
         )
         let service = PhoneSyncService(host: host, model: store.phoneSync)
         // Photos from `POST /v1/media`: where they belong, and what the Ambient Vault keeps out.
@@ -2124,30 +2119,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                     window: window, meetingsRoot: MeetingStore.rootDirectory,
                     syncedMediaRoot: PhoneSyncMedia.rootDirectory)
             }
-            let ambientCtrl = self.ambientController
-            // A manual meeting streams its own live segments every 1.5 s, so only Ambient has a
-            // tail to catch up on.
-            return await liveTail.snapshot(
-                window: window,
-                liveTail: { ambientCtrl.liveAudioTailForCatchUp(maxTailSeconds: $0) },
-                collectCommitted: {
-                    let liveMeeting = await MainActor.run { self.meetingController.liveRecapInput() }
-                    let vaultEnabled = await MainActor.run { self.config.ambientEncryptWithSecureEnclave }
-                    return await Task.detached(priority: .userInitiated) {
-                        let liveAmbient = ambientCtrl.liveRecapInput()
-                        let snapshot = QuickRecapCollector.collect(
-                            window: window,
-                            now: Date(),
-                            activeMeeting: liveMeeting,
-                            liveAmbient: liveAmbient,
-                            meetingsRoot: MeetingStore.rootDirectory,
-                            ambientVaultEnabled: vaultEnabled,
-                            syncedMediaRoot: PhoneSyncMedia.rootDirectory
-                        )
-                        return (snapshot, liveAmbient)
-                    }.value
-                },
-                onTranscribing: onTranscribingLiveAudio)
+            return await self.quickRecapSnapshot(
+                window: window, liveTail: liveTail, onTranscribing: onTranscribingLiveAudio)
         }
         quickRecapController.onSpeak = { [weak self] text in
             guard let self else { return }
@@ -2179,6 +2152,192 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                 }
                 self.windowController?.show(tab: .ambient)
             }
+        }
+    }
+
+    /// Everything said in the last `window`, with whatever Ambient has heard and not committed
+    /// yet recognized on the way. What Quick Catch-Up shows on this Mac and what iPhone Remote
+    /// asks for are this one snapshot.
+    private func quickRecapSnapshot(
+        window: QuickRecapWindow, liveTail: QuickRecapLiveTailTranscriber,
+        onTranscribing: (@Sendable () -> Void)? = nil
+    ) async -> QuickRecapActivitySnapshot {
+        let ambientCtrl = ambientController
+        // A manual meeting streams its own live segments every 1.5 s, so only Ambient has a
+        // tail to catch up on.
+        return await liveTail.snapshot(
+            window: window,
+            liveTail: { ambientCtrl.liveAudioTailForCatchUp(maxTailSeconds: $0) },
+            collectCommitted: {
+                let liveMeeting = await MainActor.run { self.meetingController.liveRecapInput() }
+                let vaultEnabled = await MainActor.run { self.config.ambientEncryptWithSecureEnclave }
+                return await Task.detached(priority: .userInitiated) {
+                    let liveAmbient = ambientCtrl.liveRecapInput()
+                    let snapshot = QuickRecapCollector.collect(
+                        window: window,
+                        now: Date(),
+                        activeMeeting: liveMeeting,
+                        liveAmbient: liveAmbient,
+                        meetingsRoot: MeetingStore.rootDirectory,
+                        ambientVaultEnabled: vaultEnabled,
+                        syncedMediaRoot: PhoneSyncMedia.rootDirectory
+                    )
+                    return (snapshot, liveAmbient)
+                }.value
+            },
+            onTranscribing: onTranscribing)
+    }
+
+    // MARK: - iPhone Remote
+
+    /// The meeting or Ambient session on this Mac, as a paired iPhone may watch and steer it.
+    private func phoneSyncRemoteHost() -> PhoneSyncRemoteHost {
+        // Its own summarizer: the LLM is asked behind everything this Mac asks for itself, and
+        // what an iPhone was told is not what the panel on this Mac shows from its cache.
+        let summarizer = QuickRecapSummarizer(llmComplete: PhoneSyncRemoteRecapEngine.llmComplete)
+        return PhoneSyncRemoteHost(
+            session: { [weak self] in
+                guard let self else { return PhoneSyncRemoteSession() }
+                // Asked on Ambient's own queue, so a pause or a pin asked for a moment ago has
+                // taken effect by the time the session is read.
+                let liveLocked = self.ambientController.liveRecapInput().isVaultLocked
+                return await MainActor.run { self.phoneSyncRemoteSession(liveLocked: liveLocked) }
+            },
+            perform: { [weak self] action in
+                guard let self else {
+                    return PhoneSyncRemoteOutcome(ok: false, message: "Yap is shutting down.")
+                }
+                return await self.performPhoneSyncRemote(action)
+            },
+            recap: { [weak self] window, depth in
+                guard let self else { return .locked }
+                return await self.phoneSyncRemoteRecap(window: window, depth: depth, summarizer: summarizer)
+            })
+    }
+
+    /// Main thread. What is being recorded, without a word of it.
+    private func phoneSyncRemoteSession(liveLocked: Bool) -> PhoneSyncRemoteSession {
+        var session = PhoneSyncRemoteSession()
+        session.vaultLocked = config.ambientEncryptWithSecureEnclave || liveLocked
+        if meetingController.isRecording {
+            session.mode = .meeting
+            session.isPaused = meetingController.isPaused
+            session.startedAt = meetingController.liveSessionStartedAt
+            session.markCount = meetingMomentsSessionId == meetingController.activeSessionID ? meetingMoments.count : 0
+            return session
+        }
+        let ambient = ambientController.snapshot
+        guard ambient.isEnabled else {
+            ambientMarkCount = 0
+            return session
+        }
+        session.mode = .ambient
+        session.isPaused = ambient.isPrivacyMuted
+        session.startedAt = ambient.activeEpisodeStartedAt
+        session.markCount = ambientMarkCount
+        return session
+    }
+
+    /// Carries out what an iPhone asked, the way the menu bar and the hotkeys on this Mac do.
+    @MainActor
+    private func performPhoneSyncRemote(_ action: PhoneSyncRemoteAction) async -> PhoneSyncRemoteOutcome {
+        func done(_ message: String) -> PhoneSyncRemoteOutcome { PhoneSyncRemoteOutcome(ok: true, message: message) }
+        func declined(_ message: String) -> PhoneSyncRemoteOutcome { PhoneSyncRemoteOutcome(ok: false, message: message) }
+        let nothing = "Nothing is being recorded on this Mac."
+        switch action {
+        case .startMeeting:
+            if meetingController.isRecording { return done("Already recording a meeting.") }
+            // Starting a meeting pauses Ambient for it and resumes it afterwards, as it always
+            // does. The same sound as the hotkey: this Mac's microphone was just opened.
+            switch startMeetingRecording(title: nil) {
+            case .success:
+                playSound(Click.press)
+                return done("Meeting started.")
+            case .failure(let error):
+                return declined(error.localizedDescription)
+            }
+        case .stopSession:
+            if meetingController.isRecording {
+                playSound(Click.release)
+                stopMeetingRecording()
+                return done("Meeting stopped.")
+            }
+            guard config.ambientEnabled else { return done(nothing) }
+            var next = config
+            next.ambientEnabled = false
+            applyConfig(next, persist: true)
+            ambientMarkCount = 0
+            return done("Ambient stopped.")
+        case .togglePause:
+            if meetingController.isRecording {
+                togglePauseMeetingRecording()
+                return done(meetingController.isPaused ? "Meeting paused." : "Meeting resumed.")
+            }
+            let ambient = ambientController.snapshot
+            guard ambient.isEnabled else { return declined(nothing) }
+            ambientController.setPrivacyMuted(!ambient.isPrivacyMuted, durationSeconds: nil)
+            return done(ambient.isPrivacyMuted ? "Ambient resumed." : "Ambient paused.")
+        case .markMoment:
+            if meetingController.isRecording {
+                let before = meetingMoments.count
+                addMeetingMoment(openComposer: false)
+                return done(meetingMoments.count > before ? "Moment marked." : "Last moment extended.")
+            }
+            guard ambientController.snapshot.isEnabled else { return declined(nothing) }
+            let pinned: Bool = await withCheckedContinuation { continuation in
+                pinAmbientNow { continuation.resume(returning: $0) }
+            }
+            return pinned ? done("Moment pinned.") : declined("Ambient has heard nothing to pin yet.")
+        case .catchUp:
+            // Answered by iPhone Sync itself, through `phoneSyncRemoteRecap`.
+            return declined("Not an action.")
+        }
+    }
+
+    /// Pins what Ambient just heard, for the button on this Mac and for iPhone Remote alike.
+    /// `completion` hears, on the main thread, whether there was anything to pin.
+    private func pinAmbientNow(completion: ((Bool) -> Void)? = nil) {
+        ambientController.pinNow { [weak self] sessionId in
+            guard let self else {
+                completion?(false)
+                return
+            }
+            if sessionId != nil {
+                self.ambientMarkCount += 1
+                self.store?.reloadMeetings()
+            }
+            if self.config.hud && self.phase.isIdle && !self.speaker.isSpeaking {
+                self.hud.flash(symbol: "bookmark.fill", "Saved", detail: "Last clip kept on your Ambient Timeline", for: 1.8)
+            }
+            completion?(sessionId != nil)
+        }
+    }
+
+    /// What was said in the last `window`, for an iPhone. The vault is asked first and nothing
+    /// is read while it is on: not the live meeting, not Ambient, not a saved session.
+    private func phoneSyncRemoteRecap(
+        window: QuickRecapWindow, depth: PhoneSyncRemoteDepth, summarizer: QuickRecapSummarizer
+    ) async -> PhoneSyncRemoteRecap {
+        let ambientCtrl = ambientController
+        let vaultLocked: () async -> Bool = { [weak self] in
+            guard let self else { return true }
+            if await MainActor.run(body: { self.config.ambientEncryptWithSecureEnclave }) { return true }
+            return ambientCtrl.liveRecapInput().isVaultLocked
+        }
+        guard !(await vaultLocked()) else { return .locked }
+        switch depth {
+        case .live:
+            let liveMeeting = await MainActor.run { self.meetingController.liveRecapInput() }
+            let vaultEnabled = await MainActor.run { self.config.ambientEncryptWithSecureEnclave }
+            return await Task.detached(priority: .utility) {
+                PhoneSyncRemoteRecapEngine.live(
+                    window: window, activeMeeting: liveMeeting, liveAmbient: ambientCtrl.liveRecapInput(),
+                    ambientVaultEnabled: vaultEnabled)
+            }.value
+        case .full:
+            guard let liveTail = await MainActor.run(body: { self.quickRecapLiveTail }) else { return .locked }
+            let snapshot = await quickRecapSnapshot(window: window, liveTail: liveTail)
+            return await PhoneSyncRemoteRecapEngine.full(snapshot, summarizer: summarizer, vaultLocked: vaultLocked)
         }
     }
 

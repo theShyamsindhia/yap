@@ -1,0 +1,972 @@
+import AVFoundation
+import Speech
+import SwiftUI
+import UIKit
+import YapCore
+
+/// The setup guide: four short steps from a fresh install to a first dictation. Shown once
+/// at launch to someone new, and any time from Settings → Run Setup Guide.
+///
+///   1. Welcome            what Yap is
+///   2. Permissions        microphone, speech recognition, notifications
+///   3. Your Mac           pairing, and where voice is processed
+///   4. Instant Triggers   Lock Screen control, Action Button, Yap Keyboard
+struct OnboardingFlowView: View {
+    /// Opened from Settings: it can be closed at any step, and finishing it changes nothing
+    /// about whether it comes up at launch.
+    var isRerun = false
+
+    @EnvironmentObject private var model: YapAppModel
+    @EnvironmentObject private var sync: YapSyncManager
+    @Environment(\.dismiss) private var dismiss
+
+    @StateObject private var permissions = OnboardingPermissions()
+    @State private var step: Step = .welcome
+    @State private var isMovingForward = true
+
+    enum Step: Int, CaseIterable {
+        case welcome
+        case permissions
+        case mac
+        case triggers
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            topBar
+
+            ScrollView {
+                Group {
+                    switch step {
+                    case .welcome:
+                        OnboardingWelcomeStep()
+                    case .permissions:
+                        OnboardingPermissionsStep(permissions: permissions)
+                    case .mac:
+                        OnboardingMacStep()
+                    case .triggers:
+                        OnboardingTriggersStep()
+                    }
+                }
+                .padding(.horizontal, 24)
+                .padding(.top, 8)
+                .padding(.bottom, 24)
+                .frame(maxWidth: 560)
+                .frame(maxWidth: .infinity)
+                .id(step)
+                .transition(.asymmetric(
+                    insertion: .move(edge: isMovingForward ? .trailing : .leading).combined(with: .opacity),
+                    removal: .opacity
+                ))
+            }
+            .scrollBounceBehavior(.basedOnSize)
+
+            bottomBar
+        }
+        .background(YapTheme.background.ignoresSafeArea())
+        .tint(YapTheme.control)
+        .toggleStyle(YapSwitchStyle())
+        .interactiveDismissDisabled(!isRerun)
+        .onAppear {
+            yapLog(.app, "onboarding.shown", ["rerun": isRerun])
+        }
+    }
+
+    // MARK: - Chrome
+
+    private var topBar: some View {
+        HStack {
+            Button {
+                move(to: Step(rawValue: step.rawValue - 1) ?? .welcome)
+            } label: {
+                Image(systemName: "chevron.backward")
+                    .font(.body.weight(.semibold))
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
+            }
+            .opacity(step == .welcome ? 0 : 1)
+            .disabled(step == .welcome)
+            .accessibilityLabel("Back")
+            .accessibilityIdentifier("onboarding_back")
+
+            Spacer()
+
+            // Where in the guide this is: four short bars, the ones behind you filled in.
+            HStack(spacing: 6) {
+                ForEach(Step.allCases, id: \.self) { item in
+                    Capsule()
+                        .fill(item.rawValue <= step.rawValue ? YapTheme.textPrimary : YapTheme.textTertiary.opacity(0.5))
+                        .frame(width: item == step ? 22 : 8, height: 4)
+                }
+            }
+            .animation(.snappy(duration: 0.25), value: step)
+            .accessibilityElement()
+            .accessibilityLabel("Step \(step.rawValue + 1) of \(Step.allCases.count)")
+
+            Spacer()
+
+            Button("Close") {
+                dismiss()
+            }
+            .font(.body)
+            .frame(minWidth: 44, minHeight: 44)
+            .opacity(isRerun ? 1 : 0)
+            .disabled(!isRerun)
+            .accessibilityIdentifier("onboarding_close")
+        }
+        .padding(.horizontal, 12)
+        .padding(.top, 4)
+    }
+
+    private var bottomBar: some View {
+        VStack(spacing: 10) {
+            Button(primaryTitle) {
+                advance()
+            }
+            .buttonStyle(YapPrimaryButtonStyle())
+            .accessibilityIdentifier("onboarding_primary")
+        }
+        .padding(.horizontal, 24)
+        .padding(.top, 12)
+        .padding(.bottom, 12)
+        .frame(maxWidth: 560)
+        .frame(maxWidth: .infinity)
+        .background(.bar)
+    }
+
+    private var primaryTitle: String {
+        switch step {
+        case .welcome, .permissions:
+            return "Continue"
+        case .mac:
+            return sync.pairedMacs.isEmpty ? "Skip for Now" : "Continue"
+        case .triggers:
+            return "Start Using Yap"
+        }
+    }
+
+    private func advance() {
+        guard let next = Step(rawValue: step.rawValue + 1) else {
+            finish()
+            return
+        }
+        move(to: next)
+    }
+
+    private func move(to next: Step) {
+        guard next != step else { return }
+        isMovingForward = next.rawValue > step.rawValue
+        withAnimation(.snappy(duration: 0.3)) {
+            step = next
+        }
+    }
+
+    private func finish() {
+        model.store.markOnboardingCompleted()
+        yapLog(.app, "onboarding.finished", [
+            "rerun": isRerun,
+            "macs": sync.pairedMacs.count,
+            "compute": sync.computePreference.mode.kind.rawValue,
+            "keyboard": model.keyboardSetup.isReady
+        ])
+        YapHaptics.success()
+        dismiss()
+    }
+}
+
+// MARK: - Shared Pieces
+
+/// The large title and the line under it that every step opens with.
+private struct OnboardingHeader: View {
+    let title: String
+    let subtitle: String
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(title)
+                .font(.largeTitle.bold())
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityAddTraits(.isHeader)
+            Text(subtitle)
+                .font(.body)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+/// A grouped card, like a section of a settings list.
+private struct OnboardingCard<Content: View>: View {
+    var title: String?
+    @ViewBuilder var content: Content
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            if let title {
+                Text(title.uppercased())
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 16)
+            }
+            VStack(spacing: 0) {
+                content
+            }
+            .background(YapTheme.surface, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+        }
+    }
+}
+
+/// A hairline between two rows of a card, inset like a list separator.
+private struct OnboardingDivider: View {
+    var inset: CGFloat = 58
+
+    @Environment(\.displayScale) private var displayScale
+
+    var body: some View {
+        Rectangle()
+            .fill(YapTheme.border)
+            .frame(height: 1 / max(1, displayScale))
+            .padding(.leading, inset)
+    }
+}
+
+/// A neutral symbol in a soft rounded square: the icon of an onboarding row.
+private struct OnboardingSymbol: View {
+    let name: String
+
+    var body: some View {
+        Image(systemName: name)
+            .font(.system(size: 17, weight: .medium))
+            .foregroundStyle(YapTheme.textPrimary)
+            .frame(width: 30, height: 30)
+            .background(Color(uiColor: .tertiarySystemFill), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .accessibilityHidden(true)
+    }
+}
+
+// MARK: - Step 1: Welcome
+
+private struct OnboardingWelcomeStep: View {
+    var body: some View {
+        VStack(alignment: .leading, spacing: 28) {
+            VStack(alignment: .leading, spacing: 20) {
+                YapAppIconView()
+                    .frame(width: 84, height: 84)
+                OnboardingHeader(
+                    title: "Private voice, everywhere",
+                    subtitle: "Dictate into any app, and catch up on what was said. It runs on your own devices."
+                )
+            }
+            .padding(.top, 12)
+
+            VStack(alignment: .leading, spacing: 22) {
+                bullet(
+                    symbol: "mic",
+                    title: "On-device dictation & Mac-grade correction",
+                    detail: "Speech recognition and cleanup run on this iPhone. Fillers and restarts are gone before you see the text."
+                )
+                bullet(
+                    symbol: "waveform",
+                    title: "Ambient & Quick Catch-Up",
+                    detail: "Follow a conversation and get the last 5, 10 or 15 minutes at a glance."
+                )
+                bullet(
+                    symbol: "macbook.and.iphone",
+                    title: "Optional Mac Compute & Sync",
+                    detail: "Pair your Mac to share history and vocabulary, and to borrow its bigger models."
+                )
+            }
+        }
+    }
+
+    private func bullet(symbol: String, title: String, detail: String) -> some View {
+        HStack(alignment: .top, spacing: 16) {
+            Image(systemName: symbol)
+                .font(.system(size: 24, weight: .regular))
+                .foregroundStyle(YapTheme.textPrimary)
+                .frame(width: 36)
+                .padding(.top, 2)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(title)
+                    .font(.headline)
+                    .fixedSize(horizontal: false, vertical: true)
+                Text(detail)
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .accessibilityElement(children: .combine)
+    }
+}
+
+/// Yap's own app icon, as it is on the Home Screen. Without one in the bundle (a build
+/// with a different icon format), a plain microphone tile stands in.
+struct YapAppIconView: View {
+    var body: some View {
+        GeometryReader { proxy in
+            let side = min(proxy.size.width, proxy.size.height)
+            let shape = RoundedRectangle(cornerRadius: side * 0.225, style: .continuous)
+            Group {
+                if let icon = Self.icon {
+                    Image(uiImage: icon)
+                        .resizable()
+                        .interpolation(.high)
+                        .scaledToFill()
+                } else {
+                    ZStack {
+                        Color(uiColor: .label)
+                        Image(systemName: "mic.fill")
+                            .font(.system(size: side * 0.44, weight: .medium))
+                            .foregroundStyle(Color(uiColor: .systemBackground))
+                    }
+                }
+            }
+            .frame(width: side, height: side)
+            .clipShape(shape)
+            .overlay(shape.strokeBorder(YapTheme.border.opacity(0.6), lineWidth: 0.5))
+            .shadow(color: .black.opacity(0.12), radius: 10, y: 4)
+        }
+        .aspectRatio(1, contentMode: .fit)
+        .accessibilityHidden(true)
+    }
+
+    /// The largest icon file the bundle names for the Home Screen.
+    private static let icon: UIImage? = {
+        guard let icons = Bundle.main.infoDictionary?["CFBundleIcons"] as? [String: Any],
+              let primary = icons["CFBundlePrimaryIcon"] as? [String: Any] else { return nil }
+        let files = primary["CFBundleIconFiles"] as? [String] ?? []
+        let named = (primary["CFBundleIconName"] as? String).map { [$0] } ?? []
+        for name in files.reversed() + named {
+            if let image = UIImage(named: name) {
+                return image
+            }
+        }
+        return nil
+    }()
+}
+
+// MARK: - Step 2: Permissions
+
+/// What iOS has been asked for and what it said, for the three rows of the Permissions step.
+@MainActor
+final class OnboardingPermissions: ObservableObject {
+    enum Status: Equatable {
+        case notAsked
+        case granted
+        case denied
+    }
+
+    @Published private(set) var microphone: Status = .notAsked
+    @Published private(set) var speech: Status = .notAsked
+    @Published private(set) var notifications: Status = .notAsked
+
+    func refresh() async {
+        switch AVAudioApplication.shared.recordPermission {
+        case .granted: microphone = .granted
+        case .denied: microphone = .denied
+        case .undetermined: microphone = .notAsked
+        @unknown default: microphone = .notAsked
+        }
+        speech = Self.speechStatus()
+        await YapLocalNotifier.shared.refresh()
+        notifications = Self.status(for: YapLocalNotifier.shared.permission)
+    }
+
+    func requestMicrophone() async {
+        let granted = await AVAudioApplication.requestRecordPermission()
+        microphone = granted ? .granted : .denied
+        yapLog(.app, "onboarding.permission", ["kind": "microphone", "granted": granted])
+    }
+
+    func requestSpeech() async {
+        let granted = await Self.requestSpeechAuthorization()
+        speech = granted ? .granted : .denied
+        yapLog(.app, "onboarding.permission", ["kind": "speech", "granted": granted])
+    }
+
+    func requestNotifications() async {
+        let granted = await YapLocalNotifier.shared.requestPermission()
+        notifications = granted ? .granted : .denied
+        yapLog(.app, "onboarding.permission", ["kind": "notifications", "granted": granted])
+    }
+
+    private static func speechStatus() -> Status {
+        switch SFSpeechRecognizer.authorizationStatus() {
+        case .authorized: return .granted
+        case .notDetermined: return .notAsked
+        case .denied, .restricted: return .denied
+        @unknown default: return .notAsked
+        }
+    }
+
+    private static func status(for permission: YapLocalNotifier.Permission) -> Status {
+        switch permission {
+        case .allowed: return .granted
+        case .denied: return .denied
+        case .notDetermined, .unknown: return .notAsked
+        }
+    }
+
+    /// Off the main actor: iOS answers this one on a queue of its own.
+    private nonisolated static func requestSpeechAuthorization() async -> Bool {
+        await withCheckedContinuation { continuation in
+            SFSpeechRecognizer.requestAuthorization { status in
+                continuation.resume(returning: status == .authorized)
+            }
+        }
+    }
+}
+
+private struct OnboardingPermissionsStep: View {
+    @ObservedObject var permissions: OnboardingPermissions
+    @Environment(\.scenePhase) private var scenePhase
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 24) {
+            OnboardingHeader(
+                title: "Permissions",
+                subtitle: "Yap asks for what it needs and nothing else. Audio is processed on your devices and never uploaded."
+            )
+
+            OnboardingCard {
+                PermissionRow(
+                    symbol: "mic",
+                    title: "Microphone",
+                    tag: "Required",
+                    detail: "To hear what you dictate.",
+                    status: permissions.microphone,
+                    identifier: "onboarding_permission_microphone"
+                ) {
+                    await permissions.requestMicrophone()
+                }
+                OnboardingDivider()
+                PermissionRow(
+                    symbol: "text.bubble",
+                    title: "Speech Recognition",
+                    tag: "On-device fallback",
+                    detail: "Lets iOS transcribe on this iPhone when Yap's own model isn't installed.",
+                    status: permissions.speech,
+                    identifier: "onboarding_permission_speech"
+                ) {
+                    await permissions.requestSpeech()
+                }
+                OnboardingDivider()
+                PermissionRow(
+                    symbol: "bell",
+                    title: "Notifications",
+                    tag: "Optional",
+                    detail: "For Ambient alerts, when your name or a sound like the doorbell is heard.",
+                    status: permissions.notifications,
+                    identifier: "onboarding_permission_notifications"
+                ) {
+                    await permissions.requestNotifications()
+                }
+            }
+
+            Text("You can change any of these later in Settings → Yap.")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 16)
+        }
+        .task {
+            await permissions.refresh()
+        }
+        .onChange(of: scenePhase) { _, phase in
+            // Back from the Settings app: what was changed there shows here.
+            if phase == .active {
+                Task { await permissions.refresh() }
+            }
+        }
+    }
+}
+
+private struct PermissionRow: View {
+    let symbol: String
+    let title: String
+    let tag: String
+    let detail: String
+    let status: OnboardingPermissions.Status
+    let identifier: String
+    let request: () async -> Void
+
+    @State private var isAsking = false
+
+    var body: some View {
+        HStack(alignment: .center, spacing: 12) {
+            OnboardingSymbol(name: symbol)
+            VStack(alignment: .leading, spacing: 2) {
+                // Side by side when there is room; the tag drops under a long title.
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 6) {
+                        titleText
+                        tagText
+                    }
+                    VStack(alignment: .leading, spacing: 3) {
+                        titleText
+                        tagText
+                    }
+                }
+                Text(detail)
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 8)
+            trailing
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier(identifier)
+    }
+
+    private var titleText: some View {
+        Text(title)
+            .font(.body.weight(.medium))
+            .lineLimit(1)
+            .fixedSize(horizontal: true, vertical: false)
+    }
+
+    private var tagText: some View {
+        Text(tag)
+            .font(.caption2.weight(.medium))
+            .foregroundStyle(.secondary)
+            .lineLimit(1)
+            .fixedSize(horizontal: true, vertical: false)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background(Color(uiColor: .tertiarySystemFill), in: Capsule())
+    }
+
+    @ViewBuilder
+    private var trailing: some View {
+        switch status {
+        case .granted:
+            Image(systemName: "checkmark.circle.fill")
+                .font(.title3)
+                .foregroundStyle(YapTheme.success)
+                .transition(.scale.combined(with: .opacity))
+                .accessibilityLabel("Allowed")
+        case .denied:
+            Button("Settings") {
+                if let url = URL(string: UIApplication.openSettingsURLString) {
+                    UIApplication.shared.open(url)
+                }
+            }
+            .buttonStyle(.bordered)
+            .buttonBorderShape(.capsule)
+            .controlSize(.small)
+        case .notAsked:
+            Button("Allow") {
+                guard !isAsking else { return }
+                isAsking = true
+                Task {
+                    await request()
+                    isAsking = false
+                }
+            }
+            .buttonStyle(.bordered)
+            .buttonBorderShape(.capsule)
+            .controlSize(.small)
+            .disabled(isAsking)
+            .accessibilityIdentifier("\(identifier)_allow")
+        }
+    }
+}
+
+// MARK: - Step 3: Pair Your Mac & Compute
+
+private struct OnboardingMacStep: View {
+    @EnvironmentObject private var sync: YapSyncManager
+
+    @State private var pairingTarget: MacPairingTarget?
+    @State private var isPairingByAddress = false
+    @State private var isChecking = false
+    @State private var connectError: String?
+
+    private var macs: [YapPairedMac] {
+        sync.pairedMacs
+    }
+
+    /// Macs on this Wi-Fi that are not paired yet.
+    private var unpairedNearby: [YapDiscoveredMac] {
+        sync.discovered.filter { found in
+            !sync.state.macs.contains { $0.bonjourServiceName?.caseInsensitiveCompare(found.name) == .orderedSame }
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 24) {
+            OnboardingHeader(
+                title: "Pair your Mac",
+                subtitle: "Pair your MacBook or Mac Studio to sync history, vocabulary, Vibes, and optionally use your Mac’s Apple Silicon models for faster, higher-accuracy dictation."
+            )
+
+            if !macs.isEmpty {
+                pairedCard
+            }
+            nearbyCard
+            computeCard
+        }
+        .onAppear {
+            sync.startBrowsing()
+        }
+        .onDisappear {
+            sync.stopBrowsing()
+        }
+        .onChange(of: macs.count) { old, new in
+            // The first Mac paired here is put to use straight away.
+            if old == 0, new > 0, sync.computePreference.mode == .thisDeviceOnly {
+                sync.setComputeMode(.automatic)
+            }
+        }
+        .sheet(item: $pairingTarget) { target in
+            MacPinSheet(target: target)
+                .environmentObject(sync)
+                .presentationDetents([.medium, .large])
+        }
+        .sheet(isPresented: $isPairingByAddress, onDismiss: { sync.startBrowsing() }) {
+            PairMacSheet()
+                .environmentObject(sync)
+        }
+    }
+
+    private var pairedCard: some View {
+        OnboardingCard(title: "Paired") {
+            ForEach(Array(macs.enumerated()), id: \.element.id) { index, mac in
+                if index > 0 {
+                    OnboardingDivider()
+                }
+                HStack(spacing: 12) {
+                    OnboardingSymbol(name: YapMacSymbol.name(for: mac))
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(mac.macName)
+                            .font(.body.weight(.medium))
+                        Text(mac.isPrimarySync ? "Primary Sync & Auto-Paste" : "Compute")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer(minLength: 8)
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.title3)
+                        .foregroundStyle(YapTheme.success)
+                        .accessibilityLabel("Paired")
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 12)
+                .accessibilityElement(children: .combine)
+                .accessibilityIdentifier("onboarding_paired_\(mac.macName)")
+            }
+        }
+    }
+
+    private var nearbyCard: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            OnboardingCard(title: macs.isEmpty ? "On This Wi-Fi" : "Pair Another Mac") {
+                if unpairedNearby.isEmpty {
+                    HStack(spacing: 12) {
+                        if sync.browseError == nil {
+                            ProgressView()
+                                .tint(YapTheme.textSecondary)
+                                .frame(width: 30)
+                        }
+                        Text(sync.browseError ?? (macs.isEmpty ? "Looking for Macs running Yap…" : "Looking for more Macs running Yap…"))
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 14)
+                } else {
+                    ForEach(Array(unpairedNearby.enumerated()), id: \.element.id) { index, mac in
+                        if index > 0 {
+                            OnboardingDivider()
+                        }
+                        Button {
+                            connect(to: mac.endpoint)
+                        } label: {
+                            HStack(spacing: 12) {
+                                OnboardingSymbol(name: YapMacSymbol.name(forName: mac.name))
+                                Text(mac.name)
+                                    .font(.body.weight(.medium))
+                                    .foregroundStyle(YapTheme.textPrimary)
+                                Spacer(minLength: 8)
+                                Text("Pair")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(YapTheme.textPrimary)
+                                    .padding(.horizontal, 14)
+                                    .padding(.vertical, 6)
+                                    .background(Color(uiColor: .tertiarySystemFill), in: Capsule())
+                            }
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 12)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(isChecking)
+                        .accessibilityIdentifier("onboarding_discovered_\(mac.name)")
+                    }
+                }
+                OnboardingDivider(inset: 16)
+                Button {
+                    sync.stopBrowsing()
+                    isPairingByAddress = true
+                } label: {
+                    HStack(spacing: 12) {
+                        OnboardingSymbol(name: "link")
+                        Text("Pair via Tailscale / IP")
+                            .foregroundStyle(YapTheme.textPrimary)
+                        Spacer(minLength: 8)
+                        Image(systemName: "chevron.forward")
+                            .font(.footnote.weight(.semibold))
+                            .foregroundStyle(YapTheme.textTertiary)
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 12)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("onboarding_pair_by_address")
+            }
+
+            Text(connectError ?? "On your Mac, open Yap → Settings → iPhone Sync and choose Pair iPhone to show a 6-digit PIN.")
+                .font(.footnote)
+                .foregroundStyle(connectError == nil ? YapTheme.textSecondary : YapTheme.danger)
+                .padding(.horizontal, 16)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private var computeCard: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            OnboardingCard(title: "Compute Mode") {
+                OnboardingChoiceRow(
+                    title: "Automatic · Mac + iPhone",
+                    detail: macs.isEmpty
+                        ? "Uses your Mac when it's in reach, once one is paired."
+                        : "Uses your Mac when it's in reach, and this iPhone when it isn't.",
+                    isSelected: selection == .automatic,
+                    isEnabled: !macs.isEmpty
+                ) {
+                    sync.setComputeMode(.automatic)
+                }
+                .accessibilityIdentifier("onboarding_compute_automatic")
+
+                if case .specificMac(let id) = sync.computePreference.mode, let mac = macs.first(where: { $0.id == id }) {
+                    OnboardingDivider(inset: 16)
+                    OnboardingChoiceRow(
+                        title: "Specific Mac · \(mac.macName)",
+                        detail: "Always prefers this Mac. Change it in Settings → Compute.",
+                        isSelected: true,
+                        isEnabled: true
+                    ) {}
+                }
+
+                OnboardingDivider(inset: 16)
+                OnboardingChoiceRow(
+                    title: "This iPhone Only",
+                    detail: "Always on-device. Audio never leaves this iPhone.",
+                    isSelected: selection == .thisDeviceOnly,
+                    isEnabled: true
+                ) {
+                    sync.setComputeMode(.thisDeviceOnly)
+                }
+                .accessibilityIdentifier("onboarding_compute_device")
+            }
+
+            Text("You can change this any time in Settings → Compute.")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 16)
+        }
+    }
+
+    /// What is in effect: with no Mac paired, everything runs on this iPhone whatever the
+    /// saved choice is, and that is what the picker shows.
+    private var selection: YapComputeMode.Kind {
+        macs.isEmpty ? .thisDeviceOnly : sync.computePreference.mode.kind
+    }
+
+    private func connect(to endpoint: YapSyncEndpoint) {
+        guard !isChecking else { return }
+        isChecking = true
+        connectError = nil
+        Task {
+            defer { isChecking = false }
+            do {
+                let ping = try await sync.probe(endpoint)
+                pairingTarget = MacPairingTarget(
+                    endpoint: endpoint,
+                    macName: ping.macName,
+                    pairingActive: ping.pairingActive
+                )
+            } catch let error as YapPeerSyncError {
+                connectError = error.errorDescription
+            } catch {
+                connectError = "Couldn't reach that Mac."
+            }
+        }
+    }
+}
+
+/// A selectable row of an onboarding card, with the mark of the one in use.
+private struct OnboardingChoiceRow: View {
+    let title: String
+    let detail: String
+    let isSelected: Bool
+    let isEnabled: Bool
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title)
+                        .font(.body.weight(.medium))
+                        .foregroundStyle(isEnabled ? YapTheme.textPrimary : YapTheme.textTertiary)
+                    Text(detail)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 8)
+                Image(systemName: "checkmark")
+                    .fontWeight(.semibold)
+                    .foregroundStyle(YapTheme.accent)
+                    .opacity(isSelected ? 1 : 0)
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(!isEnabled)
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
+    }
+}
+
+// MARK: - Step 4: Instant Triggers
+
+private struct OnboardingTriggersStep: View {
+    @EnvironmentObject private var model: YapAppModel
+    @Environment(\.scenePhase) private var scenePhase
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 24) {
+            OnboardingHeader(
+                title: "You’re ready",
+                subtitle: "Three ways to start dictating in under a second, from anywhere."
+            )
+
+            OnboardingCard {
+                TriggerRow(
+                    number: 1,
+                    symbol: "lock.iphone",
+                    title: "Lock Screen Shortcut",
+                    detail: "Touch and hold the Lock Screen, tap Customize, and put Yap Dictate in a corner. It toggles like Flashlight."
+                )
+                OnboardingDivider()
+                TriggerRow(
+                    number: 2,
+                    symbol: "button.horizontal.top.press",
+                    title: "Action Button",
+                    detail: "In Settings → Action Button, swipe to Controls and choose Yap Dictate. Press to talk, press again to finish."
+                )
+                OnboardingDivider()
+                TriggerRow(
+                    number: 3,
+                    symbol: "keyboard",
+                    title: "Yap Keyboard",
+                    detail: keyboardDetail
+                ) {
+                    keyboardStatus
+                }
+            }
+
+            Text("Yap Dictate is also in Control Center, and the big microphone on the Dictate tab is always there.")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 16)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .onAppear {
+            model.refreshKeyboardSetup()
+        }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .active {
+                model.refreshKeyboardSetup()
+            }
+        }
+    }
+
+    private var keyboardDetail: String {
+        switch model.keyboardSetup {
+        case .ready:
+            return "Switch to Yap with the globe key in any app, then tap the microphone."
+        case .needsFullAccess:
+            return "Almost there: in Settings → Keyboards → Yap, turn on Allow Full Access so it can reach Yap's microphone."
+        case .notAdded:
+            return "In Settings → Keyboards, add Yap and turn on Allow Full Access. Then it dictates in any app."
+        }
+    }
+
+    @ViewBuilder
+    private var keyboardStatus: some View {
+        if model.keyboardSetup.isReady {
+            Label("Ready", systemImage: "checkmark")
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(YapTheme.success)
+                .accessibilityIdentifier("onboarding_keyboard_ready")
+        } else {
+            Button("Open Settings") {
+                if let url = URL(string: UIApplication.openSettingsURLString) {
+                    UIApplication.shared.open(url)
+                }
+            }
+            .buttonStyle(.bordered)
+            .buttonBorderShape(.capsule)
+            .controlSize(.small)
+            .accessibilityIdentifier("onboarding_keyboard_open_settings")
+        }
+    }
+}
+
+private struct TriggerRow<Accessory: View>: View {
+    let number: Int
+    let symbol: String
+    let title: String
+    let detail: String
+    @ViewBuilder var accessory: Accessory
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 12) {
+            OnboardingSymbol(name: symbol)
+            VStack(alignment: .leading, spacing: 6) {
+                Text("\(number). \(title)")
+                    .font(.body.weight(.medium))
+                Text(detail)
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                accessory
+                    .padding(.top, 2)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 14)
+        .accessibilityElement(children: .contain)
+    }
+}
+
+private extension TriggerRow where Accessory == EmptyView {
+    init(number: Int, symbol: String, title: String, detail: String) {
+        self.init(number: number, symbol: symbol, title: title, detail: detail) {
+            EmptyView()
+        }
+    }
+}

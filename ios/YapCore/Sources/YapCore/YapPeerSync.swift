@@ -14,10 +14,12 @@ import Security
 //   POST /v1/pair   YapSyncPairRequest → YapSyncPairResponse (token goes to the Keychain)
 //   POST /v1/sync   YapSyncPayload, `Authorization: Bearer <token>` → YapSyncResponse
 //   POST /v1/paste  YapMacPasteRequest, `Authorization: Bearer <token>` → YapMacPasteResponse
+//   GET  /v1/vibes  `Authorization: Bearer <token>` → YapVibesSnapshot
+//   GET  /v1/artwork/<id>  `Authorization: Bearer <token>`, `If-None-Match` → image bytes or 304
 //
 // All timestamps on the wire are seconds since 1970 as doubles. Merging is idempotent:
-// dictations and ambient turns are unioned by id; vocabulary and snippets are
-// last-write-wins by `updatedAt`, with `deleted` tombstones.
+// dictations and ambient turns are unioned by id; vocabulary, snippets and learned
+// corrections are last-write-wins by `updatedAt`, with `deleted` tombstones.
 
 public enum YapPeerSyncConstants {
     public static let bonjourServiceType = "_yap-sync._tcp"
@@ -210,6 +212,107 @@ public struct YapSyncAmbientTurn: Codable, Equatable, Sendable {
     }
 }
 
+/// One learned sound-alike correction as `/v1/sync` carries it in `learnedCorrections`.
+/// A removal has `deleted` set and leaves out the kind, the confidence and the count.
+public struct YapSyncLearnedCorrection: Codable, Equatable, Sendable {
+    public var id: String
+    public var heard: String
+    public var intended: String
+    /// `spelling`, `term`, `termFromWord` or `confusion`.
+    public var kind: String?
+    /// 0 to 1.
+    public var confidence: Double?
+    public var count: Int?
+    /// Lowercased words seen just before and just after the fix, for the contextual kinds.
+    public var contextBefore: [String]?
+    public var contextAfter: [String]?
+    public var updatedAt: Double
+    public var deleted: Bool
+
+    public init(
+        id: String,
+        heard: String,
+        intended: String,
+        kind: String? = nil,
+        confidence: Double? = nil,
+        count: Int? = nil,
+        contextBefore: [String]? = nil,
+        contextAfter: [String]? = nil,
+        updatedAt: Double,
+        deleted: Bool = false
+    ) {
+        self.id = id
+        self.heard = heard
+        self.intended = intended
+        self.kind = kind
+        self.confidence = confidence
+        self.count = count
+        self.contextBefore = contextBefore
+        self.contextAfter = contextAfter
+        self.updatedAt = updatedAt
+        self.deleted = deleted
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, heard, intended, kind, confidence, count, contextBefore, contextAfter, updatedAt, deleted
+    }
+
+    /// One malformed field costs that field, never the entry.
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = (try? c.decodeIfPresent(String.self, forKey: .id)) ?? ""
+        heard = (try? c.decodeIfPresent(String.self, forKey: .heard)) ?? ""
+        intended = (try? c.decodeIfPresent(String.self, forKey: .intended)) ?? ""
+        kind = try? c.decodeIfPresent(String.self, forKey: .kind)
+        confidence = try? c.decodeIfPresent(Double.self, forKey: .confidence)
+        count = try? c.decodeIfPresent(Int.self, forKey: .count)
+        contextBefore = try? c.decodeIfPresent([String].self, forKey: .contextBefore)
+        contextAfter = try? c.decodeIfPresent([String].self, forKey: .contextAfter)
+        // An entry without a time is older than anything that has one.
+        updatedAt = (try? c.decodeIfPresent(Double.self, forKey: .updatedAt)) ?? 0
+        deleted = (try? c.decodeIfPresent(Bool.self, forKey: .deleted)) ?? false
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(id, forKey: .id)
+        try c.encode(heard, forKey: .heard)
+        try c.encode(intended, forKey: .intended)
+        try c.encodeIfPresent(kind, forKey: .kind)
+        try c.encodeIfPresent(confidence, forKey: .confidence)
+        try c.encodeIfPresent(count, forKey: .count)
+        try c.encodeIfPresent(contextBefore, forKey: .contextBefore)
+        try c.encodeIfPresent(contextAfter, forKey: .contextAfter)
+        try c.encode(updatedAt, forKey: .updatedAt)
+        try c.encode(deleted, forKey: .deleted)
+    }
+}
+
+public extension YapSyncLearnedCorrection {
+    init(_ correction: YapLearnedCorrection) {
+        let stamp = correction.updatedAt.timeIntervalSince1970
+        if correction.deleted {
+            self.init(
+                id: correction.wireID, heard: correction.heard, intended: correction.intended,
+                updatedAt: stamp, deleted: true
+            )
+        } else {
+            self.init(
+                id: correction.wireID,
+                heard: correction.heard,
+                intended: correction.intended,
+                kind: correction.kind?.rawValue,
+                confidence: correction.confidence,
+                count: correction.count,
+                contextBefore: correction.contextBefore.isEmpty ? nil : correction.contextBefore,
+                contextAfter: correction.contextAfter.isEmpty ? nil : correction.contextAfter,
+                updatedAt: stamp,
+                deleted: false
+            )
+        }
+    }
+}
+
 /// Body of `POST /v1/sync`.
 public struct YapSyncPayload: Codable, Equatable, Sendable {
     public var deviceId: String
@@ -223,6 +326,10 @@ public struct YapSyncPayload: Codable, Equatable, Sendable {
     /// appends them to `~/Library/Logs/yap/iphone.log`. Events only, never anything said.
     /// Left out of the body when there are none.
     public var diagnosticLogs: [String]
+    /// Learned corrections this iPhone has something to say about: one made here, or one the
+    /// user forgot here (`deleted`, which mutes it on the Mac). Sent as an empty list when
+    /// there is nothing, so the Mac knows this build syncs them; `nil` leaves the key out.
+    public var learnedCorrections: [YapSyncLearnedCorrection]?
 
     public init(
         deviceId: String,
@@ -232,7 +339,8 @@ public struct YapSyncPayload: Codable, Equatable, Sendable {
         vocabulary: [YapSyncVocabularyEntry] = [],
         snippets: [YapSyncSnippet] = [],
         ambientTurns: [YapSyncAmbientTurn] = [],
-        diagnosticLogs: [String] = []
+        diagnosticLogs: [String] = [],
+        learnedCorrections: [YapSyncLearnedCorrection]? = nil
     ) {
         self.deviceId = deviceId
         self.deviceName = deviceName
@@ -242,10 +350,12 @@ public struct YapSyncPayload: Codable, Equatable, Sendable {
         self.snippets = snippets
         self.ambientTurns = ambientTurns
         self.diagnosticLogs = diagnosticLogs
+        self.learnedCorrections = learnedCorrections
     }
 
     private enum CodingKeys: String, CodingKey {
         case deviceId, deviceName, since, dictations, vocabulary, snippets, ambientTurns, diagnosticLogs
+        case learnedCorrections
     }
 
     public init(from decoder: Decoder) throws {
@@ -258,6 +368,7 @@ public struct YapSyncPayload: Codable, Equatable, Sendable {
         snippets = try c.decodeIfPresent([YapSyncSnippet].self, forKey: .snippets) ?? []
         ambientTurns = try c.decodeIfPresent([YapSyncAmbientTurn].self, forKey: .ambientTurns) ?? []
         diagnosticLogs = try c.decodeIfPresent([String].self, forKey: .diagnosticLogs) ?? []
+        learnedCorrections = YapSyncLossy.list(c, .learnedCorrections)
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -272,6 +383,26 @@ public struct YapSyncPayload: Codable, Equatable, Sendable {
         if !diagnosticLogs.isEmpty {
             try c.encode(diagnosticLogs, forKey: .diagnosticLogs)
         }
+        try c.encodeIfPresent(learnedCorrections, forKey: .learnedCorrections)
+    }
+}
+
+/// A list in which one entry that cannot be read is dropped on its own.
+enum YapSyncLossy {
+    private struct Entry<Element: Decodable>: Decodable {
+        let element: Element?
+        init(from decoder: Decoder) throws {
+            element = try? Element(from: decoder)
+        }
+    }
+
+    /// `nil` when the key is missing or null, which is not the same as an empty list.
+    static func list<Element: Decodable, Key: CodingKey>(
+        _ container: KeyedDecodingContainer<Key>,
+        _ key: Key
+    ) -> [Element]? {
+        guard container.contains(key), (try? container.decodeNil(forKey: key)) != true else { return nil }
+        return ((try? container.decode([Entry<Element>].self, forKey: key)) ?? []).compactMap(\.element)
     }
 }
 
@@ -316,6 +447,9 @@ public struct YapSyncResponse: Codable, Equatable, Sendable {
     public var macName: String
     /// The Mac's Tailscale address, when it has one. Reaches the Mac away from its Wi-Fi.
     public var tailscaleHost: String?
+    /// Every learned correction the Mac trusts, and the ones it stopped trusting as removals.
+    /// `nil` from a Mac that does not sync them yet; an empty list when it has none.
+    public var learnedCorrections: [YapSyncLearnedCorrection]?
 
     public init(
         deviceId: String = "",
@@ -327,7 +461,8 @@ public struct YapSyncResponse: Codable, Equatable, Sendable {
         ambientTurns: [YapSyncAmbientTurn] = [],
         serverTime: Double,
         macName: String,
-        tailscaleHost: String? = nil
+        tailscaleHost: String? = nil,
+        learnedCorrections: [YapSyncLearnedCorrection]? = nil
     ) {
         self.deviceId = deviceId
         self.deviceName = deviceName
@@ -339,6 +474,7 @@ public struct YapSyncResponse: Codable, Equatable, Sendable {
         self.serverTime = serverTime
         self.macName = macName
         self.tailscaleHost = tailscaleHost
+        self.learnedCorrections = learnedCorrections
     }
 
     public init(from decoder: Decoder) throws {
@@ -353,6 +489,7 @@ public struct YapSyncResponse: Codable, Equatable, Sendable {
         serverTime = try c.decodeIfPresent(Double.self, forKey: .serverTime) ?? 0
         macName = try c.decodeIfPresent(String.self, forKey: .macName) ?? "Mac"
         tailscaleHost = try c.decodeIfPresent(String.self, forKey: .tailscaleHost)
+        learnedCorrections = YapSyncLossy.list(c, .learnedCorrections)
     }
 }
 
@@ -609,7 +746,8 @@ public extension YapSyncAmbientTurn {
             speaker: speaker,
             text: text,
             timestamp: Date(timeIntervalSince1970: timestamp),
-            source: source == "meeting" ? .meeting : .ambient
+            source: source == "meeting" ? .meeting : .ambient,
+            origin: .mac
         )
     }
 }
@@ -622,17 +760,21 @@ public struct YapSyncSnapshot: Equatable, Sendable {
     public var vocabulary: [YapVocabularyEntry]
     public var snippets: [YapSnippet]
     public var turns: [YapTranscriptTurn]
+    /// Learned corrections, tombstones included.
+    public var learned: [YapLearnedCorrection]
 
     public init(
         history: [YapDictationItem] = [],
         vocabulary: [YapVocabularyEntry] = [],
         snippets: [YapSnippet] = [],
-        turns: [YapTranscriptTurn] = []
+        turns: [YapTranscriptTurn] = [],
+        learned: [YapLearnedCorrection] = []
     ) {
         self.history = history
         self.vocabulary = vocabulary
         self.snippets = snippets
         self.turns = turns
+        self.learned = learned
     }
 }
 
@@ -667,7 +809,8 @@ public enum YapSyncMerger {
             vocabulary: snapshot.vocabulary.map(YapSyncVocabularyEntry.init),
             snippets: snapshot.snippets.map(YapSyncSnippet.init),
             ambientTurns: turns.map(YapSyncAmbientTurn.init),
-            diagnosticLogs: diagnosticLogs
+            diagnosticLogs: diagnosticLogs,
+            learnedCorrections: YapLearnedCorrections.outbound(snapshot.learned)
         )
     }
 
@@ -682,7 +825,10 @@ public enum YapSyncMerger {
             history: mergeHistory(local.history, remote.dictations, deleted: deletedDictationIds),
             vocabulary: mergeVocabulary(local.vocabulary, remote.vocabulary),
             snippets: mergeSnippets(local.snippets, remote.snippets),
-            turns: mergeTurns(local.turns, remote.ambientTurns, deleted: deletedTurnIds)
+            turns: mergeTurns(local.turns, remote.ambientTurns, deleted: deletedTurnIds),
+            // A Mac that does not sync corrections yet leaves the local list as it is.
+            learned: remote.learnedCorrections.map { YapLearnedCorrections.merge(local: local.learned, remote: $0) }
+                ?? local.learned
         )
     }
 
@@ -1092,7 +1238,10 @@ public struct YapHTTPRequest: Equatable, Sendable {
         var lines = ["\(method) \(path) HTTP/1.1"]
         var all = headers
         all["Host"] = hostHeader
-        all["Accept"] = "application/json"
+        // A request for something other than JSON (cover art) names its own type.
+        if all["Accept"] == nil {
+            all["Accept"] = "application/json"
+        }
         all["Connection"] = "close"
         all["User-Agent"] = "Yap-iOS/\(YapPeerSyncConstants.protocolVersion)"
         if method != "GET" || !body.isEmpty {
@@ -1145,6 +1294,12 @@ public enum YapHTTPResponseParser {
         }
 
         let bodyData = data.subdata(in: headerEnd.upperBound..<data.endIndex)
+
+        // These never have a body, and the Mac sends a 304 without a length: done as soon
+        // as the header is in, without waiting for the connection to close.
+        if status == 304 || status == 204 {
+            return YapHTTPResponse(status: status, headers: headers, body: Data())
+        }
 
         if let encoding = headers["transfer-encoding"], encoding.lowercased().contains("chunked") {
             guard let decoded = decodeChunked(bodyData) else {
@@ -1382,6 +1537,54 @@ public final class YapPeerSyncClient: Sendable {
             headers: ["Authorization": "Bearer \(token)"],
             body: try JSONEncoder().encode(upload)
         )
+    }
+
+    // MARK: Vibes & Cover Art
+
+    /// `GET /v1/vibes`: the Mac's moods, sounds, days, meetings and trends.
+    public func vibes(_ endpoint: YapSyncEndpoint, token: String) async throws -> YapVibesSnapshot {
+        let response = try await transport.send(Self.vibesHTTPRequest(token: token), to: endpoint, timeout: timeout)
+        try Self.check(response)
+        guard let decoded = try? JSONDecoder().decode(YapVibesSnapshot.self, from: response.body) else {
+            throw YapPeerSyncError.badResponse
+        }
+        return decoded
+    }
+
+    public static func vibesHTTPRequest(token: String) -> YapHTTPRequest {
+        YapHTTPRequest(method: "GET", path: "/v1/vibes", headers: ["Authorization": "Bearer \(token)"])
+    }
+
+    /// `GET /v1/artwork/<id>`. With `cachedEtag` the request is conditional, and a cover that
+    /// has not changed comes back as `.notModified` with no bytes.
+    public func artwork(
+        _ endpoint: YapSyncEndpoint,
+        token: String,
+        id: String,
+        cachedEtag: String? = nil
+    ) async throws -> YapArtworkResponse {
+        guard let request = Self.artworkHTTPRequest(token: token, id: id, cachedEtag: cachedEtag) else {
+            throw YapPeerSyncError.badResponse
+        }
+        let response = try await transport.send(request, to: endpoint, timeout: timeout)
+        if response.status == 304 {
+            return .notModified
+        }
+        try Self.check(response)
+        guard response.status == 200, !response.body.isEmpty, response.body.count <= YapArtwork.maxBytes else {
+            throw YapPeerSyncError.badResponse
+        }
+        return .image(response.body, etag: YapArtwork.etag(fromHeader: response.headers["etag"]))
+    }
+
+    /// `nil` for an id that is not 32 lowercase hex characters: it never reaches a path.
+    public static func artworkHTTPRequest(token: String, id: String, cachedEtag: String?) -> YapHTTPRequest? {
+        guard YapArtwork.isValidID(id) else { return nil }
+        var headers = ["Authorization": "Bearer \(token)", "Accept": "image/*"]
+        if let cachedEtag, YapArtwork.isValidEtag(cachedEtag) {
+            headers["If-None-Match"] = "\"\(cachedEtag)\""
+        }
+        return YapHTTPRequest(method: "GET", path: "/v1/artwork/\(id)", headers: headers)
     }
 
     /// Time allowed for the whole paste, across every address.

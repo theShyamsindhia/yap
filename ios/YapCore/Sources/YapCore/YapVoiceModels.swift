@@ -211,6 +211,8 @@ public enum YapTurnSource: String, Codable, Sendable {
     case meeting
 }
 
+/// A tag on a turn. The first seven say what kind of thing was said (a decision, a question);
+/// the rest are sounds the on-device sound tagger heard while it was being said.
 public enum YapSoundTag: String, Codable, CaseIterable, Identifiable, Sendable {
     case decision
     case actionItem
@@ -219,6 +221,27 @@ public enum YapSoundTag: String, Codable, CaseIterable, Identifiable, Sendable {
     case applause
     case music
     case focus
+    // Sounds heard by the on-device sound tagger (CED-Tiny).
+    case cough
+    case sneeze
+    case sigh
+    case crying
+    case phoneRing
+    case alarm
+    case doorbell
+    case chime
+    case typing
+    case knock
+    case door
+    case footsteps
+    case dogBark
+    case cat
+    case birds
+    case weather
+    case traffic
+    case appliance
+    case water
+    case crowd
 
     public var id: String { rawValue }
 
@@ -231,6 +254,26 @@ public enum YapSoundTag: String, Codable, CaseIterable, Identifiable, Sendable {
         case .applause: return "Applause"
         case .music: return "Music"
         case .focus: return "Key Point"
+        case .cough: return "Cough"
+        case .sneeze: return "Sneeze"
+        case .sigh: return "Sigh"
+        case .crying: return "Crying"
+        case .phoneRing: return "Phone"
+        case .alarm: return "Alarm"
+        case .doorbell: return "Doorbell"
+        case .chime: return "Chime"
+        case .typing: return "Typing"
+        case .knock: return "Knock"
+        case .door: return "Door"
+        case .footsteps: return "Footsteps"
+        case .dogBark: return "Dog"
+        case .cat: return "Cat"
+        case .birds: return "Birds"
+        case .weather: return "Rain"
+        case .traffic: return "Traffic"
+        case .appliance: return "Appliance"
+        case .water: return "Water"
+        case .crowd: return "Crowd"
         }
     }
 
@@ -243,6 +286,35 @@ public enum YapSoundTag: String, Codable, CaseIterable, Identifiable, Sendable {
         case .applause: return "hands.clap.fill"
         case .music: return "music.note"
         case .focus: return "sparkles"
+        case .cough, .sneeze: return "lungs"
+        case .sigh: return "wind"
+        case .crying: return "drop"
+        case .phoneRing: return "phone"
+        case .alarm: return "light.beacon.max"
+        case .doorbell: return "bell"
+        case .chime: return "bell.badge"
+        case .typing: return "keyboard"
+        case .knock: return "hand.raised"
+        case .door: return "door.left.hand.open"
+        case .footsteps: return "figure.walk"
+        case .dogBark: return "dog"
+        case .cat: return "cat"
+        case .birds: return "bird"
+        case .weather: return "cloud.rain"
+        case .traffic: return "car"
+        case .appliance: return "hammer"
+        case .water: return "drop.circle"
+        case .crowd: return "person.3"
+        }
+    }
+
+    /// Heard by the sound tagger, as opposed to worked out from the words.
+    public var isAcoustic: Bool {
+        switch self {
+        case .decision, .actionItem, .question, .focus:
+            return false
+        default:
+            return true
         }
     }
 }
@@ -253,10 +325,30 @@ public enum YapMoodTag: String, Codable, CaseIterable, Sendable {
     case calm
     case urgent
     case reflective
+    case tense
+    case energetic
 
     public var displayLabel: String {
         rawValue.capitalized
     }
+
+    public var symbolName: String {
+        switch self {
+        case .focused: return "scope"
+        case .upbeat: return "sun.max"
+        case .calm: return "leaf"
+        case .urgent: return "exclamationmark.circle"
+        case .reflective: return "moon"
+        case .tense: return "waveform.path.ecg"
+        case .energetic: return "bolt"
+        }
+    }
+}
+
+/// Where a turn was recorded, when that is not this iPhone.
+public enum YapTurnOrigin: String, Codable, Sendable {
+    /// Arrived from the paired Mac through Yap Sync.
+    case mac
 }
 
 public struct YapTranscriptTurn: Identifiable, Codable, Equatable, Sendable {
@@ -268,6 +360,12 @@ public struct YapTranscriptTurn: Identifiable, Codable, Equatable, Sendable {
     public var sessionId: UUID?
     public var soundTags: [YapSoundTag]
     public var moodTag: YapMoodTag?
+    /// How sure the mood analyzer was, 0 to 1. `nil` for a mood that was not measured (a
+    /// turn from an older build, a sample conversation).
+    public var moodConfidence: Double?
+    /// `nil` for a turn heard on this iPhone. A turn the Mac sent is already counted in the
+    /// Mac's own Vibes, so the iPhone's leave it out.
+    public var origin: YapTurnOrigin?
 
     public init(
         id: UUID = UUID(),
@@ -277,7 +375,9 @@ public struct YapTranscriptTurn: Identifiable, Codable, Equatable, Sendable {
         source: YapTurnSource = .ambient,
         sessionId: UUID? = nil,
         soundTags: [YapSoundTag] = [],
-        moodTag: YapMoodTag? = nil
+        moodTag: YapMoodTag? = nil,
+        moodConfidence: Double? = nil,
+        origin: YapTurnOrigin? = nil
     ) {
         self.id = id
         self.speaker = speaker
@@ -287,6 +387,27 @@ public struct YapTranscriptTurn: Identifiable, Codable, Equatable, Sendable {
         self.sessionId = sessionId
         self.soundTags = soundTags
         self.moodTag = moodTag
+        self.moodConfidence = moodConfidence
+        self.origin = origin
+    }
+
+    /// Tolerant decoding: a turn saved by an older build has no confidence, and a turn
+    /// saved by a newer one may carry a tag or mood this build does not know. Neither may
+    /// cost the user their timeline, so unknown values are dropped one by one.
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(UUID.self, forKey: .id)
+        speaker = try c.decodeIfPresent(String.self, forKey: .speaker) ?? "Speaker"
+        text = try c.decodeIfPresent(String.self, forKey: .text) ?? ""
+        timestamp = try c.decode(Date.self, forKey: .timestamp)
+        source = (try? c.decodeIfPresent(YapTurnSource.self, forKey: .source)) ?? .ambient
+        sessionId = try? c.decodeIfPresent(UUID.self, forKey: .sessionId)
+        let rawTags = (try? c.decodeIfPresent([String].self, forKey: .soundTags)) ?? []
+        soundTags = rawTags.compactMap(YapSoundTag.init(rawValue:))
+        let rawMood = try? c.decodeIfPresent(String.self, forKey: .moodTag)
+        moodTag = rawMood.flatMap(YapMoodTag.init(rawValue:))
+        moodConfidence = try? c.decodeIfPresent(Double.self, forKey: .moodConfidence)
+        origin = (try? c.decodeIfPresent(String.self, forKey: .origin)).flatMap(YapTurnOrigin.init(rawValue:))
     }
 }
 
@@ -415,6 +536,14 @@ public struct YapSettings: Codable, Equatable, Sendable {
     public var modelTier: YapModelTier
     /// Send diagnostic events (never transcripts) to the paired Mac's `iphone.log` with each sync.
     public var syncDiagnosticLogsToMac: Bool
+    /// "Neural Formatting & Repair": run the bundled Core ML formatter and sentence repair
+    /// models on each dictation.
+    public var neuralFormattingEnabled: Bool
+    /// "AI Dictation Polish": let the on-device language model lightly polish a dictation.
+    /// Its answer is only used when the safety validator accepts it.
+    public var smartRewriteEnabled: Bool
+    /// Notifications for a name, a word or a sound heard during Ambient Listening.
+    public var ambientAlerts: YapAmbientAlertSettings
     /// Includes tombstones. Use `activeVocabulary` for anything user-facing.
     public var vocabulary: [YapVocabularyEntry]
     /// Includes tombstones. Use `activeSnippets` for anything user-facing.
@@ -438,6 +567,9 @@ public struct YapSettings: Codable, Equatable, Sendable {
         autoPasteToMacEnabled: Bool = true,
         modelTier: YapModelTier? = nil,
         syncDiagnosticLogsToMac: Bool = true,
+        neuralFormattingEnabled: Bool = true,
+        smartRewriteEnabled: Bool = true,
+        ambientAlerts: YapAmbientAlertSettings = YapAmbientAlertSettings(),
         vocabulary: [YapVocabularyEntry] = YapSettings.defaultVocabulary,
         snippets: [YapSnippet] = YapSettings.defaultSnippets
     ) {
@@ -456,6 +588,9 @@ public struct YapSettings: Codable, Equatable, Sendable {
         self.autoPasteToMacEnabled = autoPasteToMacEnabled
         self.modelTier = modelTier ?? YapModelTier(engine: speechEngine)
         self.syncDiagnosticLogsToMac = syncDiagnosticLogsToMac
+        self.neuralFormattingEnabled = neuralFormattingEnabled
+        self.smartRewriteEnabled = smartRewriteEnabled
+        self.ambientAlerts = ambientAlerts
         self.vocabulary = vocabulary
         self.snippets = snippets
     }
@@ -483,6 +618,9 @@ public struct YapSettings: Codable, Equatable, Sendable {
         // Settings saved before tiers existed keep the engine the user had picked.
         modelTier = try c.decodeIfPresent(YapModelTier.self, forKey: .modelTier) ?? YapModelTier(engine: speechEngine)
         syncDiagnosticLogsToMac = try c.decodeIfPresent(Bool.self, forKey: .syncDiagnosticLogsToMac) ?? d.syncDiagnosticLogsToMac
+        neuralFormattingEnabled = try c.decodeIfPresent(Bool.self, forKey: .neuralFormattingEnabled) ?? d.neuralFormattingEnabled
+        smartRewriteEnabled = try c.decodeIfPresent(Bool.self, forKey: .smartRewriteEnabled) ?? d.smartRewriteEnabled
+        ambientAlerts = (try? c.decodeIfPresent(YapAmbientAlertSettings.self, forKey: .ambientAlerts)) ?? d.ambientAlerts
         vocabulary = try c.decodeIfPresent([YapVocabularyEntry].self, forKey: .vocabulary) ?? d.vocabulary
         snippets = try c.decodeIfPresent([YapSnippet].self, forKey: .snippets) ?? d.snippets
     }

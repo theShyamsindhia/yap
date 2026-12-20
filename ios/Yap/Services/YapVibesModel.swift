@@ -1,0 +1,67 @@
+import Combine
+import Foundation
+import YapCore
+
+/// What the Vibes tab shows: this iPhone's own turns and dictations, folded into the paired
+/// Mac's Vibes when there are any. Rebuilt whenever one of its sources changes.
+@MainActor
+final class YapVibesModel: ObservableObject {
+    @Published private(set) var snapshot = YapVibesSnapshot(generatedAt: "")
+
+    private weak var app: YapAppModel?
+    private var subscriptions = Set<AnyCancellable>()
+
+    /// Follows the app model and the sync manager from now on.
+    func attach(to app: YapAppModel) {
+        self.app = app
+        subscriptions.removeAll()
+        let locked = app.$settings.map(\.privacyLockEnabled).removeDuplicates()
+        // The values come from the publishers, not from the model: `@Published` announces a
+        // change before it is stored. Nothing is debounced, so turning Privacy Lock on takes
+        // the summaries off the screen in the same pass.
+        Publishers.CombineLatest4(app.$turns, app.$history, app.$meetings, locked)
+            .combineLatest(app.sync.$macVibes)
+            .sink { [weak self] local, mac in
+                self?.rebuild(
+                    mac: mac, turns: local.0, dictations: local.1, sessions: local.2, privacyLockEnabled: local.3
+                )
+            }
+            .store(in: &subscriptions)
+    }
+
+    /// Builds again from what the app has now. For a new day: "Today" moves on at midnight
+    /// without any of the sources changing.
+    func refresh() {
+        guard let app else { return }
+        rebuild(
+            mac: app.sync.macVibes,
+            turns: app.turns,
+            dictations: app.history,
+            sessions: app.meetings,
+            privacyLockEnabled: app.settings.privacyLockEnabled
+        )
+    }
+
+    private func rebuild(
+        mac: YapVibesSnapshot?,
+        turns: [YapTranscriptTurn],
+        dictations: [YapDictationItem],
+        sessions: [YapMeetingSession],
+        privacyLockEnabled: Bool
+    ) {
+        let next = YapLocalVibesBuilder.snapshot(
+            mac: mac,
+            turns: turns,
+            dictations: dictations,
+            sessions: sessions,
+            privacyLockEnabled: privacyLockEnabled
+        )
+        // The time it was built changes every time for Vibes without a Mac; that alone is
+        // not worth redrawing the page for.
+        var comparable = next
+        comparable.generatedAt = snapshot.generatedAt
+        if comparable != snapshot {
+            snapshot = next
+        }
+    }
+}

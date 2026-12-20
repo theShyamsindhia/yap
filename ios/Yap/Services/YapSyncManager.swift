@@ -12,7 +12,8 @@ struct YapDiscoveredMac: Identifiable, Hashable {
 }
 
 /// Automatic Mac ↔ iPhone sync: Bonjour discovery, PIN pairing, and merging dictations,
-/// vocabulary, snippets and ambient turns with the paired Mac.
+/// vocabulary, snippets, learned corrections and ambient turns with the paired Mac. After a
+/// sync it also brings over the Mac's Vibes and the cover art that goes with them.
 @MainActor
 final class YapSyncManager: ObservableObject {
     enum Activity: Equatable {
@@ -26,6 +27,9 @@ final class YapSyncManager: ObservableObject {
     @Published private(set) var discovered: [YapDiscoveredMac] = []
     @Published private(set) var isBrowsing = false
     @Published private(set) var browseError: String?
+    /// The Vibes the paired Mac last sent. `nil` without a Mac, or before a first sync.
+    @Published private(set) var macVibes: YapVibesSnapshot?
+    @Published private(set) var isRefreshingVibes = false
 
     /// Called after a sync changed local data, so the app can reload it.
     var onDataMerged: (() -> Void)?
@@ -42,20 +46,37 @@ final class YapSyncManager: ObservableObject {
     private var isSyncing = false
     private var syncAgainWhenDone = false
     private let diagnosticLog: YapDiagnosticLog
+    let artwork: YapArtworkCache
+    private var lastVibesFetchAt: Date?
+    private var isFetchingVibes = false
+    private var partialVibesFollowUp: Task<Void, Never>?
+    /// Set when a cover could not be fetched because the Mac is out of reach, so a page of
+    /// covers does not wait for the same timeout a dozen times over.
+    private var artworkUnreachableUntil: Date?
 
     /// A backlog of log lines is sent in at most this many extra requests after a sync.
     private static let maxLogBacklogUploads = 4
+    /// Syncs in quick succession share one Vibes request.
+    private static let vibesCooldown: TimeInterval = 20
+    /// How long after a partial answer the Mac is asked once more.
+    private static let partialVibesDelay: TimeInterval = 2
+    /// Covers fetched ahead for each of the newest days and meetings.
+    private static let artworkPrefetchPerList = 6
+    private static let artworkPrefetchConcurrency = 4
+    private static let artworkUnreachablePause: TimeInterval = 30
 
     init(
         store: YapSharedStore,
         client: YapPeerSyncClient = YapPeerSyncClient(),
         tokens: YapSyncTokenStoring = YapKeychainTokenStore(),
-        diagnosticLog: YapDiagnosticLog = .shared
+        diagnosticLog: YapDiagnosticLog = .shared,
+        artwork: YapArtworkCache = .shared
     ) {
         self.store = store
         self.client = client
         self.tokens = tokens
         self.diagnosticLog = diagnosticLog
+        self.artwork = artwork
         var loaded = store.loadSyncState()
         // A pairing without its Keychain token (restored backup, new phone) cannot sync.
         if loaded.isPaired, tokens.loadToken() == nil {
@@ -64,6 +85,8 @@ final class YapSyncManager: ObservableObject {
             store.saveSyncState(loaded)
         }
         self.state = loaded
+        // What the Mac said last time, so Vibes has something on it before the first sync.
+        self.macVibes = loaded.isPaired ? store.loadVibesSnapshot() : nil
     }
 
     var isPaired: Bool {
@@ -198,12 +221,24 @@ final class YapSyncManager: ObservableObject {
     func unpair() {
         yapLog(.sync, "unpair")
         pendingAutoSync?.cancel()
+        partialVibesFollowUp?.cancel()
         tokens.deleteToken()
         var next = store.loadSyncState()
         next.resetPairing()
         store.saveSyncState(next)
         state = next
         activity = .idle
+        // The Vibes and their covers came from that Mac.
+        forgetMacVibes()
+    }
+
+    private func forgetMacVibes() {
+        store.clearVibesSnapshot()
+        macVibes = nil
+        lastVibesFetchAt = nil
+        artworkUnreachableUntil = nil
+        let artwork = artwork
+        Task { await artwork.removeAll() }
     }
 
     // MARK: - Paste Into the Mac
@@ -350,12 +385,19 @@ final class YapSyncManager: ObservableObject {
                 "sent_dictations": payload.dictations.count,
                 "sent_turns": payload.ambientTurns.count,
                 "sent_logs": logs.lines.count,
+                "sent_learned": payload.learnedCorrections?.count ?? 0,
+                "sent_forgotten": payload.learnedCorrections?.filter(\.deleted).count ?? 0,
                 "got_dictations": response.dictations.count,
-                "got_turns": response.ambientTurns.count
+                "got_turns": response.ambientTurns.count,
+                "got_learned": response.learnedCorrections?.count
             ])
             apply(response, builtAt: builtAt, reached: reached)
             if logs.hasMore, status == 200 {
                 await uploadLogBacklog(to: reached, token: token, deviceId: cursor.deviceId)
+            }
+            // The Mac's Vibes follow a sync, without holding it up.
+            Task { @MainActor [weak self] in
+                await self?.fetchVibes(reason: .afterSync)
             }
         } catch let error as YapPeerSyncError {
             yapLog(.sync, "sync.failed", ["code": error.diagnosticCode, "full": full])
@@ -423,7 +465,8 @@ final class YapSyncManager: ObservableObject {
             history: store.loadHistory(),
             vocabulary: settings.vocabulary,
             snippets: settings.snippets,
-            turns: store.loadTurns()
+            turns: store.loadTurns(),
+            learned: store.loadLearnedCorrections()
         )
     }
 
@@ -454,6 +497,10 @@ final class YapSyncManager: ObservableObject {
             store.saveSettings(settings)
             changed = true
         }
+        if merged.learned != local.learned {
+            store.saveLearnedCorrections(merged.learned)
+            changed = true
+        }
         if autoFillExtraHost(from: response.tailscaleHost, port: next.knownPort, state: &next) {
             changed = true
         }
@@ -475,6 +522,166 @@ final class YapSyncManager: ObservableObject {
         if changed {
             onDataMerged?()
         }
+    }
+
+    // MARK: - Vibes
+
+    private enum VibesReason: String {
+        /// A sync just finished. Skipped when the Mac was asked a moment ago.
+        case afterSync = "sync"
+        /// Pull-to-refresh on the Vibes tab: always asks, and checks every cover again.
+        case userRefresh = "refresh"
+        /// The Mac had not read every transcript yet and was asked once more.
+        case partialFollowUp = "partial"
+    }
+
+    /// Pull-to-refresh on the Vibes tab: a sync, then the Mac's Vibes and covers. Without a
+    /// Mac there is nothing to fetch, and the tab shows what this iPhone has.
+    func refreshVibes() async {
+        guard state.isPaired else { return }
+        await syncNow(full: false)
+        await fetchVibes(reason: .userRefresh)
+    }
+
+    /// `GET /v1/vibes`, then the covers for what is on the first screen.
+    private func fetchVibes(reason: VibesReason) async {
+        guard state.isPaired, let token = tokens.loadToken() else { return }
+        if reason == .afterSync, let last = lastVibesFetchAt,
+           Date().timeIntervalSince(last) < Self.vibesCooldown {
+            return
+        }
+        // One request at a time. A pull-to-refresh during one waits for it and asks again,
+        // so it never ends before there is something new to show.
+        if isFetchingVibes {
+            guard reason == .userRefresh else { return }
+            while isFetchingVibes {
+                try? await Task.sleep(for: .milliseconds(120))
+            }
+        }
+        isFetchingVibes = true
+        isRefreshingVibes = true
+        lastVibesFetchAt = Date()
+        defer {
+            isFetchingVibes = false
+            isRefreshingVibes = false
+        }
+
+        let startedAt = Date()
+        let candidates = state.endpointCandidates(extra: YapSyncEndpoint.parse(extraHost()))
+        var fetched: YapVibesSnapshot?
+        var failure = "unreachable"
+        for candidate in candidates {
+            do {
+                fetched = try await client.vibes(candidate, token: token)
+                break
+            } catch let error as YapPeerSyncError where Self.isConnectivity(error) {
+                failure = error.diagnosticCode
+            } catch let error as YapPeerSyncError {
+                // The Mac answered. A 404 is a Mac from before Vibes were synced; a 401 is for
+                // the next sync to deal with. Neither is worth another address.
+                failure = error.diagnosticCode
+                break
+            } catch {
+                failure = YapDiagnosticLog.code(for: error)
+                break
+            }
+        }
+        // Unpaired while the request was under way: these Vibes are no longer wanted.
+        guard state.isPaired else { return }
+        guard let snapshot = fetched else {
+            yapLog(.sync, "vibes.failed", ["code": failure, "reason": reason.rawValue])
+            return
+        }
+
+        artworkUnreachableUntil = nil
+        store.saveVibesSnapshot(snapshot)
+        if snapshot != macVibes {
+            macVibes = snapshot
+        }
+        let covers = await prefetchArtwork(for: snapshot, policy: reason == .userRefresh ? .revalidate : .ifStale)
+        // Counts only: never a title, a caption or a summary.
+        yapLog(.sync, "vibes.sync", [
+            "days": snapshot.days.count,
+            "meetings": snapshot.meetings.count,
+            "locked": snapshot.meetings.filter(\.isLocked).count,
+            "persona": snapshot.persona != nil,
+            "partial": snapshot.isPartial,
+            "reason": reason.rawValue,
+            "artworkCached": covers.cached,
+            "artworkDownloaded": covers.downloaded,
+            "artworkNotModified": covers.notModified,
+            "artworkFailed": covers.failed,
+            "ms": Int(Date().timeIntervalSince(startedAt) * 1000)
+        ])
+
+        // A partial answer is asked for again once, a moment later. The follow-up never
+        // schedules another, so a Mac that stays partial is not asked in a loop.
+        partialVibesFollowUp?.cancel()
+        if snapshot.isPartial, reason != .partialFollowUp {
+            partialVibesFollowUp = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .milliseconds(Int(Self.partialVibesDelay * 1000)))
+                guard !Task.isCancelled else { return }
+                await self?.fetchVibes(reason: .partialFollowUp)
+            }
+        }
+    }
+
+    // MARK: - Cover Art
+
+    /// Fetches one cover from the paired Mac, conditionally when `cachedEtag` is given.
+    /// `nil` when no address answered. Handed to `YapArtworkCache`, which decides when to ask.
+    var artworkFetcher: YapArtworkCache.Fetcher {
+        { [weak self] id, cachedEtag in
+            await self?.fetchArtwork(id: id, cachedEtag: cachedEtag)
+        }
+    }
+
+    private func fetchArtwork(id: String, cachedEtag: String?) async -> YapArtworkResponse? {
+        guard state.isPaired, let token = tokens.loadToken() else { return nil }
+        if let until = artworkUnreachableUntil, Date() < until { return nil }
+        for candidate in state.endpointCandidates(extra: YapSyncEndpoint.parse(extraHost())) {
+            do {
+                return try await client.artwork(candidate, token: token, id: id, cachedEtag: cachedEtag)
+            } catch let error as YapPeerSyncError where Self.isConnectivity(error) {
+                continue
+            } catch {
+                // The Mac answered and has no such cover (it changed, or was locked since).
+                return nil
+            }
+        }
+        artworkUnreachableUntil = Date().addingTimeInterval(Self.artworkUnreachablePause)
+        return nil
+    }
+
+    /// The persona's cover and those of the newest days and meetings, a few at a time, so
+    /// they are there when the Vibes tab opens and stay there away from the Mac.
+    private func prefetchArtwork(
+        for snapshot: YapVibesSnapshot,
+        policy: YapArtworkCache.Policy
+    ) async -> (cached: Int, downloaded: Int, notModified: Int, failed: Int) {
+        let references = snapshot.artworkToPrefetch(perList: Self.artworkPrefetchPerList)
+        guard !references.isEmpty else { return (0, 0, 0, 0) }
+        let cache = artwork
+        let fetch = artworkFetcher
+        let outcomes = await withTaskGroup(of: YapArtworkCache.Outcome.self) { group -> [YapArtworkCache.Outcome] in
+            var results: [YapArtworkCache.Outcome] = []
+            var waiting = references.makeIterator()
+            for _ in 0..<Self.artworkPrefetchConcurrency {
+                guard let reference = waiting.next() else { break }
+                group.addTask { await cache.load(reference, policy: policy, fetch: fetch).1 }
+            }
+            for await outcome in group {
+                results.append(outcome)
+                if let reference = waiting.next() {
+                    group.addTask { await cache.load(reference, policy: policy, fetch: fetch).1 }
+                }
+            }
+            return results
+        }
+        func count(_ outcome: YapArtworkCache.Outcome) -> Int {
+            outcomes.filter { $0 == outcome }.count
+        }
+        return (count(.cached), count(.downloaded), count(.notModified), count(.failed))
     }
 
     private func record(failure message: String) {

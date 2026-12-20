@@ -331,18 +331,9 @@ struct AmbientTabView: View {
                 .font(.body)
                 .fixedSize(horizontal: false, vertical: true)
 
-            if !turn.soundTags.isEmpty {
-                HStack(spacing: 10) {
-                    ForEach(turn.soundTags) { tag in
-                        HStack(spacing: 4) {
-                            Image(systemName: tag.symbolName)
-                                .imageScale(.small)
-                            Text(tag.displayLabel)
-                        }
-                    }
-                }
-                .font(.footnote)
-                .foregroundStyle(.secondary)
+            if turn.moodTag != nil || !turn.soundTags.isEmpty {
+                YapTurnPills(turn: turn)
+                    .padding(.top, 2)
             }
         }
         .padding(.vertical, 2)
@@ -375,6 +366,106 @@ struct AmbientTabView: View {
                 Label("Delete", systemImage: "trash")
             }
         }
+    }
+}
+
+// MARK: - Mood & Sound Pills
+
+/// The mood read off a turn and the sounds heard with it, as small gray capsules under the
+/// text. Deliberately quiet: system fill, secondary text, no color.
+struct YapTurnPills: View {
+    let turn: YapTranscriptTurn
+
+    var body: some View {
+        YapFlowLayout(spacing: 6) {
+            if let mood = turn.moodTag {
+                pill(mood.displayLabel, systemImage: mood.symbolName)
+                    .accessibilityLabel(moodAccessibilityLabel(mood))
+                    .accessibilityIdentifier("ambient_mood_pill")
+            }
+            ForEach(turn.soundTags) { tag in
+                pill(tag.displayLabel, systemImage: tag.symbolName)
+                    .accessibilityLabel(tag.isAcoustic ? "Sound: \(tag.displayLabel)" : tag.displayLabel)
+                    .accessibilityIdentifier(tag.isAcoustic ? "ambient_sound_pill" : "ambient_tag_pill")
+            }
+        }
+    }
+
+    private func moodAccessibilityLabel(_ mood: YapMoodTag) -> String {
+        guard let confidence = turn.moodConfidence else { return "Mood: \(mood.displayLabel)" }
+        return "Mood: \(mood.displayLabel), \(Int((confidence * 100).rounded())) percent sure"
+    }
+
+    private func pill(_ title: String, systemImage: String) -> some View {
+        HStack(spacing: 4) {
+            Image(systemName: systemImage)
+                .imageScale(.small)
+            Text(title)
+                .lineLimit(1)
+        }
+        .font(.caption.weight(.medium))
+        .foregroundStyle(.secondary)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 3)
+        .background(Color(uiColor: .tertiarySystemFill), in: Capsule())
+        .accessibilityElement(children: .ignore)
+    }
+}
+
+/// Lays its children out left to right and wraps onto another line when they run out of
+/// room, so a turn with several pills never pushes one off the edge at larger text sizes.
+struct YapFlowLayout: Layout {
+    var spacing: CGFloat = 6
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let rows = arrange(subviews, width: proposal.width ?? .infinity)
+        return CGSize(
+            width: proposal.width ?? rows.map(\.width).max() ?? 0,
+            height: rows.last.map { $0.y + $0.height } ?? 0
+        )
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        for row in arrange(subviews, width: bounds.width) {
+            for item in row.items {
+                subviews[item.index].place(
+                    at: CGPoint(x: bounds.minX + item.x, y: bounds.minY + row.y),
+                    anchor: .topLeading,
+                    proposal: ProposedViewSize(item.size)
+                )
+            }
+        }
+    }
+
+    private struct Row {
+        var items: [(index: Int, x: CGFloat, size: CGSize)] = []
+        var y: CGFloat = 0
+        var width: CGFloat = 0
+        var height: CGFloat = 0
+    }
+
+    private func arrange(_ subviews: Subviews, width: CGFloat) -> [Row] {
+        var rows: [Row] = []
+        var current = Row()
+        for (index, subview) in subviews.enumerated() {
+            let size = subview.sizeThatFits(.unspecified)
+            let x = current.items.isEmpty ? 0 : current.width + spacing
+            if !current.items.isEmpty, x + size.width > width {
+                rows.append(current)
+                current = Row(y: current.y + current.height + spacing)
+                current.items.append((index, 0, size))
+                current.width = size.width
+                current.height = size.height
+            } else {
+                current.items.append((index, x, size))
+                current.width = x + size.width
+                current.height = max(current.height, size.height)
+            }
+        }
+        if !current.items.isEmpty {
+            rows.append(current)
+        }
+        return rows
     }
 }
 

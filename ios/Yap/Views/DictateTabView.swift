@@ -115,8 +115,12 @@ struct DictateTabView: View {
                                 .fill(YapTheme.recording)
                                 .frame(width: 7, height: 7)
                                 .transition(.scale.combined(with: .opacity))
+                        } else if model.isPolishingDictation {
+                            ProgressView()
+                                .controlSize(.mini)
+                                .transition(.opacity)
                         }
-                        Text(isAppDictation ? "Listening" : engineCaption)
+                        Text(caption)
                     }
                     .font(.footnote)
                     .foregroundStyle(.secondary)
@@ -127,10 +131,18 @@ struct DictateTabView: View {
             .padding(.top, 10)
             .padding(.bottom, 6)
             .animation(.snappy(duration: 0.2), value: isAppDictation)
+            .animation(.snappy(duration: 0.2), value: model.isPolishingDictation)
             // The control sits straight on the page, like the record area in Voice Memos.
             .listRowBackground(Color.clear)
             .listRowInsets(EdgeInsets())
         }
+    }
+
+    private var caption: String {
+        if isAppDictation { return "Listening" }
+        // The words are in; the formatting models and the polish are at work.
+        if model.isPolishingDictation { return "Polishing" }
+        return engineCaption
     }
 
     /// The engine a dictation would really use right now, not the one that was chosen:

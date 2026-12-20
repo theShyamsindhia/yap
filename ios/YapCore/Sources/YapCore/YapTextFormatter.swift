@@ -1,8 +1,17 @@
 import Foundation
 
-/// Local-first dictation formatter and disfluency cleaner for Yap iOS.
-/// Performs filler removal, spoken self-repair cleanup, vocabulary normalization,
-/// snippet expansion, smart punctuation, and sentence capitalization offline.
+/// The rule-based half of dictation cleanup on the iPhone.
+///
+/// It has three steps, which the full pipeline (`YapDictationPipeline`) runs with the Core
+/// ML models in between:
+///
+/// 1. `deterministic`: Yap for Mac's formatter, pass for pass (`YapMacFormatter`), gated by
+///    the Settings switches, then a short fallback for recognizers that do not punctuate.
+/// 2. `personalize`: snippets, personal vocabulary and learned sound-alike corrections.
+/// 3. `finish`: spacing, capitalization and a closing period or question mark.
+///
+/// `format` runs all three back to back. That is everything a caller without the models
+/// gets, and what the unit tests and the extensions' previews use.
 public struct YapTextFormatter: Sendable {
     public init() {}
 
@@ -10,67 +19,100 @@ public struct YapTextFormatter: Sendable {
         _ rawText: String,
         config: YapFormattingConfig = YapFormattingConfig(),
         vocabulary: [YapVocabularyEntry] = [],
-        snippets: [YapSnippet] = []
+        snippets: [YapSnippet] = [],
+        learned: [YapLearnedCorrection] = []
     ) -> String {
-        var text = rawText
-            .replacingOccurrences(of: "\r\n", with: "\n")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-
+        let text = Self.normalizeInput(rawText)
         guard !text.isEmpty else { return "" }
-
-        // Deleted entries are kept as sync tombstones and must never be applied.
-        let vocabulary = vocabulary.filter { !$0.isDeleted }
-        let snippets = snippets.filter { !$0.isDeleted }
-
-        // 1. Exact snippet trigger match takes priority before other rewrites.
-        if let expanded = matchWholeSnippet(text, snippets: snippets) {
+        if let expanded = wholeSnippet(text, snippets: snippets) {
             return expanded
         }
-
-        // 2. Spoken self-repair cleanup ("meet at 3 wait no 4" -> "meet at 4").
-        if config.cleanSelfRepairs {
-            text = applySelfRepairs(text)
-        }
-
-        // 3. Disfluency & filler word removal.
-        if config.removeFillerWords {
-            text = removeFillers(text)
-            text = collapseStutters(text)
-        }
-
-        // 4. Inline snippet replacements for multi-word triggers inside a sentence.
-        text = applyInlineSnippets(text, snippets: snippets)
-
-        // 5. Personal vocabulary normalization.
-        text = applyVocabulary(text, vocabulary: vocabulary)
-
-        // 6. Clean whitespace & punctuation spacing.
-        text = normalizeWhitespaceAndPunctuation(text)
-
-        guard !text.isEmpty else { return "" }
-
-        // 7. Auto-capitalization.
-        if config.autoCapitalize {
-            text = applyAutoCapitalization(text)
-        }
-
-        // 8. Smart terminal punctuation.
-        if config.smartPunctuation {
-            text = applySmartPunctuation(text)
-        }
-
-        return text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleaned = deterministic(text, config: config)
+        let personalized = personalize(cleaned, vocabulary: vocabulary, snippets: snippets, learned: learned)
+        return finish(personalized.text, config: config)
     }
 
-    // MARK: - Snippets
+    static func normalizeInput(_ rawText: String) -> String {
+        rawText
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
 
-    private func matchWholeSnippet(_ text: String, snippets: [YapSnippet]) -> String? {
+    // MARK: - Step 1: Yap for Mac's Deterministic Formatter
+
+    /// Stage 1 of the pipeline. With every switch on this is exactly `Formatter.format` on
+    /// the Mac; each switch that is off takes its group of passes out.
+    public func deterministic(_ text: String, config: YapFormattingConfig = YapFormattingConfig()) -> String {
+        guard !text.isEmpty else { return "" }
+        let options = YapMacFormatter.Options(
+            removeFillers: config.removeFillerWords,
+            cleanRestarts: config.cleanSelfRepairs,
+            spokenPunctuation: config.smartPunctuation,
+            capitalizeSentences: config.autoCapitalize
+        )
+        var output = YapMacFormatter.format(text, options: options)
+        // The Mac's rules read the punctuation Parakeet writes. A recognizer that leaves it
+        // out ("meet at 3 pm wait no 4 pm") still gets its corrections honored.
+        if config.cleanSelfRepairs {
+            output = repairUnpunctuatedCorrections(output)
+        }
+        return YapMacFormatter.tidy(output, capitalize: config.autoCapitalize)
+    }
+
+    /// The correction cues the Mac's formatter resolves when they are set off by
+    /// punctuation, for text that has none at all.
+    private static let unpunctuatedCues = ["wait no", "no wait", "i meant", "or rather"]
+
+    /// Words after "I meant" that make it part of the sentence instead of a correction:
+    /// "that's what I meant to say", "I meant it".
+    private static let meantContinuations: Set<String> = [
+        "to", "it", "that", "this", "what", "was", "is", "by", "for", "when", "every", "all", "no", "well",
+    ]
+
+    private static let sentencePunctuation = CharacterSet(charactersIn: ",.?!;:\n")
+
+    /// "meet at 3 pm wait no 4 pm" → "meet at 4 pm". Only for text with no punctuation in it
+    /// anywhere, which is what a recognizer that does not punctuate hands over: in punctuated
+    /// text "there's actually no way" and "that's what I meant" are ordinary sentences, and
+    /// real corrections are set off by commas the Mac's rules already read.
+    private func repairUnpunctuatedCorrections(_ text: String) -> String {
+        guard text.rangeOfCharacter(from: Self.sentencePunctuation) == nil else { return text }
+        var output = text
+        for cue in Self.unpunctuatedCues {
+            let escaped = NSRegularExpression.escapedPattern(for: cue).replacingOccurrences(of: " ", with: #"[ \t]+"#)
+            // The slot being corrected is the word (or "3 pm") right before the cue, and a
+            // replacement has to follow it.
+            let pattern = #"(?i)(?<![\p{L}\p{N}])(\d+[ \t]*(?:am|pm)|[\p{L}\p{N}'’-]+(?:[ \t]+(?:am|pm))?)[ \t]+"#
+                + escaped + #"[ \t]+(?=([\p{L}\p{N}'’-]+))"#
+            guard let regex = try? NSRegularExpression(pattern: pattern) else { continue }
+            for _ in 0..<4 {
+                let range = NSRange(output.startIndex..., in: output)
+                guard let match = regex.firstMatch(in: output, range: range),
+                      let whole = Range(match.range, in: output),
+                      let slot = Range(match.range(at: 1), in: output),
+                      let next = Range(match.range(at: 2), in: output) else { break }
+                if cue == "i meant", Self.meantContinuations.contains(output[next].lowercased()) { break }
+                // The slot never reaches back over the cue itself ("no wait no wait").
+                if cue.split(separator: " ").contains(where: { $0 == output[slot].lowercased() }) { break }
+                output.replaceSubrange(whole, with: "")
+            }
+        }
+        // "wait no" with nothing before it to correct: only the cue goes.
+        output = replaceRegex(#"(?i)^[ \t]*wait[ \t]+no[ \t]+(?=\S)"#, in: output, with: "")
+        return output
+    }
+
+    // MARK: - Step 2: Snippets, Vocabulary & Learned Corrections
+
+    /// A dictation that is exactly a snippet's trigger phrase becomes that snippet, untouched
+    /// by any other step.
+    public func wholeSnippet(_ text: String, snippets: [YapSnippet]) -> String? {
         let normalized = text
             .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters))
             .lowercased()
         guard !normalized.isEmpty else { return nil }
 
-        for snippet in snippets {
+        for snippet in snippets where !snippet.isDeleted {
             let trigger = snippet.trigger
                 .trimmingCharacters(in: .whitespacesAndNewlines)
                 .lowercased()
@@ -79,6 +121,35 @@ public struct YapTextFormatter: Sendable {
             }
         }
         return nil
+    }
+
+    /// Stage 4 of the pipeline: inline snippets, personal vocabulary, then learned
+    /// sound-alike corrections. Deleted entries are sync tombstones and are never applied.
+    public func personalize(
+        _ text: String,
+        vocabulary: [YapVocabularyEntry] = [],
+        snippets: [YapSnippet] = [],
+        learned: [YapLearnedCorrection] = []
+    ) -> YapLearnedOutcome {
+        guard !text.isEmpty else { return YapLearnedOutcome(text: "") }
+        var output = applyInlineSnippets(text, snippets: snippets.filter { !$0.isDeleted })
+        output = applyVocabulary(output, vocabulary: vocabulary.filter { !$0.isDeleted })
+        return YapLearnedCorrections.apply(learned, to: output)
+    }
+
+    /// The snippet expansions and vocabulary spellings that are in `text` right now. The
+    /// on-device rewrite must hand every one of them back unchanged.
+    public func protectedTerms(
+        in text: String,
+        vocabulary: [YapVocabularyEntry],
+        snippets: [YapSnippet]
+    ) -> [String] {
+        let candidates = vocabulary.filter { !$0.isDeleted }.map(\.replacement)
+            + snippets.filter { !$0.isDeleted }.map(\.expansion)
+        var seen = Set<String>()
+        return candidates
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty && text.contains($0) && seen.insert($0).inserted }
     }
 
     private func applyInlineSnippets(_ text: String, snippets: [YapSnippet]) -> String {
@@ -90,102 +161,10 @@ public struct YapTextFormatter: Sendable {
         for snippet in sorted {
             let escaped = NSRegularExpression.escapedPattern(for: snippet.trigger.trimmingCharacters(in: .whitespacesAndNewlines))
             let pattern = #"(?i)\b"# + escaped + #"\b"#
-            output = replaceRegex(pattern, in: output, with: snippet.expansion)
+            output = replaceRegex(pattern, in: output, with: NSRegularExpression.escapedTemplate(for: snippet.expansion))
         }
         return output
     }
-
-    // MARK: - Self Repairs
-
-    private func applySelfRepairs(_ text: String) -> String {
-        var output = text
-
-        // Full restart markers: drop everything in the current sentence before the marker.
-        let restartMarkers = [
-            "scratch that",
-            "never mind",
-            "nevermind",
-            "forget that",
-            "start over"
-        ]
-        for marker in restartMarkers {
-            let pattern = #"(?i)(?:^|[.!?]\s+)[^.!?]*?\b"# + NSRegularExpression.escapedPattern(for: marker) + #"\b[,:\s-]*"#
-            if let regex = try? NSRegularExpression(pattern: pattern) {
-                let range = NSRange(output.startIndex..., in: output)
-                let matches = regex.matches(in: output, range: range)
-                for match in matches.reversed() {
-                    guard let swiftRange = Range(match.range, in: output) else { continue }
-                    let matchedText = String(output[swiftRange])
-                    let leadingPunctuation = matchedText.first.flatMap { ".!?".contains($0) ? "\($0) " : nil } ?? ""
-                    output.replaceSubrange(swiftRange, with: leadingPunctuation)
-                }
-            }
-        }
-
-        // Local correction markers: "at 3 pm wait no 4 pm" -> "at 4 pm", "send to Bob I meant Sarah" -> "send to Sarah"
-        let localMarkers = [
-            "wait no",
-            "no wait",
-            "actually no",
-            "i meant",
-            "or rather"
-        ]
-        for marker in localMarkers {
-            let escaped = NSRegularExpression.escapedPattern(for: marker)
-            // Replace the 1-2 words (including numbers/times like "3 pm") immediately preceding the marker.
-            let pattern = #"(?i)\b(?:\d+(?::\d+)?\s*(?:am|pm)|[a-z0-9'-]+(?:\s+(?:am|pm))?)[,\s]+(?:\b"# + escaped + #"\b)[,:\s-]*"#
-            output = replaceRegex(pattern, in: output, with: "")
-            // If marker still remains at start or after punctuation, strip marker cleanly.
-            let leftoverPattern = #"(?i)\b"# + escaped + #"\b[,:\s-]*"#
-            output = replaceRegex(leftoverPattern, in: output, with: "")
-        }
-
-        return output
-    }
-
-    // MARK: - Filler Removal & Stutters
-
-    private func removeFillers(_ text: String) -> String {
-        var output = text
-
-        // Multi-word hesitation phrases.
-        let multiWordFillers = [
-            "you know",
-            "i mean",
-            "kind of like",
-            "sort of like"
-        ]
-        for phrase in multiWordFillers {
-            let escaped = NSRegularExpression.escapedPattern(for: phrase)
-            let pattern = #"(?i)(?:^|(?<=[\s,]))"# + escaped + #"(?:,\s*|\s+|$)"#
-            output = replaceRegex(pattern, in: output, with: " ")
-        }
-
-        // Pure vocal fillers.
-        let vocalPattern = #"(?i)(?:^|(?<=[\s,(\-]))(?:u+m+|u+h+|e+r+m*|a+h+|h+m+)(?:[,\s]+|$)"#
-        output = replaceRegex(vocalPattern, in: output, with: " ")
-
-        // Hesitant filler "like" surrounded by commas, at sentence start followed by comma, or before another filler/pause.
-        output = replaceRegex(#"(?i)(?:^|(?<=[.!?]\s))like,\s+"#, in: output, with: "")
-        output = replaceRegex(#"(?i),\s*like,\s*"#, in: output, with: ", ")
-        output = replaceRegex(#"(?i)\s+like,\s+"#, in: output, with: " ")
-
-        return output
-    }
-
-    private func collapseStutters(_ text: String) -> String {
-        // Collapse immediate consecutive duplicate words ("the the", "I I", "we we").
-        var output = text
-        let pattern = #"(?i)\b([a-z']+)\s+\1\b"#
-        for _ in 0..<3 {
-            let next = replaceRegex(pattern, in: output, with: "$1")
-            if next == output { break }
-            output = next
-        }
-        return output
-    }
-
-    // MARK: - Vocabulary
 
     private func applyVocabulary(_ text: String, vocabulary: [YapVocabularyEntry]) -> String {
         var output = text
@@ -200,21 +179,37 @@ public struct YapTextFormatter: Sendable {
             let spoken = entry.spokenForm.trimmingCharacters(in: .whitespacesAndNewlines)
             let escaped = NSRegularExpression.escapedPattern(for: spoken)
             let pattern = #"(?i)\b"# + escaped + #"\b"#
-            output = replaceRegex(pattern, in: output, with: entry.replacement)
+            output = replaceRegex(pattern, in: output, with: NSRegularExpression.escapedTemplate(for: entry.replacement))
         }
         return output
     }
 
-    // MARK: - Whitespace, Capitalization & Punctuation
+    // MARK: - Step 3: Whitespace, Capitalization & Punctuation
+
+    /// The last step: tidy spacing, then capitalization and a closing mark if those
+    /// switches are on.
+    public func finish(_ text: String, config: YapFormattingConfig = YapFormattingConfig()) -> String {
+        var output = normalizeWhitespaceAndPunctuation(text)
+        guard !output.isEmpty else { return "" }
+        if config.autoCapitalize {
+            output = applyAutoCapitalization(output)
+        }
+        if config.smartPunctuation {
+            output = applySmartPunctuation(output)
+        }
+        return output.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
 
     private func normalizeWhitespaceAndPunctuation(_ text: String) -> String {
         var output = text
         output = replaceRegex(#"[ \t]{2,}"#, in: output, with: " ")
-        output = replaceRegex(#"\s+([,.;:!?])"#, in: output, with: "$1")
-        // Insert missing space after comma/semicolon/exclamation/question, preserving emails/URLs/domains.
-        output = replaceRegex(#"([,;!?])([^\s\d.,!?;:'"\)\]\/])"#, in: output, with: "$1 $2")
+        output = replaceRegex(#"[ \t]+([,;:!?])"#, in: output, with: "$1")
+        // A period only loses the space before it when it ends something: " .env" stays.
+        output = replaceRegex(#"[ \t]+\.(?![\p{L}\p{N}_./])"#, in: output, with: ".")
+        // A missing space after a comma or semicolon. Numbers ("1,000") are left alone.
+        output = replaceRegex(#"([,;])(\p{L})"#, in: output, with: "$1 $2")
         output = replaceRegex(#"^[,;:\s]+"#, in: output, with: "")
-        output = replaceRegex(#",\s*([.!?])"#, in: output, with: "$1")
+        output = replaceRegex(#",[ \t]*([.!?])"#, in: output, with: "$1")
         return output.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
@@ -225,9 +220,12 @@ public struct YapTextFormatter: Sendable {
         for i in chars.indices {
             let ch = chars[i]
             if shouldCapitalize && ch.isLetter {
-                let upper = String(ch).uppercased()
-                if let first = upper.first {
-                    chars[i] = first
+                // A line that opens with a filename or an address keeps its own spelling.
+                if !Self.startsLiteralToken(chars, at: i) {
+                    let upper = String(ch).uppercased()
+                    if let first = upper.first, upper.count == 1 {
+                        chars[i] = first
+                    }
                 }
                 shouldCapitalize = false
             } else if ch == "!" || ch == "?" || ch == "\n" {
@@ -238,22 +236,44 @@ public struct YapTextFormatter: Sendable {
                 if nextIndex < chars.count && (chars[nextIndex].isWhitespace || chars[nextIndex].isNewline) {
                     shouldCapitalize = true
                 }
-            } else if !ch.isWhitespace && ch != "\"" && ch != "'" && ch != "(" {
+            } else if !ch.isWhitespace && ch != "\"" && ch != "'" && ch != "(" && ch != "“" && ch != "‘" {
                 shouldCapitalize = false
             }
         }
 
         var output = String(chars)
         // Capitalize standalone pronoun "i" and contractions "i'm", "i'll", "i've", "i'd".
-        output = replaceRegex(#"\bi\b"#, in: output, with: "I")
-        output = replaceRegex(#"\bi'(m|ll|ve|d)\b"#, in: output, with: "I'$1")
+        // Never inside an address, a path or "i.e.".
+        output = replaceRegex(#"(?<![\p{L}\p{N}_.@/'’-])i(?![\p{L}\p{N}_@/'’-]|\.\p{L})"#, in: output, with: "I")
+        output = replaceRegex(#"(?<![\p{L}\p{N}_.@/'’-])i(['’])(m|ll|ve|d)\b"#, in: output, with: "I$1$2")
         return output
+    }
+
+    /// Whether the word starting at `index` is something written exactly as it is: an email
+    /// address, a URL, a filename or a path ("package.json", "raj@yap.app", "src/main.swift").
+    private static func startsLiteralToken(_ chars: [Character], at index: Int) -> Bool {
+        var end = index
+        while end < chars.count, !chars[end].isWhitespace { end += 1 }
+        var token = String(chars[index..<end])
+        while let last = token.last, ".,!?;:".contains(last) { token.removeLast() }
+        guard token.count > 1 else { return false }
+        if token.contains("@") || token.contains("/") || token.contains("_") { return true }
+        // A dot inside the word: "package.json", "fal.ai". Not "e.g" style initials.
+        if let dot = token.firstIndex(of: "."), dot != token.startIndex {
+            let after = token[token.index(after: dot)...]
+            return after.count >= 2 && after.allSatisfy { $0.isLetter || $0.isNumber || $0 == "." }
+        }
+        return false
     }
 
     private func applySmartPunctuation(_ text: String) -> String {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let last = trimmed.last else { return "" }
-        if ".!?\"')]:".contains(last) {
+        if ".!?\"')]:”’…".contains(last) {
+            return trimmed
+        }
+        // A list or several paragraphs is laid out on purpose: leave its last line alone.
+        if trimmed.contains("\n") {
             return trimmed
         }
 

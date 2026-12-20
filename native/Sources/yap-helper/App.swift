@@ -2027,27 +2027,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         ambientVaultSwitch.set(config.ambientEncryptWithSecureEnclave)
         let vaultSwitch = ambientVaultSwitch
         let ambient = ambientController
-        service.engine.media.environment = { [weak self] in
-            var environment = PhoneSyncMediaEnvironment()
-            guard let self else { return environment }
-            let liveMeeting = await MainActor.run { self.meetingController.liveRecapInput() }
-            let activeMeeting = liveMeeting.map {
-                PhoneSyncMediaEnvironment.Session(id: $0.sessionId, startedAt: $0.startedAt)
-            }
-            // The vault and the open Ambient episode are read again by the store on its own
-            // queue, immediately before a photo is looked up and again before it is recorded
-            // as kept: what was true when the request arrived may not be by then.
-            let live: @Sendable () -> PhoneSyncMediaEnvironment.Live = {
+        // The meeting being recorded, as the meeting controller writes it the moment one starts,
+        // is resumed or stops. Not asked of the main thread when a request arrives: that answer
+        // would be the meeting of then, and a photo is filed later, on the store's own queue.
+        let meeting = meetingController.liveMeeting
+        // The meeting, the open Ambient episode and the vault are read together by the store on
+        // its own queue, immediately before a photo is looked up and again before it is recorded
+        // as kept: what was true when the request arrived may not be by then.
+        let live: @Sendable () -> PhoneSyncMediaEnvironment.Live = {
+            PhoneSyncMediaEnvironment.Live.read(meeting: meeting, vaultSwitch: vaultSwitch) {
                 let liveAmbient = ambient.liveRecapInput()
-                var state = PhoneSyncMediaEnvironment.Live(
-                    ambientVaultLocked: vaultSwitch.isOn || liveAmbient.isVaultLocked, activeMeeting: activeMeeting)
+                var episode: PhoneSyncMediaEnvironment.Session?
                 if let document = liveAmbient.activeDocument,
                    let started = QuickRecapCollector.parseISO8601(document.createdAt)
                 {
-                    state.liveAmbient = .init(id: document.id, startedAt: started)
+                    episode = .init(id: document.id, startedAt: started)
                 }
-                return state
+                return (liveAmbient.isVaultLocked, episode)
             }
+        }
+        service.engine.media.environment = { [weak self] in
+            var environment = PhoneSyncMediaEnvironment()
+            // What these three say now is only where the store starts from. It asks `live` again.
             let now = live()
             environment.ambientVaultLocked = now.ambientVaultLocked
             environment.activeMeeting = now.activeMeeting

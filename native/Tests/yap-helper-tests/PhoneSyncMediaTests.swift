@@ -308,6 +308,7 @@ final class PhoneSyncMediaTests: XCTestCase {
         let spec = """
             {
               "id": "6F1C2B0A-3D4E-4F5A-8B6C-7D8E9F0A1B2C",
+              "momentId": "0A1B2C3D-4E5F-4A6B-8C7D-9E0F1A2B3C4D",
               "capturedAt": "2026-12-20T10:30:00Z",
               "kind": "whiteboard",
               "dateKey": "2026-12-20",
@@ -321,6 +322,7 @@ final class PhoneSyncMediaTests: XCTestCase {
             """
         let decoded = try JSONDecoder().decode(PhoneSyncMediaRequest.self, from: Data(spec.utf8))
         XCTAssertEqual(decoded.id, "6F1C2B0A-3D4E-4F5A-8B6C-7D8E9F0A1B2C")
+        XCTAssertEqual(decoded.momentId, "0A1B2C3D-4E5F-4A6B-8C7D-9E0F1A2B3C4D")
         XCTAssertEqual(decoded.capturedAt, .iso8601("2026-12-20T10:30:00Z"))
         XCTAssertEqual(decoded.kind, "whiteboard")
         XCTAssertEqual(decoded.dateKey, "2026-12-20")
@@ -334,6 +336,7 @@ final class PhoneSyncMediaTests: XCTestCase {
         // Everything optional may be left out, or sent as null.
         let bare = #"{"id":"x","capturedAt":"y","kind":"slide","mimeType":"image/png","imageBase64":"","caption":null}"#
         let minimal = try JSONDecoder().decode(PhoneSyncMediaRequest.self, from: Data(bare.utf8))
+        XCTAssertNil(minimal.momentId)
         XCTAssertNil(minimal.dateKey)
         XCTAssertNil(minimal.meetingId)
         XCTAssertNil(minimal.caption)
@@ -602,6 +605,10 @@ final class PhoneSyncMediaTests: XCTestCase {
             ("impossible day", ["dateKey": "2027-02-30"], 400),
             ("traversal day", ["dateKey": "../../../tmp"], 400),
             ("traversal meeting", ["meetingId": "../../Meetings"], 400),
+            ("moment that is not a UUID", ["momentId": "the-first-photo"], 400),
+            ("traversal moment", ["momentId": "../../../etc/passwd"], 400),
+            ("empty moment", ["momentId": ""], 400),
+            ("moment that is a number", ["momentId": 7], 400),
             ("meeting with a slash", ["meetingId": "a/b"], 400),
             ("not Base64", ["imageBase64": "!!! not base64 !!!"], 400),
             ("empty image", ["imageBase64": ""], 400),
@@ -1270,9 +1277,18 @@ final class PhoneSyncMediaTests: XCTestCase {
     /// Sends `head` to this Mac over a real socket, then `body` in pieces for as long as the
     /// server takes them, and returns the reply with how many body bytes went out before it came.
     private func rawExchange(port: UInt16, head: String, body: Int) throws -> (reply: String, sent: Int, seconds: Double) {
+        let descriptor = connectedSocket(port: port)
+        defer { close(descriptor) }
+        let started = Date()
+        let headBytes = Array(head.utf8)
+        XCTAssertEqual(write(descriptor, headBytes, headBytes.count), headBytes.count)
+        return exchange(on: descriptor, body: body, started: started)
+    }
+
+    /// A socket connected to this Mac's own server. The caller closes it.
+    private func connectedSocket(port: UInt16) -> Int32 {
         let descriptor = socket(AF_INET, SOCK_STREAM, 0)
         XCTAssertGreaterThanOrEqual(descriptor, 0)
-        defer { close(descriptor) }
         var on: Int32 = 1
         setsockopt(descriptor, SOL_SOCKET, SO_NOSIGPIPE, &on, socklen_t(MemoryLayout<Int32>.size))
         var address = sockaddr_in()
@@ -1286,10 +1302,12 @@ final class PhoneSyncMediaTests: XCTestCase {
             }
         }
         XCTAssertEqual(connected, 0, "connect: \(String(cString: strerror(errno)))")
-        let started = Date()
-        let headBytes = Array(head.utf8)
-        XCTAssertEqual(write(descriptor, headBytes, headBytes.count), headBytes.count)
+        return descriptor
+    }
 
+    /// With the headers already sent on `descriptor`: sends `body` in pieces for as long as the
+    /// server takes them, and returns its reply.
+    private func exchange(on descriptor: Int32, body: Int, started: Date) -> (reply: String, sent: Int, seconds: Double) {
         /// Whatever the server has said so far, waiting up to `timeout` for the first of it.
         func readReply(timeout: Int32) -> String {
             var reply = Data()
@@ -1401,6 +1419,8 @@ final class PhoneSyncMediaTests: XCTestCase {
         }
 
         var most: Int { lock.withLock { mostAtOnce } }
+        /// How many writes are at the gate right now.
+        var held: Int { lock.withLock { writing } }
     }
 
     func testUploadsAreDecodedOneAtATimeAndOnlyAFewMayWait() async throws {
@@ -2442,5 +2462,821 @@ final class PhoneSyncMediaTests: XCTestCase {
         try plant(good, as: today)
         _ = try await upload(rig, token: token, try body(["kind": "dayCover"]))
         XCTAssertEqual(PhoneSyncMediaDayCover.manifest(dayKey: today, directory: rig.covers)?.versions.map(\.version), [1, 2])
+    }
+
+    // MARK: - 18. The sessions, read again when the photo is kept (review R2: MAJOR 1)
+
+    /// The meeting, the Ambient episode and the vault as the app would report them, live.
+    private final class World: @unchecked Sendable {
+        private let lock = NSLock()
+        private var states: [PhoneSyncMediaEnvironment.Live]
+        private var repeating = false
+        private var reads = 0
+        private var arrivals = 0
+
+        init(_ state: PhoneSyncMediaEnvironment.Live) { states = [state] }
+
+        /// What the store is told on its own queue. Each answer is given once; the last repeats.
+        func read() -> PhoneSyncMediaEnvironment.Live {
+            lock.withLock {
+                reads += 1
+                guard states.count > 1 else { return states[0] }
+                let next = states.removeFirst()
+                if repeating { states.append(next) }
+                return next
+            }
+        }
+
+        /// What a request is handed as it arrives, before it waits its turn.
+        func arrive() -> PhoneSyncMediaEnvironment.Live {
+            lock.withLock {
+                arrivals += 1
+                return states[0]
+            }
+        }
+
+        func set(_ next: PhoneSyncMediaEnvironment.Live...) {
+            lock.withLock {
+                states = next
+                repeating = false
+                reads = 0
+            }
+        }
+
+        /// The answers go round for ever: the sessions never hold still.
+        func alternate(_ next: PhoneSyncMediaEnvironment.Live...) {
+            lock.withLock {
+                states = next
+                repeating = true
+                reads = 0
+            }
+        }
+
+        var timesRead: Int { lock.withLock { reads } }
+        var timesArrived: Int { lock.withLock { arrivals } }
+    }
+
+    func testAPhotoIsFiledByTheSessionsAsTheyAreWhenItIsKeptNotWhenItArrived() async throws {
+        let rig = makeRig()
+        let token = try await pair(rig)
+        let meeting = PhoneSyncMediaEnvironment.Session(id: "live-meeting", startedAt: t0.addingTimeInterval(-300))
+        let episode = PhoneSyncMediaEnvironment.Session(id: "ambient-live", startedAt: t0.addingTimeInterval(-200))
+        let recording = PhoneSyncMediaEnvironment.Live(ambientVaultLocked: false, activeMeeting: meeting)
+        let ambientLocked = PhoneSyncMediaEnvironment.Live(ambientVaultLocked: true, liveAmbient: episode)
+        let ambientOpen = PhoneSyncMediaEnvironment.Live(ambientVaultLocked: false, liveAmbient: episode)
+
+        // A meeting is being recorded when two whiteboards arrive.
+        let world = World(recording)
+        let gate = Gate()
+        rig.box.media.live = { world.read() }
+        rig.box.media.write = { data, url in
+            gate.pass()
+            return PhoneSyncMediaFiles.write(data, to: url)
+        }
+        let box = rig.box
+        // As the app does it: a request is handed what was true when it arrived, and the store
+        // asks `live` again once the request reaches the front of its queue.
+        rig.engine.media.environment = {
+            var environment = box.media
+            let now = world.arrive()
+            environment.ambientVaultLocked = now.ambientVaultLocked
+            environment.activeMeeting = now.activeMeeting
+            environment.liveAmbient = now.liveAmbient
+            return environment
+        }
+        let engine = rig.engine
+        let connection = connection
+        let first = try request("POST", "/v1/media", token: token, json: try body(["caption": "Board one"]))
+        let second = try request("POST", "/v1/media", token: token, json: try body(["caption": "Board two"]))
+
+        let replies: [PhoneSyncMediaResponse] = try await withThrowingTaskGroup(of: (Int, Data).self) { group in
+            // The first is being written: it was found to belong to the meeting, and is held
+            // at the moment its photo goes to disk.
+            group.addTask { (0, await engine.respond(to: first, connection: connection).body) }
+            for _ in 0..<1000 where gate.held == 0 { try await Task.sleep(nanoseconds: 5_000_000) }
+            XCTAssertEqual(gate.held, 1)
+            XCTAssertEqual(world.timesRead, 1, "the first was filed by what the store read on its queue")
+            // The second has arrived, was handed the meeting, and waits its turn behind it.
+            group.addTask { (1, await engine.respond(to: second, connection: connection).body) }
+            for _ in 0..<1000 where world.timesArrived < 2 || engine.media.uploadsInFlight < 2 {
+                try await Task.sleep(nanoseconds: 5_000_000)
+            }
+            XCTAssertEqual(world.timesArrived, 2)
+            XCTAssertEqual(engine.media.uploadsInFlight, 2)
+
+            // While they wait the meeting ends, Ambient picks up, and the vault is locked.
+            world.set(ambientLocked)
+            gate.open()
+            var bodies: [Int: Data] = [:]
+            for try await (index, data) in group { bodies[index] = data }
+            return try [0, 1].map { try JSONDecoder().decode(PhoneSyncMediaResponse.self, from: try XCTUnwrap(bodies[$0])) }
+        }
+        // Neither is kept with the meeting that was. Each belongs to the Ambient episode now,
+        // and the vault that locked meanwhile keeps both out: the one that was waiting, and the
+        // one whose photo was already staged for the meeting.
+        for (reply, name) in zip(replies, ["staged", "waiting"]) {
+            XCTAssertFalse(reply.saved, name)
+            XCTAssertEqual(reply.reason, "vaultLocked", name)
+            XCTAssertNil(reply.attachedTo, name)
+            XCTAssertNil(reply.sessionId, name)
+        }
+        XCTAssertEqual(files(under: rig.root), [], "no photo, no sidecar, and so nothing filed under the meeting")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: rig.root.appendingPathComponent(today).path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: rig.covers.path))
+        XCTAssertEqual(rig.box.coverChanges, [])
+        XCTAssertEqual(rig.engine.media.uploadsInFlight, 0)
+        XCTAssertEqual(
+            QuickRecapCollector.collect(
+                window: .fifteen, now: t0, meetingsRoot: rig.meetings, ambientVaultEnabled: false, syncedMediaRoot: rig.root
+            ).turns, [], "and nothing of either board reaches a catch-up")
+
+        // The vault opens. The same kind of photo is kept, and with the episode, not the meeting
+        // its request was handed on arrival.
+        rig.box.media.write = { PhoneSyncMediaFiles.write($0, to: $1) }
+        rig.engine.media.environment = {
+            var environment = box.media
+            _ = world.arrive()
+            // Handed the meeting of earlier, as a copy taken on arrival would be.
+            environment.ambientVaultLocked = false
+            environment.activeMeeting = meeting
+            return environment
+        }
+        world.set(ambientOpen)
+        let kept = try await upload(rig, token: token, try body(["caption": "Board three"]))
+        XCTAssertTrue(kept.saved)
+        XCTAssertEqual(kept.attachedTo, "ambient")
+        XCTAssertEqual(kept.sessionId, "ambient-live")
+        let saved = try record(rig, day: today, id: kept.id)
+        XCTAssertEqual(saved.attachedTo, "ambient")
+        XCTAssertEqual(saved.sessionId, "ambient-live")
+        XCTAssertEqual(world.timesRead, 2, "read before the copy was looked for, and again before the sidecar")
+
+        // A photo that is to be the day's cover is staged for the meeting, and the meeting ends
+        // for Ambient while it is staged. Its cover is staged again for where it belongs now, so
+        // the cover says it came from an Ambient moment.
+        world.set(recording, ambientOpen)
+        let cover = try await upload(rig, token: token, try body(["caption": "Board four", "useAsDayCover": true]))
+        XCTAssertTrue(cover.saved)
+        XCTAssertTrue(cover.dayCoverUpdated)
+        XCTAssertEqual(cover.attachedTo, "ambient")
+        XCTAssertEqual(cover.sessionId, "ambient-live")
+        XCTAssertEqual(world.timesRead, 3, "read, read again when staged, and once more after staging it again")
+        let manifest = try XCTUnwrap(PhoneSyncMediaDayCover.manifest(dayKey: today, directory: rig.covers))
+        XCTAssertEqual(manifest.versions.count, 1, "staged twice, listed once")
+        XCTAssertEqual(manifest.currentEntry?.fromAmbient, true)
+        XCTAssertEqual(manifest.currentEntry?.ambientSessionId, "ambient-live")
+        XCTAssertEqual(try record(rig, day: today, id: cover.id).attachedTo, "ambient")
+        XCTAssertEqual(rig.box.coverChanges, [today])
+        // So when the vault is locked the cover is withheld, as a meeting's would not have been.
+        var day = try await vibes(rig, token: token).days.first { $0.date == today }
+        XCTAssertEqual(day?.artworkId, cover.artworkId)
+        rig.box.vibes.ambientVaultLocked = true
+        day = try await vibes(rig, token: token).days.first { $0.date == today }
+        XCTAssertNil(day?.artworkId)
+        let hidden = try await get(rig, "/v1/artwork/\(try XCTUnwrap(cover.artworkId))", token: token)
+        XCTAssertEqual(hidden.status, 404)
+        rig.box.vibes.ambientVaultLocked = false
+
+        // The vault locks while a cover is staged for a meeting that has just ended: the photo
+        // is Ambient's now, and nothing staged for it is left.
+        let coversBefore = files(under: rig.covers)
+        let mediaBefore = files(under: rig.root)
+        world.set(recording, ambientLocked)
+        let late = try await upload(rig, token: token, try body(["caption": "Board five", "useAsDayCover": true]))
+        XCTAssertFalse(late.saved)
+        XCTAssertEqual(late.reason, "vaultLocked")
+        XCTAssertEqual(files(under: rig.covers), coversBefore)
+        XCTAssertEqual(files(under: rig.root), mediaBefore)
+        XCTAssertEqual(PhoneSyncMediaDayCover.manifest(dayKey: today, directory: rig.covers), manifest)
+
+        // Sessions that never hold still: nothing is kept on a guess, and the iPhone is asked
+        // to send the photo again.
+        world.alternate(recording, ambientOpen)
+        let restless = try await post(rig, token: token, try body(["caption": "Board six", "useAsDayCover": true]))
+        XCTAssertEqual(restless.status, 503)
+        XCTAssertEqual(restless.headers["Retry-After"], "2")
+        XCTAssertEqual(world.timesRead, 1 + PhoneSyncMedia.maxTargetAttempts)
+        XCTAssertEqual(files(under: rig.covers), coversBefore)
+        XCTAssertEqual(files(under: rig.root), mediaBefore)
+        XCTAssertEqual(rig.box.coverChanges, [today])
+        // With no cover to stage, a photo simply goes where it belongs at the last look.
+        world.set(recording, ambientOpen)
+        let plain = try await upload(rig, token: token, try body(["caption": "Board seven"]))
+        XCTAssertEqual(plain.sessionId, "ambient-live")
+        world.set(ambientOpen, recording)
+        let back = try await upload(rig, token: token, try body(["caption": "Board eight"]))
+        XCTAssertEqual(back.attachedTo, "meeting")
+        XCTAssertEqual(back.sessionId, "live-meeting")
+    }
+
+    func testTheLiveMeetingIsReadTogetherWithTheAmbientEpisodeAndTheVault() {
+        let meeting = PhoneSyncLiveMeetingSnapshot()
+        let vault = PhoneSyncLiveFlag(false)
+        let started = t0.addingTimeInterval(-300)
+        let review = PhoneSyncMediaEnvironment.Session(id: "review-1", startedAt: started)
+        let episode = PhoneSyncMediaEnvironment.Session(id: "ambient-live", startedAt: t0)
+        XCTAssertNil(meeting.current)
+        XCTAssertTrue(PhoneSyncMediaEnvironment.Live().ambientVaultLocked, "locked until something says otherwise")
+
+        // What the meeting controller writes as a meeting starts: live only once it is being
+        // recorded, has its identifier and has its start.
+        meeting.update(isRecording: true, sessionID: nil, startedAt: nil)
+        XCTAssertNil(meeting.current)
+        meeting.update(isRecording: true, sessionID: nil, startedAt: started)
+        XCTAssertNil(meeting.current)
+        XCTAssertEqual(meeting.read().generation, 0, "nothing has changed yet")
+        meeting.update(isRecording: true, sessionID: "review-1", startedAt: started)
+        XCTAssertEqual(meeting.current, review)
+        XCTAssertEqual(meeting.read().generation, 1)
+        meeting.update(isRecording: true, sessionID: "review-1", startedAt: started)
+        XCTAssertEqual(meeting.read().generation, 1, "saying the same again is no change")
+        // And as it stops, whichever of the three goes first.
+        meeting.update(isRecording: false, sessionID: "review-1", startedAt: started)
+        XCTAssertNil(meeting.current)
+        XCTAssertEqual(meeting.read().generation, 2)
+        meeting.update(isRecording: false, sessionID: nil, startedAt: nil)
+        XCTAssertEqual(meeting.read().generation, 2)
+
+        // Readable from any thread while the main one writes.
+        meeting.set(review)
+        let seen = DispatchQueue(label: "yap.test.media-reader").sync { meeting.current }
+        XCTAssertEqual(seen, review)
+
+        // All three, as one moment.
+        var live = PhoneSyncMediaEnvironment.Live.read(meeting: meeting, vaultSwitch: vault) { (false, nil) }
+        XCTAssertEqual(live, .init(ambientVaultLocked: false, activeMeeting: review))
+        // The vault is locked when either its switch or the Ambient controller says so.
+        live = PhoneSyncMediaEnvironment.Live.read(meeting: meeting, vaultSwitch: vault) { (true, episode) }
+        XCTAssertEqual(live, .init(ambientVaultLocked: true, activeMeeting: review, liveAmbient: episode))
+        vault.set(true)
+        live = PhoneSyncMediaEnvironment.Live.read(meeting: meeting, vaultSwitch: vault) { (false, nil) }
+        XCTAssertTrue(live.ambientVaultLocked)
+        vault.set(false)
+
+        // The meeting stops while the Ambient controller is being asked, and Ambient has not
+        // picked up yet. That answer is not put beside a meeting that is gone, nor the meeting
+        // beside the episode that follows: everything is read again.
+        var asked = 0
+        live = PhoneSyncMediaEnvironment.Live.read(meeting: meeting, vaultSwitch: vault) {
+            asked += 1
+            guard asked == 1 else { return (true, episode) }
+            meeting.set(nil)
+            return (false, nil)
+        }
+        XCTAssertEqual(asked, 2)
+        XCTAssertEqual(live, .init(ambientVaultLocked: true, activeMeeting: nil, liveAmbient: episode))
+        XCTAssertNotEqual(live.activeMeeting, review, "never the meeting of a moment ago")
+
+        // A meeting that will not hold still is not waited on for ever, and what comes back is
+        // still what was read last, never an earlier answer.
+        asked = 0
+        live = PhoneSyncMediaEnvironment.Live.read(meeting: meeting, vaultSwitch: vault) {
+            asked += 1
+            meeting.set(.init(id: "meeting-\(asked)", startedAt: started))
+            return (false, nil)
+        }
+        XCTAssertEqual(asked, PhoneSyncMediaEnvironment.Live.readAttempts)
+        XCTAssertEqual(live.activeMeeting?.id, "meeting-\(asked)")
+    }
+
+    // MARK: - 19. Folders that are the user's alone (review R2: MINOR 1)
+
+    func testAFolderThatWasAlreadyThereIsMadeTheUsersAlone() async throws {
+        let rig = makeRig()
+        let token = try await pair(rig)
+        let day = rig.root.appendingPathComponent(today, isDirectory: true)
+        // Folders an older build, or Home's own cover painting, made readable by everyone.
+        for folder in [rig.root, day, rig.covers] {
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: folder.path)
+            XCTAssertEqual(try permissions(folder), 0o755)
+        }
+        let reply = try await upload(rig, token: token, try body(["kind": "dayCover"]))
+        XCTAssertTrue(reply.saved)
+        XCTAssertTrue(reply.dayCoverUpdated)
+        XCTAssertEqual(try permissions(rig.root), 0o700)
+        XCTAssertEqual(try permissions(day), 0o700)
+        XCTAssertEqual(try permissions(rig.covers), 0o700)
+
+        // By itself: made 0700 when it is missing, tightened to it when it is not, whatever it was.
+        let made = tmp.appendingPathComponent("made/deeper", isDirectory: true)
+        XCTAssertTrue(PhoneSyncMediaFiles.ensureDirectory(made))
+        XCTAssertEqual(try permissions(made), 0o700)
+        for mode in [0o755, 0o777, 0o750, 0o711, 0o1777] {
+            try FileManager.default.setAttributes([.posixPermissions: mode], ofItemAtPath: made.path)
+            XCTAssertTrue(PhoneSyncMediaFiles.ensureDirectory(made), String(mode, radix: 8))
+            XCTAssertEqual(try permissions(made), 0o700, String(mode, radix: 8))
+        }
+        // A folder that is not asked to be private is left as it is.
+        let shared = tmp.appendingPathComponent("shared", isDirectory: true)
+        try FileManager.default.createDirectory(at: shared, withIntermediateDirectories: true)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: shared.path)
+        XCTAssertTrue(PhoneSyncMediaFiles.ensureDirectory(shared, isPrivate: false))
+        XCTAssertEqual(try permissions(shared), 0o755)
+
+        // A link is refused, and what it points at is not touched: not tightened, not written in.
+        let elsewhere = tmp.appendingPathComponent("elsewhere", isDirectory: true)
+        try FileManager.default.createDirectory(at: elsewhere, withIntermediateDirectories: true)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: elsewhere.path)
+        let link = tmp.appendingPathComponent("link", isDirectory: true)
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: elsewhere)
+        XCTAssertFalse(PhoneSyncMediaFiles.ensureDirectory(link))
+        XCTAssertFalse(PhoneSyncMediaFiles.ensureDirectory(link, isPrivate: false))
+        XCTAssertEqual(try permissions(elsewhere), 0o755)
+        XCTAssertEqual(files(under: elsewhere), [])
+        // So is a file where the folder should be.
+        let file = tmp.appendingPathComponent("a-file")
+        try Data("x".utf8).write(to: file)
+        try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: file.path)
+        XCTAssertFalse(PhoneSyncMediaFiles.ensureDirectory(file))
+        XCTAssertEqual(try permissions(file), 0o644)
+
+        // The covers folder linked elsewhere takes no photo's cover, and is not tightened either.
+        let other = makeRig("linked")
+        let otherToken = try await pair(other)
+        try FileManager.default.createDirectory(at: other.covers.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(at: other.covers, withDestinationURL: elsewhere)
+        let uncovered = try await upload(other, token: otherToken, try body(["kind": "dayCover"]))
+        XCTAssertTrue(uncovered.saved)
+        XCTAssertFalse(uncovered.dayCoverUpdated)
+        XCTAssertEqual(try permissions(elsewhere), 0o755)
+        XCTAssertEqual(files(under: elsewhere), [])
+
+        // Home's own manifest, written first on a Mac that has never painted a cover, makes
+        // the covers folder private too.
+        let painted = tmp.appendingPathComponent("painted/home/covers", isDirectory: true)
+        HomeDayCoverEvolution.saveManifest(HomeDayCoverManifest(dayKey: today), directory: painted)
+        XCTAssertEqual(try permissions(painted), 0o700)
+        XCTAssertTrue(FileManager.default.fileExists(
+            atPath: HomeDayCoverEvolution.manifestURL(dayKey: today, directory: painted).path))
+    }
+
+    // MARK: - 20. Taking a cover back, manifest first (review R2: MINOR 2)
+
+    func testACoverWhoseManifestCannotBePutBackKeepsItsFiles() async throws {
+        let rig = makeRig()
+        let token = try await pair(rig)
+        XCTAssertEqual(try paint(rig, version: 1), .committed(version: 1))
+        let paintedFiles = files(under: rig.covers)
+
+        /// The photo's sidecar cannot be written, so its cover has to be taken back. The
+        /// manifest can be written `manifestWrites` times and then no more.
+        final class Disk: @unchecked Sendable {
+            private let lock = NSLock()
+            private var left: Int
+            init(manifestWrites: Int) { left = manifestWrites }
+            func takeManifestWrite() -> Bool {
+                lock.withLock {
+                    guard left > 0 else { return false }
+                    left -= 1
+                    return true
+                }
+            }
+        }
+        let root = rig.root.path
+        let coversPath = rig.covers.path
+        func failing(_ disk: Disk) -> @Sendable (Data, URL) -> Bool {
+            { data, url in
+                if url.path.hasPrefix(root), url.pathExtension == "json" { return false }
+                if url.path.hasPrefix(coversPath), url.lastPathComponent.hasSuffix("-manifest.json"),
+                   !disk.takeManifestWrite()
+                {
+                    return false
+                }
+                return PhoneSyncMediaFiles.write(data, to: url)
+            }
+        }
+
+        // The manifest is written once, naming the photo as the cover, and cannot be written
+        // back. It still names the cover, so the cover is still there to be shown.
+        rig.box.media.write = failing(Disk(manifestWrites: 1))
+        let id = UUID().uuidString
+        let lost = try await post(rig, token: token, try body(id: id, ["kind": "dayCover", "caption": "Stuck"]))
+        XCTAssertEqual(lost.status, 500)
+        XCTAssertEqual(files(under: rig.root), [], "the photo itself was not kept")
+        let stuck = try XCTUnwrap(PhoneSyncMediaDayCover.manifest(dayKey: today, directory: rig.covers))
+        XCTAssertEqual(stuck.versions.map(\.version), [1, 2])
+        let named = try XCTUnwrap(stuck.currentEntry)
+        XCTAssertTrue(PhoneSyncMediaDayCover.isPhoto(named))
+        let coverURL = rig.covers.appendingPathComponent(named.fileName)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: coverURL.path), "the manifest names it, so it was not deleted")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: CoverColorPalette.sidecarURL(for: coverURL).path))
+        XCTAssertTrue(PhoneSyncMediaDayCover.isNamed(named.fileName, dayKey: today, directory: rig.covers))
+        // Every version the manifest lists has its file: Home is never pointed at nothing.
+        for version in stuck.versions {
+            XCTAssertTrue(FileManager.default.fileExists(atPath: rig.covers.appendingPathComponent(version.fileName).path))
+        }
+        XCTAssertEqual(
+            HomeDayCoverEvolution.cachedCover(forDayKey: today, directory: rig.covers)?.url.lastPathComponent, named.fileName)
+        XCTAssertEqual(rig.box.coverChanges, [today], "Home is told what the day shows after all")
+
+        // The disk recovers and the same photo is sent again: kept whole, and listed once.
+        rig.box.media.write = { PhoneSyncMediaFiles.write($0, to: $1) }
+        let retried = try await upload(rig, token: token, try body(id: id, ["kind": "dayCover", "caption": "Stuck"]))
+        XCTAssertTrue(retried.saved)
+        XCTAssertTrue(retried.dayCoverUpdated)
+        XCTAssertEqual(try record(rig, day: today, id: id).dayCoverFileName, named.fileName)
+        XCTAssertEqual(
+            PhoneSyncMediaDayCover.manifest(dayKey: today, directory: rig.covers)?.versions.map(\.fileName),
+            stuck.versions.map(\.fileName))
+
+        // With a manifest that can be put back, it is, and only then do the files go.
+        let again = makeRig("restored")
+        let againToken = try await pair(again)
+        XCTAssertEqual(try paint(again, version: 1), .committed(version: 1))
+        let againManifest = HomeDayCoverEvolution.manifestURL(dayKey: today, directory: again.covers)
+        let painted = try Data(contentsOf: againManifest)
+        let againRoot = again.root.path
+        again.box.media.write = { data, url in
+            if url.path.hasPrefix(againRoot), url.pathExtension == "json" { return false }
+            return PhoneSyncMediaFiles.write(data, to: url)
+        }
+        let undone = try await post(again, token: againToken, try body(["kind": "dayCover"]))
+        XCTAssertEqual(undone.status, 500)
+        XCTAssertEqual(try Data(contentsOf: againManifest), painted, "byte for byte what Yap had painted")
+        XCTAssertEqual(files(under: again.covers), paintedFiles)
+        XCTAssertEqual(again.box.coverChanges, [])
+
+        // A manifest that is there and cannot be read cannot be shown not to name the cover.
+        let garbled = makeRig("garbled")
+        try FileManager.default.createDirectory(at: garbled.covers, withIntermediateDirectories: true)
+        let name = PhoneSyncMediaDayCover.fileName(dayKey: today, id: id)
+        XCTAssertFalse(PhoneSyncMediaDayCover.isNamed(name, dayKey: today, directory: garbled.covers), "no manifest at all")
+        try Data("not a manifest".utf8).write(
+            to: HomeDayCoverEvolution.manifestURL(dayKey: today, directory: garbled.covers))
+        XCTAssertTrue(PhoneSyncMediaDayCover.isNamed(name, dayKey: today, directory: garbled.covers))
+    }
+
+    // MARK: - 21. An edited photo replaces its earlier version (`momentId`)
+
+    func testAnEditedPhotoReplacesItsEarlierVersionAndACatchUpTellsOfItOnce() async throws {
+        let rig = makeRig()
+        let token = try await pair(rig)
+        try writeSession(id: "review-1", startedSecondsAgo: 600, isAmbient: false, in: rig.meetings)
+        func catchUp() -> [QuickRecapTurn] {
+            QuickRecapCollector.collect(
+                window: .fifteen, now: rig.clock.now, meetingsRoot: rig.meetings, ambientVaultEnabled: false,
+                syncedMediaRoot: rig.root
+            ).turns.filter(\.isSyncedMedia)
+        }
+
+        // The first version of a photo goes under the photo's own identifier, as Yap on iPhone
+        // sends it. Then its caption and its text are corrected, and it goes again under a new one.
+        let moment = UUID().uuidString
+        let first = try await upload(rig, token: token, try body(id: moment, [
+            "momentId": moment, "caption": "Roadmap", "ocrText": "Q3 launch in Septembr",
+        ]))
+        XCTAssertTrue(first.saved)
+        XCTAssertEqual(try record(rig, day: today, id: moment).momentId, moment)
+        XCTAssertEqual(catchUp().map(\.text), ["Roadmap — Q3 launch in Septembr"])
+
+        rig.clock.now = t0.addingTimeInterval(30)
+        let editedID = UUID().uuidString
+        let edited = try await upload(rig, token: token, try body(id: editedID, [
+            "momentId": moment, "caption": "Roadmap, corrected", "ocrText": "Q3 launch in September",
+        ]))
+        XCTAssertTrue(edited.saved)
+        XCTAssertEqual(edited.id, editedID)
+        XCTAssertEqual(edited.attachedTo, "meeting")
+        XCTAssertEqual(
+            files(under: rig.root), ["\(today)/\(editedID).jpg", "\(today)/\(editedID).json"],
+            "the earlier version's photo and sidecar are gone")
+        let kept = try record(rig, day: today, id: editedID)
+        XCTAssertEqual(kept.momentId, moment)
+        XCTAssertEqual(kept.caption, "Roadmap, corrected")
+        let sidecar = try XCTUnwrap(try JSONSerialization.jsonObject(with: try Data(contentsOf:
+            rig.root.appendingPathComponent(today).appendingPathComponent("\(editedID).json"))) as? [String: Any])
+        XCTAssertEqual(sidecar["momentId"] as? String, moment, "written in the sidecar")
+
+        // One bullet, and it is the corrected one.
+        var turns = catchUp()
+        XCTAssertEqual(turns.map(\.id), ["media-\(editedID)"])
+        XCTAssertEqual(turns.map(\.text), ["Roadmap, corrected — Q3 launch in September"])
+        XCTAssertFalse(turns.contains { $0.text.contains("Septembr") })
+        let summarizer = QuickRecapSummarizer(llmComplete: { _, _, _ in nil })
+        let snapshot = QuickRecapCollector.collect(
+            window: .fifteen, now: rig.clock.now, meetingsRoot: rig.meetings, ambientVaultEnabled: false,
+            syncedMediaRoot: rig.root)
+        guard case .ready(let summary) = await summarizer.summarize(snapshot, now: rig.clock.now).state else {
+            return XCTFail("the corrected whiteboard is something to catch up on")
+        }
+        XCTAssertEqual(summary.bullets.filter { $0.contains("Roadmap") }.count, 1, "\(summary.bullets)")
+        XCTAssertFalse(summary.bullets.contains { $0.contains("Septembr") })
+
+        // Sending the corrected version again changes nothing.
+        let resent = try await upload(rig, token: token, try body(id: editedID, ["momentId": moment, "caption": "ignored"]))
+        XCTAssertTrue(resent.saved)
+        XCTAssertEqual(try record(rig, day: today, id: editedID).caption, "Roadmap, corrected")
+        XCTAssertEqual(files(under: rig.root).count, 2)
+
+        // A third version, naming the photo in lowercase, replaces the second.
+        rig.clock.now = t0.addingTimeInterval(60)
+        let third = try await upload(rig, token: token, try body([
+            "momentId": moment.lowercased(), "caption": "Roadmap, final", "ocrText": "Q3 launch on 14 September",
+        ]))
+        XCTAssertEqual(try record(rig, day: today, id: third.id).momentId, moment)
+        XCTAssertEqual(files(under: rig.root), ["\(today)/\(third.id).jpg", "\(today)/\(third.id).json"])
+        XCTAssertEqual(catchUp().map(\.text), ["Roadmap, final — Q3 launch on 14 September"])
+
+        // Other photos are other photos: one with a moment of its own, one that names none, and
+        // one that names none sent twice under different identifiers.
+        let other = try await upload(rig, token: token, try body(["momentId": UUID().uuidString, "caption": "Another board"]))
+        let plain = try await upload(rig, token: token, try body(["caption": "An older build's photo"]))
+        let plainAgain = try await upload(rig, token: token, try body(["caption": "An older build's photo"]))
+        XCTAssertNil(try record(rig, day: today, id: plain.id).momentId)
+        XCTAssertEqual(files(under: rig.root).count, 8)
+        XCTAssertEqual(Set(catchUp().map(\.id)), Set([third.id, other.id, plain.id, plainAgain.id].map { "media-\($0)" }))
+
+        // A photo first sent by a build that named no moment went under the photo's own
+        // identifier. Its edit names that identifier as its moment, and replaces it.
+        let edit = try await upload(rig, token: token, try body(["momentId": plain.id, "caption": "Now with a moment"]))
+        XCTAssertFalse(FileManager.default.fileExists(
+            atPath: rig.root.appendingPathComponent(today).appendingPathComponent("\(plain.id).json").path))
+        XCTAssertEqual(
+            Set(catchUp().map(\.id)), Set([third.id, other.id, plainAgain.id, edit.id].map { "media-\($0)" }))
+
+        // One iPhone cannot name another's photo away.
+        let code = rig.engine.pairing.begin()
+        let paired = await rig.engine.respond(
+            to: try request(
+                "POST", "/v1/pair", json: ["pin": code.pin, "deviceName": "Pooja’s iPhone", "deviceId": "IPHONE-2"]),
+            connection: connection)
+        let stranger = try XCTUnwrap(try object(paired)["token"] as? String)
+        let theirs = try await upload(rig, token: stranger, try body(["momentId": moment, "caption": "Not that photo"]))
+        XCTAssertTrue(theirs.saved)
+        XCTAssertTrue(FileManager.default.fileExists(
+            atPath: rig.root.appendingPathComponent(today).appendingPathComponent("\(third.id).json").path))
+        XCTAssertEqual(catchUp().filter { $0.text.contains("Roadmap") }.count, 1)
+        XCTAssertEqual(catchUp().filter { $0.text == "Not that photo" }.count, 1)
+
+        // A version that is refused replaces nothing.
+        let before = files(under: rig.root)
+        let refused = try await post(rig, token: token, try body(["momentId": moment, "mimeType": "image/png"]))
+        XCTAssertEqual(refused.status, 400)
+        let unwritable = rig.root.path
+        rig.box.media.write = { data, url in
+            if url.path.hasPrefix(unwritable), url.pathExtension == "json" { return false }
+            return PhoneSyncMediaFiles.write(data, to: url)
+        }
+        let failed = try await post(rig, token: token, try body(["momentId": moment, "caption": "Never kept"]))
+        XCTAssertEqual(failed.status, 500)
+        rig.box.media.write = { PhoneSyncMediaFiles.write($0, to: $1) }
+        XCTAssertEqual(files(under: rig.root), before)
+        XCTAssertEqual(catchUp().filter { $0.text.contains("Roadmap") }.map(\.text), ["Roadmap, final — Q3 launch on 14 September"])
+    }
+
+    func testACatchUpTellsOfOneVersionEvenWhileTwoAreOnDisk() async throws {
+        let rig = makeRig()
+        let token = try await pair(rig)
+        try writeSession(id: "review-1", startedSecondsAgo: 600, isAmbient: false, in: rig.meetings)
+        let folder = rig.root.appendingPathComponent(today, isDirectory: true)
+        func catchUp(vault: Bool = false) -> [String] {
+            QuickRecapCollector.collect(
+                window: .fifteen, now: rig.clock.now, meetingsRoot: rig.meetings, ambientVaultEnabled: vault,
+                syncedMediaRoot: rig.root
+            ).turns.filter(\.isSyncedMedia).map(\.text)
+        }
+
+        let moment = UUID().uuidString
+        _ = try await upload(rig, token: token, try body(id: moment, ["momentId": moment, "caption": "Draft"]))
+        let earlier = try (["jpg", "json"]).map { try Data(contentsOf: folder.appendingPathComponent("\(moment).\($0)")) }
+        rig.clock.now = t0.addingTimeInterval(45)
+        let edited = try await upload(rig, token: token, try body(["momentId": moment, "caption": "Final"]))
+        XCTAssertEqual(catchUp(), ["Final"])
+
+        // A save cut short after the new sidecar and before the old version was removed leaves
+        // both. A catch-up read then still tells of the photo once, and of the later version.
+        try earlier[0].write(to: folder.appendingPathComponent("\(moment).jpg"))
+        try earlier[1].write(to: folder.appendingPathComponent("\(moment).json"))
+        XCTAssertEqual(files(under: rig.root).count, 4)
+        XCTAssertEqual(catchUp(), ["Final"], "the earlier version was written back last, and is still the earlier one")
+
+        // The next version clears away everything before it.
+        rig.clock.now = t0.addingTimeInterval(90)
+        let last = try await upload(rig, token: token, try body(["momentId": moment, "caption": "Final, really"]))
+        XCTAssertEqual(files(under: rig.root), ["\(today)/\(last.id).jpg", "\(today)/\(last.id).json"])
+        XCTAssertEqual(catchUp(), ["Final, really"])
+        XCTAssertNotEqual(last.id, edited.id)
+
+        // An edit within the same second as the photo: `receivedAt` cannot tell them apart, so
+        // the sidecar written later is the later version.
+        func version(_ id: String, receivedAt: String, moment: String?, device: String? = "IPHONE-1") -> PhoneSyncMediaRecord {
+            PhoneSyncMediaRecord(
+                id: id, momentId: moment, capturedAt: receivedAt, receivedAt: receivedAt, kind: "whiteboard", dateKey: today,
+                attachedTo: "meeting", useAsDayCover: false, mimeType: "image/jpeg", fileName: "\(id).jpg", bytes: 1,
+                deviceId: device)
+        }
+        let a = version("A", receivedAt: "2027-01-15T08:00:00Z", moment: "M")
+        let b = version("B", receivedAt: "2027-01-15T08:00:00Z", moment: "M")
+        let c = version("C", receivedAt: "2027-01-15T08:00:01Z", moment: "M")
+        func newest(_ found: [(PhoneSyncMediaRecord, Double)]) -> [String] {
+            PhoneSyncMediaRevisions.newest(found.map { .init(record: $0.0, written: $0.1) }).map(\.id)
+        }
+        XCTAssertEqual(newest([(a, 10), (b, 11)]), ["B"])
+        XCTAssertEqual(newest([(b, 11), (a, 10)]), ["B"], "whichever order they are read in")
+        XCTAssertEqual(newest([(a, 12), (b, 11)]), ["A"])
+        XCTAssertEqual(newest([(a, 99), (b, 98), (c, 1)]), ["C"], "when it arrived comes first")
+        // Not versions of one photo: no moment, another moment, another iPhone.
+        let lone = version("M", receivedAt: "2027-01-15T07:00:00Z", moment: nil)
+        XCTAssertEqual(newest([(lone, 1), (c, 2)]), ["C"], "a photo sent under its own identifier is that moment")
+        let unrelated = version("D", receivedAt: "2027-01-15T08:00:00Z", moment: "N")
+        let theirs = version("E", receivedAt: "2027-01-15T08:00:00Z", moment: "M", device: "IPHONE-2")
+        let nameless = version("F", receivedAt: "2027-01-15T08:00:00Z", moment: nil)
+        XCTAssertEqual(newest([(c, 1), (unrelated, 1), (theirs, 1), (nameless, 1)]), ["C", "D", "E", "F"])
+        XCTAssertTrue(PhoneSyncMediaRevisions.isEarlierVersion(a, of: c))
+        XCTAssertTrue(PhoneSyncMediaRevisions.isEarlierVersion(lone, of: c))
+        XCTAssertFalse(PhoneSyncMediaRevisions.isEarlierVersion(c, of: c))
+        XCTAssertFalse(PhoneSyncMediaRevisions.isEarlierVersion(unrelated, of: c))
+        XCTAssertFalse(PhoneSyncMediaRevisions.isEarlierVersion(theirs, of: c))
+        XCTAssertFalse(PhoneSyncMediaRevisions.isEarlierVersion(a, of: nameless), "a photo that names no moment replaces nothing")
+
+        // An edit the vault withholds does not bring the earlier caption back.
+        let ambient = makeRig("ambient")
+        let ambientToken = try await pair(ambient)
+        let photo = UUID().uuidString
+        _ = try await upload(ambient, token: ambientToken, try body(id: photo, [
+            "momentId": photo, "kind": "ambientPhoto", "caption": "Dinner",
+        ]))
+        ambient.box.media.ambientVaultLocked = true
+        ambient.clock.now = t0.addingTimeInterval(30)
+        let locked = try await upload(ambient, token: ambientToken, try body([
+            "momentId": photo, "kind": "ambientPhoto", "caption": "Dinner, with the offer on the table",
+        ]))
+        XCTAssertFalse(locked.saved)
+        XCTAssertEqual(locked.reason, "vaultLocked")
+        XCTAssertEqual(files(under: ambient.root).count, 2, "nothing of the edit was kept, and nothing was removed for it")
+        XCTAssertEqual(try record(ambient, day: today, id: photo).caption, "Dinner")
+    }
+
+    func testAnEditedDayCoverReplacesTheCoverMadeFromItsEarlierVersion() async throws {
+        let rig = makeRig()
+        let token = try await pair(rig)
+        let moment = UUID().uuidString
+        let first = try await upload(rig, token: token, try body(id: moment, image: try jpeg(rgb: (200, 40, 40)), [
+            "momentId": moment, "kind": "dayCover", "caption": "Sunrise",
+        ]))
+        XCTAssertTrue(first.dayCoverUpdated)
+        let firstCover = try XCTUnwrap(try record(rig, day: today, id: moment).dayCoverFileName)
+        XCTAssertEqual(rig.box.coverChanges, [today])
+
+        // Its caption is edited: the day keeps one cover of this photo, the new one.
+        rig.clock.now = t0.addingTimeInterval(30)
+        let edited = try await upload(rig, token: token, try body(image: try jpeg(rgb: (200, 40, 40)), [
+            "momentId": moment, "kind": "dayCover", "caption": "Sunrise over the bay",
+        ]))
+        XCTAssertTrue(edited.dayCoverUpdated)
+        let editedCover = try XCTUnwrap(try record(rig, day: today, id: edited.id).dayCoverFileName)
+        XCTAssertNotEqual(editedCover, firstCover)
+        var manifest = try XCTUnwrap(PhoneSyncMediaDayCover.manifest(dayKey: today, directory: rig.covers))
+        XCTAssertEqual(manifest.versions.map(\.fileName), [editedCover])
+        XCTAssertEqual(manifest.currentEntry?.fileName, editedCover)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: rig.covers.appendingPathComponent(firstCover).path))
+        XCTAssertFalse(FileManager.default.fileExists(
+            atPath: CoverColorPalette.sidecarURL(for: rig.covers.appendingPathComponent(firstCover)).path))
+        XCTAssertEqual(files(under: rig.root), ["\(today)/\(edited.id).jpg", "\(today)/\(edited.id).json"])
+        var day = try await vibes(rig, token: token).days.first { $0.date == today }
+        XCTAssertEqual(day?.artworkId, edited.artworkId)
+        XCTAssertEqual(day?.artworkEtag, edited.artworkEtag)
+        XCTAssertEqual(day?.caption, "Sunrise over the bay")
+        XCTAssertEqual(rig.box.coverChanges, [today, today], "told once for the edit, not twice")
+
+        // Edited again to be a whiteboard and no cover: the cover made from it goes with it.
+        rig.clock.now = t0.addingTimeInterval(60)
+        let demoted = try await upload(rig, token: token, try body([
+            "momentId": moment, "kind": "whiteboard", "caption": "Not a cover after all",
+        ]))
+        XCTAssertTrue(demoted.saved)
+        XCTAssertFalse(demoted.dayCoverUpdated)
+        manifest = try XCTUnwrap(PhoneSyncMediaDayCover.manifest(dayKey: today, directory: rig.covers))
+        XCTAssertEqual(manifest.versions, [])
+        XCTAssertFalse(PhoneSyncMediaDayCover.currentIsPhoto(dayKey: today, directory: rig.covers))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: rig.covers.appendingPathComponent(editedCover).path))
+        XCTAssertEqual(rig.box.coverChanges, [today, today, today], "Home is told the day lost its cover")
+        day = try await vibes(rig, token: token).days.first { $0.date == today }
+        XCTAssertNil(day?.artworkId)
+        XCTAssertEqual(files(under: rig.root), ["\(today)/\(demoted.id).jpg", "\(today)/\(demoted.id).json"])
+    }
+
+    // MARK: - 22. Audio and photos share one place for a large body
+
+    func testALargePhotoAndALargeRecordingAreNeverHeldTogether() async throws {
+        let rig = makeRig()
+        let token = try await pair(rig)
+        let (server, port) = try await startServer(rig)
+        defer { server.stop() }
+        XCTAssertEqual(PhoneSyncProtocol.maxLargeBodies, 1)
+        let fourMegabytes = 4 * 1024 * 1024
+        func head(_ path: String, length: Int, token: String? = token, origin: String? = nil) -> String {
+            let authorization = token.map { "Authorization: Bearer \($0)\r\n" } ?? ""
+            let from = origin.map { "Origin: \($0)\r\n" } ?? ""
+            return "POST \(path) HTTP/1.1\r\nHost: x\r\n\(authorization)\(from)Content-Length: \(length)\r\n\r\n"
+        }
+        func held(_ count: Int, _ what: String) async throws {
+            for _ in 0..<600 where server.heldLargeBodies != count { try await Task.sleep(nanoseconds: 5_000_000) }
+            XCTAssertEqual(server.heldLargeBodies, count, what)
+        }
+        /// Starts a large upload and leaves it part sent. The caller closes the socket.
+        func begin(_ path: String) -> Int32 {
+            let descriptor = connectedSocket(port: port)
+            let bytes = Array(head(path, length: fourMegabytes).utf8) + [UInt8](repeating: 0x41, count: 100_000)
+            XCTAssertEqual(write(descriptor, bytes, bytes.count), bytes.count)
+            return descriptor
+        }
+        let busy = #"{"code":"busy","error":"Server busy"}"#
+        let transcribe = PhoneSyncComputeRoute.transcribe
+
+        // Each route keeps its own limit, and only for a paired iPhone.
+        func limit(_ path: String, token: String? = token) -> Int {
+            var headers: [String: String] = [:]
+            if let token { headers["authorization"] = "Bearer \(token)" }
+            return rig.engine.bodyLimit(for: PhoneSyncHTTPRequest(method: "POST", path: path, headers: headers))
+        }
+        XCTAssertEqual(limit(PhoneSyncMedia.path), 10 * 1024 * 1024)
+        XCTAssertEqual(limit(transcribe), 16 * 1024 * 1024)
+        XCTAssertEqual(limit(PhoneSyncMedia.path, token: nil), 2 * 1024 * 1024)
+        XCTAssertEqual(limit(transcribe, token: nil), 2 * 1024 * 1024)
+        XCTAssertEqual(limit("/v1/sync"), 2 * 1024 * 1024)
+        XCTAssertTrue(PhoneSyncEngine.needsPairedDevice(PhoneSyncMedia.path))
+
+        // A photo is a megabyte tenth of the way in: it has the one place.
+        let photo = begin(PhoneSyncMedia.path)
+        try await held(1, "the photo's upload has the room")
+        // A recording that asks now is told `busy` from its headers, and none of it is read.
+        let recording = try rawExchange(port: port, head: head(transcribe, length: fourMegabytes), body: fourMegabytes)
+        XCTAssertTrue(recording.reply.hasPrefix("HTTP/1.1 503 Service Unavailable\r\n"), recording.reply)
+        XCTAssertTrue(recording.reply.hasSuffix(busy), recording.reply)
+        XCTAssertEqual(recording.sent, 0, "refused before any of its body was sent")
+        XCTAssertLessThan(recording.seconds, 5)
+        // So is a second photo.
+        let another = try rawExchange(port: port, head: head(PhoneSyncMedia.path, length: fourMegabytes), body: fourMegabytes)
+        XCTAssertTrue(another.reply.hasPrefix("HTTP/1.1 503 "), another.reply)
+        XCTAssertTrue(another.reply.hasSuffix(busy), another.reply)
+        XCTAssertEqual(another.sent, 0)
+        try await held(1, "the refusals took no room and gave none back")
+        // Who is asking still comes before how busy this Mac is, and before how much was sent.
+        for path in [PhoneSyncMedia.path, transcribe] {
+            let anonymous = try rawExchange(port: port, head: head(path, length: fourMegabytes, token: nil), body: fourMegabytes)
+            XCTAssertTrue(anonymous.reply.hasPrefix("HTTP/1.1 401 Unauthorized\r\n"), "\(path): \(anonymous.reply)")
+            XCTAssertTrue(anonymous.reply.contains("WWW-Authenticate: Bearer\r\n"), "\(path): \(anonymous.reply)")
+            XCTAssertEqual(anonymous.sent, 0, path)
+            let page = try rawExchange(
+                port: port, head: head(path, length: fourMegabytes, origin: "https://example.com"), body: fourMegabytes)
+            XCTAssertTrue(page.reply.hasPrefix("HTTP/1.1 403 Forbidden\r\n"), "\(path): \(page.reply)")
+            XCTAssertEqual(page.sent, 0, path)
+            // And before 413: a stranger is never told how much either route takes.
+            let oversized = try rawExchange(port: port, head: head(path, length: 999_999_999, token: nil), body: 0)
+            XCTAssertTrue(oversized.reply.hasPrefix("HTTP/1.1 401 "), "\(path): \(oversized.reply)")
+            XCTAssertFalse(oversized.reply.contains("larger than"), "\(path): \(oversized.reply)")
+            let oversizedPage = try rawExchange(
+                port: port, head: head(path, length: 999_999_999, origin: "https://example.com"), body: 0)
+            XCTAssertTrue(oversizedPage.reply.hasPrefix("HTTP/1.1 403 "), "\(path): \(oversizedPage.reply)")
+            XCTAssertFalse(oversizedPage.reply.contains("larger than"), "\(path): \(oversizedPage.reply)")
+        }
+        // The paired iPhone is the only one told about the size, each route its own.
+        let tooMuchPhoto = try rawExchange(
+            port: port, head: head(PhoneSyncMedia.path, length: PhoneSyncMedia.maxBodyBytes + 1), body: 0)
+        XCTAssertTrue(tooMuchPhoto.reply.hasPrefix("HTTP/1.1 413 "), tooMuchPhoto.reply)
+        XCTAssertTrue(tooMuchPhoto.reply.contains("larger than 10 MB"), tooMuchPhoto.reply)
+        let tooMuchAudio = try rawExchange(
+            port: port, head: head(transcribe, length: PhoneSyncProtocol.maxComputeBodyBytes + 1), body: 0)
+        XCTAssertTrue(tooMuchAudio.reply.contains("larger than 16 MB"), tooMuchAudio.reply)
+        let tooMuchSync = try rawExchange(port: port, head: head("/v1/sync", length: fourMegabytes), body: 0)
+        XCTAssertTrue(tooMuchSync.reply.contains("larger than 2 MB"), tooMuchSync.reply)
+        // A photo of more than 10 MB and less than 16 gets no more room for asking the other route's size.
+        let between = try rawExchange(port: port, head: head(PhoneSyncMedia.path, length: 12 * 1024 * 1024), body: 0)
+        XCTAssertTrue(between.reply.contains("larger than 10 MB"), between.reply)
+        try await held(1, "none of them was given room")
+        // Small requests are in nobody's way.
+        let small = try rawExchange(port: port, head: head(PhoneSyncMedia.path, length: 64), body: 64)
+        XCTAssertTrue(small.reply.hasPrefix("HTTP/1.1 400 "), small.reply)
+
+        // The photo's iPhone goes away: its place is free at once, and a recording takes it.
+        close(photo)
+        try await held(0, "hanging up gave the room back")
+        let audio = begin(transcribe)
+        try await held(1, "the recording's upload has the room")
+        // Now it is a photo that is told `busy`, from its headers alone.
+        let refused = try rawExchange(port: port, head: head(PhoneSyncMedia.path, length: fourMegabytes), body: fourMegabytes)
+        XCTAssertTrue(refused.reply.hasPrefix("HTTP/1.1 503 Service Unavailable\r\n"), refused.reply)
+        XCTAssertTrue(refused.reply.hasSuffix(busy), refused.reply)
+        XCTAssertEqual(refused.sent, 0)
+        close(audio)
+        try await held(0, "and gave it back")
+
+        // With the room free a large photo is taken whole, and gives the room back when answered.
+        let picture = try image(.png, width: 1200, height: 900, noisy: true)
+        let payload = try JSONSerialization.data(withJSONObject: try body(image: picture, ["mimeType": "image/png"]))
+        XCTAssertGreaterThan(payload.count, PhoneSyncProtocol.maxBodyBytes)
+        var request = URLRequest(url: URL(string: "http://127.0.0.1:\(port)/v1/media")!)
+        request.httpMethod = "POST"
+        request.timeoutInterval = 20
+        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        request.httpBody = payload
+        let session = URLSession(configuration: .ephemeral)
+        defer { session.finishTasksAndInvalidate() }
+        let (data, response) = try await session.data(for: request)
+        XCTAssertEqual((response as? HTTPURLResponse)?.statusCode, 200, String(decoding: data, as: UTF8.self))
+        XCTAssertTrue(try JSONDecoder().decode(PhoneSyncMediaResponse.self, from: data).saved)
+        try await held(0, "an answered upload gave the room back")
     }
 }

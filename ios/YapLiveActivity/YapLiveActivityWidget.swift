@@ -91,8 +91,10 @@ struct YapLiveActivityWidget: Widget {
                     // A dictation being transcribed, or a meeting being saved.
                     YapWorkingIndicator()
                         .font(.footnote.weight(.bold))
-                case _ where state.pausedByUser:
-                    // A clock that stands still reads as broken. The word does not.
+                case _ where state.pausedByUser || (state.isPaused && state.isPrivacyLocked):
+                    // A clock that stands still reads as broken. The word does not. With
+                    // Privacy Lock on it also stands in for the turn count below, which a
+                    // locked activity never shows.
                     YapLiveStandby(text: "Paused")
                         .font(.footnote.weight(.medium))
                 case _ where state.isPaused:
@@ -625,23 +627,27 @@ private struct YapLiveBody: View {
                     .foregroundStyle(.white.opacity(isQuietLine ? 0.7 : 1))
                     .lineLimit(1)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                counts
-                    .layoutPriority(1)
+                if let countText = state.countText {
+                    counts(countText)
+                        .layoutPriority(1)
+                }
             }
         }
     }
 
-    private var counts: some View {
+    /// "12 turns" and the marked moments. Not drawn at all with Privacy Lock on
+    /// (`countText` is `nil` then): how much was said is not for the Lock Screen either.
+    private func counts(_ countText: String) -> some View {
         HStack(spacing: 10) {
-            Text(YapLiveActivityFormat.countLabel(state.turnCount, mode: state.mode))
-            if state.bookmarkCount > 0 {
+            Text(countText)
+            if let marked = state.shownBookmarkCount {
                 HStack(spacing: 3) {
                     Image(systemName: "bookmark.fill")
                         .imageScale(.small)
-                    Text("\(state.bookmarkCount)")
+                    Text("\(marked)")
                 }
                 .accessibilityElement(children: .ignore)
-                .accessibilityLabel("\(state.bookmarkCount) marked")
+                .accessibilityLabel("\(marked) marked")
             }
         }
         .font(.caption)
@@ -664,7 +670,9 @@ private struct YapLiveBody: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
 
-            counts
+            if let countText = state.countText {
+                counts(countText)
+            }
         }
     }
 

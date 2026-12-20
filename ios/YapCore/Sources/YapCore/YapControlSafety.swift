@@ -149,6 +149,76 @@ public struct YapIslandStartGate: Equatable, Sendable {
     }
 }
 
+// MARK: - Finishing A Dictation In The Dynamic Island
+
+/// An Action Button dictation that shows only in the Dynamic Island and on the Lock Screen.
+public enum YapIslandDictation: Equatable, Sendable {
+    case listening(startedAt: Date)
+    /// Stopped: the words are being transcribed, cleaned up and sent to the Mac.
+    case finishing(startedAt: Date, text: String)
+    case completed(startedAt: Date, text: String, completion: YapDictationCompletion)
+
+    public var startedAt: Date {
+        switch self {
+        case .listening(let startedAt), .finishing(let startedAt, _), .completed(let startedAt, _, _):
+            return startedAt
+        }
+    }
+
+    public var isFinishing: Bool {
+        if case .finishing = self { return true }
+        return false
+    }
+
+    public var isCompleted: Bool {
+        if case .completed = self { return true }
+        return false
+    }
+
+    /// What a dictation that is still being finished turns into when the time there is
+    /// for it has run out: a result, so that the Live Activity never stays on
+    /// "Transcribing…". `nil` for one that is not being finished: there is nothing to
+    /// give up on while it is still recording, and a result stays the result it is.
+    ///
+    /// - Parameter savedText: the dictation's words, when they are already in history
+    ///   and on the clipboard and only the paste was still on its way. The result then
+    ///   says "Copied", which is true. `nil` when the words never came back: the result
+    ///   says that it did not work.
+    public func timedOut(savedText: String?) -> YapIslandDictation? {
+        guard case .finishing(let startedAt, _) = self else { return nil }
+        let text = savedText?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !text.isEmpty else {
+            return .completed(startedAt: startedAt, text: "", completion: .timedOut)
+        }
+        return .completed(
+            startedAt: startedAt,
+            text: text,
+            completion: YapDictationCompletion(outcome: nil, text: text)
+        )
+    }
+}
+
+/// The wait an App Intent does for a stopped dictation to be delivered.
+public enum YapIslandDeliveryWait {
+    /// Waits until `isPending` says no, or until `cap` seconds have passed. Returns
+    /// `true` when the time ran out with the delivery still pending: the caller then has
+    /// to give up on it (`YapIslandDictation.timedOut`), because iOS may suspend Yap the
+    /// moment the intent returns and nothing would ever finish it.
+    @MainActor
+    public static func run(
+        cap: TimeInterval = YapIslandDictationTiming.finishSafetyCap,
+        poll: TimeInterval = 0.05,
+        isPending: @MainActor () -> Bool
+    ) async -> Bool {
+        let deadline = Date().addingTimeInterval(max(0, cap))
+        while isPending() {
+            guard Date() < deadline else { return true }
+            try? await Task.sleep(nanoseconds: UInt64(max(0.001, poll) * 1_000_000_000))
+        }
+        return false
+    }
+}
+
 // MARK: - Telling The Controls
 
 /// Remembers what a control was last told, so that it is renewed while a recording lasts

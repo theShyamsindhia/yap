@@ -284,6 +284,10 @@ public struct YapDictationCompletion: Codable, Hashable, Sendable {
         )
     }
 
+    /// The dictation was stopped and its words did not come back in the time an App
+    /// Intent has. Fixed words, as for every failure: nothing here was said by anybody.
+    public static let timedOut = failed("Transcribing took too long. Try again.")
+
     /// Text reached the clipboard (and maybe the Mac, or the app on screen), or a
     /// meeting was saved.
     public var isSuccess: Bool {

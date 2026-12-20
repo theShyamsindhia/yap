@@ -71,13 +71,26 @@ public struct YapRemoteMacStatus: Codable, Equatable, Sendable {
     /// Moments marked in this session.
     public var markCount: Int
     /// The Mac's Ambient Vault is locked: it sends no words, and none are kept here.
-    public var vaultLocked: Bool
-    /// The latest line heard. Never present with `vaultLocked`.
-    public var recentLine: String?
+    public var vaultLocked: Bool {
+        didSet { dropWordsIfHidden() }
+    }
+    /// This iPhone's Privacy Lock took the words out of this status. It stays so: the mark
+    /// is written with the status and read back with it, and nothing puts the words back,
+    /// whoever keeps, copies or stores it afterwards. A status with its words comes only
+    /// from asking the Mac again once Privacy Lock is off.
+    public private(set) var isPrivacyRedacted: Bool
+    /// The latest line heard. Never present with `vaultLocked` or `isPrivacyRedacted`: one
+    /// written onto such a status is dropped.
+    public var recentLine: String? {
+        didSet { dropWordsIfHidden() }
+    }
     /// The window `catchUpBullets` covers, in minutes.
     public var catchUpWindowMinutes: Int?
-    /// Quick Catch-Up of that window. Empty unless it was asked for, and with `vaultLocked`.
-    public var catchUpBullets: [String]
+    /// Quick Catch-Up of that window. Empty unless it was asked for, and with `vaultLocked`
+    /// or `isPrivacyRedacted`.
+    public var catchUpBullets: [String] {
+        didSet { dropWordsIfHidden() }
+    }
     /// The Mac's clock when it answered, in seconds since 1970.
     public var updatedAt: Double
 
@@ -89,6 +102,7 @@ public struct YapRemoteMacStatus: Codable, Equatable, Sendable {
         startedAt: Double? = nil,
         markCount: Int = 0,
         vaultLocked: Bool = false,
+        isPrivacyRedacted: Bool = false,
         recentLine: String? = nil,
         catchUpWindowMinutes: Int? = nil,
         catchUpBullets: [String] = [],
@@ -101,16 +115,29 @@ public struct YapRemoteMacStatus: Codable, Equatable, Sendable {
         self.startedAt = startedAt
         self.markCount = max(0, markCount)
         self.vaultLocked = vaultLocked
-        // A locked vault's words are not kept, wherever they came from.
-        self.recentLine = vaultLocked ? nil : Self.clean(recentLine)
+        self.isPrivacyRedacted = isPrivacyRedacted
+        // A locked vault's words are not kept, wherever they came from, and neither are
+        // the words of a status Privacy Lock has been over.
+        let hidden = vaultLocked || isPrivacyRedacted
+        self.recentLine = hidden ? nil : Self.clean(recentLine)
         self.catchUpWindowMinutes = catchUpWindowMinutes
-        self.catchUpBullets = vaultLocked ? [] : Self.clean(catchUpBullets)
+        self.catchUpBullets = hidden ? [] : Self.clean(catchUpBullets)
         self.updatedAt = updatedAt
     }
 
     /// One missing or malformed field costs that field, never the answer.
+    ///
+    /// Under `privacyLockedUserInfoKey` the words are not read at all, and what comes out
+    /// is marked `isPrivacyRedacted`.
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
+        // A Mac that cannot say whether its vault is open is taken to have it locked only
+        // when it says so: older Macs have no vault to lock.
+        let vaultLocked = (try? c.decodeIfPresent(Bool.self, forKey: .vaultLocked)) ?? false
+        let isPrivacyRedacted = Self.isPrivacyLocked(decoder.userInfo)
+            || ((try? c.decodeIfPresent(Bool.self, forKey: .privacyRedacted)) ?? false)
+        // Words that are not to be kept are left where they are: not one is decoded.
+        let readsWords = !(vaultLocked || isPrivacyRedacted)
         self.init(
             macId: (try? c.decodeIfPresent(String.self, forKey: .macId)) ?? "",
             macName: (try? c.decodeIfPresent(String.self, forKey: .macName)) ?? "",
@@ -118,17 +145,20 @@ public struct YapRemoteMacStatus: Codable, Equatable, Sendable {
             isPaused: (try? c.decodeIfPresent(Bool.self, forKey: .isPaused)) ?? false,
             startedAt: try? c.decodeIfPresent(Double.self, forKey: .startedAt),
             markCount: (try? c.decodeIfPresent(Int.self, forKey: .markCount)) ?? 0,
-            // A Mac that cannot say whether its vault is open is taken to have it locked
-            // only when it says so: older Macs have no vault to lock.
-            vaultLocked: (try? c.decodeIfPresent(Bool.self, forKey: .vaultLocked)) ?? false,
-            recentLine: try? c.decodeIfPresent(String.self, forKey: .recentLine),
+            vaultLocked: vaultLocked,
+            isPrivacyRedacted: isPrivacyRedacted,
+            recentLine: readsWords ? (try? c.decodeIfPresent(String.self, forKey: .recentLine)) : nil,
             catchUpWindowMinutes: try? c.decodeIfPresent(Int.self, forKey: .catchUpWindowMinutes),
-            catchUpBullets: (try? c.decodeIfPresent([String].self, forKey: .catchUpBullets)) ?? [],
+            catchUpBullets: readsWords ? ((try? c.decodeIfPresent([String].self, forKey: .catchUpBullets)) ?? []) : [],
             updatedAt: (try? c.decodeIfPresent(Double.self, forKey: .updatedAt)) ?? 0
         )
     }
 
+    /// Under `privacyLockedUserInfoKey` the words are left out and the status is written
+    /// as `isPrivacyRedacted`, whatever it holds.
     public func encode(to encoder: Encoder) throws {
+        let redacted = isPrivacyRedacted || Self.isPrivacyLocked(encoder.userInfo)
+        let hidden = vaultLocked || redacted
         var c = encoder.container(keyedBy: CodingKeys.self)
         try c.encode(macId, forKey: .macId)
         try c.encode(macName, forKey: .macName)
@@ -137,15 +167,52 @@ public struct YapRemoteMacStatus: Codable, Equatable, Sendable {
         try c.encodeIfPresent(startedAt, forKey: .startedAt)
         try c.encode(markCount, forKey: .markCount)
         try c.encode(vaultLocked, forKey: .vaultLocked)
-        try c.encodeIfPresent(vaultLocked ? nil : recentLine, forKey: .recentLine)
+        // Written only when set: what a Mac sends and what is kept of it otherwise read alike.
+        if redacted {
+            try c.encode(true, forKey: .privacyRedacted)
+        }
+        try c.encodeIfPresent(hidden ? nil : recentLine, forKey: .recentLine)
         try c.encodeIfPresent(catchUpWindowMinutes, forKey: .catchUpWindowMinutes)
-        try c.encode(vaultLocked ? [] : catchUpBullets, forKey: .catchUpBullets)
+        try c.encode(hidden ? [] : catchUpBullets, forKey: .catchUpBullets)
         try c.encode(updatedAt, forKey: .updatedAt)
     }
 
     private enum CodingKeys: String, CodingKey {
-        case macId, macName, mode, isPaused, startedAt, markCount, vaultLocked, recentLine
+        case macId, macName, mode, isPaused, startedAt, markCount, vaultLocked, privacyRedacted, recentLine
         case catchUpWindowMinutes, catchUpBullets, updatedAt
+    }
+
+    // MARK: Privacy Lock
+
+    /// Set to `true` in a coder's `userInfo`, this has every status that coder reads or
+    /// writes, on its own or inside another answer, treated as under Privacy Lock.
+    public static let privacyLockedUserInfoKey = CodingUserInfoKey(rawValue: "yap.remoteMacStatus.privacyLocked")!
+
+    private static func isPrivacyLocked(_ userInfo: [CodingUserInfoKey: Any]) -> Bool {
+        userInfo[privacyLockedUserInfoKey] as? Bool ?? false
+    }
+
+    /// A decoder for what a Mac answered, or for a status that was kept. With
+    /// `privacyLocked` nothing that was said is read from the bytes.
+    public static func decoder(privacyLocked: Bool) -> JSONDecoder {
+        let decoder = JSONDecoder()
+        decoder.userInfo[privacyLockedUserInfoKey] = privacyLocked
+        return decoder
+    }
+
+    /// Reads a status with Privacy Lock as it is right now: pass what the store says at the
+    /// moment of reading. With it on, the words in `data` are never decoded.
+    public static func decode(from data: Data, privacyLocked: Bool) throws -> YapRemoteMacStatus {
+        try decoder(privacyLocked: privacyLocked).decode(YapRemoteMacStatus.self, from: data)
+    }
+
+    /// The status as JSON, to keep or to hand to a Live Activity. With `privacyLocked`
+    /// nothing that was said is in it, and reading it back gives a status that is
+    /// `isPrivacyRedacted`, with Privacy Lock on or off by then.
+    public func encode(privacyLocked: Bool) throws -> Data {
+        let encoder = JSONEncoder()
+        encoder.userInfo[Self.privacyLockedUserInfoKey] = privacyLocked
+        return try encoder.encode(self)
     }
 
     /// The Mac is listening or recording.
@@ -155,21 +222,30 @@ public struct YapRemoteMacStatus: Codable, Equatable, Sendable {
 
     /// This iPhone's Privacy Lock, or the Mac's vault, keeps what was said off the screen.
     public func hidesWords(privacyLocked: Bool) -> Bool {
-        vaultLocked || privacyLocked
+        vaultLocked || isPrivacyRedacted || privacyLocked
     }
 
-    /// The same status with nothing that was said in it: what a Live Activity may carry
-    /// while Privacy Lock is on. The mode, the clock and the count of marks stay.
+    /// The same status with nothing that was said in it, marked `isPrivacyRedacted`: what
+    /// a Live Activity may carry while Privacy Lock is on. The mode, the clock and the
+    /// count of marks stay.
     public func redacted() -> YapRemoteMacStatus {
         var copy = self
-        copy.recentLine = nil
-        copy.catchUpBullets = []
+        copy.isPrivacyRedacted = true
+        copy.dropWordsIfHidden()
         return copy
     }
 
-    /// What to show for this status with Privacy Lock as it is.
+    /// What to show for this status with Privacy Lock as it is. A status that hides its
+    /// words already has none.
     public func presented(privacyLocked: Bool) -> YapRemoteMacStatus {
-        hidesWords(privacyLocked: privacyLocked) ? redacted() : self
+        privacyLocked ? redacted() : self
+    }
+
+    /// Words do not stay on a status that hides them, however they got there.
+    private mutating func dropWordsIfHidden() {
+        guard vaultLocked || isPrivacyRedacted else { return }
+        if recentLine != nil { recentLine = nil }
+        if !catchUpBullets.isEmpty { catchUpBullets = [] }
     }
 
     /// "Meeting", "Meeting · Paused", "Ambient".
@@ -254,6 +330,12 @@ public struct YapRemoteMacActionResponse: Codable, Equatable, Sendable {
         ok = try c.decode(Bool.self, forKey: .ok)
         message = try? c.decodeIfPresent(String.self, forKey: .message)
         status = try? c.decodeIfPresent(YapRemoteMacStatus.self, forKey: .status)
+    }
+
+    /// Reads an answer with Privacy Lock as it is right now. With it on, the words of the
+    /// status inside are never decoded.
+    public static func decode(from data: Data, privacyLocked: Bool) throws -> YapRemoteMacActionResponse {
+        try YapRemoteMacStatus.decoder(privacyLocked: privacyLocked).decode(YapRemoteMacActionResponse.self, from: data)
     }
 }
 

@@ -311,6 +311,10 @@ public struct YapKeyboardView: View {
     public var hasPendingResult: Bool
     public var needsInputModeSwitchKey: Bool
     public var canUndo: Bool
+    /// The last dictation went in without being asked for here (on the way back from
+    /// waking Yap, or from the Action Button): Undo leads the bar until it is used or
+    /// something is typed.
+    public var offersUndoFirst: Bool
     public var snippets: [YapSnippet]
     public var turns: [YapTranscriptTurn]
     public var privacyLockEnabled: Bool
@@ -344,6 +348,7 @@ public struct YapKeyboardView: View {
         hasPendingResult: Bool = false,
         needsInputModeSwitchKey: Bool,
         canUndo: Bool,
+        offersUndoFirst: Bool = false,
         snippets: [YapSnippet],
         turns: [YapTranscriptTurn],
         privacyLockEnabled: Bool,
@@ -360,6 +365,7 @@ public struct YapKeyboardView: View {
         self.hasPendingResult = hasPendingResult
         self.needsInputModeSwitchKey = needsInputModeSwitchKey
         self.canUndo = canUndo
+        self.offersUndoFirst = offersUndoFirst
         self.snippets = snippets.filter { !$0.isDeleted }
         self.turns = turns
         self.privacyLockEnabled = privacyLockEnabled
@@ -502,7 +508,24 @@ public struct YapKeyboardView: View {
 
             case .result:
                 Group {
-                    if let note, !note.isEmpty {
+                    if offersUndoFirst, canUndo {
+                        // Text that arrived by itself: what it was and how to take it
+                        // back out, side by side, for as long as that is possible.
+                        HStack(spacing: 0) {
+                            barText(note?.isEmpty == false ? (note ?? "") : "Inserted", identifier: "yap_keyboard_status")
+                                .padding(.leading, 14)
+                                .padding(.trailing, 6)
+                            barButton(
+                                "Undo",
+                                systemImage: "arrow.uturn.backward",
+                                compact: false,
+                                isOn: true,
+                                identifier: "yap_keyboard_result_undo_first"
+                            ) {
+                                actions.onUndo()
+                            }
+                        }
+                    } else if let note, !note.isEmpty {
                         // "Inserted", "Copied": said once, in place of the actions.
                         barText(note, identifier: "yap_keyboard_status")
                             .padding(.leading, 14)

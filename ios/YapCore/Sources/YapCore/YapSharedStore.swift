@@ -9,6 +9,10 @@ public enum YapDarwinNotification: String, CaseIterable, Sendable {
     case storeUpdated = "com.yap-dictate.ios.darwin.storeUpdated"
     /// The host app's voice bridge went warm or cold.
     case bridgeChanged = "com.yap-dictate.ios.darwin.bridgeChanged"
+    /// Yap has an Action Button dictation for the keyboard on screen to type.
+    case keyboardDelivery = "com.yap-dictate.ios.darwin.keyboardDelivery"
+    /// Yap Keyboard has answered such a delivery.
+    case keyboardDeliveryAck = "com.yap-dictate.ios.darwin.keyboardDeliveryAck"
 
     public var cfName: CFNotificationName {
         CFNotificationName(rawValue as CFString)
@@ -105,6 +109,10 @@ public final class YapSharedStore: @unchecked Sendable {
         case keyboardSetup = "yap.shared.keyboardSetup.v1"
         case learnedCorrections = "yap.shared.learnedCorrections.v1"
         case vibes = "yap.shared.vibes.v1"
+        case keyboardPresence = "yap.shared.keyboardPresence.v1"
+        case keyboardDelivery = "yap.shared.keyboardDelivery.v1"
+        case keyboardDeliveryAck = "yap.shared.keyboardDeliveryAck.v1"
+        case dictationActivity = "yap.shared.dictationActivity.v1"
     }
 
     public let appGroupID: String
@@ -374,6 +382,84 @@ public final class YapSharedStore: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         removeUnlocked(for: .keyboardRequest)
+    }
+
+    // MARK: - Action Button Straight Into Yap Keyboard
+
+    /// What Yap Keyboard last said about being on screen; `nil` when it never has.
+    public func loadActiveKeyboardPresence() -> YapActiveKeyboardPresence? {
+        load(YapActiveKeyboardPresence.self, for: .keyboardPresence)
+    }
+
+    /// Stamped by Yap Keyboard every second or so while it is on screen, and once more as
+    /// it goes away. The small file only: no `UserDefaults`, no notification.
+    public func saveActiveKeyboardPresence(_ presence: YapActiveKeyboardPresence) {
+        save(presence, for: .keyboardPresence, mirrorToDefaults: false)
+    }
+
+    public func clearActiveKeyboardPresence() {
+        lock.lock()
+        removeUnlocked(for: .keyboardPresence)
+        lock.unlock()
+    }
+
+    /// Hands a finished dictation to the keyboard on screen and tells it so.
+    public func postKeyboardDelivery(_ delivery: YapKeyboardDirectDelivery) {
+        lock.lock()
+        removeUnlocked(for: .keyboardDeliveryAck)
+        lock.unlock()
+        save(delivery, for: .keyboardDelivery, mirrorToDefaults: false)
+        notifier?.post(.keyboardDelivery)
+    }
+
+    public func loadKeyboardDelivery() -> YapKeyboardDirectDelivery? {
+        load(YapKeyboardDirectDelivery.self, for: .keyboardDelivery)
+    }
+
+    /// Takes the delivery out of its slot, so it is typed once.
+    public func consumeKeyboardDelivery() -> YapKeyboardDirectDelivery? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let delivery = loadUnlocked(YapKeyboardDirectDelivery.self, for: .keyboardDelivery) else {
+            return nil
+        }
+        removeUnlocked(for: .keyboardDelivery)
+        return delivery
+    }
+
+    /// Withdraws a delivery the keyboard did not pick up in time.
+    public func clearKeyboardDelivery() {
+        lock.lock()
+        removeUnlocked(for: .keyboardDelivery)
+        lock.unlock()
+    }
+
+    public func saveKeyboardDeliveryAck(_ ack: YapKeyboardDeliveryAck) {
+        save(ack, for: .keyboardDeliveryAck, mirrorToDefaults: false)
+        notifier?.post(.keyboardDeliveryAck)
+    }
+
+    public func loadKeyboardDeliveryAck() -> YapKeyboardDeliveryAck? {
+        load(YapKeyboardDeliveryAck.self, for: .keyboardDeliveryAck)
+    }
+
+    // MARK: - Dictation In Progress (Yap Dictate Control)
+
+    /// Whether an Action Button dictation is running, as the Yap Dictate control shows it.
+    public func isDictationActive(now: Date = Date()) -> Bool {
+        load(YapDictationActivityState.self, for: .dictationActivity)?.isActive(now: now) ?? false
+    }
+
+    /// Returns whether the value changed, so the control is only redrawn when it has to be.
+    @discardableResult
+    public func setDictationActive(_ isDictating: Bool, now: Date = Date()) -> Bool {
+        let wasActive = isDictationActive(now: now)
+        save(
+            YapDictationActivityState(isDictating: isDictating, updatedAt: now),
+            for: .dictationActivity,
+            mirrorToDefaults: false
+        )
+        return wasActive != isDictating
     }
 
     // MARK: - Keyboard Setup

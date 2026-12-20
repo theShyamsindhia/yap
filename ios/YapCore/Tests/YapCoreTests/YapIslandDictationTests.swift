@@ -226,7 +226,8 @@ final class YapIslandDictationTests: XCTestCase {
     }
 
     func testIslandTimings() {
-        XCTAssertEqual(YapIslandDictationTiming.autoStopSilence, 2.2, accuracy: 0.001)
+        // A safety net for a forgotten dictation, not the way to stop one.
+        XCTAssertEqual(YapIslandDictationTiming.autoStopSilence, 7, accuracy: 0.001)
         XCTAssertEqual(YapIslandDictationTiming.completedDisplay, 3, accuracy: 0.001)
         XCTAssertGreaterThan(YapIslandDictationTiming.giveUpIfSilent, YapIslandDictationTiming.autoStopSilence)
         XCTAssertGreaterThan(YapIslandDictationTiming.lockScreenLinger, 0)

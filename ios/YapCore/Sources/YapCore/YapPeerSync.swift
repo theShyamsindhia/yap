@@ -1587,8 +1587,16 @@ public final class YapPeerSyncClient: Sendable {
         return YapHTTPRequest(method: "GET", path: "/v1/artwork/\(id)", headers: headers)
     }
 
-    /// Time allowed for the whole paste, across every address.
-    public static let pasteBudget: TimeInterval = 1.2
+    /// Time allowed for the whole paste, across every address. Long enough for a Tailscale
+    /// connection over cellular that has to be brought up first.
+    public static let pasteBudget: TimeInterval = 2.2
+    /// How long the warm-up probes get to find the Mac.
+    public static let probeBudget: TimeInterval = 2.5
+    /// A probe's answer is trusted for this long.
+    public static let warmEndpointLifetime: TimeInterval = 90
+    /// How long the address that answered the probe gets, alone, before every other
+    /// address is tried alongside it.
+    public static let warmHeadStart: TimeInterval = 0.7
 
     /// One `POST /v1/paste` to one address.
     public func paste(
@@ -1620,52 +1628,143 @@ public final class YapPeerSyncClient: Sendable {
         )
     }
 
-    /// Pastes into the Mac through the first address that answers, within `budget` seconds
-    /// in total. Addresses are tried one at a time: an address that cannot be connected to
-    /// gives way to the next, but once a request has been sent no other address is tried,
-    /// so the Mac never receives the same paste twice.
+    // MARK: Finding The Mac Ahead Of Time
+
+    /// Asks every address at once whether the Mac is there (`GET /v1/ping`) and returns the
+    /// first that says yes, or `nil` when none does within `budget`.
+    ///
+    /// Run while the user is still talking, so by the time there is text to paste the
+    /// fastest way to the Mac is already known and nothing is spent on addresses that do
+    /// not answer.
+    public func fastestReachable(
+        candidates: [YapSyncEndpoint],
+        budget: TimeInterval = YapPeerSyncClient.probeBudget
+    ) async -> YapSyncEndpoint? {
+        guard !candidates.isEmpty else { return nil }
+        let transport = self.transport
+        return await withTaskGroup(of: YapSyncEndpoint?.self) { group -> YapSyncEndpoint? in
+            for candidate in candidates {
+                group.addTask {
+                    guard let response = try? await transport.send(
+                        YapHTTPRequest(method: "GET", path: "/v1/ping"),
+                        to: candidate,
+                        timeout: budget,
+                        connectTimeout: budget
+                    ), (200..<300).contains(response.status),
+                          let ping = try? JSONDecoder().decode(YapSyncPing.self, from: response.body),
+                          ping.isYap else { return nil }
+                    return candidate
+                }
+            }
+            for await reached in group {
+                if let reached {
+                    group.cancelAll()
+                    return reached
+                }
+            }
+            return nil
+        }
+    }
+
+    // MARK: Pasting
+
+    /// One address's answer to a paste.
+    private enum PasteAttempt: Sendable {
+        /// The Mac answered: nothing more to try.
+        case settled(YapMacPasteOutcome)
+        /// No connection, or no answer. Another address may still get through.
+        case noAnswer
+    }
+
+    private func attemptPaste(
+        _ endpoint: YapSyncEndpoint,
+        token: String,
+        request: YapMacPasteRequest,
+        timeout: TimeInterval
+    ) async -> PasteAttempt {
+        guard timeout > 0.05 else { return .noAnswer }
+        do {
+            let response = try await paste(endpoint, token: token, request: request, timeout: timeout)
+            return .settled(
+                response.pasted
+                    ? .pasted(appName: response.appName, macName: response.macName)
+                    : .notPasted(reason: response.reason)
+            )
+        } catch let error as YapPeerSyncError {
+            switch error {
+            case .unreachable, .invalidEndpoint, .timedOut:
+                return .noAnswer
+            case .unauthorized:
+                return .settled(.notPasted(reason: "unauthorized"))
+            case .server(let status, let message):
+                return .settled(.notPasted(reason: message ?? (status == 404 ? "unsupported" : "server")))
+            default:
+                return .settled(.notPasted(reason: nil))
+            }
+        } catch {
+            return .noAnswer
+        }
+    }
+
+    /// Pastes into the Mac within `budget` seconds in total.
+    ///
+    /// With a `preferred` address (the one that answered the warm-up probe) the paste goes
+    /// straight there. If it has not answered after `warmHeadStart`, or fails, every other
+    /// address is tried at the same time and the first answer wins. Without one, all of
+    /// them are tried at once from the start.
+    ///
+    /// The same paste can therefore reach the Mac over two addresses. That is safe: the
+    /// Mac remembers the `request.id` of what it pasted and answers a repeat with "pasted"
+    /// without typing it again.
     public func pasteToMac(
         candidates: [YapSyncEndpoint],
+        preferred: YapSyncEndpoint? = nil,
         token: String,
         request: YapMacPasteRequest,
         budget: TimeInterval = YapPeerSyncClient.pasteBudget,
-        now: @Sendable () -> Date = { Date() }
+        headStart: TimeInterval = YapPeerSyncClient.warmHeadStart
     ) async -> YapMacPasteOutcome {
-        let deadline = now().addingTimeInterval(budget)
-        for (index, candidate) in candidates.enumerated() {
-            let remaining = deadline.timeIntervalSince(now())
-            guard remaining > 0.05 else { break }
-            let addressesLeft = candidates.count - index
-            do {
-                let response = try await paste(
-                    candidate,
-                    token: token,
-                    request: request,
-                    timeout: remaining,
-                    connectTimeout: remaining / Double(addressesLeft)
-                )
-                return response.pasted
-                    ? .pasted(appName: response.appName, macName: response.macName)
-                    : .notPasted(reason: response.reason)
-            } catch let error as YapPeerSyncError {
-                switch error {
-                case .unreachable, .invalidEndpoint:
-                    continue
-                case .timedOut:
-                    // Sent but unanswered: the Mac may still paste it, so do not send it again.
-                    return .unreachable
-                case .unauthorized:
-                    return .notPasted(reason: "unauthorized")
-                case .server(let status, let message):
-                    return .notPasted(reason: message ?? (status == 404 ? "unsupported" : "server"))
-                default:
-                    return .notPasted(reason: nil)
-                }
-            } catch {
-                return .unreachable
-            }
+        var seen = Set<YapSyncEndpoint>()
+        let ordered = ([preferred].compactMap { $0 } + candidates).filter { seen.insert($0).inserted }
+        guard !ordered.isEmpty else { return .unreachable }
+        let leadsWithPreferred = preferred != nil && ordered.count > 1
+
+        // Opened when the other addresses may start: at once without a preferred one,
+        // otherwise when it has failed or used up its head start.
+        let others = YapOneAnswer<Bool>()
+        if !leadsWithPreferred {
+            others.give(true)
         }
-        return .unreachable
+        let startedAt = Date()
+
+        return await withTaskGroup(of: PasteAttempt.self) { group -> YapMacPasteOutcome in
+            for (index, candidate) in ordered.enumerated() {
+                let isLead = index == 0
+                group.addTask {
+                    if !isLead {
+                        while !others.isAnswered, !Task.isCancelled,
+                              Date().timeIntervalSince(startedAt) < min(headStart, budget) {
+                            try? await Task.sleep(nanoseconds: 20_000_000)
+                        }
+                        guard !Task.isCancelled else { return .noAnswer }
+                    }
+                    let remaining = budget - Date().timeIntervalSince(startedAt)
+                    let attempt = await self.attemptPaste(candidate, token: token, request: request, timeout: remaining)
+                    if isLead, case .noAnswer = attempt {
+                        // It did not get through: no reason to keep the others waiting.
+                        others.give(true)
+                    }
+                    return attempt
+                }
+            }
+            for await attempt in group {
+                if case .settled(let outcome) = attempt {
+                    group.cancelAll()
+                    return outcome
+                }
+            }
+            return .unreachable
+        }
     }
 
     private static func check(_ response: YapHTTPResponse) throws {

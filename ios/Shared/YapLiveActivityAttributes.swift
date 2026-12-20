@@ -32,6 +32,9 @@ struct YapLiveActivityAttributes: ActivityAttributes {
         /// At most three short lines (`YapLiveActivityCatchUp`), so the whole state stays far
         /// below ActivityKit's 4 KB. With Privacy Lock on this is the lock text alone.
         var catchUpBullets: [String]
+        /// Seconds until a quiet dictation finishes by itself. Only set in `.dictating`,
+        /// for the last few seconds; speaking again clears it.
+        var finishCountdown: Int?
 
         init(
             mode: YapLiveSessionMode,
@@ -46,7 +49,8 @@ struct YapLiveActivityAttributes: ActivityAttributes {
             completion: YapDictationCompletion? = nil,
             showingCatchUp: Bool = false,
             catchUpWindowMinutes: Int = 0,
-            catchUpBullets: [String] = []
+            catchUpBullets: [String] = [],
+            finishCountdown: Int? = nil
         ) {
             self.mode = mode
             self.startedAt = startedAt
@@ -61,6 +65,7 @@ struct YapLiveActivityAttributes: ActivityAttributes {
             self.showingCatchUp = showingCatchUp
             self.catchUpWindowMinutes = catchUpWindowMinutes
             self.catchUpBullets = catchUpBullets
+            self.finishCountdown = finishCountdown
         }
 
         /// Builds the state ActivityKit stores. The spoken line goes through
@@ -89,8 +94,15 @@ struct YapLiveActivityAttributes: ActivityAttributes {
                 completion: snapshot.completion,
                 showingCatchUp: shown != nil,
                 catchUpWindowMinutes: shown?.windowMinutes ?? 0,
-                catchUpBullets: shown?.bullets ?? []
+                catchUpBullets: shown?.bullets ?? [],
+                finishCountdown: snapshot.mode == .dictating ? snapshot.finishCountdown : nil
             )
+        }
+
+        /// "Finishing in 3…" while a quiet dictation is about to end by itself.
+        var countdownText: String? {
+            guard mode == .dictating, isListening, let finishCountdown else { return nil }
+            return YapIslandDictationTiming.countdownText(finishCountdown)
         }
 
         /// What Catch-Up shows as one line instead of bullets: the lock text, or that
@@ -181,12 +193,42 @@ extension YapLiveActivityAttributes.ContentState {
             completion: try values.decodeIfPresent(YapDictationCompletion.self, forKey: .completion),
             showingCatchUp: try values.decodeIfPresent(Bool.self, forKey: .showingCatchUp) ?? false,
             catchUpWindowMinutes: try values.decodeIfPresent(Int.self, forKey: .catchUpWindowMinutes) ?? 0,
-            catchUpBullets: try values.decodeIfPresent([String].self, forKey: .catchUpBullets) ?? []
+            catchUpBullets: try values.decodeIfPresent([String].self, forKey: .catchUpBullets) ?? [],
+            finishCountdown: try values.decodeIfPresent(Int.self, forKey: .finishCountdown)
         )
     }
 }
 
 // MARK: - Buttons
+
+/// The Yap Dictate control in Control Center, on the Lock Screen and behind the Action
+/// Button. Its kind is needed by the app as well, to redraw it when a dictation starts
+/// or ends.
+enum YapControlKind {
+    static let dictate = "com.yap-dictate.ios.control.dictate"
+}
+
+/// What became of a press of the Action Button, the Yap Dictate control or the Shortcuts
+/// action.
+enum YapDictationIntentOutcome: Equatable {
+    /// Recording has started and the Live Activity is up.
+    case started
+    /// The dictation was finished and its text has been delivered.
+    case finished
+    /// Yap is on screen, so its own listening sheet took over.
+    case openedInApp
+    /// Nothing to do: asked to stop with nothing running, or to start while already running.
+    case unchanged
+    /// The microphone could not be started from the background.
+    case microphoneUnavailable
+    /// Yap had not finished launching.
+    case appNotReady
+
+    /// Yap has to come forward to be able to dictate at all.
+    var needsForeground: Bool {
+        self == .microphoneUnavailable || self == .appNotReady
+    }
+}
 
 /// Runs the Live Activity's buttons. `LiveActivityIntent`s execute inside the Yap app
 /// process, so the handler the app installs here reaches the running session directly.
@@ -197,15 +239,68 @@ final class YapLiveActivityActionCenter {
     /// Installed by the app once its model exists. Returns once the Live Activity shows
     /// the result, so a button's effect is on screen by the time its intent finishes.
     var handler: ((YapLiveActivityAction) async -> Void)?
-    /// Starts a Dynamic Island dictation, or finishes the one that is running. Returns once
-    /// the microphone and the Live Activity are up, which is what lets iOS keep recording.
-    var dictationToggle: (() async -> Void)?
+    /// Starts a Dynamic Island dictation, or finishes the one that is running. Starting
+    /// returns once the microphone and the Live Activity are up, which is what lets iOS
+    /// keep recording. Finishing returns once the text has been delivered: iOS keeps Yap
+    /// awake for exactly as long as the intent that called this is running.
+    var dictationToggle: (() async -> YapDictationIntentOutcome)?
+    /// The same, for a control that says which state it wants.
+    var dictationSetter: ((Bool) async -> YapDictationIntentOutcome)?
+    /// Starts a dictation on Yap's own listening sheet, once Yap has come forward.
+    var foregroundDictation: (() -> Void)?
 
     private init() {}
 
-    func toggleDictation() async {
-        yapLog(.island, "intent.dictate", ["has_app": dictationToggle != nil])
-        await dictationToggle?()
+    /// iOS can run an intent in a process it has only just launched, before the app has
+    /// built its model. Waiting a moment beats answering a button press with nothing.
+    private func waitForApp() async -> Bool {
+        if dictationToggle != nil { return true }
+        let deadline = Date().addingTimeInterval(YapIslandDictationTiming.launchWait)
+        while dictationToggle == nil, Date() < deadline {
+            try? await Task.sleep(for: .milliseconds(25))
+        }
+        return dictationToggle != nil
+    }
+
+    func toggleDictation() async -> YapDictationIntentOutcome {
+        let ready = await waitForApp()
+        yapLog(.island, "intent.dictate", ["has_app": ready])
+        guard ready, let dictationToggle else { return .appNotReady }
+        let outcome = await dictationToggle()
+        yapLog(.island, "intent.dictate_done", ["outcome": String(describing: outcome)])
+        return outcome
+    }
+
+    func setDictation(active: Bool) async -> YapDictationIntentOutcome {
+        let ready = await waitForApp()
+        yapLog(.island, "intent.set_dictation", ["on": active, "has_app": ready])
+        guard ready, let dictationSetter else { return .appNotReady }
+        let outcome = await dictationSetter(active)
+        yapLog(.island, "intent.dictate_done", ["outcome": String(describing: outcome)])
+        return outcome
+    }
+
+    /// The microphone could not be had in the background. Brings Yap forward, where it
+    /// can, and starts the dictation on its listening sheet. Where iOS will not do that
+    /// (or the user says no) the Live Activity is left saying so, and tapping it opens Yap.
+    func continueInForegroundIfNeeded<Intent: AppIntent>(
+        _ intent: Intent,
+        after outcome: YapDictationIntentOutcome
+    ) async {
+        guard outcome.needsForeground else { return }
+        guard #available(iOS 26.0, *) else {
+            yapLog(.island, "intent.foreground_unsupported")
+            return
+        }
+        do {
+            try await intent.continueInForeground(nil, alwaysConfirm: false)
+            yapLog(.island, "intent.foreground", ["has_app": foregroundDictation != nil])
+            if await waitForApp() {
+                foregroundDictation?()
+            }
+        } catch {
+            yapLog(.island, "intent.foreground_declined", ["code": YapDiagnosticLog.code(for: error)])
+        }
     }
 
     func perform(_ action: YapLiveActivityAction) async {
@@ -307,8 +402,9 @@ struct YapStopSessionIntent: LiveActivityIntent {
 
 /// "Dictate & Copy with Yap": the Action Button, the Yap Dictate control and the Shortcuts
 /// action. The first press starts recording in the background with only the Dynamic Island
-/// showing; a second press (or Done, or a pause) cleans the text up, copies it, saves it to
-/// history and pastes it on the paired Mac.
+/// showing; a second press (or Done) cleans the text up, copies it, saves it to history and
+/// types it where it is wanted: into the app on screen through Yap Keyboard, or on the
+/// paired Mac.
 ///
 /// App Store Connect rejects a build (ITMS-90626) when an App Intent's title or description
 /// names an Apple product or feature such as the Mac or the Dynamic Island, so these say
@@ -326,9 +422,21 @@ struct YapQuickDictateIntent: LiveActivityIntent {
     /// Never brings Yap forward: whatever app is on screen stays there.
     static let openAppWhenRun: Bool = false
 
+    /// Runs in the background, and may ask to come forward if the microphone cannot be
+    /// started there.
+    @available(iOS 26.0, *)
+    static var supportedModes: IntentModes {
+        [.background, .foreground(.dynamic)]
+    }
+
+    /// Returns only once a press has done all it was going to do. For the second press
+    /// that includes transcribing, cleaning up and delivering the text: iOS keeps Yap
+    /// running for as long as this has not returned, and not a moment longer.
     @MainActor
     func perform() async throws -> some IntentResult {
-        await YapLiveActivityActionCenter.shared.toggleDictation()
+        let center = YapLiveActivityActionCenter.shared
+        let outcome = await center.toggleDictation()
+        await center.continueInForegroundIfNeeded(self, after: outcome)
         return .result()
     }
 }
@@ -338,7 +446,37 @@ struct YapQuickDictateIntent: LiveActivityIntent {
 @available(iOS 18.0, *)
 extension YapQuickDictateIntent: AudioRecordingIntent {}
 
-/// "Done" on the dictation Live Activity.
+/// What the Yap Dictate control runs: the same dictation, told whether to start or finish
+/// so the control can show which of the two it is in.
+@available(iOS 18.0, *)
+struct YapSetDictationIntent: SetValueIntent, LiveActivityIntent, AudioRecordingIntent {
+    static let title: LocalizedStringResource = "Set Yap Dictation"
+    static let description = IntentDescription("Starts a Yap dictation in a Live Activity, or finishes the one that is running.")
+    static let isDiscoverable: Bool = false
+    static let openAppWhenRun: Bool = false
+
+    @available(iOS 26.0, *)
+    static var supportedModes: IntentModes {
+        [.background, .foreground(.dynamic)]
+    }
+
+    /// `true` starts listening; `false` finishes.
+    @Parameter(title: "Dictating")
+    var value: Bool
+
+    init() {}
+
+    @MainActor
+    func perform() async throws -> some IntentResult {
+        let center = YapLiveActivityActionCenter.shared
+        let outcome = await center.setDictation(active: value)
+        await center.continueInForegroundIfNeeded(self, after: outcome)
+        return .result()
+    }
+}
+
+/// "Done" on the dictation Live Activity. Like the second press of the Action Button, it
+/// returns once the text has been delivered.
 struct FinishDictationLiveIntent: LiveActivityIntent {
     static let title: LocalizedStringResource = "Finish Dictation"
     static let description = IntentDescription("Finishes the dictation Yap is recording and copies the text.")

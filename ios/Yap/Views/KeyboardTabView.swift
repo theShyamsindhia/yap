@@ -148,7 +148,7 @@ struct KeyboardTabView: View {
                 set: { model.setKeepWarmMinutes($0) }
             )) {
                 ForEach(YapSettings.keepWarmChoices, id: \.self) { minutes in
-                    Text(minutes == 60 ? "1 hour" : "\(minutes) minutes").tag(minutes)
+                    Text(YapSettings.keepWarmLabel(minutes)).tag(minutes)
                 }
             }
             .accessibilityIdentifier("settings_keep_warm")
@@ -167,7 +167,7 @@ struct KeyboardTabView: View {
                         .foregroundStyle(YapTheme.danger)
                         .accessibilityIdentifier("voice_bridge_message")
                 }
-                Text("Dictate in any app without opening Yap. The microphone stays on; audio is discarded unless you're dictating.")
+                Text("Dictate in any app without opening Yap. The microphone stays on; audio is discarded unless you're dictating. Five minutes is enough for most: every dictation starts the time over.")
             }
         }
     }

@@ -549,7 +549,21 @@ public struct YapSettings: Codable, Equatable, Sendable {
     /// Includes tombstones. Use `activeSnippets` for anything user-facing.
     public var snippets: [YapSnippet]
 
-    public static let keepWarmChoices: [Int] = [5, 15, 30, 60]
+    /// "Stay Ready For", in minutes. Every dictation pushes the end out again, so a short
+    /// window is enough: the microphone is not left open for an hour after one sentence.
+    public static let keepWarmChoices: [Int] = [2, 5, 10, 15, 30]
+    public static let defaultKeepWarmMinutes = 5
+
+    /// The choice nearest to `minutes` that is not longer than it; the shortest when there
+    /// is none. An hour, which older builds offered, becomes thirty minutes.
+    public static func normalizedKeepWarmMinutes(_ minutes: Int) -> Int {
+        keepWarmChoices.last(where: { $0 <= minutes }) ?? keepWarmChoices[0]
+    }
+
+    /// "2 minutes", "30 minutes".
+    public static func keepWarmLabel(_ minutes: Int) -> String {
+        minutes == 1 ? "1 minute" : "\(minutes) minutes"
+    }
 
     public init(
         speechEngine: YapSpeechEngine = .parakeetLocal,
@@ -563,7 +577,7 @@ public struct YapSettings: Codable, Equatable, Sendable {
         autoSyncEnabled: Bool = true,
         autoListenOnKeyboardAppear: Bool = true,
         autoCopyDictations: Bool = false,
-        bridgeKeepWarmMinutes: Int = 15,
+        bridgeKeepWarmMinutes: Int = YapSettings.defaultKeepWarmMinutes,
         autoPasteToMacEnabled: Bool = true,
         modelTier: YapModelTier? = nil,
         syncDiagnosticLogsToMac: Bool = true,
@@ -613,7 +627,10 @@ public struct YapSettings: Codable, Equatable, Sendable {
         autoSyncEnabled = try c.decodeIfPresent(Bool.self, forKey: .autoSyncEnabled) ?? d.autoSyncEnabled
         autoListenOnKeyboardAppear = try c.decodeIfPresent(Bool.self, forKey: .autoListenOnKeyboardAppear) ?? d.autoListenOnKeyboardAppear
         autoCopyDictations = try c.decodeIfPresent(Bool.self, forKey: .autoCopyDictations) ?? d.autoCopyDictations
-        bridgeKeepWarmMinutes = try c.decodeIfPresent(Int.self, forKey: .bridgeKeepWarmMinutes) ?? d.bridgeKeepWarmMinutes
+        // Someone who chose a window keeps it; only a new install gets the new default.
+        bridgeKeepWarmMinutes = Self.normalizedKeepWarmMinutes(
+            try c.decodeIfPresent(Int.self, forKey: .bridgeKeepWarmMinutes) ?? d.bridgeKeepWarmMinutes
+        )
         autoPasteToMacEnabled = try c.decodeIfPresent(Bool.self, forKey: .autoPasteToMacEnabled) ?? d.autoPasteToMacEnabled
         // Settings saved before tiers existed keep the engine the user had picked.
         modelTier = try c.decodeIfPresent(YapModelTier.self, forKey: .modelTier) ?? YapModelTier(engine: speechEngine)
@@ -894,16 +911,21 @@ public struct YapKeyboardPendingRequest: Codable, Equatable, Sendable {
     /// The field the dictation was asked for in, so its text is never inserted into another
     /// one. `nil` for a request saved by a build that did not record it.
     public var anchor: YapDocumentAnchor?
+    /// Set when the dictation was started by opening Yap from a cold keyboard: the trip
+    /// there and back, which decides how its text is placed on return.
+    public var wake: YapWakeReturn?
 
     public init(
         id: UUID = UUID(),
         startedAt: Date = Date(),
         trigger: YapDictationTrigger = .tap,
-        anchor: YapDocumentAnchor? = nil
+        anchor: YapDocumentAnchor? = nil,
+        wake: YapWakeReturn? = nil
     ) {
         self.id = id
         self.startedAt = startedAt.timeIntervalSince1970
         self.trigger = trigger
         self.anchor = anchor
+        self.wake = wake
     }
 }

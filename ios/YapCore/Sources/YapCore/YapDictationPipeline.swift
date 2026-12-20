@@ -23,6 +23,9 @@ public enum YapRewriteResponse: Equatable, Sendable {
     case timedOut
     /// The model refused or failed.
     case failed
+    /// iOS is holding the model back (rate limit, or Yap is in the background). Nothing
+    /// went wrong: the dictation goes out as the earlier stages left it.
+    case throttled
 }
 
 /// The model-backed stages, supplied by the app.
@@ -118,6 +121,8 @@ public enum YapRewriteOutcome: Equatable, Sendable {
     case unavailable
     case timedOut
     case failed
+    /// Held back by iOS, not broken.
+    case throttled
     /// The model answered and the answer was thrown away; the code says which rule fired.
     case rejected(code: String)
     /// The answer passed, but changed nothing.
@@ -131,6 +136,7 @@ public enum YapRewriteOutcome: Equatable, Sendable {
         case .unavailable: return "unavailable"
         case .timedOut: return "timeout"
         case .failed: return "failed"
+        case .throttled: return "throttled"
         case .rejected(let code): return "rejected_\(code)"
         case .unchanged: return "unchanged"
         case .accepted: return "accepted"
@@ -213,6 +219,8 @@ public enum YapDictationPipeline {
             result.rewrite = .timedOut
         case .failed:
             result.rewrite = .failed
+        case .throttled:
+            result.rewrite = .throttled
         case .text(let answer):
             result.rewrite = decide(
                 answer: answer,

@@ -94,6 +94,24 @@ public struct YapKeyboardUndoStack: Equatable, Sendable {
 
 // MARK: - Where A Dictation Belongs
 
+/// What kind of field the cursor is in, as far as a keyboard can tell: the traits the app
+/// set on it. A message field, a search field and a URL bar differ in these even when all
+/// three are empty.
+///
+/// Raw values of `UIKeyboardType`, `UIReturnKeyType` and `UITextAutocapitalizationType`,
+/// kept as numbers so this file needs no UIKit.
+public struct YapTextTraitsFingerprint: Codable, Equatable, Hashable, Sendable {
+    public var keyboardType: Int
+    public var returnKeyType: Int
+    public var autocapitalizationType: Int
+
+    public init(keyboardType: Int, returnKeyType: Int, autocapitalizationType: Int) {
+        self.keyboardType = keyboardType
+        self.returnKeyType = returnKeyType
+        self.autocapitalizationType = autocapitalizationType
+    }
+}
+
 /// Which document, and where in it, Yap Keyboard was asked to dictate into.
 ///
 /// The text before the cursor is kept as a hash only: enough to tell "the same place" from
@@ -112,13 +130,22 @@ public struct YapDocumentAnchor: Codable, Equatable, Sendable {
     /// How many characters went into `contextHash`.
     public var contextLength: Int
     public var anchoredAt: TimeInterval
+    /// The field's text input traits. `nil` for an anchor saved by a build that did not
+    /// record them.
+    public var traits: YapTextTraitsFingerprint?
 
-    public init(documentID: UUID?, contextBeforeInput: String?, at date: Date = Date()) {
+    public init(
+        documentID: UUID?,
+        contextBeforeInput: String?,
+        traits: YapTextTraitsFingerprint? = nil,
+        at date: Date = Date()
+    ) {
         self.documentID = documentID?.uuidString
         let tail = String((contextBeforeInput ?? "").suffix(Self.fingerprintLength))
         self.contextLength = tail.count
         self.contextHash = tail.isEmpty ? nil : Self.hash(tail)
         self.anchoredAt = date.timeIntervalSince1970
+        self.traits = traits
     }
 
     /// FNV-1a, 64-bit: stable between the keyboard's process launches, unlike `Hasher`.
@@ -144,11 +171,27 @@ public struct YapDocumentAnchor: Codable, Equatable, Sendable {
             && contextLength == other.contextLength
             && contextHash == otherHash
     }
+
+    /// The text in front of the cursor is exactly what it was, however little of it there
+    /// is. Two empty fields count: on its own this proves nothing, which is why it is only
+    /// ever used together with the traits and the timing of a wake.
+    public func hasIdenticalContext(as other: YapDocumentAnchor) -> Bool {
+        contextLength == other.contextLength && contextHash == other.contextHash
+    }
+
+    /// Both fields are of the same kind, and both said so.
+    public func hasSameTraits(as other: YapDocumentAnchor) -> Bool {
+        guard let traits, let otherTraits = other.traits else { return false }
+        return traits == otherTraits
+    }
 }
 
 public enum YapPendingDeliveryDecision: Equatable, Sendable {
     /// The cursor is where the dictation was asked for: insert it.
     case insert
+    /// It very likely is: insert it, and put Undo right there in the bar. Used on the way
+    /// back from waking Yap, where iOS gives the same field a new identifier.
+    case autoInsert
     /// It might not be. Show "Dictation ready" with Insert and Discard.
     case askFirst(Reason)
 
@@ -160,16 +203,41 @@ public enum YapPendingDeliveryDecision: Equatable, Sendable {
         /// Nothing says it is the same field.
         case unverifiable
     }
+
+    /// The text goes in without asking.
+    public var insertsWithoutAsking: Bool {
+        self == .insert || self == .autoInsert
+    }
+}
+
+/// The trip to Yap and back that a dictation started from a cold keyboard goes through.
+public struct YapWakeReturn: Codable, Equatable, Sendable {
+    /// When Yap Keyboard opened Yap.
+    public var wokeAt: TimeInterval
+    /// How many times the keyboard has appeared since. The first is the way back.
+    public var appearances: Int
+
+    public init(wokeAt: Date = Date(), appearances: Int = 0) {
+        self.wokeAt = wokeAt.timeIntervalSince1970
+        self.appearances = appearances
+    }
+
+    public var isFirstAppearance: Bool {
+        appearances == 1
+    }
 }
 
 /// Decides what happens to a finished dictation when Yap Keyboard is on screen to take it.
 ///
 /// A dictation started in one field must never land in another one: a reply dictated for one
 /// chat, inserted into a different one, is the worst thing this keyboard could do. So text
-/// is only inserted by itself when it is certain that the cursor is where it was asked for.
+/// is only inserted by itself when it is certain that the cursor is where it was asked for,
+/// or, coming straight back from waking Yap, when everything a keyboard can see says so.
 public enum YapPendingDeliveryLogic {
     /// Text that has been ready for longer than this is never inserted without asking.
     public static let maximumResultAge: TimeInterval = 60
+    /// A wake older than this no longer vouches for the field the keyboard comes back to.
+    public static let maximumWakeAge: TimeInterval = 90
 
     /// - Parameters:
     ///   - anchor: where the dictation was asked for, or last confirmed (finishing it from
@@ -177,10 +245,12 @@ public enum YapPendingDeliveryLogic {
     ///     an older build.
     ///   - current: where the cursor is now.
     ///   - completedAt: when Yap finished the text.
+    ///   - wake: set when the dictation was started by opening Yap from a cold keyboard.
     public static func decide(
         anchor: YapDocumentAnchor?,
         current: YapDocumentAnchor,
         completedAt: Date,
+        wake: YapWakeReturn? = nil,
         now: Date = Date()
     ) -> YapPendingDeliveryDecision {
         if now.timeIntervalSince(completedAt) > maximumResultAge {
@@ -197,8 +267,193 @@ public enum YapPendingDeliveryLogic {
         if anchor.hasSameContext(as: current) {
             return .insert
         }
+        if let wake, isSoftVerified(anchor: anchor, current: current, wake: wake, now: now) {
+            return .autoInsert
+        }
         let bothKnown = anchor.documentID != nil && current.documentID != nil
         return .askFirst(bothKnown ? .documentChanged : .unverifiable)
+    }
+
+    /// Coming back from waking Yap, iOS hands the field the user left a new identifier, so
+    /// "the same document" can never be shown. All four of these together are taken as
+    /// good enough to insert, with Undo one tap away:
+    ///
+    /// 1. the text in front of the cursor is what it was (empty to empty counts),
+    /// 2. the field's traits are what they were,
+    /// 3. this is the first time the keyboard has appeared since the wake, and
+    /// 4. the wake was no more than `maximumWakeAge` ago.
+    public static func isSoftVerified(
+        anchor: YapDocumentAnchor,
+        current: YapDocumentAnchor,
+        wake: YapWakeReturn,
+        now: Date = Date()
+    ) -> Bool {
+        let wakeAge = now.timeIntervalSince1970 - wake.wokeAt
+        return anchor.hasIdenticalContext(as: current)
+            && anchor.hasSameTraits(as: current)
+            && wake.isFirstAppearance
+            && wakeAge >= 0
+            && wakeAge <= maximumWakeAge
+    }
+}
+
+// MARK: - Action Button Straight Into Yap Keyboard
+
+/// Written by Yap Keyboard for as long as it is on screen, so Yap knows there is a cursor
+/// it can type at right now. This is what lets an Action Button dictation land in the app
+/// in front, with no app switch and no microphone kept open.
+public struct YapActiveKeyboardPresence: Codable, Equatable, Sendable {
+    /// How often the keyboard stamps it.
+    public static let heartbeatInterval: TimeInterval = 1.5
+    /// Older than this and the keyboard is gone, or its app was suspended.
+    public static let freshness: TimeInterval = 4
+
+    public var isVisible: Bool
+    public var updatedAt: TimeInterval
+    /// The field the keyboard is typing into.
+    public var anchor: YapDocumentAnchor?
+
+    public init(isVisible: Bool, updatedAt: Date = Date(), anchor: YapDocumentAnchor? = nil) {
+        self.isVisible = isVisible
+        self.updatedAt = updatedAt.timeIntervalSince1970
+        self.anchor = anchor
+    }
+
+    /// The keyboard is on screen now, in a field it can name.
+    public func canReceive(now: Date = Date()) -> Bool {
+        let age = now.timeIntervalSince1970 - updatedAt
+        // A stamp from the future means a clock change; do not trust it.
+        return isVisible && age >= -1 && age < Self.freshness && anchor?.documentID != nil
+    }
+}
+
+/// One finished Action Button dictation, handed to Yap Keyboard to type at the cursor.
+public struct YapKeyboardDirectDelivery: Codable, Equatable, Sendable {
+    /// The dictation's id in history.
+    public var id: UUID
+    public var text: String
+    public var createdAt: TimeInterval
+    /// The field Yap saw the keyboard in when it decided to send the text this way.
+    public var documentID: String?
+    public var source: YapDictationSource
+
+    public init(
+        id: UUID,
+        text: String,
+        createdAt: Date = Date(),
+        documentID: String?,
+        source: YapDictationSource = .actionButton
+    ) {
+        self.id = id
+        self.text = text
+        self.createdAt = createdAt.timeIntervalSince1970
+        self.documentID = documentID
+        self.source = source
+    }
+}
+
+/// Yap Keyboard's answer to a `YapKeyboardDirectDelivery`.
+public struct YapKeyboardDeliveryAck: Codable, Equatable, Sendable {
+    public enum Outcome: String, Codable, Sendable {
+        /// Typed at the cursor.
+        case inserted
+        /// The cursor had moved to another field: it is waiting behind Insert and Discard.
+        case pending
+        case ignored
+    }
+
+    public var id: UUID
+    public var outcome: Outcome
+    public var at: TimeInterval
+
+    public init(id: UUID, outcome: Outcome, at: Date = Date()) {
+        self.id = id
+        self.outcome = outcome
+        self.at = at.timeIntervalSince1970
+    }
+}
+
+/// Both ends of sending an Action Button dictation straight to Yap Keyboard.
+public enum YapKeyboardDirectInsert {
+    /// A delivery the keyboard has not picked up after this long is no longer wanted.
+    public static let deliveryLifetime: TimeInterval = 5
+    /// How long Yap waits to hear that the keyboard typed the text before it goes on to
+    /// the Mac instead.
+    public static let ackTimeout: TimeInterval = 0.9
+
+    public enum Route: Equatable, Sendable {
+        /// Yap Keyboard is up: hand it the text.
+        case keyboard(documentID: String)
+        /// It is not. Clipboard, history and the Mac, as before.
+        case standard
+    }
+
+    /// Yap's side: where a finished Action Button dictation goes.
+    public static func route(presence: YapActiveKeyboardPresence?, now: Date = Date()) -> Route {
+        guard let presence, presence.canReceive(now: now), let documentID = presence.anchor?.documentID else {
+            return .standard
+        }
+        return .keyboard(documentID: documentID)
+    }
+
+    public enum Acceptance: Equatable, Sendable {
+        /// Type it at the cursor.
+        case insert
+        /// The cursor is in another field now: offer it with Insert and Discard.
+        case askFirst
+        /// Not for this keyboard, already handled, or too old.
+        case ignore
+    }
+
+    /// The keyboard's side: what to do with a delivery it has just been told about.
+    ///
+    /// - Parameters:
+    ///   - isOnScreen: the keyboard has finished appearing and knows its text field.
+    ///   - handled: the id of the last delivery this keyboard dealt with.
+    public static func accept(
+        _ delivery: YapKeyboardDirectDelivery,
+        current: YapDocumentAnchor,
+        isOnScreen: Bool,
+        handled: UUID?,
+        now: Date = Date()
+    ) -> Acceptance {
+        guard isOnScreen, delivery.source == .actionButton, delivery.id != handled else { return .ignore }
+        guard !delivery.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return .ignore }
+        let age = now.timeIntervalSince1970 - delivery.createdAt
+        guard age >= -1, age <= deliveryLifetime else { return .ignore }
+        guard let wanted = delivery.documentID, let here = current.documentID else { return .askFirst }
+        return wanted == here ? .insert : .askFirst
+    }
+
+    /// Yap's side again: whether the keyboard's answer means the text is in.
+    public static func isInserted(_ ack: YapKeyboardDeliveryAck?, for id: UUID) -> Bool {
+        ack?.id == id && ack?.outcome == .inserted
+    }
+
+    /// The keyboard has the text, one way or the other, so it is not sent to the Mac too.
+    public static func isHandled(_ ack: YapKeyboardDeliveryAck?, for id: UUID) -> Bool {
+        guard let ack, ack.id == id else { return false }
+        return ack.outcome == .inserted || ack.outcome == .pending
+    }
+}
+
+/// Whether Yap is taking an Action Button dictation right now, for the Yap Dictate control
+/// in Control Center and on the Lock Screen.
+public struct YapDictationActivityState: Codable, Equatable, Sendable {
+    /// A dictation can run for ten minutes; a flag older than that was left by a crash.
+    public static let lifetime: TimeInterval = 11 * 60
+
+    public var isDictating: Bool
+    public var updatedAt: TimeInterval
+
+    public init(isDictating: Bool, updatedAt: Date = Date()) {
+        self.isDictating = isDictating
+        self.updatedAt = updatedAt.timeIntervalSince1970
+    }
+
+    public func isActive(now: Date = Date()) -> Bool {
+        let age = now.timeIntervalSince1970 - updatedAt
+        return isDictating && age >= -1 && age < Self.lifetime
     }
 }
 

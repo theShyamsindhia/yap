@@ -1,0 +1,786 @@
+import Foundation
+
+// MARK: - Redaction
+
+/// A value that holds typed text and must never print it.
+///
+/// Everything in the shadow buffer lives in RAM only. These types describe themselves by
+/// counts alone, so a stray `print`, `dump`, string interpolation or failed assertion cannot
+/// put what the user typed into a log.
+public protocol YapRedactedDebugOutput: CustomStringConvertible, CustomDebugStringConvertible,
+    CustomReflectable {
+    var redactedSummary: String { get }
+}
+
+public extension YapRedactedDebugOutput {
+    var description: String { redactedSummary }
+    var debugDescription: String { redactedSummary }
+    var customMirror: Mirror {
+        Mirror(self, children: ["redacted": redactedSummary], displayStyle: .struct)
+    }
+}
+
+// MARK: - Shadow and journal
+
+/// One edit Yap made, kept until the host is seen to reflect it.
+public struct ShadowOperation: Equatable, Sendable, YapRedactedDebugOutput {
+    public enum OperationKind: String, Sendable {
+        case insert
+        case delete
+        case replace
+    }
+
+    public var sequence: UInt64
+    public var kind: OperationKind
+    public var beforeTail: String
+    public var afterTail: String
+    public var inserted: String
+    public var deleted: String
+    public var cursorToken: UInt64
+    public var timestamp: TimeInterval
+
+    public init(
+        sequence: UInt64,
+        kind: OperationKind,
+        beforeTail: String,
+        afterTail: String,
+        inserted: String,
+        deleted: String,
+        cursorToken: UInt64,
+        timestamp: TimeInterval
+    ) {
+        self.sequence = sequence
+        self.kind = kind
+        self.beforeTail = beforeTail
+        self.afterTail = afterTail
+        self.inserted = inserted
+        self.deleted = deleted
+        self.cursorToken = cursorToken
+        self.timestamp = timestamp
+    }
+
+    public var redactedSummary: String {
+        "ShadowOperation(#\(sequence) \(kind.rawValue), +\(inserted.count) -\(deleted.count))"
+    }
+}
+
+/// What Yap believes sits just before the cursor, from its own edits and the last host sync.
+public struct YapTextShadow: Equatable, Sendable, YapRedactedDebugOutput {
+    /// The tail never grows past this many grapheme clusters.
+    public static let maxTailGraphemes = 64
+    /// The journal never holds more than this many unconfirmed edits.
+    public static let maxPendingOperations = 16
+
+    /// The last grapheme clusters before the cursor.
+    public var tail: String
+    public var documentID: String?
+    /// Bumped whenever the cursor moves or the shadow is rebuilt. A record made under an
+    /// older token is stale.
+    public var cursorToken: UInt64
+    /// What the host should end with once it catches up. `nil` when nothing is pending.
+    public var expectedProxyTail: String?
+    public var pendingOperations: [ShadowOperation]
+    public var lastHostSync: TimeInterval
+
+    public init(
+        tail: String = "",
+        documentID: String? = nil,
+        cursorToken: UInt64 = 0,
+        expectedProxyTail: String? = nil,
+        pendingOperations: [ShadowOperation] = [],
+        lastHostSync: TimeInterval = 0
+    ) {
+        self.tail = tail
+        self.documentID = documentID
+        self.cursorToken = cursorToken
+        self.expectedProxyTail = expectedProxyTail
+        self.pendingOperations = pendingOperations
+        self.lastHostSync = lastHostSync
+    }
+
+    public var redactedSummary: String {
+        "YapTextShadow(tail: \(tail.count) graphemes, pending: \(pendingOperations.count), token: \(cursorToken))"
+    }
+}
+
+// MARK: - Undo metadata
+
+/// The automatic replacement the next Backspace may take back.
+public struct LastAutoReplacement: Equatable, Sendable, YapRedactedDebugOutput {
+    public enum ReplacementKind: String, Sendable {
+        case correction
+        case suggestion
+        case textReplacement
+    }
+
+    public var original: String
+    public var replacement: String
+    /// What followed the replacement: `" "`, a punctuation mark, a newline, or nothing.
+    public var triggerSuffix: String
+    public var kind: ReplacementKind
+    /// `replacement + triggerSuffix`. Both the shadow and the host must end with it.
+    public var expectedTail: String
+    public var documentID: String?
+    public var cursorToken: UInt64
+    public var timestamp: TimeInterval
+
+    public init(
+        original: String,
+        replacement: String,
+        triggerSuffix: String,
+        kind: ReplacementKind,
+        documentID: String?,
+        cursorToken: UInt64,
+        timestamp: TimeInterval
+    ) {
+        self.original = original
+        self.replacement = replacement
+        self.triggerSuffix = triggerSuffix
+        self.kind = kind
+        self.expectedTail = replacement + triggerSuffix
+        self.documentID = documentID
+        self.cursorToken = cursorToken
+        self.timestamp = timestamp
+    }
+
+    public var redactedSummary: String {
+        "LastAutoReplacement(\(kind.rawValue), \(original.count) -> \(replacement.count) graphemes)"
+    }
+}
+
+/// A trailing space Yap added on its own, which the next punctuation mark may take away.
+public struct AutoSpaceMetadata: Equatable, Sendable, YapRedactedDebugOutput {
+    public var active: Bool
+    public var expectedTail: String
+    public var documentID: String?
+    public var cursorToken: UInt64
+
+    public init(active: Bool, expectedTail: String, documentID: String?, cursorToken: UInt64) {
+        self.active = active
+        self.expectedTail = expectedTail
+        self.documentID = documentID
+        self.cursorToken = cursorToken
+    }
+
+    public static let inactive = AutoSpaceMetadata(
+        active: false, expectedTail: "", documentID: nil, cursorToken: 0
+    )
+
+    public var redactedSummary: String {
+        "AutoSpaceMetadata(active: \(active))"
+    }
+}
+
+/// A full stop made from two spaces, which the next Backspace turns back into one space.
+public struct AutoPeriodUndo: Equatable, Sendable, YapRedactedDebugOutput {
+    /// Ends with `". "`.
+    public var expectedTail: String
+    /// How many trailing grapheme clusters the undo removes.
+    public var deleteCount: Int
+    /// What the undo leaves in their place: one ordinary space.
+    public var restoredText: String
+    public var documentID: String?
+    public var cursorToken: UInt64
+    public var timestamp: TimeInterval
+
+    public init(
+        expectedTail: String,
+        deleteCount: Int = 2,
+        restoredText: String = " ",
+        documentID: String?,
+        cursorToken: UInt64,
+        timestamp: TimeInterval
+    ) {
+        self.expectedTail = expectedTail
+        self.deleteCount = deleteCount
+        self.restoredText = restoredText
+        self.documentID = documentID
+        self.cursorToken = cursorToken
+        self.timestamp = timestamp
+    }
+
+    public var redactedSummary: String { "AutoPeriodUndo(delete: \(deleteCount))" }
+}
+
+/// An em dash made from two hyphens, which the next Backspace turns back into `--`.
+public struct SmartDashUndo: Equatable, Sendable, YapRedactedDebugOutput {
+    /// Ends with `"—"`.
+    public var expectedTail: String
+    public var deleteCount: Int
+    public var restoredText: String
+    public var documentID: String?
+    public var cursorToken: UInt64
+    public var timestamp: TimeInterval
+
+    public init(
+        expectedTail: String,
+        deleteCount: Int = 1,
+        restoredText: String = "--",
+        documentID: String?,
+        cursorToken: UInt64,
+        timestamp: TimeInterval
+    ) {
+        self.expectedTail = expectedTail
+        self.deleteCount = deleteCount
+        self.restoredText = restoredText
+        self.documentID = documentID
+        self.cursorToken = cursorToken
+        self.timestamp = timestamp
+    }
+
+    public var redactedSummary: String { "SmartDashUndo(delete: \(deleteCount))" }
+}
+
+// MARK: - Reconciliation results
+
+/// How the host's reported context relates to the shadow.
+public enum YapShadowHostRelation: String, Sendable {
+    /// The host ends with the shadow tail.
+    case confirmed
+    /// The host shows a shorter window that agrees with the shadow tail.
+    case truncated
+    /// The host shows a state from before one of Yap's pending edits.
+    case lagging
+    /// The host shows something no pending edit explains.
+    case contradictory
+    /// The host reports no context while the document has text.
+    case unobservable
+    /// The host reports an empty document.
+    case emptyDocument
+}
+
+/// The text before the cursor that typing decisions should use.
+public struct YapEffectiveContext: Equatable, Sendable, YapRedactedDebugOutput {
+    public enum Source: String, Sendable {
+        case host
+        case shadow
+        /// Nothing is known: no host context and no shadow for this document and cursor.
+        case unknown
+    }
+
+    public var text: String
+    public var source: Source
+    /// The first character of `text` is the first character of the field.
+    public var startsAtFieldStart: Bool
+    public var relation: YapShadowHostRelation
+
+    public init(
+        text: String,
+        source: Source,
+        startsAtFieldStart: Bool,
+        relation: YapShadowHostRelation
+    ) {
+        self.text = text
+        self.source = source
+        self.startsAtFieldStart = startsAtFieldStart
+        self.relation = relation
+    }
+
+    /// The cursor is known to sit at the very start of the field.
+    public var isFieldStart: Bool {
+        text.isEmpty && startsAtFieldStart
+    }
+
+    public var redactedSummary: String {
+        "YapEffectiveContext(\(source.rawValue), \(relation.rawValue), \(text.count) graphemes)"
+    }
+}
+
+/// What a reconciliation pass did.
+public enum YapShadowReconcileOutcome: Equatable, Sendable {
+    /// The host reflects every edit. Nothing is pending.
+    case inSync
+    /// The host is behind. Run another pass on the next run loop, and again after the idle
+    /// interval.
+    case lagging(retry: Int)
+    /// The host reports no context. The shadow is kept as it is.
+    case unobservable
+    /// The shadow was thrown away and rebuilt from the host. Undo records are gone.
+    case rebuiltFromHost
+    /// The host reports an empty field. The shadow now sits at the field start.
+    case fieldReset
+    /// The field is secure or restricted: nothing is shadowed.
+    case disabled
+
+    /// Whatever the keyboard remembered about its last edit no longer holds.
+    public var invalidatedRecords: Bool {
+        self == .rebuiltFromHost || self == .fieldReset
+    }
+}
+
+/// Whether a destructive edit may delete an expected tail.
+public enum YapTailVerification: String, Sendable {
+    /// The shadow and the host both end with the expected tail.
+    case verified
+    /// The shadow ends with it, and the host cannot show enough to say: it reports no
+    /// context, or a window shorter than the tail that agrees with it.
+    case trustedLimitedHost
+    /// The shadow ends with it, and the host shows an earlier state of Yap's own edits.
+    case trustedLaggingHost
+    /// The shadow ends with it, but the host shows something unexplained. Reconcile first.
+    case awaitingHost
+    /// The tail is not there, or the record belongs to another document or cursor position.
+    case mismatch
+
+    /// A replacement made while typing (autocorrect on Space, space-eating, a smart dash) may
+    /// go ahead: the tail came from Yap's own journal, so a host that is merely behind does
+    /// not cost the user a correction.
+    public var allowsInFlowEdit: Bool {
+        self == .verified || self == .trustedLimitedHost || self == .trustedLaggingHost
+    }
+
+    /// A Backspace undo may go ahead now. A lagging host waits for reconciliation instead.
+    public var allowsImmediateUndo: Bool {
+        self == .verified || self == .trustedLimitedHost
+    }
+}
+
+// MARK: - Engine
+
+/// The shadow buffer and its reconciliation with the host (spec section 3.5).
+///
+/// WhatsApp, Safari and web views report `documentContextBeforeInput` late, as `nil`, or cut
+/// short. Every edit Yap makes is applied here at once and journalled, so the next key press
+/// decides from what was actually typed, and the host is compared against the journal when it
+/// calls back.
+public struct YapTextShadowEngine: Sendable {
+    /// Reconcile once this long has passed without an edit.
+    public static let idleReconcileInterval: TimeInterval = 0.350
+    /// A host that shows an earlier state of Yap's own edits is not held against the shadow
+    /// until it has had this long to catch up.
+    public static let laggingHostGrace: TimeInterval = 0.350
+    /// A mismatch that survives this many retries rebuilds the shadow from the host.
+    public static let maxMismatchRetries = 2
+
+    public private(set) var shadow = YapTextShadow()
+    /// False in a secure or restricted field, where nothing typed is held.
+    public private(set) var isEnabled = true
+    /// The first character of the tail is the first character of the field.
+    public private(set) var tailStartsAtFieldStart = false
+    public private(set) var mismatchRetries = 0
+
+    public var lastAutoReplacement: LastAutoReplacement?
+    public var autoSpace = AutoSpaceMetadata.inactive
+    public var autoPeriodUndo: AutoPeriodUndo?
+    public var smartDashUndo: SmartDashUndo?
+
+    /// The tail rests on something: a host sync or an edit of Yap's own.
+    private var hasBasis = false
+    private var nextSequence: UInt64 = 1
+
+    public init() {}
+
+    // MARK: Lifecycle
+
+    /// Forgets everything: the tail, the journal and every undo record. Called when the
+    /// keyboard disappears, the document changes, or the field turns out to be restricted.
+    public mutating func wipe() {
+        let token = shadow.cursorToken &+ 1
+        shadow = YapTextShadow(cursorToken: token)
+        tailStartsAtFieldStart = false
+        hasBasis = false
+        mismatchRetries = 0
+        invalidateTransientRecords()
+    }
+
+    /// Starts over for a document. `enabled` is false in a secure or restricted field.
+    public mutating func beginDocument(id: String?, enabled: Bool) {
+        wipe()
+        shadow.documentID = id
+        isEnabled = enabled
+    }
+
+    /// Drops the undo and auto-space records, leaving the tail alone.
+    public mutating func invalidateTransientRecords() {
+        lastAutoReplacement = nil
+        autoSpace = .inactive
+        autoPeriodUndo = nil
+        smartDashUndo = nil
+    }
+
+    /// Whether a record made under `documentID` and `cursorToken` still belongs to this
+    /// document and cursor position.
+    public func isCurrent(documentID: String?, cursorToken: UInt64) -> Bool {
+        isEnabled && documentID == shadow.documentID && cursorToken == shadow.cursorToken
+    }
+
+    // MARK: Local edits
+
+    /// Yap inserted `text` at the cursor.
+    public mutating func recordInsert(_ text: String, now: TimeInterval) {
+        guard isEnabled, !text.isEmpty else { return }
+        let before = shadow.tail
+        shadow.tail += text
+        journal(.insert, before: before, inserted: text, deleted: "", now: now)
+    }
+
+    /// Yap deleted `count` grapheme clusters before the cursor. Returns the part of them the
+    /// shadow knew.
+    @discardableResult
+    public mutating func recordDelete(graphemes count: Int, now: TimeInterval) -> String {
+        guard isEnabled, count > 0 else { return "" }
+        let before = shadow.tail
+        let removed = YapTextClass.tail(before, graphemes: count)
+        shadow.tail.removeLast(removed.count)
+        journal(.delete, before: before, inserted: "", deleted: removed, now: now)
+        return removed
+    }
+
+    /// Yap deleted `count` grapheme clusters and inserted `text` in their place, as one edit.
+    public mutating func recordReplace(deleting count: Int, inserting text: String, now: TimeInterval) {
+        guard isEnabled else { return }
+        let before = shadow.tail
+        let removed = YapTextClass.tail(before, graphemes: max(0, count))
+        shadow.tail.removeLast(removed.count)
+        shadow.tail += text
+        journal(.replace, before: before, inserted: text, deleted: removed, now: now)
+    }
+
+    /// The cursor moved. What came before it is no longer known.
+    public mutating func recordCursorMove() {
+        guard isEnabled else { return }
+        shadow.tail = ""
+        shadow.pendingOperations = []
+        shadow.expectedProxyTail = nil
+        shadow.cursorToken &+= 1
+        tailStartsAtFieldStart = false
+        hasBasis = false
+        mismatchRetries = 0
+        invalidateTransientRecords()
+    }
+
+    private mutating func journal(
+        _ kind: ShadowOperation.OperationKind,
+        before: String,
+        inserted: String,
+        deleted: String,
+        now: TimeInterval
+    ) {
+        if shadow.tail.count > YapTextShadow.maxTailGraphemes {
+            shadow.tail = YapTextClass.tail(shadow.tail, graphemes: YapTextShadow.maxTailGraphemes)
+            tailStartsAtFieldStart = false
+        }
+        shadow.pendingOperations.append(ShadowOperation(
+            sequence: nextSequence,
+            kind: kind,
+            beforeTail: before,
+            afterTail: shadow.tail,
+            inserted: inserted,
+            deleted: deleted,
+            cursorToken: shadow.cursorToken,
+            timestamp: now
+        ))
+        nextSequence &+= 1
+        if shadow.pendingOperations.count > YapTextShadow.maxPendingOperations {
+            shadow.pendingOperations.removeFirst(
+                shadow.pendingOperations.count - YapTextShadow.maxPendingOperations
+            )
+        }
+        shadow.expectedProxyTail = shadow.tail
+        hasBasis = true
+    }
+
+    // MARK: Host comparison
+
+    private enum Match {
+        /// The host shows the current state. `strong` when it ends with the whole tail.
+        case confirmed(strong: Bool)
+        /// The host shows the state after pending operation `index`, or before the first one
+        /// when `index` is -1. `trusted` when that match is more than a coincidence.
+        /// `firstUnconfirmedAt` is when the oldest edit it does not show yet was made.
+        case stale(index: Int, trusted: Bool, firstUnconfirmedAt: TimeInterval)
+        case contradictory
+        case unobservable
+        case emptyDocument
+    }
+
+    private func match(proxyBefore: String?, hasText: Bool) -> Match {
+        let pending = shadow.pendingOperations
+        // `nil` alone never means an empty document.
+        if proxyBefore == nil, hasText { return .unobservable }
+        let proxy = proxyBefore ?? ""
+        if proxy.isEmpty, !hasText, pending.isEmpty || shadow.tail.isEmpty {
+            return .emptyDocument
+        }
+
+        // Some hosts report an empty context right after a line break. That is a window too
+        // short to show anything, not a contradiction.
+        if proxy.isEmpty, hasText, shadow.tail.last?.isNewline ?? false {
+            return .confirmed(strong: false)
+        }
+
+        // Every state the journal knows, oldest first. The last is the current tail.
+        var states = [pending.first?.beforeTail ?? shadow.tail]
+        states.append(contentsOf: pending.map(\.afterTail))
+        let last = states.count - 1
+
+        // The host ends with a journal state. The longest such state is the most specific:
+        // "aaa" then a delete leaves "aa", and a host still showing "aaa" is behind, not current.
+        var best: (index: Int, length: Int)?
+        for (index, state) in states.enumerated() {
+            // An empty state fits any host, so an earlier one only counts when the host is
+            // empty too. The current one counts always: nothing is known, and the host is adopted.
+            if state.isEmpty, index != last, !proxy.isEmpty { continue }
+            guard YapTextClass.ends(proxy, with: state) else { continue }
+            let length = state.count
+            if best == nil || length >= best!.length {
+                best = (index, length)
+            }
+        }
+        if let best {
+            if best.index == last { return .confirmed(strong: true) }
+            return .stale(
+                index: best.index - 1,
+                trusted: true,
+                firstUnconfirmedAt: pending[best.index].timestamp
+            )
+        }
+
+        // The host shows a window shorter than the tail that agrees with it.
+        if !proxy.isEmpty {
+            for index in stride(from: last, through: 0, by: -1) where states[index].hasSuffix(proxy) {
+                return index == last
+                    ? .confirmed(strong: false)
+                    : .stale(index: index - 1, trusted: false, firstUnconfirmedAt: pending[index].timestamp)
+            }
+        }
+        return .contradictory
+    }
+
+    /// The text before the cursor to decide from, given what the host reports right now.
+    ///
+    /// The host is used when it ends with the shadow tail. When it shows an earlier state of
+    /// Yap's own edits the shadow is used. A `nil` context falls back to the shadow only for
+    /// the same document and cursor position, and is never read as an empty document while
+    /// `hasText` is true.
+    public func effectiveContextBefore(
+        proxyBefore: String?,
+        hasText: Bool,
+        documentID: String?,
+        proxyAfter: String? = nil
+    ) -> YapEffectiveContext {
+        let hasTextAfter = !(proxyAfter ?? "").isEmpty
+
+        func hostOnly() -> YapEffectiveContext {
+            if let proxyBefore, !proxyBefore.isEmpty {
+                return YapEffectiveContext(
+                    text: proxyBefore, source: .host, startsAtFieldStart: false, relation: .confirmed
+                )
+            }
+            if !hasText {
+                return YapEffectiveContext(
+                    text: "", source: .host, startsAtFieldStart: true, relation: .emptyDocument
+                )
+            }
+            // An explicit empty context with text after it is the cursor at the very start.
+            if proxyBefore != nil, hasTextAfter {
+                return YapEffectiveContext(
+                    text: "", source: .host, startsAtFieldStart: true, relation: .confirmed
+                )
+            }
+            return YapEffectiveContext(
+                text: "", source: .unknown, startsAtFieldStart: false, relation: .unobservable
+            )
+        }
+
+        func shadowOnly(_ relation: YapShadowHostRelation) -> YapEffectiveContext {
+            YapEffectiveContext(
+                text: shadow.tail,
+                source: .shadow,
+                startsAtFieldStart: tailStartsAtFieldStart,
+                relation: relation
+            )
+        }
+
+        guard isEnabled, documentID == shadow.documentID else { return hostOnly() }
+
+        switch match(proxyBefore: proxyBefore, hasText: hasText) {
+        case .emptyDocument:
+            return YapEffectiveContext(
+                text: "", source: .host, startsAtFieldStart: true, relation: .emptyDocument
+            )
+        case .confirmed(strong: true):
+            let proxy = proxyBefore ?? ""
+            if proxy.isEmpty {
+                return YapEffectiveContext(
+                    text: "",
+                    source: .host,
+                    startsAtFieldStart: tailStartsAtFieldStart || hasTextAfter || !hasText,
+                    relation: .confirmed
+                )
+            }
+            return YapEffectiveContext(
+                text: proxy,
+                source: .host,
+                startsAtFieldStart: tailStartsAtFieldStart && proxy == shadow.tail,
+                relation: .confirmed
+            )
+        case .confirmed(strong: false):
+            return shadowOnly(.truncated)
+        case .stale:
+            return shadowOnly(.lagging)
+        case .contradictory:
+            // With nothing pending there is no lag to explain it: the host changed on its own.
+            return shadow.pendingOperations.isEmpty ? hostOnly() : shadowOnly(.contradictory)
+        case .unobservable:
+            return hasBasis ? shadowOnly(.unobservable) : hostOnly()
+        }
+    }
+
+    /// Compares the host with the journal after a host callback or an idle interval.
+    ///
+    /// A host that is one callback behind is accepted. A mismatch that survives two retries
+    /// drops the pending edits and every undo record, and rebuilds the shadow from the host.
+    @discardableResult
+    public mutating func reconcile(
+        proxyBefore: String?,
+        hasText: Bool,
+        documentID: String?,
+        proxyAfter: String? = nil,
+        now: TimeInterval
+    ) -> YapShadowReconcileOutcome {
+        guard isEnabled else { return .disabled }
+        if documentID != shadow.documentID {
+            wipe()
+            shadow.documentID = documentID
+            adoptHost(proxyBefore: proxyBefore, hasText: hasText, proxyAfter: proxyAfter, now: now)
+            return .rebuiltFromHost
+        }
+
+        switch match(proxyBefore: proxyBefore, hasText: hasText) {
+        case .emptyDocument:
+            let changed = !shadow.tail.isEmpty || !tailStartsAtFieldStart
+            if !shadow.tail.isEmpty {
+                shadow.cursorToken &+= 1
+                invalidateTransientRecords()
+            }
+            shadow.tail = ""
+            shadow.pendingOperations = []
+            shadow.expectedProxyTail = nil
+            shadow.lastHostSync = now
+            tailStartsAtFieldStart = true
+            hasBasis = true
+            mismatchRetries = 0
+            return changed ? .fieldReset : .inSync
+
+        case .confirmed(let strong):
+            let proxy = proxyBefore ?? ""
+            if strong {
+                if proxy.isEmpty {
+                    // The cursor is at the very start when text follows it.
+                    if !(proxyAfter ?? "").isEmpty { tailStartsAtFieldStart = true }
+                } else if proxy.count > shadow.tail.count {
+                    shadow.tail = YapTextClass.tail(proxy, graphemes: YapTextShadow.maxTailGraphemes)
+                    tailStartsAtFieldStart = false
+                }
+            }
+            shadow.pendingOperations = []
+            shadow.expectedProxyTail = nil
+            shadow.lastHostSync = now
+            hasBasis = true
+            mismatchRetries = 0
+            return .inSync
+
+        case .stale(let index, _, let firstUnconfirmedAt):
+            if index >= 0 {
+                // The host caught up part of the way: those edits are confirmed.
+                shadow.pendingOperations.removeFirst(index + 1)
+                shadow.lastHostSync = now
+                mismatchRetries = 0
+                return .lagging(retry: 0)
+            }
+            // A host gets the grace period to show an edit before it counts as a mismatch.
+            if now - firstUnconfirmedAt >= Self.laggingHostGrace {
+                mismatchRetries += 1
+            }
+            if mismatchRetries > Self.maxMismatchRetries {
+                rebuild(proxyBefore: proxyBefore, hasText: hasText, proxyAfter: proxyAfter, now: now)
+                return .rebuiltFromHost
+            }
+            return .lagging(retry: mismatchRetries)
+
+        case .contradictory:
+            if shadow.pendingOperations.isEmpty {
+                rebuild(proxyBefore: proxyBefore, hasText: hasText, proxyAfter: proxyAfter, now: now)
+                return .rebuiltFromHost
+            }
+            mismatchRetries += 1
+            if mismatchRetries > Self.maxMismatchRetries {
+                rebuild(proxyBefore: proxyBefore, hasText: hasText, proxyAfter: proxyAfter, now: now)
+                return .rebuiltFromHost
+            }
+            return .lagging(retry: mismatchRetries)
+
+        case .unobservable:
+            return .unobservable
+        }
+    }
+
+    private mutating func rebuild(
+        proxyBefore: String?,
+        hasText: Bool,
+        proxyAfter: String?,
+        now: TimeInterval
+    ) {
+        shadow.cursorToken &+= 1
+        invalidateTransientRecords()
+        adoptHost(proxyBefore: proxyBefore, hasText: hasText, proxyAfter: proxyAfter, now: now)
+    }
+
+    private mutating func adoptHost(
+        proxyBefore: String?,
+        hasText: Bool,
+        proxyAfter: String?,
+        now: TimeInterval
+    ) {
+        let host = proxyBefore ?? ""
+        shadow.tail = YapTextClass.tail(host, graphemes: YapTextShadow.maxTailGraphemes)
+        shadow.pendingOperations = []
+        shadow.expectedProxyTail = nil
+        shadow.lastHostSync = now
+        // Only an empty document, or an explicit empty context with text after it, is a
+        // known field start.
+        tailStartsAtFieldStart = host.isEmpty && (!hasText || (proxyBefore != nil && !(proxyAfter ?? "").isEmpty))
+        hasBasis = proxyBefore != nil || !hasText
+        mismatchRetries = 0
+    }
+
+    // MARK: Destructive-edit guard
+
+    /// Whether `expected` may be deleted from before the cursor.
+    ///
+    /// The shadow must end with it, under the same document and cursor token. The host must
+    /// end with it too, unless it cannot show that much, or is behind by an edit made within
+    /// the grace period. A host that has ignored an edit for longer is not trusted.
+    public func verifyTail(
+        _ expected: String,
+        proxyBefore: String?,
+        hasText: Bool,
+        documentID: String?,
+        cursorToken: UInt64,
+        now: TimeInterval
+    ) -> YapTailVerification {
+        guard isCurrent(documentID: documentID, cursorToken: cursorToken),
+              !expected.isEmpty,
+              shadow.tail.hasSuffix(expected)
+        else { return .mismatch }
+
+        if let proxyBefore, proxyBefore.hasSuffix(expected) { return .verified }
+
+        switch match(proxyBefore: proxyBefore, hasText: hasText) {
+        case .confirmed(strong: true):
+            return .verified
+        case .confirmed(strong: false):
+            return .trustedLimitedHost
+        case .stale(_, let trusted, let firstUnconfirmedAt):
+            let isRecent = now - firstUnconfirmedAt < Self.laggingHostGrace
+            return trusted && isRecent ? .trustedLaggingHost : .awaitingHost
+        case .unobservable:
+            return hasBasis ? .trustedLimitedHost : .awaitingHost
+        case .contradictory:
+            return shadow.pendingOperations.isEmpty ? .mismatch : .awaitingHost
+        case .emptyDocument:
+            return .mismatch
+        }
+    }
+}

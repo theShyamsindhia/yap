@@ -1914,14 +1914,14 @@ final class PhoneSyncRemoteAndStreamTests: XCTestCase {
         let b = key("B")
         guard case .stream(let first) = store.open(a, mode: .ambient), case .stream(let other) = store.open(b, mode: .dictation)
         else { return XCTFail("not opened") }
-        XCTAssertTrue(store.record(a, token: first.token, seq: 0, reply: .init(text: "hello", seconds: 1)))
+        XCTAssertEqual(store.record(a, token: first.token, seq: 0, reply: .init(text: "hello", seconds: 1)), .kept)
         _ = store.append(b, token: other.token, seq: 0, samples: second)
         let ambientJob = UUID()
         XCTAssertTrue(store.beginWork(a, token: first.token, job: ambientJob))
         XCTAssertEqual(store.purge(), [ambientJob])
         XCTAssertEqual(store.count, 0)
         XCTAssertEqual(store.bufferedSamples, 0)
-        XCTAssertFalse(store.record(a, token: first.token, seq: 1, reply: .init(text: "late", seconds: 1)))
+        XCTAssertEqual(store.record(a, token: first.token, seq: 1, reply: .init(text: "late", seconds: 1)), .gone)
         XCTAssertFalse(store.beginWork(b, token: other.token, job: UUID()))
 
         // The audio of a stream being finished is in one holder, taken once.
@@ -3098,6 +3098,240 @@ final class PhoneSyncRemoteAndStreamTests: XCTestCase {
         XCTAssertTrue(rig.engine.computeJobs.isIdle)
     }
 
+    // MARK: - 14b. A dictation that begins while a piece or a finish is being answered
+
+    /// Not dictating until the engine has asked `ask` times, and dictating from then on: a
+    /// dictation that begins between one look and the next.
+    private func beginDictating(_ rig: Rig, atAsk ask: Int) {
+        rig.compute.with { state in
+            state.dictating = false
+            state.dictationAsks = 0
+            state.dictatingFromAsk = ask
+        }
+    }
+
+    private func endDictating(_ rig: Rig) {
+        rig.compute.with { state in
+            state.dictating = false
+            state.dictationAsks = 0
+            state.dictatingFromAsk = nil
+        }
+    }
+
+    func testAQuietOrShortRoomPieceIsNotCountedOnceThisMacBeginsDictating() async throws {
+        // An Ambient or meeting piece nobody spoke in, or one too short for a word, never goes
+        // to the recognizer, so no compute slot is there to catch a dictation beginning. It is
+        // asked about in the step that counts it instead. The looks, in order: when the piece
+        // arrives (1), when its stream is found or started (2), when it is counted (3).
+        let rig = makeRig(computeBusyWait: 5)
+        let token = try await pair(rig)
+        let busy = ["error": "Mac is busy dictating", "code": "busy"]
+        let pieces: [(what: String, seconds: Double, isSpeech: Bool?)] = [
+            ("nobody spoke", 1, false), ("too short for a word", 0.02, true), ("too short, and not said which", 0.02, nil),
+        ]
+
+        for mode in ["ambient", "meeting"] {
+            // A stream with one piece counted, taken while this Mac had nothing else to do.
+            let held = "HELD-\(mode)"
+            try await equal(try await chunk(rig, token: token, session: held, seq: 0, mode: mode, isSpeech: false).status, 200)
+            let before = try XCTUnwrap(rig.engine.streams.state(of: key(held)))
+            XCTAssertEqual(before.lastSeq, 0)
+            XCTAssertEqual(before.lastReply, PhoneSyncStreamStore.Reply(text: "", seconds: 1))
+
+            for piece in pieces {
+                for ask in [2, 3] {
+                    let what = "\(mode), \(piece.what), dictating from look \(ask)"
+                    // The next piece of that stream: `busy`, at once, and the stream is as it was.
+                    beginDictating(rig, atAsk: ask)
+                    let asked = Date()
+                    let refused = try await chunk(
+                        rig, token: token, session: held, seq: 1, mode: mode, seconds: piece.seconds, isSpeech: piece.isSpeech)
+                    XCTAssertLessThan(Date().timeIntervalSince(asked), 1, what)
+                    XCTAssertEqual(refused.status, 503, what)
+                    XCTAssertEqual(try object(refused) as? [String: String], busy, what)
+                    XCTAssertEqual(IPhoneWire.failure(status: refused.status, body: refused.body), "busy", what)
+                    XCTAssertEqual(rig.compute.with { $0.dictationAsks }, ask, "\(what): found at that look, and nothing after it")
+                    XCTAssertEqual(rig.engine.streams.state(of: key(held)), before, "\(what): the piece was not counted")
+
+                    // The first piece of a new stream: `busy`, and no stream is left behind.
+                    beginDictating(rig, atAsk: ask)
+                    let fresh = try await chunk(
+                        rig, token: token, session: "NEW-\(mode)", seq: 0, mode: mode, seconds: piece.seconds,
+                        isSpeech: piece.isSpeech)
+                    XCTAssertEqual(fresh.status, 503, what)
+                    XCTAssertEqual(try object(fresh) as? [String: String], busy, what)
+                    XCTAssertNil(rig.engine.streams.state(of: key("NEW-\(mode)")), what)
+                    XCTAssertEqual(rig.engine.streams.count, 1, "\(what): only the stream from before")
+                }
+            }
+
+            // A piece this Mac already has, sent again: not acknowledged by a Mac that is dictating.
+            beginDictating(rig, atAsk: 3)
+            let again = try await chunk(rig, token: token, session: held, seq: 0, mode: mode, isSpeech: false)
+            XCTAssertEqual(again.status, 503, mode)
+            XCTAssertEqual(try object(again) as? [String: String], busy, mode)
+            XCTAssertEqual(rig.engine.streams.state(of: key(held)), before, mode)
+
+            // The dictation ends: the piece that was turned away is counted under the number it had.
+            endDictating(rig)
+            for (index, piece) in pieces.enumerated() {
+                let retried = try await chunk(
+                    rig, token: token, session: held, seq: index + 1, mode: mode, seconds: piece.seconds,
+                    isSpeech: piece.isSpeech)
+                XCTAssertEqual(retried.status, 200, "\(mode), \(piece.what)")
+                XCTAssertEqual(try object(retried)["text"] as? String, "", "\(mode), \(piece.what)")
+                XCTAssertNil(try object(retried)["duplicate"], "\(mode), \(piece.what)")
+            }
+            XCTAssertEqual(rig.engine.streams.state(of: key(held))?.lastSeq, pieces.count)
+            try await equal(try await cancel(rig, token: token, session: held).status, 200)
+        }
+        XCTAssertTrue(rig.compute.with { $0.jobs.isEmpty }, "none of these pieces was the recognizer's to read")
+        XCTAssertTrue(rig.engine.computeJobs.isIdle)
+        XCTAssertEqual(rig.engine.streams.count, 0)
+    }
+
+    func testAStreamIsNotFinishedByAMacThatBeganDictating() async throws {
+        // The end of a stream with nothing to recognize (an empty take, an Ambient or meeting
+        // stream) takes no compute slot either. The looks, in order: when the stream is taken
+        // out (1), and before the answer (2).
+        let rig = makeRig(computeBusyWait: 5)
+        let token = try await pair(rig)
+        let busy = ["error": "Mac is busy dictating", "code": "busy"]
+        let streams: [(what: String, mode: String, seconds: Double)] = [
+            ("an empty take", "dictation", 0.02), ("an Ambient stream", "ambient", 1), ("a meeting", "meeting", 1),
+        ]
+
+        for stream in streams {
+            func begin(_ session: String) async throws {
+                endDictating(rig)
+                try await equal(
+                    try await chunk(
+                        rig, token: token, session: session, seq: 0, mode: stream.mode, seconds: stream.seconds,
+                        isSpeech: false
+                    ).status, 200, stream.what)
+                XCTAssertNotNil(rig.engine.streams.state(of: key(session)), stream.what)
+            }
+
+            // With nothing else going on it ends as it always did: 200, and nothing recognized.
+            try await begin("QUIET")
+            try await equal(try await finish(rig, token: token, session: "QUIET", mode: stream.mode).status, 200, stream.what)
+            XCTAssertEqual(rig.engine.streams.count, 0, stream.what)
+
+            for ask in [1, 2] {
+                let what = "\(stream.what), dictating from look \(ask)"
+                try await begin("RACED")
+                beginDictating(rig, atAsk: ask)
+                let asked = Date()
+                let refused = try await finish(rig, token: token, session: "RACED", mode: stream.mode)
+                XCTAssertLessThan(Date().timeIntervalSince(asked), 1, what)
+                XCTAssertEqual(refused.status, 503, what)
+                XCTAssertEqual(try object(refused) as? [String: String], busy, what)
+                XCTAssertEqual(IPhoneWire.failure(status: refused.status, body: refused.body), "busy", what)
+                XCTAssertEqual(rig.compute.with { $0.dictationAsks }, ask, "\(what): found at that look, and nothing after it")
+                // The stream is gone whatever a finish says, and its audio with it.
+                XCTAssertEqual(rig.engine.streams.count, 0, what)
+                XCTAssertEqual(rig.engine.streams.bufferedSamples, 0, what)
+                XCTAssertNil(rig.engine.streams.state(of: key("RACED")), what)
+                endDictating(rig)
+                try await equal(
+                    try code(try await finish(rig, token: token, session: "RACED", mode: stream.mode)), "unknown_session", what)
+            }
+        }
+        XCTAssertTrue(rig.compute.with { $0.jobs.isEmpty }, "there was nothing for the recognizer in any of them")
+
+        // A take the recognizer did read: one more look before the answer, after the slot was
+        // asked for (2), the job was let in (3) and the recognizer was done (4).
+        endDictating(rig)
+        try await equal(try await chunk(rig, token: token, session: "READ", seq: 0, isSpeech: false).status, 200)
+        beginDictating(rig, atAsk: 5)
+        let read = try await finish(rig, token: token, session: "READ")
+        XCTAssertEqual(read.status, 503)
+        XCTAssertEqual(try object(read) as? [String: String], busy)
+        XCTAssertEqual(rig.compute.with { $0.dictationAsks }, 5, "found at the last look, not by the recognizer")
+        XCTAssertEqual(rig.compute.with { $0.jobs.count }, 1)
+        XCTAssertFalse(text(read).contains("thursday"), "what was said is not in a refusal")
+        try await waitFor("everything was let go of") { rig.engine.computeJobs.isIdle && rig.engine.streams.count == 0 }
+        XCTAssertEqual(rig.engine.streams.bufferedSamples, 0)
+
+        // Afterwards everything works as before.
+        endDictating(rig)
+        try await equal(try await chunk(rig, token: token, session: "AFTER", seq: 0, isSpeech: false).status, 200)
+        let after = try await finish(rig, token: token, session: "AFTER")
+        XCTAssertEqual(after.status, 200)
+        XCTAssertEqual(try object(after)["rawText"] as? String, "um ship it on thursday")
+    }
+
+    func testTheStreamStoreTakesNothingWhileThisMacDictates() throws {
+        let store = PhoneSyncStreamStore(maxSessions: 2, idleTimeout: 45)
+        let second = [Float](repeating: 0.5, count: 16_000)
+        let take = key("TAKE")
+        let room = key("ROOM")
+
+        // No stream is started for a Mac that is dictating.
+        guard case .dictating = store.open(take, mode: .dictation, unless: { true }) else { return XCTFail("opened") }
+        XCTAssertEqual(store.count, 0)
+
+        guard case .stream(let ticket) = store.open(take, mode: .dictation) else { return XCTFail("not opened") }
+        guard case .added(let held, _) = store.append(take, token: ticket.token, seq: 0, samples: second) else {
+            return XCTFail("not added")
+        }
+        guard case .stream(let roomTicket) = store.open(room, mode: .ambient) else { return XCTFail("not opened") }
+        let said = PhoneSyncStreamStore.Reply(text: "hello", seconds: 1)
+        XCTAssertEqual(store.record(room, token: roomTicket.token, seq: 0, reply: said), .kept)
+        let roomHeld = try XCTUnwrap(store.state(of: room))
+
+        // Nothing is added, counted or touched: not a new piece, and not one sent again.
+        XCTAssertEqual(store.append(take, token: ticket.token, seq: 1, samples: second, unless: { true }), .dictating)
+        XCTAssertEqual(store.append(take, token: ticket.token, seq: 0, samples: second, unless: { true }), .dictating)
+        XCTAssertEqual(store.state(of: take), held)
+        XCTAssertEqual(store.bufferedSamples, 16_000)
+        let later = PhoneSyncStreamStore.Reply(text: "later", seconds: 2)
+        XCTAssertEqual(store.record(room, token: roomTicket.token, seq: 1, reply: later, unless: { true }), .dictating)
+        XCTAssertEqual(store.state(of: room), roomHeld)
+        guard case .dictating = store.open(take, mode: .dictation, unless: { true }) else { return XCTFail("opened") }
+        XCTAssertFalse(store.mayAnswer(unless: { true }))
+        XCTAssertTrue(store.mayAnswer(unless: { false }))
+        // A stream that is gone is told so only by a Mac that is not dictating.
+        XCTAssertEqual(store.record(room, token: UUID(), seq: 1, reply: later), .gone)
+        XCTAssertEqual(store.record(room, token: UUID(), seq: 1, reply: later, unless: { true }), .dictating)
+
+        // The look and the step are one: while this Mac is being asked, nothing else gets at a
+        // stream, so no dictation is answered for after the look and before the step.
+        let got = DispatchSemaphore(value: 0)
+        var waitedOut = false
+        let appended = store.append(take, token: ticket.token, seq: 1, samples: second, unless: {
+            DispatchQueue.global().async {
+                _ = store.count
+                got.signal()
+            }
+            waitedOut = got.wait(timeout: .now() + 0.3) == .timedOut
+            return false
+        })
+        XCTAssertTrue(waitedOut, "another caller got at the store during the look")
+        XCTAssertEqual(got.wait(timeout: .now() + 5), .success, "and gets at it afterwards")
+        guard case .added(let grown, _) = appended else { return XCTFail("not added") }
+        XCTAssertEqual(grown.bufferedSamples, 32_000)
+
+        // The end of a stream: dropped where it is, audio and all, and its job handed back.
+        let job = UUID()
+        XCTAssertTrue(store.beginWork(take, token: ticket.token, job: job))
+        guard case .dictating(let running) = store.take(take, mode: .dictation, unless: { true }) else {
+            return XCTFail("taken")
+        }
+        XCTAssertEqual(running, job)
+        XCTAssertNil(store.state(of: take))
+        XCTAssertEqual(store.bufferedSamples, 0)
+        XCTAssertEqual(store.count, 1, "its place is free at once: nothing is being finished")
+        // Whatever kind the finish said it was, and whether or not there was a stream.
+        guard case .dictating(let none) = store.take(room, mode: .dictation, unless: { true }) else {
+            return XCTFail("taken")
+        }
+        XCTAssertNil(none)
+        XCTAssertEqual(store.count, 0)
+        guard case .dictating = store.take(key("NONE"), mode: .meeting, unless: { true }) else { return XCTFail("taken") }
+        guard case .missing = store.take(key("NONE"), mode: .meeting) else { return XCTFail("found") }
+    }
+
     // MARK: - 15. The query the iPhone writes
 
     func testRemoteStatusTakesTheQueryTheIPhoneWrites() async throws {
@@ -3421,6 +3655,77 @@ final class PhoneSyncRemoteAndStreamTests: XCTestCase {
         let unkept = PhoneSyncNetwork.macID(hostUUID: nil, seedURL: blocked.appendingPathComponent("seed"))
         XCTAssertTrue(isHashed(unkept), unkept)
         XCTAssertNotNil(PhoneSyncNetwork.hostUUID(), "this Mac says which one it is")
+    }
+
+    func testThisMacsSeedIsMadeOnceHoweverManyAskAndIsThisUsersAlone() throws {
+        let manager = FileManager.default
+        func mode(_ url: URL) throws -> Int {
+            try XCTUnwrap(manager.attributesOfItem(atPath: url.path)[.posixPermissions] as? NSNumber).intValue
+        }
+        /// What `count` callers asking in the same instant are each told.
+        func askedAtOnce(_ count: Int, seedURL: URL) -> [String] {
+            let lock = NSLock()
+            var ids: [String] = []
+            DispatchQueue.concurrentPerform(iterations: count) { _ in
+                let id = PhoneSyncNetwork.macID(hostUUID: nil, seedURL: seedURL)
+                lock.lock()
+                ids.append(id)
+                lock.unlock()
+            }
+            return ids
+        }
+
+        // No seed yet, and many ask at once: one seed is made, and everyone is told the same.
+        for round in 0..<12 {
+            let seedURL = tmp.appendingPathComponent("at-once-\(round)/phone-sync-mac-id-seed")
+            let ids = askedAtOnce(32, seedURL: seedURL)
+            XCTAssertEqual(ids.count, 32)
+            XCTAssertEqual(Set(ids).count, 1, "round \(round): this Mac was named more than once")
+            let seed = try String(contentsOf: seedURL, encoding: .utf8)
+            XCTAssertEqual(seed.count, 64)
+            XCTAssertEqual(ids.first, PhoneSyncText.stableID("yap.mac.v1", seed), "the one that was kept")
+            XCTAssertEqual(try mode(seedURL), 0o600)
+            XCTAssertEqual(PhoneSyncNetwork.macID(hostUUID: nil, seedURL: seedURL), ids.first, "and the next launch")
+        }
+
+        // Nowhere to keep a seed: still one Mac, for as long as Yap runs.
+        let blocked = tmp.appendingPathComponent("a-file")
+        try Data("x".utf8).write(to: blocked)
+        let unkeptURL = blocked.appendingPathComponent("seed")
+        let unkept = askedAtOnce(32, seedURL: unkeptURL)
+        XCTAssertEqual(Set(unkept).count, 1)
+        XCTAssertEqual(PhoneSyncNetwork.macID(hostUUID: nil, seedURL: unkeptURL), unkept.first)
+        XCTAssertFalse(manager.fileExists(atPath: unkeptURL.path))
+        // Once there is somewhere to keep it, that same seed is what is kept.
+        try manager.removeItem(at: blocked)
+        XCTAssertEqual(PhoneSyncNetwork.macID(hostUUID: nil, seedURL: unkeptURL), unkept.first)
+        let late = try String(contentsOf: unkeptURL, encoding: .utf8)
+        XCTAssertEqual(PhoneSyncText.stableID("yap.mac.v1", late), unkept.first)
+        XCTAssertEqual(try mode(unkeptURL), 0o600)
+
+        // A seed kept with more allowed than this user reading it: put right, and still the seed.
+        let seed = String(repeating: "0a1b2c3d", count: 8)
+        for loose in [0o644, 0o664, 0o666, 0o640, 0o604, 0o400, 0o700] {
+            let seedURL = tmp.appendingPathComponent("loose-\(String(loose, radix: 8))/phone-sync-mac-id-seed")
+            try manager.createDirectory(at: seedURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data(seed.utf8).write(to: seedURL)
+            try manager.setAttributes([.posixPermissions: loose], ofItemAtPath: seedURL.path)
+            XCTAssertEqual(try mode(seedURL), loose, "as it was left")
+            let id = PhoneSyncNetwork.macID(hostUUID: nil, seedURL: seedURL)
+            let what = "0o\(String(loose, radix: 8))"
+            XCTAssertEqual(id, PhoneSyncText.stableID("yap.mac.v1", seed), "\(what): the same Mac as before")
+            XCTAssertEqual(try mode(seedURL), 0o600, what)
+            XCTAssertEqual(try String(contentsOf: seedURL, encoding: .utf8), seed, "\(what): the seed was not made again")
+            XCTAssertEqual(PhoneSyncNetwork.macID(hostUUID: nil, seedURL: seedURL), id, what)
+            XCTAssertEqual(try mode(seedURL), 0o600, what)
+        }
+        // And many asking at once of a seed kept loosely: the same Mac, told to everyone.
+        let sharedURL = tmp.appendingPathComponent("loose-at-once/phone-sync-mac-id-seed")
+        try manager.createDirectory(at: sharedURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data(seed.utf8).write(to: sharedURL)
+        try manager.setAttributes([.posixPermissions: 0o644], ofItemAtPath: sharedURL.path)
+        XCTAssertEqual(Set(askedAtOnce(32, seedURL: sharedURL)), [PhoneSyncText.stableID("yap.mac.v1", seed)])
+        XCTAssertEqual(try mode(sharedURL), 0o600)
     }
 }
 

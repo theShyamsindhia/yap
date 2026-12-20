@@ -40,24 +40,55 @@ enum PhoneSyncNetwork {
         PhoneSyncText.stableID("yap.mac.v1", hostUUID ?? macIDSeed(at: seedURL))
     }
 
-    /// The seed kept at `url`: 64 hex digits, made once. One that cannot be kept still names
-    /// this Mac for as long as Yap runs.
+    /// One caller at a time reads the seed or makes it, so two that ask at once are told the
+    /// same thing: without it each could find no seed, make its own, and name this Mac twice.
+    private static let macIDSeedLock = NSLock()
+    /// Seeds that could not be kept, by where they were to go. Guarded by `macIDSeedLock`.
+    private static var unkeptMacIDSeeds: [String: String] = [:]
+
+    /// The seed kept at `url`: 64 hex digits, made once, and this user's alone to read. One
+    /// that cannot be kept still names this Mac for as long as Yap runs.
     static func macIDSeed(at url: URL) -> String {
+        let manager = FileManager.default
+        let path = url.standardizedFileURL.path
+        /// Only this user reads the seed: one kept before, or by something else, with more
+        /// allowed than that is put right.
+        func keepPrivate() {
+            let mode = (try? manager.attributesOfItem(atPath: url.path))?[.posixPermissions] as? NSNumber
+            guard mode?.intValue != 0o600 else { return }
+            do {
+                try manager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+            } catch {
+                Log.info("phone sync: could not make this Mac's identifier private (\(type(of: error)))")
+            }
+        }
         func kept() -> String? {
             guard let data = try? Data(contentsOf: url), data.count <= 256 else { return nil }
             let seed = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
             let hex = seed.utf8.allSatisfy { ($0 >= 0x30 && $0 <= 0x39) || ($0 >= 0x61 && $0 <= 0x66) }
             return seed.utf8.count == 64 && hex ? seed : nil
         }
-        if let seed = kept() { return seed }
-        let seed = PhoneSyncCrypto.makeToken()
-        let manager = FileManager.default
+
+        macIDSeedLock.lock()
+        defer { macIDSeedLock.unlock() }
+        if let seed = kept() {
+            keepPrivate()
+            unkeptMacIDSeeds[path] = nil
+            return seed
+        }
+        // One that could not be kept the last time is tried again, not made again.
+        let remembered = unkeptMacIDSeeds[path]
+        let seed = remembered ?? PhoneSyncCrypto.makeToken()
         try? manager.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         do {
             try Data(seed.utf8).write(to: url, options: .atomic)
-            try? manager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+            keepPrivate()
+            unkeptMacIDSeeds[path] = nil
         } catch {
-            Log.info("phone sync: could not keep this Mac's identifier (\(type(of: error)))")
+            unkeptMacIDSeeds[path] = seed
+            if remembered == nil {
+                Log.info("phone sync: could not keep this Mac's identifier (\(type(of: error)))")
+            }
         }
         return seed
     }

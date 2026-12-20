@@ -5628,6 +5628,105 @@ final class PhoneSyncTests: XCTestCase {
         XCTAssertEqual(server.heldLargeBodies, 0, "none of them was given room")
     }
 
+    func testRefusedStrangersHoldNoneOfThePlacesAPairedIPhoneNeeds() async throws {
+        let rig = makeRig()
+        let token = try await pair(rig)
+        let (server, port) = try await startServer(rig.engine)
+        defer { server.stop() }
+        let places = YapPhoneSyncServer.maxConnections
+        XCTAssertEqual(places, 8)
+        XCTAssertLessThanOrEqual(YapPhoneSyncServer.lingerTimeout, 1, "even a paired iPhone is read from only briefly")
+        let small = PhoneSyncProtocol.maxBodyBytes
+        let large = PhoneSyncProtocol.maxComputeBodyBytes
+        let evil = "https://evil.example"
+
+        func head(_ path: String, token: String? = nil, origin: String? = nil, length: Int) -> Data {
+            let authorization = token.map { "Authorization: Bearer \($0)\r\n" } ?? ""
+            let from = origin.map { "Origin: \($0)\r\n" } ?? ""
+            return Data("POST \(path) HTTP/1.1\r\nHost: x\r\n\(authorization)\(from)Content-Length: \(length)\r\n\r\n".utf8)
+        }
+
+        // Every way of being refused before a body is read, by someone who is not a paired
+        // iPhone: no token, a token nobody was given, a web page (even one with a good token),
+        // a photo from a stranger, more than anyone may send, and something that is not HTTP.
+        let refusals: [(what: String, head: Data, reply: String)] = [
+            ("no token", head("/v1/sync", length: large + 1), "HTTP/1.1 401 Unauthorized\r\n"),
+            ("a forged token", head(PhoneSyncComputeRoute.transcribe, token: PhoneSyncCrypto.makeToken(), length: large + 1),
+             "HTTP/1.1 401 Unauthorized\r\n"),
+            ("a web page", head("/v1/sync", origin: evil, length: small + 1), "HTTP/1.1 403 Forbidden\r\n"),
+            ("a web page with a paired token", head(PhoneSyncComputeRoute.polish, token: token, origin: evil, length: large + 1),
+             "HTTP/1.1 403 Forbidden\r\n"),
+            ("a stranger's photo", head(PhoneSyncMedia.path, length: 4 * 1024 * 1024), "HTTP/1.1 401 Unauthorized\r\n"),
+            ("a web page's photo", head(PhoneSyncMedia.path, token: token, origin: evil, length: 64), "HTTP/1.1 403 Forbidden\r\n"),
+            ("too much for anyone", head("/v1/pair", length: small + 1), "HTTP/1.1 413 Content Too Large\r\n"),
+            ("not HTTP", Data("NOT HTTP AT ALL\r\n\r\n".utf8), "HTTP/1.1 400 Bad Request\r\n"),
+        ]
+        XCTAssertEqual(refusals.count, places)
+
+        // Three times as many of them as there are places, one straight after another. Each
+        // announces a body it never sends and none of them hangs up. Were any still being read
+        // from, the ninth would find no place left and hear nothing.
+        var strangers: [Caller] = []
+        for index in 0..<(3 * places) {
+            let refusal = refusals[index % refusals.count]
+            let stranger = Caller(port: port)
+            strangers.append(stranger)
+            await stranger.send(refusal.head)
+            let reply = await stranger.reply()
+            XCTAssertTrue(reply.hasPrefix(refusal.reply), "\(index) \(refusal.what): \(reply)")
+            XCTAssertTrue(reply.contains("Connection: close\r\n"), "\(index) \(refusal.what): \(reply)")
+        }
+
+        // The paired iPhone is answered straight away, with all of them still connected.
+        let payload: [String: Any] = ["deviceId": "IPHONE-1", "deviceName": "Raj’s iPhone", "since": 0]
+        let synced = try await http("POST", "/v1/sync", port: port, token: token, json: payload)
+        XCTAssertEqual(synced.status, 200)
+        let ping = try await http("GET", "/v1/ping", port: port)
+        XCTAssertEqual(ping.status, 200)
+        try await waitFor("no stranger has a place") { server.openConnections == 0 }
+        XCTAssertEqual(server.heldLargeBodies, 0)
+
+        // The same at once: a crowd of them connects together, and the moment each is answered
+        // its place is free. However many get in, none is left holding one.
+        let crowd = (0..<(3 * places)).map { _ in Caller(port: port) }
+        await withTaskGroup(of: Void.self) { group in
+            for (index, stranger) in crowd.enumerated() {
+                let refusal = refusals[index % refusals.count]
+                group.addTask {
+                    await stranger.send(refusal.head)
+                    let reply = await stranger.reply(timeout: 5)
+                    // One that found all eight places taken for that instant hears nothing.
+                    XCTAssertTrue(reply.isEmpty || reply.hasPrefix(refusal.reply), "\(refusal.what): \(reply)")
+                }
+            }
+        }
+        try await waitFor("the crowd has no place either") { server.openConnections == 0 }
+        let after = try await http("POST", "/v1/sync", port: port, token: token, json: payload)
+        XCTAssertEqual(after.status, 200)
+
+        // A paired iPhone that announces too much is the one caller still read from, so that
+        // its 413 reaches it with its body on the way. And only for a moment: it never hangs
+        // up here, and its place comes back by itself.
+        let iPhone = Caller(port: port)
+        await iPhone.send(head("/v1/sync", token: token, length: small + 1) + Data(repeating: 0x41, count: 256 * 1024))
+        let tooMuch = await iPhone.reply()
+        XCTAssertTrue(tooMuch.hasPrefix("HTTP/1.1 413 Content Too Large\r\n"), tooMuch)
+        XCTAssertTrue(tooMuch.hasSuffix("{\"error\":\"Request body is larger than 2 MB\"}"), tooMuch)
+        try await waitFor("the linger ran out") { server.openConnections == 0 }
+        // An iPhone that was unpaired is a stranger again, and is not read from.
+        rig.engine.devices.unpair(deviceId: "IPHONE-1")
+        for index in 0..<(2 * places) {
+            let unpaired = Caller(port: port)
+            strangers.append(unpaired)
+            await unpaired.send(head("/v1/sync", token: token, length: small + 1))
+            let reply = await unpaired.reply()
+            XCTAssertTrue(reply.hasPrefix("HTTP/1.1 401 Unauthorized\r\n"), "\(index): \(reply)")
+        }
+        let stillThere = try await http("GET", "/v1/ping", port: port)
+        XCTAssertEqual(stillThere.status, 200)
+        for stranger in strangers + crowd + [iPhone] { stranger.hangUp() }
+    }
+
     func testPingAndCapabilitiesSayWhenThisMacIsBusy() async throws {
         let rig = makeRig()
         let token = try await pair(rig)

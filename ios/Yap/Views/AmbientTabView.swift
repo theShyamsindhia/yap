@@ -132,6 +132,20 @@ struct AmbientTabView: View {
             }
             .accessibilityIdentifier("meeting_toggle_button")
 
+            if model.activeMeeting != nil {
+                // The same Pause the meeting's Live Activity has.
+                Button {
+                    model.setMeetingPaused(!model.isMeetingPaused)
+                } label: {
+                    controlLabel(
+                        model.isMeetingPaused ? "Resume Meeting" : "Pause Meeting",
+                        detail: model.isMeetingPaused ? "Nothing is being recorded" : "Stops recording until you resume",
+                        systemImage: model.isMeetingPaused ? "play.fill" : "pause.fill"
+                    )
+                }
+                .accessibilityIdentifier("meeting_pause_button")
+            }
+
             if model.canMarkMoment {
                 Button {
                     model.markMoment()
@@ -181,6 +195,7 @@ struct AmbientTabView: View {
 
     private var meetingDetail: String {
         guard let meeting = model.activeMeeting else { return "Saves what's said as a meeting" }
+        if model.isMeetingPaused { return "Paused" }
         return "Recording since \(meeting.startedAt.formatted(date: .omitted, time: .shortened))"
     }
 

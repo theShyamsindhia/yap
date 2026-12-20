@@ -440,7 +440,10 @@ public enum YapKeyboardDirectInsert {
 /// Whether Yap is taking an Action Button dictation right now, for the Yap Dictate control
 /// in Control Center and on the Lock Screen.
 public struct YapDictationActivityState: Codable, Equatable, Sendable {
-    /// A dictation can run for ten minutes; a flag older than that was left by a crash.
+    /// A flag that has not been written for this long was left by a crash. Yap writes it
+    /// again every minute for as long as a dictation is recording or paused
+    /// (`YapControlActivityPublisher`), so one that is still going never gets this old,
+    /// however long its pauses make it.
     public static let lifetime: TimeInterval = 11 * 60
 
     public var isDictating: Bool

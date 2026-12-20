@@ -671,7 +671,9 @@ final class MeetingController: @unchecked Sendable {
     /// Read from current config so Manual Meetings honor the Screen Context setting dynamically.
     var isScreenContextEnabled: () -> Bool = { Config.load().screenContext }
 
-    private(set) var isRecording = false
+    private(set) var isRecording = false {
+        didSet { mirrorLiveMeeting() }
+    }
     private(set) var isPaused = false
     private var activeSoloPauseEvent: MeetingPauseEvent?
     var localDisplayName: String = "You"
@@ -683,9 +685,13 @@ final class MeetingController: @unchecked Sendable {
     private(set) var elapsedSeconds: Double = 0
     private(set) var systemAudioWarning = false
     private(set) var liveSegments: [MeetingSegment] = []
-    private(set) var liveSessionStartedAt: Date?
+    private(set) var liveSessionStartedAt: Date? {
+        didSet { mirrorLiveMeeting() }
+    }
     private(set) var liveSessionBaseSeconds: Double = 0
-    private(set) var activeSessionID: String?
+    private(set) var activeSessionID: String? {
+        didSet { mirrorLiveMeeting() }
+    }
     private(set) var activeTitle: String = ""
     private(set) var activeCaptureMode: MeetingCaptureMode = .dualChannel
     private var activeSetupProcess: Process?
@@ -715,6 +721,15 @@ final class MeetingController: @unchecked Sendable {
 
     /// Precise meeting clock (paused time excluded) for pinning moments; not the 1 Hz UI value.
     var currentSessionSeconds: Double { isRecording ? recorder.elapsedSeconds : elapsedSeconds }
+
+    /// Which meeting is being recorded, for threads that cannot ask the main one: `POST /v1/media`
+    /// reads it on its own queue when it files a photo. Kept in step by the three properties that
+    /// say a meeting is live, at the moment each changes, so it is never a start or a stop behind.
+    let liveMeeting = PhoneSyncLiveMeetingSnapshot()
+
+    private func mirrorLiveMeeting() {
+        liveMeeting.update(isRecording: isRecording, sessionID: activeSessionID, startedAt: liveSessionStartedAt)
+    }
 
     /// Snapshot of the actively recording meeting for Quick Catch-Up (5 / 10 / 15 min summary).
     func liveRecapInput() -> LiveMeetingRecapInput? {

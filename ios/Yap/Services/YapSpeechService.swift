@@ -532,7 +532,12 @@ final class YapSpeechService: NSObject, ObservableObject {
     @Published var isSpeakingCatchUp: Bool = false
     /// The audio engine is running and ready to capture immediately.
     @Published private(set) var isEngineHot: Bool = false {
-        didSet { noteAmbientCapturePause() }
+        didSet {
+            noteAmbientCapturePause()
+            if isEngineHot, !oldValue, isAmbientCaptureInterrupted {
+                settleInterruptionSoon()
+            }
+        }
     }
 
     /// Called when iOS takes the engine away (a call, another app recording, a media-services reset).
@@ -541,6 +546,18 @@ final class YapSpeechService: NSObject, ObservableObject {
     /// when it comes back. A meeting's clock stands still in between.
     var onAmbientCapturePausedChanged: ((Bool) -> Void)?
     private var reportedAmbientCapturePause = false
+    /// Asked when an interruption is over, before the microphone is brought back, with
+    /// whether iOS said the audio may resume. Whoever owns Ambient Listening ends it here
+    /// when it is not to be picked up again ("Resume After Calls & Dictation"), and answers
+    /// whether the engine is still to be started: `YapAmbientResumePolicy`.
+    var onInterruptionEnded: ((_ systemAllowsResume: Bool) -> Bool)?
+    /// iOS interrupted a running capture (a call, Siri, another app recording), and that
+    /// interruption has not been answered yet. iOS does not always say when one is over.
+    ///
+    /// For as long as this holds the capture takes nothing in (`.interruption` on its
+    /// gate), whatever brings the engine back: nothing is heard again before
+    /// `onInterruptionEnded` has had its say.
+    private(set) var isAmbientCaptureInterrupted = false
 
     /// Paired Mac Compute, when the app has it. See the extension at the end of this file.
     var pairedMacCompute: YapPairedMacComputeHook?
@@ -1031,6 +1048,56 @@ final class YapSpeechService: NSObject, ObservableObject {
         }
     }
 
+    /// An interruption is over: a call ended, Siri is done, another app stopped recording.
+    /// Called for iOS's own notice of it, and by the app when Yap comes back to the
+    /// foreground with a capture still interrupted, since that notice is not always sent.
+    ///
+    /// The owner of Ambient Listening is asked first (`onInterruptionEnded`). With "Resume
+    /// After Calls & Dictation" off it ends Ambient Listening there, so the engine is only
+    /// brought back for what is left: a meeting being recorded, or the keyboard's bridge.
+    /// Returns whether the engine is running again.
+    @discardableResult
+    func interruptionEnded(systemAllowsResume: Bool) -> Bool {
+        answerInterruption(systemAllowsResume: systemAllowsResume) ? reviveEngineIfNeeded() : false
+    }
+
+    /// An interruption began while Ambient Listening or a meeting was being captured.
+    /// The capture is held from here until the interruption is answered.
+    private func ambientCaptureWasInterrupted() {
+        guard isAmbientCapturing else { return }
+        isAmbientCaptureInterrupted = true
+        ambientBox.setPaused(true, reason: .interruption)
+    }
+
+    /// Asks the owner of Ambient Listening what happens now, and lets the capture take
+    /// audio in again if it is still there. Returns whether the engine may be started.
+    private func answerInterruption(systemAllowsResume: Bool) -> Bool {
+        isAmbientCaptureInterrupted = false
+        let mayRevive = onInterruptionEnded?(systemAllowsResume) ?? systemAllowsResume
+        // Does nothing when the capture was ended just now.
+        ambientBox.setPaused(false, reason: .interruption)
+        return mayRevive
+    }
+
+    /// The engine is running again with an interruption still unanswered: something else
+    /// brought it back (a dictation, the keyboard's bridge) before iOS said the
+    /// interruption was over. Answered a moment later, outside whatever started the
+    /// engine; the capture is held until then.
+    private func settleInterruptionSoon() {
+        Task { @MainActor [weak self] in
+            guard let self, self.isAmbientCaptureInterrupted, self.isEngineHot else { return }
+            let wasCapturing = self.isAmbientCapturing
+            let mayRevive = self.answerInterruption(systemAllowsResume: true)
+            yapLog(.audio, "interruption.settled", [
+                "ambient_ended": wasCapturing && !self.isAmbientCapturing
+            ])
+            if !mayRevive {
+                // Nothing is left that wants the engine.
+                self.releaseEngineIfIdle()
+            }
+        }
+    }
+
     func stopKeepingWarm() {
         keepsEngineWarm = false
         releaseEngineIfIdle()
@@ -1074,13 +1141,17 @@ final class YapSpeechService: NSObject, ObservableObject {
             switch type {
             case .began:
                 yapLog(.audio, "interruption.began", ["engine_hot": self.isEngineHot])
+                self.ambientCaptureWasInterrupted()
                 self.engineWasLost()
             case .ended:
                 let options = AVAudioSession.InterruptionOptions(rawValue: rawOptions)
-                let revived = options.contains(.shouldResume) ? self.reviveEngineIfNeeded() : false
+                let wasCapturing = self.isAmbientCapturing
+                let revived = self.interruptionEnded(systemAllowsResume: options.contains(.shouldResume))
                 yapLog(.audio, "interruption.ended", [
                     "should_resume": options.contains(.shouldResume),
-                    "revived": revived
+                    "revived": revived,
+                    // "Resume After Calls & Dictation" is off: the capture ended instead.
+                    "ambient_ended": wasCapturing && !self.isAmbientCapturing
                 ])
             @unknown default:
                 break
@@ -1097,6 +1168,12 @@ final class YapSpeechService: NSObject, ObservableObject {
             guard !self.audioEngine.isRunning else { return }
             let dictating = self.active != nil
             yapLog(.audio, "route.changed", ["dictating": dictating, "route": Self.routeDescription])
+            // A capture that a call interrupted is not picked up here against "Resume
+            // After Calls & Dictation": the route changing is answered like the call ending.
+            if self.isAmbientCaptureInterrupted,
+               !self.answerInterruption(systemAllowsResume: true), !dictating {
+                return
+            }
             do {
                 // A new engine on the new route. A dictation in progress carries on into
                 // the same buffer: connecting AirPods no longer ends it.
@@ -1306,6 +1383,8 @@ final class YapSpeechService: NSObject, ObservableObject {
         onSound: @escaping @MainActor ([YapDetectedSound], Date) -> Void
     ) {
         isAmbientCapturing = true
+        // A new capture: an interruption of the one before it is not this one's.
+        isAmbientCaptureInterrupted = false
         yapLog(.audio, "ambient.capture_started", [
             "parakeet": canUseParakeet(preferredEngine()),
             "sound_tagger": YapSoundEventDetector.shared.isAvailable,
@@ -1383,6 +1462,7 @@ final class YapSpeechService: NSObject, ObservableObject {
         let wasRunning = ambientStartup.stop()
         guard wasRunning || isAmbientCapturing else { return }
         isAmbientCapturing = false
+        isAmbientCaptureInterrupted = false
         yapLog(.audio, "ambient.capture_stopped")
         // Hands over whatever was being said and ends the stream `ambientTask` is
         // reading. The task is not cancelled: it reads the stream to its end, and

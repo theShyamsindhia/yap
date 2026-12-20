@@ -265,8 +265,8 @@ final class YapAppModel: ObservableObject {
     private var simulatedMeetingTicks = 0
     #endif
     private var ambientStartedAt: Date?
-    /// "Auto-Start on App Open" has had its one look this launch.
-    private var didConsiderAmbientAutoStart = false
+    /// "Auto-Start on App Open": one look per launch.
+    private var ambientAutoStart = YapAmbientAutoStart()
     /// The session that just ended, so its last words still land in it.
     private var ambientEndedAt: Date?
     private var bridgeStartedAt: Date?
@@ -316,6 +316,11 @@ final class YapAppModel: ObservableObject {
         // A call, or another app recording: the meeting's clock stands still for it.
         speechService.onAmbientCapturePausedChanged = { [weak self] paused in
             self?.setMeetingClockPaused(paused, reason: .interruption)
+        }
+        // The call is over. "Resume After Calls & Dictation" says whether Ambient Listening
+        // is picked up again.
+        speechService.onInterruptionEnded = { [weak self] systemAllowsResume in
+            self?.microphoneCameBack(systemAllowsResume: systemAllowsResume) ?? systemAllowsResume
         }
         sync.isAutoSyncEnabled = { [weak self] in
             self?.settings.autoSyncEnabled ?? true
@@ -384,7 +389,13 @@ final class YapAppModel: ObservableObject {
         // Bring the microphone engine back if iOS took it while Yap was in the background.
         let bridgeIsDue = bridgeWarmUntil.map { Date() < $0 } ?? false
         if !speechService.isEngineHot, bridgeIsDue || speechService.isAmbientCapturing {
-            if speechService.reviveEngineIfNeeded() {
+            // A capture that a call interrupted, with no word from iOS that the call is
+            // over: this is where it ends. It is answered as an interruption, so "Resume
+            // After Calls & Dictation" holds here as it does there.
+            let revived = speechService.isAmbientCaptureInterrupted
+                ? speechService.interruptionEnded(systemAllowsResume: true)
+                : speechService.reviveEngineIfNeeded()
+            if revived {
                 bridgeTick()
             }
         }
@@ -1765,14 +1776,45 @@ final class YapAppModel: ObservableObject {
         }
     }
 
+    /// iOS has given the microphone back after a call, Siri, or another app's recording.
+    /// With "Resume After Calls & Dictation" off, Ambient Listening ends here instead of
+    /// being picked up again: it is turned off the way the Stop button turns it off, its
+    /// session is saved, and its Live Activity goes. A meeting that is being recorded is
+    /// not Ambient Listening and carries on. Returns whether the audio engine is to be
+    /// brought back (`YapAmbientResumePolicy`).
+    private func microphoneCameBack(systemAllowsResume: Bool) -> Bool {
+        let decision = YapAmbientResumePolicy.afterInterruption(
+            autoResume: settings.autoResumeAmbientAfterInterruption,
+            isAmbientListening: isAmbientListening,
+            isMeetingActive: activeMeeting != nil,
+            keepsBridgeWarm: speechService.keepsEngineWarm,
+            systemAllowsResume: systemAllowsResume
+        )
+        if decision.endsAmbientListening {
+            yapLog(.app, "ambient.not_resumed", [
+                "meeting": activeMeeting != nil,
+                "should_resume": systemAllowsResume
+            ])
+            toggleAmbientListening()
+            ambientStatusMessage = YapAmbientResumePolicy.stoppedMessage
+            refreshLiveActivity()
+        }
+        return decision.revivesEngine
+    }
+
     /// "Auto-Start on App Open": Ambient Listening comes on when Yap is opened, once per
     /// launch. Not while something else has the microphone or the screen: a dictation, the
-    /// keyboard waiting for one, or the Action Button's sheet.
+    /// keyboard waiting for one, or the Action Button's sheet. Asked at launch, or once the
+    /// setup guide is off the screen when that was shown first.
     func startAmbientAtLaunchIfAsked() {
-        guard settings.autoStartAmbientOnLaunch, !didConsiderAmbientAutoStart else { return }
-        didConsiderAmbientAutoStart = true
-        guard !isAmbientListening, activeMeeting == nil,
-              !isDictating, !showsReturnToAppHint, quickDictate == nil, islandDictation == nil else { return }
+        let starts = ambientAutoStart.consider(
+            isEnabled: settings.autoStartAmbientOnLaunch,
+            isAmbientListening: isAmbientListening,
+            isMeetingActive: activeMeeting != nil,
+            isMicrophoneOrScreenTaken: isDictating || showsReturnToAppHint
+                || quickDictate != nil || islandDictation != nil
+        )
+        guard starts else { return }
         yapLog(.app, "ambient.auto_start")
         toggleAmbientListening()
     }

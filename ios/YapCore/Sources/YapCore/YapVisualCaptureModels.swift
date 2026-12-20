@@ -1015,18 +1015,26 @@ public extension YapLocalVibesBuilder {
     /// sent, the Mac's cover of that day is a copy of it, and `GET /v1/vibes` names it like
     /// any other artwork; it would be drawn the moment the photo here is held back.
     ///
+    /// With "Real-Photo Day Covers" off (`useRealPhotoDayCovers`), no photo is a cover: a
+    /// day keeps the cover the Mac painted for it, or its colors when there is none. The
+    /// Mac's cover of a day is a copy of the photo once the photo was sent to be one, so
+    /// that copy and its caption are left out as well, and the day shows its colors.
+    /// Nothing changes about what Privacy Lock hides: that is taken out first, either way.
+    ///
     /// - Parameters:
     ///   - privateCoverArtworkIDs: the Mac's artwork of days whose cover it made from a
     ///     photo the lock hides (`YapSharedStore.privateCoverArtworkIDs`). It names the days
     ///     whose photo is no longer on this iPhone; the ones in `moments` are found here.
     ///   - privateCoverDays: the days such a photo was sent to the Mac to be the cover of
     ///     (`YapSharedStore.privateCoverDays`), answered for or not, still here or not.
+    ///   - useRealPhotoDayCovers: `YapSettings.useRealPhotoDayCovers`.
     static func applyingDayCovers(
         to snapshot: YapVibesSnapshot,
         moments: [YapVisualMoment],
         privacyLockEnabled: Bool,
         privateCoverArtworkIDs: Set<String> = [],
         privateCoverDays: [YapPrivateCoverDay] = [],
+        useRealPhotoDayCovers: Bool = true,
         now: Date = Date(),
         calendar: Calendar = .current
     ) -> YapVibesSnapshot {
@@ -1049,11 +1057,23 @@ public extension YapLocalVibesBuilder {
                 }
             }
         }
+        // The Mac's covers that are a photo from this iPhone: the photo is a cover now, and
+        // the Mac has said it made the day's cover from it. A photo that was a cover once
+        // names its day's artwork too, and that day may have a painted cover again.
+        var photoArtwork = Set<String>()
+        if !useRealPhotoDayCovers {
+            for moment in moments where moment.becomesCoverOnMac {
+                if let artwork = moment.macReceipt?.coverArtworkId {
+                    photoArtwork.insert(artwork)
+                }
+            }
+        }
         copy.days = copy.days.map { day in
             var day = day
             // Only this function names a local cover.
             day.localCoverFilename = nil
-            if lockedDays.contains(day.date) || day.artworkId.map(lockedArtwork.contains) == true {
+            let isLocked = lockedDays.contains(day.date) || day.artworkId.map(lockedArtwork.contains) == true
+            if isLocked || day.artworkId.map(photoArtwork.contains) == true {
                 day.artworkId = nil
                 day.artworkEtag = nil
                 day.artworkSource = nil
@@ -1062,6 +1082,8 @@ public extension YapLocalVibesBuilder {
             }
             return day
         }
+        // No photo is put on a day. What the lock hides is out already.
+        guard useRealPhotoDayCovers else { return copy }
 
         let today = calendar.startOfDay(for: now)
         let window = Set((0..<dayLimit).compactMap { offset in

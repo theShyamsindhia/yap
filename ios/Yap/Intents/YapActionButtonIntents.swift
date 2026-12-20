@@ -144,6 +144,16 @@ struct YapAppShortcuts: AppShortcutsProvider {
             shortTitle: "Quick Catch-Up",
             systemImageName: "sparkles"
         )
+        AppShortcut(
+            intent: YapCaptureVisualNoteIntent(),
+            phrases: [
+                "Capture a visual note with \(.applicationName)",
+                "Snap a whiteboard with \(.applicationName)",
+                "Open \(.applicationName) camera"
+            ],
+            shortTitle: "Snap Whiteboard",
+            systemImageName: "camera"
+        )
     }
 
     static let shortcutTileColor: ShortcutTileColor = .orange

@@ -300,6 +300,9 @@ public struct YapVibesDay: Codable, Equatable, Sendable, Identifiable {
     public var artworkEtag: String?
     /// `home` or `ambient`: which of the day's two covers the artwork is.
     public var artworkSource: String?
+    /// A photo taken on this iPhone and chosen as the day's cover: its file in
+    /// `visual-moments/`. Set by `YapLocalVibesBuilder` and never read from the Mac.
+    public var localCoverFilename: String?
 
     public var id: String { date }
 
@@ -325,7 +328,8 @@ public struct YapVibesDay: Codable, Equatable, Sendable, Identifiable {
         palette: YapVibesPalette? = nil,
         artworkId: String? = nil,
         artworkEtag: String? = nil,
-        artworkSource: String? = nil
+        artworkSource: String? = nil,
+        localCoverFilename: String? = nil
     ) {
         self.date = date
         self.title = title
@@ -349,6 +353,7 @@ public struct YapVibesDay: Codable, Equatable, Sendable, Identifiable {
         self.artworkId = artworkId
         self.artworkEtag = artworkEtag
         self.artworkSource = artworkSource
+        self.localCoverFilename = localCoverFilename
     }
 
     public init(from decoder: Decoder) throws {
@@ -375,6 +380,10 @@ public struct YapVibesDay: Codable, Equatable, Sendable, Identifiable {
         artworkId = c.yapArtworkID(.artworkId)
         artworkEtag = c.yapString(.artworkEtag)
         artworkSource = c.yapString(.artworkSource)
+        // Only ever the name of a photo in `visual-moments/`, whoever wrote the JSON.
+        localCoverFilename = c.yapString(.localCoverFilename).flatMap {
+            YapVisualMoment.isValidImageFilename($0) ? $0 : nil
+        }
     }
 
     public var vibeMood: YapVibeMood? {

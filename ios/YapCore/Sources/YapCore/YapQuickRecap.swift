@@ -5,7 +5,8 @@ import FoundationModels
 
 /// 5 / 10 / 15 minute Quick Catch-Up engine.
 /// Filters Ambient + Meeting transcript turns within `[now - window, now]`,
-/// deduplicates overlapping/repeated turns, respects Privacy Lock, caches results,
+/// deduplicates overlapping/repeated turns, adds what was written in the whiteboard and
+/// slide photos taken in that time, respects Privacy Lock, caches results,
 /// and produces crisp 2–4 bullet summaries locally (using Apple FoundationModels when
 /// available on iOS 26+ with a fast deterministic extractive fallback everywhere).
 public final class YapQuickRecapEngine: @unchecked Sendable {
@@ -17,8 +18,24 @@ public final class YapQuickRecapEngine: @unchecked Sendable {
 
     private let lock = NSLock()
     private var cache: [CacheKey: YapCatchUpSummary] = [:]
+    /// Where the photos taken in Yap come from when a caller does not hand them over. What
+    /// was written on a whiteboard or a slide joins the summary (`YapVisualCatchUp`). Never
+    /// asked while Privacy Lock is on.
+    private let visualMomentSource: (@Sendable () -> [YapVisualMoment])?
 
-    public init() {}
+    public init(visualMomentSource: (@Sendable () -> [YapVisualMoment])? = nil) {
+        self.visualMomentSource = visualMomentSource
+    }
+
+    /// The photos in the window that have something to read. Only reached with Privacy
+    /// Lock off.
+    private func recentVisualMoments(
+        _ given: [YapVisualMoment]?,
+        window: YapCatchUpWindow,
+        now: Date
+    ) -> [YapVisualMoment] {
+        YapVisualCatchUp.recent(given ?? visualMomentSource?() ?? [], window: window, now: now)
+    }
 
     public func clearCache() {
         lock.lock()
@@ -31,14 +48,16 @@ public final class YapQuickRecapEngine: @unchecked Sendable {
         turns: [YapTranscriptTurn],
         window: YapCatchUpWindow,
         now: Date = Date(),
-        privacyLockEnabled: Bool = false
+        privacyLockEnabled: Bool = false,
+        visualMoments: [YapVisualMoment]? = nil
     ) -> YapCatchUpSummary {
         if privacyLockEnabled {
             return lockedSummary(window: window, now: now)
         }
 
         let filtered = filterAndDeduplicate(turns: turns, window: window, now: now)
-        let fingerprint = makeFingerprint(filtered)
+        let visuals = recentVisualMoments(visualMoments, window: window, now: now)
+        let fingerprint = makeFingerprint(filtered, visuals: visuals)
         let key = CacheKey(windowMinutes: window.minutes, privacyLocked: false, fingerprint: fingerprint)
 
         if let cached = readCache(key) {
@@ -47,6 +66,7 @@ public final class YapQuickRecapEngine: @unchecked Sendable {
 
         let summary = buildDeterministicSummary(
             filtered: filtered,
+            visuals: visuals,
             window: window,
             now: now,
             engineDescription: "On-device extractive"
@@ -65,20 +85,23 @@ public final class YapQuickRecapEngine: @unchecked Sendable {
         turns: [YapTranscriptTurn],
         window: YapCatchUpWindow,
         now: Date = Date(),
-        privacyLockEnabled: Bool = false
+        privacyLockEnabled: Bool = false,
+        visualMoments: [YapVisualMoment]? = nil
     ) -> YapCatchUpSummary {
         if privacyLockEnabled {
             return lockedSummary(window: window, now: now)
         }
         return buildDeterministicSummary(
             filtered: filterAndDeduplicate(turns: turns, window: window, now: now),
+            visuals: recentVisualMoments(visualMoments, window: window, now: now),
             window: window,
             now: now,
             engineDescription: "On-device extractive"
         )
     }
 
-    /// With Privacy Lock on nothing is read from the turns at all.
+    /// With Privacy Lock on nothing is read from the turns at all, and the photos are not
+    /// even asked for.
     private func lockedSummary(window: YapCatchUpWindow, now: Date) -> YapCatchUpSummary {
         YapCatchUpSummary(
             window: window,
@@ -100,29 +123,43 @@ public final class YapQuickRecapEngine: @unchecked Sendable {
         turns: [YapTranscriptTurn],
         window: YapCatchUpWindow,
         now: Date = Date(),
-        privacyLockEnabled: Bool = false
+        privacyLockEnabled: Bool = false,
+        visualMoments: [YapVisualMoment]? = nil
     ) async -> YapCatchUpSummary {
+        if privacyLockEnabled {
+            return lockedSummary(window: window, now: now)
+        }
+        // Read once, so the quick summary and the rewritten one are about the same photos.
+        let visuals = recentVisualMoments(visualMoments, window: window, now: now)
         let base = summarize(
             turns: turns,
             window: window,
             now: now,
-            privacyLockEnabled: privacyLockEnabled
+            privacyLockEnabled: false,
+            visualMoments: visuals
         )
-        guard !base.isPrivacyLocked, !base.isEmpty else {
+        let filtered = filterAndDeduplicate(turns: turns, window: window, now: now)
+        // The model rewrites what was said. With nothing said there is nothing for it to do.
+        guard !base.isEmpty, !filtered.isEmpty else {
             return base
         }
-
-        let filtered = filterAndDeduplicate(turns: turns, window: window, now: now)
-        let fingerprint = makeFingerprint(filtered)
-        let key = CacheKey(windowMinutes: window.minutes, privacyLocked: false, fingerprint: fingerprint)
 
         #if canImport(FoundationModels)
         if #available(iOS 26.0, macOS 26.0, *) {
             if let fmBullets = await tryFoundationModelsBullets(turns: filtered, window: window),
                !fmBullets.isEmpty {
-                var enhanced = base
+                let fingerprint = makeFingerprint(filtered, visuals: visuals)
+                let key = CacheKey(windowMinutes: window.minutes, privacyLocked: false, fingerprint: fingerprint)
+                // The spoken bullets are the model's; the photos' are quoted as they are.
+                var enhanced = buildDeterministicSummary(
+                    filtered: filtered,
+                    visuals: [],
+                    window: window,
+                    now: now,
+                    engineDescription: "Apple Foundation Models (On-Device)"
+                )
                 enhanced.bullets = Array(fmBullets.prefix(4))
-                enhanced.engineDescription = "Apple Foundation Models (On-Device)"
+                enhanced = YapVisualCatchUp.folding(visuals, into: enhanced)
                 writeCache(key, value: enhanced)
                 return enhanced
             }
@@ -190,8 +227,29 @@ public final class YapQuickRecapEngine: @unchecked Sendable {
 
     // MARK: - Deterministic Extractive Summarizer
 
+    /// The summary of the turns, with the photos' bullets added. The photos take up to
+    /// `YapVisualCatchUp.maxBullets` of the four, and the turns give up their weakest.
     private func buildDeterministicSummary(
         filtered: [YapTranscriptTurn],
+        visuals: [YapVisualMoment],
+        window: YapCatchUpWindow,
+        now: Date,
+        engineDescription: String
+    ) -> YapCatchUpSummary {
+        let reserved = YapVisualCatchUp.featured(visuals).count
+        let spoken = buildSpokenSummary(
+            filtered: filtered,
+            bulletLimit: 4 - reserved,
+            window: window,
+            now: now,
+            engineDescription: engineDescription
+        )
+        return YapVisualCatchUp.folding(visuals, into: spoken)
+    }
+
+    private func buildSpokenSummary(
+        filtered: [YapTranscriptTurn],
+        bulletLimit: Int,
         window: YapCatchUpWindow,
         now: Date,
         engineDescription: String
@@ -271,7 +329,8 @@ public final class YapQuickRecapEngine: @unchecked Sendable {
             return ScoredTurn(index: idx, turn: turn, score: score)
         }
 
-        let targetBulletCount = min(4, max(2, filtered.count == 1 ? 1 : min(4, (filtered.count + 1) / 2 + 1)))
+        let wanted = min(4, max(2, filtered.count == 1 ? 1 : min(4, (filtered.count + 1) / 2 + 1)))
+        let targetBulletCount = min(wanted, max(1, bulletLimit))
         let selected = scored
             .sorted {
                 if $0.score == $1.score { return $0.index > $1.index }
@@ -357,8 +416,9 @@ public final class YapQuickRecapEngine: @unchecked Sendable {
             .joined(separator: " ")
     }
 
-    private func makeFingerprint(_ turns: [YapTranscriptTurn]) -> Int {
+    private func makeFingerprint(_ turns: [YapTranscriptTurn], visuals: [YapVisualMoment]) -> Int {
         var hasher = Hasher()
+        YapVisualCatchUp.hash(visuals, into: &hasher)
         hasher.combine(turns.count)
         for turn in turns {
             hasher.combine(turn.id)

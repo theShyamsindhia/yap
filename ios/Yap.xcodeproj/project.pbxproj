@@ -27,6 +27,11 @@
 		520E40771FB77581251E745D /* QuickDictateView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4BE63BDD0E4DE9F92C284419 /* QuickDictateView.swift */; };
 		B5B0A2000000000000000001 /* YapArtworkCache.swift in Sources */ = {isa = PBXBuildFile; fileRef = B5B0A1000000000000000001 /* YapArtworkCache.swift */; };
 		B5B0A2000000000000000002 /* YapVibesModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = B5B0A1000000000000000002 /* YapVibesModel.swift */; };
+		C7A0A2000000000000000001 /* YapVisualCaptureService.swift in Sources */ = {isa = PBXBuildFile; fileRef = C7A0A1000000000000000001 /* YapVisualCaptureService.swift */; };
+		C7A0A2000000000000000002 /* YapVisualMediaSync.swift in Sources */ = {isa = PBXBuildFile; fileRef = C7A0A1000000000000000002 /* YapVisualMediaSync.swift */; };
+		C7A0A2000000000000000003 /* YapCameraCaptureView.swift in Sources */ = {isa = PBXBuildFile; fileRef = C7A0A1000000000000000003 /* YapCameraCaptureView.swift */; };
+		C7A0A2000000000000000004 /* YapVisualMomentViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = C7A0A1000000000000000004 /* YapVisualMomentViews.swift */; };
+		C7A0A2000000000000000005 /* YapCameraCaptureIntent.swift in Sources */ = {isa = PBXBuildFile; fileRef = C7A0A1000000000000000005 /* YapCameraCaptureIntent.swift */; };
 		B5B0A2000000000000000003 /* VibesComponents.swift in Sources */ = {isa = PBXBuildFile; fileRef = B5B0A1000000000000000003 /* VibesComponents.swift */; };
 		B5B0A2000000000000000004 /* VibesTabView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B5B0A1000000000000000004 /* VibesTabView.swift */; };
 		B5B0A2000000000000000005 /* VibeDetailViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = B5B0A1000000000000000005 /* VibeDetailViews.swift */; };
@@ -35,6 +40,7 @@
 		7112A00CFEAA01EA7140DA25 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 8BB92A1617049B1429ED52F4 /* Assets.xcassets */; };
 		86F2B0DE78F579BEB34ABF36 /* YapCore in Frameworks */ = {isa = PBXBuildFile; productRef = 70FE0AA812CF05A2FA756D96 /* YapCore */; };
 		236A7CCE6D4FEBF74A474AA7 /* FluidAudio in Frameworks */ = {isa = PBXBuildFile; productRef = 8F23D00137E3F364E4BEBC4C /* FluidAudio */; };
+		C7A0A4000000000000000001 /* YapVision in Frameworks */ = {isa = PBXBuildFile; productRef = C7A0A3000000000000000001 /* YapVision */; };
 		705A3996EB2EF3FFF7CDA3A7 /* YapCore in Frameworks */ = {isa = PBXBuildFile; productRef = ADD796D0F0394A7862ADC3EF /* YapCore */; };
 		B0F65A758E6B533DBACC9409 /* YapCore in Frameworks */ = {isa = PBXBuildFile; productRef = 68C0586865BCE7590A071224 /* YapCore */; };
 		392F90CB464D84A3E4E31257 /* YapKeyboard.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = 1778EEBD4BB26D36A03803B1 /* YapKeyboard.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
@@ -124,6 +130,12 @@
 		4BE63BDD0E4DE9F92C284419 /* QuickDictateView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "QuickDictateView.swift"; path = "Yap/Views/QuickDictateView.swift"; sourceTree = "<group>"; };
 		B5B0A1000000000000000001 /* YapArtworkCache.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapArtworkCache.swift"; path = "Yap/Services/YapArtworkCache.swift"; sourceTree = "<group>"; };
 		B5B0A1000000000000000002 /* YapVibesModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapVibesModel.swift"; path = "Yap/Services/YapVibesModel.swift"; sourceTree = "<group>"; };
+		C7A0A1000000000000000001 /* YapVisualCaptureService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapVisualCaptureService.swift"; path = "Yap/Services/YapVisualCaptureService.swift"; sourceTree = "<group>"; };
+		C7A0A1000000000000000002 /* YapVisualMediaSync.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapVisualMediaSync.swift"; path = "Yap/Services/YapVisualMediaSync.swift"; sourceTree = "<group>"; };
+		C7A0A1000000000000000003 /* YapCameraCaptureView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapCameraCaptureView.swift"; path = "Yap/Views/YapCameraCaptureView.swift"; sourceTree = "<group>"; };
+		C7A0A1000000000000000004 /* YapVisualMomentViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapVisualMomentViews.swift"; path = "Yap/Views/YapVisualMomentViews.swift"; sourceTree = "<group>"; };
+		C7A0A1000000000000000005 /* YapCameraCaptureIntent.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapCameraCaptureIntent.swift"; path = "Yap/Intents/YapCameraCaptureIntent.swift"; sourceTree = "<group>"; };
+		C7A0A1000000000000000006 /* YapVisualCaptureTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapVisualCaptureTests.swift"; path = "YapCore/Tests/YapCoreTests/YapVisualCaptureTests.swift"; sourceTree = "<group>"; };
 		B5B0A1000000000000000003 /* VibesComponents.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "VibesComponents.swift"; path = "Yap/Views/VibesComponents.swift"; sourceTree = "<group>"; };
 		B5B0A1000000000000000004 /* VibesTabView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "VibesTabView.swift"; path = "Yap/Views/VibesTabView.swift"; sourceTree = "<group>"; };
 		B5B0A1000000000000000005 /* VibeDetailViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "VibeDetailViews.swift"; path = "Yap/Views/VibeDetailViews.swift"; sourceTree = "<group>"; };
@@ -172,6 +184,7 @@
 			files = (
 				86F2B0DE78F579BEB34ABF36 /* YapCore in Frameworks */,
 				236A7CCE6D4FEBF74A474AA7 /* FluidAudio in Frameworks */,
+				C7A0A4000000000000000001 /* YapVision in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -235,6 +248,11 @@
 				B5B0A1000000000000000003 /* VibesComponents.swift */,
 				B5B0A1000000000000000004 /* VibesTabView.swift */,
 				B5B0A1000000000000000005 /* VibeDetailViews.swift */,
+				C7A0A1000000000000000001 /* YapVisualCaptureService.swift */,
+				C7A0A1000000000000000002 /* YapVisualMediaSync.swift */,
+				C7A0A1000000000000000003 /* YapCameraCaptureView.swift */,
+				C7A0A1000000000000000004 /* YapVisualMomentViews.swift */,
+				C7A0A1000000000000000005 /* YapCameraCaptureIntent.swift */,
 				5754EFC0A003438F832B1251 /* YapLiveActivityManager.swift */,
 				B8D2F1A36C4E5F7A9B0C1D2E /* YapAmbientCapture.swift */,
 				DB2B529F08EFBCC83035DEF0 /* YapBackgroundTaskManager.swift */,
@@ -298,6 +316,7 @@
 				B6B0A1000000000000000001 /* YapBuild6Tests.swift */,
 				B5AE9E50F33A92ED31089DB7 /* YapMacFormatterTests.swift */,
 				616BF518A96EBFE49264397B /* YapDictationRewriterMacTests.swift */,
+				C7A0A1000000000000000006 /* YapVisualCaptureTests.swift */,
 			);
 			name = YapCoreTests;
 			sourceTree = "<group>";
@@ -336,6 +355,7 @@
 			packageProductDependencies = (
 				70FE0AA812CF05A2FA756D96 /* YapCore */,
 				8F23D00137E3F364E4BEBC4C /* FluidAudio */,
+				C7A0A3000000000000000001 /* YapVision */,
 			);
 			productName = Yap;
 			productReference = 9D8F6BCAD6B0A8FD2C9A5271 /* Yap.app */;
@@ -528,6 +548,11 @@
 				B5B0A2000000000000000003 /* VibesComponents.swift in Sources */,
 				B5B0A2000000000000000004 /* VibesTabView.swift in Sources */,
 				B5B0A2000000000000000005 /* VibeDetailViews.swift in Sources */,
+				C7A0A2000000000000000001 /* YapVisualCaptureService.swift in Sources */,
+				C7A0A2000000000000000002 /* YapVisualMediaSync.swift in Sources */,
+				C7A0A2000000000000000003 /* YapCameraCaptureView.swift in Sources */,
+				C7A0A2000000000000000004 /* YapVisualMomentViews.swift in Sources */,
+				C7A0A2000000000000000005 /* YapCameraCaptureIntent.swift in Sources */,
 				0976391099E115FB26859414 /* YapLiveActivityManager.swift in Sources */,
 				A7C1E0F25B3D4E6F8A9B0C1D /* YapAmbientCapture.swift in Sources */,
 				893A9E9EFEBFAA2C397F1D4F /* YapBackgroundTaskManager.swift in Sources */,
@@ -927,6 +952,11 @@
 			isa = XCSwiftPackageProductDependency;
 			package = 703907AC3BAD440EF96453C9 /* XCRemoteSwiftPackageReference "FluidAudio" */;
 			productName = FluidAudio;
+		};
+		C7A0A3000000000000000001 /* YapVision */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 2185270D5F04079B87144F3C /* XCLocalSwiftPackageReference "YapCore" */;
+			productName = YapVision;
 		};
 		ADD796D0F0394A7862ADC3EF /* YapCore */ = {
 			isa = XCSwiftPackageProductDependency;

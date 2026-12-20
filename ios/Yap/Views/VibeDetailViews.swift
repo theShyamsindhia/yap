@@ -9,9 +9,17 @@ private struct VibeDetailCover: View {
     let reference: YapArtworkReference?
     let palette: YapVibesPalette
     let glyph: String
+    var localCoverFilename: String?
 
     var body: some View {
-        VibeCover(reference: reference, palette: palette, glyph: glyph, glyphSize: 84, cornerRadius: 26)
+        VibeCover(
+            reference: reference,
+            palette: palette,
+            glyph: glyph,
+            glyphSize: 84,
+            cornerRadius: 26,
+            localCoverFilename: localCoverFilename
+        )
             .frame(maxWidth: 300)
             .shadow(color: palette.dominant.color.opacity(0.34), radius: 26, y: 14)
             .frame(maxWidth: .infinity)
@@ -106,7 +114,12 @@ struct VibeDayDetailView: View {
         let meetings = snapshot.meetings(onDay: day.date)
         return VStack(alignment: .leading, spacing: 20) {
             VStack(spacing: 14) {
-                VibeDetailCover(reference: day.artwork, palette: day.displayPalette, glyph: day.glyph)
+                VibeDetailCover(
+                    reference: day.artwork,
+                    palette: day.displayPalette,
+                    glyph: day.glyph,
+                    localCoverFilename: day.localCoverFilename
+                )
                 VStack(spacing: 6) {
                     Text(day.title)
                         .font(.title2.weight(.bold))
@@ -121,6 +134,9 @@ struct VibeDayDetailView: View {
                 VibeMoodChips(mood: day.vibeMood, label: day.dominantMoodLabel, chillScore: day.chillScore)
             }
             .frame(maxWidth: .infinity)
+
+            // The photos taken that day, the one on the cover among them.
+            YapVisualMomentStrip(day: day.date, calendar: VibeFormat.calendar(for: snapshot))
 
             if let archetype = day.archetype {
                 VibeTitledCard(title: archetype.title) {

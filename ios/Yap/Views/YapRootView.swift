@@ -58,6 +58,8 @@ struct YapRootView: View {
                 .tint(YapTheme.control)
                 .toggleStyle(YapSwitchStyle())
         }
+        // Yap's camera, wherever it was asked for.
+        .modifier(YapCameraCaptureHost())
     }
 }
 

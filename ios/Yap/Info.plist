@@ -43,6 +43,8 @@
 	</array>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>Yap finds your Mac on your local network to sync dictations, vocabulary and snippets directly between your devices.</string>
+	<key>NSCameraUsageDescription</key>
+	<string>Yap uses the camera to snap whiteboards, slides and moments you choose to capture. Text in a photo is read on your iPhone, and photos sync only with your own paired Mac.</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>Yap records audio locally on your iPhone for offline Parakeet dictation and Ambient Quick Catch-Up. Audio never leaves your device.</string>
 	<key>NSSpeechRecognitionUsageDescription</key>

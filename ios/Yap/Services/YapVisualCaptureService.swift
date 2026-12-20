@@ -1,0 +1,428 @@
+import Combine
+import Foundation
+import UIKit
+import YapCore
+import YapVision
+
+/// Photos taken in Yap: whiteboards, slides, moments and Vibes covers.
+///
+/// One shutter press does all of this without another tap:
+///
+///   1. The camera's file is turned upright, scaled to 1600 pixels and stored as a JPEG of at
+///      most 1 MB in the App Group (`visual-moments/<id>.jpg`), with its colors read off it.
+///      The moment is in the timeline from here on.
+///   2. Apple Vision reads the text in it, on this iPhone, off the main thread.
+///   3. The text joins Quick Catch-Up, a cover shows in Vibes, and the photo goes to the
+///      paired Mac (`YapVisualMediaSync`).
+///
+/// Nothing that was written in a photo or said about it is ever logged.
+@MainActor
+final class YapVisualCaptureService: ObservableObject {
+    static let shared = YapVisualCaptureService()
+
+    /// Newest first.
+    @Published private(set) var moments: [YapVisualMoment] = []
+    /// Goes up whenever a photo is added, changed or removed.
+    private(set) var revision = 0
+    /// The camera is on screen. Set by the Ambient tab's camera button, the capture intent
+    /// and `yap://camera`; a request made before there is a window is kept until there is.
+    @Published var isCameraPresented = false
+    /// Photos whose text is still being read.
+    @Published private(set) var readingIDs: Set<UUID> = []
+    /// The photo a voice caption is being recorded for, and what has been heard so far.
+    @Published private(set) var captioningID: UUID?
+    @Published private(set) var captionPartial = ""
+    @Published private(set) var captionLevel: Double = 0
+
+    let store: YapSharedStore
+    let mediaSync: YapVisualMediaSync
+    let images = YapVisualImageLoader.shared
+
+    private weak var app: YapAppModel?
+    private var subscriptions = Set<AnyCancellable>()
+    private var captionStop: Task<Void, Never>?
+
+    /// A voice caption is a short note: it ends by itself after a pause, and at the latest
+    /// after this long.
+    static let captionLimit: TimeInterval = 12
+    static let captionSilence: TimeInterval = 1.4
+
+    init(store: YapSharedStore = .shared) {
+        self.store = store
+        self.mediaSync = YapVisualMediaSync(store: store)
+        self.moments = Array(store.loadVisualMoments().reversed())
+        mediaSync.onRecordsChanged = { [weak self] in
+            self?.reload()
+        }
+    }
+
+    /// Called once by the app model. From here on photos follow the sync with the Mac.
+    func attach(to app: YapAppModel) {
+        self.app = app
+        subscriptions.removeAll()
+        mediaSync.isAutoSyncEnabled = { [weak app] in
+            app?.settings.autoSyncEnabled ?? true
+        }
+        mediaSync.extraHost = { [weak app] in
+            app?.sync.extraHost() ?? ""
+        }
+        // A sync that went through means the Mac is in reach: send what is waiting.
+        app.sync.$state
+            .map(\.lastSyncedAt)
+            .removeDuplicates()
+            .dropFirst()
+            .sink { [weak self] synced in
+                guard synced != nil else { return }
+                self?.mediaSync.uploadPendingSoon(after: 0.6, reason: .afterSync)
+            }
+            .store(in: &subscriptions)
+        // The photos were sent to the Mac that was just unpaired. The next one has none.
+        app.sync.$state
+            .map(\.isPaired)
+            .removeDuplicates()
+            .dropFirst()
+            .sink { [weak self] isPaired in
+                guard let self, !isPaired else { return }
+                self.store.resetVisualMomentSync()
+                self.reload()
+            }
+            .store(in: &subscriptions)
+        // A dictation started elsewhere takes the microphone, and the caption's recording
+        // with it. That dictation is not this one's to stop.
+        app.$isDictating
+            .filter { $0 }
+            .sink { [weak self] _ in
+                self?.voiceCaptionWasPreempted()
+            }
+            .store(in: &subscriptions)
+        NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)
+            .sink { [weak self] _ in
+                self?.reload()
+            }
+            .store(in: &subscriptions)
+    }
+
+    func reload() {
+        let loaded = Array(store.loadVisualMoments().reversed())
+        if loaded != moments {
+            moments = loaded
+            revision += 1
+            // Catch-Up in the Live Activity is made of the photos too.
+            app?.refreshLiveActivity()
+        }
+    }
+
+    // MARK: - Opening the Camera
+
+    enum CameraSource: String {
+        case ambientTab = "ambient_tab"
+        case intent
+        case link
+    }
+
+    func openCamera(from source: CameraSource) {
+        yapLog(.app, "camera.open", ["source": source.rawValue, "meeting": app?.activeMeeting != nil])
+        isCameraPresented = true
+    }
+
+    /// What the camera opens on: a whiteboard while a meeting is being recorded, a moment
+    /// otherwise.
+    var defaultKind: YapVisualMomentKind {
+        app?.activeMeeting != nil ? .whiteboard : .ambientPhoto
+    }
+
+    var isMeetingActive: Bool {
+        app?.activeMeeting != nil
+    }
+
+    // MARK: - Capture
+
+    /// Stores what the camera just took and returns the new moment, already in the timeline.
+    /// Its text is read afterwards and arrives through `moments`. `nil` when the data is
+    /// not a photo or could not be written.
+    @discardableResult
+    func capture(
+        photoData: Data,
+        kind: YapVisualMomentKind,
+        useAsDayCover: Bool = false
+    ) async -> YapVisualMoment? {
+        let startedAt = Date()
+        let meetingId = app?.activeMeeting?.id
+        let prepared = await Task.detached(priority: .userInitiated) { () -> (YapVisualImageProcessor.Prepared, YapVibesPalette?)? in
+            guard let prepared = YapVisualImageProcessor.prepare(imageData: photoData) else { return nil }
+            return (prepared, YapVisualImageProcessor.palette(jpegData: prepared.jpegData))
+        }.value
+        guard let (photo, palette) = prepared else {
+            yapLog(.app, "camera.capture_failed", ["kind": kind.rawValue, "stage": "prepare"])
+            return nil
+        }
+
+        let moment = YapVisualMoment(
+            capturedAt: startedAt,
+            kind: kind,
+            meetingId: meetingId,
+            useAsDayCover: useAsDayCover || kind == .dayCover,
+            dominantPalette: palette
+        )
+        guard store.addVisualMoment(moment, jpegData: photo.jpegData) else {
+            yapLog(.app, "camera.capture_failed", ["kind": kind.rawValue, "stage": "store"])
+            return nil
+        }
+        reload()
+        // Sizes and timings only.
+        yapLog(.app, "camera.captured", [
+            "kind": kind.rawValue,
+            "bytes": photo.jpegData.count,
+            "width": photo.pixelWidth,
+            "height": photo.pixelHeight,
+            "cover": moment.useAsDayCover,
+            "meeting": meetingId != nil,
+            "ms": Int(Date().timeIntervalSince(startedAt) * 1000)
+        ])
+
+        if kind.readsText {
+            readText(of: moment, jpegData: photo.jpegData)
+        } else {
+            mediaSync.uploadPendingSoon(reason: .afterCapture)
+        }
+        return moment
+    }
+
+    /// Reads the photo's text with Apple Vision, away from the main thread.
+    private func readText(of moment: YapVisualMoment, jpegData: Data) {
+        readingIDs.insert(moment.id)
+        let startedAt = Date()
+        Task { @MainActor [weak self] in
+            let text = await Task.detached(priority: .userInitiated) {
+                YapVisualTextRecognizer.recognizeText(jpegData: jpegData)
+            }.value
+            guard let self else { return }
+            self.readingIDs.remove(moment.id)
+            yapLog(.app, "camera.ocr", [
+                "kind": moment.kind.rawValue,
+                "ocr_chars": text?.count ?? 0,
+                "ms": Int(Date().timeIntervalSince(startedAt) * 1000)
+            ])
+            if let text {
+                self.change(moment.id) { $0.ocrText = text }
+            }
+            self.mediaSync.uploadPendingSoon(reason: .afterCapture)
+        }
+    }
+
+    // MARK: - Changing a Moment
+
+    /// Changes a moment, then brings Catch-Up, Vibes and the Mac up to date with it.
+    private func change(_ id: UUID, _ edit: (inout YapVisualMoment) -> Void) {
+        guard store.updateVisualMoment(id: id, edit) != nil else { return }
+        reload()
+        app?.refreshCatchUp()
+    }
+
+    func setDayCover(_ moment: YapVisualMoment, _ isCover: Bool) {
+        change(moment.id) { $0.useAsDayCover = isCover }
+        yapLog(.app, "camera.cover", ["on": isCover, "kind": moment.kind.rawValue])
+        mediaSync.uploadPendingSoon(reason: .afterEdit)
+    }
+
+    func setCaption(_ id: UUID, _ caption: String?) {
+        let trimmed = caption?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        change(id) { $0.caption = trimmed.isEmpty ? nil : trimmed }
+        mediaSync.uploadPendingSoon(reason: .afterEdit)
+    }
+
+    func delete(_ moment: YapVisualMoment) {
+        if captioningID == moment.id {
+            cancelVoiceCaption()
+        }
+        store.deleteVisualMoment(id: moment.id)
+        images.forget(filename: moment.imageFilename)
+        readingIDs.remove(moment.id)
+        reload()
+        app?.refreshCatchUp()
+        yapLog(.app, "camera.deleted", ["kind": moment.kind.rawValue])
+    }
+
+    /// Clear Timeline: the photos go with the turns they sit between, covers included, as
+    /// the days in Vibes that were made of those turns go too.
+    func clearTimelinePhotos() {
+        guard !moments.isEmpty else { return }
+        let count = moments.count
+        cancelVoiceCaption()
+        for moment in moments {
+            images.forget(filename: moment.imageFilename)
+        }
+        readingIDs.removeAll()
+        store.clearVisualMoments()
+        reload()
+        app?.refreshCatchUp()
+        yapLog(.app, "camera.cleared", ["count": count])
+    }
+
+    func moment(_ id: UUID?) -> YapVisualMoment? {
+        guard let id else { return nil }
+        return moments.first { $0.id == id }
+    }
+
+    /// The photos taken on the day `key` names, oldest first, counted in `calendar`.
+    func moments(onDay key: String, calendar: Calendar) -> [YapVisualMoment] {
+        moments
+            .filter { YapVibesDates.dayKey(for: $0.capturedAt, calendar: calendar) == key }
+            .reversed()
+    }
+
+    // MARK: - Voice Caption
+
+    /// Whether a caption can be dictated now: not while another dictation has the microphone.
+    var canRecordCaption: Bool {
+        guard let app else { return false }
+        return !app.isDictating && app.islandDictation == nil
+    }
+
+    /// Starts a short dictation whose text becomes the photo's caption, or finishes the one
+    /// that is running. It uses Yap's own speech engine and never leaves this iPhone.
+    func toggleVoiceCaption(for moment: YapVisualMoment) {
+        if captioningID != nil {
+            finishVoiceCaption()
+            return
+        }
+        guard let app, canRecordCaption else { return }
+        let id = moment.id
+        captioningID = id
+        captionPartial = ""
+        captionLevel = 0.2
+        YapHaptics.light()
+        yapLog(.app, "camera.caption_start", ["kind": moment.kind.rawValue])
+
+        app.speechService.startDictation(
+            preferredEngine: app.effectiveSpeechEngine,
+            autoStopAfterSilence: Self.captionSilence,
+            giveUpIfSilentFor: 5,
+            onPartial: { [weak self] partial, level in
+                guard let self, self.captioningID == id else { return }
+                if !partial.isEmpty {
+                    self.captionPartial = partial
+                }
+                self.captionLevel = level
+            },
+            onComplete: { [weak self] rawText, _ in
+                self?.voiceCaptionEnded(id: id, rawText: rawText)
+            },
+            onError: { [weak self] _ in
+                self?.voiceCaptionEnded(id: id, rawText: "")
+            }
+        )
+        captionStop?.cancel()
+        captionStop = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(Self.captionLimit))
+            guard !Task.isCancelled, let self, self.captioningID == id else { return }
+            self.finishVoiceCaption()
+        }
+    }
+
+    func finishVoiceCaption() {
+        guard captioningID != nil else { return }
+        app?.speechService.stopDictation()
+    }
+
+    func cancelVoiceCaption() {
+        guard captioningID != nil else { return }
+        captionStop?.cancel()
+        captioningID = nil
+        captionPartial = ""
+        app?.speechService.cancelDictation()
+    }
+
+    private func voiceCaptionWasPreempted() {
+        guard captioningID != nil else { return }
+        captionStop?.cancel()
+        captioningID = nil
+        captionPartial = ""
+        captionLevel = 0
+    }
+
+    private func voiceCaptionEnded(id: UUID, rawText: String) {
+        guard captioningID == id else { return }
+        captionStop?.cancel()
+        captioningID = nil
+        captionPartial = ""
+        captionLevel = 0
+        let formatted: String
+        if let app {
+            formatted = app.formatter.format(
+                rawText,
+                config: app.settings.formatting,
+                vocabulary: app.settings.activeVocabulary,
+                snippets: []
+            )
+        } else {
+            formatted = rawText
+        }
+        let caption = formatted.trimmingCharacters(in: .whitespacesAndNewlines)
+        // The length of the note, never the note.
+        yapLog(.app, "camera.caption_done", ["chars": caption.count])
+        guard !caption.isEmpty else { return }
+        setCaption(id, caption)
+        YapHaptics.success()
+    }
+}
+
+// MARK: - Loading Photos
+
+/// Decodes stored photos at the size they are drawn at, away from the main thread, and keeps
+/// the decoded ones in memory so a timeline of thumbnails scrolls without reading the disk.
+final class YapVisualImageLoader: @unchecked Sendable {
+    static let shared = YapVisualImageLoader()
+
+    private let cache: NSCache<NSString, UIImage> = {
+        let cache = NSCache<NSString, UIImage>()
+        cache.countLimit = 80
+        cache.totalCostLimit = 72 * 1024 * 1024
+        return cache
+    }()
+    /// The sizes a photo was decoded at, so all of them can be dropped with the photo.
+    private let lock = NSLock()
+    private var sizes: [String: Set<Int>] = [:]
+
+    private static func key(_ filename: String, _ maxPixel: Int) -> NSString {
+        "\(filename)@\(maxPixel)" as NSString
+    }
+
+    /// A photo that is already decoded, without waiting.
+    func memoryImage(filename: String, maxPixel: Int) -> UIImage? {
+        cache.object(forKey: Self.key(filename, maxPixel))
+    }
+
+    /// The photo, at most `maxPixel` on its long edge. `nil` when its file is gone.
+    func image(filename: String, maxPixel: Int, store: YapSharedStore = .shared) async -> UIImage? {
+        if let ready = memoryImage(filename: filename, maxPixel: maxPixel) {
+            return ready
+        }
+        guard let url = store.visualMomentImageURL(filename: filename) else { return nil }
+        let decoded = await Task.detached(priority: .userInitiated) { () -> UIImage? in
+            guard let data = try? Data(contentsOf: url, options: .mappedIfSafe),
+                  let image = YapVisualImageProcessor.decode(data, maxPixel: maxPixel) else { return nil }
+            return UIImage(cgImage: image)
+        }.value
+        guard let decoded else { return nil }
+        let pixels = Int(decoded.size.width * decoded.scale) * Int(decoded.size.height * decoded.scale)
+        cache.setObject(decoded, forKey: Self.key(filename, maxPixel), cost: max(1, pixels * 4))
+        remember(filename, maxPixel)
+        return decoded
+    }
+
+    func forget(filename: String) {
+        lock.lock()
+        let known = sizes.removeValue(forKey: filename) ?? []
+        lock.unlock()
+        for size in known {
+            cache.removeObject(forKey: Self.key(filename, size))
+        }
+    }
+
+    private func remember(_ filename: String, _ maxPixel: Int) {
+        lock.lock()
+        sizes[filename, default: []].insert(maxPixel)
+        lock.unlock()
+    }
+}

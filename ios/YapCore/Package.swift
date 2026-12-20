@@ -11,6 +11,12 @@ let package = Package(
         .library(
             name: "YapCore",
             targets: ["YapCore"]
+        ),
+        // Text recognition for photos. Linked by the Yap app only: it imports Vision, which
+        // the keyboard and Live Activity extensions must not carry.
+        .library(
+            name: "YapVision",
+            targets: ["YapVision"]
         )
     ],
     targets: [
@@ -18,9 +24,14 @@ let package = Package(
             name: "YapCore",
             swiftSettings: [.swiftLanguageMode(.v5)]
         ),
+        .target(
+            name: "YapVision",
+            dependencies: ["YapCore"],
+            swiftSettings: [.swiftLanguageMode(.v5)]
+        ),
         .testTarget(
             name: "YapCoreTests",
-            dependencies: ["YapCore"],
+            dependencies: ["YapCore", "YapVision"],
             swiftSettings: [.swiftLanguageMode(.v5)]
         )
     ]

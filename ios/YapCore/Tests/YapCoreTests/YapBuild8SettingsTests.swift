@@ -508,7 +508,7 @@ final class YapBuild8SettingsTests: XCTestCase {
         ))
     }
 
-    // MARK: - Resume After Calls & Dictation
+    // MARK: - Resume After Calls & Interruptions
 
     private func afterInterruption(
         autoResume: Bool,
@@ -609,6 +609,160 @@ final class YapBuild8SettingsTests: XCTestCase {
         gate.end()
         XCTAssertFalse(gate.setPaused(false, reason: .interruption))
         XCTAssertFalse(gate.admitsAudio)
+    }
+
+    // MARK: - Whose Interruption Is Over
+
+    /// What the speech service does when it hears an interruption is over, with the
+    /// app's answer to it: `YapSpeechService.answerInterruption` and
+    /// `YapAppModel.microphoneCameBack`. Returns whether Ambient Listening was ended.
+    private func interruptionIsOver(
+        _ interruptions: inout YapAmbientInterruptions,
+        autoResume: Bool,
+        isAmbientListening: Bool = true
+    ) -> Bool {
+        guard interruptions.interruptionEnded() else { return false }
+        let ends = afterInterruption(autoResume: autoResume, ambient: isAmbientListening).endsAmbientListening
+        if ends {
+            interruptions.captureEnded()
+        }
+        return ends
+    }
+
+    func testAnInterruptionOfTheRunningCaptureIsAnsweredOnce() {
+        var interruptions = YapAmbientInterruptions()
+        XCTAssertNil(interruptions.currentCapture)
+        XCTAssertFalse(interruptions.isCurrentCaptureInterrupted)
+
+        let capture = interruptions.captureBegan()
+        XCTAssertEqual(interruptions.currentCapture, capture)
+        XCTAssertNil(interruptions.interruptedCapture)
+
+        XCTAssertTrue(interruptions.interruptionBegan())
+        XCTAssertEqual(interruptions.interruptedCapture, capture)
+        XCTAssertTrue(interruptions.isCurrentCaptureInterrupted)
+
+        XCTAssertTrue(interruptions.interruptionEnded(), "the first notice is the answer")
+        XCTAssertNil(interruptions.interruptedCapture)
+        XCTAssertFalse(interruptions.isCurrentCaptureInterrupted)
+        XCTAssertFalse(interruptions.interruptionEnded(), "a second notice has nothing left to answer")
+        XCTAssertEqual(interruptions.currentCapture, capture, "the capture itself is not touched")
+    }
+
+    func testTheRuleIsAnOutstandingInterruptionOfTheCurrentCapture() {
+        XCTAssertFalse(YapAmbientInterruptions.isOutstanding(interrupted: nil, current: nil))
+        XCTAssertFalse(YapAmbientInterruptions.isOutstanding(interrupted: nil, current: 2))
+        XCTAssertFalse(YapAmbientInterruptions.isOutstanding(interrupted: 1, current: nil))
+        XCTAssertFalse(YapAmbientInterruptions.isOutstanding(interrupted: 1, current: 2))
+        XCTAssertTrue(YapAmbientInterruptions.isOutstanding(interrupted: 2, current: 2))
+    }
+
+    func testEveryCaptureHasATokenOfItsOwn() {
+        var interruptions = YapAmbientInterruptions()
+        var seen = Set<YapAmbientInterruptions.CaptureToken>()
+        for _ in 0..<50 {
+            XCTAssertTrue(seen.insert(interruptions.captureBegan()).inserted)
+            interruptions.captureEnded()
+        }
+    }
+
+    func testWithNoCaptureRunningAnInterruptionHoldsNothing() {
+        var interruptions = YapAmbientInterruptions()
+        XCTAssertFalse(interruptions.interruptionBegan())
+        XCTAssertNil(interruptions.interruptedCapture)
+        XCTAssertFalse(interruptions.interruptionEnded())
+
+        // Started after the call began: the call ending is not about this capture.
+        interruptions.captureBegan()
+        XCTAssertFalse(interruptionIsOver(&interruptions, autoResume: false))
+        XCTAssertNotNil(interruptions.currentCapture)
+    }
+
+    /// The finding: a call interrupts Ambient Listening and iOS is slow to say it is over.
+    /// Yap comes back to the foreground and answers it there; with "Resume After Calls &
+    /// Interruptions" off that ends Ambient Listening. The user starts it again. Then the
+    /// notice from iOS arrives. It used to be answered a second time, and ended the session
+    /// that had just been started.
+    func testAStaleEndedNoticeDoesNotStopAReplacementSession() {
+        var interruptions = YapAmbientInterruptions()
+        let interrupted = interruptions.captureBegan()
+        XCTAssertTrue(interruptions.interruptionBegan())
+
+        // Back in the foreground: answered there, as the call ending would be.
+        XCTAssertTrue(interruptionIsOver(&interruptions, autoResume: false), "the interrupted session ends")
+        XCTAssertNil(interruptions.currentCapture)
+
+        // The user starts Ambient Listening again.
+        let replacement = interruptions.captureBegan()
+        XCTAssertNotEqual(replacement, interrupted)
+        XCTAssertFalse(interruptions.isCurrentCaptureInterrupted)
+
+        // iOS says, late, that the interruption is over.
+        XCTAssertFalse(interruptionIsOver(&interruptions, autoResume: false), "the new session is not ended")
+        XCTAssertEqual(interruptions.currentCapture, replacement)
+        // And again, for good measure: iOS can repeat itself.
+        XCTAssertFalse(interruptionIsOver(&interruptions, autoResume: false))
+        XCTAssertEqual(interruptions.currentCapture, replacement)
+    }
+
+    /// The same when the session was stopped by hand during the call and started again,
+    /// with nothing having answered the interruption in between.
+    func testAnInterruptionOfAStoppedCaptureIsNotTheNextOnes() {
+        var interruptions = YapAmbientInterruptions()
+        interruptions.captureBegan()
+        XCTAssertTrue(interruptions.interruptionBegan())
+        interruptions.captureEnded()
+        XCTAssertNil(interruptions.interruptedCapture, "stopping the capture drops what held it")
+
+        let replacement = interruptions.captureBegan()
+        XCTAssertFalse(interruptions.isCurrentCaptureInterrupted)
+        XCTAssertFalse(interruptionIsOver(&interruptions, autoResume: false))
+        XCTAssertEqual(interruptions.currentCapture, replacement)
+    }
+
+    /// The session carried on after the call (the switch was on, and the foreground or a
+    /// change of audio route answered the interruption). The switch is turned off later.
+    /// The late notice must not end a session that nothing is interrupting.
+    func testAStaleEndedNoticeDoesNotStopASessionThatWasResumed() {
+        var interruptions = YapAmbientInterruptions()
+        let capture = interruptions.captureBegan()
+        XCTAssertTrue(interruptions.interruptionBegan())
+        XCTAssertFalse(interruptionIsOver(&interruptions, autoResume: true), "picked up again")
+        XCTAssertEqual(interruptions.currentCapture, capture)
+
+        XCTAssertFalse(interruptionIsOver(&interruptions, autoResume: false))
+        XCTAssertEqual(interruptions.currentCapture, capture)
+    }
+
+    /// An interruption of the session that is running now is still answered: the switch
+    /// has lost nothing.
+    func testAnInterruptionOfTheReplacementSessionStillEndsIt() {
+        var interruptions = YapAmbientInterruptions()
+        interruptions.captureBegan()
+        XCTAssertTrue(interruptions.interruptionBegan())
+        XCTAssertTrue(interruptionIsOver(&interruptions, autoResume: false))
+
+        interruptions.captureBegan()
+        XCTAssertFalse(interruptionIsOver(&interruptions, autoResume: false), "the stale notice")
+        XCTAssertTrue(interruptions.interruptionBegan(), "a second call")
+        XCTAssertTrue(interruptionIsOver(&interruptions, autoResume: false))
+        XCTAssertNil(interruptions.currentCapture)
+    }
+
+    // MARK: - What the Resume Switch Says
+
+    /// The switch is about calls and other interruptions by iOS. It says nothing of
+    /// dictating: Ambient Listening always carries on after a dictation.
+    func testTheResumeSwitchSaysWhatItDoes() {
+        XCTAssertEqual(YapAmbientResumePolicy.settingTitle, "Resume After Calls & Interruptions")
+        XCTAssertEqual(
+            YapAmbientResumePolicy.settingExplanation,
+            "Automatically resume Ambient Listening after phone calls or audio interruptions. "
+                + "When off, Ambient Listening ends and saves your session when interrupted."
+        )
+        for copy in [YapAmbientResumePolicy.settingTitle, YapAmbientResumePolicy.settingExplanation] {
+            XCTAssertFalse(copy.localizedCaseInsensitiveContains("dictat"), copy)
+        }
     }
 
     // MARK: - Real-Photo Day Covers
@@ -763,16 +917,342 @@ final class YapBuild8SettingsTests: XCTestCase {
         XCTAssertEqual(yesterday.artworkId, painted)
         XCTAssertEqual(yesterday.caption, "Painted by the Mac")
 
-        // A photo that is the cover no longer says nothing about the day's cover now.
+        // A photo that is the cover no longer on this iPhone is still what the Mac shows
+        // for as long as the Mac names that version of the cover: it is the photo.
         var former = photo
         former.useAsDayCover = false
         former.kind = .ambientPhoto
         let afterwards = covers(mac: mac, moments: [former], useRealPhotoDayCovers: false)
-        XCTAssertEqual(afterwards.days.first { $0.date == dayKey(daysAgo: 0) }?.artworkId, photoArt)
+        XCTAssertNil(afterwards.days.first { $0.date == dayKey(daysAgo: 0) }?.artworkId)
+        // Once the Mac has painted that day again, the photo says nothing about its cover.
+        var repainted = mac
+        repainted.days[0].artworkEtag = "e-10"
+        repainted.days[0].caption = "Painted by the Mac"
+        let paintedAgain = covers(mac: repainted, moments: [former], useRealPhotoDayCovers: false)
+        XCTAssertEqual(paintedAgain.days.first { $0.date == dayKey(daysAgo: 0) }?.artworkId, photoArt)
+        XCTAssertEqual(paintedAgain.days.first { $0.date == dayKey(daysAgo: 0) }?.caption, "Painted by the Mac")
 
         // On, the Mac's copy is named as before.
         let on = covers(mac: mac, moments: [photo], useRealPhotoDayCovers: true)
         XCTAssertEqual(on.days.first { $0.date == dayKey(daysAgo: 0) }?.artworkId, photoArt)
+    }
+
+    // MARK: The Mac's Copy of a Photo, by Version
+
+    /// The Mac's name for a day's cover: the same whatever is on it.
+    private let todaysArt = String(repeating: "cd", count: 16)
+
+    /// The Mac's Vibes with today's cover in the version `etag`.
+    private func macToday(etag: String, caption: String) -> YapVibesSnapshot {
+        YapVibesSnapshot(
+            generatedAt: YapVibesDates.iso(coverNow), macName: "Studio", timeZone: "UTC",
+            days: [YapVibesDay(
+                date: dayKey(daysAgo: 0), title: "Today", caption: caption, turnCount: 9,
+                palette: macPalette, artworkId: todaysArt, artworkEtag: etag, artworkSource: "home"
+            )]
+        )
+    }
+
+    /// Vibes as the app builds it, from what the store has (`YapVibesModel.rebuild`).
+    private func vibes(
+        mac: YapVibesSnapshot,
+        store: YapSharedStore,
+        useRealPhotoDayCovers: Bool,
+        privacyLockEnabled: Bool = false
+    ) -> YapVibesSnapshot {
+        YapLocalVibesBuilder.snapshot(
+            mac: mac, turns: [], dictations: [], visualMoments: store.loadVisualMoments(),
+            privateCoverArtworkIDs: privacyLockEnabled ? store.privateCoverArtworkIDs() : [],
+            privateCoverDays: privacyLockEnabled ? store.privateCoverDays() : [],
+            photoCoverVersions: useRealPhotoDayCovers ? [] : store.photoCoverVersions(),
+            privacyLockEnabled: privacyLockEnabled,
+            useRealPhotoDayCovers: useRealPhotoDayCovers,
+            now: coverNow, calendar: utc
+        )
+    }
+
+    /// A cover photo that went to the Mac, which made it today's cover as version `etag`.
+    @discardableResult
+    private func sendCover(
+        _ kind: YapVisualMomentKind = .dayCover,
+        caption: String? = "Team lunch",
+        ocr: String? = nil,
+        etag: String = "photo-1",
+        to store: YapSharedStore
+    ) -> YapVisualMoment {
+        let photo = coverMoment(kind, caption: caption, ocr: ocr)
+        XCTAssertTrue(store.addVisualMoment(photo, jpegData: Data(repeating: 0x5A, count: 8)))
+        store.markVisualMomentSynced(photo, receipt: YapMediaReceipt(
+            attachedTo: "day", artworkId: todaysArt, artworkEtag: etag, dayCoverUpdated: true
+        ))
+        return photo
+    }
+
+    private func assertNoCover(_ snapshot: YapVibesSnapshot, _ message: String, line: UInt = #line) throws {
+        let today = try XCTUnwrap(snapshot.days.first { $0.date == dayKey(daysAgo: 0) }, line: line)
+        XCTAssertNil(today.localCoverFilename, message, line: line)
+        XCTAssertNil(today.artworkId, message, line: line)
+        XCTAssertNil(today.artworkEtag, message, line: line)
+        XCTAssertNil(today.artworkSource, message, line: line)
+        XCTAssertNil(today.caption, message, line: line)
+        XCTAssertFalse(snapshot.artworkToPrefetch().contains { $0.id == todaysArt }, message, line: line)
+        // The day is still there, in the colors it came with.
+        XCTAssertEqual(today.turnCount, 9, line: line)
+        XCTAssertEqual(today.palette, macPalette, line: line)
+    }
+
+    /// The first probe. The photo is deleted on this iPhone; the Mac keeps its copy and
+    /// goes on showing it as the day's cover. Nothing was left here that knew it for a
+    /// photo, and the copy and its caption came back.
+    func testDeletingThePhotoStillHidesTheMacsCopyWithRealPhotoDayCoversOff() throws {
+        let (store, cleanup) = makeStore()
+        defer { cleanup() }
+        let mac = macToday(etag: "photo-1", caption: "Team lunch")
+        let photo = sendCover(to: store)
+        try assertNoCover(vibes(mac: mac, store: store, useRealPhotoDayCovers: false), "with the photo here")
+
+        store.deleteVisualMoment(id: photo.id)
+        XCTAssertTrue(store.loadVisualMoments().isEmpty)
+        XCTAssertEqual(
+            store.photoCoverVersions(),
+            [YapPhotoCoverVersion(artworkId: todaysArt, artworkEtag: "photo-1")]
+        )
+        try assertNoCover(vibes(mac: mac, store: store, useRealPhotoDayCovers: false), "with the photo deleted")
+
+        // On, the Mac's copy is the cover, as it always was.
+        let on = vibes(mac: mac, store: store, useRealPhotoDayCovers: true)
+        XCTAssertEqual(on.days.first?.artworkId, todaysArt)
+        XCTAssertEqual(on.days.first?.caption, "Team lunch")
+    }
+
+    /// However the photo goes, the Mac's copy is still known: cleared with all the others,
+    /// removed to make room, or with what the Mac said about it dropped.
+    func testTheMacsCopyIsKnownHoweverThePhotoGoes() throws {
+        let mac = macToday(etag: "photo-1", caption: "Team lunch")
+        let ways: [(String, (YapSharedStore) -> Void)] = [
+            ("cleared", { $0.clearVisualMoments() }),
+            ("pruned", { $0.pruneVisualMoments(maxCount: 0) }),
+            ("another Mac became the primary", { $0.resetVisualMomentSync() }),
+            ("unpaired", { $0.forgetMacVibes() }),
+        ]
+        for (name, remove) in ways {
+            let (store, cleanup) = makeStore()
+            defer { cleanup() }
+            sendCover(to: store)
+            remove(store)
+            XCTAssertTrue(store.loadVisualMoments().allSatisfy { $0.macReceipt == nil }, name)
+            XCTAssertEqual(
+                store.photoCoverVersions(),
+                [YapPhotoCoverVersion(artworkId: todaysArt, artworkEtag: "photo-1")],
+                name
+            )
+            // The photo, where it is still here, is no cover of its own with the switch off.
+            try assertNoCover(vibes(mac: mac, store: store, useRealPhotoDayCovers: false), name)
+        }
+    }
+
+    /// The answer for a photo that was deleted while it was on its way is kept too.
+    func testAnAnswerForAPhotoDeletedMeanwhileIsStillWrittenDown() throws {
+        let (store, cleanup) = makeStore()
+        defer { cleanup() }
+        let photo = coverMoment(.dayCover, caption: "Team lunch")
+        XCTAssertTrue(store.addVisualMoment(photo, jpegData: Data(repeating: 0x5A, count: 8)))
+        store.deleteVisualMoment(id: photo.id)
+        XCTAssertTrue(store.photoCoverVersions().isEmpty)
+
+        store.markVisualMomentSynced(photo, receipt: YapMediaReceipt(
+            attachedTo: "day", artworkId: todaysArt, artworkEtag: "photo-1", dayCoverUpdated: true
+        ))
+        try assertNoCover(
+            vibes(mac: macToday(etag: "photo-1", caption: "Team lunch"), store: store, useRealPhotoDayCovers: false),
+            "answered after the photo was deleted"
+        )
+    }
+
+    /// The second probe. The Mac paints the day again: the cover has the same name and a
+    /// new version, with a caption of its own. It was taken for the photo by its name, and
+    /// the painted cover and its caption were left out.
+    func testADayPaintedAgainOnTheMacIsShownWithRealPhotoDayCoversOff() throws {
+        let (store, cleanup) = makeStore()
+        defer { cleanup() }
+        let photo = sendCover(to: store)
+        try assertNoCover(
+            vibes(mac: macToday(etag: "photo-1", caption: "Team lunch"), store: store, useRealPhotoDayCovers: false),
+            "the Mac's copy of the photo"
+        )
+
+        let repainted = macToday(etag: "painted-2", caption: "A quiet afternoon in blue")
+        func assertPainted(_ snapshot: YapVibesSnapshot, _ message: String) throws {
+            let today = try XCTUnwrap(snapshot.days.first { $0.date == dayKey(daysAgo: 0) })
+            XCTAssertNil(today.localCoverFilename, message)
+            XCTAssertEqual(today.artworkId, todaysArt, message)
+            XCTAssertEqual(today.artworkEtag, "painted-2", message)
+            XCTAssertEqual(today.artworkSource, "home", message)
+            XCTAssertEqual(today.caption, "A quiet afternoon in blue", message)
+            XCTAssertEqual(today.palette, macPalette, message)
+            XCTAssertEqual(
+                snapshot.artworkToPrefetch().first { $0.id == todaysArt }?.etag, "painted-2", message
+            )
+        }
+        // With the photo still here, and still marked as the day's cover.
+        try assertPainted(vibes(mac: repainted, store: store, useRealPhotoDayCovers: false), "photo kept")
+        // And with it deleted.
+        store.deleteVisualMoment(id: photo.id)
+        try assertPainted(vibes(mac: repainted, store: store, useRealPhotoDayCovers: false), "photo deleted")
+        // The version that was the photo is still the photo, should the Mac go back to it.
+        try assertNoCover(
+            vibes(mac: macToday(etag: "photo-1", caption: "Team lunch"), store: store, useRealPhotoDayCovers: false),
+            "the photo's version again"
+        )
+    }
+
+    /// The builder alone, as the probes drove it: the Mac's cover is the photo's copy by
+    /// name and version together.
+    func testTheMacsCopyIsToldFromAPaintedCoverByItsVersion() throws {
+        let photoVersion: Set = [YapPhotoCoverVersion(artworkId: todaysArt, artworkEtag: "photo-1")]
+        func today(_ etag: String, _ versions: Set<YapPhotoCoverVersion>, moments: [YapVisualMoment] = []) -> YapVibesDay? {
+            YapLocalVibesBuilder.snapshot(
+                mac: macToday(etag: etag, caption: "Line"), turns: [], dictations: [], visualMoments: moments,
+                photoCoverVersions: versions, privacyLockEnabled: false, useRealPhotoDayCovers: false,
+                now: coverNow, calendar: utc
+            ).days.first
+        }
+        XCTAssertNil(today("photo-1", photoVersion)?.artworkId, "the remembered version, no photo here")
+        XCTAssertEqual(today("painted-2", photoVersion)?.artworkId, todaysArt, "another version of the same day")
+        XCTAssertEqual(today("painted-2", photoVersion)?.caption, "Line")
+        XCTAssertEqual(today("photo-1", [])?.artworkId, todaysArt, "nothing known about it")
+        // The same name on another day's version is not this one.
+        let other: Set = [YapPhotoCoverVersion(artworkId: String(repeating: "ab", count: 16), artworkEtag: "photo-1")]
+        XCTAssertEqual(today("photo-1", other)?.artworkId, todaysArt)
+
+        // A photo the Mac never gave a version for is known by its name while it is the
+        // cover, as before.
+        let unversioned = coverMoment(.dayCover, receipt: YapMediaReceipt(
+            attachedTo: "day", artworkId: todaysArt, dayCoverUpdated: true
+        ))
+        XCTAssertNil(YapPhotoCoverVersion(receipt: unversioned.macReceipt))
+        XCTAssertNil(today("anything", [], moments: [unversioned])?.artworkId)
+    }
+
+    func testAPhotoCoverVersionNeedsACoverAndItsVersion() {
+        XCTAssertNil(YapPhotoCoverVersion(receipt: nil))
+        XCTAssertNil(YapPhotoCoverVersion(receipt: YapMediaReceipt(attachedTo: "meeting")))
+        // Named, but the Mac did not make it the cover.
+        XCTAssertNil(YapPhotoCoverVersion(receipt: YapMediaReceipt(artworkId: todaysArt, artworkEtag: "v1")))
+        XCTAssertNil(YapPhotoCoverVersion(receipt: YapMediaReceipt(artworkId: todaysArt, dayCoverUpdated: true)))
+        XCTAssertNil(YapPhotoCoverVersion(receipt: YapMediaReceipt(
+            artworkId: todaysArt, artworkEtag: "not \"safe\"", dayCoverUpdated: true
+        )))
+        XCTAssertEqual(
+            YapPhotoCoverVersion(receipt: YapMediaReceipt(artworkId: todaysArt, artworkEtag: "v1", dayCoverUpdated: true)),
+            YapPhotoCoverVersion(artworkId: todaysArt, artworkEtag: "v1")
+        )
+    }
+
+    /// The same photo sent again after a change is a new version on the Mac. Both are the
+    /// photo. The list is kept short, the newest last.
+    func testEveryVersionOfThePhotoIsRememberedUpToALimit() throws {
+        let (store, cleanup) = makeStore()
+        defer { cleanup() }
+        let photo = sendCover(etag: "photo-1", to: store)
+        store.markVisualMomentSynced(photo, receipt: YapMediaReceipt(
+            attachedTo: "day", artworkId: todaysArt, artworkEtag: "photo-2", dayCoverUpdated: true
+        ))
+        store.deleteVisualMoment(id: photo.id)
+        for etag in ["photo-1", "photo-2"] {
+            try assertNoCover(
+                vibes(mac: macToday(etag: etag, caption: "Team lunch"), store: store, useRealPhotoDayCovers: false),
+                etag
+            )
+        }
+
+        for index in 0..<(YapSharedStore.photoCoverVersionLimit + 10) {
+            store.markVisualMomentSynced(photo, receipt: YapMediaReceipt(
+                attachedTo: "day", artworkId: todaysArt, artworkEtag: "later-\(index)", dayCoverUpdated: true
+            ))
+        }
+        let kept = store.photoCoverVersions()
+        XCTAssertEqual(kept.count, YapSharedStore.photoCoverVersionLimit)
+        XCTAssertFalse(kept.contains(YapPhotoCoverVersion(artworkId: todaysArt, artworkEtag: "photo-1")))
+        XCTAssertTrue(kept.contains(YapPhotoCoverVersion(
+            artworkId: todaysArt, artworkEtag: "later-\(YapSharedStore.photoCoverVersionLimit + 9)"
+        )))
+    }
+
+    /// Privacy Lock comes first, whichever way the switch is and whichever version the
+    /// Mac shows: a private photo's day shows no cover from the Mac at all, the painted
+    /// one that replaced it included, with the photo here or deleted.
+    func testPrivacyLockStillHidesEveryVersionOfAPrivateCoversDay() throws {
+        let (store, cleanup) = makeStore()
+        defer { cleanup() }
+        let board = sendCover(.whiteboard, caption: "Keep quiet", ocr: "Layoff plan", to: store)
+        XCTAssertTrue(board.isHiddenByPrivacyLock)
+
+        func assertHidden(_ message: String) throws {
+            for etag in ["photo-1", "painted-2"] {
+                for useRealPhotoDayCovers in [false, true] {
+                    let locked = vibes(
+                        mac: macToday(etag: etag, caption: "Layoff plan"), store: store,
+                        useRealPhotoDayCovers: useRealPhotoDayCovers, privacyLockEnabled: true
+                    )
+                    let today = try XCTUnwrap(locked.days.first { $0.date == dayKey(daysAgo: 0) })
+                    XCTAssertNil(today.artworkId, "\(message), \(etag), covers \(useRealPhotoDayCovers)")
+                    XCTAssertNil(today.caption, "\(message), \(etag), covers \(useRealPhotoDayCovers)")
+                    XCTAssertNil(today.localCoverFilename, "\(message), \(etag), covers \(useRealPhotoDayCovers)")
+                }
+            }
+        }
+        try assertHidden("photo here")
+        store.deleteVisualMoment(id: board.id)
+        try assertHidden("photo deleted")
+
+        // Unlocked, the switch off: the photo's version is out, the painted one is shown.
+        try assertNoCover(
+            vibes(mac: macToday(etag: "photo-1", caption: "Layoff plan"), store: store, useRealPhotoDayCovers: false),
+            "unlocked"
+        )
+        let painted = vibes(
+            mac: macToday(etag: "painted-2", caption: "Painted by the Mac"), store: store, useRealPhotoDayCovers: false
+        )
+        XCTAssertEqual(painted.days.first?.artworkId, todaysArt)
+        XCTAssertEqual(painted.days.first?.caption, "Painted by the Mac")
+    }
+
+    // MARK: What the Cover Controls Say
+
+    /// With the switch off a photo can still be chosen as a cover, and every control that
+    /// offers it says that Vibes will not show it, and where to change that.
+    func testTheCoverControlsSayWhenPhotoCoversAreOff() {
+        XCTAssertEqual(YapPhotoCoverCopy.offNote, "Photo covers are off in Settings")
+        XCTAssertTrue(YapPhotoCoverCopy.offExplanation.contains("Real-Photo Day Covers is off"))
+        XCTAssertTrue(YapPhotoCoverCopy.offExplanation.contains("Settings → Vibes & Visual Capture"))
+
+        XCTAssertEqual(YapPhotoCoverCopy.mark(useRealPhotoDayCovers: true), "Vibes Cover")
+        XCTAssertEqual(YapPhotoCoverCopy.mark(useRealPhotoDayCovers: false), "Cover Hidden")
+        XCTAssertEqual(YapPhotoCoverCopy.markAccessibilityLabel(useRealPhotoDayCovers: true), "Vibes cover")
+        XCTAssertTrue(
+            YapPhotoCoverCopy.markAccessibilityLabel(useRealPhotoDayCovers: false).contains(YapPhotoCoverCopy.offNote)
+        )
+
+        XCTAssertEqual(
+            YapPhotoCoverCopy.detailFooter(day: "Monday, June 1", useRealPhotoDayCovers: true),
+            "Shows this photo as the album art for Monday, June 1 in Vibes."
+        )
+        let off = YapPhotoCoverCopy.detailFooter(day: "Monday, June 1", useRealPhotoDayCovers: false)
+        XCTAssertEqual(off, YapPhotoCoverCopy.offExplanation)
+        XCTAssertFalse(off.contains("Shows this photo"), "nothing is promised that will not be seen")
+
+        XCTAssertEqual(YapPhotoCoverCopy.cameraHint(useRealPhotoDayCovers: true), "Becomes today's cover in Vibes")
+        let hint = YapPhotoCoverCopy.cameraHint(useRealPhotoDayCovers: false)
+        XCTAssertTrue(hint.contains(YapPhotoCoverCopy.offNote))
+        XCTAssertFalse(hint.contains("Becomes"))
+
+        // A swipe has a title and nothing else: it is offered where the title holds.
+        XCTAssertTrue(YapPhotoCoverCopy.offersSwipe(isCover: false, useRealPhotoDayCovers: true))
+        XCTAssertFalse(YapPhotoCoverCopy.offersSwipe(isCover: false, useRealPhotoDayCovers: false))
+        // Taking a cover away is always offered.
+        XCTAssertTrue(YapPhotoCoverCopy.offersSwipe(isCover: true, useRealPhotoDayCovers: false))
+        XCTAssertTrue(YapPhotoCoverCopy.offersSwipe(isCover: true, useRealPhotoDayCovers: true))
     }
 
     /// Privacy Lock hides the same things whichever way the switch is: the Mac's copy of
@@ -1004,5 +1484,374 @@ final class YapBuild8SettingsTests: XCTestCase {
         XCTAssertEqual(gate.pendingCount, 0)
         XCTAssertTrue(tickets.allSatisfy { gate.refusal(for: $0) == .cancelled })
         XCTAssertNil(gate.begin())
+    }
+
+    // MARK: Asking and Saving Are One Step
+
+    /// The request to the Photos library, as the tests see it: how often it was made.
+    private final class Requests: @unchecked Sendable {
+        private let lock = NSLock()
+        private var count = 0
+        private var problems: [String] = []
+
+        func made() {
+            lock.lock()
+            count += 1
+            lock.unlock()
+        }
+
+        func problem(_ text: String) {
+            lock.lock()
+            problems.append(text)
+            lock.unlock()
+        }
+
+        var madeCount: Int {
+            lock.lock()
+            defer { lock.unlock() }
+            return count
+        }
+
+        var found: [String] {
+            lock.lock()
+            defer { lock.unlock() }
+            return problems
+        }
+    }
+
+    func testAnAllowedSaveMakesItsRequestOnce() throws {
+        let settings = LiveSettings()
+        let gate = YapPhotoSaveGate(settings: { settings.value })
+        let ticket = try XCTUnwrap(gate.begin())
+        let requests = Requests()
+
+        XCTAssertNil(gate.performIfAuthorized(ticket) { requests.made() })
+        XCTAssertEqual(requests.madeCount, 1)
+        XCTAssertEqual(gate.pendingCount, 0, "the ticket is used up")
+        XCTAssertEqual(gate.performIfAuthorized(ticket) { requests.made() }, .cancelled)
+        XCTAssertEqual(requests.madeCount, 1, "a save makes one request")
+    }
+
+    func testNoRequestIsMadeUnderPrivacyLockOrWithTheSwitchOff() throws {
+        let requests = Requests()
+        let settings = LiveSettings()
+        let gate = YapPhotoSaveGate(settings: { settings.value })
+
+        let lockedByTheSwitch = try XCTUnwrap(gate.begin())
+        XCTAssertEqual(gate.setPrivacyLock(true) { settings.change { $0.privacyLockEnabled = true } }, 1)
+        XCTAssertEqual(gate.performIfAuthorized(lockedByTheSwitch) { requests.made() }, .cancelled)
+        XCTAssertNil(gate.begin())
+        gate.setPrivacyLock(false) { settings.change { $0.privacyLockEnabled = false } }
+
+        // Locked in the saved settings only, as Yap Keyboard, another process, would do it.
+        let lockedOnDisk = try XCTUnwrap(gate.begin())
+        settings.change { $0.privacyLockEnabled = true }
+        XCTAssertEqual(gate.performIfAuthorized(lockedOnDisk) { requests.made() }, .privacyLock)
+        XCTAssertEqual(gate.pendingCount, 1, "refused, not used up: it is called off when the lock is taken over")
+        settings.change { $0.privacyLockEnabled = false }
+
+        let switchedOff = try XCTUnwrap(gate.begin())
+        settings.change { $0.saveSnapsToPhotos = false }
+        XCTAssertEqual(gate.performIfAuthorized(switchedOff) { requests.made() }, .settingOff)
+
+        XCTAssertEqual(requests.madeCount, 0)
+    }
+
+    /// The gate goes by what it was told as well as by the settings on disk. A write from
+    /// somewhere else that puts the lock back to off there does not open it.
+    func testTheGateStaysShutWhenTheSavedSettingsAreOverwritten() throws {
+        let settings = LiveSettings()
+        let gate = YapPhotoSaveGate(settings: { settings.value })
+        gate.setPrivacyLock(true) { settings.change { $0.privacyLockEnabled = true } }
+
+        // Settings read before the lock came on, saved after it.
+        settings.change { $0.privacyLockEnabled = false }
+        XCTAssertNil(gate.begin())
+
+        gate.setPrivacyLock(false) { settings.change { $0.privacyLockEnabled = false } }
+        let ticket = try XCTUnwrap(gate.begin())
+        XCTAssertNil(gate.refusal(for: ticket))
+    }
+
+    /// A gate made while Privacy Lock is on starts out shut.
+    func testAGateMadeUnderPrivacyLockStartsShut() {
+        let settings = LiveSettings(privacyLockEnabled: true)
+        let gate = YapPhotoSaveGate(settings: { settings.value })
+        settings.change { $0.privacyLockEnabled = false }
+        XCTAssertNil(gate.begin(), "what the gate was told holds until it is told otherwise")
+        gate.setPrivacyLock(false)
+        XCTAssertNotNil(gate.begin())
+    }
+
+    /// The ticket is handed out as the shutter is pressed, before the photo is prepared.
+    /// Privacy Lock coming on while that goes on calls the save off, and the lock being
+    /// off again by the time the photo is ready does not bring it back.
+    func testPrivacyLockDuringPreparationCallsTheSaveOffForGood() throws {
+        let settings = LiveSettings()
+        let gate = YapPhotoSaveGate(settings: { settings.value })
+        let requests = Requests()
+
+        // The shutter.
+        let ticket = try XCTUnwrap(gate.begin())
+        // The photo is being prepared: the lock goes on and off again.
+        XCTAssertEqual(gate.setPrivacyLock(true) { settings.change { $0.privacyLockEnabled = true } }, 1)
+        XCTAssertEqual(gate.setPrivacyLock(false) { settings.change { $0.privacyLockEnabled = false } }, 0)
+        // The photo is ready.
+        XCTAssertNil(YapPhotosSavePolicy.refusal(for: settings.value), "the settings alone would allow it")
+        XCTAssertEqual(gate.refusal(for: ticket), .cancelled)
+        XCTAssertEqual(gate.performIfAuthorized(ticket) { requests.made() }, .cancelled)
+        XCTAssertEqual(requests.madeCount, 0)
+
+        // With the lock on at the shutter there is no ticket at all.
+        gate.setPrivacyLock(true) { settings.change { $0.privacyLockEnabled = true } }
+        XCTAssertNil(gate.begin())
+    }
+
+    /// The finding, at every place the switch can be thrown between two steps of a save:
+    /// on, off, and on again. The save was asked while the lock was off, was called off
+    /// in between, and must not make its request.
+    func testOnOffOnBetweenTheStepsOfASaveMakesNoRequest() throws {
+        for stopsAfterOff in [false, true] {
+            let settings = LiveSettings()
+            let gate = YapPhotoSaveGate(settings: { settings.value })
+            let requests = Requests()
+            let ticket = try XCTUnwrap(gate.begin())
+            XCTAssertNil(gate.refusal(for: ticket), "before the change is handed over")
+
+            gate.setPrivacyLock(true) { settings.change { $0.privacyLockEnabled = true } }
+            gate.setPrivacyLock(false) { settings.change { $0.privacyLockEnabled = false } }
+            if !stopsAfterOff {
+                gate.setPrivacyLock(true) { settings.change { $0.privacyLockEnabled = true } }
+            }
+
+            XCTAssertEqual(gate.pendingCount, 0)
+            XCTAssertEqual(gate.performIfAuthorized(ticket) { requests.made() }, .cancelled)
+            XCTAssertEqual(requests.madeCount, 0)
+        }
+    }
+
+    /// The finding itself. The save is inside the Photos library's change block and asks
+    /// the gate. In the very moment it is being answered, the switch is thrown on another
+    /// thread: on, off, on.
+    ///
+    /// The gate used to let go of its lock between finding the ticket and reading the
+    /// settings. All three throws fitted in there: the ticket was called off, the settings
+    /// said "off" again when they were read, the request was made, and the lock was on with
+    /// no save under way. Here the moment is held open for the throws to get in, and they
+    /// cannot: they wait for the gate, and happen after the request, as a whole.
+    func testOnOffOnWhileTheSaveIsBeingAnsweredCannotGetInBetween() throws {
+        let settings = LiveSettings()
+        let gateBox = GateBox()
+        let requests = Requests()
+        let throwsDone = DispatchSemaphore(value: 0)
+        let steps = Counter()
+        let armed = Counter()
+
+        let gate = YapPhotoSaveGate(settings: {
+            // Armed for the one read made while the save is being answered.
+            if armed.takeIfSet(), let gate = gateBox.gate {
+                Thread.detachNewThread {
+                    gate.setPrivacyLock(true) {
+                        settings.change { $0.privacyLockEnabled = true }
+                        steps.add()
+                    }
+                    gate.setPrivacyLock(false) {
+                        settings.change { $0.privacyLockEnabled = false }
+                        steps.add()
+                    }
+                    gate.setPrivacyLock(true) {
+                        settings.change { $0.privacyLockEnabled = true }
+                        steps.add()
+                    }
+                    throwsDone.signal()
+                }
+                // Room for all three, were anything to let them in.
+                _ = throwsDone.wait(timeout: .now() + 0.25)
+            }
+            return settings.value
+        })
+        gateBox.gate = gate
+        let ticket = try XCTUnwrap(gate.begin())
+
+        armed.set()
+        let refusal = gate.performIfAuthorized(ticket) {
+            requests.made()
+            // The request is made with the lock off and none of the throws begun.
+            if settings.value.privacyLockEnabled { requests.problem("requested with Privacy Lock on") }
+            if steps.value != 0 { requests.problem("requested after \(steps.value) throws of the switch") }
+        }
+        XCTAssertNil(refusal, "allowed: the lock was off when it was asked, and still is")
+        XCTAssertEqual(requests.madeCount, 1)
+        XCTAssertEqual(requests.found, [])
+
+        // The throws happen now, all of them, after the request.
+        if steps.value < 3 {
+            XCTAssertEqual(throwsDone.wait(timeout: .now() + 5), .success)
+        }
+        XCTAssertEqual(steps.value, 3)
+        XCTAssertTrue(settings.value.privacyLockEnabled)
+        XCTAssertEqual(gate.performIfAuthorized(ticket) { requests.made() }, .cancelled)
+        XCTAssertNil(gate.begin())
+        XCTAssertEqual(requests.madeCount, 1)
+    }
+
+    /// The same race left to chance, many times over: a save making its request while the
+    /// switch is thrown on, off and on from another thread. Whichever way it falls, a
+    /// request is only ever made before the first throw, with the lock off.
+    func testOnOffOnRacingASaveNeverRequestsUnderPrivacyLock() throws {
+        let requested = Counter()
+        let refused = Counter()
+        let problems = Requests()
+        let rounds = 4_000
+
+        DispatchQueue.concurrentPerform(iterations: rounds) { _ in
+            let settings = LiveSettings()
+            let gate = YapPhotoSaveGate(settings: { settings.value })
+            guard let ticket = gate.begin() else {
+                problems.problem("no ticket")
+                return
+            }
+            // Written inside the gate, read inside the gate: no lock of its own needed.
+            let throwsBegun = Counter()
+            let group = DispatchGroup()
+            let start = DispatchSemaphore(value: 0)
+
+            DispatchQueue.global().async(group: group) {
+                start.wait()
+                for enabled in [true, false, true] {
+                    gate.setPrivacyLock(enabled) {
+                        throwsBegun.add()
+                        settings.change { $0.privacyLockEnabled = enabled }
+                    }
+                }
+            }
+            DispatchQueue.global().async(group: group) {
+                start.wait()
+                // The early look a save takes before it hands the change over.
+                _ = gate.refusal(for: ticket)
+                let refusal = gate.performIfAuthorized(ticket) {
+                    requested.add()
+                    if throwsBegun.value != 0 {
+                        problems.problem("requested after \(throwsBegun.value) throws")
+                    }
+                    if settings.value.privacyLockEnabled {
+                        problems.problem("requested with Privacy Lock on")
+                    }
+                }
+                if let refusal {
+                    refused.add()
+                    if throwsBegun.value == 0 {
+                        problems.problem("refused (\(refusal.rawValue)) with the lock never on")
+                    }
+                }
+            }
+            start.signal()
+            start.signal()
+            group.wait()
+
+            if gate.pendingCount != 0 { problems.problem("a save left under way") }
+            if gate.begin() != nil { problems.problem("a ticket under Privacy Lock") }
+        }
+
+        XCTAssertEqual(problems.found, [])
+        XCTAssertEqual(requested.value + refused.value, rounds)
+    }
+
+    /// Turning the lock on writes the setting and calls the saves off as one step: a save
+    /// that asks while the setting is being written waits, and is then told no.
+    func testTurningPrivacyLockOnWritesAndCallsOffInOneStep() throws {
+        let settings = LiveSettings()
+        let gate = YapPhotoSaveGate(settings: { settings.value })
+        let requests = Requests()
+        let ticket = try XCTUnwrap(gate.begin())
+        let asked = DispatchSemaphore(value: 0)
+        let answered = DispatchSemaphore(value: 0)
+        let answer = RefusalBox()
+
+        let cancelled = gate.setPrivacyLock(true) {
+            // The setting is not written yet; the saves are called off already.
+            DispatchQueue.global().async {
+                asked.signal()
+                answer.value = gate.performIfAuthorized(ticket) { requests.made() }
+                answered.signal()
+            }
+            asked.wait()
+            // Room for the save to get through, were the gate open while this is written.
+            Thread.sleep(forTimeInterval: 0.05)
+            XCTAssertEqual(requests.madeCount, 0)
+            settings.change { $0.privacyLockEnabled = true }
+        }
+        XCTAssertEqual(cancelled, 1)
+        XCTAssertEqual(answered.wait(timeout: .now() + 5), .success)
+        XCTAssertEqual(answer.value, .cancelled)
+        XCTAssertEqual(requests.madeCount, 0)
+    }
+
+    private final class Counter: @unchecked Sendable {
+        private let lock = NSLock()
+        private var count = 0
+
+        func add() {
+            lock.lock()
+            count += 1
+            lock.unlock()
+        }
+
+        func set() {
+            lock.lock()
+            count = 1
+            lock.unlock()
+        }
+
+        /// `true` once after `set`.
+        func takeIfSet() -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            guard count > 0 else { return false }
+            count = 0
+            return true
+        }
+
+        var value: Int {
+            lock.lock()
+            defer { lock.unlock() }
+            return count
+        }
+    }
+
+    private final class GateBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var held: YapPhotoSaveGate?
+
+        var gate: YapPhotoSaveGate? {
+            get {
+                lock.lock()
+                defer { lock.unlock() }
+                return held
+            }
+            set {
+                lock.lock()
+                held = newValue
+                lock.unlock()
+            }
+        }
+    }
+
+    private final class RefusalBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var held: YapPhotosSavePolicy.Refusal?
+
+        var value: YapPhotosSavePolicy.Refusal? {
+            get {
+                lock.lock()
+                defer { lock.unlock() }
+                return held
+            }
+            set {
+                lock.lock()
+                held = newValue
+                lock.unlock()
+            }
+        }
     }
 }

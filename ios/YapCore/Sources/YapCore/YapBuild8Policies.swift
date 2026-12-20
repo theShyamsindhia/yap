@@ -2,8 +2,9 @@ import Foundation
 
 // What three of the switches in Settings decide: whether Ambient Listening starts when Yap
 // is opened, whether it is picked up again after iOS took the microphone, and whether a
-// photo taken in Yap may be copied to the Photos library. Plain logic with no audio and no Photos in it, so each rule is unit
-// tested; the speech service, the app model and the capture service are built on them.
+// photo taken in Yap may be copied to the Photos library. Plain logic with no audio and no
+// Photos in it, so each rule is unit tested; the speech service, the app model and the
+// capture service are built on them.
 //
 // "Real-Photo Day Covers" is decided where the covers are put on their days:
 // `YapLocalVibesBuilder.applyingDayCovers`.
@@ -39,11 +40,15 @@ public struct YapAmbientAutoStart: Equatable, Sendable {
     }
 }
 
-// MARK: - Resume After Calls
+// MARK: - Resume After Calls & Interruptions
 
-/// "Resume After Calls & Dictation" (`YapSettings.autoResumeAmbientAfterInterruption`),
+/// "Resume After Calls & Interruptions" (`YapSettings.autoResumeAmbientAfterInterruption`),
 /// for the moment iOS gives the microphone back: a call is over, Siri is done, another
 /// app stopped recording.
+///
+/// A dictation is not one of these. It is Yap's own use of the microphone, Ambient
+/// Listening only waits for it, and it always carries on afterwards, whatever the switch
+/// says.
 ///
 /// With the switch off, Ambient Listening is not left paused: it ends, the way it does
 /// when it is turned off by hand, and the user starts it again. Paused, it would have no
@@ -88,6 +93,129 @@ public enum YapAmbientResumePolicy {
 
     /// Shown on the Ambient tab after Ambient Listening ended this way.
     public static let stoppedMessage = "Ambient Listening ended when something else took the microphone."
+
+    /// The switch in Settings → Ambient & Meetings, and the line under it. They say what
+    /// the switch does and nothing more: it is about calls and other interruptions by
+    /// iOS, not about dictating.
+    public static let settingTitle = "Resume After Calls & Interruptions"
+    public static let settingExplanation = "Automatically resume Ambient Listening after phone calls or audio interruptions. When off, Ambient Listening ends and saves your session when interrupted."
+}
+
+/// Which capture an interruption belongs to.
+///
+/// iOS says when an interruption begins and, not always and not always promptly, when it
+/// is over. In between, Yap may have answered it already (it came back to the foreground,
+/// the audio route changed, something else brought the engine back), and the capture that
+/// was interrupted may have been stopped and another one started. The late notice is then
+/// about a capture that is gone, or about an interruption that has been dealt with, and
+/// must not be answered a second time: with "Resume After Calls & Interruptions" off, the
+/// answer is to end Ambient Listening, and it would end the one that was just started.
+///
+/// So every capture has a token, and the interruption remembers the token of the capture
+/// it held. Only an interruption that is still outstanding, of the capture that is running
+/// now, is answered (`interruptionEnded`).
+public struct YapAmbientInterruptions: Equatable, Sendable {
+    public typealias CaptureToken = UInt64
+
+    /// The capture that is running, when one is.
+    public private(set) var currentCapture: CaptureToken?
+    /// The capture an interruption is holding, until that interruption is answered.
+    public private(set) var interruptedCapture: CaptureToken?
+    private var lastToken: CaptureToken = 0
+
+    public init() {}
+
+    /// The capture that is running is held by an interruption nobody has answered yet.
+    public var isCurrentCaptureInterrupted: Bool {
+        Self.isOutstanding(interrupted: interruptedCapture, current: currentCapture)
+    }
+
+    /// The whole rule: there is an interruption, and it is of the capture running now.
+    public static func isOutstanding(interrupted: CaptureToken?, current: CaptureToken?) -> Bool {
+        guard let interrupted, let current else { return false }
+        return interrupted == current
+    }
+
+    /// A capture started. An interruption of the one before it is not this one's.
+    @discardableResult
+    public mutating func captureBegan() -> CaptureToken {
+        lastToken &+= 1
+        currentCapture = lastToken
+        interruptedCapture = nil
+        return lastToken
+    }
+
+    /// The capture was stopped. Whatever interrupted it has nothing left to answer for.
+    public mutating func captureEnded() {
+        currentCapture = nil
+        interruptedCapture = nil
+    }
+
+    /// iOS took the microphone. Returns whether a capture is held from here on; with none
+    /// running there is nothing to hold, and nothing to answer later.
+    @discardableResult
+    public mutating func interruptionBegan() -> Bool {
+        guard let currentCapture else { return false }
+        interruptedCapture = currentCapture
+        return true
+    }
+
+    /// The interruption is over, as far as whoever calls this can tell: iOS said so, Yap
+    /// came back to the foreground, the route changed, or the engine is running again.
+    ///
+    /// Returns whether it is to be answered: `true` only the first time, and only for the
+    /// capture that is running now. `false` for a notice that comes after the interruption
+    /// was answered already, after its capture was stopped, or with no interruption on
+    /// record at all; Ambient Listening is then left exactly as it is.
+    public mutating func interruptionEnded() -> Bool {
+        let isOutstanding = isCurrentCaptureInterrupted
+        interruptedCapture = nil
+        return isOutstanding
+    }
+}
+
+// MARK: - Real-Photo Day Covers
+
+/// What the "Vibes Cover" controls say about a photo, with "Real-Photo Day Covers"
+/// (`YapSettings.useRealPhotoDayCovers`) on and off.
+///
+/// Off, Vibes shows no photo as a day's cover (`YapLocalVibesBuilder.applyingDayCovers`).
+/// A photo can still be chosen as one: the choice is kept, a paired Mac goes by it, and it
+/// is what Vibes shows once the switch is on again. So the controls stay, and each says
+/// that nothing will be seen of it in Vibes for now, and where to change that. None of
+/// them promises a cover that is not going to appear.
+public enum YapPhotoCoverCopy {
+    /// Where the switch is, as Settings names it.
+    public static let settingsPath = "Settings → Vibes & Visual Capture"
+    /// One line, beside or under a control.
+    public static let offNote = "Photo covers are off in Settings"
+    /// The whole of it, where there is room.
+    public static let offExplanation = "Real-Photo Day Covers is off, so Vibes does not show photos as covers. Turn it on in \(settingsPath) to see this photo as its day’s cover."
+
+    /// The mark on a photo that is its day's cover.
+    public static func mark(useRealPhotoDayCovers: Bool) -> String {
+        useRealPhotoDayCovers ? "Vibes Cover" : "Cover Hidden"
+    }
+
+    public static func markAccessibilityLabel(useRealPhotoDayCovers: Bool) -> String {
+        useRealPhotoDayCovers ? "Vibes cover" : "Vibes cover, hidden. \(offNote)."
+    }
+
+    /// Under the switch on a photo's own page. `day` is how the day is written out there.
+    public static func detailFooter(day: String, useRealPhotoDayCovers: Bool) -> String {
+        useRealPhotoDayCovers ? "Shows this photo as the album art for \(day) in Vibes." : offExplanation
+    }
+
+    /// Under the camera's Cover mode.
+    public static func cameraHint(useRealPhotoDayCovers: Bool) -> String {
+        useRealPhotoDayCovers ? "Becomes today's cover in Vibes" : "\(offNote): not shown in Vibes"
+    }
+
+    /// A photo is offered to be made a cover by a swipe only where the swipe does what it
+    /// says. Taking a cover away is always offered.
+    public static func offersSwipe(isCover: Bool, useRealPhotoDayCovers: Bool) -> Bool {
+        isCover || useRealPhotoDayCovers
+    }
 }
 
 // MARK: - Save Snaps to Photos
@@ -121,14 +249,25 @@ public enum YapPhotosSavePolicy {
 ///
 /// Saving takes three steps with a wait before each: iOS asks for permission, the change
 /// is handed to the Photos library, and the library runs it. Privacy Lock can come on
-/// during any of them. So a save is asked again before each step, the last time inside the
-/// library's own change block, and each time it is told no when
+/// during any of them, and go off and on again. So a save gets its ticket as the shutter
+/// is pressed (`begin`), is asked before each step (`refusal(for:)`), and makes its request
+/// to the Photos library only through `performIfAuthorized`, which is told no when
 ///
-///   - Privacy Lock came on while it was under way (`cancelAll`), even if the lock has
-///     been turned off again since: a save that was called off stays called off; or
-///   - the settings, read afresh, have the lock on or the switch off.
+///   - Privacy Lock came on since the ticket was handed out (`setPrivacyLock`,
+///     `cancelAll`), even if the lock has been turned off again: a save that was called
+///     off stays called off; or
+///   - Privacy Lock is on, as this gate was last told or as the settings say, read afresh;
+///     or
+///   - "Save Snaps to Photos" is off in those settings.
+///
+/// One lock is held across all of it. Asking whether a save may go on and making its
+/// request are a single step, and so are writing the setting that turns Privacy Lock on
+/// and calling the saves off. Neither can land in the middle of the other: a request is
+/// made either wholly before the lock came on, or not at all.
 ///
 /// Asked from any thread: the Photos library runs its change block on a queue of its own.
+/// What is passed to `performIfAuthorized` and to `setPrivacyLock` runs with that lock
+/// held and must not call back into the gate.
 public final class YapPhotoSaveGate: @unchecked Sendable {
     /// One save that is under way.
     public struct Ticket: Hashable, Sendable {
@@ -137,12 +276,16 @@ public final class YapPhotoSaveGate: @unchecked Sendable {
 
     private let lock = NSLock()
     private var pending: Set<UUID> = []
+    /// Privacy Lock is on, as far as this gate has been told. Kept beside the settings on
+    /// disk, which another process, or a write that was already on its way, can change.
+    private var isLockedOut: Bool
     private let settings: () -> YapSettings
 
     /// - Parameter settings: the settings as they are saved right now, not a copy taken
     ///   when the photo was: `YapSharedStore.loadSettings`.
     public init(settings: @escaping () -> YapSettings) {
         self.settings = settings
+        self.isLockedOut = settings().privacyLockEnabled
     }
 
     public var pendingCount: Int {
@@ -151,24 +294,54 @@ public final class YapPhotoSaveGate: @unchecked Sendable {
         return pending.count
     }
 
+    /// Why nothing is copied to Photos right now. Called with the lock held.
+    private func standingRefusal() -> YapPhotosSavePolicy.Refusal? {
+        if isLockedOut { return .privacyLock }
+        return YapPhotosSavePolicy.refusal(for: settings())
+    }
+
     /// A photo was taken. Returns the ticket its save carries from here on, or `nil` when
-    /// it is not to be saved at all.
+    /// it is not to be saved at all. Asked as the shutter is pressed, before the photo is
+    /// prepared: Privacy Lock coming on while that goes on then calls this save off too.
     public func begin() -> Ticket? {
-        guard YapPhotosSavePolicy.refusal(for: settings()) == nil else { return nil }
-        let ticket = Ticket(id: UUID())
         lock.lock()
+        defer { lock.unlock() }
+        guard standingRefusal() == nil else { return nil }
+        let ticket = Ticket(id: UUID())
         pending.insert(ticket.id)
-        lock.unlock()
         return ticket
     }
 
-    /// Why this save must stop here, or `nil` when it may take its next step.
+    /// Why this save must stop here, or `nil` when it may take its next step. This is for
+    /// stopping early, before a wait. It does not allow the request to the Photos library
+    /// to be made: only `performIfAuthorized` does.
     public func refusal(for ticket: Ticket) -> YapPhotosSavePolicy.Refusal? {
         lock.lock()
-        let isPending = pending.contains(ticket.id)
-        lock.unlock()
-        guard isPending else { return .cancelled }
-        return YapPhotosSavePolicy.refusal(for: settings())
+        defer { lock.unlock() }
+        guard pending.contains(ticket.id) else { return .cancelled }
+        return standingRefusal()
+    }
+
+    /// The save's last step. Runs `request`, which makes the request to the Photos
+    /// library, when the save may still go on, and returns `nil`; otherwise returns why
+    /// not and runs nothing.
+    ///
+    /// The question and `request` are one step under the gate's lock, the lock
+    /// `setPrivacyLock` and `cancelAll` take. Privacy Lock cannot come on between the two,
+    /// and a save it called off never gets here, however often the lock was switched in
+    /// between. The ticket is used up: a save makes one request.
+    @discardableResult
+    public func performIfAuthorized(
+        _ ticket: Ticket,
+        _ request: () throws -> Void
+    ) rethrows -> YapPhotosSavePolicy.Refusal? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard pending.contains(ticket.id) else { return .cancelled }
+        if let refusal = standingRefusal() { return refusal }
+        pending.remove(ticket.id)
+        try request()
+        return nil
     }
 
     /// The save is over, saved or not.
@@ -178,7 +351,32 @@ public final class YapPhotoSaveGate: @unchecked Sendable {
         lock.unlock()
     }
 
-    /// Privacy Lock came on: every save that is under way is called off. Returns how many.
+    /// Privacy Lock is switched. `write` saves the setting.
+    ///
+    /// On: from the moment this returns no request is made to the Photos library. The
+    /// gate is locked out, every save that is under way is called off, and the setting is
+    /// written, all in one step that no `performIfAuthorized` can land in the middle of.
+    /// Off: the setting is written first and the gate opened after it, so photos taken
+    /// from then on are saved again. The saves that were called off stay called off.
+    ///
+    /// Returns how many saves were called off.
+    @discardableResult
+    public func setPrivacyLock(_ enabled: Bool, write: () -> Void = {}) -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        guard enabled else {
+            write()
+            isLockedOut = false
+            return 0
+        }
+        isLockedOut = true
+        let count = pending.count
+        pending.removeAll()
+        write()
+        return count
+    }
+
+    /// Every save that is under way is called off. Returns how many.
     @discardableResult
     public func cancelAll() -> Int {
         lock.lock()

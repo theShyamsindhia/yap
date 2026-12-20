@@ -51,7 +51,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     /// A forgotten hands-free take stops on its own after this long.
     private static let handsFreeLimit: TimeInterval = 10 * 60
 
-    private var config = Config.load()
+    private var config = Config.load() {
+        // Read off the main thread by `POST /v1/media`, at the moment a photo is written.
+        didSet { ambientVaultSwitch.set(config.ambientEncryptWithSecureEnclave) }
+    }
+    /// The Ambient Vault switch as it is right now, for threads that cannot ask the main one.
+    /// On until the config has been read, so nothing Ambient is taken before then.
+    private let ambientVaultSwitch = PhoneSyncLiveFlag(true)
     private var state = DaemonState()
     private let recorder = Recorder()
     private let speaker = Speaker()
@@ -2015,20 +2021,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         )
         let service = PhoneSyncService(host: host, model: store.phoneSync)
         // Photos from `POST /v1/media`: where they belong, and what the Ambient Vault keeps out.
+        ambientVaultSwitch.set(config.ambientEncryptWithSecureEnclave)
+        let vaultSwitch = ambientVaultSwitch
+        let ambient = ambientController
         service.engine.media.environment = { [weak self] in
             var environment = PhoneSyncMediaEnvironment()
             guard let self else { return environment }
-            let (vaultEnabled, liveMeeting) = await MainActor.run {
-                (self.config.ambientEncryptWithSecureEnclave, self.meetingController.liveRecapInput())
+            let liveMeeting = await MainActor.run { self.meetingController.liveRecapInput() }
+            let activeMeeting = liveMeeting.map {
+                PhoneSyncMediaEnvironment.Session(id: $0.sessionId, startedAt: $0.startedAt)
             }
-            let liveAmbient = self.ambientController.liveRecapInput()
-            environment.ambientVaultLocked = vaultEnabled || liveAmbient.isVaultLocked
-            environment.activeMeeting = liveMeeting.map { .init(id: $0.sessionId, startedAt: $0.startedAt) }
-            if let document = liveAmbient.activeDocument,
-               let started = QuickRecapCollector.parseISO8601(document.createdAt)
-            {
-                environment.liveAmbient = .init(id: document.id, startedAt: started)
+            // The vault and the open Ambient episode are read again by the store on its own
+            // queue, immediately before a photo is looked up and again before it is recorded
+            // as kept: what was true when the request arrived may not be by then.
+            let live: @Sendable () -> PhoneSyncMediaEnvironment.Live = {
+                let liveAmbient = ambient.liveRecapInput()
+                var state = PhoneSyncMediaEnvironment.Live(
+                    ambientVaultLocked: vaultSwitch.isOn || liveAmbient.isVaultLocked, activeMeeting: activeMeeting)
+                if let document = liveAmbient.activeDocument,
+                   let started = QuickRecapCollector.parseISO8601(document.createdAt)
+                {
+                    state.liveAmbient = .init(id: document.id, startedAt: started)
+                }
+                return state
             }
+            let now = live()
+            environment.ambientVaultLocked = now.ambientVaultLocked
+            environment.activeMeeting = now.activeMeeting
+            environment.liveAmbient = now.liveAmbient
+            environment.live = live
             environment.dayCoverChanged = { [weak self] _ in
                 DispatchQueue.main.async {
                     self?.store?.homeCoverRevision += 1
@@ -6440,9 +6461,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
 
     private func selectHomeCoverVersion(_ version: HomeDayCoverVersion) {
         let dayKey = HomeDayCoverEvolution.dayKey(for: Date())
-        guard var manifest = HomeDayCoverEvolution.loadManifest(dayKey: dayKey) else { return }
-        manifest.activeVersion = version.version
-        HomeDayCoverEvolution.saveManifest(manifest)
+        // Read and written under the lock a photo from an iPhone is saved under.
+        guard HomeDayCoverEvolution.selectVersion(version.version, dayKey: dayKey) else { return }
         store?.homeCoverRevision += 1
         store?.refreshCachedHomeCover()
     }
@@ -6519,12 +6539,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                     }
                 )
                 guard !Task.isCancelled else { return }
-                // A photo that arrived from the iPhone while this was painting keeps the day.
-                if !manual, PhoneSyncMediaDayCover.currentIsPhoto(dayKey: dayKey) { return }
-
-                var updated = existingManifest ?? HomeDayCoverManifest(dayKey: dayKey, aesthetic: aesthetic)
-                HomeDayCoverEvolution.recordVersion(
-                    version: nextVersionNumber,
+                // The manifest read before painting is out of date by now. The commit reads it
+                // again under the lock `POST /v1/media` writes under, so a photo that arrived
+                // from the iPhone while this was painting keeps the day and stays in the list.
+                let outcome = HomeDayCoverEvolution.commitRenderedVersion(
+                    dayKey: dayKey,
+                    plannedVersion: nextVersionNumber,
                     fileName: fileName,
                     aesthetic: aesthetic,
                     wordsToday: metrics.wordsToday,
@@ -6532,19 +6552,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                     reason: reasonLabel,
                     captionLine: caption,
                     automatic: !manual,
-                    now: now,
-                    in: &updated
+                    now: now
                 )
-                if updated.versions.count > HomeDayCoverEvolution.maxVersionsPerDay {
-                    updated.versions = Array(updated.versions.suffix(HomeDayCoverEvolution.maxVersionsPerDay))
+                guard case .committed(let committedVersion) = outcome else {
+                    Log.info("Home cover render set aside (\(dayKey)): a photo from iPhone is the day's cover")
+                    return
                 }
-                HomeDayCoverEvolution.saveManifest(updated)
 
                 await MainActor.run {
                     self?.store?.homeCoverRevision += 1
                     self?.store?.refreshCachedHomeCover()
                 }
-                Log.info("Home cover rendered (\(dayKey) v\(nextVersionNumber), \(aesthetic.displayName), \(metrics.wordsToday) words, manual=\(manual))")
+                Log.info("Home cover rendered (\(dayKey) v\(committedVersion), \(aesthetic.displayName), \(metrics.wordsToday) words, manual=\(manual))")
             } catch is CancellationError {
                 Log.info("Home cover render cancelled cleanly (dictation priority)")
             } catch {

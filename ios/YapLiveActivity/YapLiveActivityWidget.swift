@@ -11,6 +11,7 @@ struct YapLiveActivityWidgetBundle: WidgetBundle {
         if #available(iOS 18.0, *) {
             YapDictateControl()
             YapMeetingControl()
+            YapCameraControl()
         }
     }
 }

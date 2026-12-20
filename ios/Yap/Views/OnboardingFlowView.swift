@@ -922,7 +922,7 @@ private struct OnboardingTriggersStep: View {
                     number: 1,
                     symbol: "lock.iphone",
                     title: "Lock Screen Shortcut",
-                    detail: "Touch and hold the Lock Screen, tap Customize, and put Yap Dictate in a corner. It toggles like Flashlight."
+                    detail: "Touch and hold the Lock Screen, tap Customize, and put Yap Dictate or Yap Meeting in a corner. Each toggles like Flashlight."
                 )
                 OnboardingDivider()
                 TriggerRow(
@@ -942,7 +942,7 @@ private struct OnboardingTriggersStep: View {
                 }
             }
 
-            Text("Yap Dictate is also in Control Center, and the big microphone on the Dictate tab is always there.")
+            Text("Yap Dictate and Yap Meeting are also in Control Center, with Yap Snap for the camera. The big microphone on the Dictate tab is always there.")
                 .font(.footnote)
                 .foregroundStyle(.secondary)
                 .padding(.horizontal, 16)

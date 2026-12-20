@@ -41,6 +41,8 @@ final class YapVisualCaptureService: ObservableObject {
     private weak var app: YapAppModel?
     private var subscriptions = Set<AnyCancellable>()
     private var captionStop: Task<Void, Never>?
+    /// The Primary Sync Mac the photos were last sent to, to see when it becomes another.
+    private var primaryMacID: UUID?
 
     /// A voice caption is a short note: it ends by itself after a pause, and at the latest
     /// after this long.
@@ -100,21 +102,24 @@ final class YapVisualCaptureService: ObservableObject {
                 self?.mediaSync.uploadPendingSoon(after: 0.6, reason: .afterSync)
             }
             .store(in: &subscriptions)
-        // The photos were sent to the Mac whose pairing just ended: unpaired here, or a token
-        // it no longer takes. The next one may have none of them. What Privacy Lock hides of
-        // that Mac's covers is kept: its Vibes may still be on screen. `YapSyncManager`
-        // forgets that together with the Vibes, when the user unpairs.
+        // Photos go to the Primary Sync Mac. When that is another Mac than it was, or none
+        // (unpaired here, a token it no longer takes, another Mac made the primary), the
+        // photos were sent to a Mac that is the primary no longer, and the next one may have
+        // none of them. With several Macs paired Yap stays paired through that, so it is the
+        // primary that is followed, not whether there is a pairing.
+        //
+        // What Privacy Lock hides of that Mac's covers is kept. `YapSyncManager` forgets
+        // that together with the Vibes, when the user unpairs.
+        primaryMacID = app.sync.state.primaryMac?.id
         app.sync.$state
-            .map(\.isPaired)
+            .map { $0.primaryMac?.id }
             .removeDuplicates()
             .dropFirst()
-            .sink { [weak self] isPaired in
+            .sink { [weak self] primary in
                 guard let self else { return }
-                guard !isPaired else {
-                    self.mediaSync.pairingWasRestored()
-                    return
-                }
-                self.mediaSync.resetForNewPairing()
+                let previous = self.primaryMacID
+                self.primaryMacID = primary
+                guard self.mediaSync.primaryMacChanged(from: previous, to: primary) else { return }
                 self.store.resetVisualMomentSync()
                 self.reload()
             }
@@ -335,6 +340,10 @@ final class YapVisualCaptureService: ObservableObject {
             preferredEngine: app.effectiveSpeechEngine,
             autoStopAfterSilence: Self.captionSilence,
             giveUpIfSilentFor: 5,
+            // A caption never leaves this iPhone, with Paired Mac Compute on as well: no
+            // photo and nothing said about one is sent anywhere while Privacy Lock is on,
+            // and a caption is a few words that this iPhone reads at once.
+            usesPairedMac: false,
             onPartial: { [weak self] partial, level in
                 guard let self, self.captioningID == id else { return }
                 if !partial.isEmpty {
@@ -342,7 +351,7 @@ final class YapVisualCaptureService: ObservableObject {
                 }
                 self.captionLevel = level
             },
-            onComplete: { [weak self] rawText, _ in
+            onComplete: { [weak self] rawText, _, _ in
                 self?.voiceCaptionEnded(id: id, rawText: rawText)
             },
             onError: { [weak self] _ in

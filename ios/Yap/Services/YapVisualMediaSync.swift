@@ -15,20 +15,18 @@ import YapCore
 ///
 /// Which photos go and when one is tried again is decided by `YapVisualUploadPlanner`. This
 /// class keeps its own client and reads the pairing from the store and the Keychain, so it
-/// needs nothing from `YapSyncManager` but to be told when a sync finished.
+/// needs nothing from `YapSyncManager` but to be told when a sync finished and when the
+/// Primary Sync Mac changed.
+///
+/// Photos go to the Primary Sync Mac, under that Mac's own token
+/// (`YapSyncState.primaryMacAccess`). An additional Mac, paired for compute, gets none.
 ///
 /// The diagnostic log gets one line per upload with the kind, sizes and outcome:
 /// `media.sync kind=whiteboard bytes=412345 ocr_chars=118 saved=true`. Never a caption, the
 /// text in a photo, or a file name.
 @MainActor
 final class YapVisualMediaSync {
-    enum Reason: String {
-        case afterCapture = "capture"
-        case afterEdit = "edit"
-        case afterSync = "sync"
-        case afterUnlock = "unlock"
-        case retry
-    }
+    typealias Reason = YapVisualUploadPlanner.Trigger
 
     /// Whether automatic sync is switched on in Settings.
     var isAutoSyncEnabled: () -> Bool = { true }
@@ -64,18 +62,13 @@ final class YapVisualMediaSync {
     /// Sends what is pending a moment from now. Calls in quick succession share one pass:
     /// a photo that is captioned right after it was taken goes once, with its caption.
     func uploadPendingSoon(after delay: TimeInterval = 4, reason: Reason) {
-        guard !isPrivacyLockEnabled() else { return }
-        // Right after a capture or an edit this is automatic sync, and follows its switch.
-        // After a sync the user (or automatic sync) has just talked to the Mac anyway, and
-        // a retry carries on with a pass that was allowed to start.
-        switch reason {
-        case .afterCapture, .afterEdit, .afterUnlock:
-            guard isAutoSyncEnabled() else { return }
-        case .afterSync:
-            planner.macWasReached()
-        case .retry:
-            break
-        }
+        // The planner takes in a sync that went through before it looks at Privacy Lock:
+        // the Mac took the token, lock or no lock, and photos go as soon as it is off.
+        guard planner.admit(
+            reason,
+            privacyLockEnabled: isPrivacyLockEnabled(),
+            autoSyncEnabled: isAutoSyncEnabled()
+        ) else { return }
         guard store.loadSyncState().isPaired else { return }
         scheduled?.cancel()
         let task = Task { @MainActor [weak self] in
@@ -106,28 +99,36 @@ final class YapVisualMediaSync {
         uploadAgainWhenDone = false
     }
 
-    /// The pairing is gone. Whichever Mac is paired next has seen none of this, and what a
-    /// photo still on its way comes back with is dropped (`pairingGeneration`).
-    func resetForNewPairing() {
-        scheduled?.cancel()
-        scheduled = nil
-        running?.cancel()
-        uploadAgainWhenDone = false
-        planner.reset()
-    }
-
-    /// This iPhone is paired again: photos the Mac refused the token for go as before.
-    func pairingWasRestored() {
-        planner.resetAuthSuspension()
+    /// The Primary Sync Mac is another one than it was, or there is none any more, or there
+    /// is one again. Whichever Mac is the primary next has seen none of the photos, and what
+    /// a photo still on its way to the last one comes back with is dropped
+    /// (`pairingGeneration`).
+    ///
+    /// Returns whether photos were sent to a Mac that is the primary no longer: the caller
+    /// then drops what it said about them.
+    @discardableResult
+    func primaryMacChanged(from old: UUID?, to new: UUID?) -> Bool {
+        let sentElsewhere = planner.primaryMacChanged(from: old, to: new)
+        if sentElsewhere {
+            scheduled?.cancel()
+            scheduled = nil
+            running?.cancel()
+            uploadAgainWhenDone = false
+        }
+        return sentElsewhere
     }
 
     /// Sends every pending photo that is due, oldest first, and marks the ones the Mac saved.
     private func uploadPending() async {
         guard !isPrivacyLockEnabled() else { return }
-        let state = store.loadSyncState()
-        guard state.isPaired, let token = tokens.loadToken() else { return }
-        var candidates = state.endpointCandidates(extra: YapSyncEndpoint.parse(extraHost()))
-        guard !candidates.isEmpty else { return }
+        // The Primary Sync Mac, its own token and its addresses. Never the token an older
+        // build kept under one name, unless that Mac is the one it was for.
+        guard let mac = store.loadSyncState().primaryMacAccess(
+            tokens: tokens,
+            extra: YapSyncEndpoint.parse(extraHost())
+        ) else { return }
+        let token = mac.token
+        var candidates = mac.candidates
         // The pairing this pass belongs to. Unpairing while a photo is on its way moves on
         // to the next one, and the answer to that photo is then no longer taken.
         let pairing = planner.pairingGeneration
@@ -165,6 +166,9 @@ final class YapVisualMediaSync {
                 sentWholeBatch = false
                 return
             }
+            // The answer to the photo before may have put this one off: the Mac's vault is
+            // locked, and this is the vault's too.
+            guard planner.isDue(moment, now: Date()) else { continue }
             guard let jpeg = store.visualMomentImageData(for: moment), !jpeg.isEmpty else {
                 // A record without its photo: nothing to send.
                 planner.markUnsendable(moment)
@@ -172,9 +176,11 @@ final class YapVisualMediaSync {
             }
             let startedAt = Date()
             // Through the store: a private photo that becomes a cover has its day written
-            // down before it is sent.
+            // down before it is sent, and is not sent when that could not be done.
             let result = await client.upload(
-                store.mediaUploadRequest(for: moment, jpegData: jpeg),
+                moment,
+                jpegData: jpeg,
+                from: store,
                 candidates: candidates,
                 token: token
             )

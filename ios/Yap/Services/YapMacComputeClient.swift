@@ -166,9 +166,7 @@ final class YapMacComputeClient: @unchecked Sendable {
             unreachable: routes.unreachable,
             deadline: deadline,
             encode: { format in
-                await Task.detached(priority: .userInitiated) {
-                    Self.encode(samples16k, as: format)
-                }.value
+                await Self.encodeOffMainActor(samples16k, as: format)
             }
         )
 
@@ -186,6 +184,15 @@ final class YapMacComputeClient: @unchecked Sendable {
 
     // MARK: - Audio
 
+    /// Packs the audio off the main actor. `YapComputeAudio.detached` cancels the packing
+    /// when `YapComputeOffloader`'s deadline cancels the task that asked for it, and
+    /// `m4a` checks for that between one second of audio and the next.
+    static func encodeOffMainActor(_ samples: [Float], as format: YapOffloadWireFormat) async -> Data? {
+        await YapComputeAudio.detached(priority: .userInitiated) {
+            encode(samples, as: format)
+        }
+    }
+
     /// The audio as one of the formats a Mac reads. Raw PCM and WAV are only a copy; AAC is
     /// encoded. `nil` when the encoder is not to be had, and the caller sends PCM instead.
     static func encode(_ samples: [Float], as format: YapOffloadWireFormat) -> Data? {
@@ -198,7 +205,13 @@ final class YapMacComputeClient: @unchecked Sendable {
 
     /// 16 kHz mono AAC at 32 kbit/s, about 4 KB a second: two minutes of talking is under
     /// half a megabyte. The file it is written through is gone before this returns.
+    ///
+    /// The audio goes to the encoder a second at a time, and the task is asked between
+    /// two of them whether it was cancelled. Handed over in one piece, the encoder could
+    /// not be stopped: it would run on, and keep its file, after the deadline had passed
+    /// and nobody wanted the result. `nil` when it was cancelled.
     static func m4a(_ samples: [Float]) -> Data? {
+        let chunkFrames = YapComputeAudio.sampleRate
         guard !samples.isEmpty,
               let format = AVAudioFormat(
                 commonFormat: .pcmFormatFloat32,
@@ -206,14 +219,11 @@ final class YapMacComputeClient: @unchecked Sendable {
                 channels: 1,
                 interleaved: false
               ),
-              let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(samples.count)),
+              let buffer = AVAudioPCMBuffer(
+                pcmFormat: format,
+                frameCapacity: AVAudioFrameCount(min(samples.count, chunkFrames))
+              ),
               let channel = buffer.floatChannelData?[0] else { return nil }
-        samples.withUnsafeBufferPointer { source in
-            if let base = source.baseAddress {
-                channel.update(from: base, count: samples.count)
-            }
-        }
-        buffer.frameLength = AVAudioFrameCount(samples.count)
 
         let url = FileManager.default.temporaryDirectory
             .appendingPathComponent("yap-offload-\(UUID().uuidString).m4a")
@@ -225,6 +235,7 @@ final class YapMacComputeClient: @unchecked Sendable {
             AVEncoderBitRateKey: 32_000
         ]
         do {
+            var wasCancelled = false
             // The file is only complete once the writer has let go of it.
             try autoreleasepool {
                 let file = try AVAudioFile(
@@ -233,11 +244,27 @@ final class YapMacComputeClient: @unchecked Sendable {
                     commonFormat: .pcmFormatFloat32,
                     interleaved: false
                 )
-                try file.write(from: buffer)
+                var offset = 0
+                while offset < samples.count {
+                    guard !Task.isCancelled else {
+                        wasCancelled = true
+                        break
+                    }
+                    let count = min(chunkFrames, samples.count - offset)
+                    samples.withUnsafeBufferPointer { source in
+                        if let base = source.baseAddress {
+                            channel.update(from: base + offset, count: count)
+                        }
+                    }
+                    buffer.frameLength = AVAudioFrameCount(count)
+                    try file.write(from: buffer)
+                    offset += count
+                }
                 if #available(iOS 18.0, *) {
                     file.close()
                 }
             }
+            guard !wasCancelled else { return nil }
             let data = try Data(contentsOf: url)
             return data.isEmpty ? nil : data
         } catch {

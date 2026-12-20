@@ -782,8 +782,18 @@ public final class YapSharedStore: @unchecked Sendable {
         if let stamp, let cached = visualMomentCache, cached.stamp == stamp {
             return cached.moments
         }
-        let moments = loadUnlocked([YapVisualMoment].self, for: .visualMoments) ?? []
+        let stored = loadUnlocked([YapVisualMoment].self, for: .visualMoments) ?? []
+        // A photo an earlier build left a `.dayCover` after it stopped being the cover is
+        // put right here, before anything reads it: the first upload pass included.
+        let moments = YapVisualMoment.settlingLegacyCovers(stored)
+        // Kept under the stamp the file had when it was read. Writing it back below changes
+        // the file, so the next read takes it in once more and finds nothing to settle.
         visualMomentCache = stamp.map { ($0, moments) }
+        if moments != stored {
+            // Where this cannot be written (Yap Keyboard without Full Access) every read
+            // settles the same way: the new `uploadId` follows from the old one.
+            saveUnlocked(moments, for: .visualMoments, mirrorToDefaults: false)
+        }
         return moments
     }
 
@@ -811,9 +821,13 @@ public final class YapSharedStore: @unchecked Sendable {
         load([YapPrivateCoverDay].self, for: .privateCoverDays) ?? []
     }
 
-    func savePrivateCoverDayRecords(_ days: [YapPrivateCoverDay]) {
-        guard days != loadPrivateCoverDayRecords() else { return }
-        save(days, for: .privateCoverDays, mirrorToDefaults: false)
+    /// Returns whether the days are on disk now: already there, or written just now. A
+    /// private photo is only sent to the Mac to be a cover once this has said yes
+    /// (`mediaUploadRequest`), so a write that failed is never passed over in silence.
+    @discardableResult
+    func savePrivateCoverDayRecords(_ days: [YapPrivateCoverDay]) -> Bool {
+        guard days != loadPrivateCoverDayRecords() else { return true }
+        return save(days, for: .privateCoverDays, mirrorToDefaults: false)
     }
 
     // MARK: - Low-Level Persistence
@@ -822,15 +836,29 @@ public final class YapSharedStore: @unchecked Sendable {
         containerURL.appendingPathComponent("\(key.rawValue).json")
     }
 
-    private func save<T: Encodable>(_ value: T, for key: Key, mirrorToDefaults: Bool = true) {
+    /// Returns whether the value can be read back: its file was written, or, where it is
+    /// mirrored, the defaults have it.
+    @discardableResult
+    private func save<T: Encodable>(_ value: T, for key: Key, mirrorToDefaults: Bool = true) -> Bool {
         lock.lock()
         defer { lock.unlock() }
-        guard let data = try? encoder.encode(value) else { return }
+        return saveUnlocked(value, for: key, mirrorToDefaults: mirrorToDefaults)
+    }
+
+    @discardableResult
+    private func saveUnlocked<T: Encodable>(_ value: T, for key: Key, mirrorToDefaults: Bool) -> Bool {
+        guard let data = try? encoder.encode(value) else { return false }
         try? fileManager.createDirectory(at: containerURL, withIntermediateDirectories: true)
-        try? data.write(to: fileURL(for: key), options: .atomic)
+        var isWritten = true
+        do {
+            try data.write(to: fileURL(for: key), options: .atomic)
+        } catch {
+            isWritten = false
+        }
         if mirrorToDefaults {
             defaults.set(data, forKey: key.rawValue)
         }
+        return isWritten || mirrorToDefaults
     }
 
     private func load<T: Decodable>(_ type: T.Type, for key: Key) -> T? {

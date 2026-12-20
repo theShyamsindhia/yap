@@ -323,8 +323,8 @@ final class YapSyncManager: ObservableObject {
             partialVibesFollowUp?.cancel()
             warmUp?.cancel()
             warmEndpoint = nil
-            // The Vibes and their covers came from that Mac.
-            forgetMacVibes()
+            // The Vibes and their covers came from that Mac, and the user is done with it.
+            forgetMacVibes(keepingPrivateCovers: false)
             if let successor = next.primaryMac {
                 settingsChanged = saveAwayHostInSettings(successor.awayEndpoint)
             }
@@ -354,7 +354,8 @@ final class YapSyncManager: ObservableObject {
         partialVibesFollowUp?.cancel()
         warmUp?.cancel()
         warmEndpoint = nil
-        forgetMacVibes()
+        // The outgoing primary stays paired and can be made the primary again.
+        forgetMacVibes(keepingPrivateCovers: true)
         saveAwayHostInSettings(next.primaryMac?.awayEndpoint)
         commit(next)
         activity = .idle
@@ -364,12 +365,20 @@ final class YapSyncManager: ObservableObject {
         }
     }
 
-    private func forgetMacVibes() {
-        // With the Vibes goes what was known about the covers that Mac made from private
-        // photos. This is the only place it does, and it is only reached when the Primary
-        // Sync Mac is forgotten (unpaired, or its token refused): until then its Vibes are
-        // on screen, and Privacy Lock still has those covers to hide.
-        store.forgetMacVibes()
+    /// Throws away the Vibes and covers the Primary Sync Mac sent: it is the primary no
+    /// longer.
+    ///
+    /// - Parameter keepingPrivateCovers: keep what is known about the covers that Mac made
+    ///   from private photos. Only the user unpairing it forgets that. A Mac whose token
+    ///   was refused, or that stopped being the primary, may well be the primary again, and
+    ///   its Vibes then come back with those covers in them for Privacy Lock to hide.
+    private func forgetMacVibes(keepingPrivateCovers: Bool) {
+        if keepingPrivateCovers {
+            store.clearVibesSnapshot()
+        } else {
+            // This is the only place that knowledge goes.
+            store.forgetMacVibes()
+        }
         macVibes = nil
         lastVibesFetchAt = nil
         artworkUnreachableUntil = nil
@@ -886,8 +895,8 @@ final class YapSyncManager: ObservableObject {
     /// The Primary Sync Mac no longer accepts this iPhone, or its token is gone. It is
     /// forgotten; another paired Mac, if there is one, takes over as the primary.
     ///
-    /// Its Vibes go with it, and with them what was known about the covers it made from
-    /// private photos: nothing that Mac made is on screen any more for Privacy Lock to hide.
+    /// Its Vibes go with it. What Privacy Lock hides among the covers it made from private
+    /// photos is kept: pairing with that Mac again brings the same covers back.
     private func markNeedsPairing(_ message: String) {
         var next = store.loadSyncState()
         next.reconcilePairedMacs()
@@ -897,7 +906,7 @@ final class YapSyncManager: ObservableObject {
             computeProbes[primary.id] = nil
             compute.forget(primary.id)
             next.removePairedMac(id: primary.id)
-            forgetMacVibes()
+            forgetMacVibes(keepingPrivateCovers: true)
             if let successor = next.primaryMac {
                 settingsChanged = saveAwayHostInSettings(successor.awayEndpoint)
             }
@@ -967,9 +976,7 @@ final class YapSyncManager: ObservableObject {
         in state: YapSyncState,
         tokens: YapSyncTokenStoring
     ) -> String? {
-        if let token = tokens.loadToken(for: mac.id), !token.isEmpty { return token }
-        guard mac.id == state.migratedMacID, let legacy = tokens.loadToken(), !legacy.isEmpty else { return nil }
-        return legacy
+        state.storedToken(for: mac, in: tokens)
     }
 
     private func deleteToken(for mac: YapPairedMac, in state: YapSyncState) {

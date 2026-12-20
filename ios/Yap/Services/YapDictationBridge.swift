@@ -1355,12 +1355,14 @@ final class YapAppModel: ObservableObject {
         quickPasteTask?.cancel()
         holdIslandBackgroundTime()
         let text = item.formattedText
+        // Which paired Mac transcribed and cleaned it up, when one did: the result says so.
+        let processedBy = item.processedBy
         let route = YapKeyboardDirectInsert.route(presence: store.loadActiveKeyboardPresence())
         guard pastesToMac || route != .standard else {
             showIslandResult(
                 startedAt: startedAt,
                 text: text,
-                completion: YapDictationCompletion(outcome: nil, text: text)
+                completion: YapDictationCompletion(outcome: nil, text: text).processed(by: processedBy)
             )
             return
         }
@@ -1372,7 +1374,11 @@ final class YapAppModel: ObservableObject {
                 let handled = await self.insertThroughKeyboard(item, documentID: documentID)
                 guard !Task.isCancelled, self.islandDictation == .finishing(startedAt: startedAt, text: text) else { return }
                 if handled {
-                    self.showIslandResult(startedAt: startedAt, text: text, completion: .insertedInKeyboard(text: text))
+                    self.showIslandResult(
+                        startedAt: startedAt,
+                        text: text,
+                        completion: .insertedInKeyboard(text: text).processed(by: processedBy)
+                    )
                     return
                 }
             }
@@ -1390,7 +1396,7 @@ final class YapAppModel: ObservableObject {
             self.showIslandResult(
                 startedAt: startedAt,
                 text: text,
-                completion: YapDictationCompletion(outcome: outcome, text: text)
+                completion: YapDictationCompletion(outcome: outcome, text: text).processed(by: processedBy)
             )
         }
     }

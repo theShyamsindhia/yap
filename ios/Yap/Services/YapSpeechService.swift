@@ -2522,7 +2522,7 @@ extension YapSpeechService {
             case .unavailable(let macName):
                 self.fail(
                     id: id,
-                    message: "\(macName) couldn't take this dictation. Turn on “Fall back to this iPhone if offline” in Settings → Compute to dictate without it."
+                    message: "\(macName) couldn't take this dictation. Turn on “Fall back to this iPhone if offline” in Settings → Compute & Streaming to dictate without it."
                 )
             }
         }

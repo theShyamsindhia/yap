@@ -725,19 +725,30 @@ public struct YapComputePreference: Codable, Equatable, Sendable {
     /// Mac Sync says that Mac Compute is there to be turned on, until the user chooses a
     /// mode or sends the note away.
     public var macComputeOfferPending: Bool
+    /// "Thin-Client Streaming": hand Ambient Listening and meetings to a reachable paired
+    /// Mac as a live stream, so this iPhone does not run the speech models for them. Only
+    /// ever where `mode` allows a Mac at all: on This iPhone Only it changes nothing.
+    public var thinClientStreamingEnabled: Bool
+    /// "Skip Eager iPhone Model Load": while a Mac is taking the stream, leave this iPhone's
+    /// speech models unloaded until they are needed.
+    public var skipEagerLocalModelLoad: Bool
 
     public init(
         mode: YapComputeMode = .automatic,
         fallbackToDeviceIfUnavailable: Bool = true,
         macPriorityOrder: [UUID] = [],
         offloadAudioFormat: YapOffloadAudioFormat = .automatic,
-        macComputeOfferPending: Bool = false
+        macComputeOfferPending: Bool = false,
+        thinClientStreamingEnabled: Bool = true,
+        skipEagerLocalModelLoad: Bool = true
     ) {
         self.mode = mode
         self.fallbackToDeviceIfUnavailable = fallbackToDeviceIfUnavailable
         self.macPriorityOrder = macPriorityOrder
         self.offloadAudioFormat = offloadAudioFormat
         self.macComputeOfferPending = macComputeOfferPending
+        self.thinClientStreamingEnabled = thinClientStreamingEnabled
+        self.skipEagerLocalModelLoad = skipEagerLocalModelLoad
     }
 
     public init(from decoder: Decoder) throws {
@@ -747,6 +758,21 @@ public struct YapComputePreference: Codable, Equatable, Sendable {
         macPriorityOrder = (try? c.decodeIfPresent([UUID].self, forKey: .macPriorityOrder)) ?? []
         offloadAudioFormat = (try? c.decodeIfPresent(YapOffloadAudioFormat.self, forKey: .offloadAudioFormat)) ?? .automatic
         macComputeOfferPending = (try? c.decodeIfPresent(Bool.self, forKey: .macComputeOfferPending)) ?? false
+        // Added in 0.1.87; a preference saved before then reads as the defaults.
+        thinClientStreamingEnabled = (try? c.decodeIfPresent(Bool.self, forKey: .thinClientStreamingEnabled)) ?? true
+        skipEagerLocalModelLoad = (try? c.decodeIfPresent(Bool.self, forKey: .skipEagerLocalModelLoad)) ?? true
+    }
+
+    /// Whether a live stream may go to a Mac at all: the switch is on and the mode is not
+    /// This iPhone Only. Which Mac, and whether it answers, is the router's business.
+    public var allowsThinClientStreaming: Bool {
+        thinClientStreamingEnabled && mode != .thisDeviceOnly
+    }
+
+    /// Whether this iPhone may leave its speech models unloaded: only while streaming is
+    /// allowed, since otherwise it is the one doing the work.
+    public var skipsEagerLocalModelLoad: Bool {
+        allowsThinClientStreaming && skipEagerLocalModelLoad
     }
 
     /// Drops Macs that are no longer paired, and a choice of one that is gone.
@@ -1236,12 +1262,27 @@ public struct YapOnboardingState: Codable, Equatable, Sendable {
     /// Seconds since 1970.
     public var completedAt: Double?
     /// Marked done without being shown: Yap was already in use when the guide arrived.
+    /// Only 0.1.84 and earlier wrote `true` here. It never counts as having seen the guide.
     public var skippedForExistingUser: Bool
+    /// The guide was on screen and Skip was tapped. They chose not to go through it, so it
+    /// is not put in front of them again.
+    public var skippedByUser: Bool
+    /// The version of the guide (`YapOnboardingPolicy.currentVersion`) that was finished or
+    /// skipped on screen. `0`: none has been.
+    public var acknowledgedVersion: Int
 
-    public init(hasCompletedOnboarding: Bool = false, completedAt: Double? = nil, skippedForExistingUser: Bool = false) {
+    public init(
+        hasCompletedOnboarding: Bool = false,
+        completedAt: Double? = nil,
+        skippedForExistingUser: Bool = false,
+        skippedByUser: Bool = false,
+        acknowledgedVersion: Int = 0
+    ) {
         self.hasCompletedOnboarding = hasCompletedOnboarding
         self.completedAt = completedAt
         self.skippedForExistingUser = skippedForExistingUser
+        self.skippedByUser = skippedByUser
+        self.acknowledgedVersion = acknowledgedVersion
     }
 
     public init(from decoder: Decoder) throws {
@@ -1249,12 +1290,31 @@ public struct YapOnboardingState: Codable, Equatable, Sendable {
         hasCompletedOnboarding = (try? c.decodeIfPresent(Bool.self, forKey: .hasCompletedOnboarding)) ?? false
         completedAt = try? c.decodeIfPresent(Double.self, forKey: .completedAt)
         skippedForExistingUser = (try? c.decodeIfPresent(Bool.self, forKey: .skippedForExistingUser)) ?? false
+        skippedByUser = (try? c.decodeIfPresent(Bool.self, forKey: .skippedByUser)) ?? false
+        acknowledgedVersion = (try? c.decodeIfPresent(Int.self, forKey: .acknowledgedVersion)) ?? 0
+    }
+
+    /// The state after the guide was finished (`skipped: false`) or Skip was tapped in it.
+    /// Either way it was on screen and answered, which is what `acknowledgedVersion` records.
+    public func acknowledged(skipped: Bool, now: Date = Date()) -> YapOnboardingState {
+        YapOnboardingState(
+            hasCompletedOnboarding: true,
+            completedAt: now.timeIntervalSince1970,
+            skippedForExistingUser: false,
+            skippedByUser: skipped,
+            acknowledgedVersion: max(acknowledgedVersion, YapOnboardingPolicy.currentVersion)
+        )
     }
 }
 
 public enum YapOnboardingPolicy {
+    /// The version of the setup guide this build shows. Raise it to put a changed guide in
+    /// front of everyone once more.
+    public static let currentVersion = 1
+
     /// Someone who has already dictated, captured a conversation, paired a Mac or set up
-    /// the keyboard knows Yap: the guide is not put in front of them.
+    /// the keyboard. It no longer decides whether the guide is shown: they see it once too,
+    /// and can skip it. It is what tells an upgrade from a fresh install.
     public static func isExistingUser(
         hasHistory: Bool,
         hasTurns: Bool,
@@ -1264,9 +1324,18 @@ public enum YapOnboardingPolicy {
         hasHistory || hasTurns || hasPairedMac || hasUsedKeyboard
     }
 
-    /// The guide is shown at launch only to someone new who has not been through it.
+    /// The guide is shown at launch until this version of it has been finished or skipped
+    /// on screen. That takes in a fresh install, someone who updated from a build with no
+    /// guide, and someone an earlier build marked as done without ever showing it
+    /// (`skippedForExistingUser`, or `hasCompletedOnboarding` with nothing acknowledged).
+    public static func shouldPresentAtLaunch(state: YapOnboardingState) -> Bool {
+        state.acknowledgedVersion < currentVersion
+    }
+
+    /// Kept for callers written before the guide was shown to existing users: who is asking
+    /// no longer matters.
     public static func shouldPresentAtLaunch(state: YapOnboardingState, isExistingUser: Bool) -> Bool {
-        !state.hasCompletedOnboarding && !isExistingUser
+        shouldPresentAtLaunch(state: state)
     }
 
     // MARK: Compute Mode in the Guide

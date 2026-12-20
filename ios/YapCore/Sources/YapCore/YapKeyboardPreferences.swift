@@ -1,0 +1,215 @@
+import Foundation
+
+/// Which surface Yap Keyboard opens onto when it appears in a text field.
+public enum YapKeyboardDeckMode: String, Codable, CaseIterable, Identifiable, Sendable {
+    /// The voice deck: the microphone, with the letters a tap away.
+    case voice
+    /// The letters, with the microphone in the bar above them.
+    case abc
+
+    public var id: String { rawValue }
+
+    public var displayTitle: String {
+        switch self {
+        case .voice: return "Voice Deck"
+        case .abc: return "ABC Keyboard"
+        }
+    }
+}
+
+/// Everything about Yap Keyboard the user can set, kept in the shared store so the
+/// keyboard extension reads what the app wrote (`YapSharedStore+KeyboardPreferences.swift`).
+///
+/// The defaults are the system keyboard's. Decoding is tolerant: a preference added later,
+/// or one that cannot be read, falls back to its default without costing the others.
+public struct YapKeyboardPreferences: Codable, Equatable, Sendable {
+    public static let `default` = YapKeyboardPreferences()
+
+    // MARK: - Typing & Autocorrect
+
+    /// Capitalize the first word of a sentence, and "I".
+    public var autoCapitalization: Bool
+    /// Replace a likely typo when a space or punctuation follows it.
+    public var autoCorrection: Bool
+    /// Mark words that look misspelled.
+    public var checkSpelling: Bool
+    /// Show the three-slot predictive bar above the keys.
+    public var predictiveTextBar: Bool
+    /// Double-tapping Shift locks capitals.
+    public var enableCapsLock: Bool
+    /// Curly quotes for straight ones, and a dash for two hyphens.
+    public var smartPunctuation: Bool
+    /// Double-tapping Space types a period and a space.
+    public var periodShortcut: Bool
+    /// Nudge the edges between keys toward the letters likely to come next.
+    public var adaptiveHitboxes: Bool
+
+    // MARK: - Touch, Sound & Feedback
+
+    /// Play the system key click.
+    public var keyboardClicks: Bool
+    /// The master switch for the three haptics below.
+    public var hapticFeedbackEnabled: Bool
+    /// A light tap for letters and Space.
+    public var hapticKeyPress: Bool
+    /// A tap for Shift, Delete, 123, Return, Globe and the microphone.
+    public var hapticModifiers: Bool
+    /// Taps while the space bar is moving the cursor.
+    public var hapticTrackpad: Bool
+    /// Show the magnified letter above a pressed key.
+    public var keyPressCallouts: Bool
+    /// Touch and hold Space to move the cursor.
+    public var spacebarTrackpad: Bool
+    /// Touch and hold a key for its accents and alternates.
+    public var longPressAlternates: Bool
+    /// Hold 123 or Shift, slide to a key and let go: one symbol or capital, then back.
+    public var slideChords: Bool
+
+    // MARK: - Voice & Layout
+
+    /// The deck the keyboard opens on.
+    public var defaultDeckMode: YapKeyboardDeckMode
+    /// Start listening when the keyboard appears and the voice bridge is warm.
+    public var autoListenOnKeyboardOpen: Bool
+    /// Show Catch-Up and Snippets on the keyboard's bar.
+    public var showToolbarExtras: Bool
+    /// Go back from 123 to the letters after a space, Return or an apostrophe.
+    public var autoReturnToLetters: Bool
+
+    // MARK: - Dictionary Reset
+
+    /// Goes up by one each time "Reset Keyboard Dictionary" is used. The keyboard keeps the
+    /// number it last acted on and forgets what it has learned when this one is ahead.
+    public var dictionaryResetGeneration: Int
+    /// When that last happened.
+    public var dictionaryResetAt: Date?
+
+    /// How many of the fields above are settings the user sees. The two that follow the
+    /// dictionary reset are not.
+    public static let userConfigurableCount = 21
+
+    public init(
+        autoCapitalization: Bool = true,
+        autoCorrection: Bool = true,
+        checkSpelling: Bool = true,
+        predictiveTextBar: Bool = true,
+        enableCapsLock: Bool = true,
+        smartPunctuation: Bool = true,
+        periodShortcut: Bool = true,
+        adaptiveHitboxes: Bool = true,
+        keyboardClicks: Bool = true,
+        hapticFeedbackEnabled: Bool = true,
+        hapticKeyPress: Bool = true,
+        hapticModifiers: Bool = true,
+        hapticTrackpad: Bool = true,
+        keyPressCallouts: Bool = true,
+        spacebarTrackpad: Bool = true,
+        longPressAlternates: Bool = true,
+        slideChords: Bool = true,
+        defaultDeckMode: YapKeyboardDeckMode = .voice,
+        autoListenOnKeyboardOpen: Bool = true,
+        showToolbarExtras: Bool = true,
+        autoReturnToLetters: Bool = true,
+        dictionaryResetGeneration: Int = 0,
+        dictionaryResetAt: Date? = nil
+    ) {
+        self.autoCapitalization = autoCapitalization
+        self.autoCorrection = autoCorrection
+        self.checkSpelling = checkSpelling
+        self.predictiveTextBar = predictiveTextBar
+        self.enableCapsLock = enableCapsLock
+        self.smartPunctuation = smartPunctuation
+        self.periodShortcut = periodShortcut
+        self.adaptiveHitboxes = adaptiveHitboxes
+        self.keyboardClicks = keyboardClicks
+        self.hapticFeedbackEnabled = hapticFeedbackEnabled
+        self.hapticKeyPress = hapticKeyPress
+        self.hapticModifiers = hapticModifiers
+        self.hapticTrackpad = hapticTrackpad
+        self.keyPressCallouts = keyPressCallouts
+        self.spacebarTrackpad = spacebarTrackpad
+        self.longPressAlternates = longPressAlternates
+        self.slideChords = slideChords
+        self.defaultDeckMode = defaultDeckMode
+        self.autoListenOnKeyboardOpen = autoListenOnKeyboardOpen
+        self.showToolbarExtras = showToolbarExtras
+        self.autoReturnToLetters = autoReturnToLetters
+        self.dictionaryResetGeneration = dictionaryResetGeneration
+        self.dictionaryResetAt = dictionaryResetAt
+    }
+
+    public init(from decoder: Decoder) throws {
+        // Not even a keyed container: the defaults, rather than no preferences at all.
+        guard let c = try? decoder.container(keyedBy: CodingKeys.self) else {
+            self = Self.default
+            return
+        }
+        let d = Self.default
+        func flag(_ key: CodingKeys, _ fallback: Bool) -> Bool {
+            (try? c.decodeIfPresent(Bool.self, forKey: key)) ?? fallback
+        }
+        autoCapitalization = flag(.autoCapitalization, d.autoCapitalization)
+        autoCorrection = flag(.autoCorrection, d.autoCorrection)
+        checkSpelling = flag(.checkSpelling, d.checkSpelling)
+        predictiveTextBar = flag(.predictiveTextBar, d.predictiveTextBar)
+        enableCapsLock = flag(.enableCapsLock, d.enableCapsLock)
+        smartPunctuation = flag(.smartPunctuation, d.smartPunctuation)
+        periodShortcut = flag(.periodShortcut, d.periodShortcut)
+        adaptiveHitboxes = flag(.adaptiveHitboxes, d.adaptiveHitboxes)
+        keyboardClicks = flag(.keyboardClicks, d.keyboardClicks)
+        hapticFeedbackEnabled = flag(.hapticFeedbackEnabled, d.hapticFeedbackEnabled)
+        hapticKeyPress = flag(.hapticKeyPress, d.hapticKeyPress)
+        hapticModifiers = flag(.hapticModifiers, d.hapticModifiers)
+        hapticTrackpad = flag(.hapticTrackpad, d.hapticTrackpad)
+        keyPressCallouts = flag(.keyPressCallouts, d.keyPressCallouts)
+        spacebarTrackpad = flag(.spacebarTrackpad, d.spacebarTrackpad)
+        longPressAlternates = flag(.longPressAlternates, d.longPressAlternates)
+        slideChords = flag(.slideChords, d.slideChords)
+        // A deck this build does not know reads as the default one.
+        defaultDeckMode = (try? c.decodeIfPresent(YapKeyboardDeckMode.self, forKey: .defaultDeckMode)) ?? d.defaultDeckMode
+        autoListenOnKeyboardOpen = flag(.autoListenOnKeyboardOpen, d.autoListenOnKeyboardOpen)
+        showToolbarExtras = flag(.showToolbarExtras, d.showToolbarExtras)
+        autoReturnToLetters = flag(.autoReturnToLetters, d.autoReturnToLetters)
+        dictionaryResetGeneration = max(
+            0,
+            (try? c.decodeIfPresent(Int.self, forKey: .dictionaryResetGeneration)) ?? d.dictionaryResetGeneration
+        )
+        dictionaryResetAt = (try? c.decodeIfPresent(Date.self, forKey: .dictionaryResetAt)) ?? nil
+    }
+
+    // MARK: - What Is Really In Effect
+
+    public var effectiveKeyPressHaptics: Bool { hapticFeedbackEnabled && hapticKeyPress }
+    public var effectiveModifierHaptics: Bool { hapticFeedbackEnabled && hapticModifiers }
+    public var effectiveTrackpadHaptics: Bool { hapticFeedbackEnabled && hapticTrackpad }
+
+    /// Whether any haptic is felt at all.
+    public var hasAnyHaptics: Bool {
+        effectiveKeyPressHaptics || effectiveModifierHaptics || effectiveTrackpadHaptics
+    }
+
+    // MARK: - Resets
+
+    /// "Reset Keyboard Dictionary": the same settings, with the generation moved on so the
+    /// keyboard forgets the words and suppressions it has learned.
+    public func resettingDictionary(now: Date = Date()) -> YapKeyboardPreferences {
+        var next = self
+        next.dictionaryResetGeneration = dictionaryResetGeneration + 1
+        next.dictionaryResetAt = now
+        return next
+    }
+
+    /// "Reset Keyboard Settings": every setting back to its default. What the keyboard has
+    /// learned is left alone, so the generation and its date carry over.
+    public func resettingSettings() -> YapKeyboardPreferences {
+        var next = Self.default
+        next.dictionaryResetGeneration = dictionaryResetGeneration
+        next.dictionaryResetAt = dictionaryResetAt
+        return next
+    }
+
+    /// Whether every setting is at its default, whatever has been reset.
+    public var isAtDefaults: Bool {
+        resettingSettings() == self
+    }
+}

@@ -1,7 +1,7 @@
 import SwiftUI
 import YapCore
 
-/// Settings → Mac Sync: every paired Mac, which one is the Primary Sync & Auto-Paste Mac,
+/// Settings → Paired Computers & Sync: every paired Mac, which one is the Primary Sync & Auto-Paste Mac,
 /// and pairing another. With no Mac paired it finds one on Wi-Fi or by Tailscale host.
 struct MacSyncView: View {
     @EnvironmentObject private var model: YapAppModel
@@ -18,7 +18,7 @@ struct MacSyncView: View {
                 unpairedSections
             }
         }
-        .navigationTitle("Mac Sync")
+        .navigationTitle("Paired Computers & Sync")
         .navigationBarTitleDisplayMode(.inline)
         .refreshable {
             if sync.isPaired {
@@ -63,8 +63,46 @@ struct MacSyncView: View {
 
     // MARK: - Paired
 
+    /// While a paired Mac is listening or recording: which one, and the way to its card.
+    @ViewBuilder
+    private var liveSessionSection: some View {
+        if let remote = model.remoteMacSession {
+            Section {
+                Button {
+                    model.selectedTab = .ambient
+                } label: {
+                    LabeledContent {
+                        TimelineView(.periodic(from: .now, by: 1)) { context in
+                            Text(YapElapsedFormat.clock(remote.elapsed(at: context.date)))
+                                .monospacedDigit()
+                        }
+                    } label: {
+                        Label {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(remote.macName)
+                                    .foregroundStyle(YapTheme.textPrimary)
+                                Text("\(remote.activityLabel) · \(remote.transport.label)")
+                                    .font(.footnote)
+                                    .foregroundStyle(.secondary)
+                            }
+                        } icon: {
+                            Image(systemName: YapMacSymbol.name(forName: remote.macName))
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+                .accessibilityHint("Opens the Ambient tab")
+                .accessibilityIdentifier("mac_sync_live_session")
+            } header: {
+                Text("Live Session")
+            }
+        }
+    }
+
     @ViewBuilder
     private var pairedSections: some View {
+        liveSessionSection
+
         Section {
             ForEach(sync.pairedMacs) { mac in
                 NavigationLink {
@@ -154,7 +192,7 @@ struct MacSyncView: View {
                 LabeledContent {
                     Text(sync.computeBadge)
                 } label: {
-                    YapRowLabel("Compute", systemImage: "bolt")
+                    YapRowLabel("Compute & Streaming", systemImage: "bolt")
                 }
             }
             .accessibilityIdentifier("mac_sync_compute")
@@ -221,7 +259,7 @@ private struct MacComputeOfferRow: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text("Mac Compute available")
                     .font(.subheadline.weight(.semibold))
-                Text("Enable Automatic in Settings → Compute to let your Mac transcribe what you dictate. Until you do, audio stays on this iPhone.")
+                Text("Enable Automatic in Settings → Compute & Streaming to let your Mac transcribe what you dictate. Until you do, audio stays on this iPhone.")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)

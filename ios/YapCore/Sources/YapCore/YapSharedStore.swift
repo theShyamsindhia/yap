@@ -13,6 +13,8 @@ public enum YapDarwinNotification: String, CaseIterable, Sendable {
     case keyboardDelivery = "com.yap-dictate.ios.darwin.keyboardDelivery"
     /// Yap Keyboard has answered such a delivery.
     case keyboardDeliveryAck = "com.yap-dictate.ios.darwin.keyboardDeliveryAck"
+    /// The keyboard's own settings (`YapKeyboardPreferences`) were saved.
+    case keyboardPreferencesChanged = "com.yap-dictate.ios.darwin.keyboardPreferencesChanged"
 
     public var cfName: CFNotificationName {
         CFNotificationName(rawValue as CFString)
@@ -636,34 +638,35 @@ public final class YapSharedStore: @unchecked Sendable {
         loadOnboardingState().hasCompletedOnboarding
     }
 
-    /// "Start Using Yap": the guide is not shown at launch again.
-    public func markOnboardingCompleted(now: Date = Date()) {
-        var state = loadOnboardingState()
-        state.hasCompletedOnboarding = true
-        state.completedAt = state.completedAt ?? now.timeIntervalSince1970
-        saveOnboardingState(state)
+    /// The guide was on screen and answered: finished ("Start Using Yap", `skipped: false`)
+    /// or left with Skip (`skipped: true`). Either way it is not shown at launch again.
+    public func markOnboardingCompleted(skipped: Bool = false, now: Date = Date()) {
+        saveOnboardingState(loadOnboardingState().acknowledged(skipped: skipped, now: now))
     }
 
-    /// Whether the setup guide should come up at launch. Someone who was already using Yap
-    /// when the guide arrived is marked as done on the spot, so it never comes up for them
-    /// unless they ask for it in Settings.
-    public func shouldPresentOnboardingAtLaunch(now: Date = Date()) -> Bool {
-        let state = loadOnboardingState()
-        guard !state.hasCompletedOnboarding else { return false }
-        let isExistingUser = YapOnboardingPolicy.isExistingUser(
+    /// Whether the setup guide should come up at launch: until this version of it has been
+    /// finished or skipped on screen. Asking changes nothing on disk, so someone who updated
+    /// from a build without the guide, or whom an earlier build marked as done without
+    /// showing it, sees it once, and keeps seeing it until they answer.
+    public func shouldPresentOnboardingAtLaunch() -> Bool {
+        YapOnboardingPolicy.shouldPresentAtLaunch(state: loadOnboardingState())
+    }
+
+    /// Whether Yap was already in use before the guide was answered: there are dictations,
+    /// turns, a paired Mac, or the keyboard has been on screen. The guide greets an upgrade
+    /// differently from a fresh install.
+    public var isExistingUserForOnboarding: Bool {
+        YapOnboardingPolicy.isExistingUser(
             hasHistory: !loadHistory().isEmpty,
             hasTurns: !loadTurns().isEmpty,
             hasPairedMac: !loadSyncState().macs.isEmpty,
             hasUsedKeyboard: loadKeyboardSetupStatus() != nil
         )
-        if isExistingUser {
-            saveOnboardingState(YapOnboardingState(
-                hasCompletedOnboarding: true,
-                completedAt: now.timeIntervalSince1970,
-                skippedForExistingUser: true
-            ))
-        }
-        return YapOnboardingPolicy.shouldPresentAtLaunch(state: state, isExistingUser: isExistingUser)
+    }
+
+    /// For store extensions in other files: posts only where this store posts at all.
+    func postIfNotifying(_ notification: YapDarwinNotification) {
+        notifier?.post(notification)
     }
 
     // MARK: - Sample Conversation Seeder (Simulator / Demo Helper)

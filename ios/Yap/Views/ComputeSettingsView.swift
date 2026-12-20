@@ -1,8 +1,9 @@
 import SwiftUI
 import YapCore
 
-/// Settings → Compute: where what you dictate is turned into text. A paired Mac can do it
-/// with its own models; this iPhone always can.
+/// Settings → Compute & Streaming: where what you dictate is turned into text, and whether
+/// Ambient Listening and meetings are streamed to a paired Mac. A Mac can do the work with
+/// its own models; this iPhone always can.
 struct ComputeSettingsView: View {
     @EnvironmentObject private var model: YapAppModel
     @EnvironmentObject private var sync: YapSyncManager
@@ -22,10 +23,11 @@ struct ComputeSettingsView: View {
     var body: some View {
         Form {
             modeSection
+            streamingSection
             macsSection
             fallbackSection
         }
-        .navigationTitle("Compute")
+        .navigationTitle("Compute & Streaming")
         .navigationBarTitleDisplayMode(.inline)
         .environment(\.editMode, $editMode)
         .toolbar {
@@ -146,6 +148,47 @@ struct ComputeSettingsView: View {
         }
     }
 
+    // MARK: - Streaming Offload
+
+    /// Whether Ambient Listening and meetings go to a Mac as a live stream. Only where the
+    /// mode above allows a Mac at all: on This iPhone Only both switches are off and say why.
+    private var streamingSection: some View {
+        let isAllowed = mode != .thisDeviceOnly
+        return Section {
+            Toggle("Thin-Client Streaming Offload", isOn: Binding(
+                get: { isAllowed && sync.computePreference.thinClientStreamingEnabled },
+                set: { isOn in
+                    sync.updateComputePreference { $0.thinClientStreamingEnabled = isOn }
+                }
+            ))
+            .disabled(!isAllowed)
+            .accessibilityIdentifier("compute_thin_client_streaming")
+
+            Toggle("Skip Eager iPhone Model Load", isOn: Binding(
+                get: { sync.computePreference.skipsEagerLocalModelLoad },
+                set: { isOn in
+                    sync.updateComputePreference { $0.skipEagerLocalModelLoad = isOn }
+                }
+            ))
+            .disabled(!sync.computePreference.allowsThinClientStreaming)
+            .accessibilityIdentifier("compute_skip_eager_load")
+        } header: {
+            Text("Streaming Offload")
+        } footer: {
+            Text(streamingFooter)
+        }
+    }
+
+    private var streamingFooter: String {
+        guard mode != .thisDeviceOnly else {
+            return "Off in This iPhone Only: Ambient Listening and meetings are processed on this iPhone and nothing is streamed to a Mac."
+        }
+        guard !macs.isEmpty else {
+            return "With a paired Mac, Ambient Listening and meetings can be streamed to it instead of loading speech models on this iPhone, saving memory and battery."
+        }
+        return "Streams Ambient Listening and meetings to your reachable paired Mac instead of loading speech models on this iPhone, saving memory and battery. If your Mac goes out of reach, Yap loads its own models and carries on."
+    }
+
     // MARK: - Paired Macs
 
     private var macsSection: some View {
@@ -234,7 +277,7 @@ struct ComputeSettingsView: View {
                 SpeechModelsView(storage: model.modelStorage, showsComputeLink: false)
             } label: {
                 VStack(alignment: .leading, spacing: 2) {
-                    YapRowLabel("Speech Models", systemImage: "cpu")
+                    YapRowLabel("On-Device Models & Storage", systemImage: "cpu")
                     Text(onDeviceSummary)
                         .font(.footnote)
                         .foregroundStyle(.secondary)

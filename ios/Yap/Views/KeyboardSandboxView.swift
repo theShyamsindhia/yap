@@ -2,7 +2,12 @@ import SwiftUI
 import UIKit
 import YapCore
 
-struct KeyboardTabView: View {
+/// Settings → Keyboard → Keyboard Sandbox: the keyboard itself, to try out without leaving
+/// Yap. It is the same keyboard that appears in other apps.
+///
+/// The tab bar is hidden while this is on screen, so the keyboard sits at the bottom edge
+/// the way it does in any app, with nothing stacked under it.
+struct KeyboardSandboxView: View {
     @EnvironmentObject private var model: YapAppModel
     @Environment(\.colorScheme) private var colorScheme
 
@@ -18,54 +23,31 @@ struct KeyboardTabView: View {
     }
 
     var body: some View {
-        NavigationStack {
-            List {
-                // What still has to be done comes first, above the keyboard that is pinned
-                // to the bottom. Once it is done it shrinks to one "Ready" row further down.
-                if !model.keyboardSetup.isReady {
-                    setupSection
+        List {
+            sandboxSection
+            bridgeSection
+        }
+        .listStyle(.insetGrouped)
+        .navigationTitle("Keyboard Sandbox")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar(.hidden, for: .tabBar)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button("Reset Text") {
+                    resetText()
                 }
-                sandboxSection
-                keyboardSection
-            }
-            .listStyle(.insetGrouped)
-            .navigationTitle("Keyboard")
-            .navigationBarTitleDisplayMode(.large)
-            .safeAreaInset(edge: .bottom, spacing: 0) {
-                keyboardPanel
+                .disabled(sandboxText.isEmpty && undoStack.isEmpty)
+                .accessibilityIdentifier("keyboard_sandbox_reset")
             }
         }
-    }
-
-    // MARK: - Set Up
-
-    private var setupSection: some View {
-        Section {
-            Text(setupInstruction)
-                .fixedSize(horizontal: false, vertical: true)
-                .accessibilityIdentifier("keyboard_setup_instruction")
-
-            Button {
-                openSystemSettings()
-            } label: {
-                Label("Open Settings", systemImage: "arrow.up.forward.app")
-            }
-            .accessibilityIdentifier("keyboard_open_settings_button")
-        } header: {
-            Text("Set Up")
-        } footer: {
-            Text("Full Access lets the keyboard reach Yap for on-device dictation. Nothing you type leaves your iPhone.")
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            keyboardPanel
         }
-    }
-
-    /// Matches where "Open Settings" lands: Yap's own page in Settings, which has a
-    /// Keyboards row.
-    private var setupInstruction: String {
-        switch model.keyboardSetup {
-        case .notAdded, .ready:
-            return "Open Settings → Keyboards → turn on Yap Keyboard and Allow Full Access."
-        case .needsFullAccess:
-            return "Open Settings → Keyboards → turn on Allow Full Access, then switch to Yap Keyboard with the Globe key."
+        .onDisappear {
+            // Leaving with the microphone open would leave a dictation with nowhere to go.
+            if model.sandboxPhase.isListening {
+                model.cancelDictation()
+            }
         }
     }
 
@@ -77,7 +59,7 @@ struct KeyboardTabView: View {
                 // Read-only on purpose: the system keyboard would cover the one being tried out.
                 Group {
                     if sandboxText.isEmpty {
-                        Text("Hold the mic and talk, or tap it for hands-free.")
+                        Text("Type on the keys, hold the mic and talk, or tap it for hands-free.")
                             .foregroundStyle(.tertiary)
                     } else {
                         Text(sandboxText)
@@ -87,7 +69,7 @@ struct KeyboardTabView: View {
                 .font(.body)
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .frame(minHeight: 72, maxHeight: 120)
+            .frame(minHeight: 96, maxHeight: 168)
             .accessibilityElement(children: .ignore)
             .accessibilityLabel("Sandbox text")
             .accessibilityValue(sandboxText)
@@ -106,6 +88,7 @@ struct KeyboardTabView: View {
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
+                    .accessibilityIdentifier("keyboard_sandbox_copy")
                     Button("Clear") {
                         pushUndoSnapshot()
                         sandboxText = ""
@@ -113,63 +96,43 @@ struct KeyboardTabView: View {
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
+                    .accessibilityIdentifier("keyboard_sandbox_clear")
                 }
                 .font(.subheadline)
             }
-        } header: {
-            Text("Try It")
         } footer: {
-            Text("This is the same keyboard that appears in other apps.")
+            Text("This is the same keyboard that appears in other apps. Nothing typed here is kept.")
         }
     }
 
-    // MARK: - Yap Keyboard Controls
-
-    private var keyboardSection: some View {
+    /// Whether dictating from the keyboard in another app would work right now.
+    private var bridgeSection: some View {
         Section {
-            if model.keyboardSetup.isReady {
-                LabeledContent("Yap Keyboard") {
-                    HStack(spacing: 5) {
-                        Text("Ready")
-                        Image(systemName: "checkmark")
-                            .font(.footnote.weight(.semibold))
-                            .foregroundStyle(YapTheme.success)
-                            .accessibilityHidden(true)
+            LabeledContent {
+                HStack(spacing: 5) {
+                    Circle()
+                        .fill(model.isVoiceBridgeWarm ? YapTheme.success : Color(uiColor: .systemGray3))
+                        .frame(width: 7, height: 7)
+                        .accessibilityHidden(true)
+                    // Re-read every 20 s so the end of the window shows up unprompted.
+                    TimelineView(.periodic(from: .now, by: 20)) { _ in
+                        Text(bridgeStatus)
+                            .monospacedDigit()
                     }
                 }
-                .accessibilityElement(children: .combine)
-                .accessibilityIdentifier("keyboard_setup_ready")
+            } label: {
+                YapRowLabel("Voice Bridge", systemImage: "dot.radiowaves.left.and.right")
             }
-
-            VoiceBridgeToggleRow()
-
-            Picker("Stay Ready For", selection: Binding(
-                get: { model.settings.bridgeKeepWarmMinutes },
-                set: { model.setKeepWarmMinutes($0) }
-            )) {
-                ForEach(YapSettings.keepWarmChoices, id: \.self) { minutes in
-                    Text(YapSettings.keepWarmLabel(minutes)).tag(minutes)
-                }
-            }
-            .accessibilityIdentifier("settings_keep_warm")
-
-            Toggle("Listen When Keyboard Appears", isOn: Binding(
-                get: { model.settings.autoListenOnKeyboardAppear },
-                set: { model.settings.autoListenOnKeyboardAppear = $0; model.saveSettings() }
-            ))
-            .accessibilityIdentifier("settings_auto_listen")
-        } header: {
-            Text("Yap Keyboard")
-        } footer: {
-            VStack(alignment: .leading, spacing: 6) {
-                if let message = model.voiceBridgeMessage {
-                    Text(message)
-                        .foregroundStyle(YapTheme.danger)
-                        .accessibilityIdentifier("voice_bridge_message")
-                }
-                Text("Dictate in any app without opening Yap. The microphone stays on; audio is discarded unless you're dictating. Five minutes is enough for most: every dictation starts the time over.")
-            }
+            .accessibilityElement(children: .combine)
+            .accessibilityIdentifier("keyboard_sandbox_bridge_status")
         }
+    }
+
+    private var bridgeStatus: String {
+        guard let until = model.bridgeWarmUntil else { return "Off" }
+        if model.isVoiceBridgeStarting { return "Turning on…" }
+        guard model.isVoiceBridgeWarm else { return "Paused" }
+        return "On until \(until.formatted(date: .omitted, time: .shortened))"
     }
 
     // MARK: - Live Keyboard
@@ -254,16 +217,11 @@ struct KeyboardTabView: View {
         )
         .frame(height: keyboardHeight)
         .padding(.horizontal, 3)
-        .padding(.bottom, 9)
-        // A keyboard-colored panel that ends above the tab bar. It does not run on behind
-        // the floating tab bar, where it used to show as a gray shelf.
-        .background(palette.backdrop, in: RoundedRectangle(cornerRadius: 26, style: .continuous))
-        .padding(.horizontal, 6)
         .padding(.top, 6)
-        .padding(.bottom, 8)
-        // Behind the panel and the tab bar is plain page, so the list ends at the panel
-        // instead of showing through in the gap under it.
-        .background(YapTheme.background.ignoresSafeArea(edges: .bottom))
+        .padding(.bottom, 4)
+        // The keyboard's own backdrop, edge to edge and down under the home indicator, the
+        // way a keyboard sits in any app. The tab bar is hidden on this page.
+        .background(palette.backdrop.ignoresSafeArea(edges: .bottom))
     }
 
     private func startSandboxDictation(_ trigger: YapDictationTrigger) {
@@ -323,49 +281,11 @@ struct KeyboardTabView: View {
         sandboxText = previous
     }
 
-    private func openSystemSettings() {
-        if let url = URL(string: UIApplication.openSettingsURLString) {
-            UIApplication.shared.open(url)
-        }
-    }
-}
-
-/// The one control for the keyboard voice bridge: a switch that says what state it is in.
-/// On: "On until 3:11 AM". The microphone was taken away: "Paused". Otherwise "Off".
-struct VoiceBridgeToggleRow: View {
-    @EnvironmentObject private var model: YapAppModel
-
-    var body: some View {
-        Toggle(isOn: Binding(
-            get: { model.bridgeWarmUntil != nil },
-            set: { isOn in
-                guard isOn != (model.bridgeWarmUntil != nil) else { return }
-                YapHaptics.light()
-                if isOn {
-                    model.startVoiceBridge()
-                } else {
-                    model.stopVoiceBridge()
-                }
-            }
-        )) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text("Voice Bridge")
-                // Re-read every 20 s so "Paused" and the end of the window show up unprompted.
-                TimelineView(.periodic(from: .now, by: 20)) { _ in
-                    Text(status)
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                        .monospacedDigit()
-                }
-            }
-        }
-        .accessibilityIdentifier("voice_bridge_toggle")
-    }
-
-    private var status: String {
-        guard let until = model.bridgeWarmUntil else { return "Off" }
-        if model.isVoiceBridgeStarting { return "Turning on…" }
-        guard model.isVoiceBridgeWarm else { return "Paused" }
-        return "On until \(until.formatted(date: .omitted, time: .shortened))"
+    /// "Reset Text": the editor and everything Undo remembers.
+    private func resetText() {
+        sandboxText = ""
+        undoStack = []
+        showsResultActions = false
+        note = nil
     }
 }

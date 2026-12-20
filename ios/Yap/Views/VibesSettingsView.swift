@@ -1,0 +1,51 @@
+import SwiftUI
+import YapCore
+
+/// Settings → Vibes & Visual Capture: what happens to the photos taken in Yap, and what is
+/// read off a conversation besides its words.
+struct VibesSettingsView: View {
+    @EnvironmentObject private var model: YapAppModel
+    @EnvironmentObject private var sync: YapSyncManager
+
+    var body: some View {
+        Form {
+            Section {
+                Toggle("Real-Photo Day Covers", isOn: model.settingBinding(\.useRealPhotoDayCovers))
+                    .accessibilityIdentifier("vibes_settings_photo_covers")
+                Toggle("Automatic Text Recognition (OCR)", isOn: model.settingBinding(\.visualCaptureAutoOCR))
+                    .accessibilityIdentifier("vibes_settings_auto_ocr")
+                Toggle("Sync Visual Captures to Paired Mac", isOn: model.settingBinding(\.syncVisualMediaToMac))
+                    .accessibilityIdentifier("vibes_settings_sync_media")
+                Toggle("Save Snaps to Photos", isOn: model.settingBinding(\.saveSnapsToPhotos))
+                    .accessibilityIdentifier("vibes_settings_save_to_photos")
+            } header: {
+                Text("Day Covers & Visual Capture")
+            } footer: {
+                Text(captureFooter)
+            }
+
+            Section {
+                Toggle("Sound Tagging", isOn: model.settingBinding(\.soundTaggingEnabled))
+                    .accessibilityIdentifier("vibes_settings_sound_tagging")
+                Toggle("Mood Analysis", isOn: model.settingBinding(\.moodAnalysisEnabled))
+                    .accessibilityIdentifier("vibes_settings_mood_analysis")
+            } header: {
+                Text("Audio Intelligence")
+            } footer: {
+                Text("Sound Tagging notes sounds like laughter, applause or a doorbell beside what was said. Mood Analysis reads a mood off each turn. Both are worked out on this iPhone, and turning one off only affects what is captured from then on.")
+            }
+        }
+        .navigationTitle("Vibes & Visual Capture")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+
+    private var captureFooter: String {
+        var text = "Whiteboards, slides and moments captured with Yap Snap appear on your timeline, and can be the cover of their day in Vibes."
+        if model.settings.privacyLockEnabled {
+            text += " While Privacy Lock is on, no photo is sent to a Mac or saved to Photos."
+        } else if !sync.isPaired {
+            text += " Photos stay on this iPhone until a Mac is paired."
+        }
+        return text
+    }
+}

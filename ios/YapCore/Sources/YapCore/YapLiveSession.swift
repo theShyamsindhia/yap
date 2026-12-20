@@ -116,8 +116,9 @@ public enum YapIslandDictationTiming {
     }
 }
 
-/// Where a Dynamic Island dictation ended up. Carries no spoken words, so it is shown
-/// as is under Privacy Lock.
+/// Where a Dynamic Island dictation ended up. Carries no spoken words. It does say which
+/// app the text went into, on which computer, and how many words it was, so under
+/// Privacy Lock only `redactedForPrivacyLock()` of it is ever handed to ActivityKit.
 public struct YapDictationCompletion: Codable, Hashable, Sendable {
     public enum Kind: String, Codable, Sendable {
         case pastedOnMac
@@ -195,11 +196,83 @@ public struct YapDictationCompletion: Codable, Hashable, Sendable {
         )
     }
 
+    /// A meeting recording was stopped. Says "Meeting Saved" when there is something to
+    /// have saved, and that nothing was recorded when the microphone never took anything
+    /// in (the whole meeting was spent paused, or in a dictation that had the microphone).
+    ///
+    /// - Parameter duration: the time recorded, without pauses.
+    public static func meetingEnded(turnCount: Int, duration: TimeInterval) -> YapDictationCompletion {
+        guard turnCount > 0 || duration >= emptyMeetingDuration else {
+            return YapDictationCompletion(
+                kind: .nothingHeard,
+                title: nothingRecordedTitle,
+                detail: "The meeting had no audio to save"
+            )
+        }
+        return meetingSaved(turnCount: turnCount, duration: duration)
+    }
+
+    public static let nothingRecordedTitle = "Nothing Recorded"
+    /// Less than this recorded, and not a turn: there is no meeting to speak of.
+    public static let emptyMeetingDuration: TimeInterval = 1
+
     public static let nothingHeard = YapDictationCompletion(
         kind: .nothingHeard,
         title: nothingHeardTitle,
         detail: "Yap didn't hear anything to copy"
     )
+
+    // MARK: Privacy Lock & Size
+
+    /// What a locked Live Activity may say about this result: that it happened, and
+    /// nothing about it. No app, no computer, no word or turn count, no duration.
+    ///
+    /// The title and detail are fixed words for each kind. Nothing is carried over from
+    /// the original, so nothing can leak through it: "Pasted into Messages on Raj's
+    /// MacBook Pro" tells whoever picks up the phone where the user was writing.
+    public func redactedForPrivacyLock() -> YapDictationCompletion {
+        let title: String
+        let detail: String
+        switch kind {
+        case .copied:
+            title = "Copied"
+            detail = "Saved to Yap history"
+        case .pastedOnMac:
+            title = "Pasted"
+            detail = "Also copied to clipboard"
+        case .insertedInKeyboard:
+            title = "Inserted"
+            detail = "Also copied to clipboard"
+        case .meetingSaved:
+            title = "Meeting saved"
+            detail = "Saved to Yap"
+        case .nothingHeard:
+            title = "Nothing heard"
+            detail = "Nothing was saved"
+        case .failed:
+            title = "Couldn't dictate"
+            detail = "Open Yap to try again"
+        }
+        return YapDictationCompletion(kind: kind, title: title, detail: detail)
+    }
+
+    /// The same result with its strings held to a number of UTF-8 bytes. The names of an
+    /// app and a computer come from the paired computer and can be any length.
+    ///
+    /// - Parameter keepsNames: `false` drops the app's and the computer's name.
+    public func fittedToPayload(
+        titleBytes: Int = YapLiveActivityPayload.maximumTitleBytes,
+        detailBytes: Int = YapLiveActivityPayload.maximumDetailBytes,
+        keepsNames: Bool = true
+    ) -> YapDictationCompletion {
+        var fitted = self
+        fitted.title = YapLiveActivityPayload.clip(title, maxBytes: titleBytes)
+        fitted.detail = YapLiveActivityPayload.clip(detail, maxBytes: detailBytes)
+        let nameBytes = YapLiveActivityPayload.maximumNameBytes
+        fitted.macName = keepsNames ? macName.map { YapLiveActivityPayload.clip($0, maxBytes: nameBytes) } : nil
+        fitted.appName = keepsNames ? appName.map { YapLiveActivityPayload.clip($0, maxBytes: nameBytes) } : nil
+        return fitted
+    }
 
     /// The microphone could not be used. `message` comes from Yap, never from speech.
     public static func failed(_ message: String) -> YapDictationCompletion {
@@ -343,7 +416,9 @@ public struct YapLiveActivityLine: Equatable, Sendable {
     public var isRedacted: Bool
 
     public static let privacyLockText = "Privacy Lock enabled"
-    /// Keeps the activity's content state well inside ActivityKit's 4 KB limit.
+    /// What fits on the two lines the latest line gets. Its size in bytes is held to
+    /// `YapLiveActivityPayload.maximumSnippetBytes` as well: ActivityKit's 4 KB limit
+    /// counts bytes, and a character can be dozens of them.
     public static let maximumSnippetLength = 140
     /// What fits on the two lines a dictation in progress gets, so its newest words are
     /// always the ones in view.
@@ -359,9 +434,21 @@ public struct YapLiveActivityLine: Equatable, Sendable {
             return
         }
         let trimmedSpeaker = speaker?.trimmingCharacters(in: .whitespacesAndNewlines)
-        self.speaker = (trimmedSpeaker?.isEmpty ?? true) ? nil : trimmedSpeaker
-        self.snippet = keepsTail ? Self.clipTail(text) : Self.clip(text)
+        self.speaker = (trimmedSpeaker?.isEmpty ?? true)
+            ? nil
+            : trimmedSpeaker.flatMap { Self.fit($0, bytes: YapLiveActivityPayload.maximumSpeakerBytes) }
+        // Cut to its number of characters for the eye, then to its number of bytes for
+        // ActivityKit: 140 emoji are 140 characters and several kilobytes.
+        self.snippet = (keepsTail ? Self.clipTail(text) : Self.clip(text)).flatMap {
+            Self.fit($0, bytes: YapLiveActivityPayload.maximumSnippetBytes, keepsTail: keepsTail)
+        }
         self.isRedacted = false
+    }
+
+    /// `nil` when nothing is left of it.
+    private static func fit(_ text: String, bytes: Int, keepsTail: Bool = false) -> String? {
+        let fitted = YapLiveActivityPayload.clip(text, maxBytes: bytes, keepsTail: keepsTail)
+        return fitted.isEmpty ? nil : fitted
     }
 
     public init(_ snapshot: YapLiveSessionSnapshot) {

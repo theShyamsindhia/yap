@@ -1,0 +1,226 @@
+import Foundation
+
+// What a press of the Action Button, the Yap Dictate control or the Yap Meeting control
+// may do, and what the controls are told afterwards. The App Intents and the app model
+// carry these decisions out; they are made here so that they can be unit tested.
+
+// MARK: - What Became Of A Press
+
+/// What became of a press of the Action Button, the Yap Dictate or Yap Meeting control,
+/// or the Shortcuts action.
+public enum YapDictationIntentOutcome: Equatable, Sendable {
+    /// Recording has started and the Live Activity is up.
+    case started
+    /// The dictation was finished and its text has been delivered, or the meeting was
+    /// stopped and saved.
+    case finished
+    /// Yap is on screen, so its own listening sheet took over.
+    case openedInApp
+    /// Nothing to do: asked to stop with nothing running, to start while already running
+    /// or starting, or the start was called off again before the microphone was up.
+    case unchanged
+    /// The microphone could not be started from the background.
+    case microphoneUnavailable
+    /// Yap had not finished launching.
+    case appNotReady
+
+    /// Yap has to come forward to be able to record at all.
+    public var needsForeground: Bool {
+        self == .microphoneUnavailable || self == .appNotReady
+    }
+}
+
+/// What an intent still has to do once the app has answered.
+public enum YapControlIntentFollowUp: Equatable, Sendable {
+    case none
+    /// Bring Yap forward and start the recording there.
+    case continueInForeground
+    /// There is no app to turn anything off in: clear the control's flag and redraw it.
+    case clearStaleFlag
+}
+
+public enum YapControlIntentPolicy {
+    /// A control says which state it wants, and only a request to turn something **on**
+    /// may ever start a recording.
+    ///
+    /// iOS can run an intent in a process it has only just launched, where nothing is
+    /// running. Asked to turn a recording off there, the old code saw "the app was not
+    /// ready", brought Yap forward and started one. Off is now always safe to repeat: at
+    /// most it clears a flag that a process which is gone left behind.
+    ///
+    /// - Parameter requestedOn: the value the control asked for. `true` for the Action
+    ///   Button's toggle too: with nothing running, a press means start.
+    public static func followUp(
+        requestedOn: Bool,
+        outcome: YapDictationIntentOutcome
+    ) -> YapControlIntentFollowUp {
+        guard outcome.needsForeground else { return .none }
+        return requestedOn ? .continueInForeground : .clearStaleFlag
+    }
+}
+
+// MARK: - Starting A Dictation In The Dynamic Island
+
+/// Keeps track of a Dynamic Island dictation that has been asked for and is not recording
+/// yet.
+///
+/// The Live Activity comes first, all the way into ActivityKit, and only then the
+/// microphone. For that moment nothing is recording, and a second press used to find
+/// "nothing running": another On started a second session, and Off did nothing while the
+/// first went on to open the microphone. The start is now on record from before the wait.
+public struct YapIslandStartGate: Equatable, Sendable {
+    public enum Decision: Equatable, Sendable {
+        /// Already where it was asked to be.
+        case unchanged
+        case start
+        /// Off, while the start is still on its way: call it off.
+        case cancelPendingStart
+        /// Off, while recording: finish and deliver.
+        case finish
+    }
+
+    /// How a start ended.
+    public enum StartResult: Equatable, Sendable {
+        case started
+        /// Called off, or replaced, before the microphone was touched.
+        case cancelled
+        case microphoneUnavailable
+
+        /// What the intent that asked for it reports. A start that was called off is not
+        /// a microphone that failed: Yap is not brought forward for it.
+        public var intentOutcome: YapDictationIntentOutcome {
+            switch self {
+            case .started: return .started
+            case .cancelled: return .unchanged
+            case .microphoneUnavailable: return .microphoneUnavailable
+            }
+        }
+    }
+
+    /// The start that is on its way; `nil` when none is.
+    public private(set) var pendingID: UUID?
+
+    public init() {}
+
+    public var isStarting: Bool {
+        pendingID != nil
+    }
+
+    /// A dictation counts as running from the press that asked for it.
+    public func isRunning(isRecording: Bool) -> Bool {
+        isRecording || pendingID != nil
+    }
+
+    public func decide(wantsActive: Bool, isRecording: Bool) -> Decision {
+        if wantsActive {
+            return isRunning(isRecording: isRecording) ? .unchanged : .start
+        }
+        if isRecording {
+            return .finish
+        }
+        return pendingID != nil ? .cancelPendingStart : .unchanged
+    }
+
+    /// A start begins. Whatever was pending before is replaced, and will find that out.
+    public mutating func begin(id: UUID = UUID()) -> UUID {
+        pendingID = id
+        return id
+    }
+
+    /// Asked after every wait: is this start still the one that is wanted?
+    public func isPending(_ id: UUID) -> Bool {
+        pendingID == id
+    }
+
+    /// The start is over, one way or the other. Returns whether it was still wanted.
+    @discardableResult
+    public mutating func finish(_ id: UUID) -> Bool {
+        guard pendingID == id else { return false }
+        pendingID = nil
+        return true
+    }
+
+    /// Calls off the start that is on its way. Returns whether there was one.
+    @discardableResult
+    public mutating func cancel() -> Bool {
+        guard pendingID != nil else { return false }
+        pendingID = nil
+        return true
+    }
+}
+
+// MARK: - Telling The Controls
+
+/// Remembers what a control was last told, so that it is renewed while a recording lasts
+/// and redrawn when the recording ends.
+///
+/// The flag in the App Group carries the time it was written, and one that is too old is
+/// read as left behind by a crash. A dictation with pauses in it can outlast that. So the
+/// flag is written again every minute while the dictation is recording *or paused*, and at
+/// the end the control is redrawn even if the flag had already run out: iOS keeps showing
+/// the value it was last given until it is told to ask again.
+public struct YapControlActivityPublisher: Equatable, Sendable {
+    /// How often the flag is written again while a recording lasts.
+    public static let renewalInterval: TimeInterval = 60
+
+    /// What the control was last told; `nil` before it was told anything.
+    public private(set) var lastPublished: Bool?
+    public private(set) var lastRenewedAt: Date?
+
+    public init() {}
+
+    /// Notes that the flag has just been written as `isActive`. Returns whether the
+    /// control has to be redrawn.
+    ///
+    /// - Parameter storeChanged: writing it changed what the store reads as. Also true
+    ///   when an active flag is renewed after it had run out.
+    public mutating func publish(_ isActive: Bool, storeChanged: Bool, now: Date = Date()) -> Bool {
+        let needsReload = storeChanged || lastPublished != isActive
+        lastPublished = isActive
+        lastRenewedAt = isActive ? now : nil
+        return needsReload
+    }
+
+    /// The recording is still going and its flag has not been written for a while.
+    public func isRenewalDue(now: Date = Date()) -> Bool {
+        guard lastPublished == true, let lastRenewedAt else { return false }
+        return now.timeIntervalSince(lastRenewedAt) >= Self.renewalInterval - 0.001
+    }
+}
+
+// MARK: - Updates Waiting For ActivityKit
+
+/// What is waiting to be sent while an update is on its way.
+///
+/// The waveform asks for an update several times a second, and each one waits for the
+/// one before it. When ActivityKit is slow they pile up, and a result ("Pasted into
+/// Notes") is then shown only after a row of bars nobody needs any more. Of updates that
+/// only redraw, the newest replaces the one still waiting; anything that must happen (a
+/// result with its alert, the end of the activity) keeps its place.
+public struct YapCoalescingQueue<Element> {
+    private var waiting: [(element: Element, coalesces: Bool)] = []
+
+    public init() {}
+
+    public var count: Int {
+        waiting.count
+    }
+
+    public var isEmpty: Bool {
+        waiting.isEmpty
+    }
+
+    /// - Parameter coalesces: only the newest of these is worth sending.
+    public mutating func enqueue(_ element: Element, coalesces: Bool) {
+        if coalesces, let last = waiting.last, last.coalesces {
+            waiting[waiting.count - 1] = (element, true)
+        } else {
+            waiting.append((element, coalesces))
+        }
+    }
+
+    /// The next one to send, oldest first.
+    public mutating func next() -> Element? {
+        waiting.isEmpty ? nil : waiting.removeFirst().element
+    }
+}

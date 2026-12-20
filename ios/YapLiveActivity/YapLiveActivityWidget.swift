@@ -87,7 +87,8 @@ struct YapLiveActivityWidget: Widget {
                     Image(systemName: state.resultMarkSymbolName)
                         .font(.footnote.weight(.bold))
                         .foregroundStyle(.white.opacity(0.9))
-                case .dictating where state.isTranscribing:
+                case _ where state.isWorking:
+                    // A dictation being transcribed, or a meeting being saved.
                     YapWorkingIndicator()
                         .font(.footnote.weight(.bold))
                 case _ where state.pausedByUser:
@@ -327,7 +328,7 @@ private struct YapLiveTrailing: View {
     var standbyText = "Ready"
 
     var body: some View {
-        if state.isTranscribing {
+        if state.isWorking {
             YapWorkingIndicator()
         } else if state.mode == .voiceBridge {
             YapLiveStandby(text: state.isPaused ? "Paused" : standbyText)
@@ -346,7 +347,7 @@ private struct YapWorkingIndicator: View {
         Image(systemName: "ellipsis")
             .symbolEffect(.variableColor.iterative, options: .repeating, isActive: !isLuminanceReduced)
             .foregroundStyle(.white.opacity(0.85))
-            .accessibilityLabel("Transcribing")
+            .accessibilityLabel("Working")
     }
 }
 
@@ -439,7 +440,8 @@ private struct YapLiveTimer: View {
 }
 
 /// The recording's waveform strip: the last few seconds of the microphone's level as
-/// rounded bars, the newest on the right.
+/// sixteen rounded bars, the newest on the right. One bar for each level in the state,
+/// drawn as it is: what is on screen is what was measured.
 ///
 /// Red while audio is being taken in, as in Voice Memos. Paused it turns a dim white and
 /// stops; while a dictation is transcribed it is white. On the Always-On display it is a
@@ -470,21 +472,14 @@ struct YapLiveWaveformView: View {
         isLuminanceReduced ? .still : style
     }
 
-    /// The bars with one more between each pair, halfway up between its neighbors: twice
-    /// as many to draw from the same sixteen numbers, which is what makes it read as a
-    /// waveform and not as a row of meters.
+    /// How wide a bar is. Sixteen of them, evenly spaced, carry the strip in the Dynamic
+    /// Island and on the Lock Screen alike: wide enough to have some weight against the
+    /// gaps between them, narrow enough to stay bars.
+    private static let barWidth: CGFloat = 5
+
+    /// The sixteen levels to draw. Nothing is made up between them.
     private var drawn: [Double] {
-        let source = resolvedStyle == .still ? Self.stillOutline : bars
-        guard source.count > 1 else { return source }
-        var result: [Double] = []
-        result.reserveCapacity(source.count * 2 - 1)
-        for (index, level) in source.enumerated() {
-            result.append(level)
-            if index + 1 < source.count {
-                result.append((level + source[index + 1]) / 2)
-            }
-        }
-        return result
+        resolvedStyle == .still ? Self.stillOutline : bars
     }
 
     private func color(at index: Int, of count: Int) -> Color {
@@ -504,7 +499,10 @@ struct YapLiveWaveformView: View {
             ForEach(Array(levels.enumerated()), id: \.offset) { index, level in
                 Capsule()
                     .fill(color(at: index, of: levels.count))
-                    .frame(width: 3, height: max(3, height * CGFloat(min(1, max(0, level)))))
+                    .frame(
+                        width: Self.barWidth,
+                        height: max(Self.barWidth, height * CGFloat(min(1, max(0, level))))
+                    )
                     .frame(maxWidth: .infinity)
             }
         }
@@ -590,7 +588,7 @@ private struct YapLiveBody: View {
     }
 
     private var waveformStyle: YapLiveWaveformView.Style {
-        if state.isTranscribing { return .working }
+        if state.isWorking { return .working }
         return state.isPaused ? .paused : .recording
     }
 
@@ -686,9 +684,10 @@ private struct YapLiveButtons: View {
         state.actions
     }
 
-    /// Nothing left to decide once a dictation is being transcribed.
+    /// Nothing left to decide once a dictation is being transcribed, or a meeting has
+    /// been stopped and its last words are on their way.
     private var isSettled: Bool {
-        state.isTranscribing
+        state.isWorking
     }
 
     var body: some View {
@@ -794,9 +793,11 @@ private struct YapPillRow: Layout {
 }
 
 private struct YapLivePill: View {
-    static let height: CGFloat = 32
+    // Plain numbers, read by `YapPillRow`, whose `Layout` methods do not run on the main
+    // actor. A view's members are main-actor isolated by default; these two are not.
+    nonisolated static let height: CGFloat = 32
     /// The least room a label keeps on each side inside its capsule.
-    static let minimumInset: CGFloat = 8
+    nonisolated static let minimumInset: CGFloat = 8
 
     let title: String
     let systemImage: String

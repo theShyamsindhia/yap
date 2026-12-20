@@ -9,6 +9,12 @@ import YapCore
 /// changes, and with `nil` when nothing is running. Requests are applied one after another,
 /// so a quick start/stop can never leave an activity behind.
 ///
+/// While one update is on its way to ActivityKit, the ones behind it wait. Of those that
+/// only redraw the activity (a new bar of the waveform, a new line) just the newest is
+/// kept: the rest are out of date before they could be sent, and sending them anyway
+/// would hold up the result that follows them. A result with its alert, and the end of
+/// the activity, are never dropped.
+///
 /// A result (a dictation delivered, a meeting saved) can come with an alert. The update
 /// that turns the activity into that result is then sent with an `AlertConfiguration`,
 /// which is what makes iOS open the Dynamic Island by itself and light up the Lock Screen:
@@ -22,12 +28,23 @@ final class YapLiveActivityManager {
         case show(State, alert: YapLiveActivityAlert?)
         /// End the activity. With `final`, that state stays on the Lock Screen until `until`.
         case end(final: State?, until: Date?)
+        /// End what an earlier launch left behind.
+        case endLeftovers
+
+        /// Only the newest of these is worth sending.
+        var coalesces: Bool {
+            if case .show(_, alert: nil) = self { return true }
+            return false
+        }
     }
 
     private var activity: Activity<YapLiveActivityAttributes>?
     private var shown: State?
     private var requested: Request?
-    private var queue: Task<Void, Never>?
+    /// What is waiting while an update is on its way.
+    private var waiting = YapCoalescingQueue<Request>()
+    /// Sends what is waiting, one at a time. `nil` when there is nothing to send.
+    private var sender: Task<Void, Never>?
     /// The user swiped the activity away; it stays away until the session ends.
     private var dismissedByUser = false
     /// Start time of the dictation the activity was last asked to show.
@@ -68,17 +85,14 @@ final class YapLiveActivityManager {
     /// Returns once every request made so far has reached ActivityKit. An App Intent that
     /// starts recording waits on this before it returns, so the activity exists by then.
     func settle() async {
-        await queue?.value
+        while let sender {
+            await sender.value
+        }
     }
 
     /// Ends activities left over from an earlier launch. A fresh launch never has a session.
     func endLeftovers() {
-        let previous = queue
-        queue = Task { @MainActor [weak self] in
-            await previous?.value
-            guard let self, self.activity == nil else { return }
-            await self.endOthers(keeping: nil)
-        }
+        submit(.endLeftovers)
     }
 
     private func enqueue(_ request: Request) {
@@ -86,16 +100,29 @@ final class YapLiveActivityManager {
         // different request is worth a trip to ActivityKit.
         guard request != requested else { return }
         requested = request
-        let previous = queue
-        queue = Task { @MainActor [weak self] in
-            await previous?.value
-            guard let self else { return }
-            switch request {
-            case .show(let state, let alert):
-                await self.apply(state, alert: alert)
-            case .end(let final, let until):
-                await self.end(final: final, until: until)
+        submit(request)
+    }
+
+    private func submit(_ request: Request) {
+        waiting.enqueue(request, coalesces: request.coalesces)
+        guard sender == nil else { return }
+        sender = Task { @MainActor [weak self] in
+            while let self, let next = self.waiting.next() {
+                await self.perform(next)
             }
+            self?.sender = nil
+        }
+    }
+
+    private func perform(_ request: Request) async {
+        switch request {
+        case .show(let state, let alert):
+            await apply(state, alert: alert)
+        case .end(let final, let until):
+            await end(final: final, until: until)
+        case .endLeftovers:
+            guard activity == nil else { return }
+            await endOthers(keeping: nil)
         }
     }
 
@@ -170,8 +197,12 @@ final class YapLiveActivityManager {
 
         guard state != shown else { return }
         // A result that was not showing a moment ago is announced; the same result sent
-        // again (it cannot change) is not.
-        let announced = (state.mode == .completed && state.completion != shown?.completion) ? alert : nil
+        // again is not. Privacy Lock going on or off while it shows changes its words,
+        // not what happened, so that is not announced a second time either.
+        let isNewResult = shown?.mode != .completed
+            || shown?.startedAt != state.startedAt
+            || shown?.completion?.kind != state.completion?.kind
+        let announced = (state.mode == .completed && isNewResult) ? alert : nil
         // Only what changed about the session is worth a line, not every bar of the waveform.
         if state.mode != shown?.mode || state.isPaused != shown?.isPaused
             || state.showingCatchUp != shown?.showingCatchUp || state.isPrivacyLocked != shown?.isPrivacyLocked {

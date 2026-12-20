@@ -491,6 +491,18 @@ public final class YapSharedStore: @unchecked Sendable {
         }
     }
 
+    /// Writes what the control of `kind` shows. Returns whether that changed; an unknown
+    /// kind changes nothing. Used by a control's intent to clear the flag a process that
+    /// is gone left behind, when there is no app to ask.
+    @discardableResult
+    public func setControlActive(_ kind: String, _ isActive: Bool, now: Date = Date()) -> Bool {
+        switch kind {
+        case YapControlKind.dictate: return setDictationActive(isActive, now: now)
+        case YapControlKind.meeting: return setMeetingActive(isActive, now: now)
+        default: return false
+        }
+    }
+
     // MARK: - Keyboard Setup
 
     /// What Yap Keyboard last reported about itself; `nil` until it has been seen once.

@@ -149,32 +149,66 @@ public struct YapWaveformMeter: Equatable, Sendable {
 // MARK: - Recording Clock
 
 /// How long a recording has been running, not counting the time it was paused.
+///
+/// A recording can be paused for more than one reason at a time (`YapRecordingPauseReason`):
+/// the Pause button, a dictation that has the microphone, a phone call. The clock stands
+/// still for as long as any of them holds, and runs again when the last one is lifted, so
+/// the time it shows is the time audio was actually being taken in.
 public struct YapRecordingClock: Codable, Equatable, Sendable {
     public let startedAt: Date
     /// When the pause it is in began; `nil` while it is running.
     public private(set) var pausedAt: Date?
     /// The pauses that are over, added up.
     public private(set) var pausedTotal: TimeInterval = 0
+    /// Why it is paused. Empty while it is running.
+    public private(set) var pauseReasons: Set<YapRecordingPauseReason> = []
 
     public init(startedAt: Date) {
         self.startedAt = startedAt
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case startedAt, pausedAt, pausedTotal, pauseReasons
+    }
+
+    /// A clock stored before pauses had reasons was paused by the button, if at all.
+    public init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        startedAt = try values.decode(Date.self, forKey: .startedAt)
+        pausedAt = try values.decodeIfPresent(Date.self, forKey: .pausedAt)
+        pausedTotal = try values.decodeIfPresent(TimeInterval.self, forKey: .pausedTotal) ?? 0
+        let stored = try values.decodeIfPresent(Set<YapRecordingPauseReason>.self, forKey: .pauseReasons)
+        pauseReasons = stored ?? (pausedAt != nil ? [.user] : [])
+        if pausedAt != nil, pauseReasons.isEmpty {
+            pauseReasons = [.user]
+        }
     }
 
     public var isPaused: Bool {
         pausedAt != nil
     }
 
-    /// Returns whether anything changed: pausing what is paused already does nothing.
+    /// The Pause button is one of the reasons it stands still.
+    public var isPausedByUser: Bool {
+        pauseReasons.contains(.user)
+    }
+
+    /// Returns whether anything changed: pausing what is paused already, for the same
+    /// reason, does nothing.
     @discardableResult
-    public mutating func pause(at now: Date) -> Bool {
-        guard pausedAt == nil else { return false }
-        pausedAt = max(now, startedAt)
+    public mutating func pause(at now: Date, reason: YapRecordingPauseReason = .user) -> Bool {
+        guard pauseReasons.insert(reason).inserted else { return false }
+        if pausedAt == nil {
+            pausedAt = max(now, startedAt)
+        }
         return true
     }
 
+    /// Lifts the pause for `reason`. The clock only runs again once no reason is left.
     @discardableResult
-    public mutating func resume(at now: Date) -> Bool {
-        guard let pausedAt else { return false }
+    public mutating func resume(at now: Date, reason: YapRecordingPauseReason = .user) -> Bool {
+        guard pauseReasons.remove(reason) != nil else { return false }
+        guard pauseReasons.isEmpty, let pausedAt else { return true }
         pausedTotal += max(0, now.timeIntervalSince(pausedAt))
         self.pausedAt = nil
         return true
@@ -207,7 +241,7 @@ public struct YapRecordingClock: Codable, Equatable, Sendable {
 
 /// The words of the banner that opens the Dynamic Island when a dictation has been
 /// delivered or a meeting saved. It never carries anything that was said. With Privacy
-/// Lock on it also leaves out the word count and the name of the app the text went into.
+/// Lock on it says what happened and nothing else: no word count, no app, no computer.
 public struct YapLiveActivityAlert: Equatable, Sendable {
     /// Short enough for one line of the banner.
     public static let maximumTitleLength = 40
@@ -221,33 +255,48 @@ public struct YapLiveActivityAlert: Equatable, Sendable {
     }
 
     public init(completion: YapDictationCompletion, privacyLockEnabled: Bool = false) {
+        guard !privacyLockEnabled else {
+            // The same words the locked activity shows. They go to the system (and to
+            // an Apple Watch) too, so they are redacted just the same.
+            let locked = completion.redactedForPrivacyLock()
+            title = locked.title
+            body = locked.detail
+            return
+        }
         let words = YapLiveActivityFormat.wordCountLabel(completion.wordCount)
         switch completion.kind {
         case .copied:
             title = YapPasteFeedback.clipboardTitle
-            body = privacyLockEnabled ? "Last note copied" : "Last note copied · \(words)"
+            body = "Last note copied · \(words)"
         case .pastedOnMac:
             title = Self.clip("Pasted on \(Self.name(completion.macName, fallback: "Mac"))")
-            if privacyLockEnabled {
-                body = "Also copied to clipboard"
-            } else if let app = Self.trimmed(completion.appName) {
-                body = "Pasted into \(app) · also copied"
+            if let app = Self.trimmed(completion.appName) {
+                body = Self.clipBody("Pasted into \(app) · also copied")
             } else {
                 body = "Pasted at the cursor · also copied"
             }
         case .insertedInKeyboard:
             title = YapDictationCompletion.insertedInKeyboardTitle
-            body = privacyLockEnabled ? "Also copied to clipboard" : "Typed at the cursor · \(words)"
+            body = "Typed at the cursor · \(words)"
         case .meetingSaved:
             title = YapDictationCompletion.meetingSavedTitle
-            body = privacyLockEnabled ? "Saved to Yap" : completion.detail
+            body = completion.detail
         case .nothingHeard:
-            title = YapDictationCompletion.nothingHeardTitle
-            body = "Nothing was copied"
+            // A meeting that recorded nothing says so in its own words.
+            title = completion.title
+            body = completion.title == YapDictationCompletion.nothingHeardTitle
+                ? "Nothing was copied"
+                : completion.detail
         case .failed:
             title = completion.title
             body = completion.detail
         }
+    }
+
+    /// The body is one line of small print. An app's name comes from the paired
+    /// computer, so it is held to a size as well.
+    static func clipBody(_ text: String) -> String {
+        YapLiveActivityPayload.clip(text, maxBytes: YapLiveActivityPayload.maximumDetailBytes)
     }
 
     private static func trimmed(_ value: String?) -> String? {
@@ -260,9 +309,65 @@ public struct YapLiveActivityAlert: Equatable, Sendable {
     }
 
     static func clip(_ text: String) -> String {
-        guard text.count > maximumTitleLength else { return text }
-        return String(text.prefix(maximumTitleLength - 1))
-            .trimmingCharacters(in: .whitespaces) + "…"
+        let cut: String
+        if text.count > maximumTitleLength {
+            cut = String(text.prefix(maximumTitleLength - 1))
+                .trimmingCharacters(in: .whitespaces) + "…"
+        } else {
+            cut = text
+        }
+        // Forty characters can still be a kilobyte of emoji.
+        return YapLiveActivityPayload.clip(cut, maxBytes: YapLiveActivityPayload.maximumTitleBytes)
+    }
+}
+
+// MARK: - Payload Size
+
+/// Keeps what Yap hands to ActivityKit inside its limit.
+///
+/// ActivityKit refuses a Live Activity whose attributes and content state together come
+/// to more than 4 KB, and it counts **bytes**. A limit in characters is not a limit in
+/// bytes: one family emoji is a single character and 25 bytes, so a line of 140 of them
+/// is 3.5 KB by itself. Every string that can vary is therefore held to a number of
+/// UTF-8 bytes, and the state as a whole to `maximumBytes` once it is encoded.
+public enum YapLiveActivityPayload {
+    /// The most the encoded content state may come to. ActivityKit's limit is 4,096
+    /// bytes for the state and the attributes together; the rest is headroom for the
+    /// attributes and for the system's own framing.
+    public static let maximumBytes = 3_200
+
+    public static let maximumSnippetBytes = 480
+    public static let maximumSpeakerBytes = 96
+    public static let maximumTitleBytes = 160
+    public static let maximumDetailBytes = 240
+    /// The name of an app or a computer, as the paired computer reports it.
+    public static let maximumNameBytes = 96
+    public static let maximumBulletBytes = YapLiveActivityCatchUp.maximumBulletBytes
+
+    /// `text` cut to at most `maxBytes` of UTF-8, never in the middle of a character,
+    /// with an ellipsis where it was cut.
+    ///
+    /// - Parameter keepsTail: keep the end instead of the start (a dictation's newest words).
+    public static func clip(_ text: String, maxBytes: Int, keepsTail: Bool = false) -> String {
+        guard text.utf8.count > maxBytes else { return text }
+        let ellipsis = "…"
+        let budget = maxBytes - ellipsis.utf8.count
+        guard budget > 0 else { return "" }
+        var used = 0
+        var kept: [Character] = []
+        for character in (keepsTail ? Array(text.reversed()) : Array(text)) {
+            let size = String(character).utf8.count
+            guard used + size <= budget else { break }
+            used += size
+            kept.append(character)
+        }
+        let body = String(keepsTail ? kept.reversed() : kept).trimmingCharacters(in: .whitespaces)
+        return keepsTail ? ellipsis + body : body + ellipsis
+    }
+
+    /// The size of `content` as ActivityKit stores it.
+    public static func encodedSize(_ content: YapLiveActivityContent) -> Int {
+        (try? JSONEncoder().encode(content).count) ?? Int.max
     }
 }
 
@@ -391,17 +496,26 @@ public struct YapLiveActivityContent: Codable, Hashable, Sendable {
         // A dictation records first and is transcribed afterwards: nothing that was said
         // is in its activity until the result, and with Privacy Lock on not then either.
         let carriesWords = snapshot.mode != .dictating
+        // With Privacy Lock on a result says what happened and no more. Where the text
+        // went (which app, on which computer) and how long it was are taken out here,
+        // before the state is encoded: what ActivityKit is never given cannot show up on
+        // the Lock Screen, on a paired watch or in a sysdiagnose.
+        let completion = line.isRedacted
+            ? snapshot.completion?.redactedForPrivacyLock()
+            : snapshot.completion
+        // A result's count is its word count.
+        let hidesCount = line.isRedacted && snapshot.mode == .completed
         self.init(
             mode: snapshot.mode,
             startedAt: snapshot.startedAt,
             isPaused: snapshot.isPaused,
-            turnCount: snapshot.turnCount,
+            turnCount: hidesCount ? 0 : snapshot.turnCount,
             latestSpeaker: carriesWords ? line.speaker : nil,
             latestSnippet: carriesWords ? line.snippet : nil,
             isListening: snapshot.isListening,
             isPrivacyLocked: line.isRedacted,
             bookmarkCount: bookmarkCount,
-            completion: snapshot.completion,
+            completion: completion,
             showingCatchUp: shown != nil,
             catchUpWindowMinutes: shown?.windowMinutes ?? 0,
             catchUpBullets: shown?.bullets ?? [],
@@ -411,6 +525,58 @@ public struct YapLiveActivityContent: Codable, Hashable, Sendable {
             pausedDuration: snapshot.clock?.pausedTotal ?? 0,
             frozenElapsed: snapshot.clock?.frozenElapsed
         )
+        self = fittedToPayload()
+    }
+
+    // MARK: Size
+
+    /// The same state, made to fit ActivityKit: every string held to its number of bytes,
+    /// and the whole to `maximumBytes` once encoded.
+    ///
+    /// The per-string limits are enough for anything that is spoken. The second pass is
+    /// for text that grows when it is encoded (JSON writes a quotation mark as two bytes
+    /// and a control character as six): what was said is given up piece by piece, the
+    /// least important first, until the state fits. Being over the limit is not an
+    /// option, because ActivityKit then drops the update, and with it the Stop button.
+    public func fittedToPayload(
+        maximumBytes: Int = YapLiveActivityPayload.maximumBytes
+    ) -> YapLiveActivityContent {
+        typealias Payload = YapLiveActivityPayload
+        var fitted = self
+        fitted.latestSnippet = latestSnippet.map {
+            Payload.clip($0, maxBytes: Payload.maximumSnippetBytes, keepsTail: mode == .dictating)
+        }
+        fitted.latestSpeaker = latestSpeaker.map { Payload.clip($0, maxBytes: Payload.maximumSpeakerBytes) }
+        fitted.catchUpBullets = catchUpBullets
+            .prefix(YapLiveActivityCatchUp.maximumBullets)
+            .map { Payload.clip($0, maxBytes: Payload.maximumBulletBytes) }
+        fitted.completion = completion?.fittedToPayload()
+        guard Payload.encodedSize(fitted) > maximumBytes else { return fitted }
+
+        let steps: [(inout YapLiveActivityContent) -> Void] = [
+            { $0.catchUpBullets = $0.catchUpBullets.map { Payload.clip($0, maxBytes: 160) } },
+            {
+                $0.latestSnippet = $0.latestSnippet.map {
+                    Payload.clip($0, maxBytes: 160, keepsTail: $0.hasPrefix("…"))
+                }
+                $0.latestSpeaker = $0.latestSpeaker.map { Payload.clip($0, maxBytes: 48) }
+            },
+            { $0.completion = $0.completion?.fittedToPayload(titleBytes: 80, detailBytes: 96, keepsNames: false) },
+            { $0.catchUpBullets = $0.catchUpBullets.map { Payload.clip($0, maxBytes: 48) } },
+            {
+                $0.latestSnippet = nil
+                $0.latestSpeaker = nil
+            },
+            { $0.catchUpBullets = [] },
+            { $0.completion = $0.completion?.fittedToPayload(titleBytes: 40, detailBytes: 0, keepsNames: false) }
+        ]
+        for step in steps {
+            step(&fitted)
+            if Payload.encodedSize(fitted) <= maximumBytes {
+                break
+            }
+        }
+        return fitted
     }
 
     /// An activity can outlive the build that started it (an update installed while a
@@ -446,6 +612,17 @@ public struct YapLiveActivityContent: Codable, Hashable, Sendable {
     /// and delivered.
     public var isTranscribing: Bool {
         mode == .dictating && !isListening
+    }
+
+    /// A meeting has been stopped and its last words are still being transcribed. It is
+    /// not listening any more, and it is not paused either.
+    public var isSavingMeeting: Bool {
+        mode == .meeting && !isListening && !isPaused
+    }
+
+    /// Yap is finishing something off and there is nothing left to press.
+    public var isWorking: Bool {
+        isTranscribing || isSavingMeeting
     }
 
     /// "Finishing in 3…" while a quiet dictation is about to end by itself.
@@ -496,6 +673,7 @@ public struct YapLiveActivityContent: Codable, Hashable, Sendable {
         case .completed:
             return completion?.title ?? mode.displayName
         case .meeting:
+            if isSavingMeeting { return "Saving Meeting…" }
             return pausedByUser ? "Meeting Paused" : mode.displayName
         case .ambient, .voiceBridge:
             return mode.displayName

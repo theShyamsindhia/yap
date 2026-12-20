@@ -5,6 +5,16 @@ struct DictateTabView: View {
     @EnvironmentObject private var model: YapAppModel
     @EnvironmentObject private var sync: YapSyncManager
     @State private var toast: String? = nil
+    @State private var isShowingSnippets = false
+    /// A touch is on the microphone, and this is waiting to see whether it is a hold.
+    @State private var pressTask: Task<Void, Never>?
+    /// This touch started a dictation by being held, so letting go finishes it.
+    @State private var isHoldDictating = false
+    /// When the last hold was let go, so the touch-up that ended it is not read as a tap.
+    @State private var holdEndedAt: Date?
+
+    /// How long a touch has to stay down to count as a hold instead of a tap.
+    private static let holdThreshold: Duration = .milliseconds(220)
 
     var body: some View {
         NavigationStack {
@@ -28,6 +38,24 @@ struct DictateTabView: View {
             .listStyle(.insetGrouped)
             .navigationTitle("Dictate")
             .navigationBarTitleDisplayMode(.large)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button {
+                        isShowingSnippets = true
+                    } label: {
+                        Image(systemName: "text.badge.plus")
+                    }
+                    .accessibilityLabel("Snippets")
+                    .accessibilityIdentifier("dictate_snippets_button")
+                }
+            }
+            .sheet(isPresented: $isShowingSnippets) {
+                DictateSnippetsSheet { message in
+                    show(message)
+                }
+                .environmentObject(model)
+                .presentationDetents([.medium, .large])
+            }
             .overlay(alignment: .top) {
                 if let toast {
                     Text(toast)
@@ -54,16 +82,16 @@ struct DictateTabView: View {
         model.isDictating && !sync.isOffloadingDictation
     }
 
-    /// Words are coming in. A finished dictation is not repeated up here: it is the first
-    /// row under Recent.
+    /// Words are coming in, or the ones that came in are being cleaned up. A finished
+    /// dictation is not repeated up here: it is the first row under Recent.
     private var isLive: Bool {
-        isAppDictation && !model.livePartialText.isEmpty
+        (isAppDictation || model.isPolishingDictation) && !model.livePartialText.isEmpty
     }
 
     // MARK: - Opened By Yap Keyboard
 
     /// Shown only while Yap is on screen because the keyboard woke it. The voice bridge's
-    /// own switch and settings are on the Keyboard tab.
+    /// own switch and settings are in Settings → Keyboard.
     private var returnToAppSection: some View {
         Section {
             HStack(spacing: 8) {
@@ -91,14 +119,18 @@ struct DictateTabView: View {
     private var dictateSection: some View {
         Section {
             VStack(spacing: 10) {
+                // A tap starts a hands-free dictation and another tap finishes it. Holding
+                // dictates for as long as the finger is down. The button is the tap; the
+                // gesture beside it only watches for a hold.
                 Button {
-                    YapHaptics.medium()
-                    model.toggleDictation(source: .app)
+                    orbTapped()
                 } label: {
                     YapDictateOrb(isListening: isAppDictation)
                 }
                 .buttonStyle(.plain)
+                .simultaneousGesture(holdGesture)
                 .accessibilityLabel(isAppDictation ? "Stop Dictation" : "Dictate")
+                .accessibilityHint(isAppDictation ? "" : "Tap for hands-free, or touch and hold to dictate while you hold")
                 .accessibilityIdentifier("home_dictate_orb")
 
                 VStack(spacing: 4) {
@@ -115,7 +147,7 @@ struct DictateTabView: View {
                             )
                             .transition(.opacity)
                         } else {
-                            Text("Tap to Dictate")
+                            Text("Tap or Hold to Dictate")
                                 .font(.headline)
                                 .transition(.opacity)
                         }
@@ -138,6 +170,11 @@ struct DictateTabView: View {
                     .font(.footnote)
                     .foregroundStyle(.secondary)
                     .accessibilityIdentifier("home_dictate_caption")
+
+                    if sync.isPaired {
+                        autoPastePill
+                            .padding(.top, 6)
+                    }
                 }
             }
             .frame(maxWidth: .infinity)
@@ -146,10 +183,89 @@ struct DictateTabView: View {
             .animation(.snappy(duration: 0.2), value: isAppDictation)
             .animation(.snappy(duration: 0.2), value: model.isPolishingDictation)
             .animation(.snappy(duration: 0.2), value: sync.isOffloadingDictation)
+            .animation(.snappy(duration: 0.2), value: model.settings.autoPasteToMacEnabled)
             // The control sits straight on the page, like the record area in Voice Memos.
             .listRowBackground(Color.clear)
             .listRowInsets(EdgeInsets())
         }
+    }
+
+    /// The microphone was tapped: start a hands-free dictation, or finish the one running.
+    /// The touch-up that ends a hold lands here too, and is the end of that hold, not a tap.
+    private func orbTapped() {
+        if isHoldDictating {
+            endHold()
+            return
+        }
+        if let holdEndedAt, Date().timeIntervalSince(holdEndedAt) < 0.4 {
+            return
+        }
+        YapHaptics.medium()
+        model.toggleDictation(source: .app)
+    }
+
+    /// Watches the touch on the microphone without taking it from the button. Still down
+    /// after `holdThreshold`: a dictation that lasts until the finger lifts. A touch that
+    /// wanders off is a scroll that happened to start here, and starts nothing.
+    private var holdGesture: some Gesture {
+        DragGesture(minimumDistance: 0)
+            .onChanged { value in
+                if hypot(value.translation.width, value.translation.height) > 12, !isHoldDictating {
+                    pressTask?.cancel()
+                    return
+                }
+                guard pressTask == nil else { return }
+                pressTask = Task { @MainActor in
+                    try? await Task.sleep(for: Self.holdThreshold)
+                    guard !Task.isCancelled, !model.isDictating else { return }
+                    isHoldDictating = true
+                    YapHaptics.medium()
+                    model.startDictation(source: .app, trigger: .hold)
+                }
+            }
+            .onEnded { _ in
+                pressTask?.cancel()
+                pressTask = nil
+                if isHoldDictating {
+                    endHold()
+                }
+            }
+    }
+
+    private func endHold() {
+        isHoldDictating = false
+        holdEndedAt = Date()
+        model.stopDictation()
+    }
+
+    /// Whether an Action Button dictation is also pasted on the paired Mac, and a tap to
+    /// change it. Only there once a Mac is paired.
+    private var autoPastePill: some View {
+        let isOn = model.settings.autoPasteToMacEnabled
+        let mac = sync.state.macName ?? "Mac"
+        return Button {
+            YapHaptics.light()
+            model.settings.autoPasteToMacEnabled.toggle()
+            model.saveSettings()
+        } label: {
+            HStack(spacing: 5) {
+                Image(systemName: "desktopcomputer")
+                    .imageScale(.small)
+                Text(isOn ? "Action Button Auto-Paste → \(mac)" : "Action Button · Copy Only")
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+            }
+            .font(.caption.weight(.medium))
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .background(Color(uiColor: .tertiarySystemFill), in: Capsule())
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(isOn ? "Action Button dictations are pasted on \(mac)" : "Action Button dictations are copied only")
+        .accessibilityHint("Double tap to change")
+        .accessibilityIdentifier("dictate_auto_paste_pill")
     }
 
     private var caption: String {
@@ -209,6 +325,18 @@ struct DictateTabView: View {
                 .foregroundStyle(.secondary)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .accessibilityIdentifier("home_transcript_text")
+            if model.isPolishingDictation {
+                // The words are in; the formatting models and the polish are at work.
+                HStack(spacing: 8) {
+                    ProgressView()
+                        .controlSize(.small)
+                    Text("Polishing…")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+                .accessibilityElement(children: .combine)
+                .accessibilityIdentifier("home_polishing_row")
+            }
         }
     }
 
@@ -297,6 +425,74 @@ struct DictateTabView: View {
                 toast = nil
             }
         }
+    }
+}
+
+/// The snippets, a tap away from the microphone: tap one to copy it, or go on to edit them.
+struct DictateSnippetsSheet: View {
+    /// Says "Copied" on the tab underneath.
+    var onCopied: (String) -> Void
+
+    @EnvironmentObject private var model: YapAppModel
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    if model.settings.activeSnippets.isEmpty {
+                        Text("No snippets yet.")
+                            .foregroundStyle(.secondary)
+                    } else {
+                        ForEach(model.settings.activeSnippets) { snippet in
+                            Button {
+                                model.copyToClipboard(snippet.expansion)
+                                YapHaptics.light()
+                                onCopied("Copied")
+                                dismiss()
+                            } label: {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(snippet.label)
+                                        .foregroundStyle(YapTheme.textPrimary)
+                                    Text("“\(snippet.trigger)”")
+                                        .font(.footnote)
+                                        .foregroundStyle(.secondary)
+                                    Text(snippet.expansion)
+                                        .font(.footnote)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(2)
+                                }
+                                .padding(.vertical, 2)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .contentShape(Rectangle())
+                            }
+                            .accessibilityHint("Copies the snippet")
+                        }
+                    }
+                } footer: {
+                    Text("Tap a snippet to copy it, or say its phrase while dictating.")
+                }
+
+                Section {
+                    NavigationLink {
+                        SnippetsSettingsView()
+                    } label: {
+                        YapRowLabel("Edit Snippets", systemImage: "square.and.pencil")
+                    }
+                    .accessibilityIdentifier("dictate_snippets_edit")
+                }
+            }
+            .listStyle(.insetGrouped)
+            .navigationTitle("Snippets")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { dismiss() }
+                }
+            }
+        }
+        .tint(YapTheme.control)
+        .toggleStyle(YapSwitchStyle())
     }
 }
 

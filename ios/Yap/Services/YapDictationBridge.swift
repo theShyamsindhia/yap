@@ -5,13 +5,50 @@ import UIKit
 import WidgetKit
 import YapCore
 
-enum YapTab: Int, Hashable {
-    case dictate = 0
+/// The four tabs, in tab bar order: Ambient, Dictate, Vibes, Settings. Yap opens on
+/// Ambient. The keyboard's page, which used to be a tab of its own (raw value `2`), is in
+/// Settings (`YapSettingsRoute.keyboard`).
+enum YapTab: Int, Hashable, CaseIterable {
     case ambient = 1
-    case keyboard = 2
-    case settings = 3
-    /// Sits between Ambient and Keyboard in the tab bar.
+    case dictate = 0
     case vibes = 4
+    case settings = 3
+}
+
+/// A page of Settings that can be opened from outside it: by a link
+/// (`yap://settings/keyboard`), or by a button on another tab.
+enum YapSettingsRoute: String, Hashable, CaseIterable {
+    case ambient
+    case dictation
+    case keyboard
+    /// The full-screen keyboard to try out. Reached through `keyboard`.
+    case keyboardSandbox = "keyboard-sandbox"
+    case vibes
+    case macSync = "mac-sync"
+    case compute
+    case models
+    case shortcuts
+    case privacy
+
+    /// The pages on the way to this one, ending with it.
+    var path: [YapSettingsRoute] {
+        self == .keyboardSandbox ? [.keyboard, .keyboardSandbox] : [self]
+    }
+
+    /// `yap://settings/<name>`. A few other spellings are taken too.
+    init?(linkName: String) {
+        switch linkName.lowercased() {
+        case "meetings", "ambient-meetings": self = .ambient
+        case "dictate": self = .dictation
+        case "sandbox", "keyboard_sandbox": self = .keyboardSandbox
+        case "sync", "macsync", "mac_sync": self = .macSync
+        case "speech-models", "storage": self = .models
+        case "widgets", "controls", "action-button": self = .shortcuts
+        default:
+            guard let route = YapSettingsRoute(rawValue: linkName.lowercased()) else { return nil }
+            self = route
+        }
+    }
 }
 
 /// The Action Button "Dictate & Copy" sheet.
@@ -40,7 +77,9 @@ final class YapAppModel: ObservableObject {
     /// Intent that starts Yap in the background, with no window, finds it ready.
     static let shared = YapAppModel()
 
-    @Published var selectedTab: YapTab = .dictate
+    @Published var selectedTab: YapTab = .ambient
+    /// What is pushed in the Settings tab, the page on screen last.
+    @Published var settingsPath: [YapSettingsRoute] = []
     @Published var history: [YapDictationItem] = []
     @Published var turns: [YapTranscriptTurn] = []
     @Published var meetings: [YapMeetingSession] = []
@@ -87,6 +126,19 @@ final class YapAppModel: ObservableObject {
     @Published var voiceBridgeMessage: String? = nil
     /// Whether Yap Keyboard has been added and given Full Access.
     @Published private(set) var keyboardSetup: YapKeyboardSetupState = .notAdded
+    /// Yap Keyboard's own settings, as they are in the shared store.
+    @Published private(set) var keyboardPreferences: YapKeyboardPreferences = .default
+
+    // A Paired Mac's Live Session
+    /// What a paired Mac says it is listening to or recording right now; `nil` when none
+    /// is. Set by whatever follows the Mac's sessions (`setRemoteMacSession`).
+    @Published private(set) var remoteMacSession: YapRemoteMacSession? = nil
+    /// Sends a command to the Mac running `remoteMacSession`. While this is `nil` the card
+    /// shows the session and offers no controls.
+    var remoteMacCommandHandler: ((YapRemoteMacCommand, YapRemoteMacSession) -> Void)?
+    /// The paired Mac that Ambient Listening and meetings are being streamed to instead of
+    /// being processed on this iPhone; `nil` while this iPhone does the work.
+    @Published private(set) var ambientStreamingMacName: String? = nil
 
     // Action Button Quick Dictate
     @Published var quickDictate: YapQuickDictateState? = nil
@@ -213,6 +265,8 @@ final class YapAppModel: ObservableObject {
     private var simulatedMeetingTicks = 0
     #endif
     private var ambientStartedAt: Date?
+    /// "Auto-Start on App Open" has had its one look this launch.
+    private var didConsiderAmbientAutoStart = false
     /// The session that just ended, so its last words still land in it.
     private var ambientEndedAt: Date?
     private var bridgeStartedAt: Date?
@@ -233,6 +287,7 @@ final class YapAppModel: ObservableObject {
         self.meetings = store.loadMeetings()
         self.bookmarks = store.loadBookmarks()
         self.learnedCorrections = store.loadActiveLearnedCorrections()
+        self.keyboardPreferences = store.loadKeyboardPreferences()
         self.selectedCatchUpWindow = loadedSettings.defaultCatchUpWindow
         self.catchUpSummary = recapEngine.summarize(
             turns: loadedTurns,
@@ -341,6 +396,7 @@ final class YapAppModel: ObservableObject {
 
     func reloadFromStore() {
         adoptStoredSettings()
+        adoptStoredKeyboardPreferences()
         turns = store.loadTurns()
         history = store.loadHistory()
         bookmarks = store.loadBookmarks()
@@ -440,6 +496,14 @@ final class YapAppModel: ObservableObject {
         applyPrivacyLockEffects(YapPrivacyLock.effects(wasEnabled: wasLocked, isEnabled: loaded.privacyLockEnabled))
     }
 
+    /// Takes over keyboard preferences another process saved.
+    private func adoptStoredKeyboardPreferences() {
+        let loaded = store.loadKeyboardPreferences()
+        if loaded != keyboardPreferences {
+            keyboardPreferences = loaded
+        }
+    }
+
     // MARK: - Yap Keyboard Setup
 
     private static let keyboardBundleID = (Bundle.main.bundleIdentifier ?? "com.yap-dictate.ios") + ".keyboard"
@@ -516,7 +580,13 @@ final class YapAppModel: ObservableObject {
             }
             showCatchUp()
         case "keyboard":
-            selectedTab = .keyboard
+            // The keyboard's page was a tab once. Links to it land on the same page, in Settings.
+            openSettings(.keyboard)
+        case "settings":
+            // `yap://settings`, `yap://settings/keyboard`, `yap://settings/keyboard-sandbox`,
+            // `yap://settings/compute`, `yap://settings/mac-sync`, `yap://settings/shortcuts`…
+            let name = url.pathComponents.first(where: { $0 != "/" }) ?? ""
+            openSettings(YapSettingsRoute(linkName: name))
         case "camera":
             YapVisualCaptureService.shared.openCamera(from: .link)
         #if DEBUG
@@ -553,6 +623,16 @@ final class YapAppModel: ObservableObject {
             }
         default:
             break
+        }
+    }
+
+    /// Brings Settings forward on `route`, or on its first page for `nil` or a page that
+    /// does not exist. Whatever was pushed there before is replaced.
+    func openSettings(_ route: YapSettingsRoute?) {
+        selectedTab = .settings
+        let path = route?.path ?? []
+        if settingsPath != path {
+            settingsPath = path
         }
     }
 
@@ -989,6 +1069,21 @@ final class YapAppModel: ObservableObject {
     func deleteHistoryItem(_ item: YapDictationItem) {
         store.deleteDictation(id: item.id)
         history = store.loadHistory()
+    }
+
+    /// "Clear Dictation History": every dictation goes, and each is remembered as deleted
+    /// so a later sync with a Mac does not bring it back.
+    func clearDictationHistory() {
+        let removed = store.loadHistory().map(\.id)
+        guard !removed.isEmpty else { return }
+        store.saveHistory([])
+        var syncState = store.loadSyncState()
+        for id in removed {
+            syncState.rememberDeletedDictation(id)
+        }
+        store.saveSyncState(syncState)
+        history = []
+        yapLog(.app, "history.cleared", ["count": removed.count])
     }
 
     func copyToClipboard(_ text: String) {
@@ -1670,6 +1765,18 @@ final class YapAppModel: ObservableObject {
         }
     }
 
+    /// "Auto-Start on App Open": Ambient Listening comes on when Yap is opened, once per
+    /// launch. Not while something else has the microphone or the screen: a dictation, the
+    /// keyboard waiting for one, or the Action Button's sheet.
+    func startAmbientAtLaunchIfAsked() {
+        guard settings.autoStartAmbientOnLaunch, !didConsiderAmbientAutoStart else { return }
+        didConsiderAmbientAutoStart = true
+        guard !isAmbientListening, activeMeeting == nil,
+              !isDictating, !showsReturnToAppHint, quickDictate == nil, islandDictation == nil else { return }
+        yapLog(.app, "ambient.auto_start")
+        toggleAmbientListening()
+    }
+
     func toggleMeetingRecording() {
         if activeMeeting != nil {
             stopMeetingRecording()
@@ -1945,6 +2052,19 @@ final class YapAppModel: ObservableObject {
         #endif
     }
 
+    /// Gives the meeting being recorded another title, here and on its Live Activity.
+    func renameActiveMeeting(_ title: String) {
+        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, var meeting = activeMeeting, meeting.title != trimmed else { return }
+        meeting.title = trimmed
+        activeMeeting = meeting
+        if let index = meetings.firstIndex(where: { $0.id == meeting.id }) {
+            meetings[index] = meeting
+            store.saveMeetings(meetings)
+        }
+        refreshLiveActivity()
+    }
+
     /// The microphone could not be had in the background and iOS has brought Yap forward
     /// instead: the meeting is started from here, on the Ambient tab.
     func startMeetingInForeground() {
@@ -2124,10 +2244,19 @@ final class YapAppModel: ObservableObject {
         if formatted.hasSuffix("?"), !tags.contains(.question) {
             tags.append(.question)
         }
-        for tag in acoustics.soundTags where !tags.contains(tag) {
-            tags.append(tag)
+        // Everything that was heard, for Ambient Alerts: a sound alert is its own switch.
+        var heard = tags
+        for tag in acoustics.soundTags where !heard.contains(tag) {
+            heard.append(tag)
         }
-        let mood = moodAnalyzer.analyze(text: formatted, soundTags: tags, prosody: acoustics.prosody)
+        // "Sound Tagging" off: the sounds are not kept with the turn.
+        if settings.soundTaggingEnabled {
+            tags = heard
+        }
+        // "Mood Analysis" off: no mood is read off the turn.
+        let mood = settings.moodAnalysisEnabled
+            ? moodAnalyzer.analyze(text: formatted, soundTags: tags, prosody: acoustics.prosody)
+            : nil
 
         let turn = YapTranscriptTurn(
             speaker: speaker,
@@ -2149,7 +2278,7 @@ final class YapAppModel: ObservableObject {
             "mood": mood?.mood.rawValue,
             "mood_conf": mood.map { Int(($0.confidence * 100).rounded()) }
         ])
-        fireAmbientAlerts(text: formatted, soundTags: tags)
+        fireAmbientAlerts(text: formatted, soundTags: heard)
         return turn
     }
 
@@ -2264,6 +2393,40 @@ final class YapAppModel: ObservableObject {
 
     var canMarkMoment: Bool {
         activeMeeting != nil || isAmbientListening
+    }
+
+    /// When Ambient Listening was turned on; `nil` while it is off.
+    var ambientListeningSince: Date? {
+        isAmbientListening ? ambientStartedAt : nil
+    }
+
+    /// Seconds recorded in the meeting that is running, standing still while it is paused.
+    /// `nil` when no meeting is being recorded.
+    func meetingElapsed(at now: Date = Date()) -> TimeInterval? {
+        guard let meeting = activeMeeting else { return nil }
+        return meetingClock?.elapsed(at: now) ?? max(0, now.timeIntervalSince(meeting.startedAt))
+    }
+
+    // MARK: - A Paired Mac's Live Session
+
+    /// A paired Mac started, changed or ended (`nil`) a session of its own.
+    func setRemoteMacSession(_ session: YapRemoteMacSession?) {
+        guard session != remoteMacSession else { return }
+        remoteMacSession = session
+    }
+
+    /// Ambient Listening and meetings are going to `macName` as a live stream, or, for
+    /// `nil`, are being processed on this iPhone again.
+    func setAmbientStreamingMac(_ macName: String?) {
+        guard macName != ambientStreamingMacName else { return }
+        ambientStreamingMacName = macName
+    }
+
+    /// A button on the Mac's session card. Does nothing until something can carry it there.
+    func sendRemoteMacCommand(_ command: YapRemoteMacCommand) {
+        guard let session = remoteMacSession, let handler = remoteMacCommandHandler else { return }
+        YapHaptics.light()
+        handler(command, session)
     }
 
     // MARK: - Finishing a Session
@@ -2577,7 +2740,7 @@ final class YapAppModel: ObservableObject {
                 ),
                 (
                     "You",
-                    "Hold on, someone's at the door. Let's test inserting the Catch-Up bullets from the Keyboard tab after.",
+                    "Hold on, someone's at the door. Let's test inserting the Catch-Up bullets from the keyboard after.",
                     [.actionItem],
                     YapTurnAcoustics(
                         sounds: [YapDetectedSound(tag: .doorbell, confidence: 0.58)],
@@ -2695,6 +2858,38 @@ final class YapAppModel: ObservableObject {
         store.saveSettings(settings)
         refreshSpeechVocabulary()
         refreshCatchUp()
+    }
+
+    // MARK: - Yap Keyboard Preferences
+
+    /// Changes Yap Keyboard's preferences, saves them to the shared store and tells the
+    /// keyboard. "Auto-Listen on Keyboard Open" is also the setting the keyboard has always
+    /// read from `YapSettings`, so the copy held here moves with it.
+    func updateKeyboardPreferences(_ change: (inout YapKeyboardPreferences) -> Void) {
+        var next = keyboardPreferences
+        change(&next)
+        adoptKeyboardPreferences(next)
+    }
+
+    /// "Reset Keyboard Dictionary": the keyboard forgets what it has learned.
+    func resetKeyboardLearning() {
+        adoptKeyboardPreferences(keyboardPreferences.resettingDictionary())
+        yapLog(.app, "keyboard.dictionary_reset", ["generation": keyboardPreferences.dictionaryResetGeneration])
+    }
+
+    /// "Reset Keyboard Settings": every keyboard setting back to its default.
+    func resetKeyboardPreferences() {
+        adoptKeyboardPreferences(keyboardPreferences.resettingSettings())
+    }
+
+    private func adoptKeyboardPreferences(_ next: YapKeyboardPreferences) {
+        guard next != keyboardPreferences else { return }
+        keyboardPreferences = next
+        if settings.autoListenOnKeyboardAppear != next.autoListenOnKeyboardOpen {
+            settings.autoListenOnKeyboardAppear = next.autoListenOnKeyboardOpen
+        }
+        // Writes the auto-listen setting through to the stored settings as well.
+        store.saveKeyboardPreferences(next)
     }
 
     /// Switches model tier, and with it the speech engine dictation uses.

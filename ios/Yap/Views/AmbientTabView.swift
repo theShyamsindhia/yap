@@ -1,12 +1,22 @@
 import SwiftUI
 import YapCore
 
+/// The Ambient tab, where Yap opens: listening and meetings first.
+///
+///   A paired Mac's session   only while one is running
+///   Capture                  what Yap is doing, and the two or three things to do next
+///   Quick tools              Quick Catch-Up for 5, 10 or 15 minutes, and the camera
+///   Recent Meetings          the last three that were saved
+///   Recent Moments           the timeline: turns, marked moments and photos
 struct AmbientTabView: View {
     @EnvironmentObject private var model: YapAppModel
     /// Photos taken in Yap. They sit in the timeline between the turns.
     @ObservedObject private var visual = YapVisualCaptureService.shared
 
+    @State private var path = NavigationPath()
     @State private var isConfirmingClear = false
+    @State private var isRenamingMeeting = false
+    @State private var meetingTitleDraft = ""
     #if DEBUG
     @State private var isConfirmingSample = false
     #endif
@@ -26,10 +36,12 @@ struct AmbientTabView: View {
     }
 
     var body: some View {
-        NavigationStack {
+        NavigationStack(path: $path) {
             List {
-                controlsSection
-                catchUpSection
+                remoteSessionSection
+                captureSection
+                quickToolsSection
+                AmbientRecentMeetingsSection(vibes: model.vibes, path: $path)
                 timelineSection
             }
             .listStyle(.insetGrouped)
@@ -40,9 +52,9 @@ struct AmbientTabView: View {
                     Button {
                         visual.openCamera(from: .ambientTab)
                     } label: {
-                        Image(systemName: "camera")
+                        Image(systemName: "camera.viewfinder")
                     }
-                    .accessibilityLabel("Open Camera")
+                    .accessibilityLabel("Snap Whiteboard")
                     .accessibilityIdentifier("ambient_camera_button")
                 }
                 if showsMoreMenu {
@@ -55,6 +67,27 @@ struct AmbientTabView: View {
                 QuickCatchUpSheetView()
                     .environmentObject(model)
                     .presentationDetents([.medium, .large])
+            }
+            .navigationDestination(for: VibeRoute.self) { route in
+                switch route {
+                case .day(let date):
+                    VibeDayDetailView(vibes: model.vibes, date: date)
+                case .meeting(let id):
+                    VibeMeetingDetailView(vibes: model.vibes, id: id)
+                case .allDays:
+                    VibeAllDaysView(vibes: model.vibes)
+                case .allMeetings:
+                    VibeAllMeetingsView(vibes: model.vibes)
+                case .pairMac:
+                    MacSyncView()
+                }
+            }
+            .alert("Meeting Title", isPresented: $isRenamingMeeting) {
+                TextField("Title", text: $meetingTitleDraft)
+                Button("Cancel", role: .cancel) {}
+                Button("Save") {
+                    model.renameActiveMeeting(meetingTitleDraft)
+                }
             }
         }
     }
@@ -71,6 +104,15 @@ struct AmbientTabView: View {
                 }
             } label: {
                 Label("Load Sample Conversation", systemImage: "text.bubble")
+            }
+            // Debug builds only: the card a paired Mac's session shows, to look at.
+            Button {
+                model.setRemoteMacSession(model.remoteMacSession == nil ? .debugSample : nil)
+            } label: {
+                Label(
+                    model.remoteMacSession == nil ? "Show Sample Mac Session" : "Hide Sample Mac Session",
+                    systemImage: "desktopcomputer"
+                )
             }
             #endif
             if hasTimeline {
@@ -115,63 +157,48 @@ struct AmbientTabView: View {
         #endif
     }
 
-    // MARK: - Controls
+    // MARK: - A Paired Mac's Session
 
-    private var controlsSection: some View {
+    /// Shown only while a paired Mac says it is listening or recording.
+    @ViewBuilder
+    private var remoteSessionSection: some View {
+        if let remote = model.remoteMacSession {
+            Section {
+                RemoteMacSessionBanner(
+                    session: remote,
+                    privacyLockEnabled: model.settings.privacyLockEnabled,
+                    isMirrored: model.settings.mirrorMacLiveActivity,
+                    // No buttons until there is a way to carry them to the Mac.
+                    onCommand: model.remoteMacCommandHandler == nil ? nil : { model.sendRemoteMacCommand($0) }
+                )
+            }
+        }
+    }
+
+    // MARK: - Capture
+
+    /// What Yap is doing, which decides what the card shows and offers.
+    private enum CaptureState: Equatable {
+        case idle
+        case ambient
+        case meeting
+    }
+
+    private var captureState: CaptureState {
+        if model.activeMeeting != nil { return .meeting }
+        return model.isAmbientListening ? .ambient : .idle
+    }
+
+    private var captureSection: some View {
         Section {
-            Toggle(isOn: Binding(
-                get: { model.isAmbientListening },
-                set: { newValue in
-                    if newValue != model.isAmbientListening {
-                        YapHaptics.light()
-                        model.toggleAmbientListening()
-                    }
-                }
-            )) {
-                controlLabel("Ambient Listening", detail: ambientDetail, systemImage: "ear")
+            VStack(spacing: 16) {
+                captureStatus
+                captureControls
             }
-            .accessibilityIdentifier("ambient_toggle_button")
-
-            // The same kind of control as the one above: on while a meeting is being recorded.
-            Toggle(isOn: Binding(
-                get: { model.activeMeeting != nil },
-                set: { newValue in
-                    if newValue != (model.activeMeeting != nil) {
-                        YapHaptics.light()
-                        model.toggleMeetingRecording()
-                    }
-                }
-            )) {
-                controlLabel("Record Meeting", detail: meetingDetail, systemImage: "record.circle")
-            }
-            .accessibilityIdentifier("meeting_toggle_button")
-
-            if model.activeMeeting != nil {
-                // The same Pause the meeting's Live Activity has.
-                Button {
-                    model.setMeetingPaused(!model.isMeetingPaused)
-                } label: {
-                    controlLabel(
-                        model.isMeetingPaused ? "Resume Meeting" : "Pause Meeting",
-                        detail: model.isMeetingPaused ? "Nothing is being recorded" : "Stops recording until you resume",
-                        systemImage: model.isMeetingPaused ? "play.fill" : "pause.fill"
-                    )
-                }
-                .accessibilityIdentifier("meeting_pause_button")
-            }
-
-            if model.canMarkMoment {
-                Button {
-                    model.markMoment()
-                } label: {
-                    controlLabel(
-                        "Mark This Moment",
-                        detail: "Adds a bookmark to the timeline",
-                        systemImage: "bookmark"
-                    )
-                }
-                .accessibilityIdentifier("ambient_mark_moment_button")
-            }
+            .padding(.vertical, 8)
+            .frame(maxWidth: .infinity)
+            .animation(.snappy(duration: 0.2), value: captureState)
+            .animation(.snappy(duration: 0.2), value: model.isMeetingPaused)
         } footer: {
             VStack(alignment: .leading, spacing: 6) {
                 if let message = model.ambientStatusMessage {
@@ -179,52 +206,305 @@ struct AmbientTabView: View {
                         .foregroundStyle(YapTheme.danger)
                         .accessibilityIdentifier("ambient_status_message")
                 }
-                Text("Audio is processed on this iPhone and is never uploaded.")
+                Text(privacyLine)
             }
         }
     }
 
-    /// A title over a line of detail, with a quiet symbol. Used by every row in the section
-    /// so switches and buttons line up.
-    private func controlLabel(_ title: String, detail: String, systemImage: String) -> some View {
-        Label {
-            VStack(alignment: .leading, spacing: 2) {
-                Text(title)
-                    .foregroundStyle(YapTheme.textPrimary)
-                Text(detail)
+    /// Where the audio really goes right now.
+    private var privacyLine: String {
+        if let mac = model.ambientStreamingMacName {
+            return "Streaming live audio to \(mac) over encrypted sync. Falls back to this iPhone if it goes offline."
+        }
+        return "Audio is processed on this iPhone and is never uploaded."
+    }
+
+    // MARK: Status
+
+    /// The glyph or the waveform, the line that says what is happening, and a quiet
+    /// caption. The top slot keeps its height, so nothing jumps when the waveform arrives.
+    private var captureStatus: some View {
+        VStack(spacing: 6) {
+            ZStack {
+                switch captureState {
+                case .idle:
+                    Image(systemName: "waveform")
+                        .font(.system(size: 26, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .transition(.opacity)
+                case .ambient:
+                    YapWaveformView(
+                        level: model.audioLevel,
+                        isActive: !model.speechService.isAmbientCapturePaused,
+                        barCount: 21,
+                        tint: YapTheme.textPrimary,
+                        maxBarHeight: 30
+                    )
+                    .transition(.opacity)
+                case .meeting:
+                    YapWaveformView(
+                        level: model.audioLevel,
+                        isActive: !model.isMeetingPaused,
+                        barCount: 21,
+                        tint: YapTheme.textPrimary,
+                        maxBarHeight: 30
+                    )
+                    .transition(.opacity)
+                }
+            }
+            .frame(height: 34)
+            .accessibilityHidden(true)
+
+            switch captureState {
+            case .idle:
+                Text("Ready to Listen")
+                    .font(.title3.weight(.semibold))
+                Text(routeCaption)
                     .font(.footnote)
                     .foregroundStyle(.secondary)
-                    .lineLimit(1)
+            case .ambient:
+                Text("Ambient Listening")
+                    .font(.title3.weight(.semibold))
+                ambientCaption
+            case .meeting:
+                meetingStatus
             }
-        } icon: {
-            Image(systemName: systemImage)
+        }
+        .multilineTextAlignment(.center)
+        .frame(maxWidth: .infinity)
+    }
+
+    /// "On device · Parakeet", or the Mac the audio is streamed to.
+    private var routeCaption: String {
+        if let mac = model.ambientStreamingMacName {
+            return "Streaming · \(mac)"
+        }
+        switch model.effectiveSpeechEngine {
+        case .parakeetLocal: return "On device · Parakeet"
+        case .appleOnDevice: return "On device · Apple Speech"
+        }
+    }
+
+    @ViewBuilder
+    private var ambientCaption: some View {
+        if model.speechService.isAmbientCapturePaused {
+            Text("Paused while the microphone is in use")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+        } else if let since = model.ambientListeningSince {
+            TimelineView(.periodic(from: .now, by: 1)) { context in
+                Text("Listening · \(YapElapsedFormat.clock(context.date.timeIntervalSince(since)))")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .monospacedDigit()
+            }
+        } else {
+            Text("Listening")
+                .font(.footnote)
                 .foregroundStyle(.secondary)
         }
     }
 
-    private var ambientDetail: String {
-        guard model.isAmbientListening else { return "Keeps a rolling record of what's said" }
-        return model.speechService.isAmbientCapturePaused ? "Paused while the microphone is in use" : "Listening"
-    }
-
-    private var meetingDetail: String {
-        guard let meeting = model.activeMeeting else { return "Saves what's said as a meeting" }
-        if model.isMeetingPaused { return "Paused" }
-        return "Recording since \(meeting.startedAt.formatted(date: .omitted, time: .shortened))"
-    }
-
-    // MARK: - Quick Catch-Up
-
-    private var catchUpSection: some View {
-        Section {
-            // Opens a sheet, so it is a plain button row: no chevron promising a push.
-            Button {
-                model.refreshCatchUp()
-                model.isShowingCatchUpSheet = true
-            } label: {
-                controlLabel("Quick Catch-Up", detail: catchUpDetail, systemImage: "sparkles")
+    /// The red dot, the meeting's clock, and its title. The title can be tapped to change it.
+    @ViewBuilder
+    private var meetingStatus: some View {
+        HStack(spacing: 8) {
+            Circle()
+                .fill(YapTheme.recording)
+                .frame(width: 9, height: 9)
+                .opacity(model.isMeetingPaused ? 0.35 : 1)
+                .accessibilityHidden(true)
+            TimelineView(.periodic(from: .now, by: 1)) { context in
+                Text(YapElapsedFormat.clock(model.meetingElapsed(at: context.date) ?? 0))
+                    .font(.title2.weight(.semibold))
+                    .monospacedDigit()
             }
-            .accessibilityIdentifier("ambient_open_catchup_button")
+            if model.isMeetingPaused {
+                Text("Paused")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(Color(uiColor: .tertiarySystemFill), in: Capsule())
+                    .transition(.opacity)
+            }
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(model.isMeetingPaused ? "Meeting paused" : "Recording meeting")
+
+        if let meeting = model.activeMeeting {
+            Button {
+                meetingTitleDraft = meeting.title
+                isRenamingMeeting = true
+            } label: {
+                HStack(spacing: 4) {
+                    Text(meeting.title)
+                        .lineLimit(1)
+                    Image(systemName: "pencil")
+                        .imageScale(.small)
+                        .accessibilityHidden(true)
+                }
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+            }
+            .buttonStyle(.plain)
+            .accessibilityHint("Renames the meeting")
+            .accessibilityIdentifier("meeting_title_button")
+        }
+    }
+
+    // MARK: Controls
+
+    /// Never more than three things to do, and the main one first.
+    @ViewBuilder
+    private var captureControls: some View {
+        VStack(spacing: 10) {
+            switch captureState {
+            case .idle:
+                Button {
+                    YapHaptics.light()
+                    model.toggleAmbientListening()
+                } label: {
+                    Label("Start Ambient Listening", systemImage: "waveform")
+                }
+                .buttonStyle(YapPrimaryButtonStyle())
+                .accessibilityIdentifier("ambient_toggle_button")
+
+                Button {
+                    YapHaptics.light()
+                    model.toggleMeetingRecording()
+                } label: {
+                    Label("Start Meeting", systemImage: "record.circle")
+                }
+                .buttonStyle(YapSecondaryButtonStyle())
+                .accessibilityIdentifier("meeting_toggle_button")
+
+            case .ambient:
+                // Ambient Listening has the microphone and carries on underneath, so the
+                // meeting starts without a gap in what is heard.
+                Button {
+                    YapHaptics.medium()
+                    model.startMeetingFromAmbient()
+                } label: {
+                    Label("Promote to Meeting", systemImage: "record.circle")
+                }
+                .buttonStyle(YapPrimaryButtonStyle())
+                .accessibilityIdentifier("meeting_toggle_button")
+
+                HStack(spacing: 10) {
+                    Button {
+                        model.markMoment()
+                    } label: {
+                        Label("Mark Moment", systemImage: "bookmark")
+                    }
+                    .buttonStyle(YapSecondaryButtonStyle())
+                    .accessibilityIdentifier("ambient_mark_moment_button")
+
+                    Button {
+                        YapHaptics.light()
+                        model.toggleAmbientListening()
+                    } label: {
+                        Label("Stop Ambient", systemImage: "stop.fill")
+                    }
+                    .buttonStyle(YapSecondaryButtonStyle())
+                    .accessibilityIdentifier("ambient_toggle_button")
+                }
+
+            case .meeting:
+                HStack(spacing: 10) {
+                    // The same Pause the meeting's Live Activity has.
+                    Button {
+                        YapHaptics.light()
+                        model.setMeetingPaused(!model.isMeetingPaused)
+                    } label: {
+                        Label(
+                            model.isMeetingPaused ? "Resume" : "Pause",
+                            systemImage: model.isMeetingPaused ? "play.fill" : "pause.fill"
+                        )
+                    }
+                    .buttonStyle(YapSecondaryButtonStyle())
+                    .accessibilityIdentifier("meeting_pause_button")
+
+                    Button {
+                        model.markMoment()
+                    } label: {
+                        Label("Mark Moment", systemImage: "bookmark")
+                    }
+                    .buttonStyle(YapSecondaryButtonStyle())
+                    .accessibilityIdentifier("ambient_mark_moment_button")
+                }
+
+                Button {
+                    YapHaptics.medium()
+                    model.toggleMeetingRecording()
+                } label: {
+                    Label {
+                        Text("End & Save Meeting")
+                    } icon: {
+                        // The red stop square iOS uses for a recording; the button stays neutral.
+                        Image(systemName: "stop.fill")
+                            .foregroundStyle(YapTheme.recording)
+                    }
+                }
+                .buttonStyle(YapSecondaryButtonStyle())
+                .accessibilityIdentifier("meeting_toggle_button")
+            }
+        }
+    }
+
+    // MARK: - Quick Catch-Up & Snap
+
+    private var quickToolsSection: some View {
+        Section {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 12) {
+                    YapRowLabel("Quick Catch-Up", systemImage: "sparkles")
+                    Spacer(minLength: 8)
+                    // Switching the window here redraws the line below in place: no sheet first.
+                    Picker("Window", selection: Binding(
+                        get: { model.selectedCatchUpWindow },
+                        set: { model.setCatchUpWindow($0) }
+                    )) {
+                        ForEach(YapCatchUpWindow.allCases) { window in
+                            Text(window.shortLabel).tag(window)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .controlSize(.small)
+                    .fixedSize()
+                    .accessibilityIdentifier("ambient_catchup_window")
+                }
+
+                // Opens a sheet, so it is a plain button: no chevron promising a push.
+                Button {
+                    model.refreshCatchUp()
+                    model.isShowingCatchUpSheet = true
+                } label: {
+                    Text(catchUpDetail)
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                        .multilineTextAlignment(.leading)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityHint("Opens the full summary")
+                .accessibilityIdentifier("ambient_open_catchup_button")
+            }
+            .padding(.vertical, 2)
+
+            Button {
+                visual.openCamera(from: .ambientTab)
+            } label: {
+                LabeledContent {
+                    Text("OCR + timeline")
+                } label: {
+                    YapRowLabel("Snap Whiteboard or Slide", systemImage: "camera.viewfinder")
+                        .foregroundStyle(YapTheme.textPrimary)
+                }
+            }
+            .accessibilityIdentifier("ambient_snap_button")
         }
     }
 
@@ -287,7 +567,7 @@ struct AmbientTabView: View {
                 }
             } header: {
                 HStack {
-                    Text("Recent")
+                    Text("Recent Moments")
                     Spacer()
                     Text("\(model.turns.count) turns")
                         .monospacedDigit()
@@ -306,10 +586,10 @@ struct AmbientTabView: View {
         } description: {
             Text(isCapturing
                 ? "Yap is listening. What's said shows up here."
-                : "Turn on Ambient Listening or record a meeting. What's said shows up here.")
+                : "Start Ambient Listening or a meeting. What's said shows up here.")
         } actions: {
             if !isCapturing {
-                Button("Turn On Ambient Listening") {
+                Button("Start Ambient Listening") {
                     YapHaptics.light()
                     model.toggleAmbientListening()
                 }
@@ -404,6 +684,77 @@ struct AmbientTabView: View {
         }
     }
 }
+
+// MARK: - Recent Meetings
+
+/// The last few meetings that were saved, with a way to all of them. Not shown until there
+/// is one. A view of its own, so it follows the Vibes model and nothing else redraws for it.
+private struct AmbientRecentMeetingsSection: View {
+    @ObservedObject var vibes: YapVibesModel
+    @Binding var path: NavigationPath
+
+    private static let limit = 3
+
+    /// Meetings only: an Ambient session is a moment, and is in Vibes with the others.
+    private var meetings: [YapVibesMeeting] {
+        vibes.snapshot.meetings.filter { !$0.isAmbient }
+    }
+
+    var body: some View {
+        let meetings = meetings
+        if !meetings.isEmpty {
+            Section {
+                ForEach(Array(meetings.prefix(Self.limit).enumerated()), id: \.element.id) { index, meeting in
+                    if meeting.isLocked {
+                        VibeMeetingRow(meeting: meeting)
+                            .listRowInsets(EdgeInsets())
+                            .accessibilityIdentifier("ambient_recent_meeting_locked")
+                    } else {
+                        Button {
+                            path.append(VibeRoute.meeting(meeting.id))
+                        } label: {
+                            VibeMeetingRow(meeting: meeting)
+                        }
+                        .buttonStyle(.plain)
+                        .listRowInsets(EdgeInsets())
+                        .accessibilityIdentifier("ambient_recent_meeting_\(index)")
+                    }
+                }
+            } header: {
+                HStack {
+                    Text("Recent Meetings")
+                    Spacer()
+                    if meetings.count > Self.limit {
+                        Button("See All") {
+                            path.append(VibeRoute.allMeetings)
+                        }
+                        .font(.footnote)
+                        .textCase(nil)
+                        .accessibilityIdentifier("ambient_recent_meetings_see_all")
+                    }
+                }
+            }
+        }
+    }
+}
+
+#if DEBUG
+extension YapRemoteMacSession {
+    /// A session to look at the card with. Debug builds only.
+    static var debugSample: YapRemoteMacSession {
+        YapRemoteMacSession(
+            macID: UUID(),
+            macName: "Mac Studio",
+            kind: .meeting,
+            startedAt: Date().addingTimeInterval(-862),
+            elapsed: 862,
+            asOf: Date(),
+            transport: .localNetwork,
+            latestLine: "Let's lock the scope for Friday and ship the keyboard first."
+        )
+    }
+}
+#endif
 
 // MARK: - Mood & Sound Pills
 

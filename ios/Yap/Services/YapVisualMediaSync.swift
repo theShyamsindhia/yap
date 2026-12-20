@@ -33,6 +33,9 @@ final class YapVisualMediaSync {
     /// Whether Privacy Lock is on. Until the app says otherwise it is, so nothing leaves
     /// this iPhone before the setting has been read.
     var isPrivacyLockEnabled: () -> Bool = { true }
+    /// "Sync Visual Captures to Paired Mac" in Settings. Off: photos stay on this iPhone,
+    /// pending, and go once it is switched back on and a sync has gone through.
+    var isMediaSyncEnabled: () -> Bool = { true }
     /// An extra host for reaching the Mac away from its Wi-Fi, usually its Tailscale name.
     var extraHost: () -> String = { "" }
     /// A photo was marked as sent, or the Mac said what it did with one.
@@ -69,6 +72,7 @@ final class YapVisualMediaSync {
             privacyLockEnabled: isPrivacyLockEnabled(),
             autoSyncEnabled: isAutoSyncEnabled()
         ) else { return }
+        guard isMediaSyncEnabled() else { return }
         guard store.loadSyncState().isPaired else { return }
         scheduled?.cancel()
         let task = Task { @MainActor [weak self] in
@@ -120,7 +124,7 @@ final class YapVisualMediaSync {
 
     /// Sends every pending photo that is due, oldest first, and marks the ones the Mac saved.
     private func uploadPending() async {
-        guard !isPrivacyLockEnabled() else { return }
+        guard !isPrivacyLockEnabled(), isMediaSyncEnabled() else { return }
         // The Primary Sync Mac, its own token and its addresses. Never the token an older
         // build kept under one name, unless that Mac is the one it was for.
         guard let mac = store.loadSyncState().primaryMacAccess(

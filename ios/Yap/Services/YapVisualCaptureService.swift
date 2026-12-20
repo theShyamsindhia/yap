@@ -1,5 +1,6 @@
 import Combine
 import Foundation
+import Photos
 import UIKit
 import YapCore
 import YapVision
@@ -71,6 +72,10 @@ final class YapVisualCaptureService: ObservableObject {
         // No photo leaves this iPhone while Privacy Lock is on.
         mediaSync.isPrivacyLockEnabled = { [weak app] in
             app?.settings.privacyLockEnabled ?? true
+        }
+        // Nor while "Sync Visual Captures to Paired Mac" is off.
+        mediaSync.isMediaSyncEnabled = { [weak app] in
+            app?.settings.syncVisualMediaToMac ?? false
         }
         app.$settings
             .map(\.privacyLockEnabled)
@@ -222,12 +227,41 @@ final class YapVisualCaptureService: ObservableObject {
             "ms": Int(Date().timeIntervalSince(startedAt) * 1000)
         ])
 
-        if kind.readsText {
+        // "Save Snaps to Photos": a copy in the Photos library as well. Never while Privacy
+        // Lock is on, when a photo taken in Yap stays in Yap.
+        if let settings = app?.settings, settings.saveSnapsToPhotos, !settings.privacyLockEnabled {
+            Self.saveToPhotos(jpegData: photo.jpegData, kind: kind)
+        }
+
+        // "Automatic Text Recognition" off: the photo is kept as it is, unread.
+        if kind.readsText, app?.settings.visualCaptureAutoOCR ?? true {
             readText(of: moment, jpegData: photo.jpegData)
         } else {
             mediaSync.uploadPendingSoon(reason: .afterCapture)
         }
         return moment
+    }
+
+    /// Adds the photo to the Photos library. iOS asks for permission to add, and only to
+    /// add, the first time; turned down, the photo is in Yap all the same.
+    private static func saveToPhotos(jpegData: Data, kind: YapVisualMomentKind) {
+        Task.detached(priority: .utility) {
+            let status = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
+            guard status == .authorized || status == .limited else {
+                yapLog(.app, "camera.photos_save", ["kind": kind.rawValue, "saved": false, "why": "permission"])
+                return
+            }
+            do {
+                try await PHPhotoLibrary.shared().performChanges {
+                    PHAssetCreationRequest.forAsset().addResource(with: .photo, data: jpegData, options: nil)
+                }
+                yapLog(.app, "camera.photos_save", ["kind": kind.rawValue, "saved": true])
+            } catch {
+                yapLog(.app, "camera.photos_save", [
+                    "kind": kind.rawValue, "saved": false, "why": YapDiagnosticLog.code(for: error)
+                ])
+            }
+        }
     }
 
     /// Reads the photo's text with Apple Vision, away from the main thread.

@@ -114,6 +114,7 @@ public final class YapSharedStore: @unchecked Sendable {
         case keyboardDeliveryAck = "yap.shared.keyboardDeliveryAck.v1"
         case dictationActivity = "yap.shared.dictationActivity.v1"
         case meetingActivity = "yap.shared.meetingActivity.v1"
+        case ambientActivity = "yap.shared.ambientActivity.v1"
         case computePreference = "yap.shared.computePreference.v1"
         case onboarding = "yap.shared.onboarding.v1"
         case visualMoments = "yap.shared.visualMoments.v1"
@@ -494,11 +495,31 @@ public final class YapSharedStore: @unchecked Sendable {
         return wasActive != isRecording
     }
 
+    // MARK: - Ambient Listening In Progress (Yap Ambient Control)
+
+    /// Whether Ambient Listening is on, as the Yap Ambient control shows it.
+    public func isAmbientActive(now: Date = Date()) -> Bool {
+        load(YapAmbientActivityState.self, for: .ambientActivity)?.isActive(now: now) ?? false
+    }
+
+    /// Returns whether the value changed, so the control is only redrawn when it has to be.
+    @discardableResult
+    public func setAmbientActive(_ isListening: Bool, now: Date = Date()) -> Bool {
+        let wasActive = isAmbientActive(now: now)
+        save(
+            YapAmbientActivityState(isListening: isListening, updatedAt: now),
+            for: .ambientActivity,
+            mirrorToDefaults: false
+        )
+        return wasActive != isListening
+    }
+
     /// Whether the control of `kind` shows as on. An unknown kind is off.
     public func isControlActive(_ kind: String, now: Date = Date()) -> Bool {
         switch kind {
         case YapControlKind.dictate: return isDictationActive(now: now)
         case YapControlKind.meeting: return isMeetingActive(now: now)
+        case YapControlKind.ambient: return isAmbientActive(now: now)
         default: return false
         }
     }
@@ -511,6 +532,7 @@ public final class YapSharedStore: @unchecked Sendable {
         switch kind {
         case YapControlKind.dictate: return setDictationActive(isActive, now: now)
         case YapControlKind.meeting: return setMeetingActive(isActive, now: now)
+        case YapControlKind.ambient: return setAmbientActive(isActive, now: now)
         default: return false
         }
     }

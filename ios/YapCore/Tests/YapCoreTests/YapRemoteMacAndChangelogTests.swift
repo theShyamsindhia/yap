@@ -2178,15 +2178,30 @@ final class YapRemoteMacAndChangelogTests: XCTestCase {
 
     func testBuild8NamesWhatItBrought() throws {
         let build8 = try XCTUnwrap(YapChangelog.entries.first)
+        // Everything the four Build 8 branches brought, once they were put together.
         XCTAssertEqual(build8.highlights.map(\.title), [
             "Native ABC Keyboard",
+            "Keyboard Settings",
+            "Ambient First",
+            "Seven Widgets",
             "Ambient and Meeting Shortcuts",
             "Your Mac\u{2019}s Sessions, Live",
+            "Catch-Up From Your Mac",
             "Streaming to Your Mac",
             "What\u{2019}s New"
         ])
-        XCTAssertEqual(build8.highlights.map(\.category), [.keyboard, .shortcuts, .liveActivity, .compute, .app])
-        XCTAssertTrue(build8.highlights[1].detail.contains("Lock Screen"))
+        XCTAssertEqual(
+            build8.highlights.map(\.category),
+            [.keyboard, .keyboard, .design, .app, .shortcuts, .liveActivity, .mac, .compute, .app]
+        )
+        let shortcuts = try XCTUnwrap(build8.highlights.first { $0.category == .shortcuts })
+        XCTAssertTrue(shortcuts.detail.contains("Lock Screen"))
+        XCTAssertTrue(shortcuts.detail.contains("Yap Ambient"))
+        // Every widget is named, by the name the gallery has for it.
+        let widgets = try XCTUnwrap(build8.highlights.first { $0.title == "Seven Widgets" })
+        for name in ["Launchpad", "Quick Catch-Up", "Recent Dictations", "Today\u{2019}s Vibe", "Voice Rhythm", "Visual Notes", "Compute & Sync"] {
+            XCTAssertTrue(widgets.detail.contains(name), name)
+        }
     }
 
     func testChangelogDaysAreRealDays() {

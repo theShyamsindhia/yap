@@ -81,7 +81,9 @@ struct MacSyncView: View {
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(remote.macName)
                                     .foregroundStyle(YapTheme.textPrimary)
-                                Text("\(remote.activityLabel) · \(remote.transport.label)")
+                                Text([remote.activityLabel, model.remoteMacTransport?.label]
+                                    .compactMap { $0 }
+                                    .joined(separator: " · "))
                                     .font(.footnote)
                                     .foregroundStyle(.secondary)
                             }

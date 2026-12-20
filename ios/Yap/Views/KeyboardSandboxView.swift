@@ -103,11 +103,16 @@ final class KeyboardSandboxModel: ObservableObject {
     private var undoStack: [(text: String, cursor: Int)] = []
     private var snapshotTakenThisTurn = false
     private var sessionChanges: AnyCancellable?
+    /// Settings → Keyboard as the session last took it.
+    private var appliedPreferences: YapKeyboardPreferences
 
-    init() {
+    /// - Parameter preferences: Settings → Keyboard as the shared store has it, the same
+    ///   place the keyboard extension reads it from.
+    init(preferences: YapKeyboardPreferences = YapSharedStore.shared.loadKeyboardPreferences()) {
+        appliedPreferences = preferences
         session = YapKeyboardTypingSession(
             bridge: document,
-            settings: YapKeyboardRuntimeSettings(),
+            settings: YapKeyboardRuntimeSettings(preferences: preferences),
             field: YapKeyboardFieldContext(showsGlobe: false, showsMic: true)
         )
         document.willChange = { [weak self] in self?.pushUndoSnapshot() }
@@ -121,6 +126,15 @@ final class KeyboardSandboxModel: ObservableObject {
             self?.objectWillChange.send()
         }
         isQwerty = session.isDeckActive
+    }
+
+    /// Takes Settings → Keyboard as it is now: every switch reaches the keys under the
+    /// user's fingers the moment it is flipped, as it does in the extension.
+    func apply(_ preferences: YapKeyboardPreferences) {
+        guard preferences != appliedPreferences else { return }
+        let previous = appliedPreferences
+        appliedPreferences = preferences
+        session.apply(preferences, replacing: previous)
     }
 
     var text: String { textBefore + textAfter }
@@ -273,6 +287,11 @@ struct KeyboardSandboxView: View {
         .onAppear {
             // The Mic key on the letter deck: back to voice, and listen.
             sandbox.session.onMicTap = { startSandboxDictation(.tap) }
+            // Whatever was changed in Settings → Keyboard on the way here.
+            sandbox.apply(model.keyboardPreferences)
+        }
+        .onChange(of: model.keyboardPreferences) { _, preferences in
+            sandbox.apply(preferences)
         }
         .onDisappear {
             // Leaving with the microphone open would leave a dictation with nowhere to go.

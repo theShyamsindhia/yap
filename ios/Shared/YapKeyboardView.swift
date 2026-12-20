@@ -483,6 +483,12 @@ public struct YapKeyboardView: View {
         .onChange(of: drawer) { _, _ in
             actions.onLayoutChange?(isQwerty, drawer != nil && !isQwerty)
         }
+        .onChange(of: typing.settings.showToolbarExtras) { _, shows in
+            // Switched off in Yap with a drawer open: it has no button left to close it.
+            if !shows, drawer != nil {
+                drawer = nil
+            }
+        }
         .onChange(of: phase) { _, newPhase in
             guard newPhase.isListening else { return }
             // The bar shows live words while listening, so a drawer would only get in the way.
@@ -757,26 +763,30 @@ public struct YapKeyboardView: View {
 
     private func barActionRow(compact: Bool) -> some View {
         HStack(spacing: 0) {
-            barButton(
-                "Catch-Up",
-                systemImage: "sparkles",
-                compact: compact,
-                isOn: drawer == .catchUp && !isQwerty,
-                identifier: "yap_keyboard_catchup"
-            ) {
-                toggleDrawer(.catchUp)
+            // "Show Catch-Up & Snippets Bar" in Settings → Keyboard. Off leaves the bar
+            // with the one button that switches between voice and the letters.
+            if typing.settings.showToolbarExtras {
+                barButton(
+                    "Catch-Up",
+                    systemImage: "sparkles",
+                    compact: compact,
+                    isOn: drawer == .catchUp && !isQwerty,
+                    identifier: "yap_keyboard_catchup"
+                ) {
+                    toggleDrawer(.catchUp)
+                }
+                barDivider
+                barButton(
+                    "Snippets",
+                    systemImage: "text.badge.plus",
+                    compact: compact,
+                    isOn: drawer == .snippets && !isQwerty,
+                    identifier: "yap_keyboard_snippets"
+                ) {
+                    toggleDrawer(.snippets)
+                }
+                barDivider
             }
-            barDivider
-            barButton(
-                "Snippets",
-                systemImage: "text.badge.plus",
-                compact: compact,
-                isOn: drawer == .snippets && !isQwerty,
-                identifier: "yap_keyboard_snippets"
-            ) {
-                toggleDrawer(.snippets)
-            }
-            barDivider
             barButton(
                 isQwerty ? "Voice" : "ABC",
                 systemImage: nil,

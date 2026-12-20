@@ -9,6 +9,11 @@ import YapCore
 
 /// The Live Activity shown while Ambient Listening, a meeting recording or the keyboard
 /// voice bridge is running, and for an Action Button dictation from start to result.
+///
+/// From Build 8 there can be a second one beside it: the session a paired computer is
+/// running (`isRemoteMac`), with that computer's name on it and buttons that go to that
+/// computer. The two are started and ended separately (`YapLiveActivityManager`,
+/// `YapRemoteMacLiveActivityManager`), each only ever touching its own.
 struct YapLiveActivityAttributes: ActivityAttributes {
     typealias Mode = YapLiveSessionMode
 
@@ -17,6 +22,48 @@ struct YapLiveActivityAttributes: ActivityAttributes {
 
     /// Identifies the app launch that started the activity.
     var launchId: String
+    /// The session is a paired computer's, not this iPhone's.
+    var isRemoteMac: Bool = false
+    /// `YapPairedMac.id.uuidString`: which paired computer.
+    var remoteMacId: String? = nil
+    /// The computer's name, as the user knows it. Shown on the activity.
+    var remoteMacName: String? = nil
+    /// One id for one session on one computer (`YapRemoteMacSession.id`).
+    var remoteSessionId: String? = nil
+
+    /// This iPhone's own session.
+    init(launchId: String) {
+        self.launchId = launchId
+    }
+
+    /// What is written and read is `YapLiveActivityIdentity`, in YapCore, where it is unit
+    /// tested: an activity started by a build from before the `remote…` fields has none of
+    /// them and reads as this iPhone's own.
+    init(_ identity: YapLiveActivityIdentity) {
+        launchId = identity.launchId
+        isRemoteMac = identity.isRemoteMac
+        remoteMacId = identity.remoteMacId
+        remoteMacName = identity.remoteMacName
+        remoteSessionId = identity.remoteSessionId
+    }
+
+    var identity: YapLiveActivityIdentity {
+        YapLiveActivityIdentity(
+            launchId: launchId,
+            isRemoteMac: isRemoteMac,
+            remoteMacId: remoteMacId,
+            remoteMacName: remoteMacName,
+            remoteSessionId: remoteSessionId
+        )
+    }
+
+    init(from decoder: Decoder) throws {
+        self.init(try YapLiveActivityIdentity(from: decoder))
+    }
+
+    func encode(to encoder: Encoder) throws {
+        try identity.encode(to: encoder)
+    }
 }
 
 // MARK: - Buttons
@@ -57,6 +104,10 @@ final class YapLiveActivityActionCenter {
     var ambientRunner: ((YapSessionToggleAction) async -> YapDictationIntentOutcome)?
     /// Turns Ambient Listening on from the Ambient tab, once Yap has come forward.
     var foregroundAmbient: (() -> Void)?
+    /// Runs a button of a paired computer's Live Activity: sends it to that computer, or,
+    /// for Live and Dismiss, changes what this iPhone shows. Returns once the activity
+    /// shows the result. Handed the button, the paired computer's id and the session's.
+    var remoteHandler: ((YapRemoteMacActivityButton, _ computerID: String, _ sessionID: String) async -> Void)?
 
     private init() {}
 
@@ -176,6 +227,46 @@ final class YapLiveActivityActionCenter {
         }
     }
 
+    /// A button on a paired computer's Live Activity.
+    ///
+    /// iOS can run this in a process it has only just launched. The app's model is made as
+    /// the process starts, so a moment's wait finds the handler. Without one there is
+    /// nobody to carry a control to the computer: Dismiss still does what it says, since
+    /// that is this iPhone's own business, and the rest change nothing.
+    func performRemote(_ button: YapRemoteMacActivityButton, computerID: String, sessionID: String) async {
+        if remoteHandler == nil {
+            let deadline = Date().addingTimeInterval(YapIslandDictationTiming.launchWait)
+            while remoteHandler == nil, Date() < deadline {
+                try? await Task.sleep(for: .milliseconds(25))
+            }
+        }
+        yapLog(.island, "intent.remote_action", ["name": button.rawValue, "has_app": remoteHandler != nil])
+        if let remoteHandler {
+            await remoteHandler(button, computerID, sessionID)
+            return
+        }
+        guard button == .dismiss else { return }
+        for activity in Activity<YapLiveActivityAttributes>.activities
+        where activity.attributes.isRemoteMac && activity.attributes.remoteSessionId == sessionID {
+            // Remembered, so the next look at that computer does not bring it back.
+            if let computer = UUID(uuidString: computerID) {
+                YapSharedStore.shared.dismissRemoteMacLiveActivity(
+                    macID: computer,
+                    sessionStartedAt: Self.sessionStart(in: sessionID)
+                )
+            }
+            await activity.end(nil, dismissalPolicy: .immediate)
+        }
+    }
+
+    /// When the session began, as its id says (`YapRemoteMacSession.id` ends in it).
+    static func sessionStart(in sessionID: String) -> Double? {
+        guard let stamp = sessionID.split(separator: "#").last, let seconds = Double(stamp), seconds > 0 else {
+            return nil
+        }
+        return seconds
+    }
+
     func perform(_ action: YapLiveActivityAction) async {
         yapLog(.island, "intent.action", ["name": action.rawValue, "has_app": handler != nil])
         if let handler {
@@ -188,7 +279,9 @@ final class YapLiveActivityActionCenter {
         case .markMoment:
             YapSharedStore.shared.appendBookmark(YapMomentBookmark())
         case .stopSession, .finishDictation, .cancelDictation:
-            for activity in Activity<YapLiveActivityAttributes>.activities {
+            // This iPhone's own activity only. A paired computer's session is still
+            // running there, and its activity is not this button's to end.
+            for activity in Activity<YapLiveActivityAttributes>.activities where !activity.attributes.isRemoteMac {
                 await activity.end(nil, dismissalPolicy: .immediate)
             }
         case .catchUp, .liveLine, .startMeeting,
@@ -268,6 +361,54 @@ struct YapStopSessionIntent: LiveActivityIntent {
     @MainActor
     func perform() async throws -> some IntentResult {
         await YapLiveActivityActionCenter.shared.perform(.stopSession)
+        return .result()
+    }
+}
+
+// MARK: - A Paired Computer's Session
+
+/// Every button on the Live Activity of a session a paired computer is running: Meeting,
+/// Mark, Catch-Up and Live, Pause and Resume, Stop, and the cross that sends the activity
+/// away. One intent, told which button it was and for which computer and session, so a
+/// button pressed on an activity that has since changed cannot act on another session.
+///
+/// It runs in the Yap app process and Yap stays closed: the control is carried to the
+/// computer, the answer comes back, and the activity is redrawn where it was pressed.
+///
+/// App Store Connect rejects a build (ITMS-90626) when an App Intent's title, description
+/// or parameters name a product or feature of the platform's maker, so these say "paired
+/// computer". The computer's own name is only ever shown in the activity itself.
+struct YapRemoteSessionControlIntent: LiveActivityIntent {
+    static let title: LocalizedStringResource = "Control Paired Computer Session"
+    static let description = IntentDescription("Sends a control to the session Yap is running on your paired computer, or hides its Live Activity.")
+    static let isDiscoverable: Bool = false
+    /// Never brings Yap forward: the result appears where the button was pressed.
+    static let openAppWhenRun: Bool = false
+
+    /// `YapRemoteMacActivityButton.rawValue`.
+    @Parameter(title: "Control")
+    var control: String
+
+    /// The paired computer, by the id this device keeps for the pairing.
+    @Parameter(title: "Computer")
+    var computer: String
+
+    /// The session the button was drawn for.
+    @Parameter(title: "Session")
+    var session: String
+
+    init() {}
+
+    init(_ button: YapRemoteMacActivityButton, computer: String, session: String) {
+        self.control = button.rawValue
+        self.computer = computer
+        self.session = session
+    }
+
+    @MainActor
+    func perform() async throws -> some IntentResult {
+        guard let button = YapRemoteMacActivityButton(rawValue: control) else { return .result() }
+        await YapLiveActivityActionCenter.shared.performRemote(button, computerID: computer, sessionID: session)
         return .result()
     }
 }

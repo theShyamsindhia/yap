@@ -510,8 +510,11 @@ final class YapWidgetsIntegrationTests: XCTestCase {
 
         // The setting is in the shared container by then, wherever it was switched: a
         // widget drawn again reads it there.
+        // Since the Settings pages were merged in, it is saved inside the gate the copies
+        // to Photos go through (`setPrivacyLock`), still before anything is redrawn.
         let toggle = block(in: model, from: "func setPrivacyLockEnabled(_ enabled: Bool) {")
-        assertOrder("store.saveSettings(settings)", "applyPrivacyLockEffects(effects)", in: toggle)
+        assertOrder("YapVisualCaptureService.shared.setPrivacyLock(enabled) {", "store.saveSettings(next)", in: toggle)
+        assertOrder("store.saveSettings(next)", "applyPrivacyLockEffects(effects)", in: toggle)
         let adopt = block(in: model, from: "private func adoptStoredSettings() {")
         assertOrder("let loaded = store.loadSettings()", "applyPrivacyLockEffects(", in: adopt)
 

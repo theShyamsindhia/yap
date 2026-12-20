@@ -240,7 +240,7 @@ public struct YapMacComputeAPI: Sendable {
     }
 
     /// `.timeout` only when the request reached the Mac and went unanswered.
-    static func failure(for error: Error) -> YapComputeFailure {
+    public static func failure(for error: Error) -> YapComputeFailure {
         if let failure = error as? YapComputeFailure { return failure }
         guard let error = error as? YapPeerSyncError else { return .unreachable }
         switch error {

@@ -38,6 +38,12 @@ public struct YapMacComputeCapabilities: Codable, Equatable, Sendable {
     /// The Mac is dictating, or already working for an iPhone: a request sent now would be
     /// answered `503 busy`. `nil` from a Mac that does not say.
     public var busy: Bool?
+    /// The Mac takes audio in pieces while the user talks (`/v1/compute/stream/…`). `nil`
+    /// from a Mac from before streaming, which is taken not to.
+    public var supportsStreaming: Bool?
+    /// The Mac says what session it is running and takes its controls (`/v1/remote/…`).
+    /// `nil` from a Mac that does not say.
+    public var supportsRemoteSession: Bool?
 
     /// What stands in for the polish model when the Mac's polish is switched off.
     public static let polishOffLabel = "Mac AI Polish off"
@@ -55,7 +61,9 @@ public struct YapMacComputeCapabilities: Codable, Equatable, Sendable {
         llmInstalled: Bool = false,
         llmEnabled: Bool? = nil,
         supportsAudioFormats: [String] = [],
-        busy: Bool? = nil
+        busy: Bool? = nil,
+        supportsStreaming: Bool? = nil,
+        supportsRemoteSession: Bool? = nil
     ) {
         self.enabled = enabled
         self.macName = macName
@@ -70,6 +78,8 @@ public struct YapMacComputeCapabilities: Codable, Equatable, Sendable {
         self.llmEnabled = llmEnabled
         self.supportsAudioFormats = supportsAudioFormats
         self.busy = busy
+        self.supportsStreaming = supportsStreaming
+        self.supportsRemoteSession = supportsRemoteSession
     }
 
     /// One missing or malformed field costs that field, never the answer.
@@ -90,11 +100,18 @@ public struct YapMacComputeCapabilities: Codable, Equatable, Sendable {
         llmEnabled = try? c.decodeIfPresent(Bool.self, forKey: .llmEnabled)
         supportsAudioFormats = (try? c.decodeIfPresent([String].self, forKey: .supportsAudioFormats)) ?? []
         busy = try? c.decodeIfPresent(Bool.self, forKey: .busy)
+        supportsStreaming = try? c.decodeIfPresent(Bool.self, forKey: .supportsStreaming)
+        supportsRemoteSession = try? c.decodeIfPresent(Bool.self, forKey: .supportsRemoteSession)
     }
 
     /// Switched on, and its speech model is loaded.
     public var isUsable: Bool {
         enabled && asrReady
+    }
+
+    /// Ready for a live stream: usable, and it said it takes one.
+    public var canStream: Bool {
+        isUsable && supportsStreaming == true
     }
 
     /// The model this Mac polishes with. `nil` when it has none, and when its polish is
@@ -161,6 +178,10 @@ public struct YapPairedMac: Codable, Equatable, Identifiable, Sendable {
     public var lastServerTime: Double
     /// Local clock when the last payload for this Mac was built.
     public var lastPushedAt: Double?
+    /// The Mac's own id for itself: `macId` in `/v1/pair`, `/v1/sync` and
+    /// `/v1/remote/status`. `nil` for a Mac that has not said. `id` above is this iPhone's
+    /// id for the pairing and never leaves it.
+    public var remoteMacId: String?
 
     public init(
         id: UUID = UUID(),
@@ -180,7 +201,8 @@ public struct YapPairedMac: Codable, Equatable, Identifiable, Sendable {
         computeEnabled: Bool = true,
         lastWorkingEndpoint: YapSyncEndpoint? = nil,
         lastServerTime: Double = 0,
-        lastPushedAt: Double? = nil
+        lastPushedAt: Double? = nil,
+        remoteMacId: String? = nil
     ) {
         self.id = id
         self.macName = macName
@@ -200,13 +222,14 @@ public struct YapPairedMac: Codable, Equatable, Identifiable, Sendable {
         self.lastWorkingEndpoint = lastWorkingEndpoint
         self.lastServerTime = lastServerTime
         self.lastPushedAt = lastPushedAt
+        self.remoteMacId = remoteMacId
     }
 
     // `token` is left out on purpose: see the property.
     private enum CodingKeys: String, CodingKey {
         case id, macName, bonjourServiceName, bonjourDomain, lastHost, port, manualHost, manualPort
         case autoFilledTailscaleHost, pairedAt, lastSyncedAt, capabilities, isPrimarySync, computeEnabled
-        case lastWorkingEndpoint, lastServerTime, lastPushedAt
+        case lastWorkingEndpoint, lastServerTime, lastPushedAt, remoteMacId
     }
 
     public init(from decoder: Decoder) throws {
@@ -231,6 +254,7 @@ public struct YapPairedMac: Codable, Equatable, Identifiable, Sendable {
         lastWorkingEndpoint = try? c.decodeIfPresent(YapSyncEndpoint.self, forKey: .lastWorkingEndpoint)
         lastServerTime = (try? c.decodeIfPresent(Double.self, forKey: .lastServerTime)) ?? 0
         lastPushedAt = try? c.decodeIfPresent(Double.self, forKey: .lastPushedAt)
+        remoteMacId = try? c.decodeIfPresent(String.self, forKey: .remoteMacId)
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -252,6 +276,16 @@ public struct YapPairedMac: Codable, Equatable, Identifiable, Sendable {
         try c.encodeIfPresent(lastWorkingEndpoint, forKey: .lastWorkingEndpoint)
         try c.encode(lastServerTime, forKey: .lastServerTime)
         try c.encodeIfPresent(lastPushedAt, forKey: .lastPushedAt)
+        try c.encodeIfPresent(remoteMacId, forKey: .remoteMacId)
+    }
+
+    /// Takes the id a Mac gave for itself. Blank is no id; returns whether it changed.
+    @discardableResult
+    public mutating func noteRemoteMacId(_ reported: String?) -> Bool {
+        guard let cleaned = reported?.trimmingCharacters(in: .whitespacesAndNewlines), !cleaned.isEmpty,
+              cleaned != remoteMacId else { return false }
+        remoteMacId = cleaned
+        return true
     }
 
     // MARK: Addresses

@@ -776,18 +776,35 @@ final class KeyboardViewController: UIInputViewController {
     /// answer that arrives after a newer request is dropped.
     private var lexiconRequest = 0
 
+    /// The keyboard's one root: both `view` and `inputView`, set in `loadView()`. The
+    /// system shows `inputView`, so the surface, its edges and the height constraint all
+    /// go on this view and nothing in this file reaches for `view` instead.
+    ///
+    /// It conforms to `UIInputViewAudioFeedback`: only then does `playInputClick()` sound,
+    /// and only if the user has Keyboard Clicks on.
+    private let rootInputView: YapAudibleInputView = {
+        let root = YapAudibleInputView(frame: .zero, inputViewStyle: .keyboard)
+        // Let the height constraint size the keyboard instead of the system default, which
+        // is what clipped the top and bottom rows before.
+        root.allowsSelfSizing = true
+        root.backgroundColor = .clear
+        // A callout over the top row of keys reaches above the keyboard's own bounds.
+        root.clipsToBounds = false
+        return root
+    }()
+
+    override func loadView() {
+        // Both, and the same view: what is laid out is then what the system shows.
+        view = rootInputView
+        inputView = rootInputView
+    }
+
     override func viewDidLoad() {
         super.viewDidLoad()
-
-        // The root is an input view that conforms to `UIInputViewAudioFeedback`: only then
-        // does `playInputClick()` sound, and only if the user has Keyboard Clicks on.
-        // Installed before anything is added to it.
-        let root = YapAudibleInputView(frame: view.bounds, inputViewStyle: .keyboard)
-        // Let the height constraint below size the keyboard instead of the system default,
-        // which is what clipped the top and bottom rows before.
-        root.allowsSelfSizing = true
-        inputView = root
-        view.backgroundColor = .clear
+        assert(
+            view === rootInputView && inputView === rootInputView,
+            "The keyboard's view and inputView must be the one root input view"
+        )
 
         viewModel.hasFullAccess = hasFullAccess
         viewModel.needsInputModeSwitchKey = needsInputModeSwitchKey
@@ -880,12 +897,12 @@ final class KeyboardViewController: UIInputViewController {
         )
         addChild(surface)
         surface.view.translatesAutoresizingMaskIntoConstraints = false
-        view.addSubview(surface.view)
+        rootInputView.addSubview(surface.view)
         NSLayoutConstraint.activate([
-            surface.view.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-            surface.view.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            surface.view.topAnchor.constraint(equalTo: view.topAnchor),
-            surface.view.bottomAnchor.constraint(equalTo: view.bottomAnchor)
+            surface.view.leadingAnchor.constraint(equalTo: rootInputView.leadingAnchor),
+            surface.view.trailingAnchor.constraint(equalTo: rootInputView.trailingAnchor),
+            surface.view.topAnchor.constraint(equalTo: rootInputView.topAnchor),
+            surface.view.bottomAnchor.constraint(equalTo: rootInputView.bottomAnchor)
         ])
         surface.didMove(toParent: self)
         self.surface = surface
@@ -897,9 +914,10 @@ final class KeyboardViewController: UIInputViewController {
         )
         surface.deck.onGlobeTap = { [weak self] in self?.advanceToNextInputMode() }
 
-        // Explicit height for the whole input view. Priority 999 so it never fights the
-        // temporary constraints iOS installs while the keyboard animates in.
-        let height = view.heightAnchor.constraint(equalToConstant: currentHeight)
+        // Explicit height for the whole input view, on the root the system shows. Priority
+        // 999 so it never fights the temporary constraints iOS installs while the keyboard
+        // animates in.
+        let height = rootInputView.heightAnchor.constraint(equalToConstant: currentHeight)
         height.priority = UILayoutPriority(999)
         height.isActive = true
         heightConstraint = height
@@ -1006,14 +1024,14 @@ final class KeyboardViewController: UIInputViewController {
         traitCollection.verticalSizeClass == .compact
     }
 
-    /// From the view's own width, never the screen's: in a split or a floating keyboard
-    /// they differ.
+    /// From the input view's own width, never the screen's: in a split or a floating
+    /// keyboard they differ.
     private var currentHeight: CGFloat {
         YapKeyboardMetrics.height(
             isQwerty: isQwerty,
             drawerOpen: drawerOpen,
             compact: isCompactHeight,
-            width: view.bounds.width
+            width: rootInputView.bounds.width
         )
     }
 
@@ -1027,9 +1045,9 @@ final class KeyboardViewController: UIInputViewController {
         // A host that gives less than this gets the bar alone: the deck collapses itself
         // below 100 pt, and the constraint yields rather than fight the host's own.
         heightConstraint.constant = target
-        guard animated, view.window != nil else { return }
+        guard animated, rootInputView.window != nil else { return }
         UIView.animate(withDuration: 0.2) {
-            self.view.superview?.layoutIfNeeded()
+            self.rootInputView.superview?.layoutIfNeeded()
         }
     }
 

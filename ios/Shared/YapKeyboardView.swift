@@ -83,6 +83,10 @@ public struct YapKeyboardPalette {
     public var label: Color
     public var secondaryLabel: Color
     public var divider: Color
+    /// The QuickType candidate that Space or punctuation will put in: the same system blue
+    /// as the Return key when it is Go or Send, and as the chosen cell of an alternate row.
+    public var selection: Color
+    public var selectionLabel: Color
     public var cornerRadius: CGFloat
     public var showsBarHairline: Bool
 
@@ -96,6 +100,13 @@ public struct YapKeyboardPalette {
 
     public static func resolve(_ scheme: ColorScheme) -> YapKeyboardPalette {
         let dark = scheme == .dark
+        // Resolved for the scheme asked for, not the one the device happens to be in: a
+        // field that asks for a dark keyboard in a light app still gets the dark blue.
+        let systemBlue = Color(
+            uiColor: UIColor.systemBlue.resolvedColor(
+                with: UITraitCollection(userInterfaceStyle: dark ? .dark : .light)
+            )
+        )
         if #available(iOS 26.0, *) {
             return YapKeyboardPalette(
                 key: dark ? gray(0x44) : .white,
@@ -107,6 +118,8 @@ public struct YapKeyboardPalette {
                 label: dark ? .white : .black,
                 secondaryLabel: dark ? Color.white.opacity(0.6) : Color.black.opacity(0.62),
                 divider: dark ? Color.white.opacity(0.14) : Color.black.opacity(0.14),
+                selection: systemBlue,
+                selectionLabel: .white,
                 cornerRadius: 8.5,
                 showsBarHairline: false
             )
@@ -121,6 +134,8 @@ public struct YapKeyboardPalette {
             label: dark ? .white : .black,
             secondaryLabel: dark ? Color.white.opacity(0.6) : Color.black.opacity(0.6),
             divider: dark ? Color.white.opacity(0.16) : Color.black.opacity(0.16),
+            selection: systemBlue,
+            selectionLabel: .white,
             cornerRadius: 5,
             showsBarHairline: true
         )
@@ -582,17 +597,18 @@ public struct YapKeyboardView: View {
             } label: {
                 Text(candidate.displayText)
                     .font(.system(size: 16))
-                    .foregroundStyle(palette.label)
+                    .foregroundStyle(candidate.willAutoApply ? palette.selectionLabel : palette.label)
                     .lineLimit(1)
                     .minimumScaleFactor(0.7)
                     .padding(.horizontal, 8)
                     .frame(maxWidth: .infinity)
                     .frame(height: max(barHeight - 10, 22))
                     .background {
-                        // Space or punctuation will put this one in.
+                        // Space or punctuation will put this one in: a system blue pill,
+                        // the same blue as the Return key and a chosen alternate.
                         if candidate.willAutoApply {
                             RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                .fill(palette.key.opacity(resolvedScheme == .dark ? 0.9 : 0.8))
+                                .fill(palette.selection)
                         }
                     }
                     .padding(.horizontal, 3)

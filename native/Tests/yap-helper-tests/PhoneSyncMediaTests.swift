@@ -809,13 +809,16 @@ final class PhoneSyncMediaTests: XCTestCase {
         XCTAssertGreaterThan(payload.count, PhoneSyncProtocol.maxBodyBytes)
 
         // Nobody unpaired is read from once refused: it is answered from its headers and hung up
-        // on with its 4 MB still on the way. It reads the 401 or finds the connection gone.
-        do {
-            let (unauthorized, _) = try await send("POST", "/v1/media", token: nil, body: payload)
-            XCTAssertEqual(unauthorized.statusCode, 401)
-        } catch let error as URLError {
-            XCTAssertEqual(error.code, .networkConnectionLost, "hung up on, not left waiting: \(error)")
-        }
+        // on with its 4 MB still on the way. Use a raw socket blast here because macOS 27's
+        // URLSession can stall until timeoutInterval on a loopback TCP RST mid-upload.
+        let refused = rawBlast(
+            port: port,
+            head: "POST /v1/media HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: \(payload.count)\r\n\r\n",
+            body: payload)
+        XCTAssertTrue(
+            refused.reply.hasPrefix("HTTP/1.1 401 ") || refused.writeError == EPIPE || refused.writeError == ECONNRESET,
+            "hung up on or 401, not left waiting: reply=\(refused.reply) errno=\(refused.writeError)")
+        XCTAssertLessThan(refused.seconds, 5)
         XCTAssertFalse(FileManager.default.fileExists(atPath: rig.root.path), "and nothing of it was kept")
         let (response, data) = try await send("POST", "/v1/media", token: token, body: payload)
         XCTAssertEqual(response.statusCode, 200, String(decoding: data, as: UTF8.self))
@@ -1292,6 +1295,46 @@ final class PhoneSyncMediaTests: XCTestCase {
         return exchange(on: descriptor, body: body, started: started)
     }
 
+    /// Sends `head` and immediately blasts `body` without pausing to read, like an HTTP client
+    /// uploading a large payload without `Expect: 100-continue`. Returns any reply read, how many
+    /// body bytes were accepted by the kernel, any write errno (`EPIPE`/`ECONNRESET`), and elapsed time.
+    private func rawBlast(
+        port: UInt16, head: String, body: Data
+    ) -> (reply: String, sent: Int, writeError: Int32, seconds: Double) {
+        let descriptor = connectedSocket(port: port)
+        defer { close(descriptor) }
+        var tv = timeval(tv_sec: 5, tv_usec: 0)
+        setsockopt(descriptor, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+        let started = Date()
+        let headBytes = Array(head.utf8)
+        XCTAssertEqual(write(descriptor, headBytes, headBytes.count), headBytes.count)
+        var sent = 0
+        var writeError: Int32 = 0
+        body.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            while sent < body.count {
+                let n = write(descriptor, base.advanced(by: sent), min(64 * 1024, body.count - sent))
+                if n <= 0 {
+                    writeError = errno
+                    break
+                }
+                sent += n
+            }
+        }
+        var reply = Data()
+        var buffer = [UInt8](repeating: 0, count: 4096)
+        var wait: Int32 = 500
+        while true {
+            var poller = pollfd(fd: descriptor, events: Int16(POLLIN), revents: 0)
+            guard poll(&poller, 1, wait) > 0 else { break }
+            let count = read(descriptor, &buffer, buffer.count)
+            guard count > 0 else { break }
+            reply.append(contentsOf: buffer[0..<count])
+            wait = 100
+        }
+        return (String(decoding: reply, as: UTF8.self), sent, writeError, Date().timeIntervalSince(started))
+    }
+
     /// A socket connected to this Mac's own server. The caller closes it.
     private func connectedSocket(port: UInt16) -> Int32 {
         let descriptor = socket(AF_INET, SOCK_STREAM, 0)
@@ -1377,30 +1420,35 @@ final class PhoneSyncMediaTests: XCTestCase {
         XCTAssertTrue(browser.reply.hasPrefix("HTTP/1.1 403 Forbidden\r\n"), browser.reply)
         XCTAssertEqual(browser.sent, 0)
 
-        // A caller that sends its 4 MB anyway, as URLSession does, is answered and hung up on:
-        // nobody unpaired is read from a moment longer, since each one that was would hold one
-        // of the server's eight places. It reads the 401, or finds the connection gone under
+        // A caller that sends its 4 MB anyway, without pausing for a reply, is answered and hung
+        // up on: nobody unpaired is read from a moment longer, since each one that was would hold
+        // one of the server's eight places. It reads the 401, or finds the connection gone under
         // what it was still sending. It is never waited for, and never has a place afterwards.
-        var request = URLRequest(url: URL(string: "http://127.0.0.1:\(port)/v1/media")!)
-        request.httpMethod = "POST"
-        request.timeoutInterval = 20
-        request.httpBody = Data(repeating: 0x41, count: fourMegabytes)
-        let session = URLSession(configuration: .ephemeral)
-        defer { session.finishTasksAndInvalidate() }
-        let asked = Date()
-        do {
-            let (data, response) = try await session.data(for: request)
-            XCTAssertEqual((response as? HTTPURLResponse)?.statusCode, 401)
-            XCTAssertEqual(String(decoding: data, as: UTF8.self), #"{"error":"Unauthorized"}"#)
-        } catch let error as URLError {
-            XCTAssertEqual(error.code, .networkConnectionLost, "hung up on, not left waiting: \(error)")
+        // (Use rawBlast rather than URLSession because macOS 27's CFNetwork can stall until
+        // timeoutInterval when a loopback server resets mid-upload of a 4 MB body.)
+        let blasted = rawBlast(
+            port: port,
+            head: "POST /v1/media HTTP/1.1\r\nHost: x\r\nContent-Length: \(fourMegabytes)\r\n\r\n",
+            body: Data(repeating: 0x41, count: fourMegabytes))
+        XCTAssertTrue(
+            blasted.reply.hasPrefix("HTTP/1.1 401 ") || blasted.writeError == EPIPE || blasted.writeError == ECONNRESET,
+            "hung up on, not left waiting: reply=\(blasted.reply) errno=\(blasted.writeError)")
+        if !blasted.reply.isEmpty {
+            XCTAssertTrue(blasted.reply.hasPrefix("HTTP/1.1 401 Unauthorized\r\n"), blasted.reply)
+            XCTAssertTrue(blasted.reply.hasSuffix(#"{"error":"Unauthorized"}"#), blasted.reply)
         }
-        XCTAssertLessThan(Date().timeIntervalSince(asked), 10)
+        XCTAssertLessThan(blasted.sent, fourMegabytes, "server hung up before reading the 4 MB body")
+        XCTAssertLessThan(blasted.seconds, 5)
         for _ in 0..<600 where server.openConnections != 0 { try await Task.sleep(nanoseconds: 5_000_000) }
         XCTAssertEqual(server.openConnections, 0, "and it holds no place")
 
         // A paired iPhone that sends more than a photo may be, and sends it anyway, is the one
         // caller still read from for a moment: its 413 reaches it.
+        var request = URLRequest(url: URL(string: "http://127.0.0.1:\(port)/v1/media")!)
+        request.httpMethod = "POST"
+        request.timeoutInterval = 20
+        let session = URLSession(configuration: .ephemeral)
+        defer { session.finishTasksAndInvalidate() }
         var tooLarge = request
         tooLarge.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         tooLarge.httpBody = Data(repeating: 0x41, count: PhoneSyncMedia.maxBodyBytes + 64 * 1024)

@@ -21,6 +21,19 @@ enum PhoneSyncNetwork {
         return host.hasSuffix(".local") ? String(host.dropLast(6)) : host
     }
 
+    /// What tells this Mac from another with the same name: the same every time Yap runs here,
+    /// and not the hardware's own identifier, which is only what it is worked out from.
+    static let macID: String = {
+        var raw: uuid_t = (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+        var wait = timespec(tv_sec: 2, tv_nsec: 0)
+        guard gethostuuid(&raw, &wait) == 0 else {
+            // Never seen in practice. A Mac that cannot say which one it is has a name for
+            // as long as Yap runs.
+            return UUID().uuidString
+        }
+        return PhoneSyncText.stableID("yap.mac.v1", UUID(uuid: raw).uuidString)
+    }()
+
     /// One IPv4 address on one network interface, as `getifaddrs()` lists it.
     struct Interface: Equatable, Sendable {
         var name: String
@@ -188,7 +201,8 @@ final class YapPhoneSyncServer: @unchecked Sendable {
     /// How long answering and sending the reply may take.
     static let responseTimeout: TimeInterval = 30
     /// The same for a transcription, which decodes and recognizes up to ten minutes of audio,
-    /// and for a polish, which may take a long text a piece at a time.
+    /// for a polish, which may take a long text a piece at a time, and for a catch-up asked for
+    /// from an iPhone.
     static let computeResponseTimeout: TimeInterval = 120
     /// A paired iPhone sending more than `maxBodyBytes` of audio or of a photo gets this many
     /// times as long to send it, since a tailnet over a mobile network is slow uphill.
@@ -238,8 +252,8 @@ final class YapPhoneSyncServer: @unchecked Sendable {
         var extended = false
         /// This session holds one of the `maxLargeBodies` places, until it closes.
         var holdsLargeBody = false
-        /// A transcription or polish being worked on for this caller, stopped if the session ends
-        /// first: the speech model is not kept busy for an answer nobody will get.
+        /// A transcription, polish or catch-up being worked on for this caller, stopped if the
+        /// session ends first: the speech model is not kept busy for an answer nobody will get.
         var work: Task<Void, Never>?
 
         init(
@@ -506,22 +520,30 @@ final class YapPhoneSyncServer: @unchecked Sendable {
         let local = request.path == "/v1/pair"
             ? known.flatMap { PhoneSyncNetwork.pairingHost(dialed: dialed, addresses: $0) } : nil
         let info = PhoneSyncConnectionInfo(localHost: local, port: port, tailscaleHost: known?.tailscale)
-        let isCompute = request.path == PhoneSyncComputeRoute.transcribe || request.path == PhoneSyncComputeRoute.polish
-        setDeadline(session, after: isCompute ? Self.computeResponseTimeout : Self.responseTimeout) {
+        // A whole take, a piece of a stream or the end of one: the recognizer or the LLM is asked.
+        let isCompute = PhoneSyncComputeRoute.isWork(request.path)
+        // Watching or steering this Mac's session: someone is looking at an iPhone, waiting.
+        let isRemote = PhoneSyncRemoteRoute.isRemote(request.path)
+        // A catch-up recognizes what Ambient has not transcribed yet and then asks the LLM, so
+        // it is given as long as a transcription is.
+        setDeadline(session, after: isCompute || isRemote ? Self.computeResponseTimeout : Self.responseTimeout) {
             [weak self, weak session] in
             guard let self, let session else { return }
             self.close(session)
         }
         let engine = engine
-        // Syncing is background work. A transcription or a polish has someone waiting for it.
-        let work = Task.detached(priority: isCompute ? .userInitiated : .utility) { [weak self, weak session] in
+        // Syncing is background work. A transcription, a polish or a tap on a remote has someone
+        // waiting for it.
+        let work = Task.detached(priority: isCompute || isRemote ? .userInitiated : .utility) { [weak self, weak session] in
             let response = await engine.respond(to: request, connection: info)
             self?.queue.async {
                 guard let self, let session, !session.closed else { return }
                 self.send(response, on: session, keepDeadline: true)
             }
         }
-        if isCompute { session.work = work }
+        // Stopped when the caller goes away first, so a catch-up nobody will read lets go of
+        // the recognizer and the LLM too.
+        if isCompute || isRemote { session.work = work }
     }
 
     /// What becomes of a caller that is refused before it has finished sending.

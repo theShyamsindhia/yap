@@ -100,6 +100,8 @@ final class AmbientRecordingController: @unchecked Sendable {
         var phase: Phase = .off
         var routeReason: String = ""
         var activeEpisodeId: String? = nil
+        /// When the open episode began (nil between episodes). A time, never what was said.
+        var activeEpisodeStartedAt: Date? = nil
         var isDeferredByThermalOrBattery: Bool = false
         /// Queued + actively transcribing slices (an in-flight slice counts until it commits).
         var pendingSlicesCount: Int = 0
@@ -3780,6 +3782,7 @@ final class AmbientRecordingController: @unchecked Sendable {
             phase: phase,
             routeReason: reason,
             activeEpisodeId: activeEpisode?.sessionId,
+            activeEpisodeStartedAt: activeEpisode?.createdAt,
             isDeferredByThermalOrBattery: shouldDeferFinalization(),
             pendingSlicesCount: remaining,
             privacyMuteUntil: privacyMuteUntil,

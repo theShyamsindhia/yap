@@ -1,0 +1,391 @@
+import Foundation
+
+// Remote: a paired iPhone watches the meeting or Ambient session on this Mac and steers it. It
+// can start a meeting, stop the session, pause it, mark a moment, and ask what was just said.
+// What was said is the one thing here worth keeping to this Mac: while the Ambient Vault is on,
+// no line and no catch-up leaves it, and nothing that would read one is even asked.
+
+// MARK: - Wire types (shared with the iPhone's `YapPeerSyncClient`)
+
+enum PhoneSyncRemoteRoute {
+    static let status = "/v1/remote/status"
+    static let action = "/v1/remote/action"
+
+    static func isRemote(_ path: String) -> Bool {
+        path == status || path == action
+    }
+}
+
+/// What this Mac is recording.
+enum PhoneSyncRemoteMode: String, Codable, CaseIterable, Sendable {
+    case idle
+    /// Always-On Ambient is on, listening or paused.
+    case ambient
+    case meeting
+}
+
+/// `GET /v1/remote/status`, and `status` in a `/v1/remote/action` reply.
+struct PhoneSyncRemoteStatus: Codable, Equatable, Sendable {
+    /// The same as `macId` in `/v1/pair` and `/v1/sync`.
+    var macId: String
+    var macName: String
+    /// `idle`, `ambient` or `meeting`.
+    var mode: String
+    var isPaused: Bool
+    /// When the meeting or the open Ambient episode started, in seconds since 1970.
+    var startedAt: Double?
+    var markCount: Int
+    /// The Ambient Vault is on. `recentLine` is then nil and `catchUpBullets` empty, always.
+    var vaultLocked: Bool
+    /// The last thing said. Nil while idle, while locked, and before anyone has spoken.
+    var recentLine: String?
+    /// 5, 10 or 15.
+    var catchUpWindowMinutes: Int
+    var catchUpBullets: [String]
+    var updatedAt: Double
+
+    /// Writes `startedAt` and `recentLine` as `null` rather than leaving them out.
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(macId, forKey: .macId)
+        try c.encode(macName, forKey: .macName)
+        try c.encode(mode, forKey: .mode)
+        try c.encode(isPaused, forKey: .isPaused)
+        try c.encode(startedAt, forKey: .startedAt)
+        try c.encode(markCount, forKey: .markCount)
+        try c.encode(vaultLocked, forKey: .vaultLocked)
+        try c.encode(recentLine, forKey: .recentLine)
+        try c.encode(catchUpWindowMinutes, forKey: .catchUpWindowMinutes)
+        try c.encode(catchUpBullets, forKey: .catchUpBullets)
+        try c.encode(updatedAt, forKey: .updatedAt)
+    }
+}
+
+/// What an iPhone may ask of the session on this Mac.
+enum PhoneSyncRemoteAction: String, CaseIterable, Sendable {
+    /// Starts a meeting, pausing Ambient for it as starting one on this Mac does. Asked again
+    /// during a meeting it changes nothing.
+    case startMeeting
+    /// Stops the meeting, or turns Always-On Ambient off.
+    case stopSession
+    /// Pauses or resumes the meeting, or mutes and unmutes Ambient.
+    case togglePause
+    /// Bookmarks this moment of the meeting, or pins what Ambient just heard.
+    case markMoment
+    /// A fresh Quick Catch-Up of the last 5, 10 or 15 minutes.
+    case catchUp
+}
+
+/// `POST /v1/remote/action` body.
+struct PhoneSyncRemoteActionRequest: Decodable, Equatable, Sendable {
+    var action: String
+    /// 5, 10 or 15. Only `catchUp` reads it; left out, it is 5.
+    var windowMinutes: Int?
+}
+
+/// `POST /v1/remote/action` reply, always 200 for an action this Mac knows: declining is an
+/// answer, with `ok` false and why in `message`.
+struct PhoneSyncRemoteActionResponse: Codable, Equatable, Sendable {
+    var ok: Bool
+    var message: String?
+    var status: PhoneSyncRemoteStatus
+
+    /// Writes `message` as `null` rather than leaving it out.
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(ok, forKey: .ok)
+        try c.encode(message, forKey: .message)
+        try c.encode(status, forKey: .status)
+    }
+}
+
+// MARK: - The app's side
+
+/// The session on this Mac, without a word of what was said in it.
+struct PhoneSyncRemoteSession: Equatable, Sendable {
+    var mode = PhoneSyncRemoteMode.idle
+    var isPaused = false
+    var startedAt: Date?
+    var markCount = 0
+    /// The Ambient Vault is on. Until the app says otherwise it is, and nothing said is sent.
+    var vaultLocked = true
+}
+
+/// What became of an action.
+struct PhoneSyncRemoteOutcome: Equatable, Sendable {
+    var ok: Bool
+    var message: String?
+}
+
+/// What was just said: the last line and a few bullets, or neither while the vault is on.
+struct PhoneSyncRemoteRecap: Equatable, Sendable {
+    var recentLine: String?
+    var bullets: [String] = []
+    /// The vault was on when this was gathered, so it holds nothing.
+    var vaultLocked = false
+
+    static let locked = PhoneSyncRemoteRecap(vaultLocked: true)
+}
+
+/// How much work a recap may take.
+enum PhoneSyncRemoteDepth: Equatable, Sendable {
+    /// What the live session already holds in memory. No disk, no recognizer, no LLM: cheap
+    /// enough to ask for every few seconds.
+    case live
+    /// This Mac's whole Quick Catch-Up: audio Ambient has not transcribed yet is recognized,
+    /// and the local LLM writes the bullets. Runs in the one compute slot.
+    case full
+}
+
+/// The app's side of Remote, as closures, so a test drives the engine with a session of its
+/// own. Until the app supplies the real thing there is no session, the vault counts as on,
+/// and no action does anything.
+struct PhoneSyncRemoteHost {
+    var session: () async -> PhoneSyncRemoteSession = { PhoneSyncRemoteSession() }
+    /// Carries out `startMeeting`, `stopSession`, `togglePause` or `markMoment` on the real
+    /// meeting and Ambient controllers. `catchUp` never reaches it: the engine answers that.
+    var perform: @MainActor (PhoneSyncRemoteAction) async -> PhoneSyncRemoteOutcome = { _ in
+        PhoneSyncRemoteOutcome(ok: false, message: "Remote control is not available on this Mac.")
+    }
+    /// What was said in the last `window`. Never asked while `session` says the vault is on.
+    var recap: (QuickRecapWindow, PhoneSyncRemoteDepth) async -> PhoneSyncRemoteRecap = { _, _ in .locked }
+}
+
+// MARK: - What may leave this Mac
+
+enum PhoneSyncRemote {
+    static let maxBullets = 6
+    static let maxBulletCharacters = 400
+    static let maxLineCharacters = 500
+    static let maxMessageCharacters = 200
+
+    /// `a=1&b=2` as a dictionary. The first of a repeated name wins.
+    static func query(_ raw: String?) -> [String: String] {
+        guard let raw, !raw.isEmpty else { return [:] }
+        var values: [String: String] = [:]
+        for pair in raw.split(separator: "&", omittingEmptySubsequences: true).prefix(16) {
+            let parts = pair.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
+            guard let name = parts.first.map(String.init)?.removingPercentEncoding, !name.isEmpty else { continue }
+            let value = parts.count > 1 ? String(parts[1]).removingPercentEncoding ?? "" : ""
+            if values[name] == nil { values[name] = value }
+        }
+        return values
+    }
+
+    /// The window asked for: 5 when none was, nil for anything that is not 5, 10 or 15.
+    static func window(_ raw: String?) -> QuickRecapWindow? {
+        guard let raw else { return .five }
+        guard raw.count <= 2, raw.utf8.allSatisfy({ $0 >= 0x30 && $0 <= 0x39 }), let minutes = Int(raw) else {
+            return nil
+        }
+        return QuickRecapWindow(rawValue: minutes)
+    }
+
+    static func flag(_ raw: String?) -> Bool {
+        raw == "1" || raw?.lowercased() == "true"
+    }
+
+    /// One line fit to send: no control characters, no blank edges, bounded. Nil when empty.
+    static func line(_ raw: String?, limit: Int) -> String? {
+        guard let raw else { return nil }
+        let flattened = raw.replacingOccurrences(of: "\n", with: " ").replacingOccurrences(of: "\r", with: " ")
+        let cleaned = PhoneSyncText.clean(flattened, limit: limit)
+        return cleaned.isEmpty ? nil : cleaned
+    }
+
+    static func bullets(_ raw: [String]) -> [String] {
+        Array(raw.compactMap { line($0, limit: maxBulletCharacters) }.prefix(maxBullets))
+    }
+
+    /// The status to send. This is the one place a line or a bullet is put into a reply, and it
+    /// puts none in while the vault is on or nothing is being recorded, whatever it was handed.
+    static func status(
+        macId: String, macName: String, session: PhoneSyncRemoteSession, recap: PhoneSyncRemoteRecap?,
+        window: QuickRecapWindow, now: Date
+    ) -> PhoneSyncRemoteStatus {
+        let locked = session.vaultLocked || recap?.vaultLocked == true
+        let shows = !locked && session.mode != .idle
+        var startedAt: Double?
+        if session.mode != .idle, let started = session.startedAt?.timeIntervalSince1970, started.isFinite, started > 0 {
+            startedAt = started
+        }
+        return PhoneSyncRemoteStatus(
+            macId: macId, macName: macName, mode: session.mode.rawValue,
+            isPaused: session.mode != .idle && session.isPaused, startedAt: startedAt,
+            markCount: session.mode == .idle ? 0 : max(0, session.markCount), vaultLocked: locked,
+            recentLine: shows ? line(recap?.recentLine, limit: maxLineCharacters) : nil,
+            catchUpWindowMinutes: window.rawValue, catchUpBullets: shows ? bullets(recap?.bullets ?? []) : [],
+            updatedAt: now.timeIntervalSince1970)
+    }
+}
+
+// MARK: - Recaps from this Mac's Quick Catch-Up
+
+/// Builds what Remote says was just said out of the Quick Catch-Up engine this Mac already has.
+enum PhoneSyncRemoteRecapEngine {
+    static let llmRequestGroup = "phone-remote-recap"
+
+    /// The last thing somebody said. A photo an iPhone sent is not somebody speaking.
+    static func recentLine(in turns: [QuickRecapTurn]) -> String? {
+        guard let turn = turns.last(where: { !$0.isSyncedMedia }) else { return nil }
+        return QuickRecapSummarizer.clipText(turn.text, maxChars: 280)
+    }
+
+    /// What the live meeting and the open Ambient episode hold in memory right now: the last
+    /// line, and bullets picked out of the turns as they are. Nothing is read from disk,
+    /// recognized or sent to a model. With the vault on, nothing is read at all.
+    static func live(
+        window: QuickRecapWindow, now: Date = Date(), activeMeeting: LiveMeetingRecapInput?,
+        liveAmbient: LiveAmbientRecapInput?, ambientVaultEnabled: Bool
+    ) -> PhoneSyncRemoteRecap {
+        guard !ambientVaultEnabled, liveAmbient?.isVaultLocked != true else { return .locked }
+        let turns = QuickRecapCollector.collectTurns(
+            windowSeconds: window.seconds, now: now, activeMeeting: activeMeeting, liveAmbient: liveAmbient,
+            ambientVaultEnabled: false, scansSavedSessions: false
+        ).turns
+        return PhoneSyncRemoteRecap(
+            recentLine: recentLine(in: turns),
+            bullets: QuickRecapSummarizer.extractiveSummary(from: turns, now: now).bullets)
+    }
+
+    /// The whole Quick Catch-Up of `snapshot`: cached, written by the local LLM, or picked out of
+    /// the turns when the LLM has nothing to say in time. `vaultLocked` is asked again after the
+    /// work, which takes seconds: a vault switched on meanwhile is honored.
+    static func full(
+        _ snapshot: QuickRecapActivitySnapshot, summarizer: QuickRecapSummarizer, vaultLocked: () async -> Bool
+    ) async -> PhoneSyncRemoteRecap {
+        guard !(await vaultLocked()) else { return .locked }
+        let result = await summarizer.summarize(snapshot)
+        guard !Task.isCancelled, !(await vaultLocked()) else { return .locked }
+        switch result.state {
+        case .locked:
+            return .locked
+        case .empty:
+            return PhoneSyncRemoteRecap()
+        case .ready(let summary):
+            return PhoneSyncRemoteRecap(recentLine: recentLine(in: snapshot.turns), bullets: summary.bullets)
+        }
+    }
+
+    /// The local LLM for a catch-up an iPhone asked for: the same request Quick Catch-Up makes
+    /// on this Mac, but behind everything this Mac asks for itself.
+    static let llmComplete: QuickRecapSummarizer.LLMCompletion = { messages, maxTokens, timeout in
+        let engine = SpeechRewriter.shared
+        guard !Task.isCancelled else { return nil }
+        if !(await engine.isRunning) {
+            guard SpeechRewriter.isModelCachedOnDisk, !Task.isCancelled, await engine.ensureReady(maxWaitSeconds: 2.5)
+            else { return nil }
+        }
+        guard !Task.isCancelled else { return nil }
+        return await engine.complete(
+            messages: messages, maxTokens: maxTokens, temperature: 0.1, timeoutSeconds: timeout,
+            priority: PhoneSyncComputePipeline.llmPriority, requestGroup: llmRequestGroup)
+    }
+}
+
+// MARK: - The endpoints
+
+extension PhoneSyncEngine {
+    private static let remoteBusy = "This Mac is busy right now. Try again in a moment."
+    private static let remoteIdle = "Nothing is being recorded on this Mac."
+    private static let remoteLocked = "The Ambient Vault is on, so this Mac keeps what was said to itself."
+
+    private struct RemoteReading {
+        var status: PhoneSyncRemoteStatus
+        var session: PhoneSyncRemoteSession
+        /// A full catch-up was asked for and this Mac was too busy for it.
+        var declinedFull = false
+    }
+
+    /// The session as it is now, and what was said in it when that may be told. With the vault
+    /// on or nothing recording, `recap` is not asked: nothing is read that would not be sent.
+    private func readRemote(window: QuickRecapWindow, depth: PhoneSyncRemoteDepth) async -> RemoteReading {
+        let remote = host.remote
+        let session = await remote.session()
+        var recap: PhoneSyncRemoteRecap?
+        var declinedFull = false
+        if !session.vaultLocked, session.mode != .idle {
+            if depth == .full {
+                recap = await fullRemoteRecap(window: window)
+                declinedFull = recap == nil
+            }
+            // Too busy for the whole catch-up, or not asked for it: what is already in memory.
+            if recap == nil { recap = await remote.recap(window, .live) }
+        }
+        let status = PhoneSyncRemote.status(
+            macId: macId, macName: macName, session: session, recap: recap, window: window, now: host.now())
+        return RemoteReading(status: status, session: session, declinedFull: declinedFull)
+    }
+
+    /// This Mac's whole Quick Catch-Up, in the one compute slot: it waits its turn behind a
+    /// dictation on this Mac, never runs beside an iPhone's take, and is stopped the moment a
+    /// dictation starts here. Nil when this Mac had no time for it.
+    private func fullRemoteRecap(window: QuickRecapWindow) async -> PhoneSyncRemoteRecap? {
+        guard let id = await admitCompute(.recap) else {
+            Log.info("phone sync: remote catch-up declined (busy)")
+            return nil
+        }
+        let remote = host.remote
+        switch await runCompute(id, { _ in await remote.recap(window, .full) }) {
+        case .finished(let recap):
+            return recap
+        case .interrupted:
+            Log.info("phone sync: remote catch-up \(Self.interruption())")
+            return nil
+        case .failed(let error):
+            Log.info("phone sync: remote catch-up failed (\(type(of: error)))")
+            return nil
+        }
+    }
+
+    /// `GET /v1/remote/status?window=5|10|15&includeCatchUp=1` from a paired iPhone.
+    func remoteStatus(_ request: PhoneSyncHTTPRequest) async -> PhoneSyncHTTPResponse {
+        let query = PhoneSyncRemote.query(request.query)
+        guard let window = PhoneSyncRemote.window(query["window"]) else {
+            return .error(400, "window must be 5, 10 or 15")
+        }
+        let depth: PhoneSyncRemoteDepth = PhoneSyncRemote.flag(query["includeCatchUp"]) ? .full : .live
+        return .json(200, await readRemote(window: window, depth: depth).status)
+    }
+
+    /// `POST /v1/remote/action` from a paired iPhone.
+    func remoteAction(_ request: PhoneSyncHTTPRequest) async -> PhoneSyncHTTPResponse {
+        guard let body = try? JSONDecoder().decode(PhoneSyncRemoteActionRequest.self, from: request.body) else {
+            return .error(400, "Invalid JSON body")
+        }
+        guard let action = PhoneSyncRemoteAction(rawValue: body.action) else {
+            return .error(400, "Unknown action")
+        }
+        var window = QuickRecapWindow.five
+        if let minutes = body.windowMinutes {
+            guard let asked = QuickRecapWindow(rawValue: minutes) else {
+                return .error(400, "windowMinutes must be 5, 10 or 15")
+            }
+            window = asked
+        }
+
+        var outcome: PhoneSyncRemoteOutcome
+        let reading: RemoteReading
+        if action == .catchUp {
+            reading = await readRemote(window: window, depth: .full)
+            if reading.status.vaultLocked {
+                outcome = PhoneSyncRemoteOutcome(ok: false, message: Self.remoteLocked)
+            } else if reading.session.mode == .idle {
+                outcome = PhoneSyncRemoteOutcome(ok: false, message: Self.remoteIdle)
+            } else if reading.declinedFull {
+                outcome = PhoneSyncRemoteOutcome(ok: false, message: Self.remoteBusy)
+            } else if reading.status.catchUpBullets.isEmpty {
+                outcome = PhoneSyncRemoteOutcome(ok: true, message: "Nothing was said in the last \(window.longLabel).")
+            } else {
+                outcome = PhoneSyncRemoteOutcome(ok: true, message: nil)
+            }
+        } else {
+            outcome = await host.remote.perform(action)
+            reading = await readRemote(window: window, depth: .live)
+        }
+        outcome.message = PhoneSyncRemote.line(outcome.message, limit: PhoneSyncRemote.maxMessageCharacters)
+        // What was asked and whether it was done. Never a word of what anyone said.
+        Log.info("phone sync: remote \(action.rawValue) (\(outcome.ok ? "done" : "declined"))")
+        return .json(200, PhoneSyncRemoteActionResponse(ok: outcome.ok, message: outcome.message, status: reading.status))
+    }
+}

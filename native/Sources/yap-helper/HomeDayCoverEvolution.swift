@@ -528,7 +528,9 @@ enum HomeDayCoverEvolution {
     }
 
     static func saveManifest(_ manifest: HomeDayCoverManifest, directory: URL = LocalImageGenerator.homeCoversDirectory) {
-        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        // The covers folder holds photos an iPhone sent, so it is made the user's alone.
+        try? FileManager.default.createDirectory(
+            at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         let url = manifestURL(dayKey: manifest.dayKey, versionTag: LocalImageGenerator.landscapeCoverCacheVersion, directory: directory)
         if let data = try? JSONEncoder().encode(manifest) {
             try? data.write(to: url, options: .atomic)

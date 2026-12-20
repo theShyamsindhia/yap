@@ -1053,6 +1053,23 @@ extension YapSyncManager {
         ])
     }
 
+    /// Takes over a compute preference another process saved: the route button on the
+    /// Compute & Sync widget switches between Automatic and This iPhone Only without
+    /// opening Yap. Without this the next dictation would still go where the copy in
+    /// memory said, and the next change made in Yap would write the widget's choice away.
+    func adoptStoredComputePreference() {
+        var stored = store.loadComputePreference()
+        stored.prune(to: state.macs)
+        guard stored != computePreference else { return }
+        computePreference = stored
+        yapLog(.sync, "compute.preference", [
+            "mode": stored.mode.kind.rawValue,
+            "macs": state.macs.count,
+            "fallback": stored.fallbackToDeviceIfUnavailable,
+            "via": "store"
+        ])
+    }
+
     func setComputeMode(_ mode: YapComputeMode) {
         // Choosing a Mac by name is also saying it may be used.
         if case .specificMac(let id) = mode {

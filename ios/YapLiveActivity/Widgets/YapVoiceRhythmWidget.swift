@@ -80,7 +80,6 @@ enum YapWordGoalOption: Int, AppEnum {
 struct YapVoiceRhythmConfigIntent: WidgetConfigurationIntent {
     static let title: LocalizedStringResource = "Configure Voice Rhythm"
     static let description = IntentDescription("Choose your primary metric, time range, and daily word goal.")
-    static let isDiscoverable: Bool = false
 
     @Parameter(title: "Primary Metric", default: .words)
     var metric: YapStatsMetricOption

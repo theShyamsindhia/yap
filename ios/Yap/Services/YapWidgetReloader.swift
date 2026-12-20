@@ -78,8 +78,12 @@ final class YapWidgetReloader {
         privacyLockChanged()
     }
 
-    /// The last paired computer was removed: its name and its covers go from every widget
-    /// now. Call after `YapArtworkCache.removeAll()`.
+    /// A paired computer was removed: its name and its covers go from every widget now.
+    ///
+    /// Call once the paired computers are saved without it. The Vibes it sent are out of
+    /// the shared container before that (`YapSyncManager.unpair`), so none of its covers
+    /// is drawn by this reload; their files go a moment later, and Today's Vibe is
+    /// reloaded for that as well (`YapArtworkCache.widgetArtworkDidChange`).
     func unpaired() {
         note(.unpaired)
     }

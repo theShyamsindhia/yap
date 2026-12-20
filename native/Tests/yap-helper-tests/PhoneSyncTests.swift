@@ -1,3 +1,4 @@
+import AVFoundation
 import CryptoKit
 import Foundation
 import ImageIO
@@ -81,6 +82,85 @@ final class PhoneSyncTests: XCTestCase {
         }
     }
 
+    /// Stands in for this Mac's speech model and local LLM, so no test loads a real one. The
+    /// engine calls it from several threads, so everything it holds is behind a lock.
+    private final class FakeCompute: @unchecked Sendable {
+        struct State {
+            var ready = true
+            var status = PhoneSyncComputeStatus(
+                macModel: "Apple M4 Max", asrModel: "Parakeet v3", asrReady: true, formatterReady: true,
+                repairReady: true, llmModel: "Gemma 4 E2B (MLX)", llmRunning: true, llmInstalled: true,
+                llmEnabled: true)
+            /// A dictation is in progress on this Mac.
+            var dictating = false
+            /// How many more times the engine is told this Mac is dictating before it is idle again.
+            var dictatingChecks = 0
+            var transcribeJobs: [PhoneSyncTranscribeJob] = []
+            var polishJobs: [PhoneSyncPolishJob] = []
+            var output = PhoneSyncTranscribeOutput(
+                rawText: "um ship it on thursday", formattedText: "Ship it on Thursday.", asrModel: "Parakeet v3",
+                llmModel: "Gemma 4 E2B (MLX)", polishApplied: true, asrMs: 185, neuralMs: 19, polishMs: 190)
+            var error: Error?
+            /// How long a job takes. A job cut short while it waits counts as a cancellation.
+            var delay: TimeInterval = 0
+            var cancellations = 0
+            var polished: String?
+        }
+
+        private let lock = NSLock()
+        private var state = State()
+
+        func with<T>(_ body: (inout State) -> T) -> T {
+            lock.lock()
+            defer { lock.unlock() }
+            return body(&state)
+        }
+
+        private func work() async throws {
+            let (delay, error) = with { ($0.delay, $0.error) }
+            if delay > 0 {
+                do {
+                    try await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+                } catch {
+                    with { $0.cancellations += 1 }
+                    throw error
+                }
+            }
+            if let error { throw error }
+        }
+
+        func host(temporaryDirectory: URL, busyWait: TimeInterval) -> PhoneSyncComputeHost {
+            PhoneSyncComputeHost(
+                isReady: { self.with { $0.ready } },
+                status: { self.with { $0.status } },
+                isInteractiveDictationActive: {
+                    self.with { state in
+                        if state.dictatingChecks > 0 {
+                            state.dictatingChecks -= 1
+                            return true
+                        }
+                        return state.dictating
+                    }
+                },
+                transcribe: { job in
+                    self.with { $0.transcribeJobs.append(job) }
+                    try await self.work()
+                    return self.with { $0.output }
+                },
+                polish: { job in
+                    self.with { $0.polishJobs.append(job) }
+                    try await self.work()
+                    return self.with { state in
+                        PhoneSyncPolishOutput(
+                            text: state.polished ?? job.text, polished: state.polished != nil,
+                            llmModel: state.status.llmModel)
+                    }
+                },
+                busyWait: busyWait,
+                temporaryDirectory: temporaryDirectory)
+        }
+    }
+
     /// Every status a server published, in order.
     private final class StatusLog: @unchecked Sendable {
         private let lock = NSLock()
@@ -111,11 +191,15 @@ final class PhoneSyncTests: XCTestCase {
         /// Stands in for `~/Library/Logs/yap/iphone.log`, so no test writes to the real one.
         let logURL: URL
         let vibes: VibesBox
+        let compute: FakeCompute
+        /// Where a compressed file sent to be transcribed lives for the moment it is opened.
+        let computeTmp: URL
     }
 
     private func makeRig(
         name: String = "rig", pin: String? = nil, maxLogBytes: UInt64 = PhoneSyncProtocol.maxLogFileBytes,
-        syncsLearned: Bool = false, recentTurns: ((Date) async -> [YapSyncAmbientTurn])? = nil
+        syncsLearned: Bool = false, recentTurns: ((Date) async -> [YapSyncAmbientTurn])? = nil,
+        computeBusyWait: TimeInterval = 0.08
     ) -> Rig {
         let app = FakeApp()
         let vibes = VibesBox()
@@ -128,6 +212,9 @@ final class PhoneSyncTests: XCTestCase {
         let stateURL = dir.appendingPathComponent("phone-sync-state.json")
         let historyURL = dir.appendingPathComponent("history.jsonl")
         let logURL = dir.appendingPathComponent("Logs/yap/iphone.log")
+        let compute = FakeCompute()
+        let computeTmp = dir.appendingPathComponent("compute-tmp", isDirectory: true)
+        try? FileManager.default.createDirectory(at: computeTmp, withIntermediateDirectories: true)
         var host = PhoneSyncEngine.Host(
             readConfig: { app.config },
             applyConfig: { next in
@@ -151,7 +238,8 @@ final class PhoneSyncTests: XCTestCase {
                 app.learned = next
                 app.learnedApplies += 1
             },
-            vibesEnvironment: { vibes.environment }
+            vibesEnvironment: { vibes.environment },
+            compute: compute.host(temporaryDirectory: computeTmp, busyWait: computeBusyWait)
         )
         if syncsLearned { host.readLearned = { app.learned } }
         let pairing = pin.map { fixed in PhoneSyncPairing(now: { clock.now }, makePIN: { fixed }) }
@@ -160,7 +248,7 @@ final class PhoneSyncTests: XCTestCase {
             diagnosticLog: PhoneSyncDiagnosticLog(url: logURL, maxBytes: maxLogBytes))
         return Rig(
             engine: engine, app: app, mac: mac, clock: clock, devicesURL: devicesURL, stateURL: stateURL,
-            historyURL: historyURL, logURL: logURL, vibes: vibes)
+            historyURL: historyURL, logURL: logURL, vibes: vibes, compute: compute, computeTmp: computeTmp)
     }
 
     /// Folders of the test's own for everything Vibes reads, vault off. The Mac is in India, so
@@ -446,7 +534,7 @@ final class PhoneSyncTests: XCTestCase {
         let ping = await rig.engine.respond(to: try request("GET", "/v1/ping"), connection: connection)
         XCTAssertEqual(ping.status, 200)
         let json = try object(ping)
-        XCTAssertEqual(Set(json.keys), ["app", "version", "macName", "pairingActive"])
+        XCTAssertEqual(Set(json.keys), ["app", "version", "macName", "pairingActive", "computeAvailable"])
         XCTAssertEqual(json["app"] as? String, "yap")
         XCTAssertEqual(json["version"] as? String, "1")
         XCTAssertEqual(json["macName"] as? String, "Raj’s MacBook Pro")
@@ -691,7 +779,7 @@ final class PhoneSyncTests: XCTestCase {
         XCTAssertEqual(synced.status, 200)
         XCTAssertEqual(
             Set(synced.json.keys),
-            ["dictations", "vocabulary", "snippets", "ambientTurns", "serverTime", "macName", "tailscaleHost"])
+            ["dictations", "vocabulary", "snippets", "ambientTurns", "serverTime", "macName", "tailscaleHost", "compute"])
         XCTAssertEqual(synced.json["tailscaleHost"] as? String, "100.101.102.103")
         XCTAssertEqual(synced.json["serverTime"] as? Double, t0.timeIntervalSince1970)
         XCTAssertEqual(synced.json["macName"] as? String, "Raj’s MacBook Pro")
@@ -1272,11 +1360,13 @@ final class PhoneSyncTests: XCTestCase {
         let legacy = try JSONDecoder().decode(Config.self, from: Data("{}".utf8))
         XCTAssertFalse(legacy.phoneSyncEnabled, "iPhone Sync is off until the user turns it on")
         XCTAssertTrue(legacy.phoneSyncAutoPasteEnabled, "auto-paste is allowed unless the user turns it off")
+        XCTAssertTrue(legacy.phoneSyncComputeEnabled, "compute offload is allowed unless the user turns it off")
         XCTAssertTrue(legacy.snippets.isEmpty)
 
         var config = Config()
         config.phoneSyncEnabled = true
         config.phoneSyncAutoPasteEnabled = false
+        config.phoneSyncComputeEnabled = false
         config.snippets = ["my address": "12 Lake Road", "sig": "from snippets"]
         config.replacements = ["sig": "from replacements"]
         let url = tmp.appendingPathComponent("config.json")
@@ -1284,6 +1374,7 @@ final class PhoneSyncTests: XCTestCase {
         let loaded = Config.load(from: url)
         XCTAssertTrue(loaded.phoneSyncEnabled)
         XCTAssertFalse(loaded.phoneSyncAutoPasteEnabled)
+        XCTAssertFalse(loaded.phoneSyncComputeEnabled)
         XCTAssertEqual(loaded.snippets, config.snippets)
 
         XCTAssertEqual(loaded.effectiveReplacements, ["my address": "12 Lake Road", "sig": "from replacements"])
@@ -1996,7 +2087,7 @@ final class PhoneSyncTests: XCTestCase {
         XCTAssertEqual(synced.status, 200)
         XCTAssertEqual(
             Set(try object(synced).keys),
-            ["dictations", "vocabulary", "snippets", "ambientTurns", "serverTime", "macName", "tailscaleHost"])
+            ["dictations", "vocabulary", "snippets", "ambientTurns", "serverTime", "macName", "tailscaleHost", "compute"])
         XCTAssertEqual(try object(synced)["tailscaleHost"] as? String, "100.101.102.103")
         XCTAssertTrue(String(decoding: synced.body, as: UTF8.self).hasSuffix(#","tailscaleHost":"100.101.102.103","vocabulary":[]}"#))
         XCTAssertEqual(
@@ -2007,7 +2098,8 @@ final class PhoneSyncTests: XCTestCase {
         let plainSync = await rig.engine.respond(
             to: try request("POST", "/v1/sync", token: token, json: syncBody), connection: offTailnet)
         XCTAssertEqual(
-            Set(try object(plainSync).keys), ["dictations", "vocabulary", "snippets", "ambientTurns", "serverTime", "macName"])
+            Set(try object(plainSync).keys),
+            ["dictations", "vocabulary", "snippets", "ambientTurns", "serverTime", "macName", "compute"])
         XCTAssertFalse(String(decoding: plainSync.body, as: UTF8.self).contains("tailscaleHost"))
         XCTAssertNil(try JSONDecoder().decode(YapSyncResponse.self, from: plainSync.body).tailscaleHost)
         rig.engine.pairing.begin()
@@ -3941,5 +4033,1124 @@ final class PhoneSyncTests: XCTestCase {
         XCTAssertTrue(traversal.hasPrefix("HTTP/1.1 400 Bad Request\r\n"), traversal)
         let unknown = try await fetch("/v1/artwork/\(String(repeating: "0", count: 32))", port: port, token: token)
         XCTAssertEqual(unknown.status, 404)
+    }
+
+    // MARK: - 14. Compute offload
+
+    private let capabilityKeys: Set<String> = [
+        "enabled", "macName", "macModel", "asrModel", "asrReady", "formatterReady", "repairReady", "llmModel",
+        "llmRunning", "llmInstalled", "llmEnabled", "supportsAudioFormats",
+    ]
+    private let transcribeKeys: Set<String> = [
+        "rawText", "formattedText", "macName", "asrModel", "llmModel", "polishApplied", "audioSeconds", "timingsMs",
+    ]
+    private let polishKeys: Set<String> = ["formattedText", "polished", "macName", "llmModel", "ms"]
+
+    /// Raw little-endian Int16 samples, as an iPhone sends `pcm16k`.
+    private func pcm(_ samples: [Int16]) -> Data {
+        var data = Data(capacity: samples.count * 2)
+        for sample in samples {
+            withUnsafeBytes(of: sample.littleEndian) { data.append(contentsOf: $0) }
+        }
+        return data
+    }
+
+    private func tone(_ hz: Double, seconds: Double, sampleRate: Int, amplitude: Double = 0.5) -> [Int16] {
+        (0..<Int(seconds * Double(sampleRate))).map { index in
+            Int16((sin(2 * .pi * hz * Double(index) / Double(sampleRate)) * amplitude * 32767).rounded())
+        }
+    }
+
+    /// A 16-bit PCM WAV file, one array of samples per channel.
+    private func wav(_ channels: [[Int16]], sampleRate: Int) -> Data {
+        let frames = channels[0].count
+        let size = frames * channels.count * 2
+        var data = Data(capacity: 44 + size)
+        func text(_ value: String) { data.append(contentsOf: Array(value.utf8)) }
+        func u32(_ value: Int) { withUnsafeBytes(of: UInt32(value).littleEndian) { data.append(contentsOf: $0) } }
+        func u16(_ value: Int) { withUnsafeBytes(of: UInt16(value).littleEndian) { data.append(contentsOf: $0) } }
+        text("RIFF"); u32(36 + size); text("WAVE")
+        text("fmt "); u32(16); u16(1); u16(channels.count); u32(sampleRate)
+        u32(sampleRate * channels.count * 2); u16(channels.count * 2); u16(16)
+        text("data"); u32(size)
+        for frame in 0..<frames {
+            for channel in channels {
+                withUnsafeBytes(of: channel[frame].littleEndian) { data.append(contentsOf: $0) }
+            }
+        }
+        return data
+    }
+
+    /// Two seconds of a 440 Hz tone as AAC in an MPEG-4 file, the way an iPhone records it.
+    private func m4a(seconds: Double = 2) throws -> Data {
+        let url = tmp.appendingPathComponent("fixture-\(UUID().uuidString.prefix(6)).m4a")
+        try autoreleasepool {
+            let file = try AVAudioFile(forWriting: url, settings: [
+                AVFormatIDKey: kAudioFormatMPEG4AAC, AVSampleRateKey: 44_100, AVNumberOfChannelsKey: 1,
+                AVEncoderBitRateKey: 64_000,
+            ])
+            let frames = AVAudioFrameCount(seconds * 44_100)
+            let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: frames))
+            buffer.frameLength = frames
+            let samples = try XCTUnwrap(buffer.floatChannelData)[0]
+            for index in 0..<Int(frames) {
+                samples[index] = Float(sin(2 * .pi * 440 * Double(index) / 44_100) * 0.5)
+            }
+            try file.write(from: buffer)
+        }
+        return try Data(contentsOf: url)
+    }
+
+    private func crossings(_ samples: [Float]) -> Int {
+        zip(samples, samples.dropFirst()).filter { ($0 < 0) != ($1 < 0) }.count
+    }
+
+    private func files(in directory: URL) -> [String] {
+        (try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? []
+    }
+
+    private func transcribeBody(_ audio: Data, format: String = "pcm16k", _ extra: [String: Any] = [:]) -> [String: Any] {
+        var body: [String: Any] = ["format": format, "audioBase64": audio.base64EncodedString()]
+        if format == "pcm16k" { body["sampleRate"] = 16_000 }
+        body.merge(extra) { _, new in new }
+        return body
+    }
+
+    private func transcribe(_ rig: Rig, token: String?, _ body: [String: Any]) async throws -> PhoneSyncHTTPResponse {
+        await rig.engine.respond(
+            to: try request("POST", PhoneSyncComputeRoute.transcribe, token: token, json: body), connection: connection)
+    }
+
+    private func polish(_ rig: Rig, token: String?, _ body: [String: Any]) async throws -> PhoneSyncHTTPResponse {
+        await rig.engine.respond(
+            to: try request("POST", PhoneSyncComputeRoute.polish, token: token, json: body), connection: connection)
+    }
+
+    /// `{"error": …, "code": …}`, as every refusal from a compute endpoint is shaped.
+    private func refusal(_ response: PhoneSyncHTTPResponse) throws -> [String: String] {
+        try XCTUnwrap(try object(response) as? [String: String])
+    }
+
+    /// One second of a tone at 16 kHz, as `pcm16k`.
+    private var oneSecond: Data { pcm(tone(440, seconds: 1, sampleRate: 16_000)) }
+
+    func testCapabilitiesNeedAPairedIPhoneAndDescribeThisMacsModels() async throws {
+        let rig = makeRig()
+        let token = try await pair(rig)
+        let path = PhoneSyncComputeRoute.capabilities
+        XCTAssertEqual(path, "/v1/compute/capabilities")
+
+        let anonymous = await rig.engine.respond(to: try request("GET", path), connection: connection)
+        XCTAssertEqual(anonymous.status, 401)
+        XCTAssertEqual(anonymous.headers["WWW-Authenticate"], "Bearer")
+        XCTAssertEqual(try object(anonymous) as? [String: String], ["error": "Unauthorized"])
+        let forged = await rig.engine.respond(
+            to: try request("GET", path, token: PhoneSyncCrypto.makeToken()), connection: connection)
+        XCTAssertEqual(forged.status, 401)
+        XCTAssertFalse(String(decoding: forged.body, as: UTF8.self).contains("Parakeet"))
+
+        var fromBrowser = try request("GET", path, token: token)
+        fromBrowser.headers["origin"] = "https://evil.example"
+        let browser = await rig.engine.respond(to: fromBrowser, connection: connection)
+        XCTAssertEqual(browser.status, 403)
+        XCTAssertFalse(String(decoding: browser.body, as: UTF8.self).contains("Parakeet"))
+
+        let wrongMethod = await rig.engine.respond(to: try request("POST", path, token: token), connection: connection)
+        XCTAssertEqual(wrongMethod.status, 405)
+        XCTAssertEqual(wrongMethod.headers["Allow"], "GET")
+
+        let response = await rig.engine.respond(to: try request("GET", path, token: token), connection: connection)
+        XCTAssertEqual(response.status, 200)
+        let json = try object(response)
+        XCTAssertEqual(Set(json.keys), capabilityKeys)
+        XCTAssertEqual(json["enabled"] as? Bool, true)
+        XCTAssertEqual(json["macName"] as? String, "Raj’s MacBook Pro")
+        XCTAssertEqual(json["macModel"] as? String, "Apple M4 Max")
+        XCTAssertEqual(json["asrModel"] as? String, "Parakeet v3")
+        XCTAssertEqual(json["asrReady"] as? Bool, true)
+        XCTAssertEqual(json["formatterReady"] as? Bool, true)
+        XCTAssertEqual(json["repairReady"] as? Bool, true)
+        XCTAssertEqual(json["llmModel"] as? String, "Gemma 4 E2B (MLX)")
+        XCTAssertEqual(json["llmRunning"] as? Bool, true)
+        XCTAssertEqual(json["llmInstalled"] as? Bool, true)
+        XCTAssertEqual(json["llmEnabled"] as? Bool, true)
+        XCTAssertEqual(json["supportsAudioFormats"] as? [String], ["m4a", "wav", "pcm16k"])
+
+        // Switched off, it still answers, so the iPhone can say why this Mac is not used.
+        rig.app.config.phoneSyncComputeEnabled = false
+        let off = await rig.engine.respond(to: try request("GET", path, token: token), connection: connection)
+        XCTAssertEqual(off.status, 200)
+        XCTAssertEqual(try object(off)["enabled"] as? Bool, false)
+        XCTAssertEqual(try object(off)["asrModel"] as? String, "Parakeet v3")
+
+        // A Mac with no local LLM and a speech model still loading says exactly that.
+        rig.app.config.phoneSyncComputeEnabled = true
+        rig.compute.with { state in
+            state.status = PhoneSyncComputeStatus(macModel: "Apple M2", asrModel: "Fluid Speech Pro")
+        }
+        let bare = try object(
+            await rig.engine.respond(to: try request("GET", path, token: token), connection: connection))
+        XCTAssertEqual(Set(bare.keys), capabilityKeys, "llmModel is null, never missing")
+        XCTAssertTrue(bare["llmModel"] is NSNull)
+        XCTAssertEqual(bare["asrReady"] as? Bool, false)
+        XCTAssertEqual(bare["llmRunning"] as? Bool, false)
+        XCTAssertEqual(bare["llmInstalled"] as? Bool, false)
+        XCTAssertEqual(bare["formatterReady"] as? Bool, false)
+        XCTAssertEqual(bare["macModel"] as? String, "Apple M2")
+
+        XCTAssertFalse(PhoneSyncComputeStatus.thisMacModel.isEmpty)
+        XCTAssertFalse(PhoneSyncComputeStatus.thisMacModel.contains("\n"))
+    }
+
+    func testPingAndSyncStayCompatibleAndCarryComputeState() async throws {
+        let rig = makeRig()
+        let token = try await pair(rig)
+
+        // Ping says one thing about compute, and nothing about which models this Mac has.
+        let ping = try object(await rig.engine.respond(to: try request("GET", "/v1/ping"), connection: connection))
+        XCTAssertEqual(Set(ping.keys), ["app", "version", "macName", "pairingActive", "computeAvailable"])
+        XCTAssertEqual(ping["computeAvailable"] as? Bool, true)
+        let text = String(decoding: try JSONSerialization.data(withJSONObject: ping), as: UTF8.self)
+        XCTAssertFalse(text.contains("Parakeet"))
+        XCTAssertFalse(text.contains("Gemma"))
+        XCTAssertFalse(text.contains("M4"))
+
+        rig.compute.with { $0.ready = false }
+        let loading = try object(await rig.engine.respond(to: try request("GET", "/v1/ping"), connection: connection))
+        XCTAssertEqual(loading["computeAvailable"] as? Bool, false, "the speech model is not loaded yet")
+        rig.compute.with { $0.ready = true }
+        rig.app.config.phoneSyncComputeEnabled = false
+        let off = try object(await rig.engine.respond(to: try request("GET", "/v1/ping"), connection: connection))
+        XCTAssertEqual(off["computeAvailable"] as? Bool, false)
+
+        // Sync carries the same object as the capabilities endpoint, off or on.
+        let disabled = try await sync(rig, token: token, [:])
+        XCTAssertEqual(disabled.compute?.enabled, false)
+        XCTAssertEqual(disabled.compute?.available, false)
+        rig.app.config.phoneSyncComputeEnabled = true
+        let response = await rig.engine.respond(
+            to: try request("POST", "/v1/sync", token: token, json: ["deviceId": "IPHONE-1", "since": 0]),
+            connection: connection)
+        let synced = try object(response)
+        let compute = try XCTUnwrap(synced["compute"] as? [String: Any])
+        XCTAssertEqual(Set(compute.keys), capabilityKeys)
+        let capabilities = try object(await rig.engine.respond(
+            to: try request("GET", PhoneSyncComputeRoute.capabilities, token: token), connection: connection))
+        XCTAssertEqual(compute as NSDictionary, capabilities as NSDictionary)
+        XCTAssertEqual(try JSONDecoder().decode(YapSyncResponse.self, from: response.body).compute?.available, true)
+
+        // What an older Mac sends still decodes: neither key is required.
+        let oldPing = try JSONDecoder().decode(
+            YapSyncPing.self,
+            from: Data(#"{"app":"yap","version":"1","macName":"Old Mac","pairingActive":false}"#.utf8))
+        XCTAssertNil(oldPing.computeAvailable)
+        let oldSync = try JSONDecoder().decode(
+            YapSyncResponse.self,
+            from: Data(#"{"dictations":[],"vocabulary":[],"snippets":[],"ambientTurns":[],"serverTime":1,"macName":"Old Mac"}"#.utf8))
+        XCTAssertNil(oldSync.compute)
+
+        // And an iPhone that has never heard of compute syncs exactly as before.
+        let plain = try await sync(rig, token: token, ["vocabulary": [[
+            "id": "V-1", "spoken": "Kubernetes", "replacement": "", "updatedAt": t0.timeIntervalSince1970, "deleted": false,
+        ]]])
+        XCTAssertEqual(plain.vocabulary.map(\.spoken), ["Kubernetes"])
+        XCTAssertEqual(rig.app.config.vocabulary, ["Kubernetes"])
+        XCTAssertTrue(rig.compute.with { $0.transcribeJobs.isEmpty && $0.polishJobs.isEmpty })
+    }
+
+    func testAudioDecoderTurnsPCMAndWAVAndAACInto16kMonoAndLeavesNoFile() throws {
+        let directory = tmp.appendingPathComponent("decode", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let nowhere = tmp.appendingPathComponent("no-such-directory", isDirectory: true)
+
+        // pcm16k: straight to samples, without touching the disk at all.
+        var ints: [Int16] = [0, 16_384, -16_384, 32_767, -32_768]
+        ints += [Int16](repeating: 0, count: 800 - ints.count)
+        let floats = try PhoneSyncAudioDecoder.decode(pcm(ints), format: .pcm16k, temporaryDirectory: nowhere)
+        XCTAssertEqual(floats.count, 800, "0.05 seconds is the shortest take")
+        XCTAssertEqual(Array(floats.prefix(5)), [0, 0.5, -0.5, 32_767.0 / 32_768.0, -1])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: nowhere.path))
+        XCTAssertThrowsError(try PhoneSyncAudioDecoder.decode(pcm(ints) + Data([1]), format: .pcm16k)) {
+            XCTAssertEqual($0 as? PhoneSyncAudioDecoder.Failure, .invalid, "half a sample")
+        }
+        XCTAssertThrowsError(try PhoneSyncAudioDecoder.decode(pcm(Array(ints.dropLast())), format: .pcm16k)) {
+            XCTAssertEqual($0 as? PhoneSyncAudioDecoder.Failure, .tooShort)
+        }
+        XCTAssertThrowsError(try PhoneSyncAudioDecoder.decode(Data(), format: .pcm16k)) {
+            XCTAssertEqual($0 as? PhoneSyncAudioDecoder.Failure, .tooShort)
+        }
+        let tenMinutes = Int(PhoneSyncAudioDecoder.maxSeconds * 16_000)
+        XCTAssertEqual(
+            try PhoneSyncAudioDecoder.decode(Data(count: tenMinutes * 2), format: .pcm16k).count, tenMinutes,
+            "exactly ten minutes is taken")
+        XCTAssertThrowsError(try PhoneSyncAudioDecoder.decode(Data(count: (tenMinutes + 1) * 2), format: .pcm16k)) {
+            XCTAssertEqual($0 as? PhoneSyncAudioDecoder.Failure, .tooLong)
+        }
+
+        // A 16 kHz mono WAV comes back sample for sample.
+        let speech = tone(440, seconds: 1, sampleRate: 16_000)
+        let same = try PhoneSyncAudioDecoder.decode(wav([speech], sampleRate: 16_000), format: .wav, temporaryDirectory: directory)
+        XCTAssertEqual(same.count, 16_000)
+        for (decoded, sent) in zip(same, speech) { XCTAssertEqual(decoded, Float(sent) / 32_768, accuracy: 0.0005) }
+        XCTAssertEqual(files(in: directory), [], "the file is gone once the audio is read")
+
+        // 44.1 kHz stereo, a tone on the left and silence on the right: resampled, and the two
+        // sides averaged, so the tone comes back at half its size rather than whole or missing.
+        let left = tone(440, seconds: 2, sampleRate: 44_100)
+        let stereo = wav([left, [Int16](repeating: 0, count: left.count)], sampleRate: 44_100)
+        let mixed = try PhoneSyncAudioDecoder.decode(stereo, format: .wav, temporaryDirectory: directory)
+        XCTAssertEqual(Double(mixed.count), 32_000, accuracy: 80)
+        XCTAssertEqual(Double(mixed[4_000..<28_000].map(abs).max() ?? 0), 0.25, accuracy: 0.02)
+        XCTAssertEqual(Double(crossings(Array(mixed[4_000..<28_000]))), 2 * 440 * 1.5, accuracy: 6, "still 440 Hz")
+        XCTAssertEqual(files(in: directory), [])
+
+        // 48 kHz mono, the rate an iPhone's microphone records at.
+        let fortyEight = try PhoneSyncAudioDecoder.decode(
+            wav([tone(440, seconds: 1.5, sampleRate: 48_000)], sampleRate: 48_000), format: .wav,
+            temporaryDirectory: directory)
+        XCTAssertEqual(Double(fortyEight.count), 24_000, accuracy: 80)
+        XCTAssertEqual(Double(fortyEight[4_000..<20_000].map(abs).max() ?? 0), 0.5, accuracy: 0.03)
+
+        // AAC in an MPEG-4 file.
+        let aac = try PhoneSyncAudioDecoder.decode(try m4a(seconds: 2), format: .m4a, temporaryDirectory: directory)
+        XCTAssertEqual(Double(aac.count) / 16_000, 2, accuracy: 0.2)
+        XCTAssertEqual(Double(aac[8_000..<24_000].map(abs).max() ?? 0), 0.5, accuracy: 0.06)
+        XCTAssertEqual(Double(crossings(Array(aac[8_000..<24_000]))), 880, accuracy: 8)
+        XCTAssertEqual(files(in: directory), [])
+
+        // While the file exists only this user can read it, and it is in the directory asked for.
+        var seen: [URL] = []
+        var mode = 0
+        _ = try PhoneSyncAudioDecoder.file(
+            wav([speech], sampleRate: 16_000), pathExtension: "wav", directory: directory,
+            written: { url in
+                seen.append(url)
+                mode = ((try? FileManager.default.attributesOfItem(atPath: url.path))?[.posixPermissions] as? NSNumber)?
+                    .intValue ?? -1
+            })
+        XCTAssertEqual(seen.count, 1)
+        XCTAssertEqual(seen.first?.deletingLastPathComponent().standardizedFileURL, directory.standardizedFileURL)
+        XCTAssertEqual(seen.first?.pathExtension, "wav")
+        XCTAssertEqual(mode, 0o600)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: try XCTUnwrap(seen.first).path))
+
+        // Whatever goes wrong, nothing is left behind either.
+        for (name, data, failure) in [
+            ("noise", Data((0..<4_096).map { UInt8(truncatingIfNeeded: $0 &* 31) }), PhoneSyncAudioDecoder.Failure.invalid),
+            ("a header and nothing else", wav([[]], sampleRate: 16_000), .tooShort),
+            ("30 ms", wav([tone(440, seconds: 0.03, sampleRate: 44_100)], sampleRate: 44_100), .tooShort),
+            ("ten minutes and a second", wav([[Int16](repeating: 0, count: 601 * 8_000)], sampleRate: 8_000), .tooLong),
+        ] {
+            XCTAssertThrowsError(
+                try PhoneSyncAudioDecoder.decode(data, format: .wav, temporaryDirectory: directory), name
+            ) { XCTAssertEqual($0 as? PhoneSyncAudioDecoder.Failure, failure, name) }
+            XCTAssertEqual(files(in: directory), [], name)
+        }
+        XCTAssertThrowsError(try PhoneSyncAudioDecoder.decode(Data([1, 2, 3]), format: .m4a, temporaryDirectory: directory)) {
+            XCTAssertEqual($0 as? PhoneSyncAudioDecoder.Failure, .invalid)
+        }
+        XCTAssertThrowsError(
+            try PhoneSyncAudioDecoder.decode(wav([speech], sampleRate: 16_000), format: .wav, temporaryDirectory: nowhere)
+        ) { XCTAssertEqual($0 as? PhoneSyncAudioDecoder.Failure, .storage, "nowhere to put the file is this Mac's fault") }
+        XCTAssertEqual(files(in: directory), [])
+    }
+
+    func testTranscribeRunsPCMAndWAVThroughThisMacsPipeline() async throws {
+        let rig = makeRig()
+        let token = try await pair(rig)
+        XCTAssertEqual(PhoneSyncComputeRoute.transcribe, "/v1/compute/transcribe")
+
+        // pcm16k with nothing optional: every switch on, standard style.
+        let ints = tone(440, seconds: 1, sampleRate: 16_000)
+        let plain = try await transcribe(rig, token: token, transcribeBody(pcm(ints)))
+        XCTAssertEqual(plain.status, 200, String(decoding: plain.body, as: UTF8.self))
+        let json = try object(plain)
+        XCTAssertEqual(Set(json.keys), transcribeKeys)
+        XCTAssertEqual(json["rawText"] as? String, "um ship it on thursday")
+        XCTAssertEqual(json["formattedText"] as? String, "Ship it on Thursday.")
+        XCTAssertEqual(json["macName"] as? String, "Raj’s MacBook Pro")
+        XCTAssertEqual(json["asrModel"] as? String, "Parakeet v3")
+        XCTAssertEqual(json["llmModel"] as? String, "Gemma 4 E2B (MLX)")
+        XCTAssertEqual(json["polishApplied"] as? Bool, true)
+        XCTAssertEqual(json["audioSeconds"] as? Double, 1)
+        let timings = try XCTUnwrap(json["timingsMs"] as? [String: Int])
+        XCTAssertEqual(Set(timings.keys), ["decode", "asr", "neural", "polish", "total"])
+        XCTAssertEqual(timings["asr"], 185)
+        XCTAssertEqual(timings["neural"], 19)
+        XCTAssertEqual(timings["polish"], 190)
+        XCTAssertGreaterThanOrEqual(try XCTUnwrap(timings["total"]), try XCTUnwrap(timings["decode"]))
+
+        let first = try XCTUnwrap(rig.compute.with { $0.transcribeJobs.first })
+        XCTAssertEqual(first.samples.count, 16_000)
+        XCTAssertEqual(first.samples, ints.map { Float($0) / 32_768 }, "the samples the iPhone sent, exactly")
+        XCTAssertEqual(first.options, PhoneSyncComputeOptions())
+        XCTAssertTrue(first.options.wantsPolish)
+
+        // WAV with every option set, and a request id to get back.
+        let body = transcribeBody(wav([tone(440, seconds: 2, sampleRate: 44_100)], sampleRate: 44_100), format: "wav", [
+            "requestId": "REQ-7", "style": "Chat", "removeFillers": false, "cleanRestarts": false,
+            "smartPunctuation": false, "autoCapitalization": false, "enablePolish": false,
+        ])
+        let fromWAV = try await transcribe(rig, token: token, body)
+        XCTAssertEqual(fromWAV.status, 200, String(decoding: fromWAV.body, as: UTF8.self))
+        let wavJSON = try object(fromWAV)
+        XCTAssertEqual(Set(wavJSON.keys), transcribeKeys.union(["requestId"]))
+        XCTAssertEqual(wavJSON["requestId"] as? String, "REQ-7")
+        XCTAssertEqual(try XCTUnwrap(wavJSON["audioSeconds"] as? Double), 2, accuracy: 0.02)
+        let second = try XCTUnwrap(rig.compute.with { $0.transcribeJobs.last })
+        XCTAssertEqual(Double(second.samples.count), 32_000, accuracy: 80, "resampled to 16 kHz before the model sees it")
+        XCTAssertEqual(second.options.style, .chat)
+        XCTAssertEqual(
+            second.options.formatting,
+            Formatter.Options(
+                removeFillers: false, cleanRestarts: false, spokenPunctuation: false, capitalizeSentences: false))
+        XCTAssertFalse(second.options.enablePolish)
+        XCTAssertFalse(second.options.wantsPolish)
+        XCTAssertEqual(files(in: rig.computeTmp), [], "the WAV was only ever a file for the moment it took to open")
+
+        // AAC, the way the iPhone records, and a style this Mac has never heard of.
+        let fromAAC = try await transcribe(
+            rig, token: token, transcribeBody(try m4a(seconds: 1.5), format: "M4A", ["style": "sonnet"]))
+        XCTAssertEqual(fromAAC.status, 200, String(decoding: fromAAC.body, as: UTF8.self))
+        XCTAssertEqual(try XCTUnwrap(try object(fromAAC)["audioSeconds"] as? Double), 1.5, accuracy: 0.2)
+        XCTAssertEqual(rig.compute.with { $0.transcribeJobs.last?.options.style }, .standard)
+        XCTAssertEqual(files(in: rig.computeTmp), [])
+
+        // A Mac with no LLM answers with `"llmModel": null`, and says polish did not run.
+        rig.compute.with { state in
+            state.output.llmModel = nil
+            state.output.polishApplied = false
+            state.output.polishMs = 0
+        }
+        let bare = try object(try await transcribe(rig, token: token, transcribeBody(oneSecond)))
+        XCTAssertEqual(Set(bare.keys), transcribeKeys)
+        XCTAssertTrue(bare["llmModel"] is NSNull)
+        XCTAssertEqual(bare["polishApplied"] as? Bool, false)
+        XCTAssertEqual(rig.compute.with { $0.transcribeJobs.count }, 4)
+        XCTAssertTrue(rig.engine.computeJobs.isIdle)
+        XCTAssertFalse(
+            FileManager.default.fileExists(atPath: rig.historyURL.path),
+            "a dictation made on an iPhone is the iPhone's to keep: nothing is added to this Mac's history")
+
+        // Only asking for all three of fillers, punctuation and capitals lets the LLM run.
+        var options = PhoneSyncComputeOptions()
+        XCTAssertTrue(options.wantsPolish)
+        options.formatting.capitalizeSentences = false
+        XCTAssertFalse(options.wantsPolish)
+        options.formatting = Formatter.Options(cleanRestarts: false)
+        XCTAssertTrue(options.wantsPolish, "restarts are not the LLM's to undo")
+        options.enablePolish = false
+        XCTAssertFalse(options.wantsPolish)
+    }
+
+    func testTranscribeTurnsAwayEveryoneAndEverythingItShould() async throws {
+        let rig = makeRig()
+        let token = try await pair(rig)
+        let good = transcribeBody(oneSecond)
+
+        let anonymous = try await transcribe(rig, token: nil, good)
+        XCTAssertEqual(anonymous.status, 401)
+        XCTAssertEqual(anonymous.headers["WWW-Authenticate"], "Bearer")
+        for bad in [PhoneSyncCrypto.makeToken(), String(token.dropLast()), token.uppercased(), ""] {
+            let response = try await transcribe(rig, token: bad, good)
+            XCTAssertEqual(response.status, 401, bad)
+        }
+        var fromBrowser = try request("POST", PhoneSyncComputeRoute.transcribe, token: token, json: good)
+        fromBrowser.headers["origin"] = "https://evil.example"
+        let browser = await rig.engine.respond(to: fromBrowser, connection: connection)
+        XCTAssertEqual(browser.status, 403)
+        let wrongMethod = await rig.engine.respond(
+            to: try request("GET", PhoneSyncComputeRoute.transcribe, token: token), connection: connection)
+        XCTAssertEqual(wrongMethod.status, 405)
+        XCTAssertEqual(wrongMethod.headers["Allow"], "POST")
+
+        // Switched off in Settings.
+        rig.app.config.phoneSyncComputeEnabled = false
+        let disabled = try await transcribe(rig, token: token, good)
+        XCTAssertEqual(disabled.status, 403)
+        XCTAssertEqual(
+            try refusal(disabled), ["error": "Compute offload is disabled on this Mac", "code": "disabled"])
+        rig.app.config.phoneSyncComputeEnabled = true
+
+        // Requests that are not well formed.
+        var notJSON = try request("POST", PhoneSyncComputeRoute.transcribe, token: token)
+        notJSON.body = Data("audio=abc".utf8)
+        let garbled = await rig.engine.respond(to: notJSON, connection: connection)
+        XCTAssertEqual(garbled.status, 400)
+        XCTAssertEqual(try refusal(garbled)["code"], "invalid_request")
+        let malformed: [(String, [String: Any], String)] = [
+            ("no audio", ["format": "pcm16k", "sampleRate": 16_000], "invalid_request"),
+            ("no format", ["audioBase64": oneSecond.base64EncodedString()], "invalid_request"),
+            ("a format this Mac cannot read", transcribeBody(oneSecond, format: "opus"), "unsupported_format"),
+            ("pcm16k without its rate", ["format": "pcm16k", "audioBase64": oneSecond.base64EncodedString()], "invalid_request"),
+            ("pcm16k at another rate", transcribeBody(oneSecond, ["sampleRate": 44_100]), "invalid_request"),
+            ("empty audio", transcribeBody(Data()), "invalid_audio"),
+            ("not base64", ["format": "wav", "audioBase64": "!!!!"], "invalid_audio"),
+            ("half a sample", transcribeBody(oneSecond + Data([7])), "invalid_audio"),
+            ("a WAV that is not one", transcribeBody(Data(repeating: 0x5A, count: 4_096), format: "wav"), "invalid_audio"),
+            ("an m4a that is not one", transcribeBody(Data(repeating: 0x5A, count: 4_096), format: "m4a"), "invalid_audio"),
+            ("40 ms", transcribeBody(pcm([Int16](repeating: 0, count: 640))), "audio_too_short"),
+            (
+                "ten minutes and a second",
+                transcribeBody(wav([[Int16](repeating: 0, count: 601 * 8_000)], sampleRate: 8_000), format: "wav"),
+                "audio_too_long"
+            ),
+        ]
+        for (name, body, code) in malformed {
+            let response = try await transcribe(rig, token: token, body)
+            XCTAssertEqual(response.status, 400, name)
+            XCTAssertEqual(try refusal(response)["code"], code, name)
+            XCTAssertEqual(Set(try refusal(response).keys), ["error", "code"], name)
+        }
+        XCTAssertEqual(files(in: rig.computeTmp), [], "a file that could not be read is not kept either")
+
+        // More than 16 MB is refused whole, whoever sent it.
+        var huge = try request("POST", PhoneSyncComputeRoute.transcribe, token: token)
+        huge.body = Data(count: PhoneSyncProtocol.maxComputeBodyBytes + 1)
+        let tooBig = await rig.engine.respond(to: huge, connection: connection)
+        XCTAssertEqual(tooBig.status, 413)
+        XCTAssertEqual(try refusal(tooBig), ["error": "Request body is larger than 16 MB", "code": "too_large"])
+
+        XCTAssertTrue(rig.compute.with { $0.transcribeJobs.isEmpty }, "none of that reached the speech model")
+
+        // The speech model is still loading.
+        rig.compute.with { $0.ready = false }
+        let loading = try await transcribe(rig, token: token, good)
+        XCTAssertEqual(loading.status, 503)
+        XCTAssertEqual(try refusal(loading)["code"], "unavailable")
+        rig.compute.with { $0.ready = true }
+        rig.compute.with { $0.error = PhoneSyncComputeFailure.unavailable }
+        let gone = try await transcribe(rig, token: token, good)
+        XCTAssertEqual(gone.status, 503)
+        XCTAssertEqual(try refusal(gone)["code"], "unavailable")
+
+        // Something broke inside: the reply says so and nothing more.
+        struct Secret: LocalizedError {
+            var errorDescription: String? { "the quarterly numbers are down eleven percent" }
+        }
+        rig.compute.with { $0.error = Secret() }
+        let broken = try await transcribe(rig, token: token, good)
+        XCTAssertEqual(broken.status, 500)
+        XCTAssertEqual(try refusal(broken), ["error": "Transcription failed on this Mac", "code": "failed"])
+        XCTAssertTrue(rig.engine.computeJobs.isIdle, "a failed job gives its slot back")
+    }
+
+    func testTranscribeNeverGetsInTheWayOfADictationOnThisMac() async throws {
+        let rig = makeRig()
+        let token = try await pair(rig)
+        let good = transcribeBody(oneSecond)
+        let busy = ["error": "Mac is busy dictating", "code": "busy"]
+
+        // This Mac is dictating: the iPhone hears so within the half second it is given.
+        rig.compute.with { $0.dictating = true }
+        let started = Date()
+        let declined = try await transcribe(rig, token: token, good)
+        XCTAssertEqual(declined.status, 503)
+        XCTAssertEqual(try refusal(declined), busy)
+        XCTAssertLessThan(Date().timeIntervalSince(started), 1.5)
+        XCTAssertTrue(rig.compute.with { $0.transcribeJobs.isEmpty }, "the recognizer was never asked")
+        XCTAssertEqual(PhoneSyncProtocol.computeBusyWait, 0.5)
+
+        // A dictation that ends within the wait lets the request through, without the request
+        // using up the wait once it has.
+        let patient = makeRig(name: "patient", computeBusyWait: 20)
+        let patientToken = try await pair(patient)
+        patient.compute.with { $0.dictatingChecks = 2 }
+        let waitedFrom = Date()
+        let waited = try await transcribe(patient, token: patientToken, good)
+        XCTAssertEqual(waited.status, 200)
+        XCTAssertEqual(patient.compute.with { $0.transcribeJobs.count }, 1)
+        XCTAssertLessThan(Date().timeIntervalSince(waitedFrom), 5)
+        rig.compute.with { $0.dictating = false }
+
+        // A dictation that starts as the job is handed over, or while the recognizer has it.
+        rig.compute.with { $0.error = PhoneSyncComputeFailure.busy }
+        let raced = try await transcribe(rig, token: token, good)
+        XCTAssertEqual(raced.status, 503)
+        XCTAssertEqual(try refusal(raced), busy)
+        rig.compute.with { $0.error = CancellationError() }
+        let cancelled = try await transcribe(rig, token: token, good)
+        XCTAssertEqual(cancelled.status, 503)
+        XCTAssertEqual(try refusal(cancelled), busy)
+        rig.compute.with { $0.error = nil }
+
+        // A dictation that starts in the middle of an iPhone's job stops that job at once.
+        rig.compute.with { $0.delay = 8 }
+        let before = rig.compute.with { $0.transcribeJobs.count }
+        XCTAssertEqual(before, 2, "the two that raced a dictation got as far as the recognizer")
+        let inFlight = Task { try await self.transcribe(rig, token: token, good) }
+        for _ in 0..<400 where rig.compute.with({ $0.transcribeJobs.count }) == before {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertFalse(rig.engine.computeJobs.isIdle)
+        let interruptedAt = Date()
+        rig.engine.interactiveDictationBegan()
+        let interrupted = try await inFlight.value
+        XCTAssertEqual(interrupted.status, 503)
+        XCTAssertEqual(try refusal(interrupted), busy)
+        XCTAssertLessThan(Date().timeIntervalSince(interruptedAt), 3, "not the eight seconds the job would have taken")
+        XCTAssertEqual(rig.compute.with { $0.cancellations }, 1)
+        XCTAssertTrue(rig.engine.computeJobs.isIdle)
+        rig.engine.interactiveDictationBegan()
+        XCTAssertTrue(rig.engine.computeJobs.isIdle, "with nothing in flight there is nothing to stop")
+
+        // One transcription at a time: a second iPhone is told to look elsewhere, and the first
+        // is not disturbed.
+        rig.compute.with { $0.delay = 0.6 }
+        let count = rig.compute.with { $0.transcribeJobs.count }
+        let first = Task { try await self.transcribe(rig, token: token, good) }
+        for _ in 0..<400 where rig.compute.with({ $0.transcribeJobs.count }) == count {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        let second = try await transcribe(rig, token: token, good)
+        XCTAssertEqual(second.status, 503)
+        XCTAssertEqual(try refusal(second)["code"], "busy")
+        let finished = try await first.value
+        XCTAssertEqual(finished.status, 200)
+        XCTAssertEqual(rig.compute.with { $0.transcribeJobs.count }, count + 1)
+        XCTAssertEqual(rig.compute.with { $0.cancellations }, 1, "nobody stopped the first one")
+    }
+
+    func testComputeJobsHoldOneSlotPerKindAndStopOnDemand() {
+        let jobs = PhoneSyncComputeJobs()
+        XCTAssertTrue(jobs.isIdle)
+        let transcription = jobs.begin(.transcribe)
+        XCTAssertNotNil(transcription)
+        XCTAssertNil(jobs.begin(.transcribe), "one transcription at a time")
+        let polishing = jobs.begin(.polish)
+        XCTAssertNotNil(polishing, "a polish does not wait for a transcription")
+        XCTAssertFalse(jobs.isIdle)
+
+        var stopped: [String] = []
+        jobs.attach(transcription!) { stopped.append("transcribe") }
+        XCTAssertEqual(jobs.cancelAll(), 2)
+        XCTAssertEqual(stopped, ["transcribe"])
+        // A job that was told to stop before it could say how is stopped the moment it does.
+        jobs.attach(polishing!) { stopped.append("polish") }
+        XCTAssertEqual(stopped, ["transcribe", "polish"])
+        XCTAssertTrue(jobs.end(.transcribe, transcription!), "it was stopped")
+        XCTAssertTrue(jobs.end(.polish, polishing!))
+        XCTAssertTrue(jobs.isIdle)
+
+        let next = jobs.begin(.transcribe)
+        XCTAssertNotNil(next)
+        XCTAssertFalse(jobs.end(.transcribe, next!), "this one ran to its end")
+        XCTAssertEqual(jobs.cancelAll(), 0)
+    }
+
+    func testPolishSendsTextThroughTheLocalLLMAndRefusesTheRest() async throws {
+        let rig = makeRig()
+        let token = try await pair(rig)
+        XCTAssertEqual(PhoneSyncComputeRoute.polish, "/v1/compute/polish")
+        let text = "so um i think we should ship the new build on thursday"
+
+        rig.compute.with { $0.polished = "I think we should ship the new build on Thursday." }
+        let response = try await polish(rig, token: token, ["text": text, "style": "email"])
+        XCTAssertEqual(response.status, 200, String(decoding: response.body, as: UTF8.self))
+        let json = try object(response)
+        XCTAssertEqual(Set(json.keys), polishKeys)
+        XCTAssertEqual(json["formattedText"] as? String, "I think we should ship the new build on Thursday.")
+        XCTAssertEqual(json["polished"] as? Bool, true)
+        XCTAssertEqual(json["macName"] as? String, "Raj’s MacBook Pro")
+        XCTAssertEqual(json["llmModel"] as? String, "Gemma 4 E2B (MLX)")
+        XCTAssertGreaterThanOrEqual(try XCTUnwrap(json["ms"] as? Int), 0)
+        XCTAssertEqual(rig.compute.with { $0.polishJobs }, [PhoneSyncPolishJob(text: text, style: .email)])
+
+        // No LLM on this Mac, or an edit it would not stand behind: the text comes back as sent.
+        rig.compute.with { state in
+            state.polished = nil
+            state.status.llmModel = nil
+        }
+        let unchanged = try object(try await polish(rig, token: token, ["text": text]))
+        XCTAssertEqual(Set(unchanged.keys), polishKeys)
+        XCTAssertEqual(unchanged["formattedText"] as? String, text)
+        XCTAssertEqual(unchanged["polished"] as? Bool, false)
+        XCTAssertTrue(unchanged["llmModel"] is NSNull)
+        XCTAssertEqual(rig.compute.with { $0.polishJobs.last?.style }, .standard)
+
+        // Text is taken up to 100 KB, counted in bytes.
+        let limit = PhoneSyncProtocol.maxComputeTextBytes
+        XCTAssertEqual(limit, 100 * 1024)
+        let full = try await polish(rig, token: token, ["text": String(repeating: "a", count: limit)])
+        XCTAssertEqual(full.status, 200)
+        let handled = rig.compute.with { $0.polishJobs.count }
+        for (name, body, code) in [
+            ("one byte over", ["text": String(repeating: "a", count: limit + 1)] as [String: Any], "text_too_long"),
+            ("fewer characters but more bytes", ["text": String(repeating: "é", count: limit / 2 + 1)], "text_too_long"),
+            ("empty", ["text": ""], "empty_text"),
+            ("only spaces", ["text": " \n\t "], "empty_text"),
+            ("no text", ["style": "chat"], "invalid_request"),
+            ("text that is not text", ["text": 42], "invalid_request"),
+        ] {
+            let refused = try await polish(rig, token: token, body)
+            XCTAssertEqual(refused.status, 400, name)
+            XCTAssertEqual(try refusal(refused)["code"], code, name)
+        }
+        var notJSON = try request("POST", PhoneSyncComputeRoute.polish, token: token)
+        notJSON.body = Data("text=hello".utf8)
+        let garbled = await rig.engine.respond(to: notJSON, connection: connection)
+        XCTAssertEqual(garbled.status, 400)
+        XCTAssertEqual(rig.compute.with { $0.polishJobs.count }, handled, "none of that reached the LLM")
+
+        // Who may ask.
+        let anonymous = try await polish(rig, token: nil, ["text": text])
+        XCTAssertEqual(anonymous.status, 401)
+        XCTAssertEqual(anonymous.headers["WWW-Authenticate"], "Bearer")
+        let forged = try await polish(rig, token: PhoneSyncCrypto.makeToken(), ["text": text])
+        XCTAssertEqual(forged.status, 401)
+        var fromBrowser = try request("POST", PhoneSyncComputeRoute.polish, token: token, json: ["text": text])
+        fromBrowser.headers["origin"] = "https://evil.example"
+        let browser = await rig.engine.respond(to: fromBrowser, connection: connection)
+        XCTAssertEqual(browser.status, 403)
+        let wrongMethod = await rig.engine.respond(
+            to: try request("GET", PhoneSyncComputeRoute.polish, token: token), connection: connection)
+        XCTAssertEqual(wrongMethod.status, 405)
+        XCTAssertEqual(wrongMethod.headers["Allow"], "POST")
+
+        rig.app.config.phoneSyncComputeEnabled = false
+        let disabled = try await polish(rig, token: token, ["text": text])
+        XCTAssertEqual(disabled.status, 403)
+        XCTAssertEqual(
+            try refusal(disabled), ["error": "Compute offload is disabled on this Mac", "code": "disabled"])
+        rig.app.config.phoneSyncComputeEnabled = true
+
+        // The LLM is this Mac's first: while it dictates, an iPhone's polish waits its turn.
+        rig.compute.with { $0.dictating = true }
+        let busy = try await polish(rig, token: token, ["text": text])
+        XCTAssertEqual(busy.status, 503)
+        XCTAssertEqual(try refusal(busy), ["error": "Mac is busy dictating", "code": "busy"])
+        rig.compute.with { $0.dictating = false }
+        XCTAssertEqual(rig.compute.with { $0.polishJobs.count }, handled)
+        XCTAssertTrue(rig.engine.computeJobs.isIdle)
+    }
+
+    func testOnlyAPairedIPhoneSendingAudioGetsTheLargerBodyLimit() async throws {
+        let rig = makeRig()
+        let token = try await pair(rig)
+        let small = PhoneSyncProtocol.maxBodyBytes
+        let large = PhoneSyncProtocol.maxComputeBodyBytes
+        XCTAssertEqual(small, 2 * 1024 * 1024)
+        XCTAssertEqual(large, 16 * 1024 * 1024)
+
+        func head(_ method: String, _ path: String, token: String?, origin: String? = nil) -> PhoneSyncHTTPRequest {
+            var headers: [String: String] = [:]
+            if let token { headers["authorization"] = "Bearer \(token)" }
+            if let origin { headers["origin"] = origin }
+            return PhoneSyncHTTPRequest(method: method, path: path, headers: headers)
+        }
+        let transcribe = PhoneSyncComputeRoute.transcribe
+        XCTAssertEqual(rig.engine.bodyLimit(for: head("POST", transcribe, token: token)), large)
+        XCTAssertEqual(rig.engine.bodyLimit(for: head("POST", transcribe, token: nil)), small, "not paired")
+        XCTAssertEqual(rig.engine.bodyLimit(for: head("POST", transcribe, token: PhoneSyncCrypto.makeToken())), small)
+        XCTAssertEqual(
+            rig.engine.bodyLimit(for: head("POST", transcribe, token: token, origin: "https://evil.example")), small)
+        XCTAssertEqual(rig.engine.bodyLimit(for: head("PUT", transcribe, token: token)), small)
+        for path in ["/v1/sync", "/v1/logs", "/v1/paste", "/v1/pair", PhoneSyncComputeRoute.polish, "/v1/compute/transcribe/x"] {
+            XCTAssertEqual(rig.engine.bodyLimit(for: head("POST", path, token: token)), small, path)
+        }
+        rig.engine.devices.unpair(deviceId: "IPHONE-1")
+        XCTAssertEqual(rig.engine.bodyLimit(for: head("POST", transcribe, token: token)), small, "unpaired since")
+
+        // The parser asks before it reads a byte of the body.
+        let again = try await pair(rig)
+        func announce(_ path: String, token: String?, length: Int) -> PhoneSyncHTTPAccumulator.Result {
+            var accumulator = PhoneSyncHTTPAccumulator(bodyLimit: { rig.engine.bodyLimit(for: $0) })
+            let authorization = token.map { "Authorization: Bearer \($0)\r\n" } ?? ""
+            return accumulator.append(Data("POST \(path) HTTP/1.1\r\nHost: x\r\n\(authorization)Content-Length: \(length)\r\n\r\n".utf8))
+        }
+        XCTAssertEqual(announce(transcribe, token: again, length: large), .incomplete, "exactly 16 MB is waited for")
+        XCTAssertEqual(
+            announce(transcribe, token: again, length: large + 1),
+            .failure(status: 413, message: "Request body is larger than 16 MB"))
+        XCTAssertEqual(
+            announce(transcribe, token: nil, length: small + 1),
+            .failure(status: 413, message: "Request body is larger than 2 MB"))
+        XCTAssertEqual(announce(transcribe, token: token, length: small + 1), .failure(
+            status: 413, message: "Request body is larger than 2 MB"), "the token that was unpaired")
+        for path in ["/v1/sync", "/v1/logs", "/v1/paste", PhoneSyncComputeRoute.polish] {
+            XCTAssertEqual(
+                announce(path, token: again, length: small + 1),
+                .failure(status: 413, message: "Request body is larger than 2 MB"), path)
+            XCTAssertEqual(announce(path, token: again, length: small), .incomplete, path)
+        }
+    }
+
+    func testLoopbackComputeRoundTrip() async throws {
+        let rig = makeRig()
+        let token = try await pair(rig)
+        let (server, port) = try await startServer(rig.engine)
+        defer { server.stop() }
+
+        let ping = try await http("GET", "/v1/ping", port: port)
+        XCTAssertEqual(ping.json["computeAvailable"] as? Bool, true)
+
+        let capabilities = try await http("GET", PhoneSyncComputeRoute.capabilities, port: port, token: token)
+        XCTAssertEqual(capabilities.status, 200)
+        XCTAssertEqual(Set(capabilities.json.keys), capabilityKeys)
+        XCTAssertEqual(capabilities.headers["cache-control"], "no-store")
+        let anonymous = try await http("GET", PhoneSyncComputeRoute.capabilities, port: port)
+        XCTAssertEqual(anonymous.status, 401)
+
+        // A minute and a half of audio is 3.8 MB of JSON: more than any other request may send.
+        let long = pcm([Int16](repeating: 1_000, count: 90 * 16_000))
+        let body = transcribeBody(long, ["requestId": "REQ-LONG"])
+        XCTAssertGreaterThan(try JSONSerialization.data(withJSONObject: body).count, PhoneSyncProtocol.maxBodyBytes)
+        let transcribed = try await http("POST", PhoneSyncComputeRoute.transcribe, port: port, token: token, json: body)
+        XCTAssertEqual(transcribed.status, 200)
+        XCTAssertEqual(Set(transcribed.json.keys), transcribeKeys.union(["requestId"]))
+        XCTAssertEqual(transcribed.json["formattedText"] as? String, "Ship it on Thursday.")
+        XCTAssertEqual(transcribed.json["audioSeconds"] as? Double, 90)
+        XCTAssertEqual(transcribed.headers["cache-control"], "no-store")
+        XCTAssertEqual(rig.compute.with { $0.transcribeJobs.last?.samples.count }, 90 * 16_000)
+
+        // The same bytes from anyone else, or to any other endpoint, stop at 2 MB.
+        let transcribe = PhoneSyncComputeRoute.transcribe
+        let over = PhoneSyncProtocol.maxBodyBytes + 1
+        let stranger = await raw(
+            Data("POST \(transcribe) HTTP/1.1\r\nHost: x\r\nContent-Length: \(over)\r\n\r\n".utf8), port: port)
+        XCTAssertTrue(stranger.hasPrefix("HTTP/1.1 413 "), stranger)
+        XCTAssertTrue(stranger.contains("larger than 2 MB"), stranger)
+        for path in ["/v1/sync", "/v1/logs", "/v1/paste", PhoneSyncComputeRoute.polish] {
+            let reply = await raw(
+                Data("POST \(path) HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer \(token)\r\nContent-Length: \(over)\r\n\r\n".utf8),
+                port: port)
+            XCTAssertTrue(reply.hasPrefix("HTTP/1.1 413 "), "\(path): \(reply)")
+            XCTAssertTrue(reply.contains("larger than 2 MB"), "\(path): \(reply)")
+        }
+        // And a paired iPhone stops at 16 MB, told so before it has sent any of it.
+        let tooMuch = await raw(
+            Data("POST \(transcribe) HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer \(token)\r\nContent-Length: \(PhoneSyncProtocol.maxComputeBodyBytes + 1)\r\n\r\n".utf8),
+            port: port)
+        XCTAssertTrue(tooMuch.hasPrefix("HTTP/1.1 413 Content Too Large\r\n"), tooMuch)
+        XCTAssertTrue(tooMuch.contains("larger than 16 MB"), tooMuch)
+        XCTAssertTrue(tooMuch.contains("Connection: close"), tooMuch)
+
+        rig.compute.with { $0.polished = "Ship it on Thursday." }
+        let polished = try await http(
+            "POST", PhoneSyncComputeRoute.polish, port: port, token: token, json: ["text": "um ship it on thursday you know"])
+        XCTAssertEqual(polished.status, 200)
+        XCTAssertEqual(Set(polished.json.keys), polishKeys)
+        XCTAssertEqual(polished.json["formattedText"] as? String, "Ship it on Thursday.")
+
+        rig.compute.with { $0.dictating = true }
+        let busy = try await http("POST", transcribe, port: port, token: token, json: transcribeBody(oneSecond))
+        XCTAssertEqual(busy.status, 503)
+        XCTAssertEqual(busy.json["code"] as? String, "busy")
+        rig.compute.with { $0.dictating = false }
+
+        let browser = await raw(
+            Data("GET \(PhoneSyncComputeRoute.capabilities) HTTP/1.1\r\nHost: x\r\nOrigin: https://evil.example\r\nAuthorization: Bearer \(token)\r\n\r\n".utf8),
+            port: port)
+        XCTAssertTrue(browser.hasPrefix("HTTP/1.1 403 "), browser)
+
+        // The ordinary endpoints are as they were.
+        let synced = try await http(
+            "POST", "/v1/sync", port: port, token: token, json: ["deviceId": "IPHONE-1", "since": 0])
+        XCTAssertEqual(synced.status, 200)
+        XCTAssertNotNil(synced.json["compute"] as? [String: Any])
+
+        // A request whose connection ends before its answer is ready (iPhone Sync turned off,
+        // here) does not keep the speech model busy for an answer nobody will get.
+        rig.compute.with { $0.delay = 30 }
+        let jobs = rig.compute.with { $0.transcribeJobs.count }
+        let abandoned = Task {
+            try? await self.http("POST", transcribe, port: port, token: token, json: self.transcribeBody(self.oneSecond))
+        }
+        for _ in 0..<400 where rig.compute.with({ $0.transcribeJobs.count }) == jobs {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertFalse(rig.engine.computeJobs.isIdle)
+        server.stop()
+        for _ in 0..<400 where !rig.engine.computeJobs.isIdle {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertTrue(rig.engine.computeJobs.isIdle)
+        XCTAssertEqual(rig.compute.with { $0.cancellations }, 1)
+        let answer = await abandoned.value
+        XCTAssertNil(answer?.json["formattedText"], "nobody got a transcript out of it")
+    }
+
+    /// Everything `Log.info` wrote to stderr while `body` ran.
+    private func capturingLog(_ body: () async throws -> Void) async throws -> String {
+        let url = tmp.appendingPathComponent("stderr-\(UUID().uuidString.prefix(6)).log")
+        FileManager.default.createFile(atPath: url.path, contents: nil)
+        fflush(stderr)
+        let saved = dup(STDERR_FILENO)
+        let descriptor = open(url.path, O_WRONLY | O_APPEND)
+        XCTAssertGreaterThanOrEqual(descriptor, 0)
+        dup2(descriptor, STDERR_FILENO)
+        close(descriptor)
+        defer {
+            fflush(stderr)
+            dup2(saved, STDERR_FILENO)
+            close(saved)
+        }
+        try await body()
+        // The log is written in order on one queue, so once this line is there, so is the rest.
+        let sentinel = "log-sentinel-\(UUID().uuidString)"
+        Log.info(sentinel)
+        for _ in 0..<500 {
+            let text = (try? String(contentsOf: url, encoding: .utf8)) ?? ""
+            if text.contains(sentinel) { return text }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTFail("the log never caught up")
+        return ""
+    }
+
+    func testComputeLogsCountsAndTimingsAndNeverAWord() async throws {
+        let rig = makeRig()
+        let token = try await pair(rig)
+        let raw = "um the quarterly numbers are down eleven percent"
+        let formatted = "The quarterly numbers are down eleven percent."
+        rig.compute.with { state in
+            state.output.rawText = raw
+            state.output.formattedText = formatted
+            state.polished = "The merger closes on Friday."
+        }
+        let log = try await capturingLog {
+            let transcribed = try await self.transcribe(rig, token: token, self.transcribeBody(self.oneSecond))
+            XCTAssertEqual(transcribed.status, 200)
+            XCTAssertEqual(try self.object(transcribed)["formattedText"] as? String, formatted)
+            let polished = try await self.polish(rig, token: token, ["text": "so the merger closes on friday i think"])
+            XCTAssertEqual(polished.status, 200)
+            rig.compute.with { $0.dictating = true }
+            _ = try await self.transcribe(rig, token: token, self.transcribeBody(self.oneSecond))
+            _ = try await self.polish(rig, token: token, ["text": "the merger closes on friday"])
+            rig.compute.with { $0.dictating = false }
+            struct Secret: LocalizedError {
+                var errorDescription: String? { "merger numbers" }
+            }
+            rig.compute.with { $0.error = Secret() }
+            _ = try await self.transcribe(rig, token: token, self.transcribeBody(self.oneSecond))
+            _ = try await self.polish(rig, token: token, ["text": "the merger closes on friday"])
+        }
+        let lines = log.split(separator: "\n").filter { $0.contains("phone sync: compute") }.map(String.init)
+        XCTAssertEqual(lines.count, 6, log)
+        XCTAssertTrue(
+            lines[0].hasSuffix("phone sync: compute transcribe 1.0s audio → 7 words in "
+                + lines[0].components(separatedBy: " words in ").last!), lines[0])
+        XCTAssertNotNil(
+            lines[0].range(
+                of: #"compute transcribe 1\.0s audio → 7 words in \d+ms \(decode=\d+ms, asr=185ms, neural=19ms, polish=190ms\)$"#,
+                options: .regularExpression), lines[0])
+        XCTAssertNotNil(
+            lines[1].range(of: #"compute polish 8 words in \d+ms \(polished\)$"#, options: .regularExpression), lines[1])
+        XCTAssertTrue(lines[2].hasSuffix("compute transcribe declined (busy)"), lines[2])
+        XCTAssertTrue(lines[3].hasSuffix("compute polish declined (busy)"), lines[3])
+        XCTAssertTrue(lines[4].contains("compute transcribe failed ("), lines[4])
+        XCTAssertTrue(lines[5].contains("compute polish failed ("), lines[5])
+        for word in ["quarterly", "numbers", "eleven", "percent", "merger", "Friday", "friday", "closes"] {
+            XCTAssertFalse(log.contains(word), "“\(word)” reached the log")
+        }
+
+        // The lines are built from numbers alone, so there is nowhere for a word to go.
+        XCTAssertEqual(
+            PhoneSyncComputePipeline.transcribeLogLine(
+                audioSeconds: 18.4, words: 37, totalMs: 412, decodeMs: 8, asrMs: 185, neuralMs: 19, polishMs: 190),
+            "phone sync: compute transcribe 18.4s audio → 37 words in 412ms (decode=8ms, asr=185ms, neural=19ms, polish=190ms)")
+        XCTAssertEqual(
+            PhoneSyncComputePipeline.polishLogLine(words: 12, ms: 180, polished: false),
+            "phone sync: compute polish 12 words in 180ms (unchanged)")
+        // And when the LLM's edit is turned down, the rule is logged without the word it tripped on.
+        XCTAssertEqual(DictationRewriter.rejectionCode("dropped_number:42"), "dropped_number")
+        XCTAssertEqual(DictationRewriter.rejectionCode("unhinted_swap:merger>murder"), "unhinted_swap")
+        XCTAssertEqual(DictationRewriter.rejectionCode("negation_flip"), "negation_flip")
+    }
+
+    func testAnIPhonesSwitchesTurnGroupsOfFormatterPassesOff() {
+        let spoken = "Um, I think we should, uh, ship it today. Let's meet at 5, scratch that, let's meet at 6. Is that okay question mark"
+        XCTAssertEqual(Formatter.format(spoken), Formatter.format(spoken, options: .all), "dictation on this Mac is unchanged")
+        XCTAssertEqual(Formatter.Options.all, Formatter.Options())
+
+        let everything = Formatter.format(spoken)
+        XCTAssertFalse(everything.lowercased().contains("uh"), everything)
+        XCTAssertFalse(everything.contains("at 5"), "the take it took back is gone: \(everything)")
+        XCTAssertTrue(everything.contains("at 6"), everything)
+        XCTAssertFalse(everything.lowercased().contains("question mark"), everything)
+        XCTAssertTrue(everything.hasSuffix("?"), everything)
+
+        let keepsFillers = Formatter.format(spoken, options: Formatter.Options(removeFillers: false))
+        XCTAssertTrue(keepsFillers.lowercased().contains("uh"), keepsFillers)
+        XCTAssertFalse(keepsFillers.contains("at 5"), keepsFillers)
+        XCTAssertTrue(keepsFillers.hasSuffix("?"), keepsFillers)
+
+        let keepsRestarts = Formatter.format(spoken, options: Formatter.Options(cleanRestarts: false))
+        XCTAssertTrue(keepsRestarts.contains("at 5"), keepsRestarts)
+        XCTAssertTrue(keepsRestarts.lowercased().contains("scratch that"), keepsRestarts)
+        XCTAssertFalse(keepsRestarts.lowercased().contains("uh"), keepsRestarts)
+
+        let keepsWords = Formatter.format(spoken, options: Formatter.Options(spokenPunctuation: false))
+        XCTAssertTrue(keepsWords.lowercased().contains("question mark"), keepsWords)
+        XCTAssertFalse(keepsWords.lowercased().contains("uh"), keepsWords)
+
+        XCTAssertEqual(Formatter.tidy("hello there. how are you"), "Hello there. How are you")
+        XCTAssertEqual(Formatter.tidy("hello there. how are you", capitalize: false), "hello there. how are you")
+        let lower = Formatter.format("okay. we ship today", options: Formatter.Options(capitalizeSentences: false))
+        XCTAssertTrue(lower.contains("we ship"), lower)
+        XCTAssertTrue(Formatter.format("okay. we ship today").contains("We ship"))
+
+        // The same switches reach the whole text pass. The neural steps delete fillers and
+        // drop restarts, so with those two off nothing after the formatter touches them.
+        let off = Formatter.Options(
+            removeFillers: false, cleanRestarts: false, spokenPunctuation: false, capitalizeSentences: false)
+        let literal = Dictation.process(from: spoken, format: true, screen: nil, options: off).text
+        XCTAssertTrue(literal.lowercased().contains("uh"), literal)
+        XCTAssertTrue(literal.contains("at 5"), literal)
+        XCTAssertTrue(literal.lowercased().contains("question mark"), literal)
+        XCTAssertEqual(
+            Dictation.process(from: spoken, format: true, useFDT: false, screen: nil).text,
+            Dictation.process(from: spoken, format: true, useFDT: false, screen: nil, options: .all).text)
+    }
+
+    func testThisMacsVocabularyAndReplacementsApplyToAnIPhonesTake() {
+        var config = Config()
+        config.screenContext = false
+        config.vocabulary = ["FluidAudio"]
+        config.replacements = ["my address": "12 Lake Road"]
+        config.snippets = ["sig": "Raj Kumar, Yap"]
+        let profile = FileTranscription(
+            config: config, arguments: [], extra: [], loadLearned: { .empty }, loadSpeakers: { [] },
+            loadPersonal: { [] })
+        XCTAssertEqual(profile.specs.map(\.text).contains("FluidAudio"), true, "listened for in the audio")
+        let off = Formatter.Options(removeFillers: false, cleanRestarts: false)
+        let formatted = PhoneSyncComputePipeline.format(
+            Transcriber.Transcript(text: "check whether Fluid Audio runs and send it to my address"), profile: profile,
+            itn: false, options: off)
+        XCTAssertTrue(formatted.text.contains("FluidAudio"), formatted.text)
+        XCTAssertTrue(formatted.hints.isEmpty)
+        // Replacements and snippets go on last, after the LLM, as in a dictation on this Mac.
+        XCTAssertTrue(formatted.text.contains("my address"), formatted.text)
+        XCTAssertEqual(
+            profile.replacements.apply(to: "Send it to my address. sig"), "Send it to 12 Lake Road. Raj Kumar, Yap")
+    }
+
+    func testLongTextIsPolishedAPieceAtATimeAndKeepsItsLines() async {
+        let sentence = "one two three four five six seven eight nine ten."
+        let paragraph = Array(repeating: sentence, count: 70).joined(separator: " ")
+        let pieces = PhoneSyncComputePipeline.pieces(of: paragraph, limit: 300)
+        XCTAssertEqual(pieces.map { $0.split(separator: " ").count }, [300, 300, 100])
+        XCTAssertEqual(pieces.joined(separator: " "), paragraph, "nothing is lost between pieces")
+        XCTAssertTrue(pieces.allSatisfy { $0.hasSuffix(".") }, "cut where a sentence ends")
+        XCTAssertEqual(PhoneSyncComputePipeline.pieces(of: "short and sweet", limit: 300), ["short and sweet"])
+        let unbroken = Array(repeating: "word", count: 25).joined(separator: " ")
+        XCTAssertEqual(
+            PhoneSyncComputePipeline.pieces(of: unbroken, limit: 10).map { $0.split(separator: " ").count }, [10, 10, 5])
+        XCTAssertEqual(PhoneSyncComputePipeline.pieces(of: paragraph, limit: 0), [paragraph])
+
+        let text = "first line here\n\n\(paragraph)\n  \nlast line"
+        var asked: [String] = []
+        let result = await PhoneSyncComputePipeline.polishLong(text, budget: 60) { piece in
+            asked.append(piece)
+            return piece.uppercased()
+        }
+        XCTAssertEqual(asked.count, 5, "two short lines and three pieces of the long one")
+        XCTAssertTrue(result.changed)
+        XCTAssertEqual(result.text, "FIRST LINE HERE\n\n\(paragraph.uppercased())\n  \nLAST LINE")
+
+        let untouched = await PhoneSyncComputePipeline.polishLong(text, budget: 60) { $0 }
+        XCTAssertFalse(untouched.changed)
+        XCTAssertEqual(untouched.text, text)
+
+        // Out of time: what was not reached comes back as it was sent.
+        var calls = 0
+        let late = await PhoneSyncComputePipeline.polishLong(text, budget: 0) { piece in
+            calls += 1
+            return piece.uppercased()
+        }
+        XCTAssertEqual(calls, 0)
+        XCTAssertFalse(late.changed)
+        XCTAssertEqual(late.text, text)
+    }
+
+    /// The real thing, end to end: `say` speaks a sentence, and it goes through the engine, the
+    /// decoder, a real Parakeet and this Mac's formatter. Opt-in, since it loads a speech model:
+    /// `YAP_COMPUTE_LIVE=1 swift test --filter testLiveComputeTranscribe`.
+    func testLiveComputeTranscribeWithARealSpeechModel() async throws {
+        guard ProcessInfo.processInfo.environment["YAP_COMPUTE_LIVE"] == "1" else {
+            throw XCTSkip("loads a real speech model; opt in with YAP_COMPUTE_LIVE=1")
+        }
+        let model = ModelID.v3
+        guard model.isCached else { throw XCTSkip("\(model.displayName) is not downloaded on this Mac") }
+        let spoken = tmp.appendingPathComponent("spoken.wav")
+        let say = Process()
+        say.executableURL = URL(fileURLWithPath: "/usr/bin/say")
+        say.arguments = [
+            "-o", spoken.path, "--data-format=LEI16@22050",
+            "Um, I think we should ship the new build on Thursday. Please send the release notes to the whole team.",
+        ]
+        try say.run()
+        say.waitUntilExit()
+        guard say.terminationStatus == 0 else { throw XCTSkip("say could not speak on this Mac") }
+        let audio = try Data(contentsOf: spoken)
+
+        let transcriber = Transcriber(model: model)
+        try await transcriber.load()
+        var config = Config()
+        config.screenContext = false
+        config.localPolish = ProcessInfo.processInfo.environment["YAP_COMPUTE_LIVE_POLISH"] == "1"
+        config.replacements = ["release notes": "RELEASE-NOTES"]
+        let localPolish = config.localPolish
+        let live = PhoneSyncComputeHost(
+            isReady: { true },
+            status: { await PhoneSyncComputePipeline.status(model: model, asrReady: true, localPolish: localPolish) },
+            transcribe: { job in
+                try await PhoneSyncComputePipeline.transcribe(job, context: PhoneSyncComputePipeline.Context(
+                    transcriber: transcriber, config: config, learned: .empty, speakerTerms: [], personalTerms: []))
+            },
+            polish: { await PhoneSyncComputePipeline.polish($0, localPolish: localPolish) },
+            temporaryDirectory: tmp)
+        let app = FakeApp()
+        let engine = PhoneSyncEngine(
+            host: PhoneSyncEngine.Host(
+                readConfig: { app.config }, applyConfig: { app.config = $0 },
+                historyURL: tmp.appendingPathComponent("live-history.jsonl"), macName: { "Live Mac" }, compute: live),
+            devices: PhoneSyncDeviceStore(url: tmp.appendingPathComponent("live-devices.json")),
+            stateURL: tmp.appendingPathComponent("live-state.json"),
+            diagnosticLog: PhoneSyncDiagnosticLog(url: tmp.appendingPathComponent("live-iphone.log")))
+        let code = engine.pairing.begin()
+        let paired = await engine.respond(
+            to: try request("POST", "/v1/pair", json: ["pin": code.pin, "deviceName": "iPhone", "deviceId": "LIVE"]),
+            connection: connection)
+        let token = try XCTUnwrap(try object(paired)["token"] as? String)
+
+        let capabilities = try object(await engine.respond(
+            to: try request("GET", PhoneSyncComputeRoute.capabilities, token: token), connection: connection))
+        print("live capabilities:", capabilities)
+        XCTAssertEqual(capabilities["asrModel"] as? String, "Parakeet v3")
+
+        let response = await engine.respond(
+            to: try request(
+                "POST", PhoneSyncComputeRoute.transcribe, token: token, json: transcribeBody(audio, format: "wav")),
+            connection: connection)
+        XCTAssertEqual(response.status, 200, String(decoding: response.body, as: UTF8.self))
+        let json = try object(response)
+        print("live transcribe:", json)
+        let rawText = try XCTUnwrap(json["rawText"] as? String)
+        let formatted = try XCTUnwrap(json["formattedText"] as? String)
+        XCTAssertTrue(rawText.lowercased().contains("thursday"), rawText)
+        XCTAssertTrue(formatted.contains("Thursday"), formatted)
+        XCTAssertTrue(formatted.contains("RELEASE-NOTES"), "this Mac's replacements applied: \(formatted)")
+        XCTAssertFalse(formatted.lowercased().hasPrefix("um"), "the filler is gone: \(formatted)")
+        XCTAssertGreaterThan(try XCTUnwrap(json["audioSeconds"] as? Double), 3)
+        XCTAssertEqual(files(in: tmp).filter { $0.hasPrefix("yap-compute-") }, [])
+
+        // The same take as raw samples gives the same words.
+        let samples = try PhoneSyncAudioDecoder.decode(audio, format: .wav, temporaryDirectory: tmp)
+        let asPCM = pcm(samples.map { Int16(max(-1, min(1, $0)) * 32_767) })
+        let again = try object(await engine.respond(
+            to: try request("POST", PhoneSyncComputeRoute.transcribe, token: token, json: transcribeBody(asPCM)),
+            connection: connection))
+        print("live transcribe (pcm16k):", again)
+        XCTAssertTrue((again["formattedText"] as? String ?? "").contains("Thursday"))
+
+        let polished = try object(await engine.respond(
+            to: try request(
+                "POST", PhoneSyncComputeRoute.polish, token: token,
+                json: ["text": "so um i think we should ship the new build on thursday"]),
+            connection: connection))
+        print("live polish:", polished)
+        XCTAssertEqual(Set(polished.keys), polishKeys)
+        if localPolish { await SpeechRewriter.shared.shutdown() }
     }
 }

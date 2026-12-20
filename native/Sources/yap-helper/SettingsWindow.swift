@@ -5634,6 +5634,7 @@ private struct SettingsView: View {
         SearchEntry(id: "vibes-mood", sectionID: "vibesMood", title: "Mood analysis & rescan", keywords: "vibes mood model sensevoice emotion download rescan scan meetings analysis retag", category: .vibes),
         SearchEntry(id: "general-feedback", sectionID: "feedback", title: "Feedback & indicators", keywords: "hud floating pill indicator chip sounds clicks history privacy", category: .general),
         SearchEntry(id: "general-iphone", sectionID: "iphone", title: "iPhone Sync", keywords: "iphone ios phone sync pair pairing code pin tailscale wifi bonjour devices unpair dictations vocabulary snippets action button auto-paste autopaste paste", category: .general),
+        SearchEntry(id: "general-iphone-compute", sectionID: "iphone", title: "Allow iPhone compute offload", keywords: "compute offload iphone remote ios phone transcription transcribe polish speech models local llm mac studio macbook", category: .general),
         SearchEntry(id: "general-updates", sectionID: "updates", title: "Software updates", keywords: "update release notes automatic check install version changelog change log what’s new whats new", category: .general),
         SearchEntry(id: "general-app", sectionID: "app", title: "App, login & files", keywords: "start login config json log data folder walkthrough onboarding", category: .general),
     ]

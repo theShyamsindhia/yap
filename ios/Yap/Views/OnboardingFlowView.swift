@@ -23,6 +23,11 @@ struct OnboardingFlowView: View {
     @StateObject private var permissions = OnboardingPermissions()
     @State private var step: Step = .welcome
     @State private var isMovingForward = true
+    /// What was tapped in the Compute Mode picker of the "Pair your Mac" step, if anything.
+    /// Kept here so it is still known after going back a step and forward again.
+    @State private var computeChoice: YapComputeMode.Kind?
+    /// The first Mac was paired on that step, in this run of the guide.
+    @State private var pairedFirstMacInGuide = false
 
     enum Step: Int, CaseIterable {
         case welcome
@@ -43,7 +48,11 @@ struct OnboardingFlowView: View {
                     case .permissions:
                         OnboardingPermissionsStep(permissions: permissions)
                     case .mac:
-                        OnboardingMacStep()
+                        OnboardingMacStep(
+                            selection: computeSelection,
+                            choice: $computeChoice,
+                            pairedFirstMacInGuide: $pairedFirstMacInGuide
+                        )
                     case .triggers:
                         OnboardingTriggersStep()
                     }
@@ -145,7 +154,24 @@ struct OnboardingFlowView: View {
         }
     }
 
+    /// What the Compute Mode picker shows: This iPhone Only until a Mac is paired, then
+    /// Automatic for a first Mac paired here, and whatever is tapped after that.
+    private var computeSelection: YapComputeMode.Kind {
+        YapOnboardingPolicy.computeSelection(
+            saved: sync.computePreference.mode,
+            hasPairedMac: !sync.pairedMacs.isEmpty,
+            choice: computeChoice,
+            pairedFirstMacInGuide: pairedFirstMacInGuide
+        )
+    }
+
     private func advance() {
+        if step == .mac {
+            // "Continue" or "Skip for Now": what the picker shows is saved as a choice.
+            // Skipping with no Mac paired saves This iPhone Only, so a Mac paired later is
+            // not sent any audio until that is asked for.
+            sync.settleOnboardingCompute(selection: computeSelection)
+        }
         guard let next = Step(rawValue: step.rawValue + 1) else {
             finish()
             return
@@ -580,6 +606,12 @@ private struct PermissionRow: View {
 // MARK: - Step 3: Pair Your Mac & Compute
 
 private struct OnboardingMacStep: View {
+    /// What the Compute Mode picker shows.
+    let selection: YapComputeMode.Kind
+    /// What was tapped in it, if anything.
+    @Binding var choice: YapComputeMode.Kind?
+    @Binding var pairedFirstMacInGuide: Bool
+
     @EnvironmentObject private var sync: YapSyncManager
 
     @State private var pairingTarget: MacPairingTarget?
@@ -618,9 +650,16 @@ private struct OnboardingMacStep: View {
             sync.stopBrowsing()
         }
         .onChange(of: macs.count) { old, new in
-            // The first Mac paired here is put to use straight away.
-            if old == 0, new > 0, sync.computePreference.mode == .thisDeviceOnly {
-                sync.setComputeMode(.automatic)
+            if old == 0, new > 0 {
+                // The first Mac paired here moves the picker below to Automatic, where it
+                // can be seen and moved straight back. It is saved by Continue.
+                withAnimation(.snappy(duration: 0.25)) {
+                    choice = nil
+                    pairedFirstMacInGuide = true
+                }
+            } else if new == 0 {
+                pairedFirstMacInGuide = false
+                choice = nil
             }
         }
         .sheet(item: $pairingTarget) { target in
@@ -752,7 +791,7 @@ private struct OnboardingMacStep: View {
                     isSelected: selection == .automatic,
                     isEnabled: !macs.isEmpty
                 ) {
-                    sync.setComputeMode(.automatic)
+                    choose(.automatic)
                 }
                 .accessibilityIdentifier("onboarding_compute_automatic")
 
@@ -761,7 +800,7 @@ private struct OnboardingMacStep: View {
                     OnboardingChoiceRow(
                         title: "Specific Mac · \(mac.macName)",
                         detail: "Always prefers this Mac. Change it in Settings → Compute.",
-                        isSelected: true,
+                        isSelected: selection == .specificMac,
                         isEnabled: true
                     ) {}
                 }
@@ -773,22 +812,38 @@ private struct OnboardingMacStep: View {
                     isSelected: selection == .thisDeviceOnly,
                     isEnabled: true
                 ) {
-                    sync.setComputeMode(.thisDeviceOnly)
+                    choose(.thisDeviceOnly)
                 }
                 .accessibilityIdentifier("onboarding_compute_device")
             }
 
-            Text("You can change this any time in Settings → Compute.")
+            Text(computeFootnote)
                 .font(.footnote)
                 .foregroundStyle(.secondary)
                 .padding(.horizontal, 16)
+                .fixedSize(horizontal: false, vertical: true)
         }
     }
 
-    /// What is in effect: with no Mac paired, everything runs on this iPhone whatever the
-    /// saved choice is, and that is what the picker shows.
-    private var selection: YapComputeMode.Kind {
-        macs.isEmpty ? .thisDeviceOnly : sync.computePreference.mode.kind
+    /// Where audio goes with what is selected, in a line.
+    private var computeFootnote: String {
+        switch selection {
+        case .thisDeviceOnly:
+            return macs.isEmpty
+                ? "With no Mac paired, everything runs on this iPhone. You can change this any time in Settings → Compute."
+                : "Your Mac is paired for sync only. You can change this any time in Settings → Compute."
+        case .automatic, .specificMac:
+            return "What you dictate is sent as audio to your own Mac over your private network, never to third-party servers. You can change this any time in Settings → Compute."
+        }
+    }
+
+    /// A row of the picker was tapped. That is a choice, and it is saved as one at once;
+    /// only the move to Automatic that pairing makes waits for Continue.
+    private func choose(_ kind: YapComputeMode.Kind) {
+        // With no Mac paired there is only one thing it can be, and nothing to choose.
+        guard !macs.isEmpty else { return }
+        choice = kind
+        sync.setComputeMode(kind == .thisDeviceOnly ? .thisDeviceOnly : .automatic)
     }
 
     private func connect(to endpoint: YapSyncEndpoint) {

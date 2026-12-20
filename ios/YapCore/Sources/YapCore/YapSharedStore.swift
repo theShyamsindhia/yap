@@ -560,7 +560,8 @@ public final class YapSharedStore: @unchecked Sendable {
         loadSyncState().macs
     }
 
-    /// Where Yap processes voice. Automatic until the user chooses otherwise.
+    /// Where Yap processes voice. Automatic until the user chooses otherwise; the setup
+    /// guide always saves a choice, and This iPhone Only when it is left with no Mac paired.
     public func loadComputePreference() -> YapComputePreference {
         load(YapComputePreference.self, for: .computePreference) ?? YapComputePreference()
     }

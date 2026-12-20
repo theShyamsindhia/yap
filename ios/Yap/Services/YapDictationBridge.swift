@@ -232,7 +232,14 @@ final class YapAppModel: ObservableObject {
             self?.reloadFromStore()
         }
         // A paired Mac may take a dictation's audio before the on-device models run.
-        speechService.pairedMacCompute = sync.computeHook
+        var computeHook = sync.computeHook
+        // An Action Button or Dynamic Island dictation has to be transcribed, cleaned up and
+        // delivered before its App Intent returns: the Macs get less time for it.
+        computeHook.finishesInsideIntent = { [weak self] in
+            guard let context = self?.context else { return false }
+            return context.isIsland || context.source == .actionButton
+        }
+        speechService.pairedMacCompute = computeHook
         setupDarwinObservers()
         setupLiveActivity()
         refreshKeyboardSetup()

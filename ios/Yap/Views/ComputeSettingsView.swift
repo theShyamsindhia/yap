@@ -59,7 +59,7 @@ struct ComputeSettingsView: View {
             ComputeChoiceRow(
                 title: "Automatic",
                 badge: "Recommended",
-                detail: "Uses your fastest reachable paired Mac (Wi\u{2011}Fi or Tailscale), and falls back to this iPhone seamlessly.",
+                detail: "Uses your highest-priority reachable paired Mac (Wi\u{2011}Fi or Tailscale), and falls back to this iPhone seamlessly.",
                 isSelected: mode == .automatic
             ) {
                 sync.setComputeMode(.automatic)
@@ -126,16 +126,23 @@ struct ComputeSettingsView: View {
         }
     }
 
+    /// Where audio goes in the mode that is selected, and what Privacy Lock has to do with
+    /// it: nothing. It hides what is on screen; it does not keep audio on this iPhone.
     private var modeFooter: String {
         switch mode {
         case .thisDeviceOnly:
-            return "Nothing you dictate is sent to a Mac."
-        case .specificMac where !sync.computePreference.fallbackToDeviceIfUnavailable:
-            return "Without the fallback, a dictation made while that Mac is out of reach is not transcribed."
+            return "Nothing you dictate is sent to a Mac. Audio never leaves this iPhone."
         case .automatic, .specificMac:
-            return macs.isEmpty
-                ? "With no Mac paired, everything runs on this iPhone."
-                : "Audio goes straight to your own Mac over your network, and is never sent anywhere else."
+            guard !macs.isEmpty else {
+                return "With no Mac paired, everything runs on this iPhone."
+            }
+            var lines: [String] = []
+            if mode.kind == .specificMac, !sync.computePreference.fallbackToDeviceIfUnavailable {
+                lines.append("Without the fallback, a dictation made while that Mac is out of reach is not transcribed.")
+            }
+            lines.append("What you dictate is sent as audio straight to your own paired Mac over your private network, and is never sent to third-party servers.")
+            lines.append(YapPrivacyLock.computeNote)
+            return lines.joined(separator: "\n\n")
         }
     }
 
@@ -333,7 +340,7 @@ private struct ComputeMacRow: View {
             }
             Group {
                 if let probe {
-                    YapReachabilityPill(probe: probe)
+                    YapMacStatusPills(probe: probe)
                 } else if isChecking {
                     ProgressView()
                         .controlSize(.small)
@@ -363,10 +370,12 @@ private struct ComputeMacRow: View {
         return "\(position). \(mac.macName)"
     }
 
-    /// "Parakeet TDT v3 · Gemma 4 E2B (MLX)", or why there is nothing to show.
+    /// "Parakeet TDT v3 · Gemma 4 E2B (MLX)", "Parakeet TDT v3 · Mac AI Polish off", or
+    /// why there is nothing to show. A Mac that is only busy still shows its models: the
+    /// pill above says that it is busy.
     private var models: String {
-        if let probe, probe.isReachable, let failure = probe.failure {
-            return failure.summary
+        if let probe, probe.isReachable, let reason = probe.reason, reason != .busy {
+            return reason.summary
         }
         if let summary = mac.capabilities?.modelSummary, !summary.isEmpty {
             return summary

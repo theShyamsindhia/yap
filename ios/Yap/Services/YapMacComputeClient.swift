@@ -9,8 +9,12 @@ struct YapPairedMacComputeHook {
     var isWanted: @MainActor () -> Bool
     /// The user has started talking: find the Mac now, so nothing is spent on it later.
     var prewarm: @MainActor () -> Void
-    /// The captured audio, 16 kHz mono. Returns what became of offering it to a Mac.
-    var run: @MainActor ([Float]) async -> YapComputeOffloadOutcome
+    /// The captured audio, 16 kHz mono, and how long all of the Macs get between them.
+    /// Returns what became of offering it to a Mac, by that deadline at the latest.
+    var run: @MainActor ([Float], TimeInterval) async -> YapComputeOffloadOutcome
+    /// The dictation in progress was started from the Action Button or the Dynamic Island:
+    /// it finishes inside an App Intent's few seconds, wherever Yap happens to be.
+    var finishesInsideIntent: @MainActor () -> Bool = { false }
 }
 
 /// Paired Mac Compute as the app uses it: checks what a Mac can do, and sends a finished
@@ -117,29 +121,35 @@ final class YapMacComputeClient: @unchecked Sendable {
     ///
     /// Returns `nil` when this iPhone should do the work: straight away for "This iPhone
     /// Only" or with no Mac paired, and otherwise once every Mac of the route has been
-    /// asked and none took it (switched off, busy, out of reach, too slow). That is never
-    /// an error to show.
+    /// asked and none took it (switched off, busy, out of reach, too slow), or `deadline`
+    /// has passed. That is never an error to show.
     func transcribeAndPolish(
         samples16k: [Float],
         settings: YapSettings,
         preference: YapComputePreference,
-        pairedMacs: [YapPairedMac]
+        pairedMacs: [YapPairedMac],
+        deadline: TimeInterval = YapComputeTiming.foregroundDeadline
     ) async -> YapRemoteComputeResult? {
         await offload(
             samples16k: samples16k,
             settings: settings,
             preference: preference,
-            pairedMacs: pairedMacs
+            pairedMacs: pairedMacs,
+            deadline: deadline
         ).outcome.result
     }
 
     /// The same, with what led to the outcome. Writes one line to the diagnostic log:
     /// `compute.offload target=2 transport=wifi result=ok ms=412 audio_s=18.4`.
+    ///
+    /// - Parameter deadline: how long all of the Macs get between them, from now. When it
+    ///   passes the request in flight is cancelled and this returns `.runOnDevice`.
     func offload(
         samples16k: [Float],
         settings: YapSettings,
         preference: YapComputePreference,
-        pairedMacs: [YapPairedMac]
+        pairedMacs: [YapPairedMac],
+        deadline: TimeInterval = YapComputeTiming.foregroundDeadline
     ) async -> YapComputeOffloadReport {
         let route = YapComputeRouter.route(preference: preference, pairedMacs: pairedMacs)
         let audioSeconds = YapComputeAudio.seconds(sampleCount: samples16k.count)
@@ -154,6 +164,7 @@ final class YapMacComputeClient: @unchecked Sendable {
             settings: settings,
             knownEndpoints: routes.endpoints,
             unreachable: routes.unreachable,
+            deadline: deadline,
             encode: { format in
                 await Task.detached(priority: .userInitiated) {
                     Self.encode(samples16k, as: format)

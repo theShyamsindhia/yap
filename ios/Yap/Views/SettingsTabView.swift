@@ -211,8 +211,15 @@ struct SettingsTabView: View {
         } header: {
             Text("Privacy")
         } footer: {
-            Text(YapPrivacyLock.explanation)
+            Text(privacyFooter)
         }
+    }
+
+    /// What Privacy Lock hides, and, while a paired Mac may be sent what is dictated, that
+    /// the lock is not what decides that.
+    private var privacyFooter: String {
+        guard sync.computeRoute.usesMac else { return YapPrivacyLock.explanation }
+        return "\(YapPrivacyLock.explanation) It doesn’t change where audio is processed: Mac Compute sends what you dictate to your own paired Mac. To keep audio on this iPhone, choose This iPhone Only in Compute."
     }
 
     private var aboutSection: some View {

@@ -11,8 +11,9 @@ import Foundation
 //   POST /v1/compute/transcribe    YapComputeTranscribeRequest → YapComputeTranscribeResponse
 //   POST /v1/compute/polish        YapComputePolishRequest → YapComputePolishResponse
 //
-// `403` with `code: "disabled"` and `503` with `code: "busy"` are not errors to show: the
-// next Mac is asked, and after the last one this iPhone does the work itself.
+// `403` with `code: "disabled"`, and `503` with `code: "busy"` or `code: "unavailable"`, are
+// not errors to show: the next Mac is asked, and after the last one this iPhone does the
+// work itself.
 
 // MARK: - What a Mac Can Do
 
@@ -29,8 +30,17 @@ public struct YapMacComputeCapabilities: Codable, Equatable, Sendable {
     public var llmModel: String?
     public var llmRunning: Bool
     public var llmInstalled: Bool
+    /// "Local AI Polish" is on in that Mac's settings. `false`: it has a model and polishes
+    /// for nobody. `nil` from a Mac that does not say, which is taken to polish.
+    public var llmEnabled: Bool?
     /// `m4a`, `wav`, `pcm16k`. Empty from a Mac that does not say.
     public var supportsAudioFormats: [String]
+    /// The Mac is dictating, or already working for an iPhone: a request sent now would be
+    /// answered `503 busy`. `nil` from a Mac that does not say.
+    public var busy: Bool?
+
+    /// What stands in for the polish model when the Mac's polish is switched off.
+    public static let polishOffLabel = "Mac AI Polish off"
 
     public init(
         enabled: Bool,
@@ -43,7 +53,9 @@ public struct YapMacComputeCapabilities: Codable, Equatable, Sendable {
         llmModel: String? = nil,
         llmRunning: Bool = false,
         llmInstalled: Bool = false,
-        supportsAudioFormats: [String] = []
+        llmEnabled: Bool? = nil,
+        supportsAudioFormats: [String] = [],
+        busy: Bool? = nil
     ) {
         self.enabled = enabled
         self.macName = macName
@@ -55,7 +67,9 @@ public struct YapMacComputeCapabilities: Codable, Equatable, Sendable {
         self.llmModel = llmModel
         self.llmRunning = llmRunning
         self.llmInstalled = llmInstalled
+        self.llmEnabled = llmEnabled
         self.supportsAudioFormats = supportsAudioFormats
+        self.busy = busy
     }
 
     /// One missing or malformed field costs that field, never the answer.
@@ -72,7 +86,10 @@ public struct YapMacComputeCapabilities: Codable, Equatable, Sendable {
         llmModel = try? c.decodeIfPresent(String.self, forKey: .llmModel)
         llmRunning = (try? c.decodeIfPresent(Bool.self, forKey: .llmRunning)) ?? false
         llmInstalled = (try? c.decodeIfPresent(Bool.self, forKey: .llmInstalled)) ?? false
+        // Left out by a Mac from before it said so: nothing is assumed either way.
+        llmEnabled = try? c.decodeIfPresent(Bool.self, forKey: .llmEnabled)
         supportsAudioFormats = (try? c.decodeIfPresent([String].self, forKey: .supportsAudioFormats)) ?? []
+        busy = try? c.decodeIfPresent(Bool.self, forKey: .busy)
     }
 
     /// Switched on, and its speech model is loaded.
@@ -80,10 +97,23 @@ public struct YapMacComputeCapabilities: Codable, Equatable, Sendable {
         enabled && asrReady
     }
 
-    /// "Parakeet TDT v3 · Gemma 4 E2B (MLX)".
+    /// The model this Mac polishes with. `nil` when it has none, and when its polish is
+    /// switched off: a model that is installed and not used is not shown as doing the work.
+    public var polishModel: String? {
+        guard llmEnabled != false,
+              let model = llmModel?.trimmingCharacters(in: .whitespacesAndNewlines), !model.isEmpty else {
+            return nil
+        }
+        return model
+    }
+
+    /// "Parakeet TDT v3 · Gemma 4 E2B (MLX)", or "Parakeet TDT v3 · Mac AI Polish off" for
+    /// a Mac that says its polish is switched off.
     public var modelSummary: String {
-        [asrModel, llmModel]
-            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+        let speech = asrModel?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let polish = llmEnabled == false ? Self.polishOffLabel : polishModel
+        return [speech, polish]
+            .compactMap { $0 }
             .filter { !$0.isEmpty }
             .joined(separator: " · ")
     }
@@ -656,17 +686,23 @@ public struct YapComputePreference: Codable, Equatable, Sendable {
     /// Paired Mac ids, the one to try first at the front.
     public var macPriorityOrder: [UUID]
     public var offloadAudioFormat: YapOffloadAudioFormat
+    /// A Mac was paired while this was This iPhone Only. Nothing was switched on for it;
+    /// Mac Sync says that Mac Compute is there to be turned on, until the user chooses a
+    /// mode or sends the note away.
+    public var macComputeOfferPending: Bool
 
     public init(
         mode: YapComputeMode = .automatic,
         fallbackToDeviceIfUnavailable: Bool = true,
         macPriorityOrder: [UUID] = [],
-        offloadAudioFormat: YapOffloadAudioFormat = .automatic
+        offloadAudioFormat: YapOffloadAudioFormat = .automatic,
+        macComputeOfferPending: Bool = false
     ) {
         self.mode = mode
         self.fallbackToDeviceIfUnavailable = fallbackToDeviceIfUnavailable
         self.macPriorityOrder = macPriorityOrder
         self.offloadAudioFormat = offloadAudioFormat
+        self.macComputeOfferPending = macComputeOfferPending
     }
 
     public init(from decoder: Decoder) throws {
@@ -675,6 +711,7 @@ public struct YapComputePreference: Codable, Equatable, Sendable {
         fallbackToDeviceIfUnavailable = (try? c.decodeIfPresent(Bool.self, forKey: .fallbackToDeviceIfUnavailable)) ?? true
         macPriorityOrder = (try? c.decodeIfPresent([UUID].self, forKey: .macPriorityOrder)) ?? []
         offloadAudioFormat = (try? c.decodeIfPresent(YapOffloadAudioFormat.self, forKey: .offloadAudioFormat)) ?? .automatic
+        macComputeOfferPending = (try? c.decodeIfPresent(Bool.self, forKey: .macComputeOfferPending)) ?? false
     }
 
     /// Drops Macs that are no longer paired, and a choice of one that is gone.
@@ -687,6 +724,31 @@ public struct YapComputePreference: Codable, Equatable, Sendable {
         if case .specificMac(let id) = mode, !known.contains(id) {
             mode = .automatic
         }
+        // The note is about a paired Mac that is not being used. Without either, it goes.
+        if macs.isEmpty || mode != .thisDeviceOnly {
+            macComputeOfferPending = false
+        }
+    }
+
+    /// A Mac that was not paired before has just been paired, outside the setup guide.
+    /// Pairing is never taken as consent to send audio: on This iPhone Only the mode stays
+    /// exactly that, and the offer to turn Mac Compute on is raised instead.
+    public mutating func noteNewlyPairedMac() {
+        if mode == .thisDeviceOnly {
+            macComputeOfferPending = true
+        }
+    }
+
+    /// The user chose a mode, here or in the setup guide. That answers the offer.
+    public mutating func choose(_ mode: YapComputeMode) {
+        self.mode = mode
+        macComputeOfferPending = false
+    }
+
+    /// Whether Mac Sync shows "Mac Compute available": a Mac is paired that could do the
+    /// work, the mode is This iPhone Only, and the offer has not been answered.
+    public func offersMacCompute(pairedMacs: [YapPairedMac]) -> Bool {
+        macComputeOfferPending && mode == .thisDeviceOnly && !pairedMacs.isEmpty
     }
 }
 
@@ -1078,6 +1140,33 @@ public enum YapComputeAudio {
     }
 }
 
+// MARK: - Pairing PIN
+
+/// The 6-digit PIN a Mac shows to pair an iPhone, as the field on the iPhone treats it.
+public enum YapPairingPIN {
+    public static let length = 6
+
+    /// What is kept of what was typed or pasted: its digits, up to six, as the Mac writes
+    /// them. "123 456" and "123-456" are both 123456, and so is the same PIN typed on a
+    /// number pad that writes its digits another way (١٢٣٤٥٦).
+    public static func digits(in text: String) -> String {
+        let digits = text.compactMap { character -> Character? in
+            guard let value = character.wholeNumberValue, (0...9).contains(value) else { return nil }
+            return Character(String(value))
+        }
+        return String(digits.prefix(length))
+    }
+
+    public static func isComplete(_ pin: String) -> Bool {
+        pin.count == length && pin.allSatisfy { $0.isASCII && $0.isNumber }
+    }
+
+    /// The sixth digit starts the pairing by itself, unless one is already under way.
+    public static func submitsAutomatically(_ pin: String, isPairing: Bool) -> Bool {
+        isComplete(pin) && !isPairing
+    }
+}
+
 // MARK: - Onboarding
 
 /// Whether the setup guide has been through, kept in the shared store.
@@ -1117,5 +1206,58 @@ public enum YapOnboardingPolicy {
     /// The guide is shown at launch only to someone new who has not been through it.
     public static func shouldPresentAtLaunch(state: YapOnboardingState, isExistingUser: Bool) -> Bool {
         !state.hasCompletedOnboarding && !isExistingUser
+    }
+
+    // MARK: Compute Mode in the Guide
+
+    /// What the Compute Mode picker of the "Pair your Mac" step shows.
+    ///
+    /// With no Mac paired it is This iPhone Only, whatever is saved: nothing else can
+    /// happen. A choice made on the step stands. Failing that, a first Mac paired on the
+    /// step moves it to Automatic, in plain sight, where it can be moved straight back.
+    /// Otherwise it is the saved mode.
+    public static func computeSelection(
+        saved: YapComputeMode,
+        hasPairedMac: Bool,
+        choice: YapComputeMode.Kind?,
+        pairedFirstMacInGuide: Bool
+    ) -> YapComputeMode.Kind {
+        guard hasPairedMac else { return .thisDeviceOnly }
+        if let choice { return choice }
+        return pairedFirstMacInGuide ? .automatic : saved.kind
+    }
+
+    /// The mode that leaving the step saves, given what its picker showed. Skipping with
+    /// no Mac paired saves This iPhone Only: a Mac paired later is then not used until the
+    /// user says so.
+    public static func computeMode(
+        leavingWith selection: YapComputeMode.Kind,
+        saved: YapComputeMode,
+        hasPairedMac: Bool
+    ) -> YapComputeMode {
+        guard hasPairedMac else { return .thisDeviceOnly }
+        switch selection {
+        case .thisDeviceOnly:
+            return .thisDeviceOnly
+        case .automatic:
+            return .automatic
+        case .specificMac:
+            // The guide does not pick a Mac; it only keeps one that was already chosen.
+            if case .specificMac = saved { return saved }
+            return .automatic
+        }
+    }
+}
+
+public extension YapComputePreference {
+    /// "Continue" or "Skip for Now" on the "Pair your Mac" step: what its picker showed
+    /// becomes the saved mode, as a choice the user made.
+    mutating func settleOnboarding(selection: YapComputeMode.Kind, pairedMacs: [YapPairedMac]) {
+        choose(YapOnboardingPolicy.computeMode(
+            leavingWith: selection,
+            saved: mode,
+            hasPairedMac: !pairedMacs.isEmpty
+        ))
+        prune(to: pairedMacs)
     }
 }

@@ -141,6 +141,13 @@ struct MacSyncView: View {
         }
 
         Section {
+            if sync.offersMacCompute {
+                MacComputeOfferRow {
+                    withAnimation {
+                        sync.dismissMacComputeOffer()
+                    }
+                }
+            }
             NavigationLink {
                 ComputeSettingsView()
             } label: {
@@ -152,7 +159,9 @@ struct MacSyncView: View {
             }
             .accessibilityIdentifier("mac_sync_compute")
         } footer: {
-            Text("A paired Mac can also transcribe and clean up what you dictate, with its own models.")
+            Text(sync.computePreference.mode == .thisDeviceOnly
+                ? "A paired Mac can also transcribe and clean up what you dictate, with its own models. It is off: audio stays on this iPhone."
+                : "A paired Mac can also transcribe and clean up what you dictate, with its own models.")
         }
     }
 
@@ -194,6 +203,47 @@ struct MacSyncView: View {
     }
 }
 
+// MARK: - Mac Compute Is There to Be Turned On
+
+/// Shown in Mac Sync after a Mac is paired while Yap is on This iPhone Only. Pairing did not
+/// switch anything on: this says what could be, and where. It goes when a mode is chosen
+/// in Compute, or when it is sent away.
+private struct MacComputeOfferRow: View {
+    let onDismiss: () -> Void
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 12) {
+            Image(systemName: "bolt")
+                .foregroundStyle(.secondary)
+                .frame(width: 24)
+                .padding(.top, 1)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Mac Compute available")
+                    .font(.subheadline.weight(.semibold))
+                Text("Enable Automatic in Settings → Compute to let your Mac transcribe what you dictate. Until you do, audio stays on this iPhone.")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .accessibilityElement(children: .combine)
+            Spacer(minLength: 4)
+            Button(action: onDismiss) {
+                Image(systemName: "xmark")
+                    .font(.footnote.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 30, height: 30)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.borderless)
+            .accessibilityLabel("Dismiss")
+            .accessibilityIdentifier("mac_sync_compute_offer_dismiss")
+        }
+        .padding(.vertical, 2)
+        .accessibilityIdentifier("mac_sync_compute_offer")
+    }
+}
+
 // MARK: - One Paired Mac in a List
 
 /// A paired Mac as Mac Sync lists it: its name, what it is for, and whether it answers.
@@ -216,7 +266,7 @@ struct PairedMacRow: View {
                     .font(.footnote)
                     .foregroundStyle(.secondary)
                 if let probe {
-                    YapReachabilityPill(probe: probe)
+                    YapMacStatusPills(probe: probe)
                         .padding(.top, 2)
                 }
             }
@@ -278,6 +328,37 @@ struct YapReachabilityPill: View {
     }
 }
 
+/// How a Mac is reached, and beside it "Busy" when it said it is in the middle of
+/// something: it is there and switched on, and it is not claimed to be ready.
+struct YapMacStatusPills: View {
+    let probe: YapMacComputeProbeResult
+
+    var body: some View {
+        HStack(spacing: 6) {
+            YapReachabilityPill(probe: probe)
+            if let state = probe.statePill {
+                HStack(spacing: 5) {
+                    Circle()
+                        .fill(YapTheme.warning)
+                        .frame(width: 7, height: 7)
+                        .accessibilityHidden(true)
+                    Text(state)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                .fixedSize()
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .background(Color(uiColor: .tertiarySystemFill), in: Capsule())
+                .accessibilityElement(children: .combine)
+                .accessibilityLabel(state)
+                .accessibilityIdentifier("mac_state_pill")
+            }
+        }
+    }
+}
+
 // MARK: - One Paired Mac
 
 /// Mac Sync → a Mac: whether it is the primary, whether it is used for compute, its
@@ -332,7 +413,7 @@ struct PairedMacDetailView: View {
         Section {
             LabeledContent("Status") {
                 if let probe = sync.computeProbes[mac.id] {
-                    Text(probe.pill)
+                    Text([probe.pill, probe.statePill].compactMap { $0 }.joined(separator: " · "))
                         .monospacedDigit()
                 } else {
                     ProgressView()
@@ -671,7 +752,11 @@ struct MacPinSheet: View {
 }
 
 /// The PIN field and its Pair button. Used in a sheet of its own and pushed inside
-/// "Pair Another Mac".
+/// "Pair Another Mac", and by the setup guide.
+///
+/// The sixth digit, typed or pasted, starts the pairing: there is nothing to tap. A PIN that
+/// did not match is shaken out of the field with an error haptic, and the number pad is
+/// still up for the next try.
 struct MacPinForm: View {
     let target: MacPairingTarget
     var showsCancel = false
@@ -679,13 +764,16 @@ struct MacPinForm: View {
 
     @EnvironmentObject private var sync: YapSyncManager
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @FocusState private var isPinFocused: Bool
     @State private var pin: String = ""
     @State private var isPairing = false
     @State private var errorMessage: String?
+    /// Counts the PINs that were refused; each one shakes the field once.
+    @State private var refusals = 0
 
     private var isPinComplete: Bool {
-        pin.count == 6
+        pin.count == YapPairingPIN.length
     }
 
     var body: some View {
@@ -697,12 +785,21 @@ struct MacPinForm: View {
                     .font(.system(size: 34, weight: .semibold, design: .monospaced))
                     .multilineTextAlignment(.center)
                     .focused($isPinFocused)
+                    .modifier(YapShakeEffect(shakes: CGFloat(refusals)))
                     .onChange(of: pin) { _, value in
-                        let digits = String(value.filter(\.isNumber).prefix(6))
-                        if digits != value {
+                        let digits = YapPairingPIN.digits(in: value)
+                        guard digits == value else {
+                            // Spaces, a dash or extra digits from a paste: this runs again
+                            // with what is left.
                             pin = digits
+                            return
                         }
+                        guard !value.isEmpty else { return }
+                        // A new digit: the last try is behind us.
                         errorMessage = nil
+                        if YapPairingPIN.submitsAutomatically(value, isPairing: isPairing) {
+                            pair()
+                        }
                     }
                     .accessibilityIdentifier("mac_sync_pin_field")
             } header: {
@@ -711,6 +808,9 @@ struct MacPinForm: View {
                 if let errorMessage {
                     Text(errorMessage)
                         .foregroundStyle(YapTheme.danger)
+                        .accessibilityIdentifier("mac_sync_pin_error")
+                } else if isPairing {
+                    Text("Pairing with \(target.macName)…")
                 } else if !target.pairingActive {
                     Text("On your Mac, open Yap → Settings → iPhone Sync and choose Pair iPhone to show the PIN.")
                 } else {
@@ -731,6 +831,8 @@ struct MacPinForm: View {
                     ProgressView()
                         .tint(YapTheme.textSecondary)
                 } else {
+                    // Not needed after the sixth digit; here to try the same PIN again when
+                    // the Mac could not be reached.
                     Button("Pair") { pair() }
                         .disabled(!isPinComplete)
                         .accessibilityIdentifier("mac_sync_pair_button")
@@ -748,20 +850,67 @@ struct MacPinForm: View {
         guard isPinComplete, !isPairing else { return }
         isPairing = true
         errorMessage = nil
+        let submitted = pin
         Task {
             defer { isPairing = false }
             do {
-                let macID = try await sync.pair(with: target.endpoint, pin: pin)
+                let macID = try await sync.pair(with: target.endpoint, pin: submitted)
                 YapHaptics.success()
                 onPaired(macID)
             } catch let error as YapPeerSyncError {
-                errorMessage = error == .unauthorized
-                    ? "That PIN didn't match or has expired. Choose Pair iPhone on your Mac for a new one."
-                    : error.errorDescription
-                YapHaptics.warning()
+                let wasRefused = error == .unauthorized
+                failed(
+                    wasRefused
+                        ? "That PIN didn't match or has expired. Choose Pair iPhone on your Mac for a new one."
+                        : (error.errorDescription ?? "Pairing failed. Try again."),
+                    clearsPin: wasRefused
+                )
             } catch {
-                errorMessage = "Pairing failed. Try again."
+                failed("Pairing failed. Try again.", clearsPin: false)
             }
         }
+    }
+
+    /// Says what went wrong, with an error haptic and a short shake of the field.
+    ///
+    /// - Parameter clearsPin: the PIN itself was wrong or has expired. It is cleared and the
+    ///   number pad stays up, so the next one can be typed at once. A PIN that never got an
+    ///   answer (the Mac was out of reach) is kept, and Pair tries it again.
+    private func failed(_ message: String, clearsPin: Bool) {
+        YapHaptics.error()
+        if reduceMotion {
+            refusals += 1
+        } else {
+            withAnimation(.linear(duration: 0.36)) {
+                refusals += 1
+            }
+        }
+        if clearsPin {
+            pin = ""
+        }
+        errorMessage = message
+        isPinFocused = true
+        AccessibilityNotification.Announcement(message).post()
+    }
+}
+
+/// A short horizontal shake: three quick swings that settle back where they started. With
+/// Reduce Motion on the change is not animated, so nothing moves.
+struct YapShakeEffect: GeometryEffect {
+    /// Each whole number is one shake.
+    var shakes: CGFloat
+    var travel: CGFloat = 9
+    var swings: CGFloat = 3
+
+    var animatableData: CGFloat {
+        get { shakes }
+        set { shakes = newValue }
+    }
+
+    func effectValue(size: CGSize) -> ProjectionTransform {
+        ProjectionTransform(CGAffineTransform(
+            translationX: travel * sin(shakes * .pi * 2 * swings),
+            y: 0
+        ))
     }
 }

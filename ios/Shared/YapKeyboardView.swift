@@ -29,8 +29,8 @@ public enum YapKeyboardVoicePhase: Equatable, Sendable {
     }
 }
 
-/// Key geometry measured from the system keyboard on iPhone (iOS 27): 43 pt keys,
-/// 11 pt between rows, 7 pt between keys and at the sides.
+/// Geometry of the SwiftUI part of the keyboard: the bar, the voice deck and its drawers.
+/// The letter keys are measured by `YapKeyLayoutEngine`, from the keyboard's own width.
 public enum YapKeyboardMetrics {
     public static let barHeight: CGFloat = 38
     public static let keyHeight: CGFloat = 43
@@ -45,16 +45,27 @@ public enum YapKeyboardMetrics {
     public static let voiceDeckHeight: CGFloat = 226
     /// Dictation deck with the Catch-Up or Snippets drawer open.
     public static let drawerDeckHeight: CGFloat = voiceDeckHeight + drawerHeight
-    /// Bar plus four key rows.
-    public static let qwertyDeckHeight: CGFloat = 246
+    /// The width assumed for the letter keys before the keyboard has been laid out once.
+    public static let assumedWidth: CGFloat = 390
 
     /// Height the keyboard asks the system for. `compact` is landscape on iPhone.
-    public static func height(isQwerty: Bool, drawerOpen: Bool, compact: Bool = false) -> CGFloat {
+    ///
+    /// - Parameter width: the keyboard's own width. The letter keys' height follows the
+    ///   layout engine's measurements for it: bar, four rows and the reserves round them.
+    public static func height(
+        isQwerty: Bool,
+        drawerOpen: Bool,
+        compact: Bool = false,
+        width: CGFloat = 0
+    ) -> CGFloat {
+        if isQwerty {
+            return YapKeyLayoutEngine.preferredHeight(
+                availableWidth: width > 0 ? width : assumedWidth, isCompactLandscape: compact
+            )
+        }
         if compact {
-            if isQwerty { return 196 }
             return drawerOpen ? 208 : 156
         }
-        if isQwerty { return qwertyDeckHeight }
         return drawerOpen ? drawerDeckHeight : voiceDeckHeight
     }
 }
@@ -96,7 +107,7 @@ public struct YapKeyboardPalette {
                 label: dark ? .white : .black,
                 secondaryLabel: dark ? Color.white.opacity(0.6) : Color.black.opacity(0.62),
                 divider: dark ? Color.white.opacity(0.14) : Color.black.opacity(0.14),
-                cornerRadius: 6,
+                cornerRadius: 8.5,
                 showsBarHairline: false
             )
         }
@@ -235,6 +246,8 @@ private struct YapRepeatingKey<Label: View>: View {
     var insets: EdgeInsets
     let action: () -> Void
     var acceleratedAction: (() -> Void)? = nil
+    /// Felt on the first press and on each whole-word delete.
+    var haptic: () -> Void = {}
     @ViewBuilder var label: () -> Label
 
     @GestureState private var isDown = false
@@ -255,14 +268,14 @@ private struct YapRepeatingKey<Label: View>: View {
                 repeatTask?.cancel()
                 repeatTask = nil
                 guard down else { return }
-                YapHaptics.light()
+                haptic()
                 action()
                 repeatTask = Task { @MainActor in
                     try? await Task.sleep(for: .milliseconds(420))
                     var repeats = 0
                     while !Task.isCancelled {
                         if let acceleratedAction, repeats >= Self.repeatsBeforeAccelerating {
-                            YapHaptics.light()
+                            haptic()
                             acceleratedAction()
                             try? await Task.sleep(for: .milliseconds(190))
                         } else {
@@ -284,18 +297,19 @@ private struct YapRepeatingKey<Label: View>: View {
 
 // MARK: - Keyboard
 
-/// Yap's keyboard, drawn to match the system keyboard. Shared by the real `YapKeyboard`
-/// extension (clear background, so the system's keyboard material shows through) and the
-/// in-app sandbox (which paints the system backdrop color itself).
+/// The SwiftUI part of Yap's keyboard: the accessory bar, the voice deck and the Catch-Up
+/// and Snippets drawers. Shared by the real `YapKeyboard` extension (clear background, so
+/// the system's keyboard material shows through) and the in-app sandbox (which paints the
+/// system backdrop color itself).
+///
+/// The letter keys are not here. They are one UIKit touch surface,
+/// `YapKeyDeckSurfaceView`, laid over the space this view leaves under the bar by
+/// `YapKeyboardSurfaceController`. The two share a `YapKeyboardTypingSession`: this view
+/// shows its QuickType slots and switches it between voice and letters.
 public struct YapKeyboardView: View {
     private enum Drawer: Equatable {
         case catchUp
         case snippets
-    }
-
-    private enum KeyLayer {
-        case letters
-        case numbers
     }
 
     public var phase: YapKeyboardVoicePhase
@@ -326,12 +340,13 @@ public struct YapKeyboardView: View {
     public var isCompact: Bool
     public var actions: YapKeyboardActions
 
-    @Environment(\.colorScheme) private var colorScheme
+    /// The typing the letter keys do, and the QuickType bar that goes with it.
+    @ObservedObject private var typing: YapKeyboardTypingSession
 
-    @State private var isQwerty = false
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.displayScale) private var displayScale
+
     @State private var drawer: Drawer? = nil
-    @State private var layer: KeyLayer = .letters
-    @State private var isShifted = false
     @State private var selectedWindow: YapCatchUpWindow
     @State private var isHolding = false
     @State private var holdTask: Task<Void, Never>?
@@ -355,6 +370,7 @@ public struct YapKeyboardView: View {
         defaultCatchUpWindow: YapCatchUpWindow = .tenMinutes,
         paintsBackdrop: Bool = false,
         isCompact: Bool = false,
+        typing: YapKeyboardTypingSession,
         actions: YapKeyboardActions
     ) {
         self.phase = phase
@@ -372,12 +388,29 @@ public struct YapKeyboardView: View {
         self.defaultCatchUpWindow = defaultCatchUpWindow
         self.paintsBackdrop = paintsBackdrop
         self.isCompact = isCompact
+        self.typing = typing
         self.actions = actions
         self._selectedWindow = State(initialValue: defaultCatchUpWindow)
     }
 
+    /// The letter keys are up, not the voice deck.
+    private var isQwerty: Bool {
+        typing.isDeckActive
+    }
+
+    /// Light or dark as the field asked. Its `keyboardAppearance` wins; the app's own
+    /// color scheme only decides when the field says `.default`.
+    private var resolvedScheme: ColorScheme {
+        typing.field.appearance.isDark(fallbackIsDark: colorScheme == .dark) ? .dark : .light
+    }
+
     private var palette: YapKeyboardPalette {
-        YapKeyboardPalette.resolve(colorScheme)
+        YapKeyboardPalette.resolve(resolvedScheme)
+    }
+
+    /// Under the letter keys the bar is as tall as the key layout reserves for it.
+    private var barHeight: CGFloat {
+        isQwerty ? typing.barHeight : YapKeyboardMetrics.barHeight
     }
 
     private var keyHeight: CGFloat {
@@ -414,17 +447,22 @@ public struct YapKeyboardView: View {
             }
 
             if isQwerty {
-                qwertyDeck
+                // The UIKit key deck is laid over this space and takes its touches.
+                Color.clear
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
             } else {
                 voiceDeck
             }
         }
         // Rows carry half a gap above and below; trim it at the top and remove it at the bottom
         // so the last row sits flush with the bottom edge, as the system keyboard does.
-        .padding(.bottom, -rowGap / 2)
+        .padding(.bottom, isQwerty ? 0 : -rowGap / 2)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .background(paintsBackdrop ? palette.backdrop : Color.clear)
-        .onChange(of: isQwerty) { _, _ in
+        .environment(\.colorScheme, resolvedScheme)
+        .onChange(of: typing.isDeckActive) { _, _ in
             actions.onLayoutChange?(isQwerty, drawer != nil && !isQwerty)
         }
         .onChange(of: drawer) { _, _ in
@@ -438,7 +476,7 @@ public struct YapKeyboardView: View {
             }
             // Listening belongs on the voice deck, where the key that finishes it is.
             if isQwerty {
-                isQwerty = false
+                typing.isDeckActive = false
             }
         }
         .onChange(of: defaultCatchUpWindow) { _, window in
@@ -476,7 +514,102 @@ public struct YapKeyboardView: View {
         return .standard
     }
 
+    /// The three QuickType slots, while the letter keys are up and there is something to
+    /// suggest. Capture, a waiting dictation, a fresh result or a passing note come first,
+    /// and a field that allows no predictions shows Yap's own controls.
+    private var quickTypeState: YapQuickTypeBarState? {
+        guard isQwerty, typing.settings.predictiveBar else { return nil }
+        let activity: YapAccessoryBarContent.Activity
+        switch barMode {
+        case .capture: activity = .capturing
+        case .pending: activity = .pending
+        case .result: activity = .result
+        case .standard: activity = statusText.isEmpty ? .idle : .result
+        }
+        let content = YapAccessoryBarContent.resolve(
+            activity: activity, quickType: typing.quickType, policy: typing.policy
+        )
+        if case .quickType(let state) = content {
+            return state
+        }
+        return nil
+    }
+
+    @ViewBuilder
     private var accessoryBar: some View {
+        if let state = quickTypeState {
+            quickTypeBar(state)
+        } else {
+            yapControlsBar
+        }
+    }
+
+    /// Slot 0 keeps what was typed or offers to take a correction back, slot 1 is the best
+    /// candidate, slot 2 the next. A compact toggle at the edge leads back to the voice
+    /// deck, where Catch-Up and Snippets are.
+    private func quickTypeBar(_ state: YapQuickTypeBarState) -> some View {
+        HStack(spacing: 0) {
+            ForEach(0..<3, id: \.self) { slot in
+                if slot > 0 {
+                    barDivider
+                }
+                quickTypeSlot(state.slots[slot], slot: slot)
+            }
+            barDivider
+            Button {
+                typing.feedback.barTap()
+                typing.isDeckActive = false
+            } label: {
+                Image(systemName: "waveform")
+                    .font(.system(size: 17))
+                    .foregroundStyle(palette.secondaryLabel)
+                    .frame(width: 44, height: barHeight)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Voice")
+            .accessibilityIdentifier("yap_keyboard_mode")
+        }
+        .padding(.leading, 4)
+        .frame(height: barHeight)
+    }
+
+    @ViewBuilder
+    private func quickTypeSlot(_ candidate: YapQuickTypeCandidate?, slot: Int) -> some View {
+        if let candidate {
+            Button {
+                typing.suggestionTapped(slot: slot)
+            } label: {
+                Text(candidate.displayText)
+                    .font(.system(size: 16))
+                    .foregroundStyle(palette.label)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.7)
+                    .padding(.horizontal, 8)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: max(barHeight - 10, 22))
+                    .background {
+                        // Space or punctuation will put this one in.
+                        if candidate.willAutoApply {
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .fill(palette.key.opacity(resolvedScheme == .dark ? 0.9 : 0.8))
+                        }
+                    }
+                    .padding(.horizontal, 3)
+                    .frame(height: barHeight)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(candidate.displayText)
+            .accessibilityIdentifier("yap_keyboard_quicktype_\(slot)")
+        } else {
+            Color.clear
+                .frame(maxWidth: .infinity)
+                .frame(height: barHeight)
+        }
+    }
+
+    private var yapControlsBar: some View {
         HStack(spacing: 0) {
             switch barMode {
             case .capture:
@@ -550,12 +683,12 @@ public struct YapKeyboardView: View {
                     .padding(.trailing, 6)
             }
         }
-        .frame(height: YapKeyboardMetrics.barHeight)
+        .frame(height: barHeight)
         .overlay(alignment: .bottom) {
             if palette.showsBarHairline {
                 Rectangle()
                     .fill(palette.divider)
-                    .frame(height: 1 / UIScreen.main.scale)
+                    .frame(height: 1 / max(displayScale, 1))
             }
         }
     }
@@ -603,7 +736,7 @@ public struct YapKeyboardView: View {
 
     /// Text actions like the QuickType bar; symbols when the keyboard is too narrow for them.
     private var barActions: some View {
-        barActionRow(compact: UIScreen.main.bounds.width < 380)
+        barActionRow(compact: typing.surfaceWidth > 0 && typing.surfaceWidth < 380)
     }
 
     private func barActionRow(compact: Bool) -> some View {
@@ -635,9 +768,8 @@ public struct YapKeyboardView: View {
                 isOn: false,
                 identifier: "yap_keyboard_mode"
             ) {
-                isQwerty.toggle()
-                layer = .letters
-                isShifted = false
+                // The deck opens on the field's first layer with Shift as the text needs it.
+                typing.isDeckActive.toggle()
             }
         }
     }
@@ -697,7 +829,7 @@ public struct YapKeyboardView: View {
         action: @escaping () -> Void
     ) -> some View {
         Button {
-            YapHaptics.light()
+            typing.feedback.tap()
             action()
         } label: {
             Group {
@@ -714,7 +846,7 @@ public struct YapKeyboardView: View {
             .foregroundStyle(isOn ? palette.label : palette.secondaryLabel)
             .opacity(isEnabled ? 1 : 0.4)
             .padding(.horizontal, 8)
-            .frame(height: YapKeyboardMetrics.barHeight)
+            .frame(height: barHeight)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -725,7 +857,7 @@ public struct YapKeyboardView: View {
 
     private func toggleDrawer(_ target: Drawer) {
         if isQwerty {
-            isQwerty = false
+            typing.isDeckActive = false
             drawer = target
         } else {
             drawer = (drawer == target) ? nil : target
@@ -774,7 +906,7 @@ public struct YapKeyboardView: View {
                 Spacer(minLength: 0)
 
                 Button {
-                    YapHaptics.light()
+                    typing.feedback.tap()
                     actions.onInsertText(summary.shareableText + "\n")
                 } label: {
                     Text("Insert")
@@ -868,7 +1000,7 @@ public struct YapKeyboardView: View {
             ForEach(Array(stride(from: offset, to: snippets.count, by: 2)), id: \.self) { index in
                 let snippet = snippets[index]
                 Button {
-                    YapHaptics.light()
+                    typing.feedback.tap()
                     actions.onInsertText(snippet.expansion + " ")
                 } label: {
                     Text(snippet.label)
@@ -908,7 +1040,7 @@ public struct YapKeyboardView: View {
                 // Takes back exactly what the keyboard last inserted. Holding Delete is
                 // what removes whole words, as on the system keyboard.
                 Button {
-                    YapHaptics.light()
+                    typing.feedback.tap()
                     actions.onUndo()
                 } label: {
                     HStack(spacing: 5) {
@@ -926,7 +1058,7 @@ public struct YapKeyboardView: View {
                 .accessibilityIdentifier("yap_keyboard_undo")
 
                 Button {
-                    YapHaptics.light()
+                    typing.feedback.tap()
                     actions.onInsertText(" ")
                 } label: {
                     Text("space")
@@ -941,7 +1073,8 @@ public struct YapKeyboardView: View {
                     palette: palette,
                     insets: cellInsets,
                     action: actions.onDeleteBackward,
-                    acceleratedAction: actions.onDeleteWord
+                    acceleratedAction: actions.onDeleteWord,
+                    haptic: { typing.feedback.tap() }
                 ) {
                     Image(systemName: "delete.left")
                         .font(.system(size: 21))
@@ -961,7 +1094,7 @@ public struct YapKeyboardView: View {
 
     private var returnKey: some View {
         Button {
-            YapHaptics.light()
+            typing.feedback.tap()
             actions.onNewLine()
         } label: {
             Image(systemName: "return")
@@ -1006,7 +1139,7 @@ public struct YapKeyboardView: View {
             try? await Task.sleep(for: .milliseconds(Int(YapBridgeTiming.holdThreshold * 1000)))
             guard !Task.isCancelled else { return }
             isHolding = true
-            YapHaptics.light()
+            typing.feedback.tap()
             actions.onVoiceHoldBegan()
         }
     }
@@ -1018,7 +1151,7 @@ public struct YapKeyboardView: View {
             isHolding = false
             actions.onVoiceHoldEnded()
         } else {
-            YapHaptics.light()
+            typing.feedback.tap()
             actions.onVoiceTap()
         }
     }
@@ -1108,168 +1241,5 @@ public struct YapKeyboardView: View {
                 .font(.system(size: 13))
                 .foregroundStyle(palette.secondaryLabel)
         }
-    }
-
-    // MARK: - QWERTY Deck
-
-    private static let letterRows: [[String]] = [
-        ["q", "w", "e", "r", "t", "y", "u", "i", "o", "p"],
-        ["a", "s", "d", "f", "g", "h", "j", "k", "l"],
-        ["z", "x", "c", "v", "b", "n", "m"]
-    ]
-
-    private static let numberRows: [[String]] = [
-        ["1", "2", "3", "4", "5", "6", "7", "8", "9", "0"],
-        ["-", "/", ":", ";", "(", ")", "$", "&", "@", "\""],
-        [".", ",", "?", "!", "'"]
-    ]
-
-    private var qwertyDeck: some View {
-        GeometryReader { proxy in
-            // Ten character cells span the row; each cell includes the gap to its neighbour.
-            let unit = max(20, (proxy.size.width - YapKeyboardMetrics.keyGap) / 10)
-            let rows = layer == .letters ? Self.letterRows : Self.numberRows
-
-            VStack(spacing: 0) {
-                HStack(spacing: 0) {
-                    ForEach(rows[0], id: \.self) { key in
-                        characterKey(key).frame(width: unit)
-                    }
-                }
-                .frame(maxHeight: rowCellHeight)
-
-                HStack(spacing: 0) {
-                    ForEach(rows[1], id: \.self) { key in
-                        characterKey(key).frame(width: unit)
-                    }
-                }
-                .frame(maxHeight: rowCellHeight)
-
-                HStack(spacing: 0) {
-                    thirdRowLeadingKey
-                        .frame(maxWidth: .infinity)
-                    ForEach(rows[2], id: \.self) { key in
-                        characterKey(key)
-                            .frame(width: layer == .letters ? unit : unit * 1.4)
-                    }
-                    YapRepeatingKey(
-                        palette: palette,
-                        insets: sideKeyInsets(leading: true),
-                        action: actions.onDeleteBackward,
-                        acceleratedAction: actions.onDeleteWord
-                    ) {
-                        Image(systemName: "delete.left")
-                            .font(.system(size: 21))
-                    }
-                    .frame(maxWidth: .infinity)
-                    .accessibilityLabel("Delete")
-                }
-                .frame(maxHeight: rowCellHeight)
-
-                HStack(spacing: 0) {
-                    Button {
-                        YapHaptics.light()
-                        layer = (layer == .letters) ? .numbers : .letters
-                    } label: {
-                        Text(layer == .letters ? "123" : "ABC")
-                            .font(.system(size: 17))
-                    }
-                    .buttonStyle(YapKeyStyle(palette: palette, isFunction: true, insets: cellInsets))
-                    .frame(width: 50)
-                    .accessibilityLabel(layer == .letters ? "Numbers" : "Letters")
-
-                    if needsInputModeSwitchKey, let onNextKeyboard = actions.onNextKeyboard {
-                        Button(action: onNextKeyboard) {
-                            Image(systemName: "globe")
-                                .font(.system(size: 20))
-                        }
-                        .buttonStyle(YapKeyStyle(palette: palette, isFunction: true, insets: cellInsets))
-                        .frame(width: 50)
-                        .accessibilityLabel("Next Keyboard")
-                    }
-
-                    Button {
-                        YapHaptics.light()
-                        isQwerty = false
-                        actions.onVoiceTap()
-                    } label: {
-                        Image(systemName: "mic.fill")
-                            .font(.system(size: 19))
-                    }
-                    .buttonStyle(YapKeyStyle(palette: palette, isFunction: true, insets: cellInsets))
-                    .frame(width: 50)
-                    .accessibilityLabel("Dictate")
-                    .accessibilityIdentifier("yap_keyboard_qwerty_mic")
-
-                    Button {
-                        actions.onInsertText(" ")
-                    } label: {
-                        Color.clear
-                    }
-                    .buttonStyle(YapKeyStyle(palette: palette, insets: cellInsets))
-                    .accessibilityLabel("Space")
-
-                    returnKey
-                        .frame(width: 99)
-                }
-                .frame(maxHeight: rowCellHeight)
-            }
-            .padding(.horizontal, YapKeyboardMetrics.keyGap / 2)
-        }
-        .padding(.top, YapKeyboardMetrics.topInset - rowGap / 2)
-    }
-
-    /// Shift and Delete are narrower than their cells, leaving the wider gap the system keyboard has.
-    private func sideKeyInsets(leading: Bool) -> EdgeInsets {
-        var insets = cellInsets
-        if leading {
-            insets.leading += 7
-        } else {
-            insets.trailing += 7
-        }
-        return insets
-    }
-
-    @ViewBuilder
-    private var thirdRowLeadingKey: some View {
-        if layer == .letters {
-            Button {
-                YapHaptics.light()
-                isShifted.toggle()
-            } label: {
-                Image(systemName: isShifted ? "shift.fill" : "shift")
-                    .font(.system(size: 20))
-            }
-            .buttonStyle(YapKeyStyle(palette: palette, isFunction: true, insets: sideKeyInsets(leading: false)))
-            .accessibilityLabel("Shift")
-        } else {
-            Button {
-                YapHaptics.light()
-                actions.onUndo()
-            } label: {
-                Image(systemName: "arrow.uturn.backward")
-                    .font(.system(size: 19))
-            }
-            .buttonStyle(YapKeyStyle(palette: palette, isFunction: true, insets: sideKeyInsets(leading: false)))
-            .disabled(!canUndo)
-            .opacity(canUndo ? 1 : 0.45)
-            .accessibilityLabel("Undo")
-        }
-    }
-
-    private func characterKey(_ raw: String) -> some View {
-        let display = (layer == .letters && isShifted) ? raw.uppercased() : raw
-        return Button {
-            actions.onInsertText(display)
-            if isShifted {
-                isShifted = false
-            }
-        } label: {
-            Text(display)
-                .font(.system(size: display == raw.uppercased() && layer == .letters ? 23 : 25))
-                .offset(y: layer == .letters && !isShifted ? -1.5 : 0)
-        }
-        .buttonStyle(YapKeyStyle(palette: palette, insets: cellInsets))
-        .accessibilityLabel(display)
     }
 }

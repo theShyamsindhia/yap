@@ -13,7 +13,7 @@ public struct YapPunctuationEdit: Equatable, Sendable {
     /// What to insert after that.
     public var insert: String
     public var transform: Transform
-    /// The deletion includes the space a suggestion added on its own.
+    /// The deletion includes the automatic space after a suggestion or a correction.
     public var ateAutoSpace: Bool
     /// A keyboard on the numbers or symbols layer goes back to letters after this key.
     public var returnsToLettersLayer: Bool
@@ -50,10 +50,23 @@ public struct YapSmartPunctuationEngine: Equatable, Sendable {
     /// Two manual spaces this close together make a full stop.
     public static let doubleSpaceInterval: TimeInterval = 0.500
 
-    /// Punctuation that takes the place of a suggestion's trailing space.
+    /// Punctuation that takes the place of the trailing space of a suggestion, a correction
+    /// or a text replacement.
     public static let spaceEatingCharacters: Set<Character> = [
         ".", ",", "!", "?", ";", ":", ")", "]", "}", "%", "'", "’", "\"", "”"
     ]
+
+    /// Whether `character` takes away an automatic space.
+    ///
+    /// - Parameter typedByHand: The user pressed Space for it, and a correction or text
+    ///   replacement went in with that space. After a space they typed themselves a straight
+    ///   quote opens a quotation (`teh "word"`), so it does not eat the space. After the space
+    ///   a tapped suggestion adds on its own, it closes against the word.
+    public static func eatsAutoSpace(_ character: Character, typedByHand: Bool) -> Bool {
+        guard spaceEatingCharacters.contains(character) else { return false }
+        if typedByHand, character == "\"" || character == "'" { return false }
+        return true
+    }
 
     /// The first of what may become two manual spaces.
     public struct ManualSpace: Equatable, Sendable {
@@ -76,7 +89,8 @@ public struct YapSmartPunctuationEngine: Equatable, Sendable {
     ///
     /// - Parameters:
     ///   - contextBefore: The effective text before the cursor.
-    ///   - canEatAutoSpace: A suggestion's trailing space is there and verified.
+    ///   - canEatAutoSpace: An automatic trailing space is there, the host shows it, and
+    ///     `eatsAutoSpace(_:typedByHand:)` lets this character take it.
     ///   - canReplacePreviousHyphen: The hyphen before the cursor is verified.
     public mutating func edit(
         forCharacter character: Character,
@@ -173,7 +187,36 @@ public struct YapSmartPunctuationEngine: Equatable, Sendable {
         if token.contains("://") || token.hasPrefix("www.") { return true }
         if token.contains("_") || token.contains("\\") { return true }
         if token.contains("@"), token.contains(".") { return true }
-        return false
+        return isPartialEmail(token) || isPlainDomain(token)
+    }
+
+    /// An email address still being typed: something, then `@` (`name@`, `user@host`). A
+    /// token that starts with `@` is a handle, which is prose.
+    static func isPartialEmail(_ token: Substring) -> Bool {
+        guard let at = token.firstIndex(of: "@") else { return false }
+        return at != token.startIndex
+    }
+
+    /// A bare domain, with or without a port or a path: `apple.com`, `docs.dev/setup`.
+    ///
+    /// Every label is ASCII letters, digits and inner hyphens, and the last one is at least
+    /// two letters. That leaves decimals (`3.14`), initials (`U.S`), abbreviations (`e.g.`)
+    /// and an ellipsis as prose. Hyphens just typed at the end are looked through, so a second
+    /// one does not turn `foo.io-` into a dash.
+    static func isPlainDomain(_ token: Substring) -> Bool {
+        var host = token.prefix { !"/?#:".contains($0) }
+        if host.endIndex == token.endIndex {
+            while host.last == "-" { host.removeLast() }
+        }
+        let labels = host.split(separator: ".", omittingEmptySubsequences: false)
+        guard labels.count >= 2 else { return false }
+        for label in labels {
+            guard let first = label.first, let last = label.last, first != "-", last != "-",
+                  label.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-") })
+            else { return false }
+        }
+        let topLevel = labels[labels.count - 1]
+        return topLevel.count >= 2 && topLevel.allSatisfy(\.isLetter)
     }
 
     // MARK: Spaces

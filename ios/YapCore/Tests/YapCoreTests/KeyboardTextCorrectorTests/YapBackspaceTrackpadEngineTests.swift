@@ -468,12 +468,63 @@ final class YapBackspaceTrackpadEngineTests: XCTestCase {
         XCTAssertTrue(pastTheStart.clamped)
     }
 
-    func testAnUnknownContextMovesOneUnitPerStep() {
+    /// Review finding: one UTF-16 unit per step was assumed when the context was `nil`. The
+    /// next grapheme cluster may be an emoji or a ZWJ sequence, and one unit lands inside it.
+    func testAnUnknownContextAfterTheCursorMovesNothingToTheRight() {
         var trackpad = activeTrackpad()
-        let step = trackpad.accumulate(deltaX: 20, now: 0.2, contextBefore: nil, contextAfter: nil)
-        XCTAssertEqual(step.graphemeSteps, 2)
-        XCTAssertEqual(step.utf16Offset, 2)
+        let step = trackpad.accumulate(deltaX: 20, now: 0.2, contextBefore: "abc", contextAfter: nil)
+        XCTAssertEqual(step.graphemeSteps, 0)
+        XCTAssertEqual(step.utf16Offset, 0, "never 1: the unseen tail may start with 👨‍👩‍👧")
+        XCTAssertTrue(step.stoppedForUnknownContext)
+        XCTAssertFalse(step.clamped, "this is not known to be the end of the document")
+        XCTAssertFalse(step.firesSelectionHaptic)
+
+        // The dropped travel is not saved up, and the side that is known still works.
+        let back = trackpad.accumulate(deltaX: -10, now: 0.4, contextBefore: "abc", contextAfter: nil)
+        XCTAssertEqual(back.graphemeSteps, -1)
+        XCTAssertEqual(back.utf16Offset, -1)
+        XCTAssertFalse(back.stoppedForUnknownContext)
+    }
+
+    func testAnUnknownContextBeforeTheCursorMovesNothingToTheLeft() {
+        var trackpad = activeTrackpad()
+        let step = trackpad.accumulate(deltaX: -20, now: 0.2, contextBefore: nil, contextAfter: "abc")
+        XCTAssertEqual(step.graphemeSteps, 0)
+        XCTAssertEqual(step.utf16Offset, 0)
+        XCTAssertTrue(step.stoppedForUnknownContext)
         XCTAssertFalse(step.clamped)
+
+        var blind = activeTrackpad()
+        for delta in [20.0, -20, 35, -35] {
+            let none = blind.accumulate(deltaX: delta, now: 0.2, contextBefore: nil, contextAfter: nil)
+            XCTAssertEqual(none.utf16Offset, 0)
+            XCTAssertTrue(none.stoppedForUnknownContext)
+        }
+    }
+
+    func testOffsetsAreNeverGuessedForAnUnknownSide() {
+        for steps in 1...4 {
+            let right = YapTrackpadEngine.utf16Offset(graphemeSteps: steps, contextBefore: "a", contextAfter: nil)
+            XCTAssertEqual(right.graphemeSteps, 0)
+            XCTAssertEqual(right.utf16Offset, 0)
+            let left = YapTrackpadEngine.utf16Offset(graphemeSteps: -steps, contextBefore: nil, contextAfter: "👨‍👩‍👧")
+            XCTAssertEqual(left.graphemeSteps, 0)
+            XCTAssertEqual(left.utf16Offset, 0)
+        }
+        // The other side being unknown changes nothing for the side that is known.
+        let right = YapTrackpadEngine.utf16Offset(graphemeSteps: 1, contextBefore: nil, contextAfter: "👨‍👩‍👧b")
+        XCTAssertEqual(right.graphemeSteps, 1)
+        XCTAssertEqual(right.utf16Offset, 8)
+        let left = YapTrackpadEngine.utf16Offset(graphemeSteps: -1, contextBefore: "a👨‍👩‍👧", contextAfter: nil)
+        XCTAssertEqual(left.graphemeSteps, -1)
+        XCTAssertEqual(left.utf16Offset, -8)
+    }
+
+    func testReachingAnEndOfTheDocumentIsNotAnUnknownContext() {
+        var trackpad = activeTrackpad()
+        let atTheEnd = trackpad.accumulate(deltaX: 30, now: 1.0, contextBefore: "abc", contextAfter: "")
+        XCTAssertTrue(atTheEnd.clamped)
+        XCTAssertFalse(atTheEnd.stoppedForUnknownContext)
     }
 
     func testNothingMovesUnlessTheTrackpadIsActive() {

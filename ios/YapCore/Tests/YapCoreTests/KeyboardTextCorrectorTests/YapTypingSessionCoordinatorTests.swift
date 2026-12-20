@@ -134,6 +134,50 @@ final class YapTypingSessionCoordinatorTests: XCTestCase {
         XCTAssertEqual(h.text, "x AB")
     }
 
+    /// Review finding: the surface had no way to forward a cancelled Shift touch, so Shift
+    /// stayed held and every later letter came out as a capital.
+    func testACancelledShiftHoldLeavesTheNextLetterLowercase() {
+        let h = TypingHarness(text: "x ")
+        XCTAssertTrue(h.coordinator.handleShiftHoldBegan(now: 200).isUppercaseActive)
+        let cancelled = h.coordinator.handleShiftHoldCancelled(now: 200.1)
+        XCTAssertEqual(cancelled.events, [.shiftChanged])
+        XCTAssertEqual(cancelled.shiftState, .off)
+        XCTAssertFalse(cancelled.isUppercaseActive)
+        XCTAssertFalse(h.coordinator.shift.isHeld)
+        h.coordinator.handleCharacter("a", now: 200.2)
+        XCTAssertEqual(h.text, "x a", "not \"x A\"")
+        // A cancelled touch is not a tap either: the next tap is a first tap, not Caps Lock.
+        XCTAssertEqual(h.coordinator.handleShiftTap(now: 200.3).shiftState, .manualOnce)
+    }
+
+    func testACancelledShiftHoldAfterAChordSpendsTheOneShot() {
+        let h = TypingHarness(text: "x ")
+        h.advance(1)
+        XCTAssertEqual(h.shiftTap().shiftState, .manualOnce)
+        h.coordinator.handleShiftHoldBegan(now: 200)
+        h.coordinator.handleCharacter("a", now: 200.1)
+        XCTAssertEqual(h.coordinator.handleShiftHoldCancelled(now: 200.2).shiftState, .off)
+        h.coordinator.handleCharacter("b", now: 200.3)
+        XCTAssertEqual(h.text, "x Ab")
+    }
+
+    func testACancelledShiftHoldKeepsCapsLockAndTheAutomaticCapital() {
+        let caps = TypingHarness(text: "x ")
+        caps.shiftTap()
+        caps.shiftTap()
+        caps.coordinator.handleShiftHoldBegan(now: 200)
+        caps.coordinator.handleCharacter("a", now: 200.1)
+        XCTAssertEqual(caps.coordinator.handleShiftHoldCancelled(now: 200.2).shiftState, .capsLock)
+
+        // At a sentence start the automatic capital is still owed after the cancel.
+        let start = TypingHarness()
+        start.coordinator.handleShiftHoldBegan(now: 200)
+        let cancelled = start.coordinator.handleShiftHoldCancelled(now: 200.1)
+        XCTAssertEqual(cancelled.shiftState, .autoOnce)
+        start.type("hi")
+        XCTAssertEqual(start.text, "Hi")
+    }
+
     func testASlideFromShiftTypesOneCapital() {
         let h = TypingHarness(text: "x ")
         h.key("a", isShiftChord: true)
@@ -283,6 +327,23 @@ final class YapTypingSessionCoordinatorTests: XCTestCase {
         XCTAssertEqual(h.text, "She said “it’s fine” ok")
     }
 
+    /// Review finding: a bare domain or a half-typed email address is not prose either.
+    func testDomainsAndEmailAddressesAreTypedWithStraightPunctuation() {
+        let h = TypingHarness()
+        h.type("see apple")
+        h.key(".com")
+        h.type("'s docs--")
+        XCTAssertEqual(h.text, "See apple.com's docs—", "the domain keeps a straight apostrophe; prose after it does not")
+
+        let dashed = TypingHarness()
+        dashed.type("open foo.io--now")
+        XCTAssertEqual(dashed.text, "Open foo.io--now")
+
+        let email = TypingHarness()
+        email.type("mail name@'x' or user@host\"")
+        XCTAssertEqual(email.text, "Mail name@'x' or user@host\"")
+    }
+
     func testFeetAndInchesStayStraight() {
         let h = TypingHarness()
         h.type("he is 5'10\" tall")
@@ -418,12 +479,117 @@ final class YapTypingSessionCoordinatorTests: XCTestCase {
 
     func testAManuallyTypedSpaceIsNeverEaten() {
         let h = TypingHarness()
-        h.type("say hello .")
+        let result = h.type("say hello .")
         XCTAssertEqual(h.text, "Say hello .")
+        XCTAssertFalse(result.contains(.autoSpaceEaten))
+        XCTAssertFalse(h.coordinator.shadowEngine.autoSpace.active)
 
-        let corrected = TypingHarness()
-        corrected.type("see teh .")
-        XCTAssertEqual(corrected.text, "See the .", "the space after a correction was typed by hand")
+        let bare = TypingHarness()
+        bare.type("hello ")
+        XCTAssertFalse(bare.coordinator.shadowEngine.autoSpace.active, "no word of Yap's came with it")
+        bare.advance(1)
+        bare.key(".")
+        XCTAssertEqual(bare.text, "Hello .")
+    }
+
+    /// Review finding (spec 3.4.4): the space that goes in with a correction is an automatic
+    /// space, so the next punctuation mark takes its place.
+    func testPunctuationAfterACorrectionTakesItsSpaceAway() {
+        let h = TypingHarness()
+        h.type("teh ")
+        XCTAssertEqual(h.text, "The ")
+        let autoSpace = h.coordinator.shadowEngine.autoSpace
+        XCTAssertTrue(autoSpace.active)
+        XCTAssertEqual(autoSpace.expectedTail, "The ")
+        XCTAssertTrue(autoSpace.typedByHand)
+        let result = h.key(".")
+        XCTAssertEqual(h.text, "The.", "not \"The .\"")
+        XCTAssertTrue(result.contains(.autoSpaceEaten))
+        XCTAssertFalse(h.coordinator.shadowEngine.autoSpace.active)
+
+        for mark in [",", "!", "?", ";", ":", ")", "]", "}", "%"] {
+            let other = TypingHarness()
+            other.type("see teh ")
+            XCTAssertTrue(other.key(mark).contains(.autoSpaceEaten), mark)
+            XCTAssertEqual(other.text, "See the\(mark)", mark)
+        }
+    }
+
+    func testPunctuationAfterATextReplacementTakesItsSpaceAway() {
+        let lexicon = [YapSupplementaryLexiconEntry(userInput: "omw", documentText: "On my way")]
+        let h = TypingHarness(lexicon: lexicon)
+        h.type("ok omw ")
+        XCTAssertEqual(h.text, "Ok On my way ")
+        XCTAssertEqual(h.coordinator.shadowEngine.autoSpace.expectedTail, "On my way ")
+        XCTAssertTrue(h.key("!").contains(.autoSpaceEaten))
+        XCTAssertEqual(h.text, "Ok On my way!")
+    }
+
+    /// The Space that finished the corrected word was pressed by hand, so a second one within
+    /// 500 ms still makes a full stop, as it does on the system keyboard.
+    func testASecondSpaceAfterACorrectionStillMakesAFullStop() {
+        let h = TypingHarness()
+        h.type("teh ")
+        XCTAssertNotNil(h.coordinator.punctuation.firstManualSpace)
+        let second = h.space()
+        XCTAssertEqual(h.text, "The. ")
+        XCTAssertTrue(second.contains(.doubleSpacePeriod))
+        XCTAssertFalse(h.coordinator.shadowEngine.autoSpace.active)
+    }
+
+    /// A tapped suggestion's space was not typed by hand: punctuation eats it, and a Space
+    /// after it is just a second space.
+    func testASuggestionsSpaceIsEatenButNeverCountsTowardAFullStop() {
+        let eaten = TypingHarness()
+        eaten.type("hel")
+        eaten.suggestion(slot: 1)
+        XCTAssertEqual(eaten.text, "Hello ")
+        XCTAssertFalse(eaten.coordinator.shadowEngine.autoSpace.typedByHand)
+        XCTAssertNil(eaten.coordinator.punctuation.firstManualSpace)
+        XCTAssertTrue(eaten.key(".").contains(.autoSpaceEaten))
+        XCTAssertEqual(eaten.text, "Hello.")
+
+        let spaced = TypingHarness()
+        spaced.type("hel")
+        spaced.suggestion(slot: 1)
+        let space = spaced.space()
+        XCTAssertEqual(spaced.text, "Hello  ")
+        XCTAssertFalse(space.contains(.doubleSpacePeriod))
+    }
+
+    func testALetterABackspaceOrACursorMoveClearsACorrectionsAutoSpace() {
+        let letter = TypingHarness()
+        letter.type("see teh x.")
+        XCTAssertEqual(letter.text, "See the x.")
+
+        let moved = TypingHarness()
+        moved.type("see teh ")
+        moved.coordinator.handleCursorMoved(now: 500)
+        XCTAssertFalse(moved.coordinator.shadowEngine.autoSpace.active)
+        moved.key(".")
+        XCTAssertEqual(moved.text, "See the .")
+
+        let undone = TypingHarness()
+        undone.type("see teh ")
+        XCTAssertTrue(undone.backspace().contains(.undidReplacement))
+        XCTAssertFalse(undone.coordinator.shadowEngine.autoSpace.active)
+        undone.type(" .")
+        XCTAssertEqual(undone.text, "See teh .")
+    }
+
+    /// After a space the user typed themselves a straight quote opens a quotation. Eating
+    /// the space there would glue the quote to the corrected word as a closing one.
+    func testAQuoteAfterACorrectedWordStillOpensAQuotation() {
+        let h = TypingHarness()
+        let result = h.type("see teh \"")
+        XCTAssertEqual(h.text, "See the “")
+        XCTAssertFalse(result.contains(.autoSpaceEaten))
+        h.type("cat\" ok")
+        XCTAssertEqual(h.text, "See the “cat” ok")
+
+        let apostrophe = TypingHarness()
+        apostrophe.type("see teh 'cat'")
+        XCTAssertEqual(apostrophe.text, "See the ‘cat’")
     }
 
     func testALetterASpaceABackspaceOrACursorMoveClearsTheAutoSpace() {
@@ -551,6 +717,85 @@ final class YapTypingSessionCoordinatorTests: XCTestCase {
         XCTAssertFalse(h.coordinator.publishQuickType(bar, forGeneration: generation))
         XCTAssertEqual(h.suggestion(slot: 1).events, [.ignored])
         XCTAssertEqual(h.text, "Say help")
+    }
+
+    /// Review finding: a bar asked for in a prose field must never land in the web address,
+    /// email or restricted field the same document turned into meanwhile.
+    func testADeferredBarIsRefusedOnceTheFieldTurnsIntoAnAddressField() {
+        let fields = [
+            YapTextFieldTraits(keyboardKind: .url),
+            YapTextFieldTraits(keyboardKind: .emailAddress),
+            YapTextFieldTraits(isSecureTextEntry: true),
+            YapTextFieldTraits(isCodeOrIdentifierField: true),
+            YapTextFieldTraits(keyboardKind: .numberPad)
+        ]
+        for traits in fields {
+            let h = TypingHarness()
+            h.coordinator.quickTypeMode = .deferred
+            h.type("say hel")
+            let generation = h.coordinator.editGeneration
+            let request = h.coordinator.quickTypeRequest
+            XCTAssertNotNil(request)
+            let bar = h.coordinator.corrector.barState(in: request!)
+            XCTAssertEqual(bar.primary?.text, "hello")
+
+            // The field changes while the serial queue is still working.
+            let changed = h.coordinator.handleTraitsChanged(traits, now: h.now)
+            XCTAssertNotEqual(h.coordinator.editGeneration, generation, "\(traits.keyboardKind)")
+            XCTAssertNil(changed.quickType)
+            XCTAssertNil(h.coordinator.quickTypeRequest)
+
+            XCTAssertFalse(h.coordinator.publishQuickType(bar, forGeneration: generation), "\(traits.keyboardKind)")
+            XCTAssertTrue(h.coordinator.quickType.isEmpty, "\(traits.keyboardKind)")
+            XCTAssertEqual(h.coordinator.quickType, .suppressed)
+            // Even a caller that read the generation after the change gets nothing shown.
+            XCTAssertFalse(h.coordinator.publishQuickType(bar, forGeneration: h.coordinator.editGeneration))
+            XCTAssertEqual(h.coordinator.quickType, .suppressed)
+            XCTAssertEqual(h.suggestion(slot: 1).events, [.ignored])
+            XCTAssertTrue(h.text.hasSuffix("hel"), "nothing was replaced")
+        }
+    }
+
+    func testABarAlreadyShownIsDroppedWhenTheTraitsChange() {
+        let h = TypingHarness()
+        h.coordinator.quickTypeMode = .deferred
+        h.type("say hel")
+        let generation = h.coordinator.editGeneration
+        let bar = h.coordinator.corrector.barState(in: h.coordinator.quickTypeRequest!)
+        XCTAssertTrue(h.coordinator.publishQuickType(bar, forGeneration: generation))
+        XCTAssertEqual(h.coordinator.quickType.primary?.text, "hello")
+
+        h.coordinator.handleTraitsChanged(YapTextFieldTraits(keyboardKind: .url), now: h.now)
+        XCTAssertEqual(h.coordinator.quickType, .suppressed, "the prose bar is not left tappable in a URL field")
+        XCTAssertEqual(h.suggestion(slot: 1).events, [.ignored])
+        XCTAssertEqual(h.text, "Say hel")
+    }
+
+    func testAnyTraitChangeIsANewGeneration() {
+        let h = TypingHarness()
+        h.coordinator.quickTypeMode = .deferred
+        h.type("say hel")
+        let generation = h.coordinator.editGeneration
+        let bar = h.coordinator.corrector.barState(in: h.coordinator.quickTypeRequest!)
+
+        // Still a prose field, but one that no longer corrects: the old bar marked "hello"
+        // as about to be applied.
+        h.coordinator.handleTraitsChanged(YapTextFieldTraits(autocorrectionEnabled: false), now: h.now)
+        XCTAssertNotEqual(h.coordinator.editGeneration, generation)
+        XCTAssertFalse(h.coordinator.publishQuickType(bar, forGeneration: generation))
+        XCTAssertTrue(h.coordinator.quickType.isEmpty)
+        XCTAssertFalse(h.coordinator.quickType.isSuppressed, "predictions are still allowed here")
+
+        // The same traits again change nothing.
+        let unchanged = h.coordinator.editGeneration
+        h.coordinator.handleTraitsChanged(YapTextFieldTraits(autocorrectionEnabled: false), now: h.now)
+        XCTAssertEqual(h.coordinator.editGeneration, unchanged)
+
+        // In inline mode the bar is recomputed for the new field at once.
+        let inline = TypingHarness()
+        XCTAssertEqual(inline.type("say hel").quickType?.primary?.text, "hello")
+        let url = inline.coordinator.handleTraitsChanged(YapTextFieldTraits(keyboardKind: .url), now: inline.now)
+        XCTAssertEqual(url.quickType, .suppressed)
     }
 
     func testNoQuickTypeRequestInARestrictedField() {
@@ -864,6 +1109,72 @@ final class YapTypingSessionCoordinatorTests: XCTestCase {
         XCTAssertEqual(h.text, "See the")
     }
 
+    /// Review finding: with no context on a side, the next grapheme cluster may be an emoji
+    /// several UTF-16 units wide. One blind unit lands inside it.
+    func testTheTrackpadDoesNotMoveIntoTextTheHostDoesNotShow() {
+        let host = StaleHostBridge(text: "a👨‍👩‍👧b")
+        host.real.moveCursor(toGraphemeOffset: 1)
+        host.reporting = .nilContext
+        let h = TypingHarness(staleHost: host)
+        var now: TimeInterval = 200
+        h.coordinator.handleTrackpadBegan(now: now)
+        for delta in [10.0, 10, -10, -10] {
+            now += 0.1
+            let result = h.coordinator.handleTrackpadDelta(deltaX: delta, now: now)
+            XCTAssertEqual(result.events, [])
+            XCTAssertEqual(result.trackpadStep?.utf16Offset, 0)
+            XCTAssertEqual(result.trackpadStep?.graphemeSteps, 0)
+            XCTAssertEqual(result.trackpadStep?.stoppedForUnknownContext, true)
+            XCTAssertEqual(result.trackpadStep?.firesSelectionHaptic, false)
+        }
+        XCTAssertEqual(h.memory.adjustCallCount, 0, "no offset is sent on a guess")
+        XCTAssertEqual(h.memory.cursorUTF16Offset, 1)
+        h.coordinator.handleTrackpadEnded(now: now)
+    }
+
+    func testTheTrackpadWalksTheSideItKnowsAndBackOverWhatItCrossed() {
+        let h = TypingHarness(text: "a👍b")
+        // The system proxy reports `nil` rather than "" at the very start of a document.
+        h.memory.reportsNilForEmptyContext = true
+        h.memory.moveCursor(toGraphemeOffset: 0)
+        h.coordinator.handleCursorMoved(now: 150)
+        var now: TimeInterval = 200
+        h.coordinator.handleTrackpadBegan(now: now)
+        var offsets: [Int] = []
+        for delta in [10.0, 10, -10, -10] {
+            now += 0.1
+            h.coordinator.handleTrackpadDelta(deltaX: delta, now: now)
+            offsets.append(h.memory.cursorUTF16Offset)
+        }
+        XCTAssertEqual(offsets, [1, 3, 1, 0], "the emoji is two units in both directions")
+
+        // Back at the start the host shows nothing before the cursor again: nothing is sent.
+        now += 0.1
+        let stopped = h.coordinator.handleTrackpadDelta(deltaX: -10, now: now)
+        XCTAssertEqual(stopped.trackpadStep?.utf16Offset, 0)
+        XCTAssertEqual(stopped.trackpadStep?.stoppedForUnknownContext, true)
+        XCTAssertEqual(h.memory.adjustCallCount, 4)
+        h.coordinator.handleTrackpadEnded(now: now)
+    }
+
+    func testTheTrackpadDoesNotMoveLeftOverTextTheHostHasNotConfirmed() {
+        let host = DroppingHostBridge(text: "ab")
+        let h = TypingHarness(droppingHost: host)
+        h.keyInterval = 0.05
+        // The host swallows the emoji: the shadow believes in eight units that are not there.
+        host.dropsEveryInsert = true
+        h.key("👨‍👩‍👧")
+        XCTAssertEqual(h.text, "ab")
+        XCTAssertEqual(h.coordinator.effectiveContext.relation, .lagging)
+
+        h.coordinator.handleTrackpadBegan(now: h.now)
+        let result = h.coordinator.handleTrackpadDelta(deltaX: -10, now: h.now + 0.1)
+        XCTAssertEqual(result.trackpadStep?.utf16Offset, 0, "not -8 across an emoji the host never took")
+        XCTAssertEqual(result.trackpadStep?.stoppedForUnknownContext, true)
+        XCTAssertEqual(h.memory.adjustCallCount, 0)
+        XCTAssertEqual(h.memory.cursorUTF16Offset, 2)
+    }
+
     func testTrackpadDeltasAreIgnoredUntilItBegins() {
         let h = TypingHarness(text: "abc")
         XCTAssertEqual(h.coordinator.handleTrackpadDelta(deltaX: -50, now: 200).events, [.ignored])
@@ -894,9 +1205,21 @@ final class YapTypingSessionCoordinatorTests: XCTestCase {
         XCTAssertEqual(h.text, "Hello world. How are you", "no doubled capitals, no lost ones")
     }
 
-    func testAHostOneCallbackBehindStillGetsCorrectionsOnce() {
+    /// Types on a lagging host whose callback arrives before each word is finished, as it
+    /// does at any real typing speed.
+    private func typeLettingTheHostCatchUp(_ string: String, host: StaleHostBridge, harness h: TypingHarness) {
+        for character in string {
+            if !character.isLetter {
+                host.catchUp()
+                h.hostCallback()
+            }
+            h.type(String(character))
+        }
+    }
+
+    func testAHostThatHasCaughtUpGetsCorrectionsOnce() {
         let (host, h) = laggingHost()
-        h.type("see teh cat and i dont know ")
+        typeLettingTheHostCatchUp("see teh cat and i dont know ", host: host, harness: h)
         XCTAssertEqual(h.text, "See the cat and I don’t know ")
         host.catchUp()
         XCTAssertEqual(h.hostCallback().reconcile, .inSync)
@@ -904,23 +1227,74 @@ final class YapTypingSessionCoordinatorTests: XCTestCase {
         XCTAssertEqual(h.text, "See the cat and I don’t know ", "a late callback corrects nothing twice")
     }
 
-    func testAHostOneCallbackBehindStillGetsTheDoubleSpaceFullStop() {
-        let (_, h) = laggingHost()
-        h.type("hello  ok")
+    /// A host that is still a callback behind when Space lands has not shown the word, and a
+    /// host that dropped the word looks exactly the same. Nothing is deleted on a guess.
+    func testAHostStillBehindWhenTheWordEndsIsLeftAsTyped() {
+        let (host, h) = laggingHost()
+        let result = h.type("see teh ")
+        XCTAssertEqual(h.text, "See teh ")
+        XCTAssertFalse(result.contains(.autocorrected))
+        XCTAssertEqual(h.memory.deleteCallCount, 0)
+        XCTAssertNil(h.coordinator.shadowEngine.lastAutoReplacement)
+        // Catching up later does not correct the word behind the user's back.
+        host.catchUp()
+        XCTAssertEqual(h.hostCallback().reconcile, .inSync)
+        XCTAssertEqual(h.text, "See teh ")
+        XCTAssertEqual(h.memory.deleteCallCount, 0)
+    }
+
+    func testAHostThatHasCaughtUpGetsTheDoubleSpaceFullStop() {
+        let (host, h) = laggingHost()
+        typeLettingTheHostCatchUp("hello  ok", host: host, harness: h)
         XCTAssertEqual(h.text, "Hello. Ok")
     }
 
-    func testAHostOneCallbackBehindStillGetsSmartPunctuationAndSpaceEating() {
+    func testAHostStillBehindGetsTwoSpacesNotAFullStop() {
         let (_, h) = laggingHost()
-        h.type("say \"hi\" well--ok hel")
+        let result = h.type("hello  ")
+        XCTAssertEqual(h.text, "Hello  ")
+        XCTAssertFalse(result.contains(.doubleSpacePeriod))
+        XCTAssertEqual(h.memory.deleteCallCount, 0)
+    }
+
+    func testAHostThatHasCaughtUpGetsSmartPunctuationAndSpaceEating() {
+        let (host, h) = laggingHost()
+        typeLettingTheHostCatchUp("say \"hi\" well--ok hel", host: host, harness: h)
+        host.catchUp()
+        h.hostCallback()
         h.suggestion(slot: 1)
+        host.catchUp()
+        h.hostCallback()
         h.key("!")
         XCTAssertEqual(h.text, "Say “hi” well—ok hello!")
     }
 
+    func testAHostStillBehindKeepsItsHyphensItsSuggestionAndItsSpace() {
+        let (host, h) = laggingHost()
+        // Curly quotes delete nothing, so they need no confirmation. A dash does.
+        let dash = h.type("say \"hi\" well--")
+        XCTAssertEqual(h.text, "Say “hi” well--")
+        XCTAssertFalse(dash.contains(.smartDash))
+
+        h.type("ok hel")
+        // The word under the cursor is not on the host yet: the tap replaces nothing.
+        XCTAssertEqual(h.suggestion(slot: 1).events, [.ignored])
+        XCTAssertEqual(h.text, "Say “hi” well--ok hel")
+
+        host.catchUp()
+        h.hostCallback()
+        XCTAssertTrue(h.suggestion(slot: 1).contains(.suggestionAccepted))
+        XCTAssertEqual(h.text, "Say “hi” well--ok hello ")
+        // The host is behind again, so the space it has not shown is not eaten.
+        let mark = h.key("!")
+        XCTAssertFalse(mark.contains(.autoSpaceEaten))
+        XCTAssertEqual(h.text, "Say “hi” well--ok hello !")
+        XCTAssertEqual(h.memory.deleteCallCount, 3, "only the tapped word was ever deleted")
+    }
+
     func testUndoWaitsForALaggingHostAndThenRestoresTheOriginal() {
         let (host, h) = laggingHost()
-        h.type("see teh ")
+        typeLettingTheHostCatchUp("see teh ", host: host, harness: h)
         XCTAssertEqual(h.text, "See the ")
         // The host still reports "See teh": nothing is deleted on a guess.
         let down = h.backspace()
@@ -974,8 +1348,8 @@ final class YapTypingSessionCoordinatorTests: XCTestCase {
     }
 
     func testAKeyPressSettlesAWaitingBackspaceFirst() {
-        let (_, h) = laggingHost()
-        h.type("see teh ")
+        let (host, h) = laggingHost()
+        typeLettingTheHostCatchUp("see teh ", host: host, harness: h)
         XCTAssertEqual(h.backspace().events, [.deferredBackspace])
         // The harness advanced the host by one action, so it now shows the correction.
         h.type("x")
@@ -990,26 +1364,201 @@ final class YapTypingSessionCoordinatorTests: XCTestCase {
         XCTAssertEqual(h.memory.deleteCallCount, 0)
     }
 
+    // MARK: - Silently dropped inserts (review finding: unconfirmed tails)
+
+    /// The exact repro: the host holds "abc ", swallows "teh" without a word, and Space
+    /// lands inside the old 350 ms grace. Trusting the journal deleted "bc " and produced
+    /// "athe ".
+    func testAWordTheHostSilentlyDroppedIsNeverCorrectedIntoTheTextBeforeIt() {
+        let host = DroppingHostBridge(text: "abc ")
+        let h = TypingHarness(droppingHost: host)
+        h.keyInterval = 0.05
+        host.insertsToDrop = 3
+        let started = h.now
+        h.type("teh")
+        XCTAssertEqual(host.droppedInserts, ["t", "e", "h"])
+        XCTAssertEqual(h.text, "abc ")
+        XCTAssertEqual(h.coordinator.shadowEngine.shadow.tail, "abc teh", "the shadow still believes in the word")
+
+        let space = h.space()
+        XCTAssertLessThan(h.now - started, YapTextShadowEngine.laggingHostGrace)
+        XCTAssertFalse(space.contains(.autocorrected))
+        XCTAssertEqual(space.events, [.inserted])
+        XCTAssertEqual(h.memory.deleteCallCount, 0, "nothing the host holds is deleted")
+        XCTAssertNotEqual(h.text, "athe ")
+        XCTAssertEqual(h.text, "abc  ", "the user's text is intact; only the space went in")
+        XCTAssertNil(h.coordinator.shadowEngine.lastAutoReplacement)
+        XCTAssertFalse(h.coordinator.shadowEngine.autoSpace.active)
+    }
+
+    func testAFullFieldIsNeverCorrectedHoweverFastTheTyping() {
+        let h = TypingHarness(text: "abc ")
+        h.memory.maximumLength = 4
+        h.keyInterval = 0.05
+        h.type("teh ")
+        XCTAssertEqual(h.text, "abc ")
+        XCTAssertEqual(h.memory.deleteCallCount, 0)
+        // A sentence mark finishes a word just as Space does, and is held to the same rule.
+        h.type("teh.")
+        XCTAssertEqual(h.text, "abc ")
+        h.type("teh\n")
+        XCTAssertEqual(h.text, "abc ")
+        XCTAssertEqual(h.memory.deleteCallCount, 0)
+    }
+
+    func testATextReplacementIsNotExpandedOverAWordTheHostDropped() {
+        let host = DroppingHostBridge(text: "abc ")
+        let lexicon = [YapSupplementaryLexiconEntry(userInput: "omw", documentText: "On my way!")]
+        let h = TypingHarness(lexicon: lexicon, droppingHost: host)
+        h.keyInterval = 0.05
+        host.insertsToDrop = 3
+        let result = h.type("omw ")
+        XCTAssertFalse(result.contains(.textReplacementExpanded))
+        XCTAssertEqual(h.text, "abc  ")
+        XCTAssertEqual(h.memory.deleteCallCount, 0)
+    }
+
+    func testASpaceTheHostSilentlyDroppedNeverBecomesAFullStop() {
+        let host = DroppingHostBridge(text: "hello")
+        let h = TypingHarness(droppingHost: host)
+        h.keyInterval = 0.05
+        host.dropsEveryInsert = true
+        h.space()
+        XCTAssertNotNil(h.coordinator.punctuation.firstManualSpace, "the first Space was typed, as far as Yap knows")
+        let second = h.space()
+        XCTAssertFalse(second.contains(.doubleSpacePeriod))
+        XCTAssertEqual(h.memory.deleteCallCount, 0, "the \"o\" is not deleted in place of a space that never arrived")
+        XCTAssertEqual(h.text, "hello")
+        XCTAssertNil(h.coordinator.shadowEngine.autoPeriodUndo)
+    }
+
+    func testAHyphenTheHostSilentlyDroppedNeverBecomesADash() {
+        let host = DroppingHostBridge(text: "well")
+        let h = TypingHarness(droppingHost: host)
+        h.keyInterval = 0.05
+        host.insertsToDrop = 1
+        h.key("-")
+        XCTAssertEqual(h.text, "well")
+        let second = h.key("-")
+        XCTAssertFalse(second.contains(.smartDash))
+        XCTAssertEqual(h.memory.deleteCallCount, 0, "the \"l\" is not deleted in place of a hyphen that never arrived")
+        XCTAssertEqual(h.text, "well-", "not \"wel—\"")
+        XCTAssertNil(h.coordinator.shadowEngine.smartDashUndo)
+    }
+
+    func testASuggestionsSpaceTheHostDroppedIsNotEaten() {
+        let host = DroppingHostBridge(text: "say hel")
+        let h = TypingHarness(droppingHost: host)
+        h.keyInterval = 0.05
+        XCTAssertEqual(h.coordinator.quickType.primary?.text, "hello")
+        // The word under the cursor is shown, so the tap deletes it. The host then swallows
+        // the replacement.
+        host.insertsToDrop = 1
+        h.suggestion(slot: 1)
+        XCTAssertEqual(h.text, "say ")
+        XCTAssertEqual(h.memory.deleteCallCount, 3)
+        let mark = h.key(".")
+        XCTAssertFalse(mark.contains(.autoSpaceEaten))
+        XCTAssertEqual(h.memory.deleteCallCount, 3, "the host's own space is not eaten for one it never got")
+        XCTAssertEqual(h.text, "say .")
+    }
+
+    /// Backspace after a correction whose replacement the host swallowed: the record says
+    /// "the " is there, the host shows "abc ". The undo never runs, and the key press deletes
+    /// one character, as Backspace does.
+    func testBackspaceNeverUndoesAReplacementTheHostDoesNotShow() {
+        let host = DroppingHostBridge(text: "abc ")
+        let h = TypingHarness(droppingHost: host)
+        h.keyInterval = 0.05
+        h.type("teh")
+        XCTAssertEqual(h.text, "abc teh")
+        host.insertsToDrop = 1
+        XCTAssertTrue(h.space().contains(.autocorrected))
+        XCTAssertEqual(h.text, "abc ", "the typed word went, and its replacement was swallowed")
+        XCTAssertEqual(h.coordinator.shadowEngine.lastAutoReplacement?.expectedTail, "the ")
+        let deletes = h.memory.deleteCallCount
+
+        let down = h.backspace()
+        XCTAssertEqual(down.events, [.deferredBackspace])
+        XCTAssertEqual(h.memory.deleteCallCount, deletes, "nothing is deleted before the host shows the tail")
+
+        var events: [YapTypingResult.Event] = []
+        for _ in 0..<6 {
+            events += h.hostCallback().events
+        }
+        XCTAssertEqual(events, [.deleted(graphemes: 1)])
+        XCTAssertEqual(h.memory.deleteCallCount, deletes + 1, "one plain delete, never the four of the undo")
+        XCTAssertEqual(h.text, "abc")
+        XCTAssertNil(h.coordinator.shadowEngine.lastAutoReplacement)
+    }
+
+    func testAKeyPressAfterAnUnconfirmedUndoSettlesItAsOnePlainDelete() {
+        let host = DroppingHostBridge(text: "abc ")
+        let h = TypingHarness(droppingHost: host)
+        h.keyInterval = 0.05
+        h.type("teh")
+        host.insertsToDrop = 1
+        h.space()
+        let deletes = h.memory.deleteCallCount
+        XCTAssertEqual(h.backspace().events, [.deferredBackspace])
+        h.key("x")
+        XCTAssertEqual(h.memory.deleteCallCount, deletes + 1)
+        XCTAssertEqual(h.text, "abcx")
+    }
+
+    /// The same host showing no context at all, which used to be trusted outright: the
+    /// correction deleted three characters and the undo four more.
+    func testAHostThatShowsNothingAndDropsInsertsLosesOnlyWhatBackspaceAsksFor() {
+        let host = DroppingHostBridge(text: "abc ")
+        host.reportsNoContext = true
+        let h = TypingHarness(droppingHost: host)
+        h.keyInterval = 0.05
+        host.dropsEveryInsert = true
+        let typed = h.type("teh ")
+        XCTAssertFalse(typed.contains(.autocorrected))
+        XCTAssertEqual(h.text, "abc ")
+        XCTAssertEqual(h.memory.deleteCallCount, 0)
+
+        let down = h.backspace()
+        XCTAssertEqual(down.events, [.deleted(graphemes: 1)], "an ordinary Backspace, not an undo")
+        XCTAssertEqual(h.memory.deleteCallCount, 1)
+        XCTAssertEqual(h.text, "abc")
+    }
+
     // MARK: - Nil context (Safari)
 
-    func testAHostThatReportsNoContextStillGetsExactTyping() {
+    func testAHostThatReportsNoContextIsTypedExactlyAndNeverEditedOnAGuess() {
         let host = StaleHostBridge()
         host.reporting = .nilContext
         let h = TypingHarness(staleHost: host)
         XCTAssertEqual(h.coordinator.shiftState, .autoOnce, "nil with no text is an empty field")
         h.type("hello teh world. ok  go")
-        XCTAssertEqual(h.text, "Hello the world. Ok. Go")
+        // Capitals come from the shadow buffer. Nothing that deletes text runs: the host
+        // never shows the word, the space or the hyphen it would delete.
+        XCTAssertEqual(h.text, "Hello teh world. Ok  go")
+        XCTAssertEqual(h.memory.deleteCallCount, 0)
     }
 
-    func testUndoWorksAgainstANilContext() {
+    func testBackspaceAgainstANilContextNeverRunsAnUndoItCannotSee() {
         let host = StaleHostBridge()
-        host.reporting = .nilContext
         let h = TypingHarness(staleHost: host)
         h.type("see teh ")
+        XCTAssertEqual(h.text, "See the ")
+        // The host stops reporting its text right after the correction.
+        host.reporting = .nilContext
+        let deletes = h.memory.deleteCallCount
+        XCTAssertEqual(h.backspace().events, [.deferredBackspace])
+        XCTAssertEqual(h.hostCallback().events, [])
+        XCTAssertEqual(h.hostCallback().events, [.deleted(graphemes: 1)])
+        XCTAssertEqual(h.text, "See the")
+        XCTAssertEqual(h.memory.deleteCallCount, deletes + 1)
+
+        // Once it reports again, an undo it can show works as ever.
+        host.reporting = .live
+        h.type(" teh ")
+        XCTAssertEqual(h.text, "See the the ")
         XCTAssertTrue(h.backspace().contains(.undidReplacement))
-        XCTAssertEqual(h.text, "See teh")
-        h.space()
-        XCTAssertEqual(h.text, "See teh ")
+        XCTAssertEqual(h.text, "See the teh")
     }
 
     func testANilContextInADocumentWithTextIsNotAFieldStart() {
@@ -1028,7 +1577,10 @@ final class YapTypingSessionCoordinatorTests: XCTestCase {
         h.type("hello there.")
         host.reporting = .nilContext
         h.type(" ok teh ")
-        XCTAssertEqual(h.text, "Hello there. Ok the ")
+        XCTAssertEqual(h.text, "Hello there. Ok teh ", "its place and its capital are kept; the unseen word is not corrected")
+        host.reporting = .live
+        h.type("teh ")
+        XCTAssertEqual(h.text, "Hello there. Ok teh the ")
     }
 
     // MARK: - Truncated context (web views)
@@ -1041,13 +1593,27 @@ final class YapTypingSessionCoordinatorTests: XCTestCase {
         XCTAssertEqual(h.text, "Hello world. See the cat. Ok")
     }
 
-    func testUndoWorksAgainstAShortWindow() {
+    func testUndoWorksAgainstAWindowThatShowsTheWholeTail() {
+        let host = StaleHostBridge()
+        host.reporting = .window(4)
+        let h = TypingHarness(staleHost: host)
+        h.type("see teh ")
+        XCTAssertEqual(h.text, "See the ")
+        XCTAssertTrue(h.backspace().contains(.undidReplacement))
+        XCTAssertEqual(h.text, "See teh")
+    }
+
+    func testAWindowTooShortToShowTheWordLeavesItAsTyped() {
         let host = StaleHostBridge()
         host.reporting = .window(2)
         let h = TypingHarness(staleHost: host)
-        h.type("see teh ")
-        XCTAssertTrue(h.backspace().contains(.undidReplacement))
-        XCTAssertEqual(h.text, "See teh")
+        let result = h.type("see teh ")
+        XCTAssertFalse(result.contains(.autocorrected))
+        XCTAssertEqual(h.text, "See teh ")
+        XCTAssertEqual(h.memory.deleteCallCount, 0)
+        // Edits whose whole tail fits in the window still run.
+        h.type("ok  ")
+        XCTAssertEqual(h.text, "See teh ok. ")
     }
 
     func testAnEmptyContextAfterALineBreakDoesNotLoseTheSession() {
@@ -1055,11 +1621,71 @@ final class YapTypingSessionCoordinatorTests: XCTestCase {
         let h = TypingHarness(staleHost: host)
         h.type("hello\n")
         host.reporting = .fixed("")
-        XCTAssertEqual(h.hostCallback().reconcile, .inSync)
+        XCTAssertEqual(h.hostCallback().reconcile, .unobservable)
         XCTAssertEqual(h.coordinator.shiftState, .autoOnce)
         host.reporting = .live
         h.type("teh ")
         XCTAssertEqual(h.text, "Hello\nThe ")
+    }
+
+    /// Review finding (spec 3.5 #5): `""` with `hasText == true` is a window too short to
+    /// show anything, as Safari, web views and Notes report at a sentence or line break. It
+    /// used to be read as a rewrite: the shadow was thrown away and the capital was lost.
+    func testAnEmptyContextWhileTheDocumentHasTextKeepsTheShadowAndTheCapital() {
+        let host = StaleHostBridge()
+        let h = TypingHarness(staleHost: host)
+        h.type("hello there. ")
+        XCTAssertEqual(h.coordinator.shiftState, .autoOnce)
+        let token = h.coordinator.shadowEngine.shadow.cursorToken
+
+        host.reporting = .fixed("")
+        XCTAssertTrue(host.hasText)
+        for _ in 0..<5 {
+            h.advance(0.4)
+            let callback = h.hostCallback()
+            XCTAssertEqual(callback.reconcile, .unobservable)
+            XCTAssertFalse(callback.needsReconcileRetry)
+            XCTAssertEqual(callback.shiftState, .autoOnce, "the sentence start is still known")
+        }
+        XCTAssertEqual(h.coordinator.shadowEngine.shadow.tail, "Hello there. ")
+        XCTAssertEqual(h.coordinator.shadowEngine.shadow.cursorToken, token, "nothing was invalidated")
+        XCTAssertEqual(h.coordinator.effectiveContext.text, "Hello there. ")
+        XCTAssertFalse(h.coordinator.effectiveContext.isFieldStart)
+
+        h.type("ok then")
+        XCTAssertEqual(h.text, "Hello there. Ok then", "not \"ok then\"")
+        XCTAssertEqual(h.coordinator.shiftState, .off, "and not a field start in the middle of the sentence")
+        XCTAssertEqual(h.coordinator.shadowEngine.shadow.tail, "Hello there. Ok then")
+    }
+
+    func testAnEmptyContextWhileTheDocumentHasTextStillAllowsNoDestructiveEdit() {
+        let host = StaleHostBridge()
+        let h = TypingHarness(staleHost: host)
+        h.type("hello. ")
+        host.reporting = .fixed("")
+        let result = h.type("teh  ")
+        XCTAssertFalse(result.contains(.doubleSpacePeriod))
+        XCTAssertEqual(h.text, "Hello. Teh  ", "kept as typed until the host shows it")
+        XCTAssertEqual(h.memory.deleteCallCount, 0)
+        XCTAssertEqual(h.coordinator.shadowEngine.shadow.tail, "Hello. Teh  ")
+
+        // The field really being emptied (`hasText == false`) is still a reset, once the
+        // edits the host never showed have had their retries.
+        host.real.setText("")
+        var outcome: YapShadowReconcileOutcome?
+        var callbacks = 0
+        while outcome != .rebuiltFromHost, callbacks < 5 {
+            h.advance(0.4)
+            let callback = h.hostCallback()
+            outcome = callback.reconcile
+            callbacks += 1
+            if outcome == .rebuiltFromHost {
+                XCTAssertEqual(callback.shiftState, .autoOnce)
+            }
+        }
+        XCTAssertEqual(outcome, .rebuiltFromHost)
+        XCTAssertEqual(h.coordinator.shadowEngine.shadow.tail, "")
+        XCTAssertTrue(h.coordinator.effectiveContext.isFieldStart)
     }
 
     // MARK: - Contradictory host

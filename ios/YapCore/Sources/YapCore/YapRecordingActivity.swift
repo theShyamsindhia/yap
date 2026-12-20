@@ -503,18 +503,21 @@ public struct YapLiveActivityContent: Codable, Hashable, Sendable {
         let completion = line.isRedacted
             ? snapshot.completion?.redactedForPrivacyLock()
             : snapshot.completion
-        // A result's count is its word count.
-        let hidesCount = line.isRedacted && snapshot.mode == .completed
+        // With Privacy Lock on no count leaves the app, whatever the session is. A
+        // result's count is its word count. An Ambient session's or a meeting's is how
+        // many times somebody spoke, and how many moments were marked: both say how
+        // much was going on to whoever picks up the phone.
+        let hidesCounts = line.isRedacted
         self.init(
             mode: snapshot.mode,
             startedAt: snapshot.startedAt,
             isPaused: snapshot.isPaused,
-            turnCount: hidesCount ? 0 : snapshot.turnCount,
+            turnCount: hidesCounts ? 0 : snapshot.turnCount,
             latestSpeaker: carriesWords ? line.speaker : nil,
             latestSnippet: carriesWords ? line.snippet : nil,
             isListening: snapshot.isListening,
             isPrivacyLocked: line.isRedacted,
-            bookmarkCount: bookmarkCount,
+            bookmarkCount: hidesCounts ? 0 : bookmarkCount,
             completion: completion,
             showingCatchUp: shown != nil,
             catchUpWindowMinutes: shown?.windowMinutes ?? 0,
@@ -662,6 +665,19 @@ public struct YapLiveActivityContent: Codable, Hashable, Sendable {
             keepsTail: mode == .dictating
         )
         .displayText(mode: mode, isPaused: isPaused)
+    }
+
+    /// "12 turns" beside or under the latest line. `nil` with Privacy Lock on: a locked
+    /// activity shows no count at all, and that holds for a state an older build stored
+    /// with one in it as well.
+    public var countText: String? {
+        isPrivacyLocked ? nil : YapLiveActivityFormat.countLabel(turnCount, mode: mode)
+    }
+
+    /// The moments marked in this session, when there are any to show. Never with
+    /// Privacy Lock on.
+    public var shownBookmarkCount: Int? {
+        isPrivacyLocked || bookmarkCount < 1 ? nil : bookmarkCount
     }
 
     /// The header: the mode's name, or what is happening to a recording.

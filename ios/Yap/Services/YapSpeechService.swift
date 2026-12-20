@@ -1600,8 +1600,10 @@ final class YapSpeechService: NSObject, ObservableObject {
                 complete(id: id, text: "", engine: .appleOnDevice)
                 return
             }
+            // Record first is the Dynamic Island's dictation: nobody is watching Yap.
+            let recordsFirst = !dictation.livePartials
             Task { @MainActor in
-                let text = await self.transcribeBufferWithSystem(samples)
+                let text = await self.transcribeBufferWithSystem(samples, isIsland: recordsFirst)
                 self.complete(id: id, text: text, engine: .appleOnDevice, path: .system)
             }
         case .parakeet:
@@ -1957,10 +1959,18 @@ final class YapSpeechService: NSObject, ObservableObject {
     /// Parakeet. Nothing was streamed to a recognizer while the user was talking: the
     /// audio was buffered like any other, and is handed over here in one piece, to the
     /// newer dictation model where iOS has it and to the classic recognizer otherwise.
-    private func transcribeBufferWithSystem(_ samples: [Float]) async -> String {
+    ///
+    /// - Parameter isIsland: the dictation is running in the Dynamic Island. It is being
+    ///   finished inside an App Intent, which iOS only keeps awake for so long, so the
+    ///   reading gets the short limit there, as it does whenever Yap is not on screen.
+    private func transcribeBufferWithSystem(_ samples: [Float], isIsland: Bool) async -> String {
         let audioSeconds = Double(samples.count) / YapCaptureBox.sampleRate
         let utterance = YapUtterance(samples: samples, sampleRate: YapCaptureBox.sampleRate)
-        let deadline = YapTranscriptionPlan.bufferedSystemDeadline(audioSeconds: audioSeconds)
+        let inBackground = isIsland || isInBackground
+        let deadline = YapTranscriptionPlan.bufferedSystemDeadline(
+            audioSeconds: audioSeconds,
+            inBackground: inBackground
+        )
         let startedAt = CFAbsoluteTimeGetCurrent()
         let reading = await yapWithDeadline(deadline) {
             await YapUtteranceRecognizer.transcribe(
@@ -1977,6 +1987,8 @@ final class YapSpeechService: NSObject, ObservableObject {
             "audio_ms": Int(audioSeconds * 1000),
             "answered": !text.isEmpty,
             "timed_out": reading == nil,
+            "deadline_ms": Int(deadline * 1000),
+            "island": isIsland,
             "background": isInBackground
         ])
         return text

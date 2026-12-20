@@ -600,10 +600,27 @@ extension YapTranscriptionPlan {
         inBackground ? 6.0 : 12.0
     }
 
+    /// The most Apple's recognizer gets for a whole recording while Yap is not on screen.
+    ///
+    /// A dictation in the Dynamic Island is finished inside an App Intent, and iOS only
+    /// keeps Yap awake until that intent returns: `YapIslandDictationTiming.finishSafetyCap`
+    /// seconds at most. The reading, the clean-up and the result in the Live Activity all
+    /// have to fit in there. A reading that was allowed 45 seconds could still be going
+    /// when Yap was suspended, and the activity then stayed on "Transcribing…".
+    public static let backgroundBufferedSystemDeadline: TimeInterval = 8.0
+
+    /// The most it gets with Yap on screen, where nothing is waiting on an intent.
+    public static let foregroundBufferedSystemDeadline: TimeInterval = 45.0
+
     /// How long Apple's recognizer gets when it is the one reading a whole recording,
     /// as it is for a dictation that only records on an iPhone without Parakeet.
-    public static func bufferedSystemDeadline(audioSeconds: TimeInterval) -> TimeInterval {
-        min(45.0, max(6.0, 4.0 + max(0, audioSeconds) * 0.5))
+    ///
+    /// - Parameter inBackground: the dictation is running in the Dynamic Island, or Yap
+    ///   is not on screen. Only a dictation in Yap itself, in the foreground, gets the
+    ///   longer limit.
+    public static func bufferedSystemDeadline(audioSeconds: TimeInterval, inBackground: Bool) -> TimeInterval {
+        let limit = inBackground ? backgroundBufferedSystemDeadline : foregroundBufferedSystemDeadline
+        return min(limit, max(6.0, 4.0 + max(0, audioSeconds) * 0.5))
     }
 }
 
@@ -735,12 +752,54 @@ public enum YapMicrophoneOwnership {
     public enum MeetingStart: Equatable, Sendable {
         case start
         case rejectedWhileDictating
+        /// The meeting before this one has been stopped and is still being saved.
+        case rejectedWhileSaving
     }
 
     public static let dictatingMessage = "Finish your dictation before recording a meeting."
+    public static let savingMessage = "Your last meeting is still being saved. Try again in a moment."
 
-    /// - Parameter isDictating: a dictation is recording, or one is being started.
-    public static func meetingStart(isDictating: Bool) -> MeetingStart {
-        isDictating ? .rejectedWhileDictating : .start
+    /// - Parameters:
+    ///   - isDictating: a dictation is recording, or one is being started.
+    ///   - isSavingMeeting: a meeting has been stopped and its last words are still on
+    ///     their way. That takes `YapMeetingTiming.drainTimeout` seconds at most, and
+    ///     a new meeting is turned down until it is over: see `YapMeetingSave`.
+    public static func meetingStart(isDictating: Bool, isSavingMeeting: Bool = false) -> MeetingStart {
+        if isDictating { return .rejectedWhileDictating }
+        return isSavingMeeting ? .rejectedWhileSaving : .start
+    }
+}
+
+// MARK: - One Meeting Saved At A Time
+
+/// A stopped meeting is saved a moment after it ends, once its last words are in. For
+/// that moment Yap is neither recording it nor done with it, and a second meeting started
+/// in it used to collide with the first:
+///
+/// - the first one's save came back and put "Meeting Saved" over the second meeting's
+///   Live Activity, taking away its Pause and Stop buttons while it went on recording;
+/// - stopping the second replaced the record of the first being saved, so the first
+///   one's save no longer knew the activity was showing somebody else's meeting.
+///
+/// So no meeting is started while one is being saved, and a save only speaks for the
+/// activity when it is still the one being saved and nothing newer is recording. The
+/// meeting itself is kept either way: this decides what the activity shows, never
+/// whether a meeting reaches history.
+public enum YapMeetingSave {
+    /// Whether the save of `saved` that has just finished may show its result in the
+    /// Live Activity.
+    ///
+    /// - Parameters:
+    ///   - saved: the meeting whose save has finished.
+    ///   - saving: the meeting on record as being saved; `nil` when none is.
+    ///   - recording: the meeting being recorded now; `nil` when none is.
+    public static func presentsResult(saved: UUID, saving: UUID?, recording: UUID?) -> Bool {
+        saving == saved && recording == nil
+    }
+
+    /// The meeting on record as being saved once the save of `saved` has finished: only
+    /// its own record is cleared, never a later meeting's.
+    public static func savingAfter(saved: UUID, saving: UUID?) -> UUID? {
+        saving == saved ? nil : saving
     }
 }

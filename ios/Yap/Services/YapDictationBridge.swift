@@ -32,26 +32,6 @@ enum YapQuickDelivery: Equatable {
     static let clipboardOnly = YapQuickDelivery.done(YapPasteFeedback(outcome: nil))
 }
 
-/// An Action Button dictation that shows only in the Dynamic Island and on the Lock Screen.
-enum YapIslandDictation: Equatable {
-    case listening(startedAt: Date)
-    /// Stopped: the words are being transcribed, cleaned up and sent to the Mac.
-    case finishing(startedAt: Date, text: String)
-    case completed(startedAt: Date, text: String, completion: YapDictationCompletion)
-
-    var startedAt: Date {
-        switch self {
-        case .listening(let startedAt), .finishing(let startedAt, _), .completed(let startedAt, _, _):
-            return startedAt
-        }
-    }
-
-    var isCompleted: Bool {
-        if case .completed = self { return true }
-        return false
-    }
-}
-
 /// Central app state and the host side of the keyboard voice bridge
 /// (`yap://dictate`, Darwin notifications and the App Group heartbeat).
 @MainActor
@@ -152,9 +132,24 @@ final class YapAppModel: ObservableObject {
         var isIsland: Bool = false
     }
 
+    /// A dictation whose words are in and are being cleaned up.
+    private struct FinishingDictation {
+        var id: UUID
+        var context: DictationContext
+        /// The work cleaning it up.
+        var task: Task<Void, Never>
+        /// What the recognizer heard, and how long it was. Kept so that a clean-up that
+        /// does not finish in time costs the polish, never the words.
+        var rawText: String
+        var usedEngine: YapSpeechEngine
+        var recordedSeconds: TimeInterval
+    }
+
     /// A meeting that has been stopped and is being saved: what its Live Activity shows
     /// for the moment that takes.
     private struct FinishingMeeting {
+        /// The meeting's own id. Its save answers for this meeting and no other.
+        var id: UUID { meeting.id }
         var meeting: YapMeetingSession
         /// The meeting's clock, stopped where the recording ended.
         var clock: YapRecordingClock?
@@ -174,7 +169,7 @@ final class YapAppModel: ObservableObject {
 
     private var context: DictationContext?
     /// The dictation whose text is still going through the pipeline, and the work doing it.
-    private var finishing: (id: UUID, context: DictationContext, task: Task<Void, Never>)?
+    private var finishing: FinishingDictation?
     private var ambientDemoTask: Task<Void, Never>?
     private var bridgeTimer: Timer?
     private var observerTokens: [(UUID, YapDarwinNotification)] = []
@@ -795,7 +790,14 @@ final class YapAppModel: ObservableObject {
                 recordedSeconds: recordedSeconds
             )
         }
-        finishing = (id, context, task)
+        finishing = FinishingDictation(
+            id: id,
+            context: context,
+            task: task,
+            rawText: rawText,
+            usedEngine: usedEngine,
+            recordedSeconds: recordedSeconds
+        )
         isPolishingDictation = true
     }
 
@@ -1195,18 +1197,81 @@ final class YapAppModel: ObservableObject {
     /// This is what keeps Yap running through the transcription, the clean-up and the
     /// paste: an App Intent's process is only guaranteed to stay awake until `perform()`
     /// returns.
+    ///
+    /// When the time runs out with the dictation still being finished, it is given up on
+    /// here, before the intent returns. iOS may suspend Yap the moment it does, and the
+    /// Live Activity would otherwise stay on "Transcribing…" with nothing left to press.
     func awaitIslandDelivery() async {
         let startedAt = Date()
-        let deadline = startedAt.addingTimeInterval(YapIslandDictationTiming.finishSafetyCap)
-        while Date() < deadline {
-            if !isIslandDeliveryPending { break }
-            try? await Task.sleep(for: .milliseconds(50))
+        let timedOut = await YapIslandDeliveryWait.run { self.isIslandDeliveryPending }
+        if timedOut {
+            abandonStalledIslandDelivery()
         }
         await liveActivity.settle()
         yapLog(.island, "dictation.delivery_awaited", [
             "ms": Int(Date().timeIntervalSince(startedAt) * 1000),
-            "timed_out": isIslandDeliveryPending
+            "timed_out": timedOut
         ])
+    }
+
+    /// The time an App Intent has is up and the Dynamic Island dictation is still being
+    /// finished. Whatever was holding it up is called off and the activity is given a
+    /// result (`YapIslandDictation.timedOut`), so it ends like any other dictation.
+    ///
+    /// What the result says depends on how far the dictation had got:
+    ///
+    /// - still with the recognizer: there are no words. "Couldn't Dictate".
+    /// - being cleaned up: the words are kept as the recognizer heard them, unpolished.
+    /// - on its way to the Mac or the keyboard: the words are already in history and on
+    ///   the clipboard. "Copied to Clipboard", which is where they are.
+    private func abandonStalledIslandDelivery() {
+        guard let island = islandDictation, case .finishing(_, let pendingText) = island else { return }
+        let stage: String
+        var savedText: String?
+        if isDictating, context?.isIsland == true {
+            stage = "transcribing"
+            // The recognizer's answer, if it ever comes, is for a dictation that is gone.
+            cancelDictation()
+        } else if let polishing = finishing, polishing.context.isIsland {
+            stage = "polishing"
+            discardFinishingDictation { $0.isIsland }
+            savedText = keepUnpolishedDictation(polishing)
+        } else {
+            stage = "delivering"
+            quickPasteTask?.cancel()
+            savedText = pendingText
+        }
+        // Nothing is recording and nothing will be: the Yap Dictate control is redrawn as
+        // off whatever it was last told. (Unless Yap's own listening sheet has started
+        // a dictation of its own in the meantime, which is the control's to show.)
+        if !(isDictating && context?.source == .actionButton) {
+            publishDictationActivity(false, forcesReload: true)
+        }
+        yapLog(.island, "dictation.delivery_timed_out", ["stage": stage, "kept_text": savedText != nil])
+        guard case .completed(let startedAt, let text, let completion)? = island.timedOut(savedText: savedText) else {
+            return
+        }
+        showIslandResult(startedAt: startedAt, text: text, completion: completion)
+    }
+
+    /// A dictation whose clean-up was called off: what the recognizer heard goes to
+    /// history and the clipboard as it is. Returns the text that was kept.
+    private func keepUnpolishedDictation(_ polishing: FinishingDictation) -> String? {
+        let text = polishing.rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return nil }
+        currentRawText = polishing.rawText
+        currentFormattedText = text
+        store.appendDictation(YapDictationItem(
+            rawText: polishing.rawText,
+            formattedText: text,
+            durationSeconds: YapDictationDuration.saved(polishing.recordedSeconds),
+            engineUsed: polishing.usedEngine,
+            source: polishing.context.source
+        ))
+        history = store.loadHistory()
+        UIPasteboard.general.string = text
+        sync.requestAutoSync()
+        return text
     }
 
     /// An Action Button dictation has been stopped and its text is still on its way.
@@ -1585,12 +1650,23 @@ final class YapAppModel: ObservableObject {
     /// It would begin with no microphone, a clock counting time in which nothing is
     /// recorded, and "Meeting Saved" at the end of it for a meeting with nothing in it.
     /// The other way round is fine: a dictation started during a meeting pauses it.
+    ///
+    /// Nor is one started while the meeting before it is still being saved
+    /// (`YapMeetingSave`). That is over in `YapMeetingTiming.drainTimeout` seconds at
+    /// most; until then the activity is the earlier meeting's, showing "Saving Meeting…".
     @discardableResult
     private func beginMeetingRecording() -> Bool {
         guard activeMeeting == nil else { return false }
-        guard YapMicrophoneOwnership.meetingStart(isDictating: isDictating || islandStart.isStarting) == .start else {
-            yapLog(.app, "meeting.rejected", ["why": "dictating"])
-            ambientStatusMessage = YapMicrophoneOwnership.dictatingMessage
+        let start = YapMicrophoneOwnership.meetingStart(
+            isDictating: isDictating || islandStart.isStarting,
+            isSavingMeeting: finishingMeeting != nil
+        )
+        guard start == .start else {
+            let isSaving = start == .rejectedWhileSaving
+            yapLog(.app, "meeting.rejected", ["why": isSaving ? "saving" : "dictating"])
+            ambientStatusMessage = isSaving
+                ? YapMicrophoneOwnership.savingMessage
+                : YapMicrophoneOwnership.dictatingMessage
             // The control that asked is put back to off: nothing is being recorded.
             publishMeetingActivity(false, forcesReload: true)
             YapHaptics.warning()
@@ -1696,8 +1772,22 @@ final class YapAppModel: ObservableObject {
         announces: Bool,
         drained: Bool
     ) {
-        if finishingMeeting?.meeting.id == meeting.id {
+        // This save speaks for the Live Activity only while it is still the one on
+        // record and nothing newer is being recorded (`YapMeetingSave`). The meeting is
+        // saved either way: it went into `meetings` when it was stopped, and its turns
+        // are stamped with its id.
+        let presentsResult = YapMeetingSave.presentsResult(
+            saved: meeting.id,
+            saving: finishingMeeting?.id,
+            recording: activeMeeting?.id
+        )
+        // Only its own record is cleared, never a later meeting's.
+        if YapMeetingSave.savingAfter(saved: meeting.id, saving: finishingMeeting?.id) == nil {
             finishingMeeting = nil
+        }
+        if finishingMeeting == nil, ambientStatusMessage == YapMicrophoneOwnership.savingMessage {
+            // A meeting can be started again.
+            ambientStatusMessage = nil
         }
         // Counted now, with the last turn in.
         let turnCount = turns.filter { $0.sessionId == meeting.id }.count
@@ -1707,8 +1797,9 @@ final class YapAppModel: ObservableObject {
             "drained": drained
         ])
         finalizeSession(named: "Meeting", startedAt: meeting.startedAt)
-        // A dictation's own activity, if one is up, is not interrupted for this.
-        if announces, islandDictation == nil {
+        // A dictation's own activity, if one is up, is not interrupted for this, and
+        // neither is a newer meeting's.
+        if announces, presentsResult, islandDictation == nil {
             showIslandResult(
                 startedAt: meeting.startedAt,
                 text: "",

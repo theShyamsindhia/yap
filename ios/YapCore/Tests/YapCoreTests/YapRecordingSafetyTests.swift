@@ -930,12 +930,16 @@ final class YapRecordingSafetyTests: XCTestCase {
     func testAppleGetsLongerToReadAWholeRecordingThanAsAFallback() {
         for seconds in [0.0, 5, 30, 120, 600] {
             XCTAssertGreaterThanOrEqual(
-                YapTranscriptionPlan.bufferedSystemDeadline(audioSeconds: seconds),
+                YapTranscriptionPlan.bufferedSystemDeadline(audioSeconds: seconds, inBackground: false),
                 YapTranscriptionPlan.systemDeadline(audioSeconds: seconds)
             )
         }
-        XCTAssertEqual(YapTranscriptionPlan.bufferedSystemDeadline(audioSeconds: 0), 6, accuracy: 0.001)
-        XCTAssertEqual(YapTranscriptionPlan.bufferedSystemDeadline(audioSeconds: 600), 45, accuracy: 0.001)
+        XCTAssertEqual(
+            YapTranscriptionPlan.bufferedSystemDeadline(audioSeconds: 0, inBackground: false), 6, accuracy: 0.001
+        )
+        XCTAssertEqual(
+            YapTranscriptionPlan.bufferedSystemDeadline(audioSeconds: 600, inBackground: false), 45, accuracy: 0.001
+        )
     }
 
     // MARK: - MAJOR 9: Who Has The Microphone, And What The Clock Says
@@ -1514,5 +1518,380 @@ final class YapRecordingSafetyTests: XCTestCase {
         XCTAssertEqual(steps[19], .waiting(countdown: 3), "4 s in: the last three seconds are counted down")
         XCTAssertEqual(steps[33], .waiting(countdown: 1))
         XCTAssertEqual(steps[34], .finished, "seven seconds of quiet, not six and not eight")
+    }
+
+    // MARK: - Round 2, MAJOR 1: A Locked Ambient Session Or Meeting Shows No Count
+
+    private func session(
+        _ mode: YapLiveSessionMode,
+        locked: Bool,
+        isPaused: Bool = false,
+        isListening: Bool = true
+    ) -> YapLiveSessionSnapshot {
+        YapLiveSessionSnapshot(
+            mode: mode,
+            startedAt: now,
+            isPaused: isPaused,
+            isListening: isListening,
+            turnCount: 37,
+            latestSpeaker: "Maya",
+            latestText: "We sign the lease on Friday.",
+            privacyLockEnabled: locked,
+            waveform: mode.showsWaveform ? YapWaveformBars(levels: Array(repeating: 0.5, count: 16)) : nil,
+            clock: mode.showsWaveform ? YapRecordingClock(startedAt: now) : nil
+        )
+    }
+
+    /// How many times somebody spoke, and how many moments were marked, say how much was
+    /// going on. With Privacy Lock on neither is handed to ActivityKit, for Ambient
+    /// Listening and for a meeting alike: recording, paused, and being saved.
+    func testLockedAmbientAndMeetingStatesCarryNoTurnOrBookmarkCount() throws {
+        let states: [(isPaused: Bool, isListening: Bool)] = [(false, true), (true, false), (false, false)]
+        for mode in [YapLiveSessionMode.ambient, .meeting] {
+            for state in states {
+                let snapshot = session(mode, locked: true, isPaused: state.isPaused, isListening: state.isListening)
+                let content = Content(snapshot, bookmarkCount: 4)
+                XCTAssertTrue(content.isPrivacyLocked, "\(mode)")
+                XCTAssertEqual(content.turnCount, 0, "\(mode)")
+                XCTAssertEqual(content.bookmarkCount, 0, "\(mode)")
+
+                // What ActivityKit stores, read back the way anything else would read it.
+                let data = try JSONEncoder().encode(content)
+                let stored = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+                let encoded = try json(content)
+                XCTAssertEqual(stored["turnCount"] as? Int, 0, "\(mode): \(encoded)")
+                XCTAssertEqual(stored["bookmarkCount"] as? Int, 0, "\(mode): \(encoded)")
+                XCTAssertEqual(stored["isPrivacyLocked"] as? Bool, true)
+                for leak in ["Maya", "lease", "Friday", "turns", "37"] {
+                    XCTAssertFalse(encoded.contains(leak), "\(mode): the state leaks \(leak): \(encoded)")
+                }
+
+                // And what the widget draws from it: no "37 turns", no bookmark badge.
+                XCTAssertNil(content.countText, "\(mode)")
+                XCTAssertNil(content.shownBookmarkCount, "\(mode)")
+                XCTAssertEqual(content.bodyText, YapLiveActivityLine.privacyLockText)
+            }
+        }
+    }
+
+    /// Catch-Up showing, a dictation, a result: locked is locked. (The keyboard voice
+    /// bridge is never locked: it shows that Yap Keyboard is ready and nothing else.)
+    func testNoLockedStateOfAnyModeCarriesACount() throws {
+        let catchUp = YapLiveActivityCatchUp(
+            bullets: ["Lease signed Friday"], window: .tenMinutes, privacyLockEnabled: false
+        )
+        let lockable = YapLiveSessionMode.allCases.filter(YapPrivacyLock.appliesToLiveActivity)
+        XCTAssertEqual(Set(lockable), [.ambient, .meeting, .dictating, .completed])
+        for mode in lockable {
+            var snapshot = session(mode, locked: true)
+            if mode == .completed {
+                snapshot.completion = .meetingSaved(turnCount: 37, duration: 300)
+            }
+            let content = Content(snapshot, bookmarkCount: 4, catchUp: catchUp)
+            XCTAssertTrue(content.isPrivacyLocked, "\(mode)")
+            XCTAssertEqual(content.turnCount, 0, "\(mode)")
+            XCTAssertEqual(content.bookmarkCount, 0, "\(mode)")
+            XCTAssertNil(content.countText, "\(mode)")
+            let encoded = try json(content)
+            XCTAssertFalse(encoded.contains("37"), "\(mode): \(encoded)")
+        }
+    }
+
+    /// Without Privacy Lock the counts are what they were.
+    func testAnUnlockedSessionStillShowsItsCounts() {
+        let meeting = Content(session(.meeting, locked: false), bookmarkCount: 4)
+        XCTAssertEqual(meeting.turnCount, 37)
+        XCTAssertEqual(meeting.bookmarkCount, 4)
+        XCTAssertEqual(meeting.countText, "37 turns")
+        XCTAssertEqual(meeting.shownBookmarkCount, 4)
+
+        let ambient = Content(session(.ambient, locked: false))
+        XCTAssertEqual(ambient.countText, "37 turns")
+        XCTAssertNil(ambient.shownBookmarkCount, "nothing marked, nothing to show")
+    }
+
+    /// A locked activity started by a build that still stored the count: the new widget
+    /// does not draw it.
+    func testAnOlderLockedStateWithACountInItIsNotDrawn() throws {
+        let stored = """
+        {"mode":"ambient","startedAt":821692800,"isPaused":false,"turnCount":37,\
+        "latestSnippet":"Hidden by Privacy Lock","isListening":true,\
+        "isPrivacyLocked":true,"bookmarkCount":4}
+        """
+        let content = try JSONDecoder().decode(Content.self, from: Data(stored.utf8))
+        XCTAssertTrue(content.isPrivacyLocked)
+        XCTAssertNil(content.countText)
+        XCTAssertNil(content.shownBookmarkCount)
+    }
+
+    // MARK: - Round 2, MAJOR 2: A Stopped Dictation Always Ends Inside The Intent
+
+    /// Apple's recognizer reading a whole recording, with Yap not on screen: eight
+    /// seconds at most, however long the recording was. Never the 45 it gets in Yap.
+    func testBufferedAppleSpeechIsHeldToEightSecondsInTheBackground() {
+        let cap = YapTranscriptionPlan.backgroundBufferedSystemDeadline
+        XCTAssertEqual(cap, 8.0, accuracy: 0.001)
+        for seconds in [0.0, 0.5, 3, 8, 9, 30, 82, 120, 600, 3_600, 86_400, .infinity] {
+            let background = YapTranscriptionPlan.bufferedSystemDeadline(audioSeconds: seconds, inBackground: true)
+            let foreground = YapTranscriptionPlan.bufferedSystemDeadline(audioSeconds: seconds, inBackground: false)
+            XCTAssertLessThanOrEqual(background, 8.0, "\(seconds) s of audio")
+            XCTAssertGreaterThanOrEqual(background, 6.0, "\(seconds) s of audio")
+            XCTAssertLessThanOrEqual(background, foreground, "\(seconds) s of audio")
+        }
+        // The recording that used to be given all 45 seconds.
+        XCTAssertEqual(
+            YapTranscriptionPlan.bufferedSystemDeadline(audioSeconds: 600, inBackground: true), 8, accuracy: 0.001
+        )
+        XCTAssertEqual(
+            YapTranscriptionPlan.bufferedSystemDeadline(audioSeconds: 600, inBackground: false), 45, accuracy: 0.001
+        )
+        // A negative or meaningless length is not a way round it.
+        XCTAssertEqual(
+            YapTranscriptionPlan.bufferedSystemDeadline(audioSeconds: -5, inBackground: true), 6, accuracy: 0.001
+        )
+    }
+
+    /// The reading is only the first thing that has to happen in the intent's twelve
+    /// seconds. What is left over is for the clean-up and the result.
+    func testTheBackgroundReadingLeavesRoomInTheIntentWindow() {
+        let left = YapIslandDictationTiming.finishSafetyCap - YapTranscriptionPlan.backgroundBufferedSystemDeadline
+        XCTAssertGreaterThanOrEqual(left, 4, "\(left) s left for the clean-up and the Live Activity")
+    }
+
+    /// The wait says when it ran out, and comes back at once when there is nothing to
+    /// wait for.
+    @MainActor
+    func testTheDeliveryWaitReportsThatItRanOut() async {
+        var polls = 0
+        let began = Date()
+        let timedOut = await YapIslandDeliveryWait.run(cap: 0.15, poll: 0.01) {
+            polls += 1
+            return true
+        }
+        let waited = Date().timeIntervalSince(began)
+        XCTAssertTrue(timedOut)
+        XCTAssertGreaterThanOrEqual(waited, 0.15)
+        XCTAssertLessThan(waited, 5, "bounded: \(waited) s")
+        XCTAssertGreaterThan(polls, 1)
+
+        // Delivered a few polls in: not a timeout.
+        var left = 3
+        let delivered = await YapIslandDeliveryWait.run(cap: 5, poll: 0.01) {
+            left -= 1
+            return left > 0
+        }
+        XCTAssertFalse(delivered)
+
+        // Nothing pending: no waiting at all.
+        let idleBegan = Date()
+        let idle = await YapIslandDeliveryWait.run(cap: 5, poll: 1) { false }
+        XCTAssertFalse(idle)
+        XCTAssertLessThan(Date().timeIntervalSince(idleBegan), 0.5)
+    }
+
+    /// The whole of it, as `awaitIslandDelivery` does it: the wait runs out while the
+    /// dictation is still `.finishing`, and what comes out is a result. The activity is
+    /// not on "Transcribing…" any more, and the control can start a new dictation.
+    @MainActor
+    func testATimedOutWaitTakesTheDictationOutOfFinishing() async throws {
+        var island = YapIslandDictation.finishing(startedAt: now, text: "")
+        let before = Content(.dictating(startedAt: island.startedAt, isListening: false))
+        XCTAssertTrue(before.isTranscribing)
+        XCTAssertEqual(before.titleText, "Transcribing…")
+
+        // The transcription never comes back.
+        let timedOut = await YapIslandDeliveryWait.run(cap: 0.1, poll: 0.01) { island.isFinishing }
+        XCTAssertTrue(timedOut)
+        island = try XCTUnwrap(island.timedOut(savedText: nil))
+
+        XCTAssertFalse(island.isFinishing)
+        XCTAssertTrue(island.isCompleted)
+        guard case .completed(let startedAt, let text, let completion) = island else {
+            return XCTFail("not a result: \(island)")
+        }
+        XCTAssertEqual(startedAt, now)
+        XCTAssertEqual(text, "")
+        XCTAssertEqual(completion, .timedOut)
+        XCTAssertEqual(completion.kind, .failed)
+        XCTAssertFalse(completion.isSuccess)
+        XCTAssertFalse(completion.hasText)
+
+        for locked in [false, true] {
+            let after = Content(.completed(
+                startedAt: startedAt, text: text, completion: completion, privacyLockEnabled: locked
+            ))
+            XCTAssertEqual(after.mode, .completed)
+            XCTAssertFalse(after.isTranscribing)
+            XCTAssertFalse(after.isWorking)
+            XCTAssertNotEqual(after.titleText, "Transcribing…")
+            XCTAssertEqual(after.resultMarkSymbolName, "xmark")
+            XCTAssertLessThan(YapLiveActivityPayload.encodedSize(after), YapLiveActivityPayload.maximumBytes)
+        }
+        XCTAssertEqual(Content(.completed(startedAt: startedAt, text: text, completion: completion)).titleText, "Couldn't Dictate")
+
+        // Nothing is recording: the control is redrawn as off even if its flag had
+        // already run out, and the next press starts a dictation.
+        var control = YapControlActivityPublisher()
+        _ = control.publish(true, storeChanged: true)
+        XCTAssertTrue(control.publish(false, storeChanged: false))
+        XCTAssertEqual(YapIslandStartGate().decide(wantsActive: true, isRecording: false), .start)
+        XCTAssertEqual(YapIslandStartGate().decide(wantsActive: false, isRecording: false), .unchanged)
+    }
+
+    /// Words that were already in history and on the clipboard are not called a failure:
+    /// only the paste was outstanding. And only a dictation that is being finished can
+    /// time out at all.
+    func testATimeoutNeverThrowsAwayWordsThatWereSavedOrTouchesAnotherPhase() {
+        let pasting = YapIslandDictation.finishing(startedAt: now, text: "ship it at four")
+        guard case .completed(_, let text, let completion)? = pasting.timedOut(savedText: "ship it at four") else {
+            return XCTFail("not a result")
+        }
+        XCTAssertEqual(text, "ship it at four")
+        XCTAssertEqual(completion.kind, .copied)
+        XCTAssertTrue(completion.isSuccess)
+        XCTAssertEqual(completion.wordCount, 4)
+
+        // Blank is not saved.
+        guard case .completed(_, _, let blank)? = pasting.timedOut(savedText: "  \n") else {
+            return XCTFail("not a result")
+        }
+        XCTAssertEqual(blank.kind, .failed)
+
+        XCTAssertNil(YapIslandDictation.listening(startedAt: now).timedOut(savedText: nil))
+        let done = YapIslandDictation.completed(startedAt: now, text: "", completion: .nothingHeard)
+        XCTAssertNil(done.timedOut(savedText: "anything"))
+    }
+
+    // MARK: - Round 2, MAJOR 3: One Meeting Saved At A Time
+
+    /// The app model's meeting bookkeeping, with every decision taken where the app
+    /// model takes it: `YapMicrophoneOwnership` for a start, `YapMeetingSave` for a save
+    /// that has finished.
+    private struct MeetingDesk {
+        enum Activity: Equatable {
+            case none
+            case recording(UUID)
+            case saving(UUID)
+            case saved(UUID)
+        }
+
+        var recording: UUID?
+        var saving: UUID?
+        /// What reached history.
+        var history: [UUID] = []
+        var activity = Activity.none
+
+        /// - Parameter force: start it whatever the rule says, as the old code did.
+        mutating func start(_ id: UUID, force: Bool = false) -> YapMicrophoneOwnership.MeetingStart {
+            let decision = YapMicrophoneOwnership.meetingStart(isDictating: false, isSavingMeeting: saving != nil)
+            guard decision == .start || force else { return decision }
+            recording = id
+            activity = .recording(id)
+            return decision
+        }
+
+        mutating func stop() {
+            guard let id = recording else { return }
+            recording = nil
+            saving = id
+            activity = .saving(id)
+        }
+
+        mutating func saveFinished(_ id: UUID) {
+            let presents = YapMeetingSave.presentsResult(saved: id, saving: saving, recording: recording)
+            saving = YapMeetingSave.savingAfter(saved: id, saving: saving)
+            history.append(id)
+            if presents {
+                activity = .saved(id)
+            }
+        }
+    }
+
+    /// A second meeting asked for while the first is still being saved is turned down,
+    /// and the first one's save, its record and its activity are untouched by the try.
+    @MainActor
+    func testAMeetingStartedWhileAnotherIsBeingSavedIsTurnedDown() async {
+        let first = UUID()
+        let second = UUID()
+        let drain = YapDrainTracker<UUID>()
+        var desk = MeetingDesk()
+
+        XCTAssertEqual(desk.start(first), .start)
+        drain.begin(first) // its last sentence, cut and not transcribed yet
+        desk.stop()
+        XCTAssertEqual(desk.activity, .saving(first))
+
+        // Asked for while "Saving Meeting…" is showing.
+        XCTAssertEqual(desk.start(second), .rejectedWhileSaving)
+        XCTAssertNil(desk.recording)
+        XCTAssertEqual(desk.saving, first, "the first meeting is still the one being saved")
+        XCTAssertEqual(desk.activity, .saving(first), "and the activity is still its own")
+        XCTAssertFalse(YapMicrophoneOwnership.savingMessage.isEmpty)
+
+        // The last words arrive and the save finishes: the first meeting is in history
+        // and says so, well inside the wait.
+        async let drained = drain.waitUntilDrained(first, timeout: YapMeetingTiming.drainTimeout)
+        await settle()
+        drain.end(first)
+        let didDrain = await drained
+        XCTAssertTrue(didDrain)
+        desk.saveFinished(first)
+        XCTAssertEqual(desk.history, [first])
+        XCTAssertEqual(desk.activity, .saved(first))
+        XCTAssertNil(desk.saving)
+
+        // Now a meeting can be started.
+        XCTAssertEqual(desk.start(second), .start)
+        XCTAssertEqual(desk.activity, .recording(second))
+    }
+
+    /// Even with a second meeting running, or stopped and being saved in its turn, the
+    /// first one's save changes nothing about it: the second keeps its activity and its
+    /// own record, and both reach history.
+    func testAnEarlierSaveNeverSpeaksForALaterMeeting() {
+        let first = UUID()
+        let second = UUID()
+
+        // The second is recording when the first one's save comes back.
+        var desk = MeetingDesk()
+        _ = desk.start(first)
+        desk.stop()
+        _ = desk.start(second, force: true)
+        desk.saveFinished(first)
+        XCTAssertEqual(desk.history, [first], "the first meeting is kept")
+        XCTAssertEqual(desk.activity, .recording(second), "not \"Meeting Saved\" over a meeting that is recording")
+        XCTAssertEqual(desk.recording, second)
+
+        // The second has been stopped as well when the first one's save comes back.
+        desk = MeetingDesk()
+        _ = desk.start(first)
+        desk.stop()
+        _ = desk.start(second, force: true)
+        desk.stop()
+        XCTAssertEqual(desk.saving, second)
+        desk.saveFinished(first)
+        XCTAssertEqual(desk.saving, second, "the second meeting's record is not the first one's to clear")
+        XCTAssertEqual(desk.activity, .saving(second))
+        desk.saveFinished(second)
+        XCTAssertEqual(desk.history, [first, second], "neither meeting is lost")
+        XCTAssertEqual(desk.activity, .saved(second))
+        XCTAssertNil(desk.saving)
+    }
+
+    func testTheRulesForAMeetingsSave() {
+        let first = UUID()
+        let second = UUID()
+        XCTAssertTrue(YapMeetingSave.presentsResult(saved: first, saving: first, recording: nil))
+        XCTAssertFalse(YapMeetingSave.presentsResult(saved: first, saving: first, recording: second))
+        XCTAssertFalse(YapMeetingSave.presentsResult(saved: first, saving: second, recording: nil))
+        XCTAssertFalse(YapMeetingSave.presentsResult(saved: first, saving: nil, recording: nil))
+        XCTAssertNil(YapMeetingSave.savingAfter(saved: first, saving: first))
+        XCTAssertEqual(YapMeetingSave.savingAfter(saved: first, saving: second), second)
+        XCTAssertNil(YapMeetingSave.savingAfter(saved: first, saving: nil))
+
+        // A dictation still comes first, and saving alone is its own answer.
+        XCTAssertEqual(YapMicrophoneOwnership.meetingStart(isDictating: true, isSavingMeeting: true), .rejectedWhileDictating)
+        XCTAssertEqual(YapMicrophoneOwnership.meetingStart(isDictating: false, isSavingMeeting: true), .rejectedWhileSaving)
+        XCTAssertEqual(YapMicrophoneOwnership.meetingStart(isDictating: false, isSavingMeeting: false), .start)
     }
 }

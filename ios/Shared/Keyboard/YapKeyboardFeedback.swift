@@ -13,6 +13,10 @@ public final class YapAudibleInputView: UIInputView, UIInputViewAudioFeedback {
 /// Three generators are made once and kept warm. Nothing here allocates on a key press:
 /// a generator made in the tap path arrives late, after the finger has already felt
 /// nothing.
+///
+/// Every haptic asks `settings` for what is really felt (`effectiveKeyPressHaptics`,
+/// `effectiveModifierHaptics`, `effectiveTrackpadHaptics`), never for a kind's own switch:
+/// with "Haptic Feedback" off, nothing is felt whatever the three under it say.
 @MainActor
 public final class YapKeyboardFeedbackController {
     /// Selection haptics come no closer together than this.
@@ -35,10 +39,10 @@ public final class YapKeyboardFeedbackController {
     /// Warms the generators. Call when the keyboard appears, after a finger lifts or is
     /// cancelled, and before a burst such as the trackpad or a row of alternates.
     public func prepare() {
-        if settings.keyPressHaptics || settings.modifierHaptics {
+        if settings.effectiveKeyPressHaptics || settings.effectiveModifierHaptics {
             light.prepare()
         }
-        if settings.trackpadHaptics {
+        if settings.effectiveTrackpadHaptics {
             medium.prepare()
             selection.prepare()
         }
@@ -49,35 +53,35 @@ public final class YapKeyboardFeedbackController {
         click()
         switch kind {
         case .character, .space:
-            if settings.keyPressHaptics { light.impactOccurred() }
+            if settings.effectiveKeyPressHaptics { light.impactOccurred() }
         case .delete, .modifier:
-            if settings.modifierHaptics { light.impactOccurred() }
+            if settings.effectiveModifierHaptics { light.impactOccurred() }
         }
     }
 
     /// A QuickType slot or the bar's mode toggle was tapped: a click and a light tap.
     public func barTap() {
         click()
-        if settings.modifierHaptics { light.impactOccurred() }
+        if settings.effectiveModifierHaptics { light.impactOccurred() }
     }
 
     /// One of Yap's own controls was pressed: the voice key, Catch-Up, Undo. A light tap
     /// and no click, which the microphone would otherwise pick up as a dictation starts.
     public func tap() {
-        guard settings.modifierHaptics else { return }
+        guard settings.effectiveModifierHaptics else { return }
         light.impactOccurred()
         light.prepare()
     }
 
     /// Space became the trackpad: one medium tap, no click.
     public func trackpadActivated() {
-        if settings.trackpadHaptics { medium.impactOccurred() }
+        if settings.effectiveTrackpadHaptics { medium.impactOccurred() }
         selection.prepare()
     }
 
     /// The cursor moved a character, or another alternate is selected.
     public func selectionChanged(now: TimeInterval) {
-        guard settings.trackpadHaptics, now - lastSelectionAt >= Self.selectionInterval else { return }
+        guard settings.effectiveTrackpadHaptics, now - lastSelectionAt >= Self.selectionInterval else { return }
         lastSelectionAt = now
         selection.selectionChanged()
         selection.prepare()
@@ -90,7 +94,7 @@ public final class YapKeyboardFeedbackController {
             lastRepeatClickAt = now
             click()
         }
-        if isWordTransition, settings.modifierHaptics {
+        if isWordTransition, settings.effectiveModifierHaptics {
             light.impactOccurred()
             light.prepare()
         }

@@ -495,6 +495,14 @@ public enum YapComputeStreamMode: String, Codable, CaseIterable, Sendable {
     case dictation
     case ambient
     case meeting
+
+    /// The Mac gathers the audio and reads it once, whole, when the stream is finished: a
+    /// dictation. `false` for Ambient and meetings, where it reads each piece as it arrives,
+    /// answers that piece with its words and keeps nothing, so `finish` has no text to give
+    /// (macOS 0.1.85 answers it with `rawText: ""`).
+    public var gathers: Bool {
+        self == .dictation
+    }
 }
 
 /// Body of `POST /v1/compute/stream/chunk`: the next piece of audio.
@@ -540,9 +548,12 @@ public struct YapComputeStreamChunkResponse: Codable, Equatable, Sendable {
     public var sessionId: String
     /// The piece this answers.
     public var seq: Int
-    /// The words the Mac hears right now. They may still change.
+    /// A dictation: what the take so far reads as. It may still change, and `finish` reads
+    /// the whole take again. Not sent for Ambient or a meeting.
     public var partialText: String?
-    /// Everything of the stream the Mac has settled on so far.
+    /// Ambient or a meeting: what this piece said, and only this piece. It is final, and it
+    /// is the only place those words are ever sent: `finish` does not repeat them. Empty for
+    /// a piece nobody spoke in. Not sent for a dictation.
     public var text: String?
     /// Bytes of audio taken from this piece.
     public var acceptedBytes: Int
@@ -585,7 +596,7 @@ public struct YapComputeStreamChunkResponse: Codable, Equatable, Sendable {
         elapsedMs = YapComputeStreamWire.wholeMilliseconds(c, .elapsedMs) ?? 0
     }
 
-    /// What to show while the user talks: the settled words, then the ones still moving.
+    /// The words this answer carries, whichever of the two fields they came in.
     public var liveText: String {
         [text, partialText]
             .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -617,6 +628,10 @@ public struct YapComputeStreamFinishRequest: Codable, Equatable, Sendable {
 }
 
 /// `200 OK` body of `POST /v1/compute/stream/finish`.
+///
+/// For a dictation this is its text. For Ambient or a meeting macOS 0.1.85 sends
+/// `rawText: ""` and `polishedText: null`: the words went out with the pieces, and
+/// `YapThinClientStream` puts them back in `rawText` before it hands this over.
 public struct YapComputeStreamFinishResponse: Codable, Equatable, Sendable {
     public var sessionId: String
     public var rawText: String

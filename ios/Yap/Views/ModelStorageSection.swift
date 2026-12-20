@@ -45,7 +45,10 @@ struct SpeechModelsRow: View {
 /// moves once that has finished.
 struct SpeechModelsView: View {
     @EnvironmentObject private var model: YapAppModel
+    @EnvironmentObject private var sync: YapSyncManager
     @ObservedObject var storage: YapModelStorageManager
+    /// Off when this screen was reached from Compute, which is where the link would lead.
+    var showsComputeLink = true
 
     @State private var confirmingRemoval: YapModelRemoval?
 
@@ -73,6 +76,23 @@ struct SpeechModelsView: View {
                             .accessibilityIdentifier("model_storage_notice")
                     }
                     Text("Models run on this iPhone only. Dictation keeps using the tier with the checkmark until another one has finished downloading.")
+                }
+            }
+
+            if showsComputeLink {
+                Section {
+                    NavigationLink {
+                        ComputeSettingsView()
+                    } label: {
+                        LabeledContent {
+                            Text(sync.computeBadge)
+                        } label: {
+                            YapRowLabel("Compute", systemImage: "bolt")
+                        }
+                    }
+                    .accessibilityIdentifier("speech_models_compute")
+                } footer: {
+                    Text("A paired Mac can transcribe and clean up dictations with its own models. These are the ones this iPhone uses when it does the work itself.")
                 }
             }
 

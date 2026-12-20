@@ -542,6 +542,11 @@ final class YapSpeechService: NSObject, ObservableObject {
     var onAmbientCapturePausedChanged: ((Bool) -> Void)?
     private var reportedAmbientCapturePause = false
 
+    /// Paired Mac Compute, when the app has it. See the extension at the end of this file.
+    var pairedMacCompute: YapPairedMacComputeHook?
+    /// The dictation a paired Mac just processed, until the app takes it.
+    private var remoteComputeResult: YapRemoteComputeResult?
+
     /// Keep the engine running between dictations. Set by the voice bridge.
     private(set) var keepsEngineWarm = false
 
@@ -1449,6 +1454,8 @@ final class YapSpeechService: NSObject, ObservableObject {
         // paused for it here, at once, and not only when the engine is up, so it stops
         // taking audio in at the same moment the meeting's clock stops.
         ambientBox.setPaused(true, reason: .dictation)
+        remoteComputeResult = nil
+        pairedMacCompute?.prewarm()
 
         if isRunningOnSimulator {
             isEngineHot = true
@@ -1579,7 +1586,10 @@ final class YapSpeechService: NSObject, ObservableObject {
                 pausedTotal: dictation.pausedTotal,
                 pausedAt: dictation.pausedAt
             )
-            complete(id: id, text: dictation.simulatedRaw ?? dictation.latestText, engine: dictation.engine)
+            // The Simulator has no microphone: a quiet stand-in goes to the Mac instead.
+            offerToPairedMac(id: id, samples: Self.simulatorSamples(since: dictation.startedAt)) {
+                self.complete(id: id, text: dictation.simulatedRaw ?? dictation.latestText, engine: dictation.engine)
+            }
             return
         }
 
@@ -1591,6 +1601,15 @@ final class YapSpeechService: NSObject, ObservableObject {
             capturedSamples: samples.count,
             sampleRate: YapCaptureBox.sampleRate
         )
+        // A paired Mac gets the audio first. Without one that takes it, this iPhone goes on
+        // exactly as it always has.
+        offerToPairedMac(id: id, samples: mode == .idle ? [] : samples) {
+            self.finishOnDevice(id: id, mode: mode, samples: samples, dictation: dictation)
+        }
+    }
+
+    /// The on-device end of a dictation: Parakeet or Apple's recognizer, on this iPhone.
+    private func finishOnDevice(id: UUID, mode: YapCaptureBox.Mode, samples: [Float], dictation: ActiveDictation) {
         switch mode {
         case .apple:
             recognitionRequest?.endAudio()
@@ -2451,6 +2470,65 @@ extension YapSpeechService: AVSpeechSynthesizerDelegate {
     nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didCancel utterance: AVSpeechUtterance) {
         Task { @MainActor in
             self.isSpeakingCatchUp = false
+        }
+    }
+}
+
+// MARK: - Paired Mac Compute
+
+extension YapSpeechService {
+    /// Offers the captured audio to a paired Mac before anything runs on this iPhone.
+    ///
+    /// With "This iPhone Only", no Mac paired, or nothing worth sending, `onDevice` runs
+    /// straight away and nothing is different. Otherwise the Macs are asked in order; the
+    /// one that answers has done the recognition and the cleaning up, and the local models
+    /// are not run at all. When none takes it (switched off, busy, out of reach, too
+    /// slow), `onDevice` runs then, and the user never sees that a Mac was tried.
+    ///
+    /// All of the Macs together get one deadline, however many there are. A dictation that
+    /// finishes in the background, or inside an App Intent (the Action Button, the Dynamic
+    /// Island), has `YapIslandDictationTiming.finishSafetyCap` for everything: there the
+    /// Macs get half of it, so this iPhone's own recognizer and clean-up still fit in the
+    /// rest when no Mac answers.
+    private func offerToPairedMac(id: UUID, samples: [Float], orElse onDevice: @escaping @MainActor () -> Void) {
+        guard let compute = pairedMacCompute, samples.count >= 1_600, compute.isWanted() else {
+            onDevice()
+            return
+        }
+        let isShortOfTime = UIApplication.shared.applicationState != .active || compute.finishesInsideIntent()
+        let deadline = YapComputeTiming.deadline(inBackground: isShortOfTime)
+        Task { @MainActor in
+            let outcome = await compute.run(samples, deadline)
+            // Cancelled or replaced while the Mac was working: its answer is not wanted.
+            guard let dictation = self.active, dictation.id == id else { return }
+            switch outcome {
+            case .processed(let result):
+                self.remoteComputeResult = result
+                self.complete(id: id, text: result.rawText, engine: dictation.engine)
+            case .runOnDevice:
+                onDevice()
+            case .unavailable(let macName):
+                self.fail(
+                    id: id,
+                    message: "\(macName) couldn't take this dictation. Turn on “Fall back to this iPhone if offline” in Settings → Compute to dictate without it."
+                )
+            }
+        }
+    }
+
+    /// What a paired Mac made of the dictation that has just completed, once. `nil` when
+    /// this iPhone did the work.
+    func takeRemoteComputeResult() -> YapRemoteComputeResult? {
+        defer { remoteComputeResult = nil }
+        return remoteComputeResult
+    }
+
+    /// A quiet tone as long as the Simulator's scripted dictation ran, for the Mac to read.
+    private static func simulatorSamples(since startedAt: Date) -> [Float] {
+        let seconds = min(20, max(1, Date().timeIntervalSince(startedAt)))
+        let count = Int(seconds * YapCaptureBox.sampleRate)
+        return (0..<count).map { index in
+            0.02 * Float(sin(2 * Double.pi * 220 * Double(index) / YapCaptureBox.sampleRate))
         }
     }
 }

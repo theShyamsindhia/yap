@@ -3,6 +3,7 @@ import YapCore
 
 struct DictateTabView: View {
     @EnvironmentObject private var model: YapAppModel
+    @EnvironmentObject private var sync: YapSyncManager
     @State private var toast: String? = nil
 
     var body: some View {
@@ -39,13 +40,18 @@ struct DictateTabView: View {
                 }
             }
             .animation(.snappy(duration: 0.2), value: toast)
+            .task {
+                // So the caption under the microphone says where a dictation would go now.
+                sync.checkComputeIfStale()
+            }
         }
     }
 
     /// True for any dictation in progress, including one Yap Keyboard started by waking the app,
-    /// so the main control always offers a way to finish it.
+    /// so the main control always offers a way to finish it. Once the audio is with a paired
+    /// Mac there is nothing left to finish: the microphone is closed.
     private var isAppDictation: Bool {
-        model.isDictating
+        model.isDictating && !sync.isOffloadingDictation
     }
 
     /// Words are coming in. A finished dictation is not repeated up here: it is the first
@@ -122,7 +128,7 @@ struct DictateTabView: View {
                                 .fill(YapTheme.recording)
                                 .frame(width: 7, height: 7)
                                 .transition(.scale.combined(with: .opacity))
-                        } else if model.isPolishingDictation {
+                        } else if model.isPolishingDictation || sync.isOffloadingDictation {
                             ProgressView()
                                 .controlSize(.mini)
                                 .transition(.opacity)
@@ -139,6 +145,7 @@ struct DictateTabView: View {
             .padding(.bottom, 6)
             .animation(.snappy(duration: 0.2), value: isAppDictation)
             .animation(.snappy(duration: 0.2), value: model.isPolishingDictation)
+            .animation(.snappy(duration: 0.2), value: sync.isOffloadingDictation)
             // The control sits straight on the page, like the record area in Voice Memos.
             .listRowBackground(Color.clear)
             .listRowInsets(EdgeInsets())
@@ -147,14 +154,21 @@ struct DictateTabView: View {
 
     private var caption: String {
         if isAppDictation { return "Listening" }
+        // The audio is with a paired Mac, which transcribes and cleans it up.
+        if sync.isOffloadingDictation { return "Processing on your Mac" }
         // The words are in; the formatting models and the polish are at work.
         if model.isPolishingDictation { return "Polishing" }
         return engineCaption
     }
 
-    /// The engine a dictation would really use right now, not the one that was chosen:
-    /// Parakeet only once its model is on this iPhone.
+    /// Where a dictation would really be processed right now. With a paired Mac in line
+    /// for it, "Auto · Mac Studio"; otherwise the engine on this iPhone, which is Parakeet
+    /// only once its model is here.
     private var engineCaption: String {
+        if sync.computeRoute.usesMac {
+            let badge = sync.computeBadge
+            if badge != YapProcessedBy.thisDevice { return badge }
+        }
         switch model.effectiveSpeechEngine {
         case .parakeetLocal: return "Parakeet · On device"
         case .appleOnDevice: return "Apple Speech · On device"
@@ -218,7 +232,9 @@ struct DictateTabView: View {
                             HStack(spacing: 5) {
                                 Image(systemName: item.source.symbolName)
                                     .imageScale(.small)
-                                Text("\(item.source.displayLabel) · \(item.createdAt.formatted(date: .omitted, time: .shortened)) · \(item.wordCount) words")
+                                Text(rowCaption(for: item))
+                                    .lineLimit(1)
+                                    .truncationMode(.tail)
                             }
                             .font(.footnote)
                             .foregroundStyle(.secondary)
@@ -262,6 +278,17 @@ struct DictateTabView: View {
         }
     }
 
+    /// "Keyboard · 3:11 PM · 14 words", and the Mac's name after it for a dictation a
+    /// paired Mac processed.
+    private func rowCaption(for item: YapDictationItem) -> String {
+        let time = item.createdAt.formatted(date: .omitted, time: .shortened)
+        var caption = "\(item.source.displayLabel) · \(time) · \(item.wordCount) words"
+        if let mac = YapProcessedBy.macName(item.processedBy) {
+            caption += " · \(mac)"
+        }
+        return caption
+    }
+
     private func show(_ message: String) {
         toast = message
         Task { @MainActor in
@@ -294,7 +321,14 @@ struct DictationDetailView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .accessibilityIdentifier("dictation_detail_text")
             } footer: {
-                Text(details)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(details)
+                    if let processed = YapProcessedBy.detail(item.processedBy) {
+                        Label(processed, systemImage: YapProcessedBy.wasOnDevice(item.processedBy) ? "iphone" : "desktopcomputer")
+                            .labelStyle(.titleAndIcon)
+                            .accessibilityIdentifier("dictation_detail_processed_by")
+                    }
+                }
             }
 
             Section {
@@ -321,7 +355,7 @@ struct DictationDetailView: View {
                 } header: {
                     Text("As Spoken")
                 } footer: {
-                    Text("Fillers and restarts were cleaned up on this iPhone.")
+                    Text("Fillers and restarts were cleaned up on \(YapProcessedBy.macName(item.processedBy) ?? "this iPhone").")
                 }
             }
 

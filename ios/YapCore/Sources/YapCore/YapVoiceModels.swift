@@ -89,6 +89,9 @@ public struct YapDictationItem: Identifiable, Codable, Equatable, Sendable {
     public var durationSeconds: Double
     public var engineUsed: YapSpeechEngine
     public var source: YapDictationSource
+    /// Where the audio was turned into text: "Mac Studio · Gemma 4 E2B", "This iPhone ·
+    /// Parakeet". `nil` for a dictation from before this was kept, or one made on the Mac.
+    public var processedBy: String?
 
     public init(
         id: UUID = UUID(),
@@ -97,7 +100,8 @@ public struct YapDictationItem: Identifiable, Codable, Equatable, Sendable {
         createdAt: Date = Date(),
         durationSeconds: Double = 0,
         engineUsed: YapSpeechEngine = .parakeetLocal,
-        source: YapDictationSource = .app
+        source: YapDictationSource = .app,
+        processedBy: String? = nil
     ) {
         self.id = id
         self.rawText = rawText
@@ -106,6 +110,7 @@ public struct YapDictationItem: Identifiable, Codable, Equatable, Sendable {
         self.durationSeconds = durationSeconds
         self.engineUsed = engineUsed
         self.source = source
+        self.processedBy = processedBy
     }
 
     public var wordCount: Int {

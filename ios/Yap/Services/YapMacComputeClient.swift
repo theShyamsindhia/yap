@@ -1,0 +1,248 @@
+import AVFoundation
+import Foundation
+import YapCore
+
+/// What the speech service needs of Paired Mac Compute, without knowing how it is done.
+struct YapPairedMacComputeHook {
+    /// A paired Mac may take the next dictation. `false` for "This iPhone Only" and when no
+    /// Mac is paired: the dictation then never leaves the on-device path, with no delay.
+    var isWanted: @MainActor () -> Bool
+    /// The user has started talking: find the Mac now, so nothing is spent on it later.
+    var prewarm: @MainActor () -> Void
+    /// The captured audio, 16 kHz mono, and how long all of the Macs get between them.
+    /// Returns what became of offering it to a Mac, by that deadline at the latest.
+    var run: @MainActor ([Float], TimeInterval) async -> YapComputeOffloadOutcome
+    /// The dictation in progress was started from the Action Button or the Dynamic Island:
+    /// it finishes inside an App Intent's few seconds, wherever Yap happens to be.
+    var finishesInsideIntent: @MainActor () -> Bool = { false }
+}
+
+/// Paired Mac Compute as the app uses it: checks what a Mac can do, and sends a finished
+/// dictation's audio to the Macs the user chose, in order. Which Macs, and what happens
+/// when none answers, is decided in YapCore (`YapComputeRouter`, `YapComputeOffloader`);
+/// this adds the audio encoding, the memory of where each Mac was last found, and the log.
+final class YapMacComputeClient: @unchecked Sendable {
+    private let api: YapMacComputeAPI
+    private let offloader: YapComputeOffloader
+
+    /// Where each Mac answered last, or that it did not (`nil` endpoint), and when.
+    private struct Known {
+        var endpoint: YapSyncEndpoint?
+        var at: Date
+    }
+
+    private let lock = NSLock()
+    private var known: [UUID: Known] = [:]
+    private var warmUp: Task<Void, Never>?
+
+    /// A Mac found out of reach is not waited for again for this long. Short, so walking
+    /// back into range is noticed by the next dictation.
+    private static let unreachableLifetime: TimeInterval = 20
+    /// The check made while the user talks may take this long: over cellular a Tailscale
+    /// connection has to come up first.
+    private static let warmUpTimeout: TimeInterval = 2.5
+
+    init(transport: YapSyncTransport = YapNetworkTransport()) {
+        let api = YapMacComputeAPI(transport: transport)
+        self.api = api
+        self.offloader = YapComputeOffloader(api: api)
+    }
+
+    // MARK: - Checking a Mac
+
+    /// Finds the fastest address of `mac`, asks what it can do, and times the answer.
+    func probeCapabilities(for mac: YapPairedMac) async -> YapMacComputeProbeResult {
+        let result = await api.probe(mac)
+        remember(mac.id, endpoint: result.endpoint)
+        // How it was reached and how fast. Never the address.
+        yapLog(.sync, "compute.probe", [
+            "transport": result.transport?.rawValue,
+            "reachable": result.isReachable,
+            "ready": result.isReady,
+            "why": result.failure?.logValue,
+            "ms": result.latencyMs
+        ])
+        return result
+    }
+
+    /// Looks for the Macs of a route while the user is still talking. Returns at once.
+    func prewarm(_ macs: [YapPairedMac]) {
+        guard !macs.isEmpty else { return }
+        let api = api
+        lock.lock()
+        warmUp?.cancel()
+        warmUp = Task { [weak self] in
+            await withTaskGroup(of: Void.self) { group in
+                for mac in macs {
+                    group.addTask {
+                        let reached = await api.firstReachable(mac.endpointCandidates(), timeout: Self.warmUpTimeout)
+                        guard !Task.isCancelled else { return }
+                        self?.remember(mac.id, endpoint: reached?.endpoint)
+                    }
+                }
+            }
+        }
+        lock.unlock()
+    }
+
+    /// Forgets where a Mac was found: its address was edited, or it was unpaired.
+    func forget(_ macID: UUID) {
+        lock.lock()
+        known[macID] = nil
+        lock.unlock()
+    }
+
+    private func remember(_ macID: UUID, endpoint: YapSyncEndpoint?) {
+        lock.lock()
+        known[macID] = Known(endpoint: endpoint, at: Date())
+        lock.unlock()
+    }
+
+    /// What is still worth trusting of where the Macs were found.
+    private func knownRoutes(now: Date = Date()) -> (endpoints: [UUID: YapSyncEndpoint], unreachable: Set<UUID>) {
+        lock.lock()
+        defer { lock.unlock() }
+        var endpoints: [UUID: YapSyncEndpoint] = [:]
+        var unreachable = Set<UUID>()
+        for (id, entry) in known {
+            let age = now.timeIntervalSince(entry.at)
+            if let endpoint = entry.endpoint {
+                if age < YapComputeTiming.knownRouteLifetime { endpoints[id] = endpoint }
+            } else if age < Self.unreachableLifetime {
+                unreachable.insert(id)
+            }
+        }
+        return (endpoints, unreachable)
+    }
+
+    // MARK: - Offloading a Dictation
+
+    /// Sends a finished dictation's audio to a paired Mac to be transcribed and cleaned up.
+    ///
+    /// Returns `nil` when this iPhone should do the work: straight away for "This iPhone
+    /// Only" or with no Mac paired, and otherwise once every Mac of the route has been
+    /// asked and none took it (switched off, busy, out of reach, too slow), or `deadline`
+    /// has passed. That is never an error to show.
+    func transcribeAndPolish(
+        samples16k: [Float],
+        settings: YapSettings,
+        preference: YapComputePreference,
+        pairedMacs: [YapPairedMac],
+        deadline: TimeInterval = YapComputeTiming.foregroundDeadline
+    ) async -> YapRemoteComputeResult? {
+        await offload(
+            samples16k: samples16k,
+            settings: settings,
+            preference: preference,
+            pairedMacs: pairedMacs,
+            deadline: deadline
+        ).outcome.result
+    }
+
+    /// The same, with what led to the outcome. Writes one line to the diagnostic log:
+    /// `compute.offload target=2 transport=wifi result=ok ms=412 audio_s=18.4`.
+    ///
+    /// - Parameter deadline: how long all of the Macs get between them, from now. When it
+    ///   passes the request in flight is cancelled and this returns `.runOnDevice`.
+    func offload(
+        samples16k: [Float],
+        settings: YapSettings,
+        preference: YapComputePreference,
+        pairedMacs: [YapPairedMac],
+        deadline: TimeInterval = YapComputeTiming.foregroundDeadline
+    ) async -> YapComputeOffloadReport {
+        let route = YapComputeRouter.route(preference: preference, pairedMacs: pairedMacs)
+        let audioSeconds = YapComputeAudio.seconds(sampleCount: samples16k.count)
+        guard route.usesMac, !samples16k.isEmpty else {
+            return YapComputeOffloadReport(outcome: .runOnDevice, audioSeconds: audioSeconds)
+        }
+
+        let routes = knownRoutes()
+        let report = await offloader.run(
+            route: route,
+            audioSeconds: audioSeconds,
+            settings: settings,
+            knownEndpoints: routes.endpoints,
+            unreachable: routes.unreachable,
+            deadline: deadline,
+            encode: { format in
+                await Task.detached(priority: .userInitiated) {
+                    Self.encode(samples16k, as: format)
+                }.value
+            }
+        )
+
+        for (macID, endpoint) in report.reachedEndpoints {
+            remember(macID, endpoint: endpoint)
+        }
+        for attempt in report.attempts where attempt.failure == .unreachable {
+            remember(attempt.macID, endpoint: nil)
+        }
+        // How many Macs, how it was reached, what came of it and how long it took. Never
+        // an address, a name, or anything that was said.
+        yapLog(.sync, "compute.offload", report.logFields)
+        return report
+    }
+
+    // MARK: - Audio
+
+    /// The audio as one of the formats a Mac reads. Raw PCM and WAV are only a copy; AAC is
+    /// encoded. `nil` when the encoder is not to be had, and the caller sends PCM instead.
+    static func encode(_ samples: [Float], as format: YapOffloadWireFormat) -> Data? {
+        switch format {
+        case .pcm16k: return YapComputeAudio.pcm16(samples)
+        case .wav: return YapComputeAudio.wav(samples)
+        case .m4a: return m4a(samples)
+        }
+    }
+
+    /// 16 kHz mono AAC at 32 kbit/s, about 4 KB a second: two minutes of talking is under
+    /// half a megabyte. The file it is written through is gone before this returns.
+    static func m4a(_ samples: [Float]) -> Data? {
+        guard !samples.isEmpty,
+              let format = AVAudioFormat(
+                commonFormat: .pcmFormatFloat32,
+                sampleRate: Double(YapComputeAudio.sampleRate),
+                channels: 1,
+                interleaved: false
+              ),
+              let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(samples.count)),
+              let channel = buffer.floatChannelData?[0] else { return nil }
+        samples.withUnsafeBufferPointer { source in
+            if let base = source.baseAddress {
+                channel.update(from: base, count: samples.count)
+            }
+        }
+        buffer.frameLength = AVAudioFrameCount(samples.count)
+
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("yap-offload-\(UUID().uuidString).m4a")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let settings: [String: Any] = [
+            AVFormatIDKey: kAudioFormatMPEG4AAC,
+            AVSampleRateKey: Double(YapComputeAudio.sampleRate),
+            AVNumberOfChannelsKey: 1,
+            AVEncoderBitRateKey: 32_000
+        ]
+        do {
+            // The file is only complete once the writer has let go of it.
+            try autoreleasepool {
+                let file = try AVAudioFile(
+                    forWriting: url,
+                    settings: settings,
+                    commonFormat: .pcmFormatFloat32,
+                    interleaved: false
+                )
+                try file.write(from: buffer)
+                if #available(iOS 18.0, *) {
+                    file.close()
+                }
+            }
+            let data = try Data(contentsOf: url)
+            return data.isEmpty ? nil : data
+        } catch {
+            yapLog(.sync, "compute.encode_failed", ["code": YapDiagnosticLog.code(for: error)])
+            return nil
+        }
+    }
+}

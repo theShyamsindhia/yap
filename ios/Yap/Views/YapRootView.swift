@@ -2,6 +2,7 @@ import SwiftUI
 
 struct YapRootView: View {
     @EnvironmentObject private var model: YapAppModel
+    @State private var isShowingOnboarding = false
 
     var body: some View {
         TabView(selection: $model.selectedTab) {
@@ -57,6 +58,18 @@ struct YapRootView: View {
                 .environmentObject(model.sync)
                 .tint(YapTheme.control)
                 .toggleStyle(YapSwitchStyle())
+        }
+        // The setup guide, once, for someone new. Anyone who was already using Yap when it
+        // arrived is marked as done without seeing it; it is in Settings for them.
+        .fullScreenCover(isPresented: $isShowingOnboarding) {
+            OnboardingFlowView()
+                .environmentObject(model)
+                .environmentObject(model.sync)
+        }
+        .task {
+            if model.store.shouldPresentOnboardingAtLaunch() {
+                isShowingOnboarding = true
+            }
         }
     }
 }

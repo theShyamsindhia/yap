@@ -14,6 +14,10 @@ struct YapDiscoveredMac: Identifiable, Hashable {
 /// Automatic Mac ↔ iPhone sync: Bonjour discovery, PIN pairing, and merging dictations,
 /// vocabulary, snippets, learned corrections and ambient turns with the paired Mac. After a
 /// sync it also brings over the Mac's Vibes and the cover art that goes with them.
+///
+/// More than one Mac can be paired. One is the Primary Sync Mac, which is the Mac all of
+/// the above goes to, Auto-Paste included; `state`'s own fields describe it. Any paired Mac
+/// can also process dictations (Paired Mac Compute): see the last section of this file.
 @MainActor
 final class YapSyncManager: ObservableObject {
     enum Activity: Equatable {
@@ -30,6 +34,13 @@ final class YapSyncManager: ObservableObject {
     /// The Vibes the paired Mac last sent. `nil` without a Mac, or before a first sync.
     @Published private(set) var macVibes: YapVibesSnapshot?
     @Published private(set) var isRefreshingVibes = false
+    /// Where Yap processes voice: a paired Mac, this iPhone, or whichever answers.
+    @Published private(set) var computePreference: YapComputePreference
+    /// What the last check of each paired Mac found. Empty until one has been made.
+    @Published private(set) var computeProbes: [UUID: YapMacComputeProbeResult] = [:]
+    @Published private(set) var isCheckingCompute = false
+    /// A finished dictation is with a paired Mac right now.
+    @Published private(set) var isOffloadingDictation = false
 
     /// Called after a sync changed local data, so the app can reload it.
     var onDataMerged: (() -> Void)?
@@ -47,6 +58,11 @@ final class YapSyncManager: ObservableObject {
     private var syncAgainWhenDone = false
     private let diagnosticLog: YapDiagnosticLog
     let artwork: YapArtworkCache
+    let compute: YapMacComputeClient
+    /// Each Mac's bearer token as last read from the Keychain, so drawing a list of Macs
+    /// does not go back there for every row.
+    private var tokenCache: [UUID: String] = [:]
+    private var lastComputeCheckAt: Date?
     private var lastVibesFetchAt: Date?
     private var isFetchingVibes = false
     private var partialVibesFollowUp: Task<Void, Never>?
@@ -76,21 +92,49 @@ final class YapSyncManager: ObservableObject {
         client: YapPeerSyncClient = YapPeerSyncClient(),
         tokens: YapSyncTokenStoring = YapKeychainTokenStore(),
         diagnosticLog: YapDiagnosticLog = .shared,
-        artwork: YapArtworkCache = .shared
+        artwork: YapArtworkCache = .shared,
+        compute: YapMacComputeClient = YapMacComputeClient()
     ) {
         self.store = store
         self.client = client
         self.tokens = tokens
         self.diagnosticLog = diagnosticLog
         self.artwork = artwork
-        var loaded = store.loadSyncState()
+        self.compute = compute
+        // A pairing made by a build that knew one Mac becomes the first paired Mac here.
+        var loaded = store.loadSyncStateMigratingPairedMacs()
+        // That build kept its one token under one name. It is copied to the Mac's own slot
+        // and left where it was, so an older build installed again still finds it.
+        if let primary = loaded.primaryMac, primary.id == loaded.migratedMacID,
+           tokens.loadToken(for: primary.id) == nil, let legacy = tokens.loadToken() {
+            tokens.saveToken(legacy, for: primary.id)
+        }
         // A pairing without its Keychain token (restored backup, new phone) cannot sync.
-        if loaded.isPaired, tokens.loadToken() == nil {
-            loaded.isPaired = false
+        var cache: [UUID: String] = [:]
+        var lostAny = false
+        var lostPrimary = false
+        for mac in loaded.macs {
+            if let token = Self.storedToken(for: mac, in: loaded, tokens: tokens) {
+                cache[mac.id] = token
+            } else {
+                lostAny = true
+                lostPrimary = lostPrimary || mac.isPrimarySync
+                loaded.removePairedMac(id: mac.id)
+            }
+        }
+        if lostPrimary {
             loaded.lastErrorMessage = "Pair again to keep syncing."
+            // The Vibes on file came from the Mac that is gone.
+            store.clearVibesSnapshot()
+        }
+        if lostAny {
             store.saveSyncState(loaded)
         }
+        self.tokenCache = cache
         self.state = loaded
+        var preference = store.loadComputePreference()
+        preference.prune(to: loaded.macs)
+        self.computePreference = preference
         // What the Mac said last time, so Vibes has something on it before the first sync.
         self.macVibes = loaded.isPaired ? store.loadVibesSnapshot() : nil
     }
@@ -168,49 +212,86 @@ final class YapSyncManager: ObservableObject {
         try await client.ping(endpoint)
     }
 
-    func pair(with endpoint: YapSyncEndpoint, pin: String) async throws {
+    /// Pairs with the Mac at `endpoint`. The first Mac becomes the Primary Sync Mac; one
+    /// paired after it is an additional Mac, there for compute until it is made the primary.
+    /// Pairing again with a Mac that is already paired replaces its token and addresses.
+    /// Returns the Mac's id.
+    @discardableResult
+    func pair(with endpoint: YapSyncEndpoint, pin: String) async throws -> UUID {
         let response = try await client.pair(
             endpoint,
             pin: pin,
             deviceName: deviceName,
             deviceId: state.deviceId
         )
-        guard tokens.saveToken(response.token) else {
+        var next = store.loadSyncState()
+        next.reconcilePairedMacs()
+        let existing = next.pairedMac(named: response.macName, pairedVia: endpoint)
+        var mac = existing ?? YapPairedMac(macName: response.macName)
+        guard tokens.saveToken(response.token, for: mac.id) else {
             yapLog(.sync, "pair.keychain_failed")
             throw YapPeerSyncError.server(status: 0, message: "Couldn't save the pairing in the Keychain.")
         }
-        yapLog(.sync, "pair.ok", ["via": endpoint.kind.rawValue, "tailscale": response.tailscaleHost != nil])
+        tokenCache[mac.id] = response.token
+        compute.forget(mac.id)
+        let becomesPrimary = existing?.isPrimarySync ?? !next.isPaired
+        yapLog(.sync, "pair.ok", [
+            "via": endpoint.kind.rawValue,
+            "tailscale": response.tailscaleHost != nil,
+            "primary": becomesPrimary,
+            "again": existing != nil,
+            "macs": next.macs.count + (existing == nil ? 1 : 0)
+        ])
 
-        var next = store.loadSyncState()
         // Keep the address that was actually used to pair: a Bonjour name survives the Mac
         // changing IP, and a typed Tailscale name works away from home. The address the Mac
         // reports for itself is kept as a second route.
-        let reported: YapSyncEndpoint? = {
-            guard let host = response.host, !host.isEmpty else { return nil }
-            return YapSyncEndpoint(host: host, port: response.port ?? YapPeerSyncConstants.defaultPort)
-        }()
-        next.endpoint = endpoint
-        next.fallbackEndpoint = (reported == endpoint) ? nil : reported
-        next.lastWorkingEndpoint = endpoint
-        next.macName = response.macName
-        next.isPaired = true
-        next.lastServerTime = 0
-        next.lastPushedAt = nil
-        next.lastSyncedAt = nil
-        next.lastErrorMessage = nil
-        let filledExtraHost = autoFillExtraHost(
-            from: response.tailscaleHost,
-            port: response.port ?? next.knownPort,
-            state: &next
-        )
-        store.saveSyncState(next)
-        state = next
+        mac.macName = response.macName
+        mac.notePairing(via: endpoint, reportedHost: response.host, reportedPort: response.port)
+        if !becomesPrimary {
+            YapTailscaleAutoFill.apply(reported: response.tailscaleHost, port: response.port, mac: &mac)
+        }
+        next.upsertPairedMac(mac, makePrimary: becomesPrimary)
+
+        var settingsChanged = false
+        if becomesPrimary {
+            // A typed address is the primary's "Away From This Wi-Fi" host, which Settings holds.
+            if endpoint.kind == .host {
+                settingsChanged = saveAwayHostInSettings(endpoint)
+            }
+            if autoFillExtraHost(
+                from: response.tailscaleHost,
+                port: response.port ?? next.knownPort,
+                state: &next
+            ) {
+                settingsChanged = true
+            }
+        }
+        commit(next)
+        // Pairing is not consent to send audio. On This iPhone Only nothing is switched on
+        // for the new Mac: Mac Sync says that Mac Compute is there to be turned on.
+        let isNewMac = existing == nil
+        updateComputePreference { preference in
+            if isNewMac {
+                preference.noteNewlyPairedMac()
+            }
+        }
         activity = .idle
-        if filledExtraHost {
+        if settingsChanged {
             onDataMerged?()
         }
 
-        await syncNow(full: true)
+        lastComputeCheckAt = Date()
+        if becomesPrimary {
+            await syncNow(full: true)
+        }
+        // What it can do for compute, without keeping the pairing sheet waiting. This is
+        // the check; the one a sync would start a moment later is not needed as well.
+        let macID = mac.id
+        Task { @MainActor [weak self] in
+            await self?.checkCompute(macID: macID)
+        }
+        return macID
     }
 
     /// Fills in the "Away From This Wi-Fi" host from the Tailscale address the Mac reported,
@@ -224,18 +305,63 @@ final class YapSyncManager: ObservableObject {
         return true
     }
 
-    func unpair() {
-        yapLog(.sync, "unpair")
+    /// Forgets one paired Mac. When it was the Primary Sync Mac the next one takes over,
+    /// and syncs in full; with none left, Yap is unpaired.
+    func unpair(macID: UUID) {
+        var next = store.loadSyncState()
+        next.reconcilePairedMacs()
+        guard let mac = next.pairedMac(id: macID) else { return }
+        yapLog(.sync, "unpair", ["primary": mac.isPrimarySync, "macs_left": next.macs.count - 1])
+        deleteToken(for: mac, in: next)
+        next.removePairedMac(id: macID)
+        computeProbes[macID] = nil
+        compute.forget(macID)
+
+        var settingsChanged = false
+        if mac.isPrimarySync {
+            pendingAutoSync?.cancel()
+            partialVibesFollowUp?.cancel()
+            warmUp?.cancel()
+            warmEndpoint = nil
+            // The Vibes and their covers came from that Mac.
+            forgetMacVibes()
+            if let successor = next.primaryMac {
+                settingsChanged = saveAwayHostInSettings(successor.awayEndpoint)
+            }
+        }
+        commit(next)
+        updateComputePreference { _ in }
+        activity = .idle
+        if settingsChanged {
+            onDataMerged?()
+        }
+        if mac.isPrimarySync, next.isPaired {
+            Task { @MainActor [weak self] in
+                await self?.syncNow(full: true)
+            }
+        }
+    }
+
+    /// Makes `macID` the Primary Sync & Auto-Paste Mac. Its history, vocabulary and Vibes
+    /// are synced in full straight away.
+    func setPrimarySyncMac(_ macID: UUID) {
+        var next = store.loadSyncState()
+        // The outgoing primary keeps the away host Settings holds for it.
+        next.setPrimaryAwayHost(savedAwayHost())
+        guard next.setPrimarySyncMac(id: macID) else { return }
+        yapLog(.sync, "primary.changed", ["macs": next.macs.count])
         pendingAutoSync?.cancel()
         partialVibesFollowUp?.cancel()
-        tokens.deleteToken()
-        var next = store.loadSyncState()
-        next.resetPairing()
-        store.saveSyncState(next)
-        state = next
-        activity = .idle
-        // The Vibes and their covers came from that Mac.
+        warmUp?.cancel()
+        warmEndpoint = nil
         forgetMacVibes()
+        saveAwayHostInSettings(next.primaryMac?.awayEndpoint)
+        commit(next)
+        activity = .idle
+        onDataMerged?()
+        Task { @MainActor [weak self] in
+            await self?.syncNow(full: true)
+        }
     }
 
     private func forgetMacVibes() {
@@ -257,7 +383,7 @@ final class YapSyncManager: ObservableObject {
     ///
     /// Returns at once. Does nothing without a paired Mac.
     func warmMacEndpoints() {
-        guard state.isPaired, tokens.loadToken() != nil else { return }
+        guard state.isPaired, primaryToken != nil else { return }
         let candidates = state.endpointCandidates(extra: YapSyncEndpoint.parse(extraHost()))
         guard !candidates.isEmpty else { return }
         warmUp?.cancel()
@@ -307,7 +433,7 @@ final class YapSyncManager: ObservableObject {
         rawText: String,
         source: YapDictationSource = .actionButton
     ) async -> YapMacPasteOutcome {
-        guard state.isPaired, let token = tokens.loadToken() else { return .unreachable }
+        guard state.isPaired, let token = primaryToken else { return .unreachable }
         let candidates = state.endpointCandidates(extra: YapSyncEndpoint.parse(extraHost()))
         guard !candidates.isEmpty else { return .unreachable }
 
@@ -341,8 +467,7 @@ final class YapSyncManager: ObservableObject {
         if case .pasted(_, let macName) = outcome, let macName, !macName.isEmpty, macName != state.macName {
             var next = store.loadSyncState()
             next.macName = macName
-            store.saveSyncState(next)
-            state = next
+            commit(next)
         }
         return outcome
     }
@@ -363,7 +488,7 @@ final class YapSyncManager: ObservableObject {
     /// - Parameter full: send every local record and ask the Mac for everything ("Sync Now").
     func syncNow(full: Bool) async {
         guard state.isPaired, state.endpoint != nil else { return }
-        guard let token = tokens.loadToken() else {
+        guard let token = primaryToken else {
             markNeedsPairing("Pair again to keep syncing.")
             return
         }
@@ -462,7 +587,6 @@ final class YapSyncManager: ObservableObject {
         } catch let error as YapPeerSyncError {
             yapLog(.sync, "sync.failed", ["code": error.diagnosticCode, "full": full])
             if error == .unauthorized {
-                tokens.deleteToken()
                 markNeedsPairing("Your Mac no longer recognises this iPhone. Pair again.")
             } else {
                 record(failure: error.errorDescription ?? "Sync failed.")
@@ -575,9 +699,13 @@ final class YapSyncManager: ObservableObject {
         if !response.macName.isEmpty {
             next.macName = response.macName
         }
-        store.saveSyncState(next)
-        state = next
+        // What the Mac can do for compute rides along with a sync.
+        if let capabilities = response.compute, let primary = next.primaryMac {
+            next.updatePairedMac(id: primary.id) { $0.capabilities = capabilities }
+        }
+        commit(next)
         activity = .idle
+        checkComputeIfStale()
 
         if changed {
             onDataMerged?()
@@ -605,7 +733,7 @@ final class YapSyncManager: ObservableObject {
 
     /// `GET /v1/vibes`, then the covers for what is on the first screen.
     private func fetchVibes(reason: VibesReason) async {
-        guard state.isPaired, let token = tokens.loadToken() else { return }
+        guard state.isPaired, let token = primaryToken else { return }
         if reason == .afterSync, let last = lastVibesFetchAt,
            Date().timeIntervalSince(last) < Self.vibesCooldown {
             return
@@ -697,7 +825,7 @@ final class YapSyncManager: ObservableObject {
     }
 
     private func fetchArtwork(id: String, cachedEtag: String?) async -> YapArtworkResponse? {
-        guard state.isPaired, let token = tokens.loadToken() else { return nil }
+        guard state.isPaired, let token = primaryToken else { return nil }
         if let until = artworkUnreachableUntil, Date() < until { return nil }
         for candidate in state.endpointCandidates(extra: YapSyncEndpoint.parse(extraHost())) {
             do {
@@ -747,17 +875,378 @@ final class YapSyncManager: ObservableObject {
     private func record(failure message: String) {
         var next = store.loadSyncState()
         next.lastErrorMessage = message
-        store.saveSyncState(next)
-        state = next
+        commit(next)
         activity = .failed(message)
     }
 
+    /// The Primary Sync Mac no longer accepts this iPhone, or its token is gone. It is
+    /// forgotten; another paired Mac, if there is one, takes over as the primary.
     private func markNeedsPairing(_ message: String) {
         var next = store.loadSyncState()
-        next.isPaired = false
+        next.reconcilePairedMacs()
+        var settingsChanged = false
+        if let primary = next.primaryMac {
+            deleteToken(for: primary, in: next)
+            computeProbes[primary.id] = nil
+            compute.forget(primary.id)
+            next.removePairedMac(id: primary.id)
+            forgetMacVibes()
+            if let successor = next.primaryMac {
+                settingsChanged = saveAwayHostInSettings(successor.awayEndpoint)
+            }
+        } else {
+            next.isPaired = false
+        }
         next.lastErrorMessage = message
+        commit(next)
+        updateComputePreference { _ in }
+        activity = .failed(message)
+        if settingsChanged {
+            onDataMerged?()
+        }
+    }
+
+    // MARK: - Saving the Sync State
+
+    /// Saves `next` with the record of every paired Mac brought up to date, the primary's
+    /// "Away From This Wi-Fi" host included, and publishes it.
+    private func commit(_ next: YapSyncState) {
+        var next = next
+        next.setPrimaryAwayHost(savedAwayHost())
+        next.reconcilePairedMacs()
         store.saveSyncState(next)
         state = next
-        activity = .failed(message)
+    }
+
+    /// The primary's "Away From This Wi-Fi" host as Settings holds it.
+    private func savedAwayHost() -> YapSyncEndpoint? {
+        let settings = store.loadSettings()
+        let host = settings.macCompanionHost.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !host.isEmpty else { return nil }
+        return YapSyncEndpoint(host: host, port: settings.macCompanionPort)
+    }
+
+    /// Writes the primary's "Away From This Wi-Fi" host to Settings; `nil` clears it.
+    /// Returns whether Settings changed, in which case the app has to reload them.
+    @discardableResult
+    private func saveAwayHostInSettings(_ endpoint: YapSyncEndpoint?) -> Bool {
+        var settings = store.loadSettings()
+        let host = endpoint?.name ?? ""
+        let port = endpoint?.port ?? YapPeerSyncConstants.defaultPort
+        guard settings.macCompanionHost != host || settings.macCompanionPort != port else { return false }
+        settings.macCompanionHost = host
+        settings.macCompanionPort = port
+        store.saveSettings(settings)
+        return true
+    }
+
+    // MARK: - Tokens
+
+    /// The Primary Sync Mac's bearer token.
+    private var primaryToken: String? {
+        state.primaryMac.flatMap { token(for: $0) }
+    }
+
+    private func token(for mac: YapPairedMac) -> String? {
+        if let cached = tokenCache[mac.id] { return cached }
+        let stored = Self.storedToken(for: mac, in: state, tokens: tokens)
+        tokenCache[mac.id] = stored
+        return stored
+    }
+
+    /// A Mac's own token, or for the one Mac of an older build, the token that build kept.
+    private static func storedToken(
+        for mac: YapPairedMac,
+        in state: YapSyncState,
+        tokens: YapSyncTokenStoring
+    ) -> String? {
+        if let token = tokens.loadToken(for: mac.id), !token.isEmpty { return token }
+        guard mac.id == state.migratedMacID, let legacy = tokens.loadToken(), !legacy.isEmpty else { return nil }
+        return legacy
+    }
+
+    private func deleteToken(for mac: YapPairedMac, in state: YapSyncState) {
+        tokens.deleteToken(for: mac.id)
+        if mac.id == state.migratedMacID {
+            tokens.deleteToken()
+        }
+        tokenCache[mac.id] = nil
+    }
+}
+
+// MARK: - Paired Macs & Compute
+
+extension YapSyncManager {
+    /// Every paired Mac in compute priority, with its token, ready to be asked.
+    var pairedMacs: [YapPairedMac] {
+        YapComputeRouter.ordered(state.macs, priority: computePreference.macPriorityOrder).map { mac in
+            var mac = mac
+            mac.token = token(for: mac) ?? ""
+            // The primary's away host is the one in Settings, whatever was last written down.
+            if mac.isPrimarySync, let away = YapSyncEndpoint.parse(extraHost()) {
+                mac.manualHost = away.name
+                mac.manualPort = away.port
+            }
+            return mac
+        }
+    }
+
+    var primaryMac: YapPairedMac? {
+        state.primaryMac
+    }
+
+    /// The "Away From This Wi-Fi" host of one Mac as its field shows it.
+    func awayHostText(for mac: YapPairedMac) -> String {
+        YapExtraHostDraft.display(host: mac.manualHost ?? "", port: mac.manualPort ?? mac.port)
+    }
+
+    /// Saves one Mac's "Away From This Wi-Fi" host; `nil` clears it.
+    func setAwayHost(_ endpoint: YapSyncEndpoint?, for macID: UUID) {
+        var next = store.loadSyncState()
+        next.reconcilePairedMacs()
+        guard let mac = next.pairedMac(id: macID) else { return }
+        var settingsChanged = false
+        if mac.isPrimarySync {
+            settingsChanged = saveAwayHostInSettings(endpoint)
+        } else {
+            next.updatePairedMac(id: macID) { mac in
+                mac.manualHost = endpoint?.name
+                mac.manualPort = endpoint?.port
+            }
+        }
+        commit(next)
+        compute.forget(macID)
+        if settingsChanged {
+            onDataMerged?()
+        }
+    }
+
+    // MARK: Where Yap Processes Voice
+
+    /// Changes the compute preference and saves it. Macs that are no longer paired drop
+    /// out of it on the way.
+    func updateComputePreference(_ change: (inout YapComputePreference) -> Void) {
+        var next = computePreference
+        change(&next)
+        next.prune(to: state.macs)
+        guard next != computePreference else { return }
+        computePreference = next
+        store.saveComputePreference(next)
+        yapLog(.sync, "compute.preference", [
+            "mode": next.mode.kind.rawValue,
+            "macs": state.macs.count,
+            "fallback": next.fallbackToDeviceIfUnavailable
+        ])
+    }
+
+    func setComputeMode(_ mode: YapComputeMode) {
+        // Choosing a Mac by name is also saying it may be used.
+        if case .specificMac(let id) = mode {
+            setComputeEnabled(true, for: id)
+        }
+        updateComputePreference { $0.choose(mode) }
+    }
+
+    /// "Continue" or "Skip for Now" on the setup guide's "Pair your Mac" step: what its
+    /// picker showed is saved as the user's choice. With no Mac paired that is This iPhone
+    /// Only, so a Mac paired later is not used until they say so.
+    func settleOnboardingCompute(selection: YapComputeMode.Kind) {
+        var next = computePreference
+        next.settleOnboarding(selection: selection, pairedMacs: state.macs)
+        if next != computePreference {
+            computePreference = next
+        }
+        // Written even when it is what the default would have been: from here on the mode
+        // is one the user was shown and left, not one nobody chose.
+        store.saveComputePreference(next)
+        yapLog(.sync, "compute.preference", [
+            "mode": next.mode.kind.rawValue,
+            "macs": state.macs.count,
+            "fallback": next.fallbackToDeviceIfUnavailable,
+            "via": "onboarding"
+        ])
+    }
+
+    /// A Mac was paired while on This iPhone Only, and nothing has been decided about it.
+    var offersMacCompute: Bool {
+        computePreference.offersMacCompute(pairedMacs: state.macs)
+    }
+
+    /// The note in Mac Sync was sent away: This iPhone Only it stays.
+    func dismissMacComputeOffer() {
+        updateComputePreference { $0.macComputeOfferPending = false }
+    }
+
+    /// "Use for Compute" for one Mac.
+    func setComputeEnabled(_ enabled: Bool, for macID: UUID) {
+        var next = store.loadSyncState()
+        next.reconcilePairedMacs()
+        guard let mac = next.pairedMac(id: macID), mac.computeEnabled != enabled else { return }
+        next.updatePairedMac(id: macID) { $0.computeEnabled = enabled }
+        commit(next)
+    }
+
+    /// The order paired Macs are asked in, first to last.
+    func setComputePriority(_ order: [UUID]) {
+        updateComputePreference { $0.macPriorityOrder = order }
+    }
+
+    /// Which Macs the next dictation is offered to.
+    var computeRoute: YapComputeRoute {
+        YapComputeRouter.route(preference: computePreference, pairedMacs: pairedMacs)
+    }
+
+    /// "Auto · Mac Studio", "Mac Studio" or "This iPhone": where the next dictation is
+    /// expected to be processed, going by the last check of each Mac.
+    var computeBadge: String {
+        // A Mac that was busy when it was last asked is still where the next dictation is
+        // expected to go.
+        let ready: Set<UUID>? = computeProbes.isEmpty
+            ? nil
+            : Set(computeProbes.values.filter(\.isUsable).map(\.macID))
+        return YapComputeRouter.badge(preference: computePreference, pairedMacs: pairedMacs, reachable: ready)
+    }
+
+    // MARK: Checking the Macs
+
+    /// Asks every paired Mac what it can do and how fast it answers, all at once.
+    func checkCompute() async {
+        let macs = pairedMacs
+        guard !macs.isEmpty else {
+            computeProbes = [:]
+            return
+        }
+        isCheckingCompute = true
+        lastComputeCheckAt = Date()
+        defer { isCheckingCompute = false }
+        let compute = compute
+        let results = await withTaskGroup(of: YapMacComputeProbeResult.self) { group -> [YapMacComputeProbeResult] in
+            for mac in macs {
+                group.addTask { await compute.probeCapabilities(for: mac) }
+            }
+            var all: [YapMacComputeProbeResult] = []
+            for await result in group {
+                all.append(result)
+            }
+            return all
+        }
+        note(results)
+    }
+
+    /// The same for one Mac: after pairing it, or editing its address.
+    func checkCompute(macID: UUID) async {
+        guard let mac = pairedMacs.first(where: { $0.id == macID }) else { return }
+        note([await compute.probeCapabilities(for: mac)])
+    }
+
+    /// A check when the last one is more than a minute old. Called after a sync and when
+    /// the Dictate tab comes up, so the badge there is about now.
+    func checkComputeIfStale() {
+        guard !state.macs.isEmpty, computePreference.mode != .thisDeviceOnly, !isCheckingCompute else { return }
+        if let last = lastComputeCheckAt, Date().timeIntervalSince(last) < 60 { return }
+        lastComputeCheckAt = Date()
+        Task { @MainActor [weak self] in
+            await self?.checkCompute()
+        }
+    }
+
+    /// Keeps what the checks found: the result itself for the screen, and each Mac's
+    /// models and the address that answered in its record, for when it is out of reach.
+    private func note(_ results: [YapMacComputeProbeResult]) {
+        guard !results.isEmpty else { return }
+        var probes = computeProbes
+        var next = store.loadSyncState()
+        next.reconcilePairedMacs()
+        let before = next
+        for result in results where next.pairedMac(id: result.macID) != nil {
+            probes[result.macID] = result
+            next.updatePairedMac(id: result.macID) { mac in
+                if let capabilities = result.capabilities {
+                    mac.capabilities = capabilities
+                }
+                // The primary's own address is the sync's to keep.
+                if !mac.isPrimarySync, let endpoint = result.endpoint {
+                    mac.lastWorkingEndpoint = endpoint
+                }
+            }
+        }
+        computeProbes = probes.filter { next.pairedMac(id: $0.key) != nil }
+        if next != before {
+            commit(next)
+        }
+    }
+
+    // MARK: Offloading a Dictation
+
+    /// What `YapSpeechService` is given: whether a Mac may take the next dictation, a
+    /// head start on finding it, and the offload itself.
+    var computeHook: YapPairedMacComputeHook {
+        YapPairedMacComputeHook(
+            isWanted: { [weak self] in self?.computeRoute.usesMac ?? false },
+            prewarm: { [weak self] in self?.prewarmCompute() },
+            run: { [weak self] samples, deadline in
+                await self?.offloadDictation(samples16k: samples, deadline: deadline) ?? .runOnDevice
+            }
+        )
+    }
+
+    /// Finds the Macs a dictation would go to while the user is still talking.
+    func prewarmCompute() {
+        let route = computeRoute
+        guard route.usesMac else { return }
+        compute.prewarm(route.macs)
+    }
+
+    /// Offers a finished dictation's audio to the paired Macs, in priority order.
+    /// `.runOnDevice` means this iPhone does the work, which is never an error.
+    ///
+    /// - Parameter deadline: how long all of the Macs get between them. This returns by
+    ///   then whatever they are doing, so there is always time left to do it here.
+    func offloadDictation(
+        samples16k: [Float],
+        deadline: TimeInterval = YapComputeTiming.foregroundDeadline
+    ) async -> YapComputeOffloadOutcome {
+        let macs = pairedMacs
+        isOffloadingDictation = true
+        let report = await compute.offload(
+            samples16k: samples16k,
+            settings: store.loadSettings(),
+            preference: computePreference,
+            pairedMacs: macs,
+            deadline: deadline
+        )
+        isOffloadingDictation = false
+        // The screen's idea of each Mac follows what just happened.
+        var probes = computeProbes
+        let now = Date()
+        if case .processed(let result) = report.outcome {
+            var probe = probes[result.macID] ?? YapMacComputeProbeResult(macID: result.macID, macName: result.macName)
+            probe.endpoint = report.reachedEndpoints[result.macID] ?? probe.endpoint
+            probe.transport = result.transport
+            probe.failure = nil
+            probe.checkedAt = now
+            if probe.capabilities == nil {
+                probe.capabilities = macs.first { $0.id == result.macID }?.capabilities
+            }
+            // It has just finished this dictation: whatever it was busy with is over.
+            probe.capabilities?.busy = false
+            probes[result.macID] = probe
+        }
+        for attempt in report.attempts {
+            let name = macs.first { $0.id == attempt.macID }?.macName ?? "Mac"
+            var probe = probes[attempt.macID] ?? YapMacComputeProbeResult(macID: attempt.macID, macName: name)
+            probe.failure = attempt.failure
+            probe.checkedAt = now
+            if attempt.failure == .unreachable {
+                probe.endpoint = nil
+                probe.transport = nil
+                probe.latencyMs = nil
+            }
+            probes[attempt.macID] = probe
+        }
+        if probes != computeProbes {
+            computeProbes = probes
+        }
+        return report.outcome
     }
 }

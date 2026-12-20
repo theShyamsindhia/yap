@@ -97,4 +97,8 @@ public enum YapHaptics {
     public static func warning() {
         UINotificationFeedbackGenerator().notificationOccurred(.warning)
     }
+
+    public static func error() {
+        UINotificationFeedbackGenerator().notificationOccurred(.error)
+    }
 }

@@ -269,6 +269,15 @@ final class YapAppModel: ObservableObject {
         sync.onDataMerged = { [weak self] in
             self?.reloadFromStore()
         }
+        // A paired Mac may take a dictation's audio before the on-device models run.
+        var computeHook = sync.computeHook
+        // An Action Button or Dynamic Island dictation has to be transcribed, cleaned up and
+        // delivered before its App Intent returns: the Macs get less time for it.
+        computeHook.finishesInsideIntent = { [weak self] in
+            guard let context = self?.context else { return false }
+            return context.isIsland || context.source == .actionButton
+        }
+        speechService.pairedMacCompute = computeHook
         setupDarwinObservers()
         setupLiveActivity()
         refreshKeyboardSetup()
@@ -740,6 +749,8 @@ final class YapAppModel: ObservableObject {
     /// - Parameter recordedSeconds: the audio that was recorded: no pauses in it, and
     ///   none of the time the transcription took.
     private func finishDictation(rawText: String, usedEngine: YapSpeechEngine, recordedSeconds: TimeInterval) {
+        // Set when a paired Mac has already transcribed and cleaned this one up.
+        let remote = speechService.takeRemoteComputeResult()
         guard let context else { return }
         let lastPartial = livePartialText
         self.context = nil
@@ -757,6 +768,17 @@ final class YapAppModel: ObservableObject {
             deliverDictation(
                 YapDictationResult(text: ""),
                 rawText: rawText,
+                usedEngine: usedEngine,
+                context: context,
+                recordedSeconds: recordedSeconds
+            )
+            return
+        }
+
+        // The Mac ran the whole pipeline: nothing is left for this iPhone's models to do.
+        if let remote {
+            deliverRemoteDictation(
+                remote,
                 usedEngine: usedEngine,
                 context: context,
                 recordedSeconds: recordedSeconds
@@ -818,7 +840,8 @@ final class YapAppModel: ObservableObject {
         rawText: String,
         usedEngine: YapSpeechEngine,
         context: DictationContext,
-        recordedSeconds: TimeInterval
+        recordedSeconds: TimeInterval,
+        processedBy: String? = nil
     ) {
         // How long the user spoke for. Measured from the start to now it would also
         // count every pause, the transcription and the clean-up, and a dictation of ten
@@ -862,7 +885,8 @@ final class YapAppModel: ObservableObject {
             formattedText: formatted,
             durationSeconds: duration,
             engineUsed: usedEngine,
-            source: context.source
+            source: context.source,
+            processedBy: processedBy ?? YapProcessedBy.onDevice(engine: usedEngine)
         )
         store.appendDictation(item)
         history = store.loadHistory()
@@ -2827,5 +2851,28 @@ private final class YapBackgroundHold {
         guard identifier != .invalid else { return }
         UIApplication.shared.endBackgroundTask(identifier)
         identifier = .invalid
+    }
+}
+
+// MARK: - Paired Mac Compute
+
+extension YapAppModel {
+    /// A dictation a paired Mac transcribed and cleaned up goes straight to delivery, with
+    /// the Mac's name kept alongside it.
+    private func deliverRemoteDictation(
+        _ remote: YapRemoteComputeResult,
+        usedEngine: YapSpeechEngine,
+        context: DictationContext,
+        recordedSeconds: TimeInterval
+    ) {
+        let formatted = remote.formattedText.trimmingCharacters(in: .whitespacesAndNewlines)
+        deliverDictation(
+            YapDictationResult(text: formatted.isEmpty ? remote.rawText : formatted),
+            rawText: remote.rawText,
+            usedEngine: usedEngine,
+            context: context,
+            recordedSeconds: recordedSeconds,
+            processedBy: remote.processedBy
+        )
     }
 }

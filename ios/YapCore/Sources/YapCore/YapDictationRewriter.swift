@@ -205,6 +205,13 @@ public enum YapDictationRewriter {
         }
     }
 
+    /// How every prompt begins: the instruction and the opening delimiter, before any of
+    /// the dictation. The same for every dictation in a given style, so the model can be
+    /// handed it ahead of time.
+    public static func promptPrefix(style: YapDictationStyle = .standard) -> String {
+        (style.promptTag.map { "Clean (\($0)):\n" } ?? "Clean:\n") + "\"\"\"\n"
+    }
+
     /// Builds the request for `text`, or `nil` when it should not be polished at all.
     public static func makeRequest(
         _ text: String,
@@ -216,7 +223,6 @@ public enum YapDictationRewriter {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         let inputWords = extractWords(trimmed)
 
-        let prefix = style.promptTag.map { "Clean (\($0)):\n" } ?? "Clean:\n"
         // Inconclusive learned sound-alikes whose heard word is actually in this text.
         let usableHints = hints.filter { hint in
             !hint.heard.isEmpty && !hint.intended.isEmpty && Self.count(hint.heard, in: trimmed.lowercased()) > 0
@@ -233,7 +239,7 @@ public enum YapDictationRewriter {
         return Request(
             system: system,
             examples: fewShotMessages,
-            prompt: "\(prefix)\"\"\"\n\(trimmed)\n\"\"\"",
+            prompt: "\(promptPrefix(style: style))\(trimmed)\n\"\"\"",
             input: trimmed,
             hints: Array(usableHints.prefix(3)),
             maxTokens: max(48, Int(Double(inputWords.count) * 1.35) + 24)

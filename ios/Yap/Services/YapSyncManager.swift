@@ -60,6 +60,12 @@ final class YapSyncManager: ObservableObject {
     private static let vibesCooldown: TimeInterval = 20
     /// How long after a partial answer the Mac is asked once more.
     private static let partialVibesDelay: TimeInterval = 2
+    /// What the last warm-up probe found (`nil` endpoint: no address answered), and when.
+    private var warmEndpoint: (endpoint: YapSyncEndpoint?, at: Date)?
+    private var warmUp: Task<YapSyncEndpoint?, Never>?
+    /// The paste budget right after a probe that reached nothing: the Mac is very likely
+    /// not there, so "Copied to Clipboard" should not be kept waiting for long.
+    private static let pasteBudgetWhenUnreachable: TimeInterval = 1.2
     /// Covers fetched ahead for each of the newest days and meetings.
     private static let artworkPrefetchPerList = 6
     private static let artworkPrefetchConcurrency = 4
@@ -243,10 +249,55 @@ final class YapSyncManager: ObservableObject {
 
     // MARK: - Paste Into the Mac
 
+    /// Finds the fastest way to the paired Mac ahead of time. Called when an Action Button
+    /// dictation starts: every known address (the one that last worked, the Bonjour
+    /// service, the address the Mac reported, the Tailscale host) is asked at once, and
+    /// the first to answer is where the paste goes when the user stops talking. Over
+    /// cellular this also brings the Tailscale connection up while there is time to.
+    ///
+    /// Returns at once. Does nothing without a paired Mac.
+    func warmMacEndpoints() {
+        guard state.isPaired, tokens.loadToken() != nil else { return }
+        let candidates = state.endpointCandidates(extra: YapSyncEndpoint.parse(extraHost()))
+        guard !candidates.isEmpty else { return }
+        warmUp?.cancel()
+        warmEndpoint = nil
+        let client = client
+        let startedAt = Date()
+        let task = Task { @MainActor [weak self] () -> YapSyncEndpoint? in
+            let reached = await client.fastestReachable(candidates: candidates)
+            guard !Task.isCancelled, let self else { return reached }
+            self.warmEndpoint = (reached, Date())
+            // Which kind of address won and how fast. Never the address itself.
+            yapLog(.sync, "paste.warm", [
+                "via": reached?.kind.rawValue,
+                "reached": reached != nil,
+                "candidates": candidates.count,
+                "ms": Int(Date().timeIntervalSince(startedAt) * 1000)
+            ])
+            return reached
+        }
+        warmUp = task
+    }
+
+    /// What the warm-up found, if it is recent enough to still be trusted: the address to
+    /// try first, and how long to give the paste.
+    private func pastePlan() -> (preferred: YapSyncEndpoint?, budget: TimeInterval) {
+        guard let warmEndpoint,
+              Date().timeIntervalSince(warmEndpoint.at) < YapPeerSyncClient.warmEndpointLifetime else {
+            // No probe, or it is still running: the full budget, every address at once.
+            return (nil, YapPeerSyncClient.pasteBudget)
+        }
+        guard let endpoint = warmEndpoint.endpoint else {
+            return (nil, Self.pasteBudgetWhenUnreachable)
+        }
+        return (endpoint, YapPeerSyncClient.pasteBudget)
+    }
+
     /// Sends one finished dictation to the paired Mac to be pasted into whatever field has
-    /// focus there (`POST /v1/paste`). Takes at most 1.2 seconds across the Mac's known
-    /// addresses: the one that last worked, the Bonjour service or host it paired with,
-    /// the address the Mac reported, and the Tailscale host from Settings.
+    /// focus there (`POST /v1/paste`). Takes at most 2.2 seconds: the address the warm-up
+    /// found goes first, and every other known address is tried alongside it if it is
+    /// slow. The Mac pastes a given `id` once, however many addresses it arrives over.
     ///
     /// Never throws and never records a sync error: away from the Mac this simply returns
     /// `.unreachable` and the text stays on the clipboard.
@@ -261,8 +312,11 @@ final class YapSyncManager: ObservableObject {
         guard !candidates.isEmpty else { return .unreachable }
 
         let startedAt = Date()
+        let plan = pastePlan()
+        let preferred = plan.preferred
         let outcome = await client.pasteToMac(
             candidates: candidates,
+            preferred: preferred,
             token: token,
             request: YapMacPasteRequest(
                 id: id,
@@ -270,13 +324,19 @@ final class YapSyncManager: ObservableObject {
                 rawText: rawText,
                 source: source,
                 deviceName: deviceName
-            )
+            ),
+            budget: plan.budget
         )
+        if outcome.didPaste {
+            // It is there after all: the next dictation gets the full budget again.
+            warmEndpoint = nil
+        }
         // The outcome and how long it took, never what was pasted or into which app.
         yapLog(.sync, "paste", [
             "outcome": Self.diagnosticName(outcome),
             "ms": Int(Date().timeIntervalSince(startedAt) * 1000),
-            "candidates": candidates.count
+            "candidates": candidates.count,
+            "warm": preferred != nil
         ])
         if case .pasted(_, let macName) = outcome, let macName, !macName.isEmpty, macName != state.macName {
             var next = store.loadSyncState()

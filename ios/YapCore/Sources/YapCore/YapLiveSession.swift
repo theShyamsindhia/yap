@@ -54,15 +54,46 @@ public enum YapLiveSessionMode: String, Codable, CaseIterable, Sendable {
 }
 
 /// How long each part of a Dynamic Island dictation lasts.
+///
+/// The dictation is press to start, press again (or Done) to stop. Nothing ends it after a
+/// short pause any more: thinking for two seconds used to cut people off mid-sentence. What
+/// is left is a safety net for a dictation that was forgotten.
 public enum YapIslandDictationTiming {
-    /// Quiet after speech that ends the dictation by itself.
-    public static let autoStopSilence: TimeInterval = 2.2
+    /// Quiet after real speech that ends the dictation by itself. A safety net, not the way
+    /// to stop.
+    public static let autoStopSilence: TimeInterval = 7
+    /// The last seconds of that quiet are counted down in the Live Activity, so nobody is
+    /// surprised. Speaking again cancels it.
+    public static let countdownWindow: TimeInterval = 3
     /// Nobody spoke at all: give up instead of holding the microphone.
-    public static let giveUpIfSilent: TimeInterval = 8
+    public static let giveUpIfSilent: TimeInterval = 18
     /// How long the result stays in the Dynamic Island.
     public static let completedDisplay: TimeInterval = 3
     /// How much longer the ended activity stays on the Lock Screen after that.
     public static let lockScreenLinger: TimeInterval = 4
+    /// The longest an App Intent waits for a dictation to be transcribed, cleaned up and
+    /// delivered before it returns. iOS keeps Yap awake for as long as the intent runs.
+    public static let finishSafetyCap: TimeInterval = 12
+    /// How long an intent waits for the app to finish launching before it gives up.
+    public static let launchWait: TimeInterval = 1.5
+
+    /// The number to show in "Finishing in 3…", or `nil` when there is nothing to count
+    /// down: nobody has spoken yet, somebody is speaking, or the end is further away.
+    public static func countdown(
+        heardSpeech: Bool,
+        silence: TimeInterval,
+        autoStopAfterSilence: TimeInterval? = autoStopSilence
+    ) -> Int? {
+        guard heardSpeech, let limit = autoStopAfterSilence else { return nil }
+        let remaining = limit - silence
+        guard remaining > 0, remaining <= countdownWindow else { return nil }
+        return max(1, Int(remaining.rounded(.up)))
+    }
+
+    /// "Finishing in 3…"
+    public static func countdownText(_ seconds: Int) -> String {
+        "Finishing in \(max(1, seconds))…"
+    }
 }
 
 /// Where a Dynamic Island dictation ended up. Carries no spoken words, so it is shown
@@ -70,6 +101,8 @@ public enum YapIslandDictationTiming {
 public struct YapDictationCompletion: Codable, Hashable, Sendable {
     public enum Kind: String, Codable, Sendable {
         case pastedOnMac
+        /// Typed straight into the app on screen by Yap Keyboard.
+        case insertedInKeyboard
         case copied
         case nothingHeard
         case failed
@@ -82,6 +115,7 @@ public struct YapDictationCompletion: Codable, Hashable, Sendable {
     public var wordCount: Int
 
     public static let nothingHeardTitle = "Didn't Catch That"
+    public static let insertedInKeyboardTitle = "Inserted in Keyboard"
 
     /// A dictation that produced text. `outcome` is the paired Mac's answer, `nil` when
     /// nothing was sent to a Mac.
@@ -107,6 +141,19 @@ public struct YapDictationCompletion: Codable, Hashable, Sendable {
         self.wordCount = 0
     }
 
+    /// Yap Keyboard was on screen and put the text in at the cursor. It is on the clipboard
+    /// and in history as well; nothing was sent to the Mac.
+    public static func insertedInKeyboard(text: String) -> YapDictationCompletion {
+        let words = YapLiveActivityFormat.wordCount(text)
+        var completion = YapDictationCompletion(
+            kind: .insertedInKeyboard,
+            title: insertedInKeyboardTitle,
+            detail: "Also copied to clipboard · \(YapLiveActivityFormat.wordCountLabel(words))"
+        )
+        completion.wordCount = words
+        return completion
+    }
+
     public static let nothingHeard = YapDictationCompletion(
         kind: .nothingHeard,
         title: nothingHeardTitle,
@@ -123,14 +170,15 @@ public struct YapDictationCompletion: Codable, Hashable, Sendable {
         )
     }
 
-    /// Text reached the clipboard (and maybe the Mac).
+    /// Text reached the clipboard (and maybe the Mac, or the app on screen).
     public var isSuccess: Bool {
-        kind == .pastedOnMac || kind == .copied
+        kind == .pastedOnMac || kind == .copied || kind == .insertedInKeyboard
     }
 
     public var symbolName: String {
         switch kind {
         case .pastedOnMac: return "macbook.and.iphone"
+        case .insertedInKeyboard: return "keyboard"
         case .copied: return "checkmark.circle.fill"
         case .nothingHeard: return "mic.slash"
         case .failed: return "exclamationmark.triangle"
@@ -150,6 +198,8 @@ public struct YapLiveSessionSnapshot: Equatable, Sendable {
     public var privacyLockEnabled: Bool
     /// Set in `.completed`: where the dictation went.
     public var completion: YapDictationCompletion?
+    /// Seconds until a quiet dictation finishes by itself; `nil` when it is not about to.
+    public var finishCountdown: Int?
 
     public init(
         mode: YapLiveSessionMode,
@@ -160,7 +210,8 @@ public struct YapLiveSessionSnapshot: Equatable, Sendable {
         latestSpeaker: String? = nil,
         latestText: String? = nil,
         privacyLockEnabled: Bool = false,
-        completion: YapDictationCompletion? = nil
+        completion: YapDictationCompletion? = nil,
+        finishCountdown: Int? = nil
     ) {
         self.mode = mode
         self.startedAt = startedAt
@@ -171,6 +222,7 @@ public struct YapLiveSessionSnapshot: Equatable, Sendable {
         self.latestText = latestText
         self.privacyLockEnabled = privacyLockEnabled
         self.completion = completion
+        self.finishCountdown = finishCountdown
     }
 
     /// A dictation running in the Dynamic Island. `partialText` is what has been heard so
@@ -179,7 +231,8 @@ public struct YapLiveSessionSnapshot: Equatable, Sendable {
         startedAt: Date,
         partialText: String,
         isListening: Bool = true,
-        privacyLockEnabled: Bool = false
+        privacyLockEnabled: Bool = false,
+        finishCountdown: Int? = nil
     ) -> YapLiveSessionSnapshot {
         YapLiveSessionSnapshot(
             mode: .dictating,
@@ -187,7 +240,9 @@ public struct YapLiveSessionSnapshot: Equatable, Sendable {
             isListening: isListening,
             turnCount: YapLiveActivityFormat.wordCount(partialText),
             latestText: partialText,
-            privacyLockEnabled: privacyLockEnabled
+            privacyLockEnabled: privacyLockEnabled,
+            // Only while listening: once stopped there is nothing left to count down to.
+            finishCountdown: isListening ? finishCountdown : nil
         )
     }
 

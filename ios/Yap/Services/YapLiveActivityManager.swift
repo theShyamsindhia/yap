@@ -115,17 +115,21 @@ final class YapLiveActivityManager {
                 yapLog(.island, "activity.not_started", ["dismissed": dismissedByUser, "allowed": isAvailable])
                 return
             }
-            // A finished dictation may still be lingering on the Lock Screen.
-            await endOthers(keeping: nil)
             do {
-                activity = try Activity.request(
+                // The new activity first. A recording started from the background is only
+                // allowed to go on while an activity of Yap's is up, so there must never
+                // be a moment without one: what is left over from before (a finished
+                // dictation lingering on the Lock Screen) is ended once this one exists.
+                let started = try Activity.request(
                     attributes: YapLiveActivityAttributes(launchId: launchId),
                     content: ActivityContent(state: state, staleDate: nil),
                     pushType: nil
                 )
+                activity = started
                 shown = state
                 isShowing = true
                 yapLog(.island, "activity.start", ["mode": state.mode.rawValue])
+                await endOthers(keeping: started)
             } catch {
                 yapLog(.island, "activity.start_failed", [
                     "mode": state.mode.rawValue,
@@ -135,6 +139,7 @@ final class YapLiveActivityManager {
                 // app is in the background outside an App Intent). Whatever is running
                 // carries on without it.
                 isShowing = false
+                await endOthers(keeping: nil)
             }
             return
         }

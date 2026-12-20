@@ -22,6 +22,8 @@ final class KeyboardExtensionViewModel: ObservableObject {
     @Published var hasFullAccess: Bool = false
     @Published var needsInputModeSwitchKey: Bool = true
     @Published var canUndo: Bool = false
+    /// The dictation in the field went in by itself: Undo leads the bar.
+    @Published private(set) var offersUndoFirst: Bool = false
     @Published var isCompact: Bool = false
 
     /// Inserts text at the cursor and returns whether the keyboard is on screen to receive it.
@@ -48,6 +50,11 @@ final class KeyboardExtensionViewModel: ObservableObject {
     /// The keyboard has finished appearing, so the text field it types into is known.
     private var isOnScreen = false
     private var lastDeliveryAt = Date.distantPast
+    private var presenceTimer: Timer?
+    /// The field the presence stamp last named.
+    private var presenceDocumentID: String?
+    /// The last Action Button dictation this keyboard dealt with.
+    private var lastHandledDeliveryId: UUID?
 
     /// A request older than this is abandoned rather than resumed.
     private static let requestLifetime: TimeInterval = 10 * 60
@@ -93,7 +100,11 @@ final class KeyboardExtensionViewModel: ObservableObject {
     /// finished while it was away can be placed now.
     func keyboardDidAppear() {
         isOnScreen = true
+        countWakeReturn()
         refreshSession()
+        beginPresence()
+        // One that was posted while the keyboard was still coming up.
+        handleDirectDelivery()
     }
 
     func keyboardDidDisappear() {
@@ -101,12 +112,96 @@ final class KeyboardExtensionViewModel: ObservableObject {
         isOnScreen = false
         warmthTimer?.invalidate()
         warmthTimer = nil
+        endPresence()
         // The next field starts clean: nothing to undo there, and no result to act on.
         undoCheck?.cancel()
         undo.removeAll()
         canUndo = false
+        offersUndoFirst = false
         showsResultActions = false
         log("disappear", ["busy": phase.isBusy])
+    }
+
+    /// A dictation started by waking Yap counts how often the keyboard has appeared since:
+    /// only the first time back is taken to be the field the user left.
+    private func countWakeReturn() {
+        guard var request = activeRequest, var wake = request.wake else { return }
+        wake.appearances += 1
+        request.wake = wake
+        activeRequest = request
+        store.savePendingKeyboardRequest(request)
+    }
+
+    // MARK: - Presence (Action Button Straight Into This Keyboard)
+
+    /// Says "there is a cursor here" for as long as the keyboard is on screen, so an
+    /// Action Button dictation can be typed into the app in front. Needs Full Access, like
+    /// everything that reaches Yap.
+    private func beginPresence() {
+        guard hasFullAccess else { return }
+        stampPresence()
+        presenceTimer?.invalidate()
+        presenceTimer = Timer.scheduledTimer(
+            withTimeInterval: YapActiveKeyboardPresence.heartbeatInterval,
+            repeats: true
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.stampPresence()
+            }
+        }
+    }
+
+    private func stampPresence() {
+        guard hasFullAccess, isVisible, isOnScreen else { return }
+        let anchor = currentAnchor?()
+        presenceDocumentID = anchor?.documentID
+        store.saveActiveKeyboardPresence(YapActiveKeyboardPresence(isVisible: true, anchor: anchor))
+    }
+
+    private func endPresence() {
+        presenceTimer?.invalidate()
+        presenceTimer = nil
+        presenceDocumentID = nil
+        guard hasFullAccess else { return }
+        store.saveActiveKeyboardPresence(YapActiveKeyboardPresence(isVisible: false))
+    }
+
+    /// Yap has an Action Button dictation for the keyboard on screen. It is typed at the
+    /// cursor when this is the field Yap saw the keyboard in; if the cursor has moved to
+    /// another field since, it waits behind Insert and Discard instead. Either way Yap is
+    /// told, so it does not send the same text to the Mac as well.
+    func handleDirectDelivery() {
+        guard hasFullAccess, let delivery = store.loadKeyboardDelivery() else { return }
+        let current = currentAnchor?() ?? YapDocumentAnchor(documentID: nil, contextBeforeInput: nil)
+        let acceptance = YapKeyboardDirectInsert.accept(
+            delivery,
+            current: current,
+            isOnScreen: isVisible && isOnScreen,
+            handled: lastHandledDeliveryId
+        )
+        // Left where it is when it is not for this keyboard: Yap withdraws it.
+        guard acceptance != .ignore, store.consumeKeyboardDelivery()?.id == delivery.id else { return }
+        lastHandledDeliveryId = delivery.id
+
+        switch acceptance {
+        case .insert:
+            // Anything still waiting behind Insert and Discard makes way; it stays in
+            // Yap's history.
+            pendingText = nil
+            deliver(delivery.text, offersUndo: true, copies: false)
+            store.saveKeyboardDeliveryAck(YapKeyboardDeliveryAck(
+                id: delivery.id,
+                outcome: showsResultActions ? .inserted : .ignored
+            ))
+            log("direct.insert", ["chars": delivery.text.count, "inserted": showsResultActions])
+        case .askFirst:
+            pendingText = delivery.text
+            showsResultActions = false
+            store.saveKeyboardDeliveryAck(YapKeyboardDeliveryAck(id: delivery.id, outcome: .pending))
+            log("direct.ask", ["chars": delivery.text.count])
+        case .ignore:
+            break
+        }
     }
 
     /// Called ~220 ms after the keyboard appears. Starts listening only when the bridge is
@@ -221,7 +316,8 @@ final class KeyboardExtensionViewModel: ObservableObject {
     }
 
     private func wakeHost() {
-        let request = YapKeyboardPendingRequest(trigger: .tap, anchor: currentAnchor?())
+        // The trip to Yap and back starts here; see `YapPendingDeliveryLogic.isSoftVerified`.
+        let request = YapKeyboardPendingRequest(trigger: .tap, anchor: currentAnchor?(), wake: YapWakeReturn())
         begin(request)
         log("wake.requested", ["request": request.id])
 
@@ -266,6 +362,7 @@ final class KeyboardExtensionViewModel: ObservableObject {
         // stays in Yap's history.
         pendingText = nil
         showsResultActions = false
+        offersUndoFirst = false
         phase = .connecting
     }
 
@@ -428,7 +525,8 @@ final class KeyboardExtensionViewModel: ObservableObject {
             decision = YapPendingDeliveryLogic.decide(
                 anchor: request.anchor,
                 current: currentAnchor(),
-                completedAt: completedAt
+                completedAt: completedAt,
+                wake: request.wake
             )
         } else {
             decision = .askFirst(.unverifiable)
@@ -437,6 +535,11 @@ final class KeyboardExtensionViewModel: ObservableObject {
         case .insert:
             log("deliver", ["request": request.id, "decision": "insert", "chars": text.count])
             deliver(text)
+        case .autoInsert:
+            // Everything a keyboard can see says this is the field the user left to wake
+            // Yap. It goes in, with Undo leading the bar in case it is not.
+            log("deliver", ["request": request.id, "decision": "auto_insert", "chars": text.count])
+            deliver(text, offersUndo: true)
         case .askFirst(let reason):
             log("deliver", ["request": request.id, "decision": "ask", "reason": reason.rawValue, "chars": text.count])
             pendingText = text
@@ -444,16 +547,22 @@ final class KeyboardExtensionViewModel: ObservableObject {
         }
     }
 
-    private func deliver(_ text: String) {
+    /// - Parameters:
+    ///   - offersUndo: the text was not asked for at this cursor a moment ago, so Undo
+    ///     leads the bar for as long as it can still take it back out.
+    ///   - copies: whether the keyboard may put it on the clipboard. Yap already has, for
+    ///     a dictation that came from the Action Button.
+    private func deliver(_ text: String, offersUndo: Bool = false, copies: Bool = true) {
         let inserted = insertText?(text + " ") ?? false
         lastResult = text
         lastDeliveryAt = Date()
         showsResultActions = inserted
-        if settings.autoCopyDictations, hasFullAccess {
+        offersUndoFirst = inserted && offersUndo
+        if copies, settings.autoCopyDictations, hasFullAccess {
             UIPasteboard.general.string = text
-            flash(inserted ? "Inserted · Copied" : "Copied", duration: 1.4)
+            flash(inserted ? "Inserted · Copied" : "Copied", duration: offersUndo ? 6 : 1.4)
         } else if inserted {
-            flash("Inserted", duration: 1.4)
+            flash("Inserted", duration: offersUndo ? 6 : 1.4)
         }
     }
 
@@ -497,6 +606,9 @@ final class KeyboardExtensionViewModel: ObservableObject {
         if showsResultActions {
             showsResultActions = false
         }
+        if offersUndoFirst {
+            offersUndoFirst = false
+        }
     }
 
     // MARK: - Undo
@@ -521,6 +633,12 @@ final class KeyboardExtensionViewModel: ObservableObject {
     func popUndo() -> Int? {
         let count = undo.popForUndo(contextBeforeInput: contextBeforeInput?())
         canUndo = undo.canUndo
+        if offersUndoFirst {
+            // Used, or no longer possible: either way the bar goes back to normal.
+            offersUndoFirst = false
+            showsResultActions = false
+            note = count == nil ? note : nil
+        }
         log("undo", ["chars": count, "refused": count == nil])
         return count
     }
@@ -529,6 +647,11 @@ final class KeyboardExtensionViewModel: ObservableObject {
     /// different field make Undo unsafe: it is switched off before it can be pressed.
     func documentChanged() {
         scheduleUndoCheck()
+        // A different field: say so at once, so an Action Button dictation is not aimed
+        // at the one the cursor just left.
+        if isOnScreen, presenceTimer != nil, currentAnchor?().documentID != presenceDocumentID {
+            stampPresence()
+        }
     }
 
     private func scheduleUndoCheck() {
@@ -544,6 +667,9 @@ final class KeyboardExtensionViewModel: ObservableObject {
             self.undo.validate(contextBeforeInput: self.contextBeforeInput?())
             if self.canUndo != self.undo.canUndo {
                 self.canUndo = self.undo.canUndo
+            }
+            if !self.canUndo, self.offersUndoFirst {
+                self.offersUndoFirst = false
             }
         }
     }
@@ -592,6 +718,7 @@ final class KeyboardExtensionViewModel: ObservableObject {
     private func observeBridge() {
         observe(.sessionUpdated) { $0.refreshSession() }
         observe(.bridgeChanged) { $0.refreshSession() }
+        observe(.keyboardDelivery) { $0.handleDirectDelivery() }
         observe(.storeUpdated) { model in
             model.settings = model.store.loadSettings()
             model.turns = model.store.loadTurns()
@@ -626,9 +753,17 @@ final class KeyboardViewController: UIInputViewController {
         }
         viewModel.currentAnchor = { [weak self] in
             guard let self else { return YapDocumentAnchor(documentID: nil, contextBeforeInput: nil) }
+            let proxy = self.textDocumentProxy
             return YapDocumentAnchor(
-                documentID: self.textDocumentProxy.documentIdentifier,
-                contextBeforeInput: self.textDocumentProxy.documentContextBeforeInput
+                documentID: proxy.documentIdentifier,
+                contextBeforeInput: proxy.documentContextBeforeInput,
+                // What kind of field this is: an empty message field and an empty search
+                // field differ in these when they differ in nothing else.
+                traits: YapTextTraitsFingerprint(
+                    keyboardType: (proxy.keyboardType ?? .default).rawValue,
+                    returnKeyType: (proxy.returnKeyType ?? .default).rawValue,
+                    autocapitalizationType: (proxy.autocapitalizationType ?? .sentences).rawValue
+                )
             )
         }
         viewModel.contextBeforeInput = { [weak self] in
@@ -871,6 +1006,7 @@ private struct KeyboardExtensionRootView: View {
             hasPendingResult: viewModel.pendingText != nil,
             needsInputModeSwitchKey: viewModel.needsInputModeSwitchKey,
             canUndo: viewModel.canUndo,
+            offersUndoFirst: viewModel.offersUndoFirst,
             snippets: viewModel.settings.activeSnippets,
             turns: viewModel.turns,
             privacyLockEnabled: viewModel.settings.privacyLockEnabled,

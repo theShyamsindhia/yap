@@ -834,7 +834,7 @@ final class YapSyncAndBridgeTests: XCTestCase {
         let defaults = store.loadSettings()
         XCTAssertTrue(defaults.autoListenOnKeyboardAppear, "auto-listen is on by default")
         XCTAssertFalse(defaults.autoCopyDictations)
-        XCTAssertEqual(defaults.bridgeKeepWarmMinutes, 15)
+        XCTAssertEqual(defaults.bridgeKeepWarmMinutes, 5)
         XCTAssertTrue(defaults.autoSyncEnabled)
         XCTAssertEqual(defaults.macCompanionPort, 48391)
 

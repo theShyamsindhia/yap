@@ -399,10 +399,11 @@ final class YapPhase2Tests: XCTestCase {
         XCTAssertEqual(call.request.headers["Authorization"], "Bearer tok-7")
         XCTAssertEqual(try JSONDecoder().decode(YapMacPasteRequest.self, from: call.request.body), pasteRequest())
         XCTAssertLessThanOrEqual(call.timeout, YapPeerSyncClient.pasteBudget)
-        XCTAssertEqual(YapPeerSyncClient.pasteBudget, 1.2)
+        // Long enough for a Tailscale connection over cellular that has to come up first.
+        XCTAssertEqual(YapPeerSyncClient.pasteBudget, 2.2)
     }
 
-    func testPasteToMacMovesOnOnlyWhenNothingWasSent() async {
+    func testPasteToMacTriesEveryAddressAndTakesTheOneThatAnswers() async {
         let bonjour = YapSyncEndpoint(bonjourName: "Raj's MacBook Pro")
         let lan = YapSyncEndpoint(host: "192.168.1.20")
         let tailscale = YapSyncEndpoint(host: "macbook.tailnet.ts.net")
@@ -418,14 +419,13 @@ final class YapPhase2Tests: XCTestCase {
             request: pasteRequest()
         )
         XCTAssertEqual(viaTailscale, .pasted(appName: "Notes", macName: nil))
-        XCTAssertEqual(reachable.calls.map(\.endpoint), [bonjour, lan, tailscale])
-        // Each address only gets its share of the budget to connect, so one dead address
-        // cannot use up the whole 1.2 seconds.
-        XCTAssertLessThanOrEqual(reachable.calls[0].connectTimeout, 1.2 / 3 + 0.01)
-        XCTAssertLessThanOrEqual(reachable.calls[1].connectTimeout, 1.2 / 2 + 0.01)
+        // All at once, so a dead address costs no time at all. No address is asked twice.
+        XCTAssertTrue(reachable.calls.map(\.endpoint).contains(tailscale))
+        XCTAssertEqual(Set(reachable.calls.map(\.endpoint)).count, reachable.calls.count)
+        XCTAssertTrue(reachable.calls.allSatisfy { $0.timeout <= YapPeerSyncClient.pasteBudget })
 
-        // A request that was sent and went unanswered is never repeated on another address:
-        // the Mac may still paste it.
+        // Sent and unanswered on one address: the others are still tried. The Mac pastes
+        // a given id once, so the same dictation arriving twice is typed once.
         let silent = ScriptedTransport { _ in throw YapPeerSyncError.timedOut }
         let unanswered = await YapPeerSyncClient(transport: silent).pasteToMac(
             candidates: [bonjour, lan, tailscale],
@@ -433,7 +433,10 @@ final class YapPhase2Tests: XCTestCase {
             request: pasteRequest()
         )
         XCTAssertEqual(unanswered, .unreachable)
-        XCTAssertEqual(silent.calls.count, 1)
+        XCTAssertEqual(Set(silent.calls.map(\.endpoint)), [bonjour, lan, tailscale])
+        // Every attempt carries the same id, which is what makes repeating it safe.
+        let ids = Set(silent.calls.compactMap { try? JSONDecoder().decode(YapMacPasteRequest.self, from: $0.request.body).id })
+        XCTAssertEqual(ids, [pasteRequest().id])
 
         // Nothing answers anywhere (away from the Mac).
         let away = ScriptedTransport { _ in throw YapPeerSyncError.unreachable("offline") }
@@ -463,18 +466,19 @@ final class YapPhase2Tests: XCTestCase {
             return (result, transport.calls.count)
         }
 
+        // Both addresses are asked at once, and whichever answers first settles it.
         let nothingFocused = await outcome(status: 200, body: #"{"pasted":false,"reason":"noFocusedInput","macName":"Mac Studio"}"#)
         XCTAssertEqual(nothingFocused.0, .notPasted(reason: "noFocusedInput"))
-        XCTAssertEqual(nothingFocused.1, 1)
+        XCTAssertLessThanOrEqual(nothingFocused.1, endpoints.count)
 
         // A Mac running an older Yap has no /v1/paste.
         let olderMac = await outcome(status: 404, body: "")
         XCTAssertEqual(olderMac.0, .notPasted(reason: "unsupported"))
-        XCTAssertEqual(olderMac.1, 1)
+        XCTAssertLessThanOrEqual(olderMac.1, endpoints.count)
 
         let revoked = await outcome(status: 401, body: #"{"error":"bad token"}"#)
         XCTAssertEqual(revoked.0, .notPasted(reason: "unauthorized"))
-        XCTAssertEqual(revoked.1, 1)
+        XCTAssertLessThanOrEqual(revoked.1, endpoints.count)
 
         let garbage = await outcome(status: 200, body: "not json")
         XCTAssertEqual(garbage.0, .notPasted(reason: nil))
@@ -482,37 +486,17 @@ final class YapPhase2Tests: XCTestCase {
     }
 
     func testPasteToMacStopsAtTheBudget() async {
-        // A clock that jumps past the budget after the first address.
-        let clock = TestClock()
-        let transport = ScriptedTransport { _ in
-            clock.advance(by: 1.3)
-            throw YapPeerSyncError.unreachable("slow")
-        }
-        let outcome = await YapPeerSyncClient(transport: transport).pasteToMac(
+        // No address is given longer than the budget, whatever the client's own timeout.
+        let transport = ScriptedTransport { _ in throw YapPeerSyncError.unreachable("slow") }
+        let outcome = await YapPeerSyncClient(transport: transport, timeout: 30).pasteToMac(
             candidates: [YapSyncEndpoint(host: "a.local"), YapSyncEndpoint(host: "b.local")],
             token: "t",
             request: pasteRequest(),
-            now: { clock.now }
+            budget: 0.4
         )
         XCTAssertEqual(outcome, .unreachable)
-        XCTAssertEqual(transport.calls.count, 1)
-    }
-
-    private final class TestClock: @unchecked Sendable {
-        private let lock = NSLock()
-        private var current = Date(timeIntervalSince1970: 1_800_000_000)
-
-        var now: Date {
-            lock.lock()
-            defer { lock.unlock() }
-            return current
-        }
-
-        func advance(by seconds: TimeInterval) {
-            lock.lock()
-            current = current.addingTimeInterval(seconds)
-            lock.unlock()
-        }
+        XCTAssertEqual(transport.calls.count, 2)
+        XCTAssertTrue(transport.calls.allSatisfy { $0.timeout <= 0.4 })
     }
 
     func testPasteOverLoopbackSkipsADeadAddressInsideTheBudget() async throws {
@@ -575,7 +559,7 @@ final class YapPhase2Tests: XCTestCase {
             request: pasteRequest()
         )
         XCTAssertEqual(outcome, .unreachable)
-        XCTAssertLessThan(Date().timeIntervalSince(started), 1.5)
+        XCTAssertLessThan(Date().timeIntervalSince(started), YapPeerSyncClient.pasteBudget + 0.5)
     }
 
     private final class ReceivedBox: @unchecked Sendable {

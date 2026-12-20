@@ -5,6 +5,7 @@ import Speech
 import FluidAudio
 import UIKit
 import YapCore
+import os
 
 /// Status of the local Parakeet Core ML model managed by FluidAudio 0.18.7.
 enum ParakeetModelStatus: Equatable {
@@ -34,17 +35,74 @@ enum ParakeetModelStatus: Equatable {
 }
 
 /// On-device Parakeet ASR actor backed by FluidAudio 0.18.7.
+///
+/// The model can be loaded twice: for the Neural Engine, which is what dictation normally
+/// runs on, and for the CPU, which is slower but which iOS lets run while Yap is in the
+/// background. Each has two managers sharing one set of weights, one for the live
+/// transcript and one for the final transcription, so the final never waits behind a live
+/// one that is still decoding.
 actor ParakeetLocalEngine {
+    enum Units: String {
+        case neuralEngine = "ane"
+        case cpu
+    }
+
+    enum Purpose {
+        case final
+        case partial
+    }
+
+    private struct Loaded {
+        var models: AsrModels
+        var final: AsrManager
+        var partial: AsrManager
+    }
+
+    enum EngineError: Error {
+        /// The CPU fallback never downloads: it only exists once Parakeet is on this iPhone.
+        case notDownloaded
+    }
+
     private static let minimumSamples = 16_000
-    private var manager: AsrManager?
+    private var loaded: [Units: Loaded] = [:]
+    private var loading: [Units: Task<Loaded, Error>] = [:]
 
     func isModelCached() -> Bool {
         AsrModels.modelsExist(at: AsrModels.defaultCacheDirectory(for: .v3), version: .v3)
     }
 
-    func prepare(progress: (@Sendable (Double, String) -> Void)? = nil) async throws {
-        if manager != nil { return }
+    func isLoaded(_ units: Units) -> Bool {
+        loaded[units] != nil
+    }
 
+    func prepare(
+        _ units: Units = .neuralEngine,
+        progress: (@Sendable (Double, String) -> Void)? = nil
+    ) async throws {
+        if loaded[units] != nil { return }
+        if let underway = loading[units] {
+            _ = try await underway.value
+            return
+        }
+        if units == .cpu, !isModelCached() {
+            throw EngineError.notDownloaded
+        }
+        let task = Task { try await Self.load(units, progress: progress) }
+        loading[units] = task
+        do {
+            let value = try await task.value
+            loading[units] = nil
+            loaded[units] = value
+        } catch {
+            loading[units] = nil
+            throw error
+        }
+    }
+
+    private static func load(
+        _ units: Units,
+        progress: (@Sendable (Double, String) -> Void)?
+    ) async throws -> Loaded {
         let handler: ProgressHandler = { update in
             let message: String
             switch update.phase {
@@ -55,26 +113,63 @@ actor ParakeetLocalEngine {
             progress?(update.fractionCompleted, message)
         }
 
-        let models = try await AsrModels.downloadAndLoad(
-            version: .v3,
-            encoderComputeUnits: .cpuAndNeuralEngine,
-            progressHandler: handler
-        )
-        let asr = AsrManager(config: .default)
-        try await asr.loadModels(models)
-        self.manager = asr
-    }
-
-    /// Lets go of the loaded models, so their files can be deleted.
-    func unload() {
-        manager = nil
-    }
-
-    func transcribe(samples: [Float]) async throws -> String {
-        if manager == nil {
-            try await prepare()
+        let models: AsrModels
+        switch units {
+        case .neuralEngine:
+            models = try await AsrModels.downloadAndLoad(
+                version: .v3,
+                encoderComputeUnits: .cpuAndNeuralEngine,
+                progressHandler: handler
+            )
+        case .cpu:
+            let configuration = AsrModels.defaultConfiguration()
+            configuration.computeUnits = .cpuOnly
+            models = try await AsrModels.loadFromCache(
+                configuration: configuration,
+                version: .v3,
+                encoderComputeUnits: .cpuOnly
+            )
         }
-        guard let manager else { return "" }
+        return Loaded(
+            models: models,
+            final: try await makeManager(models),
+            partial: try await makeManager(models)
+        )
+    }
+
+    private static func makeManager(_ models: AsrModels) async throws -> AsrManager {
+        let manager = AsrManager(config: .default)
+        try await manager.loadModels(models)
+        return manager
+    }
+
+    /// Lets go of the loaded models, so their files can be deleted. With `units`, only that
+    /// copy: the CPU one is dropped again when memory is short.
+    func unload(_ units: Units? = nil) {
+        if let units {
+            loaded[units] = nil
+        } else {
+            loaded.removeAll()
+        }
+    }
+
+    /// A prediction iOS has suspended keeps its manager busy until Yap comes forward again.
+    /// New managers over the same weights are free straight away.
+    func replaceManagers(_ units: Units) async {
+        guard let current = loaded[units] else { return }
+        guard let final = try? await Self.makeManager(current.models),
+              let partial = try? await Self.makeManager(current.models) else { return }
+        loaded[units] = Loaded(models: current.models, final: final, partial: partial)
+    }
+
+    func transcribe(
+        samples: [Float],
+        units: Units = .neuralEngine,
+        purpose: Purpose = .final
+    ) async throws -> String {
+        try await prepare(units)
+        guard let set = loaded[units] else { return "" }
+        let manager = purpose == .final ? set.final : set.partial
 
         var padded = samples
         if padded.count < Self.minimumSamples {
@@ -87,8 +182,78 @@ actor ParakeetLocalEngine {
     }
 }
 
+/// FluidAudio's Silero voice activity model, pinned to the CPU so it runs the same in the
+/// foreground and in the background. It says whether a 256 ms chunk of audio has a voice
+/// in it, which a level meter cannot: a fan is loud and a quiet speaker is not.
+actor YapVoiceActivityModel {
+    private var manager: VadManager?
+    private var loading: Task<VadManager?, Never>?
+
+    /// Where FluidAudio keeps the model once it has been fetched.
+    private static var modelURL: URL? {
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first?
+            .appendingPathComponent("FluidAudio", isDirectory: true)
+            .appendingPathComponent("Models", isDirectory: true)
+            .appendingPathComponent(Repo.vad.folderName, isDirectory: true)
+            .appendingPathComponent(ModelNames.VAD.sileroVadFile, isDirectory: true)
+    }
+
+    static var isCached: Bool {
+        guard let modelURL else { return false }
+        return FileManager.default.fileExists(atPath: modelURL.path)
+    }
+
+    /// Loads the model. With `allowDownload` it is fetched first if it is not on this
+    /// iPhone (about 2 MB); without, a missing model simply means there is none yet.
+    @discardableResult
+    func prepare(allowDownload: Bool) async -> Bool {
+        if manager != nil { return true }
+        guard allowDownload || Self.isCached else { return false }
+        if let underway = loading {
+            return await underway.value != nil
+        }
+        let task = Task<VadManager?, Never> {
+            let config = VadConfig(
+                defaultThreshold: YapSpeechActivityTracker.speechProbability,
+                computeUnits: .cpuOnly
+            )
+            do {
+                return try await VadManager(config: config)
+            } catch {
+                yapLog(.audio, "vad.load_failed", ["code": YapDiagnosticLog.code(for: error)])
+                return nil
+            }
+        }
+        loading = task
+        let value = await task.value
+        loading = nil
+        if let value, manager == nil {
+            manager = value
+            yapLog(.audio, "vad.ready")
+        }
+        return manager != nil
+    }
+
+    func makeState() async -> VadStreamState? {
+        await manager?.makeStreamState()
+    }
+
+    /// The probability that `chunk` (4096 samples at 16 kHz) has a voice in it.
+    func score(_ chunk: [Float], state: VadStreamState) async -> (probability: Float, state: VadStreamState)? {
+        guard let manager, let result = try? await manager.processStreamingChunk(chunk, state: state) else {
+            return nil
+        }
+        return (result.probability, result.state)
+    }
+}
+
 /// State shared with the audio render thread. While `mode` is `.idle` every buffer is
 /// dropped untouched: nothing is stored, measured or recognized.
+///
+/// While a dictation runs, every buffer is resampled to 16 kHz and kept until the dictation
+/// ends, whichever recognizer is listening. That is what lets the audio be transcribed a
+/// second time when the first recognizer has nothing to say, and what lets a capture carry
+/// on across a change of audio route: the converter is swapped, the samples stay.
 private final class YapCaptureBox: @unchecked Sendable {
     enum Mode {
         case idle
@@ -99,13 +264,14 @@ private final class YapCaptureBox: @unchecked Sendable {
     struct Snapshot {
         var level: Double
         var heardSpeech: Bool
-        /// Seconds since the last buffer that contained speech.
+        /// Seconds of audio since speech was last detected.
         var silence: TimeInterval
         var sampleCount: Int
+        /// Seconds of audio captured so far.
+        var elapsed: TimeInterval
     }
 
-    /// Raw RMS above this counts as speech (about -36 dBFS).
-    private static let speechThreshold: Double = 0.016
+    static let sampleRate = 16_000.0
 
     private let lock = NSLock()
     private var mode: Mode = .idle
@@ -115,14 +281,18 @@ private final class YapCaptureBox: @unchecked Sendable {
     private var targetFormat: AVAudioFormat?
     private var inputSampleRate: Double = 48_000
     private var level: Double = 0
-    private var heardSpeech = false
-    private var lastVoiceAt = CFAbsoluteTimeGetCurrent()
+    private var tracker = YapSpeechActivityTracker()
+    /// The voice activity model is scoring this capture, so levels are no longer consulted.
+    private var usesModel = false
+    /// Counts captures, so work started for one never touches the next.
+    private var generation = 0
 
     /// Called before the tap is installed, so the converter matches the hardware format.
+    /// Called again when the route changes mid-capture: what was captured so far is kept.
     func configure(inputFormat: AVAudioFormat) -> Bool {
         guard let target = AVAudioFormat(
             commonFormat: .pcmFormatFloat32,
-            sampleRate: 16_000,
+            sampleRate: Self.sampleRate,
             channels: 1,
             interleaved: false
         ), let converter = AVAudioConverter(from: inputFormat, to: target) else {
@@ -136,18 +306,21 @@ private final class YapCaptureBox: @unchecked Sendable {
         return true
     }
 
-    func begin(mode: Mode, request: SFSpeechAudioBufferRecognitionRequest? = nil) {
+    @discardableResult
+    func begin(mode: Mode, request: SFSpeechAudioBufferRecognitionRequest? = nil) -> Int {
         lock.lock()
+        defer { lock.unlock() }
         self.mode = mode
         self.request = request
         samples.removeAll(keepingCapacity: true)
         level = 0
-        heardSpeech = false
-        lastVoiceAt = CFAbsoluteTimeGetCurrent()
-        lock.unlock()
+        tracker = YapSpeechActivityTracker()
+        usesModel = false
+        generation += 1
+        return generation
     }
 
-    /// Stops collecting and returns what was captured for Parakeet.
+    /// Stops collecting and returns everything that was captured.
     @discardableResult
     func end() -> [Float] {
         lock.lock()
@@ -155,6 +328,8 @@ private final class YapCaptureBox: @unchecked Sendable {
         mode = .idle
         request = nil
         level = 0
+        usesModel = false
+        generation += 1
         let captured = samples
         samples.removeAll()
         return captured
@@ -166,22 +341,69 @@ private final class YapCaptureBox: @unchecked Sendable {
         return mode
     }
 
+    func isCurrent(_ generation: Int) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return self.generation == generation && mode != .idle
+    }
+
     func snapshot() -> Snapshot {
         lock.lock()
         defer { lock.unlock() }
+        let elapsed = Double(samples.count) / Self.sampleRate
         return Snapshot(
             level: level,
-            heardSpeech: heardSpeech,
-            silence: CFAbsoluteTimeGetCurrent() - lastVoiceAt,
-            sampleCount: samples.count
+            heardSpeech: tracker.heardSpeech,
+            silence: tracker.silence(at: elapsed),
+            sampleCount: samples.count,
+            elapsed: elapsed
         )
     }
 
-    /// The most recent `limit` samples, for a live partial transcript.
-    func recentSamples(limit: Int) -> [Float] {
+    /// Everything captured from `start` on, for the live transcript.
+    func samples(from start: Int) -> [Float] {
         lock.lock()
         defer { lock.unlock() }
-        return samples.count > limit ? Array(samples.suffix(limit)) : samples
+        guard start < samples.count else { return [] }
+        return Array(samples[max(0, start)...])
+    }
+
+    /// Exactly `count` samples from `start`, or `nil` while that much has not come in yet.
+    func chunk(from start: Int, count: Int, generation: Int) -> [Float]? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard self.generation == generation, start >= 0, start + count <= samples.count else { return nil }
+        return Array(samples[start..<(start + count)])
+    }
+
+    var sampleCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return samples.count
+    }
+
+    /// The voice activity model takes over from the level meter, or hands back to it.
+    func setUsesModel(_ uses: Bool, generation: Int) {
+        lock.lock()
+        if self.generation == generation {
+            usesModel = uses
+        }
+        lock.unlock()
+    }
+
+    func ingest(vadProbability: Float, endSample: Int, generation: Int) {
+        lock.lock()
+        if self.generation == generation {
+            tracker.ingest(vadProbability: vadProbability, frameEnd: Double(endSample) / Self.sampleRate)
+        }
+        lock.unlock()
+    }
+
+    /// The live transcript got longer: proof that somebody is talking.
+    func notePartialTextGrew() {
+        lock.lock()
+        tracker.notePartialTextGrew(at: Double(samples.count) / Self.sampleRate)
+        lock.unlock()
     }
 
     /// Runs on the audio thread.
@@ -191,7 +413,8 @@ private final class YapCaptureBox: @unchecked Sendable {
         let request = self.request
         let converter = self.converter
         let targetFormat = self.targetFormat
-        let ratio = 16_000.0 / inputSampleRate
+        let ratio = Self.sampleRate / inputSampleRate
+        let generation = self.generation
         lock.unlock()
 
         guard mode != .idle else { return }
@@ -209,42 +432,43 @@ private final class YapCaptureBox: @unchecked Sendable {
             }
         }
 
+        guard let converter, let targetFormat else { return }
+        let capacity = AVAudioFrameCount(Double(buffer.frameLength) * ratio) + 64
+        guard let output = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: capacity) else { return }
+        var error: NSError?
+        var consumed = false
+        converter.convert(to: output, error: &error) { _, status in
+            if consumed {
+                status.pointee = .noDataNow
+                return nil
+            }
+            consumed = true
+            status.pointee = .haveData
+            return buffer
+        }
         var converted: [Float] = []
-        switch mode {
-        case .idle:
-            return
-        case .apple:
-            request?.append(buffer)
-        case .parakeet:
-            guard let converter, let targetFormat else { return }
-            let capacity = AVAudioFrameCount(Double(buffer.frameLength) * ratio) + 64
-            guard let output = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: capacity) else { return }
-            var error: NSError?
-            var consumed = false
-            converter.convert(to: output, error: &error) { _, status in
-                if consumed {
-                    status.pointee = .noDataNow
-                    return nil
-                }
-                consumed = true
-                status.pointee = .haveData
-                return buffer
-            }
-            if let data = output.floatChannelData?[0] {
-                converted = Array(UnsafeBufferPointer(start: data, count: Int(output.frameLength)))
-            }
+        if let data = output.floatChannelData?[0] {
+            converted = Array(UnsafeBufferPointer(start: data, count: Int(output.frameLength)))
+        }
+        // Apple's recognizer gets the 16 kHz audio too. Its format then never changes,
+        // whatever the route does underneath.
+        if mode == .apple, output.frameLength > 0 {
+            request?.append(output)
         }
 
         lock.lock()
         // The dictation may have ended while this buffer was being converted.
-        if self.mode == mode {
+        if self.generation == generation, self.mode == mode {
             if !converted.isEmpty {
                 samples.append(contentsOf: converted)
             }
             level = min(1.0, max(0.05, rms * 6.0))
-            if rms > Self.speechThreshold {
-                heardSpeech = true
-                lastVoiceAt = CFAbsoluteTimeGetCurrent()
+            if !usesModel {
+                tracker.ingest(
+                    rms: rms,
+                    duration: Double(converted.count) / Self.sampleRate,
+                    frameEnd: Double(samples.count) / Self.sampleRate
+                )
             }
         }
         lock.unlock()
@@ -302,6 +526,7 @@ final class YapSpeechService: NSObject, ObservableObject {
         var onError: @MainActor (String) -> Void
         var onCaptureStarted: (@MainActor () -> Void)?
         var onFinishing: (@MainActor () -> Void)?
+        var onCountdown: (@MainActor (Int?) -> Void)?
         var autoStopAfterSilence: TimeInterval?
         var giveUpIfSilentFor: TimeInterval?
         var startedAt = Date()
@@ -309,18 +534,34 @@ final class YapSpeechService: NSObject, ObservableObject {
         var simulatedLevel: Double = 0.3
         var simulatedRaw: String?
         var isStopping = false
+        /// What "Finishing in 3…" last said, so it is only reported when it changes.
+        var countdown: Int?
+        /// Apple's recognizer has given its last answer, or given up.
+        var recognizerFinished = false
     }
 
     /// Longest single dictation; keeps a forgotten hands-free session from running for hours.
     private static let maximumDuration: TimeInterval = 10 * 60
 
+    /// The least memory that has to be free before Parakeet is loaded a second time, for
+    /// the CPU. Short of it, Apple's recognizer is the fallback instead.
+    private static let cpuFallbackHeadroom: UInt64 = 900 * 1024 * 1024
+    /// The CPU copy is dropped again this long after it was last needed.
+    private static let cpuFallbackIdleTime: TimeInterval = 180
+
     private let parakeetEngine = ParakeetLocalEngine()
+    private let voiceActivity = YapVoiceActivityModel()
     private let synthesizer = AVSpeechSynthesizer()
-    private let audioEngine = AVAudioEngine()
+    /// Replaced by a new one every time the engine is started from cold: an engine that
+    /// was stopped, interrupted or suspended does not reliably start again.
+    private var audioEngine = AVAudioEngine()
+    private var engineHasRun = false
     private let box = YapCaptureBox()
     private let ambientBox = YapAmbientCaptureBox()
     private var ambientTask: Task<Void, Never>?
     private var tapInstalled = false
+    private var vadTask: Task<Void, Never>?
+    private var cpuFallbackRelease: Task<Void, Never>?
 
     private var active: ActiveDictation?
     private var levelTimer: Timer?
@@ -365,6 +606,11 @@ final class YapSpeechService: NSObject, ObservableObject {
         observeAudioSystem()
         Task {
             await refreshParakeetStatus()
+            // Someone who already has Parakeet gets the small voice activity model too,
+            // quietly. Until it is there, dictation uses the level-based detector.
+            if parakeetStatus.isReady, !YapVoiceActivityModel.isCached {
+                await voiceActivity.prepare(allowDownload: true)
+            }
         }
     }
 
@@ -404,6 +650,10 @@ final class YapSpeechService: NSObject, ObservableObject {
             try Task.checkCancellation()
             parakeetStatus = .ready
             yapLog(.audio, "parakeet.ready")
+            // The voice activity model rides along with the download. Not waited for.
+            Task { [voiceActivity] in
+                await voiceActivity.prepare(allowDownload: true)
+            }
             return true
         } catch {
             if Task.isCancelled || error is CancellationError {
@@ -457,13 +707,29 @@ final class YapSpeechService: NSObject, ObservableObject {
 
     // MARK: - Audio Session & Warm Engine
 
+    /// `.default` mode, not `.measurement`: measurement switches off automatic gain, which
+    /// crushed quiet speech, and it rules out high-quality Bluetooth input, which left
+    /// AirPods on the narrowband phone-call microphone.
     private func configureSession() throws {
         let session = AVAudioSession.sharedInstance()
-        try session.setCategory(
-            .playAndRecord,
-            mode: .measurement,
-            options: [.defaultToSpeaker, .allowBluetoothHFP, .mixWithOthers]
-        )
+        let options: AVAudioSession.CategoryOptions = [.defaultToSpeaker, .allowBluetoothHFP, .mixWithOthers]
+        var isConfigured = false
+        if #available(iOS 26.0, *) {
+            // AirPods record in full bandwidth where they can; HFP stays as the fallback.
+            do {
+                try session.setCategory(
+                    .playAndRecord,
+                    mode: .default,
+                    options: options.union(.bluetoothHighQualityRecording)
+                )
+                isConfigured = true
+            } catch {
+                yapLog(.audio, "session.hq_bluetooth_refused", ["code": YapDiagnosticLog.code(for: error)])
+            }
+        }
+        if !isConfigured {
+            try session.setCategory(.playAndRecord, mode: .default, options: options)
+        }
         // Without this iOS mutes haptics for as long as the microphone is open.
         try? session.setAllowHapticsAndSystemSoundsDuringRecording(true)
         try session.setActive(true, options: [])
@@ -491,40 +757,58 @@ final class YapSpeechService: NSObject, ObservableObject {
         }
     }
 
-    private func ensureEngineRunning() throws {
-        if isRunningOnSimulator {
-            isEngineHot = true
-            return
-        }
-        if audioEngine.isRunning, tapInstalled {
-            isEngineHot = true
-            return
-        }
+    /// "MicrophoneBuiltIn>Speaker": the kinds of port in use, never a device's name.
+    private static var routeDescription: String {
+        let route = AVAudioSession.sharedInstance().currentRoute
+        let inputs = route.inputs.map(\.portType.rawValue).joined(separator: "+")
+        let outputs = route.outputs.map(\.portType.rawValue).joined(separator: "+")
+        return "\(inputs.isEmpty ? "none" : inputs)>\(outputs.isEmpty ? "none" : outputs)"
+    }
 
+    private static var appStateDescription: String {
+        switch UIApplication.shared.applicationState {
+        case .active: return "active"
+        case .inactive: return "inactive"
+        case .background: return "background"
+        @unknown default: return "unknown"
+        }
+    }
+
+    private var isInBackground: Bool {
+        UIApplication.shared.applicationState == .background
+    }
+
+    /// Throws away the current engine and makes a new one.
+    private func replaceEngine() {
+        if tapInstalled {
+            audioEngine.inputNode.removeTap(onBus: 0)
+            tapInstalled = false
+        }
+        if audioEngine.isRunning {
+            audioEngine.stop()
+        }
+        audioEngine = AVAudioEngine()
+        engineHasRun = false
+    }
+
+    /// One attempt at getting the engine running with the tap in place.
+    private func startEngineOnce() throws {
         let startedAt = Date()
-        do {
-            try configureSession()
-        } catch {
-            // Usually: asked for from the background, or another app holds the microphone.
-            yapLog(.audio, "session.error", [
-                "code": YapDiagnosticLog.code(for: error),
-                "foreground": UIApplication.shared.applicationState == .active
-            ])
-            throw error
+        try configureSession()
+
+        // Never start an engine that has run before: after a teardown, an interruption or
+        // a suspension it can fail, or start and deliver nothing.
+        if engineHasRun || tapInstalled {
+            replaceEngine()
         }
 
         let input = audioEngine.inputNode
-        if tapInstalled {
-            input.removeTap(onBus: 0)
-            tapInstalled = false
-        }
         let format = input.outputFormat(forBus: 0)
         guard format.sampleRate > 0, format.channelCount > 0 else {
-            yapLog(.audio, "engine.no_input")
             throw EngineError.noInput
         }
+        // Mid-capture this swaps the converters and keeps what was captured so far.
         guard box.configure(inputFormat: format), ambientBox.configure(inputFormat: format) else {
-            yapLog(.audio, "engine.converter_failed", ["rate": Int(format.sampleRate)])
             throw EngineError.converter
         }
         input.installTap(
@@ -536,20 +820,82 @@ final class YapSpeechService: NSObject, ObservableObject {
         tapInstalled = true
 
         audioEngine.prepare()
-        do {
-            try audioEngine.start()
-        } catch {
-            input.removeTap(onBus: 0)
-            tapInstalled = false
-            yapLog(.audio, "engine.start_failed", ["code": YapDiagnosticLog.code(for: error)])
-            throw error
-        }
+        engineHasRun = true
+        try audioEngine.start()
         isEngineHot = true
         yapLog(.audio, "engine.started", [
             "ms": Int(Date().timeIntervalSince(startedAt) * 1000),
             "rate": Int(format.sampleRate),
-            "channels": Int(format.channelCount)
+            "channels": Int(format.channelCount),
+            "route": Self.routeDescription
         ])
+    }
+
+    /// Takes down what a failed start left behind, so the next attempt begins clean.
+    /// Returns the error from deactivating the session, if there was one.
+    private func tearDownFailedStart() -> String? {
+        replaceEngine()
+        isEngineHot = false
+        do {
+            try AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+            return nil
+        } catch {
+            return YapDiagnosticLog.code(for: error)
+        }
+    }
+
+    /// What went wrong and in what circumstances: codes and port kinds, nothing private.
+    private func logStartFailure(_ error: Error, attempt: Int, deactivateError: String?) {
+        let nsError = error as NSError
+        yapLog(.audio, "engine.start_failed", [
+            "attempt": attempt,
+            "domain": nsError.domain,
+            "code": nsError.code,
+            "route": Self.routeDescription,
+            "app_state": Self.appStateDescription,
+            "other_audio": AVAudioSession.sharedInstance().isOtherAudioPlaying,
+            "deactivate_err": deactivateError
+        ])
+    }
+
+    /// Gets the engine running, trying up to three times. Between attempts the audio
+    /// session is cycled and a new engine is built: the first start after another app let
+    /// go of the microphone, or from the background, often fails once and then works.
+    private func ensureEngineRunning() async throws {
+        if isRunningOnSimulator {
+            isEngineHot = true
+            return
+        }
+        if audioEngine.isRunning, tapInstalled {
+            isEngineHot = true
+            return
+        }
+
+        var lastError: Error = EngineError.noInput
+        for attempt in 1...YapEngineStartLadder.attempts {
+            let delay = YapEngineStartLadder.delay(beforeAttempt: attempt)
+            if delay > 0 {
+                try? await Task.sleep(for: .milliseconds(Int(delay * 1000)))
+                // Something else may have started it while this waited.
+                if audioEngine.isRunning, tapInstalled {
+                    isEngineHot = true
+                    return
+                }
+            }
+            do {
+                try startEngineOnce()
+                if attempt > 1 {
+                    yapLog(.audio, "engine.recovered", ["attempt": attempt])
+                }
+                return
+            } catch {
+                lastError = error
+                let deactivateError = tearDownFailedStart()
+                logStartFailure(error, attempt: attempt, deactivateError: deactivateError)
+            }
+        }
+        yapLog(.audio, "engine.start_gave_up", ["attempts": YapEngineStartLadder.attempts])
+        throw lastError
     }
 
     private func stopEngine() {
@@ -584,7 +930,7 @@ final class YapSpeechService: NSObject, ObservableObject {
         }
         keepsEngineWarm = true
         do {
-            try ensureEngineRunning()
+            try await ensureEngineRunning()
             return true
         } catch {
             keepsEngineWarm = false
@@ -593,13 +939,19 @@ final class YapSpeechService: NSObject, ObservableObject {
     }
 
     /// Tries to bring a lost engine back, for example when Yap returns to the foreground.
+    /// One attempt, made at once: the callers cannot wait.
     @discardableResult
     func reviveEngineIfNeeded() -> Bool {
         guard keepsEngineWarm || isAmbientCapturing else { return false }
+        if isRunningOnSimulator || (audioEngine.isRunning && tapInstalled) {
+            isEngineHot = true
+            return true
+        }
         do {
-            try ensureEngineRunning()
+            try startEngineOnce()
             return true
         } catch {
+            logStartFailure(error, attempt: 1, deactivateError: tearDownFailedStart())
             return false
         }
     }
@@ -617,11 +969,18 @@ final class YapSpeechService: NSObject, ObservableObject {
             name: AVAudioSession.interruptionNotification,
             object: nil
         )
+        // For any engine: the one in use is replaced from time to time.
         center.addObserver(
             self,
             selector: #selector(handleEngineConfigurationChange(_:)),
             name: .AVAudioEngineConfigurationChange,
-            object: audioEngine
+            object: nil
+        )
+        center.addObserver(
+            self,
+            selector: #selector(handleMemoryWarning(_:)),
+            name: UIApplication.didReceiveMemoryWarningNotification,
+            object: nil
         )
         center.addObserver(
             self,
@@ -655,17 +1014,25 @@ final class YapSpeechService: NSObject, ObservableObject {
     }
 
     @objc private nonisolated func handleEngineConfigurationChange(_ notification: Notification) {
+        let source = (notification.object as? AVAudioEngine).map(ObjectIdentifier.init)
         Task { @MainActor in
             // The route changed (AirPods, CarPlay…): the engine stopped and its format may differ.
+            guard source == nil || source == ObjectIdentifier(self.audioEngine) else { return }
             guard self.keepsEngineWarm || self.isAmbientCapturing || self.active != nil else { return }
             guard !self.audioEngine.isRunning else { return }
-            yapLog(.audio, "route.changed", ["dictating": self.active != nil])
-            if self.active != nil {
-                self.stopDictation()
-            }
+            let dictating = self.active != nil
+            yapLog(.audio, "route.changed", ["dictating": dictating, "route": Self.routeDescription])
             do {
-                try self.ensureEngineRunning()
+                // A new engine on the new route. A dictation in progress carries on into
+                // the same buffer: connecting AirPods no longer ends it.
+                try await self.ensureEngineRunning()
+                if dictating {
+                    yapLog(.audio, "route.capture_continued", ["samples": self.box.sampleCount])
+                }
             } catch {
+                if self.active != nil {
+                    self.stopDictation(reason: .route)
+                }
                 self.engineWasLost()
             }
         }
@@ -675,7 +1042,17 @@ final class YapSpeechService: NSObject, ObservableObject {
         Task { @MainActor in
             yapLog(.audio, "media_services.reset")
             self.tapInstalled = false
+            self.engineHasRun = true
             self.engineWasLost()
+        }
+    }
+
+    @objc private nonisolated func handleMemoryWarning(_ notification: Notification) {
+        Task { @MainActor in
+            // The second copy of Parakeet is the first thing to go.
+            guard await self.parakeetEngine.isLoaded(.cpu), self.active == nil else { return }
+            await self.parakeetEngine.unload(.cpu)
+            yapLog(.audio, "parakeet.cpu_released", ["why": "memory"])
         }
     }
 
@@ -684,7 +1061,7 @@ final class YapSpeechService: NSObject, ObservableObject {
         let wasHot = isEngineHot
         // Deliver whatever was captured before the microphone went away.
         if active != nil {
-            stopDictation()
+            stopDictation(reason: .route)
         }
         // The same goes for a sentence Ambient or a meeting was in the middle of.
         ambientBox.flush()
@@ -736,7 +1113,7 @@ final class YapSpeechService: NSObject, ObservableObject {
 
         isAmbientCapturing = true
         do {
-            try ensureEngineRunning()
+            try await ensureEngineRunning()
         } catch {
             isAmbientCapturing = false
             releaseEngineIfIdle()
@@ -813,8 +1190,11 @@ final class YapSpeechService: NSObject, ObservableObject {
     /// recognizer, on-device only.
     private func transcribe(_ utterance: YapUtterance, preferred: YapSpeechEngine) async -> String? {
         if canUseParakeet(preferred) {
-            if let text = try? await parakeetEngine.transcribe(samples: utterance.samples), !text.isEmpty {
-                return text
+            // The same deadlines and fallbacks as a dictation: Ambient runs for hours in
+            // the background, and one stalled utterance would hold up every one after it.
+            let result = await transcribeWithParakeet(utterance.samples, liveTranscript: "", allowsSystem: false)
+            if !result.text.isEmpty {
+                return result.text
             }
         }
         return await YapUtteranceRecognizer.transcribe(utterance)
@@ -824,13 +1204,17 @@ final class YapSpeechService: NSObject, ObservableObject {
 
     /// - Parameters:
     ///   - autoStopAfterSilence: finish on its own after this much quiet following speech.
-    ///   - giveUpIfSilentFor: end with an empty result if nobody speaks at all for this long.
+    ///   - giveUpIfSilentFor: stop listening if nobody speaks at all for this long. What
+    ///     was captured is still transcribed: the detector may have been wrong.
+    ///   - onCountdown: the seconds left before a quiet dictation finishes by itself, for
+    ///     its last few seconds; `nil` when it is not about to.
     func startDictation(
         preferredEngine: YapSpeechEngine,
         autoStopAfterSilence: TimeInterval? = nil,
         giveUpIfSilentFor: TimeInterval? = nil,
         onCaptureStarted: (@MainActor () -> Void)? = nil,
         onFinishing: (@MainActor () -> Void)? = nil,
+        onCountdown: (@MainActor (Int?) -> Void)? = nil,
         onPartial: @escaping @MainActor (String, Double) -> Void,
         onComplete: @escaping @MainActor (String, YapSpeechEngine) -> Void,
         onError: @escaping @MainActor (String) -> Void
@@ -844,6 +1228,7 @@ final class YapSpeechService: NSObject, ObservableObject {
             onError: onError,
             onCaptureStarted: onCaptureStarted,
             onFinishing: onFinishing,
+            onCountdown: onCountdown,
             autoStopAfterSilence: autoStopAfterSilence,
             giveUpIfSilentFor: giveUpIfSilentFor
         )
@@ -879,36 +1264,69 @@ final class YapSpeechService: NSObject, ObservableObject {
             }
 
             do {
-                try self.ensureEngineRunning()
+                try await self.ensureEngineRunning()
             } catch {
                 self.fail(id: id, message: "Open Yap to turn the microphone on.")
                 return
             }
+            // Stopped or replaced while the engine was coming up.
+            guard self.active?.id == id, self.active?.isStopping == false else {
+                self.releaseEngineIfIdle()
+                return
+            }
 
+            let generation: Int
             if useParakeet {
                 self.active?.engine = .parakeetLocal
-                self.box.begin(mode: .parakeet)
+                generation = self.box.begin(mode: .parakeet)
                 self.startParakeetPartials(id: id)
+                self.prepareCPUFallbackIfLikelyNeeded()
             } else {
                 self.active?.engine = .appleOnDevice
-                guard self.startAppleRecognition(id: id) else { return }
+                guard let begun = self.startAppleRecognition(id: id) else { return }
+                generation = begun
             }
+            self.startVoiceActivityLoop(generation: generation)
             // These words are a dictation, not part of the conversation being captured.
             self.ambientBox.setSuspended(true)
             self.startLevelTimer()
-            yapLog(.audio, "capture.started", ["engine": useParakeet ? "parakeet" : "apple"])
+            yapLog(.audio, "capture.started", [
+                "engine": useParakeet ? "parakeet" : "apple",
+                "app_state": Self.appStateDescription,
+                "route": Self.routeDescription,
+                "vad": YapVoiceActivityModel.isCached
+            ])
             onCaptureStarted?()
         }
     }
 
     /// Finishes the current dictation; the text arrives through its `onComplete`.
-    func stopDictation() {
+    ///
+    /// Whatever the reason, the audio captured so far goes to the recognizer. Only
+    /// `cancelDictation()` throws it away.
+    func stopDictation(reason: YapCaptureStopReason = .user) {
         guard let dictation = active, !dictation.isStopping else { return }
         active?.isStopping = true
         let id = dictation.id
         stopLevelTimer()
+        // Nothing may still be decoding live words when the final transcription starts.
         partialTask?.cancel()
         partialTask = nil
+        vadTask?.cancel()
+        vadTask = nil
+
+        let snapshot = box.snapshot()
+        yapLog(.audio, "capture.stop_requested", [
+            "reason": reason.rawValue,
+            "ms": Int(Date().timeIntervalSince(dictation.startedAt) * 1000),
+            "heard_speech": snapshot.heardSpeech,
+            "audio_ms": Int(snapshot.elapsed * 1000),
+            "app_state": Self.appStateDescription
+        ])
+        if dictation.countdown != nil {
+            active?.countdown = nil
+            dictation.onCountdown?(nil)
+        }
         dictation.onFinishing?()
 
         if isRunningOnSimulator {
@@ -918,26 +1336,21 @@ final class YapSpeechService: NSObject, ObservableObject {
             return
         }
 
-        switch box.currentMode {
+        let mode = box.currentMode
+        let samples = box.end()
+        switch mode {
         case .apple:
-            box.end()
             recognitionRequest?.endAudio()
-            // The recognizer normally answers with a final result; do not wait on it forever.
-            Task { @MainActor in
-                try? await Task.sleep(for: .milliseconds(1500))
-                guard let current = self.active, current.id == id else { return }
-                self.complete(id: id, text: current.latestText, engine: .appleOnDevice)
-            }
+            finishAppleRecognition(id: id, samples: samples)
         case .parakeet:
-            let samples = box.end()
             guard samples.count >= 1_600 else {
                 complete(id: id, text: "", engine: .parakeetLocal)
                 return
             }
-            let fallback = dictation.latestText
+            let liveTranscript = dictation.latestText
             Task { @MainActor in
-                let text = (try? await self.parakeetEngine.transcribe(samples: samples)) ?? fallback
-                self.complete(id: id, text: text, engine: .parakeetLocal)
+                let result = await self.transcribeWithParakeet(samples, liveTranscript: liveTranscript, allowsSystem: true)
+                self.complete(id: id, text: result.text, engine: result.engine, path: result.path)
             }
         case .idle:
             // Stopped before capture began (still waiting on a permission prompt).
@@ -947,6 +1360,12 @@ final class YapSpeechService: NSObject, ObservableObject {
 
     /// Stops listening and throws the audio away. No callback fires.
     func cancelDictation() {
+        if let dictation = active {
+            yapLog(.audio, "capture.stop_requested", [
+                "reason": YapCaptureStopReason.cancel.rawValue,
+                "ms": Int(Date().timeIntervalSince(dictation.startedAt) * 1000)
+            ])
+        }
         discardActiveDictation()
         releaseEngineIfIdle()
     }
@@ -955,6 +1374,8 @@ final class YapSpeechService: NSObject, ObservableObject {
         stopLevelTimer()
         partialTask?.cancel()
         partialTask = nil
+        vadTask?.cancel()
+        vadTask = nil
         demoTask?.cancel()
         demoTask = nil
         box.end()
@@ -965,13 +1386,19 @@ final class YapSpeechService: NSObject, ObservableObject {
         ambientBox.setSuspended(false)
     }
 
-    private func complete(id: UUID, text: String, engine: YapSpeechEngine) {
+    private func complete(
+        id: UUID,
+        text: String,
+        engine: YapSpeechEngine,
+        path: YapTranscriptionPath? = nil
+    ) {
         guard let dictation = active, dictation.id == id else { return }
         discardActiveDictation()
         releaseEngineIfIdle()
         // How long and whether anything was heard. Never the words.
         yapLog(.audio, "capture.finished", [
             "engine": engine == .parakeetLocal ? "parakeet" : "apple",
+            "path": path?.rawValue,
             "ms": Int(Date().timeIntervalSince(dictation.startedAt) * 1000),
             "empty": text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         ])
@@ -983,6 +1410,217 @@ final class YapSpeechService: NSObject, ObservableObject {
         discardActiveDictation()
         releaseEngineIfIdle()
         dictation.onError(message)
+    }
+
+    // MARK: - Final Transcription
+
+    /// Whether an earlier background run on the Neural Engine failed to come back. iOS
+    /// suspends Neural Engine work for an app in the background that does not hold the
+    /// background inference entitlement; the CPU carries on. Remembered for a week per
+    /// iOS version, then tried again: an update may have changed it.
+    private static var neuralEngineStallsInBackground: Bool {
+        get {
+            let stamp = UserDefaults.standard.double(forKey: stallKey)
+            return stamp > 0 && Date().timeIntervalSince1970 - stamp < 7 * 24 * 3600
+        }
+        set {
+            if newValue {
+                UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: stallKey)
+            } else {
+                UserDefaults.standard.removeObject(forKey: stallKey)
+            }
+        }
+    }
+
+    private static var stallKey: String {
+        "yap.parakeet.aneBackgroundStall.\(UIDevice.current.systemVersion)"
+    }
+
+    /// There is room to load Parakeet a second time, or it already is.
+    private func canUseCPUFallback() async -> Bool {
+        if await parakeetEngine.isLoaded(.cpu) { return true }
+        guard await parakeetEngine.isModelCached() else { return false }
+        return UInt64(os_proc_available_memory()) >= Self.cpuFallbackHeadroom
+    }
+
+    /// Starts loading the CPU copy while the user is still talking, when experience says
+    /// it will be needed: Yap is in the background and the Neural Engine stalls there.
+    private func prepareCPUFallbackIfLikelyNeeded() {
+        guard isInBackground, Self.neuralEngineStallsInBackground else { return }
+        Task { @MainActor in
+            guard await self.canUseCPUFallback(), !(await self.parakeetEngine.isLoaded(.cpu)) else { return }
+            let startedAt = CFAbsoluteTimeGetCurrent()
+            do {
+                try await self.parakeetEngine.prepare(.cpu)
+                yapLog(.audio, "parakeet.cpu_ready", ["ms": Int((CFAbsoluteTimeGetCurrent() - startedAt) * 1000)])
+            } catch {
+                yapLog(.audio, "parakeet.cpu_failed", ["code": YapDiagnosticLog.code(for: error)])
+            }
+        }
+    }
+
+    /// Lets go of the CPU copy once nothing has needed it for a while.
+    private func scheduleCPUFallbackRelease() {
+        cpuFallbackRelease?.cancel()
+        cpuFallbackRelease = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(Self.cpuFallbackIdleTime))
+            guard !Task.isCancelled, let self, self.active == nil, !self.isAmbientCapturing else { return }
+            guard await self.parakeetEngine.isLoaded(.cpu) else { return }
+            await self.parakeetEngine.unload(.cpu)
+            yapLog(.audio, "parakeet.cpu_released", ["why": "idle"])
+        }
+    }
+
+    /// The Neural Engine did not answer in time. In the background that is remembered, so
+    /// the next dictation there goes to the CPU without waiting; its managers are replaced
+    /// either way, because the one that is stuck stays stuck.
+    private func neuralEngineTimedOut(inBackground: Bool, during what: String) async {
+        yapLog(.audio, "parakeet.ane_timeout", ["background": inBackground, "during": what])
+        if inBackground {
+            Self.neuralEngineStallsInBackground = true
+        }
+        await parakeetEngine.replaceManagers(.neuralEngine)
+    }
+
+    /// Turns captured audio into text with Parakeet, never waiting indefinitely.
+    ///
+    /// The recognizers are tried in the order `YapTranscriptionPlan` gives, each against a
+    /// deadline: the Neural Engine, then the CPU, then Apple's recognizer on the same
+    /// audio, and last the live transcript. A recognizer that answers, even with nothing,
+    /// settles it; only one that fails or runs out of time hands on to the next.
+    private func transcribeWithParakeet(
+        _ samples: [Float],
+        liveTranscript: String,
+        allowsSystem: Bool
+    ) async -> (text: String, path: YapTranscriptionPath, engine: YapSpeechEngine) {
+        let audioSeconds = Double(samples.count) / YapCaptureBox.sampleRate
+        let inBackground = isInBackground
+        let paths = YapTranscriptionPlan.paths(
+            inBackground: inBackground,
+            neuralEngineStallsInBackground: Self.neuralEngineStallsInBackground,
+            cpuAvailable: await canUseCPUFallback()
+        )
+        let engine = parakeetEngine
+
+        for path in paths {
+            let startedAt = CFAbsoluteTimeGetCurrent()
+            var answer: String?
+            var timedOut = false
+
+            switch path {
+            case .neuralEngine:
+                let deadline = YapTranscriptionPlan.neuralEngineDeadline(
+                    audioSeconds: audioSeconds,
+                    inBackground: inBackground
+                )
+                let result = await yapWithDeadline(deadline) {
+                    try? await engine.transcribe(samples: samples, units: .neuralEngine, purpose: .final)
+                }
+                if let result {
+                    answer = result
+                } else {
+                    timedOut = true
+                    await neuralEngineTimedOut(inBackground: isInBackground, during: "final")
+                }
+            case .cpu:
+                let result = await yapWithDeadline(YapTranscriptionPlan.cpuDeadline(audioSeconds: audioSeconds)) {
+                    try? await engine.transcribe(samples: samples, units: .cpu, purpose: .final)
+                }
+                if let result {
+                    answer = result
+                } else {
+                    timedOut = true
+                    await engine.replaceManagers(.cpu)
+                }
+                scheduleCPUFallbackRelease()
+            case .system:
+                guard allowsSystem else { continue }
+                let utterance = YapUtterance(samples: samples, sampleRate: YapCaptureBox.sampleRate)
+                let deadline = YapTranscriptionPlan.systemDeadline(audioSeconds: audioSeconds)
+                let result = await yapWithDeadline(deadline) {
+                    await YapUtteranceRecognizer.transcribe(utterance, timeout: deadline, prefersModern: true)
+                }
+                if let result {
+                    answer = result
+                } else {
+                    timedOut = true
+                }
+            case .liveTranscript:
+                answer = liveTranscript
+            }
+
+            // Which recognizer answered and how fast. Never what it heard.
+            yapLog(.audio, "transcribe.path", [
+                "path": path.rawValue,
+                "ms": Int((CFAbsoluteTimeGetCurrent() - startedAt) * 1000),
+                "audio_ms": Int(audioSeconds * 1000),
+                "answered": answer != nil,
+                "timed_out": timedOut,
+                "background": inBackground
+            ])
+            if let answer {
+                let isParakeet = path == .neuralEngine || path == .cpu || path == .liveTranscript
+                return (answer, path, isParakeet ? .parakeetLocal : .appleOnDevice)
+            }
+        }
+        return (liveTranscript, .liveTranscript, .parakeetLocal)
+    }
+
+    /// Apple's recognizer has been told the audio is over. Its final answer is used when
+    /// it comes; on iOS 26 and later the buffered audio is also read by the newer
+    /// on-device dictation model, seeded with the user's vocabulary, and that answer is
+    /// preferred when it is there in time. If neither has anything, nothing was said.
+    private func finishAppleRecognition(id: UUID, samples: [Float]) {
+        let audioSeconds = Double(samples.count) / YapCaptureBox.sampleRate
+        let utterance = YapUtterance(samples: samples, sampleRate: YapCaptureBox.sampleRate)
+        let hasAudio = samples.count >= 1_600
+
+        Task { @MainActor in
+            // Both read the same audio at once. Neither is waited for longer than it takes.
+            async let modern = Self.modernReading(of: utterance, hasAudio: hasAudio)
+
+            // The classic recognizer normally answers with a final result well inside this.
+            let waitUntil = Date().addingTimeInterval(1.5)
+            while Date() < waitUntil, let current = self.active, current.id == id, !current.recognizerFinished {
+                try? await Task.sleep(for: .milliseconds(40))
+            }
+            let modernText = await modern
+            guard let current = self.active, current.id == id else { return }
+
+            let classic = current.latestText.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let chosen = YapUtteranceRecognizer.preferred(modern: modernText, classic: classic) {
+                self.complete(id: id, text: chosen.text, engine: .appleOnDevice, path: .system)
+                yapLog(.audio, "transcribe.path", [
+                    "path": chosen.isModern ? "speech_analyzer" : "sf_speech",
+                    "audio_ms": Int(audioSeconds * 1000)
+                ])
+                return
+            }
+
+            // Nothing from either. The audio is still here: one more, unhurried, reading
+            // before this is called silence.
+            var text = ""
+            if hasAudio {
+                let deadline = YapTranscriptionPlan.systemDeadline(audioSeconds: audioSeconds)
+                let reading = await yapWithDeadline(deadline) {
+                    await YapUtteranceRecognizer.transcribe(utterance, timeout: deadline, prefersModern: true)
+                }
+                text = (reading ?? nil) ?? ""
+                guard self.active?.id == id else { return }
+            }
+            self.complete(id: id, text: text, engine: .appleOnDevice, path: .system)
+        }
+    }
+
+    /// The newer dictation model's reading of the audio, if it has one soon enough to be
+    /// worth waiting for.
+    private nonisolated static func modernReading(of utterance: YapUtterance, hasAudio: Bool) async -> String? {
+        guard hasAudio else { return nil }
+        let deadline = min(2.5, YapTranscriptionPlan.systemDeadline(audioSeconds: utterance.duration))
+        let reading = await yapWithDeadline(deadline) {
+            await YapUtteranceRecognizer.transcribeModern(utterance)
+        }
+        return reading ?? nil
     }
 
     // MARK: - Level Updates, Silence Detection
@@ -1003,7 +1641,6 @@ final class YapSpeechService: NSObject, ObservableObject {
 
     private func levelTick() {
         guard let dictation = active, !dictation.isStopping else { return }
-        let elapsed = Date().timeIntervalSince(dictation.startedAt)
 
         if isRunningOnSimulator {
             dictation.onPartial(dictation.latestText, dictation.simulatedLevel)
@@ -1013,12 +1650,64 @@ final class YapSpeechService: NSObject, ObservableObject {
         let snapshot = box.snapshot()
         dictation.onPartial(dictation.latestText, snapshot.level)
 
-        if let limit = dictation.autoStopAfterSilence, snapshot.heardSpeech, snapshot.silence >= limit {
-            stopDictation()
-        } else if let limit = dictation.giveUpIfSilentFor, !snapshot.heardSpeech, elapsed >= limit {
-            complete(id: dictation.id, text: "", engine: dictation.engine)
-        } else if elapsed >= Self.maximumDuration {
-            stopDictation()
+        let countdown = YapIslandDictationTiming.countdown(
+            heardSpeech: snapshot.heardSpeech,
+            silence: snapshot.silence,
+            autoStopAfterSilence: dictation.autoStopAfterSilence
+        )
+        if countdown != dictation.countdown {
+            active?.countdown = countdown
+            dictation.onCountdown?(countdown)
+        }
+
+        // Quiet is measured in audio that actually arrived, so a route change that pauses
+        // the microphone for a moment is not counted as silence.
+        let reason = YapCaptureStopLogic.reason(
+            elapsed: snapshot.elapsed,
+            heardSpeech: snapshot.heardSpeech,
+            silence: snapshot.silence,
+            autoStopAfterSilence: dictation.autoStopAfterSilence,
+            giveUpIfSilentFor: dictation.giveUpIfSilentFor,
+            maximumDuration: Self.maximumDuration
+        )
+        if let reason {
+            stopDictation(reason: reason)
+        } else if Date().timeIntervalSince(dictation.startedAt) >= Self.maximumDuration {
+            stopDictation(reason: .maxDuration)
+        }
+    }
+
+    // MARK: - Voice Activity
+
+    /// Scores the capture with the voice activity model, 256 ms at a time, off the audio
+    /// thread. Until the model is loaded (and if it never is) the capture box goes by
+    /// levels instead.
+    private func startVoiceActivityLoop(generation: Int) {
+        vadTask?.cancel()
+        let box = self.box
+        let model = voiceActivity
+        vadTask = Task.detached(priority: .userInitiated) {
+            guard await model.prepare(allowDownload: false), var state = await model.makeState() else { return }
+            // From here on: audio that came in before the model was ready was already
+            // judged by level. Never from the very start, though: the start haptic lands
+            // in the first quarter second, and no chunk the model scores may contain it.
+            let masked = Int(YapSpeechActivityTracker.startMask * YapCaptureBox.sampleRate)
+            var cursor = max(box.sampleCount, masked)
+            box.setUsesModel(true, generation: generation)
+            while !Task.isCancelled, box.isCurrent(generation) {
+                guard let chunk = box.chunk(from: cursor, count: VadManager.chunkSize, generation: generation) else {
+                    try? await Task.sleep(for: .milliseconds(60))
+                    continue
+                }
+                guard let scored = await model.score(chunk, state: state) else {
+                    // The model failed mid-capture: levels take over again.
+                    box.setUsesModel(false, generation: generation)
+                    return
+                }
+                cursor += chunk.count
+                state = scored.state
+                box.ingest(vadProbability: scored.probability, endSample: cursor, generation: generation)
+            }
         }
     }
 
@@ -1026,7 +1715,8 @@ final class YapSpeechService: NSObject, ObservableObject {
 
     /// The Simulator has no usable microphone, so dictation there replays a scripted phrase
     /// word group by word group. A session with silence auto-stop ends on its own, like the
-    /// real thing; any other session keeps "listening" until it is stopped.
+    /// real thing, counting down its last seconds; any other session keeps "listening"
+    /// until it is stopped.
     private func startSimulatorDemoStream(id: UUID) {
         let phrase = simulatorPhrases[demoCounter % simulatorPhrases.count]
         demoCounter += 1
@@ -1042,32 +1732,101 @@ final class YapSpeechService: NSObject, ObservableObject {
             }
             guard let self, let silence = self.active?.autoStopAfterSilence, self.active?.id == id else { return }
             self.active?.simulatedLevel = 0.08
-            try? await Task.sleep(for: .milliseconds(Int(silence * 1000)))
+            let window = min(silence, YapIslandDictationTiming.countdownWindow)
+            try? await Task.sleep(for: .milliseconds(Int((silence - window) * 1000)))
+            var remaining = Int(window.rounded(.up))
+            while remaining > 0 {
+                guard !Task.isCancelled, let current = self.active, current.id == id, !current.isStopping else { return }
+                self.active?.countdown = remaining
+                current.onCountdown?(remaining)
+                try? await Task.sleep(for: .seconds(1))
+                remaining -= 1
+            }
             guard !Task.isCancelled, self.active?.id == id else { return }
-            self.stopDictation()
+            self.stopDictation(reason: .silence)
         }
     }
 
     // MARK: - Parakeet Live Partials
 
-    /// Parakeet transcribes a whole buffer at once, so live words come from re-transcribing
-    /// the recent audio about once a second while the dictation runs.
+    /// One live transcription of `samples`, or `nil` when there is none this time.
+    ///
+    /// In the background the first Neural Engine run is also a test: if it does not come
+    /// back, the Neural Engine is suspended there, and the live words and the final
+    /// transcription both move to the CPU before the user has finished talking.
+    private func partialText(_ samples: [Float]) async -> String? {
+        let engine = parakeetEngine
+        let inBackground = isInBackground
+        if inBackground, Self.neuralEngineStallsInBackground {
+            guard await engine.isLoaded(.cpu) else {
+                // Still loading (or no room for it): no live words, the final still works.
+                prepareCPUFallbackIfLikelyNeeded()
+                return nil
+            }
+            return try? await engine.transcribe(samples: samples, units: .cpu, purpose: .partial)
+        }
+        guard inBackground else {
+            return try? await engine.transcribe(samples: samples, units: .neuralEngine, purpose: .partial)
+        }
+        // Loading is not what is being timed.
+        guard (try? await engine.prepare(.neuralEngine)) != nil else { return nil }
+        let result = await yapWithDeadline(YapTranscriptionPlan.backgroundCanaryDeadline) {
+            try? await engine.transcribe(samples: samples, units: .neuralEngine, purpose: .partial)
+        }
+        if let result {
+            return result
+        }
+        // It only counts as a stall if Yap was in the background the whole time.
+        if isInBackground {
+            await neuralEngineTimedOut(inBackground: true, during: "partial")
+            prepareCPUFallbackIfLikelyNeeded()
+        }
+        return nil
+    }
+
+    /// Parakeet transcribes a whole buffer at once, so live words come from transcribing
+    /// the recent audio again about once a second while the dictation runs.
+    ///
+    /// The audio is cut at a pause every so often (`YapPartialTranscript`): what is before
+    /// the cut is transcribed once and kept, and only the rest is transcribed again. So
+    /// each run stays short however long the dictation gets, and the live transcript
+    /// covers all of it, not just the last half minute.
+    ///
+    /// It runs on its own manager and stops the moment the dictation is stopped, so the
+    /// final transcription never waits for it.
     private func startParakeetPartials(id: UUID) {
         partialTask?.cancel()
         partialTask = Task { @MainActor [weak self] in
+            var transcript = YapPartialTranscript()
             var lastCount = 0
+            var lastWordCount = 0
             while !Task.isCancelled {
                 try? await Task.sleep(for: .milliseconds(900))
-                guard !Task.isCancelled, let self, self.active?.id == id else { return }
-                let count = self.box.snapshot().sampleCount
+                guard !Task.isCancelled, let self, self.active?.id == id, self.active?.isStopping == false else { return }
+                let count = self.box.sampleCount
                 guard count >= 12_800, count != lastCount else { continue }
                 lastCount = count
-                let samples = self.box.recentSamples(limit: 16_000 * 30)
-                guard let text = try? await self.parakeetEngine.transcribe(samples: samples), !text.isEmpty else {
-                    continue
+
+                var tail = self.box.samples(from: transcript.committedSamples)
+                if let cut = YapPartialTranscript.cutOffset(tail: tail) {
+                    guard let committed = await self.partialText(Array(tail[..<cut])) else { continue }
+                    guard !Task.isCancelled, self.active?.id == id, self.active?.isStopping == false else { return }
+                    transcript.commit(text: committed, upTo: cut)
+                    tail = Array(tail[cut...])
                 }
+                guard let text = await self.partialText(tail) else { continue }
                 guard !Task.isCancelled, self.active?.id == id, self.active?.isStopping == false else { return }
-                self.active?.latestText = text
+                transcript.setTail(text)
+
+                let full = transcript.text
+                guard !full.isEmpty else { continue }
+                let wordCount = YapLiveActivityFormat.wordCount(full)
+                if wordCount > lastWordCount {
+                    // New words are the best evidence there is that somebody is talking.
+                    self.box.notePartialTextGrew()
+                }
+                lastWordCount = wordCount
+                self.active?.latestText = full
             }
         }
     }
@@ -1087,12 +1846,13 @@ final class YapSpeechService: NSObject, ObservableObject {
         }
     }
 
-    private func startAppleRecognition(id: UUID) -> Bool {
+    /// Returns the capture's generation, or `nil` when the recognizer could not be started.
+    private func startAppleRecognition(id: UUID) -> Int? {
         let recognizer = SFSpeechRecognizer(locale: Locale(identifier: "en-US")) ?? SFSpeechRecognizer()
         guard let recognizer, recognizer.isAvailable else {
             yapLog(.audio, "speech_recognition.unavailable")
             fail(id: id, message: "On-device speech recognition isn't available right now.")
-            return false
+            return nil
         }
         speechRecognizer = recognizer
 
@@ -1103,25 +1863,33 @@ final class YapSpeechService: NSObject, ObservableObject {
         if recognizer.supportsOnDeviceRecognition {
             request.requiresOnDeviceRecognition = true
         }
+        // The words the user taught Yap, so the recognizer leans toward them.
+        request.contextualStrings = YapSpeechVocabulary.shared.strings
         recognitionRequest = request
-        box.begin(mode: .apple, request: request)
+        let generation = box.begin(mode: .apple, request: request)
 
         recognitionTask = recognizer.recognitionTask(
             with: request,
             resultHandler: Self.makeRecognitionHandler { [weak self] transcript, isFinal, errorMessage in
                 guard let self, let current = self.active, current.id == id else { return }
                 if let transcript {
-                    self.active?.latestText = transcript
-                    if isFinal {
-                        self.complete(id: id, text: transcript, engine: .appleOnDevice)
+                    if YapLiveActivityFormat.wordCount(transcript) > YapLiveActivityFormat.wordCount(current.latestText) {
+                        self.box.notePartialTextGrew()
                     }
-                } else if errorMessage != nil {
-                    // "No speech detected" and the one-minute limit both land here.
-                    self.complete(id: id, text: current.latestText, engine: .appleOnDevice)
+                    self.active?.latestText = transcript
+                }
+                guard isFinal || errorMessage != nil else { return }
+                // Its last word, or it gave up ("No speech detected" and the one-minute
+                // limit both land here). Either way the buffered audio is finished off
+                // by `stopDictation`, which never ends on an empty answer without a
+                // second reading.
+                self.active?.recognizerFinished = true
+                if !current.isStopping {
+                    self.stopDictation(reason: isFinal ? .silence : .giveUp)
                 }
             }
         )
-        return true
+        return generation
     }
 
     // MARK: - Read Aloud (Quick Catch-Up)

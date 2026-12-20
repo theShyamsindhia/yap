@@ -33,8 +33,9 @@ enum YapNeuralPipeline {
                 }
             }
         }
-        if YapDictationOptions(settings: settings).runsRewrite {
-            YapOnDeviceRewriter.prewarm()
+        let options = YapDictationOptions(settings: settings)
+        if options.runsRewrite {
+            YapOnDeviceRewriter.prewarm(style: options.style)
         }
     }
 

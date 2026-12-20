@@ -76,6 +76,20 @@ public struct YapUtterance: Equatable, Sendable {
     public var speechDuration: TimeInterval
     public var reason: FlushReason
 
+    public init(
+        samples: [Float],
+        sampleRate: Double = 16_000,
+        startOffset: TimeInterval = 0,
+        speechDuration: TimeInterval = 0,
+        reason: FlushReason = .endOfStream
+    ) {
+        self.samples = samples
+        self.sampleRate = sampleRate
+        self.startOffset = startOffset
+        self.speechDuration = speechDuration
+        self.reason = reason
+    }
+
     public var duration: TimeInterval {
         Double(samples.count) / sampleRate
     }

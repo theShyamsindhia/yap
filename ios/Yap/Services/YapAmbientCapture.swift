@@ -213,8 +213,50 @@ enum YapUtteranceRecognizer {
         SFSpeechRecognizer(locale: Locale(identifier: "en-US")) ?? SFSpeechRecognizer()
     }
 
+    /// The newer on-device dictation model (iOS 26 and later), seeded with the user's
+    /// vocabulary. `nil` on an older iOS, when its assets are not on this iPhone, or when
+    /// it recognized nothing.
+    static func transcribeModern(_ utterance: YapUtterance) async -> String? {
+        guard !utterance.samples.isEmpty else { return nil }
+        if #available(iOS 26.0, *) {
+            return await YapModernDictationRecognizer.transcribe(
+                samples: utterance.samples,
+                sampleRate: utterance.sampleRate,
+                contextualStrings: YapSpeechVocabulary.shared.strings
+            )
+        }
+        return nil
+    }
+
+    /// Which of two readings of the same audio to use. The newer model's is preferred,
+    /// unless it is much shorter than what the classic recognizer heard: then it missed
+    /// part of the audio, and the longer one is the safer answer. `nil` when both are empty.
+    static func preferred(modern: String?, classic: String) -> (text: String, isModern: Bool)? {
+        let modernText = modern?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let classicText = classic.trimmingCharacters(in: .whitespacesAndNewlines)
+        if modernText.isEmpty {
+            return classicText.isEmpty ? nil : (classicText, false)
+        }
+        let modernWords = YapLiveActivityFormat.wordCount(modernText)
+        let classicWords = YapLiveActivityFormat.wordCount(classicText)
+        if Double(modernWords) < Double(classicWords) * 0.6 {
+            return (classicText, false)
+        }
+        return (modernText, true)
+    }
+
     /// Returns `nil` when on-device recognition is not available or nothing was recognized.
-    static func transcribe(_ utterance: YapUtterance, timeout: TimeInterval = 20) async -> String? {
+    ///
+    /// - Parameter prefersModern: try the newer dictation model first. Dictations do;
+    ///   Ambient and meeting turns stay with the recognizer they have always used.
+    static func transcribe(
+        _ utterance: YapUtterance,
+        timeout: TimeInterval = 20,
+        prefersModern: Bool = false
+    ) async -> String? {
+        if prefersModern, let text = await transcribeModern(utterance) {
+            return text
+        }
         guard SFSpeechRecognizer.authorizationStatus() == .authorized,
               let recognizer = makeRecognizer(),
               recognizer.isAvailable,
@@ -245,6 +287,7 @@ enum YapUtteranceRecognizer {
         request.addsPunctuation = true
         // Audio is never sent to Apple: if this iPhone cannot recognize it, it is skipped.
         request.requiresOnDeviceRecognition = true
+        request.contextualStrings = YapSpeechVocabulary.shared.strings
         request.append(buffer)
         request.endAudio()
 
@@ -264,5 +307,152 @@ enum YapUtteranceRecognizer {
         }
         let trimmed = text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         return trimmed.isEmpty ? nil : trimmed
+    }
+}
+
+/// The words the user taught Yap (vocabulary and learned corrections), handed to Apple's
+/// recognizers as hints. Set by the app model whenever they change; read from wherever a
+/// recognizer is started.
+final class YapSpeechVocabulary: @unchecked Sendable {
+    static let shared = YapSpeechVocabulary()
+    /// Apple's recognizers take a modest list; the most recently added come first.
+    static let limit = 100
+
+    private let lock = NSLock()
+    private var stored: [String] = []
+
+    private init() {}
+
+    var strings: [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return stored
+    }
+
+    func set(_ strings: [String]) {
+        var seen = Set<String>()
+        let unique = strings
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty && seen.insert($0.lowercased()).inserted }
+        lock.lock()
+        stored = Array(unique.prefix(Self.limit))
+        lock.unlock()
+    }
+}
+
+/// `SpeechAnalyzer` with `DictationTranscriber`: the on-device dictation model iOS 26
+/// introduced, reading a finished recording in one go.
+///
+/// Used for the final reading of a Core-tier dictation and as the fallback when Parakeet
+/// cannot answer. Live words while the user talks still come from `SFSpeechRecognizer`,
+/// which is also what is used on an older iOS or when this model's assets are not installed.
+@available(iOS 26.0, *)
+enum YapModernDictationRecognizer {
+    /// What stands in the way of using it, for the diagnostic log. `nil` when nothing does.
+    static func unavailableReason() async -> String? {
+        guard let locale = await DictationTranscriber.supportedLocale(equivalentTo: Locale(identifier: "en-US")) else {
+            return "locale"
+        }
+        let transcriber = DictationTranscriber(locale: locale, preset: .longDictation)
+        switch await AssetInventory.status(forModules: [transcriber]) {
+        case .installed: return nil
+        case .supported: return "assets_not_installed"
+        case .downloading: return "assets_downloading"
+        case .unsupported: return "unsupported"
+        @unknown default: return "unknown"
+        }
+    }
+
+    static func transcribe(samples: [Float], sampleRate: Double, contextualStrings: [String]) async -> String? {
+        guard let locale = await DictationTranscriber.supportedLocale(equivalentTo: Locale(identifier: "en-US")) else {
+            return nil
+        }
+        let transcriber = DictationTranscriber(locale: locale, preset: .longDictation)
+        // Nothing is downloaded on the way to an answer: without the assets, the classic
+        // recognizer takes it.
+        guard await AssetInventory.status(forModules: [transcriber]) == .installed,
+              let format = await SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith: [transcriber]),
+              let buffer = makeBuffer(samples: samples, sampleRate: sampleRate, format: format) else {
+            return nil
+        }
+
+        let analyzer = SpeechAnalyzer(modules: [transcriber])
+        if !contextualStrings.isEmpty {
+            let context = AnalysisContext()
+            context.contextualStrings[.general] = contextualStrings
+            try? await analyzer.setContext(context)
+        }
+
+        let (input, feed) = AsyncStream<AnalyzerInput>.makeStream()
+        feed.yield(AnalyzerInput(buffer: buffer))
+        feed.finish()
+
+        async let heard = collect(transcriber)
+        do {
+            if let end = try await analyzer.analyzeSequence(input) {
+                try await analyzer.finalizeAndFinish(through: end)
+            } else {
+                await analyzer.cancelAndFinishNow()
+            }
+        } catch {
+            await analyzer.cancelAndFinishNow()
+            _ = await heard
+            return nil
+        }
+        let text = await heard.trimmingCharacters(in: .whitespacesAndNewlines)
+        return text.isEmpty ? nil : text
+    }
+
+    /// Every finalized piece of the transcript, in order.
+    private static func collect(_ transcriber: DictationTranscriber) async -> String {
+        var text = ""
+        do {
+            for try await result in transcriber.results where result.isFinal {
+                text += String(result.text.characters)
+            }
+        } catch {
+            // What was finalized before the failure still counts.
+        }
+        return text
+    }
+
+    /// The samples in the format the analyzer asked for.
+    private static func makeBuffer(samples: [Float], sampleRate: Double, format: AVAudioFormat) -> AVAudioPCMBuffer? {
+        guard !samples.isEmpty,
+              let sourceFormat = AVAudioFormat(
+                  commonFormat: .pcmFormatFloat32,
+                  sampleRate: sampleRate,
+                  channels: 1,
+                  interleaved: false
+              ),
+              let source = AVAudioPCMBuffer(pcmFormat: sourceFormat, frameCapacity: AVAudioFrameCount(samples.count)),
+              let channel = source.floatChannelData?[0] else { return nil }
+        samples.withUnsafeBufferPointer { pointer in
+            if let base = pointer.baseAddress {
+                channel.update(from: base, count: pointer.count)
+            }
+        }
+        source.frameLength = AVAudioFrameCount(samples.count)
+        if format == sourceFormat {
+            return source
+        }
+
+        guard let converter = AVAudioConverter(from: sourceFormat, to: format) else { return nil }
+        let ratio = format.sampleRate / sampleRate
+        let capacity = AVAudioFrameCount(Double(samples.count) * ratio) + 1_024
+        guard let output = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: capacity) else { return nil }
+        var consumed = false
+        var error: NSError?
+        let status = converter.convert(to: output, error: &error) { _, inputStatus in
+            if consumed {
+                inputStatus.pointee = .endOfStream
+                return nil
+            }
+            consumed = true
+            inputStatus.pointee = .haveData
+            return source
+        }
+        guard status != .error, error == nil, output.frameLength > 0 else { return nil }
+        return output
     }
 }

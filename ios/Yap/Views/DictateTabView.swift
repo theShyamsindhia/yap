@@ -65,10 +65,17 @@ struct DictateTabView: View {
                     .fill(YapTheme.recording)
                     .frame(width: 8, height: 8)
                     .accessibilityHidden(true)
-                Text("Listening — return to your app")
-                    .font(.body.weight(.medium))
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Listening")
+                        .font(.body.weight(.medium))
+                    // Finishing from the keyboard tells Yap which field the text is for.
+                    Text("Head back to your app and tap Done there")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                }
             }
             .accessibilityElement(children: .combine)
+            .accessibilityLabel("Listening — head back to your app and tap Done there")
             .accessibilityIdentifier("home_return_to_app")
         }
     }

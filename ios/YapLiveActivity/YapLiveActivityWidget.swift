@@ -407,7 +407,15 @@ private struct YapLiveBody: View {
             }
 
             HStack(spacing: 10) {
-                Text(YapLiveActivityFormat.countLabel(state.turnCount, mode: state.mode))
+                if let countdown = state.countdownText {
+                    // A quiet dictation is about to finish by itself. Said quietly, where
+                    // the word count was: speaking again takes it away.
+                    Text(countdown)
+                        .foregroundStyle(.white.opacity(0.8))
+                        .accessibilityLabel("Finishing in \(state.finishCountdown ?? 0) seconds. Keep talking to continue.")
+                } else {
+                    Text(YapLiveActivityFormat.countLabel(state.turnCount, mode: state.mode))
+                }
                 if state.bookmarkCount > 0 {
                     HStack(spacing: 3) {
                         Image(systemName: "bookmark.fill")

@@ -59,11 +59,35 @@ public struct YapKeyboardAccessibility: Equatable, Sendable {
 public struct YapKeyboardSurfacePalette: Equatable {
     /// The radius of a keycap on iOS 26 and later.
     ///
-    /// Keycaps are drawn with a continuous corner curve, which starts turning further from
-    /// the corner than a circle of the same radius does: at 8.5 pt the straight edge only
-    /// begins 10.7 pt in, and the key looks rounder than the system's. At 7 pt it begins
-    /// 8.7 pt in, which is where the system keyboard's does on iOS 27.
-    public static let glassEraKeycapCornerRadius: CGFloat = 7
+    /// Measured against the system keyboard on an iPhone 16 Pro on iOS 27, the two
+    /// keyboards photographed one after the other: with 7 pt here the system's corner was
+    /// the rounder at every row of pixels through the curve, by about a quarter, which
+    /// puts it at 8 to 8.5 pt. Keycaps are drawn with a continuous corner curve.
+    public static let glassEraKeycapCornerRadius: CGFloat = 8.5
+
+    /// What the keyboard's root is filled with in the extension: nothing the eye or a
+    /// screenshot can see, and not nothing.
+    ///
+    /// A keyboard extension is not sent a touch that lands where it has drawn nothing at
+    /// all. With a clear root, a tap in the gap between two keycaps, or between two rows,
+    /// never reached the keyboard: the key was not typed, and no code of Yap's ran to
+    /// know it. An alpha of one part in a thousand is under half a step of an 8-bit
+    /// channel, so it changes no pixel, and it is enough for the touch to be delivered.
+    public static let touchCatchingClear = UIColor(white: 0, alpha: 0.001)
+
+    /// The keys over the system's keyboard glass, as the system keyboard fills its own.
+    ///
+    /// On an iPhone 16 Pro on iOS 27 in Dark Mode the glass sheet under the keys reads
+    /// `RGB(32, 32, 32)` and a system keycap on it `RGB(68, 68, 68)`: white at 16%
+    /// (`32 + 0.16 × 223 = 67.7`). Yap's keys, at 24%, read 86 there and stood out as
+    /// brighter and more solid than the system's. In Light Mode the keys are white let
+    /// through a little, so the glass still tints them.
+    public enum GlassKeyFill {
+        public static let dark = UIColor(white: 1, alpha: 0.16)
+        public static let darkPressed = UIColor(white: 1, alpha: 0.30)
+        public static let light = UIColor(white: 1, alpha: 0.78)
+        public static let lightPressed = UIColor(white: 0.76, alpha: 0.72)
+    }
 
     public var isDark: Bool
     /// iOS 26 or later: one flat fill, corners that read as 8.5 pt, no key shadow.
@@ -146,12 +170,17 @@ public struct YapKeyboardSurfacePalette: Equatable {
 
         if isGlassEra {
             let fill: UIColor
-            if dark {
-                fill = translucent ? UIColor(white: 1, alpha: 0.24) : gray(0x44)
+            let pressed: UIColor
+            if translucent {
+                // Over the system's glass: let through as much as the system's own keys
+                // are, pressed ones included, so nothing on the deck is a solid slab.
+                fill = dark ? GlassKeyFill.dark : GlassKeyFill.light
+                pressed = dark ? GlassKeyFill.darkPressed : GlassKeyFill.lightPressed
             } else {
-                fill = translucent ? UIColor(white: 1, alpha: 0.96) : .white
+                // The sandbox, Reduce Transparency and Increase Contrast: solid fills.
+                fill = dark ? gray(0x44) : .white
+                pressed = dark ? gray(0x62) : rgb(0xCD, 0xCF, 0xD6)
             }
-            let pressed = dark ? gray(0x62) : rgb(0xCD, 0xCF, 0xD6)
             return YapKeyboardSurfacePalette(
                 isDark: dark,
                 isGlassEra: true,
@@ -219,11 +248,18 @@ public struct YapKeyboardSurfacePalette: Equatable {
 ///
 /// The candidate that Space or punctuation will put in sits in a neutral capsule with the
 /// label color on it, not a blue one. The other candidates are a step quieter than a key's
-/// label. Opaque values, measured over the keyboard's own backdrop.
+/// label.
 extension YapKeyboardSurfacePalette {
     /// The capsule behind the candidate that will be applied.
-    public static func quickTypeActiveFill(isDark: Bool) -> UIColor {
-        isDark ? rgb(115, 115, 115) : rgb(235, 237, 240)
+    ///
+    /// - Parameter translucent: the bar sits on the system's keyboard glass and the user
+    ///   has not asked for less transparency or more contrast. The capsule is then a tint
+    ///   of the glass, not a flat gray laid over it.
+    public static func quickTypeActiveFill(isDark: Bool, translucent: Bool = false) -> UIColor {
+        if translucent {
+            return isDark ? UIColor(white: 1, alpha: 0.16) : UIColor(white: 0, alpha: 0.08)
+        }
+        return isDark ? rgb(115, 115, 115) : rgb(235, 237, 240)
     }
 
     /// The candidate that will be applied.

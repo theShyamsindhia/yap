@@ -8,7 +8,7 @@ import Foundation
 ///
 ///     session.settings = YapKeyboardRuntimeSettings(preferences: store.loadKeyboardPreferences())
 ///
-/// Each of the 21 settings in `YapKeyboardPreferences` has a field of its own here, 21 in
+/// Each of the 23 settings in `YapKeyboardPreferences` has a field of its own here, 23 in
 /// all, and `init(preferences:)` copies it as it was set: nothing is folded into anything
 /// else. It lives in YapCore, next to the preferences, so that mapping is unit tested; the
 /// keyboard extension and the in-app sandbox both read it from there.
@@ -62,6 +62,11 @@ public struct YapKeyboardRuntimeSettings: Equatable, Sendable {
     public var longPressAlternates: Bool
     /// Hold 123 or Shift, slide to a key and let go: one symbol or capital, then back.
     public var slideChords: Bool
+    /// Slide from letter to letter to type a whole word.
+    public var glideTyping: Bool
+    /// Slide along Space to move the cursor at once, and left from Delete to take out
+    /// whole words.
+    public var gboardGestures: Bool
 
     // MARK: Layout
 
@@ -95,6 +100,8 @@ public struct YapKeyboardRuntimeSettings: Equatable, Sendable {
         spacebarTrackpad: Bool = true,
         longPressAlternates: Bool = true,
         slideChords: Bool = true,
+        glideTyping: Bool = true,
+        gboardGestures: Bool = true,
         autoReturnToLetters: Bool = true,
         defaultToABC: Bool = false,
         autoListenOnOpen: Bool = true,
@@ -117,6 +124,8 @@ public struct YapKeyboardRuntimeSettings: Equatable, Sendable {
         self.spacebarTrackpad = spacebarTrackpad
         self.longPressAlternates = longPressAlternates
         self.slideChords = slideChords
+        self.glideTyping = glideTyping
+        self.gboardGestures = gboardGestures
         self.autoReturnToLetters = autoReturnToLetters
         self.defaultToABC = defaultToABC
         self.autoListenOnOpen = autoListenOnOpen
@@ -139,14 +148,15 @@ public struct YapKeyboardRuntimeSettings: Equatable, Sendable {
 
 public extension YapKeyboardRuntimeSettings {
     /// What the keyboard does for these preferences: every setting on Settings → Keyboard,
-    /// one for one, 21 settings into 21 fields.
+    /// one for one, 23 settings into 23 fields.
     ///
     ///   Typing & Autocorrect      autoCapitalization, autoCorrection, checkSpelling,
     ///                             predictiveTextBar, enableCapsLock, smartPunctuation,
     ///                             periodShortcut, adaptiveHitboxes
     ///   Touch, Sound & Feedback   keyboardClicks, hapticFeedbackEnabled, hapticKeyPress,
     ///                             hapticModifiers, hapticTrackpad, keyPressCallouts,
-    ///                             spacebarTrackpad, longPressAlternates, slideChords
+    ///                             spacebarTrackpad, longPressAlternates, slideChords,
+    ///                             glideTyping, gboardGestures
     ///   Voice & Layout            defaultDeckMode, autoListenOnKeyboardOpen,
     ///                             showToolbarExtras, autoReturnToLetters
     ///
@@ -172,6 +182,8 @@ public extension YapKeyboardRuntimeSettings {
             spacebarTrackpad: preferences.spacebarTrackpad,
             longPressAlternates: preferences.longPressAlternates,
             slideChords: preferences.slideChords,
+            glideTyping: preferences.glideTyping,
+            gboardGestures: preferences.gboardGestures,
             autoReturnToLetters: preferences.autoReturnToLetters,
             defaultToABC: preferences.defaultDeckMode == .abc,
             autoListenOnOpen: preferences.autoListenOnKeyboardOpen,

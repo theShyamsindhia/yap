@@ -38,6 +38,12 @@ public struct YapQuickTypeCandidate: Equatable, Hashable, Sendable {
         case textReplacement
         case learnedTerm
         case nextWord
+        /// A word a swipe could have been. The one that went in is marked
+        /// `willAutoApply`; a tap on another puts it in that one's place.
+        case glide
+        /// The Undo pill after a swipe left from Delete: `text` is everything the swipe
+        /// took out, and a tap puts it back.
+        case restoreDeleted
     }
 
     /// What tapping the candidate puts in the text.
@@ -82,6 +88,17 @@ public struct YapQuickTypeBarState: Equatable, Sendable {
 
     public var isEmpty: Bool {
         slots.allSatisfy { $0 == nil }
+    }
+
+    /// A bar the typing engine put up by itself, not one worked out from the text: a
+    /// swiped word's alternates, or the Undo pill after a Delete swipe.
+    public var isPinned: Bool {
+        slots.contains { $0?.kind == .glide || $0?.kind == .restoreDeleted }
+    }
+
+    /// The Undo pill, when that is what the bar is showing.
+    public var restoreCandidate: YapQuickTypeCandidate? {
+        slots.compactMap { $0 }.first { $0.kind == .restoreDeleted }
     }
 
     public static let empty = YapQuickTypeBarState()
@@ -509,6 +526,18 @@ public struct YapKeyboardCorrectorEngine {
             learnedTerms: newLearnedTerms,
             learnedRewrites: newLearnedRewrites
         )
+    }
+
+    /// The names and terms the user's own vocabulary adds to the dictionary, each as it is
+    /// written: contact names and the words Yap has learned. For the glide decoder.
+    public var vocabularyTerms: [String] {
+        Array(lexiconBox.lexiconTerms.values) + Array(lexiconBox.learnedTerms.values)
+    }
+
+    /// Whether the QuickType queue's copy and this one share one set of tables: a copy of
+    /// the corrector is one reference to the vocabulary, however many names it knows.
+    func sharesTables(with other: YapKeyboardCorrectorEngine) -> Bool {
+        lexiconBox === other.lexiconBox
     }
 
     // MARK: Session

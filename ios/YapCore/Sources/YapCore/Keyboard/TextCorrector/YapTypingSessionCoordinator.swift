@@ -15,6 +15,18 @@ public struct YapTypingResult: Equatable, Sendable {
         case undidReplacement
         case undidAutoPeriod
         case undidSmartDash
+        /// A word was typed by sliding from letter to letter.
+        case glideInserted
+        /// A tapped alternate took the place of the word a glide typed.
+        case glideReplaced
+        /// Backspace took a whole swiped word back out, with the space that went in before it.
+        case undidGlide
+        /// A swipe left from Delete took out one more word.
+        case sweepDeleted(graphemes: Int)
+        /// Sliding back to the right put the last swept word back.
+        case sweepRestored(graphemes: Int)
+        /// The Undo pill was tapped: everything a Delete swipe took out went back in.
+        case sweepUndone
         /// A Backspace undo is waiting for the host to catch up. Nothing was deleted yet.
         case deferredBackspace
         case backspaceStopped
@@ -42,6 +54,10 @@ public struct YapTypingResult: Equatable, Sendable {
     public var reconcile: YapShadowReconcileOutcome?
     /// Call `handleHostCallback` again on the next run loop: the host is behind.
     public var needsReconcileRetry: Bool
+    /// A bar the typing engine decided by itself, to show at once and whatever the mode:
+    /// the alternates of a word just swiped, or the Undo pill after a Delete swipe. `nil`
+    /// when there is neither. It stands until the next edit or cursor move.
+    public var pinnedQuickType: YapQuickTypeBarState? = nil
 
     public func contains(_ event: Event) -> Bool {
         events.contains(event)
@@ -96,38 +112,249 @@ public final class YapTypingSessionCoordinator {
     private var deferredBackspace: DeferredBackspace?
     private var quickTypeGeneration: UInt64 = 0
 
-    /// Per-action lazy cache of `UITextDocumentProxy` reads so one keystroke never issues
-    /// duplicate synchronous Mach IPC round-trips to the host app. Cleared on bridge mutation
-    /// and on exit from every coordinator entry point.
+    // MARK: Host reads
+
+    /// What the host has been asked during the action in hand, so that nothing is asked
+    /// twice. In a keyboard extension every one of these is a call out to the app in
+    /// front, made on the main thread between the tap and the character.
+    ///
+    /// The text, `hasText` and the selection are forgotten whenever the keyboard changes
+    /// the text itself: the host may answer differently afterwards.
     private struct ProxySnapshot {
-        var hasDocumentID = false
-        var documentID: String?
-        var hasBefore = false
-        var before: String?
-        var hasAfter = false
-        var after: String?
-        var hasHasText = false
-        var hasTextValue = false
-        var hasSelectedText = false
-        var selectedText: String?
+        var before: String??
+        var after: String??
+        var hasText: Bool?
+        var documentID: String??
+        var selectedText: String??
     }
 
-    /// Post-edit projected context valid while `editGeneration` has not advanced and the
-    /// shadow buffer is enabled. Eliminates redundant host XPC reads for `autoCapWouldApply`,
-    /// `quickTypeRequest`, and `lastKnownCharacterBeforeCursor` immediately after a local edit.
+    private var reads = ProxySnapshot()
+    /// The text before the cursor as the action in hand last worked it out. Kept so the
+    /// capital, Return and the next bar are all decided from one look; dropped whenever
+    /// the text, the cursor or the shadow changes.
+    private var settled: YapEffectiveContext?
+
+    /// The text before the cursor as an edit of the keyboard's own left it, worked out
+    /// from what was known just before the edit instead of asked of a host that has had
+    /// no time to show it. It stands for the rest of the turn (the capital after it, the
+    /// bar's next request, the hitbox model's previous character) and is dropped by the
+    /// next action, the next edit, a cursor move or the host's own callback.
     private struct ProjectedContext {
         var generation: UInt64
-        var text: String
-        var startsAtFieldStart: Bool
+        var context: YapEffectiveContext
     }
 
-    private var activeSnapshot: ProxySnapshot?
     private var projectedContext: ProjectedContext?
+    /// How much projected text is kept: more than the corrector ever reads.
+    private static let projectedContextLimit = 192
+
+    /// What the keyboard knows of a selection without asking: what the host said the last
+    /// time it was looked at, and that an edit of the keyboard's own leaves none.
+    private enum SelectionKnowledge {
+        case unknown
+        case none
+        case some
+    }
+
+    private var selection = SelectionKnowledge.unknown
+    /// The host showed what the shadow holds the last time it was looked at, or an earlier
+    /// state of the keyboard's own edits that it was still catching up from. Every action
+    /// but a letter in running text looks again; the letters between two looks are typed
+    /// on this, for no longer than `laggingHostGrace` without a look.
+    private var hostAgreedAtLastLook = false
+    /// The action in hand decides from the shadow alone: a letter typed while the host is
+    /// known to agree with it. Ends with the next action that is not one.
+    private var trustsShadow = false
+
+    private func hostBefore() -> String? {
+        if let known = reads.before { return known }
+        let value = bridge.documentContextBeforeInput
+        reads.before = .some(value)
+        return value
+    }
+
+    private func hostAfter() -> String? {
+        if let known = reads.after { return known }
+        let value = bridge.documentContextAfterInput
+        reads.after = .some(value)
+        return value
+    }
+
+    private func hostHasText() -> Bool {
+        if let known = reads.hasText { return known }
+        let value = bridge.hasText
+        reads.hasText = value
+        return value
+    }
+
+    /// Whether the field has text, without asking where the answer is already in hand:
+    /// text before the cursor is text. The shadow engine reads `hasText` only where the
+    /// host shows nothing before the cursor.
+    private func hostHasText(given before: String?) -> Bool {
+        if let before, !before.isEmpty { return true }
+        return hostHasText()
+    }
+
+    /// The text after the cursor, asked for only where it can matter: the host shows
+    /// nothing before the cursor in a field that has text, and only what follows tells
+    /// the very start of the field from a host that shows nothing at all.
+    private func hostAfter(given before: String?, hasText: Bool) -> String? {
+        guard (before ?? "").isEmpty, hasText else { return nil }
+        return hostAfter()
+    }
+
+    private func hostDocumentID() -> String? {
+        if let known = reads.documentID { return known }
+        let value = bridge.documentIdentifier
+        reads.documentID = .some(value)
+        return value
+    }
+
+    private func hostSelectedText() -> String? {
+        if let known = reads.selectedText { return known }
+        let value = bridge.selectedText
+        reads.selectedText = .some(value)
+        return value
+    }
+
+    /// A new action: nothing read for the last one still holds, and the host is asked again.
+    private func beginAction() {
+        reads = ProxySnapshot()
+        settled = nil
+        projectedContext = nil
+        trustsShadow = false
+    }
+
+    /// An action that changes no text: a key let go, Shift. What the keyboard's own last
+    /// edit left still stands (the shadow where it is trusted, or what was worked out
+    /// from the edit), so the capital and Return are decided from that and the host is
+    /// not asked again. Once the host has called back, or after an action that edited
+    /// nothing, there is no such thing in hand and the host is asked afresh.
+    private func beginPassiveAction() {
+        reads = ProxySnapshot()
+        settled = nil
+    }
+
+    /// Something between two actions wants to know how the text stands: the bar's next
+    /// request, the hitbox model. It gets what the last action worked out, and the host is
+    /// only asked when that is gone.
+    private func beginRead() {
+        if settled == nil { reads = ProxySnapshot() }
+    }
+
+    /// The keyboard changed the text: what the host said of it before no longer holds.
+    /// The document is still the same one.
+    private func forgetTextReads() {
+        settled = nil
+        reads.before = nil
+        reads.after = nil
+        reads.hasText = nil
+        reads.selectedText = nil
+    }
 
     /// Text is selected. An insert replaces it and a delete removes it, so nothing may
     /// delete "the characters before the cursor" on the strength of the shadow buffer.
+    ///
+    /// Asked only where something before the cursor could be deleted: a key that only
+    /// inserts replaces a selection whether the keyboard knows of it or not. What the
+    /// host answers is kept as what is known of the selection.
     private var hasSelection: Bool {
-        !(snapSelectedText() ?? "").isEmpty
+        let selected = !(hostSelectedText() ?? "").isEmpty
+        selection = selected ? .some : .none
+        return selected
+    }
+
+    // MARK: Glide and sweep records
+
+    /// The word a glide just typed, for Backspace to take out whole and for the bar to
+    /// swap for one of its alternates. Gone with the next edit or cursor move.
+    private struct GlideRecord {
+        /// The space that went in before the word, or nothing.
+        var prefix: String
+        /// The word as it stands in the text.
+        var word: String
+        /// What the bar offers, best first, each in the case it would be typed in.
+        var candidates: [String]
+        var documentID: String?
+        var cursorToken: UInt64
+        /// The edit generation it was made in: any edit after it retires it.
+        var generation: UInt64
+
+        var inserted: String { prefix + word }
+    }
+
+    private var glide: GlideRecord?
+
+    /// A swipe left from Delete, while the finger is still down.
+    private struct Sweep {
+        /// What each step took out, in the order it went: the last is nearest the cursor's
+        /// present place.
+        var chunks: [String] = []
+        /// Steps the finger took with nothing known to delete. They are walked back
+        /// first, so the words come back at the places they left from.
+        var emptySteps = 0
+        /// The character the key deleted as it went down. It belongs to the first word
+        /// the swipe takes, and comes back with it.
+        var seed: String?
+        var documentID: String?
+        var cursorToken: UInt64
+    }
+
+    private var sweep: Sweep?
+
+    /// What the last Delete swipe took out, for the Undo pill.
+    private struct SweepUndo {
+        var text: String
+        var documentID: String?
+        var cursorToken: UInt64
+        var generation: UInt64
+    }
+
+    private var sweepUndo: SweepUndo?
+
+    /// What the Delete key has taken out since it came down, one character and then
+    /// whatever its repeat took, while every part of it is known and nothing else has
+    /// happened. A swipe left that follows gives it back with the rest.
+    private struct TouchDeleted {
+        var text: String
+        var generation: UInt64
+    }
+
+    private var touchDeleted: TouchDeleted?
+    /// What the plain delete of the action in hand removed, as far as the shadow knew it.
+    /// Never kept past the action: `finish` lets it go.
+    private var lastRemoved: String?
+
+    /// Lets go of every piece of the user's text that is kept to be given back: the word
+    /// a glide typed and its alternates, what a Delete swipe has taken and its Undo pill,
+    /// and what the Delete key took out as it came down.
+    ///
+    /// Every way a session ends comes through here (another document, a field that
+    /// became secure or restricted, the keyboard going away, short memory), so nothing
+    /// typed or deleted in one field can be offered, or sit in memory, in the next.
+    private func forgetRememberedText() {
+        glide = nil
+        sweep = nil
+        sweepUndo = nil
+        touchDeleted = nil
+        lastRemoved = nil
+        // Not text to give back, but text all the same: neither outlives the session.
+        settled = nil
+        projectedContext = nil
+    }
+
+    /// The user's text this is holding to give back, piece by piece. For the tests, which
+    /// ask that it is empty once a session has ended. What the shadow buffer holds is not
+    /// counted: `shadowEngine` answers for that.
+    var rememberedText: [String] {
+        var held: [String] = []
+        if let glide { held += [glide.inserted] + glide.candidates }
+        if let sweep { held += sweep.chunks + [sweep.seed].compactMap { $0 } }
+        if let sweepUndo { held.append(sweepUndo.text) }
+        if let touchDeleted { held.append(touchDeleted.text) }
+        if let lastRemoved { held.append(lastRemoved) }
+        held += [trackpadBefore, trackpadAfter].compactMap { $0 }
+        return held.filter { !$0.isEmpty }
     }
     private var reconcilesSinceLocalEdit = 0
     private var trackpadBefore: String?
@@ -154,10 +381,8 @@ public final class YapTypingSessionCoordinator {
             lexicon: lexicon,
             learnedCorrections: learnedCorrections
         )
-        withProxySnapshot {
-            beginSession(now: now, resetCorrector: true)
-            refresh()
-        }
+        beginSession(now: now, resetCorrector: true)
+        refresh()
     }
 
     // MARK: - State the surface reads
@@ -168,33 +393,49 @@ public final class YapTypingSessionCoordinator {
     /// Return is disabled only when the field asked for that and neither the host nor the
     /// shadow buffer knows of any text.
     public var isReturnEnabled: Bool {
-        guard traits.enablesReturnKeyAutomatically else { return true }
-        if shadowEngine.isEnabled && !shadowEngine.shadow.tail.isEmpty { return true }
-        return snapHasTextRaw()
+        reads.hasText = nil
+        return returnEnabled()
     }
 
-    /// The text before the cursor that decisions are made from.
+    /// The host is only asked where its answer can matter: a field that switches Return
+    /// off while it is empty, with nothing in the shadow either.
+    private func returnEnabled() -> Bool {
+        let shadowHasText = !shadowEngine.shadow.tail.isEmpty
+        guard traits.enablesReturnKeyAutomatically, !shadowHasText else { return true }
+        return traits.isReturnEnabled(hostHasText: hostHasText(), shadowHasText: shadowHasText)
+    }
+
+    /// The text before the cursor that decisions are made from, as the host reports it
+    /// right now. Always asks the host.
     public var effectiveContext: YapEffectiveContext {
-        context()
+        reads = ProxySnapshot()
+        return hostContext()
     }
 
-    /// The character immediately before the cursor from the coordinator's local state,
-    /// without reading the host text proxy. `nil` in restricted fields or when unknown.
+    /// The text before the cursor as the last action left it: what the capital after it,
+    /// Return and the bar were decided from. Asks the host nothing after a key that typed.
+    public var typingContext: YapEffectiveContext {
+        beginRead()
+        return context()
+    }
+
+    /// The character before the cursor as the keyboard already has it, without ever
+    /// asking the host: what the last action worked out, what its edit left, or the end
+    /// of the shadow. For the hitbox model, which is asked at every touch-down. `nil` in a
+    /// secure or restricted field, where nothing is kept, and where nothing is known.
     public var lastKnownCharacterBeforeCursor: Character? {
         guard shadowEngine.isEnabled else { return nil }
-        if let projected = projectedContext, projected.generation == editGeneration {
-            return projected.text.last
-        }
+        if let settled { return settled.text.last }
+        if let projected = currentProjection() { return projected.text.last }
         return shadowEngine.shadow.tail.last
     }
 
     /// Recomputes the QuickType bar. In deferred mode, call this off the touch path.
     @discardableResult
     public func refreshQuickType() -> YapQuickTypeBarState {
-        withProxySnapshot {
-            quickType = computeQuickType()
-            return quickType
-        }
+        beginRead()
+        quickType = computeQuickType()
+        return quickType
     }
 
     /// Counts every change to the text, the cursor or the field. A bar computed for an older
@@ -207,8 +448,25 @@ public final class YapTypingSessionCoordinator {
     /// `publishQuickType(_:forGeneration:)`. `nil` where predictions are not allowed.
     public var quickTypeRequest: YapCorrectorContext? {
         guard policy.allowsPredictions, shadowEngine.isEnabled else { return nil }
-        let current = effectiveContextForDecision()
-        return correctorContext(text: current.text, startsAtFieldStart: current.startsAtFieldStart)
+        beginRead()
+        return correctorContext(context())
+    }
+
+    /// The last word before the cursor, when the cursor follows it directly or after
+    /// spaces: what a swipe's candidates may be weighed against. `nil` where nothing is
+    /// predicted.
+    public var previousWordHint: String? {
+        guard policy.allowsNextWordPrediction, shadowEngine.isEnabled else { return nil }
+        beginRead()
+        let text = context().text
+        let trimmed = String(text.reversed().drop(while: YapTextClass.isInlineSpace).reversed())
+        return YapKeyboardCorrectorEngine.trailingToken(in: trimmed)?.text
+    }
+
+    /// The bar the typing engine pins by itself: a swiped word's alternates, or the Undo
+    /// pill after a Delete swipe. `nil` when there is neither.
+    public var pinnedQuickType: YapQuickTypeBarState? {
+        pinnedBar()
     }
 
     /// Stores a bar computed elsewhere, unless the text, the cursor or the field has changed
@@ -219,11 +477,11 @@ public final class YapTypingSessionCoordinator {
     @discardableResult
     public func publishQuickType(_ state: YapQuickTypeBarState, forGeneration generation: UInt64) -> Bool {
         guard policy.allowsPredictions, shadowEngine.isEnabled else {
-            quickType = .suppressed
+            quickType = pinnedBar() ?? .suppressed
             return false
         }
         guard generation == editGeneration else { return false }
-        quickType = state
+        quickType = merged(state)
         return true
     }
 
@@ -245,235 +503,281 @@ public final class YapTypingSessionCoordinator {
     /// - Parameter isShiftChord: The key was reached by sliding off Shift.
     @discardableResult
     public func handleCharacter(_ input: String, now: TimeInterval, isShiftChord: Bool = false) -> YapTypingResult {
-        withProxySnapshot {
-            prepare(now: now)
-            guard !input.isEmpty else { return finish([.ignored]) }
-            backspace.end()
-
-            var text = input
-            if input.count == 1, let only = input.first, only.isLetter,
-               isShiftChord || shift.isUppercaseActive {
-                text = input.uppercased()
-            }
-
-            guard text.count == 1, let character = text.first, shadowEngine.isEnabled else {
-                // A restricted field, or a key that types several characters (".com"): as typed.
-                insert(text, now: now)
-                shadowEngine.invalidateTransientRecords()
-                punctuation.noteUnrelatedAction()
-                shift.consumeForInsertedCharacter(
-                    isLetter: text.contains(where: \.isLetter), isChord: isShiftChord
-                )
-                return finish(
-                    [.inserted],
-                    returnsToLettersLayer: YapSmartPunctuationEngine.returnsToLettersLayer(after: text)
-                )
-            }
-
-            var events: [YapTypingResult.Event] = [.inserted]
-            var current = context()
-            var applied: YapCorrectionDecision?
-            let isTrigger = Self.correctionTriggers.contains(character)
-            // Selection is only checked lazily when an operation could delete text before
-            // the cursor (correction trigger, auto-space eating, or double-hyphen dash).
-            // Ordinary letters skip `selectedText` IPC completely.
-            var cachedSelection: Bool?
-            func replacesSelection() -> Bool {
-                if let cachedSelection { return cachedSelection }
-                let value = hasSelection
-                cachedSelection = value
-                return value
-            }
-
-            // A sentence mark finishes the word before it, exactly as Space does.
-            if isTrigger, !replacesSelection(),
-               let decision = verifiedCorrection(in: current) {
-                replace(deleting: decision.original.count, inserting: decision.replacement, now: now)
-                applied = decision
-                events.append(decision.source == .textReplacement ? .textReplacementExpanded : .autocorrected)
-                current = Self.applyingReplace(to: current, deleting: decision.original.count, inserting: decision.replacement)
-            }
-
-            let autoSpace = shadowEngine.autoSpace
-            let canEatAutoSpace = autoSpace.active
-                && shadowEngine.isCurrent(documentID: autoSpace.documentID, cursorToken: autoSpace.cursorToken)
-                && YapSmartPunctuationEngine.eatsAutoSpace(character, typedByHand: autoSpace.typedByHand)
-                && !replacesSelection()
-                && verify(autoSpace.expectedTail).allowsDestructiveEdit
-            let canReplaceHyphen = character == "-" && current.text.last == "-"
-                && !replacesSelection()
-                && verify("-").allowsDestructiveEdit
-            let edit = punctuation.edit(
-                forCharacter: character,
-                contextBefore: current.text,
-                canEatAutoSpace: canEatAutoSpace,
-                canReplacePreviousHyphen: canReplaceHyphen,
-                traits: traits,
-                policy: policy
-            )
-            if edit.deleteBefore > 0 {
-                replace(deleting: edit.deleteBefore, inserting: edit.insert, now: now)
-                storeProjectedContext(from: current, deleting: edit.deleteBefore, inserting: edit.insert)
-            } else {
-                insert(edit.insert, now: now)
-                storeProjectedContext(from: current, deleting: 0, inserting: edit.insert)
-            }
-
-            shadowEngine.invalidateTransientRecords()
-            if edit.ateAutoSpace { events.append(.autoSpaceEaten) }
-            switch edit.transform {
-            case .none:
-                break
-            case .curlyQuote:
-                events.append(.curlyQuote)
-            case .smartDash:
-                events.append(.smartDash)
-                shadowEngine.smartDashUndo = SmartDashUndo(
-                    expectedTail: edit.insert,
-                    documentID: shadowEngine.shadow.documentID,
-                    cursorToken: shadowEngine.shadow.cursorToken,
-                    timestamp: now
-                )
-            }
-            if let applied {
-                shadowEngine.lastAutoReplacement = LastAutoReplacement(
-                    original: applied.original,
-                    replacement: applied.replacement,
-                    triggerSuffix: edit.insert,
-                    kind: applied.replacementKind,
-                    documentID: shadowEngine.shadow.documentID,
-                    cursorToken: shadowEngine.shadow.cursorToken,
-                    timestamp: now
-                )
-            }
-
-            if isTrigger || character.isWhitespace {
-                shift.handleSeparator()
-            }
-            shift.consumeForInsertedCharacter(isLetter: character.isLetter, isChord: isShiftChord)
-            return finish(events, returnsToLettersLayer: edit.returnsToLettersLayer)
+        if let result = typeLetterFromShadow(input, now: now, isShiftChord: isShiftChord) {
+            return result
         }
+        prepare(now: now)
+        guard !input.isEmpty else { return finish([.ignored]) }
+        backspace.end()
+
+        var text = input
+        if input.count == 1, let only = input.first, only.isLetter,
+           isShiftChord || shift.isUppercaseActive {
+            text = input.uppercased()
+        }
+
+        guard text.count == 1, let character = text.first, shadowEngine.isEnabled else {
+            // A restricted field, or a key that types several characters (".com"): as typed.
+            insert(text, now: now)
+            shadowEngine.invalidateTransientRecords()
+            punctuation.noteUnrelatedAction()
+            shift.consumeForInsertedCharacter(
+                isLetter: text.contains(where: \.isLetter), isChord: isShiftChord
+            )
+            return finish(
+                [.inserted],
+                returnsToLettersLayer: YapSmartPunctuationEngine.returnsToLettersLayer(after: text)
+            )
+        }
+
+        var events: [YapTypingResult.Event] = [.inserted]
+        var current = context()
+        var applied: YapCorrectionDecision?
+        let isTrigger = Self.correctionTriggers.contains(character)
+        // Typing over a selection replaces it. Nothing before it is touched. The host is
+        // only asked whether there is one where this key could delete something before
+        // the cursor (a correction, an eaten space, a dash): a key that only inserts does
+        // the same either way, and is spared the read.
+        var knownSelection: Bool?
+        func replacesSelection() -> Bool {
+            if let knownSelection { return knownSelection }
+            let value = hasSelection
+            knownSelection = value
+            return value
+        }
+
+        // A sentence mark finishes the word before it, exactly as Space does.
+        if isTrigger, currentGlide() == nil, !replacesSelection(),
+           let decision = verifiedCorrection(in: current) {
+            replace(deleting: decision.original.count, inserting: decision.replacement, now: now)
+            applied = decision
+            events.append(decision.source == .textReplacement ? .textReplacementExpanded : .autocorrected)
+            // What the replacement left, from the shadow or the projection: not the host.
+            current = context()
+        }
+
+        let autoSpace = shadowEngine.autoSpace
+        let canEatAutoSpace = autoSpace.active
+            && shadowEngine.isCurrent(documentID: autoSpace.documentID, cursorToken: autoSpace.cursorToken)
+            && YapSmartPunctuationEngine.eatsAutoSpace(character, typedByHand: autoSpace.typedByHand)
+            && !replacesSelection()
+            && verify(autoSpace.expectedTail).allowsDestructiveEdit
+        let canReplaceHyphen = character == "-" && current.text.last == "-"
+            && !replacesSelection()
+            && verify("-").allowsDestructiveEdit
+        let edit = punctuation.edit(
+            forCharacter: character,
+            contextBefore: current.text,
+            canEatAutoSpace: canEatAutoSpace,
+            canReplacePreviousHyphen: canReplaceHyphen,
+            traits: traits,
+            policy: policy
+        )
+        // A letter or digit typed straight after a swiped word starts the next word: the
+        // space between them goes in with it, as it would before another swipe.
+        let startsWordAfterGlide = edit.deleteBefore == 0
+            && (character.isLetter || character.isNumber)
+            && currentGlide().map { current.text.hasSuffix($0.word) } == true
+            && !replacesSelection()
+        if edit.deleteBefore > 0 {
+            replace(deleting: edit.deleteBefore, inserting: edit.insert, now: now)
+        } else {
+            insert((startsWordAfterGlide ? " " : "") + edit.insert, now: now)
+        }
+
+        shadowEngine.invalidateTransientRecords()
+        if edit.ateAutoSpace { events.append(.autoSpaceEaten) }
+        switch edit.transform {
+        case .none:
+            break
+        case .curlyQuote:
+            events.append(.curlyQuote)
+        case .smartDash:
+            events.append(.smartDash)
+            shadowEngine.smartDashUndo = SmartDashUndo(
+                expectedTail: edit.insert,
+                documentID: shadowEngine.shadow.documentID,
+                cursorToken: shadowEngine.shadow.cursorToken,
+                timestamp: now
+            )
+        }
+        if let applied {
+            shadowEngine.lastAutoReplacement = LastAutoReplacement(
+                original: applied.original,
+                replacement: applied.replacement,
+                triggerSuffix: edit.insert,
+                kind: applied.replacementKind,
+                documentID: shadowEngine.shadow.documentID,
+                cursorToken: shadowEngine.shadow.cursorToken,
+                timestamp: now
+            )
+        }
+
+        if isTrigger || character.isWhitespace {
+            shift.handleSeparator()
+        }
+        shift.consumeForInsertedCharacter(isLetter: character.isLetter, isChord: isShiftChord)
+        return finish(events, returnsToLettersLayer: edit.returnsToLettersLayer)
+    }
+
+    /// The fast path for a letter in running text: the character goes to the host first,
+    /// and nothing is asked of the host before it or after it.
+    ///
+    /// Taken only while the host was seen to agree with the shadow at the last look, no
+    /// text was selected then, and no Backspace is waiting on the host. A letter deletes
+    /// nothing, corrects nothing and eats no space, so none of what the slow path asks the
+    /// host for can change what it does: only when it appears. The capital it gets, the
+    /// Return key and the next bar are all worked out from the shadow, which the host's own
+    /// callback checks a moment later, off the touch path.
+    ///
+    /// Every so many letters the slow path is taken anyway, so a host that never calls
+    /// back is still looked at.
+    private func typeLetterFromShadow(_ input: String, now: TimeInterval, isShiftChord: Bool) -> YapTypingResult? {
+        guard input.count == 1, let base = input.first, base.isLetter,
+              shadowEngine.isEnabled, shadowEngine.hasBasis, hostAgreedAtLastLook,
+              selection == .none, deferredBackspace == nil, sweep == nil,
+              currentGlide() == nil, hostIsKeepingUp(now: now)
+        else { return nil }
+
+        let text = isShiftChord || shift.isUppercaseActive ? input.uppercased() : input
+        // "ß" has no single capital: the slow path types it as it always did.
+        guard text.count == 1 else { return nil }
+
+        reads = ProxySnapshot()
+        bridge.insertText(text)
+
+        // Everything from here on is bookkeeping, done after the character is on its way.
+        settled = nil
+        projectedContext = nil
+        trustsShadow = true
+        backspace.end()
+        shadowEngine.recordInsert(text, now: now)
+        noteLocalEdit()
+        punctuation.noteLetter()
+        shadowEngine.invalidateTransientRecords()
+        shift.consumeForInsertedCharacter(isLetter: true, isChord: isShiftChord)
+        return finish([.inserted])
+    }
+
+    /// Whether the host has shown every edit but the newest few. A host that has gone
+    /// `laggingHostGrace` without showing one is looked at again before anything more is
+    /// typed on the shadow's word alone.
+    private func hostIsKeepingUp(now: TimeInterval) -> Bool {
+        let pending = shadowEngine.shadow.pendingOperations
+        guard let oldest = pending.first else { return true }
+        return pending.count < YapTextShadow.maxPendingOperations - 2
+            && now - oldest.timestamp < YapTextShadowEngine.laggingHostGrace
     }
 
     /// Space was typed by hand. Finishes the word, or turns two spaces into a full stop.
     @discardableResult
     public func handleSpace(now: TimeInterval) -> YapTypingResult {
-        withProxySnapshot {
-            prepare(now: now)
-            backspace.end()
+        prepare(now: now)
+        backspace.end()
 
-            guard shadowEngine.isEnabled else {
-                insert(" ", now: now)
-                shift.handleSeparator()
-                return finish([.inserted], returnsToLettersLayer: true)
-            }
+        guard shadowEngine.isEnabled else {
+            insert(" ", now: now)
+            shift.handleSeparator()
+            return finish([.inserted], returnsToLettersLayer: true)
+        }
 
-            let current = context()
-            var events: [YapTypingResult.Event]
-            let replacesSelection = hasSelection
-            var firstSpaceVerified = false
-            if !replacesSelection, let first = punctuation.firstManualSpace {
-                firstSpaceVerified = shadowEngine.isCurrent(documentID: first.documentID, cursorToken: first.cursorToken)
-                    && verify(first.expectedTail).allowsDestructiveEdit
-            }
-            let spaceEdit = isDoubleSpacePeriodEnabled
-                ? punctuation.edit(
-                    forManualSpaceAt: now,
-                    contextBefore: current.text,
-                    firstSpaceVerified: firstSpaceVerified,
-                    traits: traits,
-                    policy: policy
-                )
-                : .space
+        let current = context()
+        var events: [YapTypingResult.Event]
+        let replacesSelection = hasSelection
+        var firstSpaceVerified = false
+        if !replacesSelection, let first = punctuation.firstManualSpace {
+            firstSpaceVerified = shadowEngine.isCurrent(documentID: first.documentID, cursorToken: first.cursorToken)
+                && verify(first.expectedTail).allowsDestructiveEdit
+        }
+        let spaceEdit = isDoubleSpacePeriodEnabled
+            ? punctuation.edit(
+                forManualSpaceAt: now,
+                contextBefore: current.text,
+                firstSpaceVerified: firstSpaceVerified,
+                traits: traits,
+                policy: policy
+            )
+            : .space
 
-            switch spaceEdit {
-            case .period(let deleteBefore, let inserted):
-                replace(deleting: deleteBefore, inserting: inserted, now: now)
-                storeProjectedContext(from: current, deleting: deleteBefore, inserting: inserted)
+        switch spaceEdit {
+        case .period(let deleteBefore, let inserted):
+            replace(deleting: deleteBefore, inserting: inserted, now: now)
+            shadowEngine.invalidateTransientRecords()
+            shadowEngine.autoPeriodUndo = AutoPeriodUndo(
+                expectedTail: inserted,
+                deleteCount: inserted.count,
+                documentID: shadowEngine.shadow.documentID,
+                cursorToken: shadowEngine.shadow.cursorToken,
+                timestamp: now
+            )
+            punctuation.noteUnrelatedAction()
+            events = [.doubleSpacePeriod]
+
+        case .space:
+            // A word that was swiped was chosen from the dictionary: it is not second-guessed.
+            if !replacesSelection, currentGlide() == nil, let decision = verifiedCorrection(in: current) {
+                replace(deleting: decision.original.count, inserting: decision.replacement + " ", now: now)
                 shadowEngine.invalidateTransientRecords()
-                shadowEngine.autoPeriodUndo = AutoPeriodUndo(
-                    expectedTail: inserted,
-                    deleteCount: inserted.count,
+                shadowEngine.lastAutoReplacement = LastAutoReplacement(
+                    original: decision.original,
+                    replacement: decision.replacement,
+                    triggerSuffix: " ",
+                    kind: decision.replacementKind,
                     documentID: shadowEngine.shadow.documentID,
                     cursorToken: shadowEngine.shadow.cursorToken,
                     timestamp: now
                 )
-                punctuation.noteUnrelatedAction()
-                events = [.doubleSpacePeriod]
-
-            case .space:
-                if !replacesSelection, let decision = verifiedCorrection(in: current) {
-                    replace(deleting: decision.original.count, inserting: decision.replacement + " ", now: now)
-                    storeProjectedContext(from: current, deleting: decision.original.count, inserting: decision.replacement + " ")
-                    shadowEngine.invalidateTransientRecords()
-                    shadowEngine.lastAutoReplacement = LastAutoReplacement(
-                        original: decision.original,
-                        replacement: decision.replacement,
-                        triggerSuffix: " ",
-                        kind: decision.replacementKind,
-                        documentID: shadowEngine.shadow.documentID,
-                        cursorToken: shadowEngine.shadow.cursorToken,
-                        timestamp: now
-                    )
-                    // The space went in with the replacement, so the next punctuation mark takes
-                    // it away again. It was still typed by hand: a second Space makes a full stop.
-                    markAutoSpace(after: decision.replacement, typedByHand: true)
-                    noteManualSpace(after: decision.replacement, now: now)
-                    events = [.inserted, decision.source == .textReplacement ? .textReplacementExpanded : .autocorrected]
-                } else {
-                    insert(" ", now: now)
-                    storeProjectedContext(from: current, deleting: 0, inserting: " ")
-                    shadowEngine.invalidateTransientRecords()
-                    noteManualSpace(after: current.text, now: now)
-                    events = [.inserted]
-                }
+                // The space went in with the replacement, so the next punctuation mark takes
+                // it away again. It was still typed by hand: a second Space makes a full stop.
+                markAutoSpace(after: decision.replacement, typedByHand: true)
+                noteManualSpace(after: decision.replacement, now: now)
+                events = [.inserted, decision.source == .textReplacement ? .textReplacementExpanded : .autocorrected]
+            } else {
+                insert(" ", now: now)
+                shadowEngine.invalidateTransientRecords()
+                noteManualSpace(after: current.text, now: now)
+                events = [.inserted]
             }
-
-            shift.handleSeparator()
-            return finish(events, returnsToLettersLayer: true)
         }
+
+        shift.handleSeparator()
+        return finish(events, returnsToLettersLayer: true)
     }
 
     /// Return was pressed. Does nothing while Return is disabled.
     @discardableResult
     public func handleReturn(now: TimeInterval) -> YapTypingResult {
-        withProxySnapshot {
-            prepare(now: now)
-            guard isReturnEnabled else { return finish([.ignored]) }
-            backspace.end()
+        prepare(now: now)
+        guard isReturnEnabled else { return finish([.ignored]) }
+        backspace.end()
 
-            var events: [YapTypingResult.Event] = [.inserted]
-            var applied: YapCorrectionDecision?
-            if shadowEngine.isEnabled {
-                let current = context()
-                if !hasSelection, let decision = verifiedCorrection(in: current) {
-                    replace(deleting: decision.original.count, inserting: decision.replacement + "\n", now: now)
-                    storeProjectedContext(from: current, deleting: decision.original.count, inserting: decision.replacement + "\n")
-                    applied = decision
-                    events.append(decision.source == .textReplacement ? .textReplacementExpanded : .autocorrected)
-                } else {
-                    insert("\n", now: now)
-                    storeProjectedContext(from: current, deleting: 0, inserting: "\n")
-                }
-            } else {
-                insert("\n", now: now)
-            }
-            shadowEngine.invalidateTransientRecords()
-            if let applied {
-                shadowEngine.lastAutoReplacement = LastAutoReplacement(
-                    original: applied.original,
-                    replacement: applied.replacement,
-                    triggerSuffix: "\n",
-                    kind: applied.replacementKind,
-                    documentID: shadowEngine.shadow.documentID,
-                    cursorToken: shadowEngine.shadow.cursorToken,
-                    timestamp: now
-                )
-            }
-            punctuation.noteUnrelatedAction()
-            shift.handleSeparator()
-            return finish(events, returnsToLettersLayer: true)
+        var events: [YapTypingResult.Event] = [.inserted]
+        var applied: YapCorrectionDecision?
+        // The text as `prepare` just saw it. What Return leaves is worked out from it.
+        let current: YapEffectiveContext? = shadowEngine.isEnabled ? context() : nil
+        if let current, !hasSelection, currentGlide() == nil,
+           let decision = verifiedCorrection(in: current) {
+            replace(deleting: decision.original.count, inserting: decision.replacement + "\n", now: now)
+            applied = decision
+            events.append(decision.source == .textReplacement ? .textReplacementExpanded : .autocorrected)
+        } else {
+            insert("\n", now: now)
         }
+        shadowEngine.invalidateTransientRecords()
+        if let applied {
+            shadowEngine.lastAutoReplacement = LastAutoReplacement(
+                original: applied.original,
+                replacement: applied.replacement,
+                triggerSuffix: "\n",
+                kind: applied.replacementKind,
+                documentID: shadowEngine.shadow.documentID,
+                cursorToken: shadowEngine.shadow.cursorToken,
+                timestamp: now
+            )
+        }
+        punctuation.noteUnrelatedAction()
+        shift.handleSeparator()
+        return finish(events, returnsToLettersLayer: true)
     }
 
     // MARK: - Backspace
@@ -482,94 +786,312 @@ public final class YapTypingSessionCoordinator {
     /// action is taken back first; otherwise one grapheme cluster is deleted.
     @discardableResult
     public func handleBackspaceDown(now: TimeInterval) -> YapTypingResult {
-        withProxySnapshot {
-            prepare(now: now)
-            punctuation.noteUnrelatedAction()
+        prepare(now: now)
+        punctuation.noteUnrelatedAction()
+        lastRemoved = nil
+        // How the text stands before the delete, from the look `prepare` just took. What
+        // the delete leaves is worked out from it, so nothing is asked of the host again.
+        if shadowEngine.isEnabled { _ = context() }
 
-            var events: [YapTypingResult.Event]
-            let preContext: YapEffectiveContext? = shadowEngine.isEnabled ? context() : nil
-            if let undo = pendingUndo(), !hasSelection {
-                let verification = verify(undo.expectedTail)
-                if verification.allowsDestructiveEdit {
-                    events = [perform(undo, now: now)]
-                } else if verification == .mismatch {
-                    events = [plainDelete(now: now, preContext: preContext)]
-                } else {
-                    // The host does not show the replacement. Wait for it rather than guess: if it
-                    // never does, this Backspace becomes one plain delete, never the undo.
-                    deferredBackspace = DeferredBackspace(
-                        attempts: 0,
-                        documentID: shadowEngine.shadow.documentID,
-                        cursorToken: shadowEngine.shadow.cursorToken
-                    )
-                    events = [.deferredBackspace]
-                }
+        var events: [YapTypingResult.Event]
+        if !hasSelection, let undo = pendingUndo() {
+            let verification = verify(undo.expectedTail)
+            if verification.allowsDestructiveEdit {
+                events = [perform(undo, now: now)]
+            } else if verification == .mismatch {
+                events = [plainDelete(now: now)]
             } else {
-                events = [plainDelete(now: now, preContext: preContext)]
+                // The host does not show the replacement. Wait for it rather than guess: if it
+                // never does, this Backspace becomes one plain delete, never the undo.
+                deferredBackspace = DeferredBackspace(
+                    attempts: 0,
+                    documentID: shadowEngine.shadow.documentID,
+                    cursorToken: shadowEngine.shadow.cursorToken
+                )
+                events = [.deferredBackspace]
             }
-
-            let delay = backspace.begin()
-            return finish(
-                events,
-                nextBackspaceDelay: delay,
-                needsReconcileRetry: deferredBackspace != nil
-            )
+        } else {
+            events = [plainDelete(now: now)]
         }
+
+        // What this press has taken out so far, for a swipe left that may follow it: the
+        // one character, or the swiped word it took back whole.
+        if events == [.deleted(graphemes: 1)], let removed = lastRemoved, removed.count == 1 {
+            touchDeleted = TouchDeleted(text: removed, generation: editGeneration)
+        } else if events == [.undidGlide], let removed = lastRemoved {
+            touchDeleted = TouchDeleted(text: removed, generation: editGeneration)
+        } else {
+            touchDeleted = nil
+        }
+
+        let delay = backspace.begin()
+        return finish(
+            events,
+            nextBackspaceDelay: delay,
+            needsReconcileRetry: deferredBackspace != nil
+        )
     }
 
     /// The repeat timer fired while Backspace is still down.
     @discardableResult
     public func handleBackspaceRepeat(now: TimeInterval) -> YapTypingResult {
-        withProxySnapshot {
-            prepare(now: now)
-            guard backspace.isActive else { return finish([.ignored]) }
+        prepare(now: now)
+        guard backspace.isActive else { return finish([.ignored]) }
 
-            let before = snapBefore()
-            let hasText = snapHasText(given: before)
-            let preContext = context()
-            let step = backspace.repeatTick(
-                observedContext: before,
-                hasText: hasText,
-                effectiveContext: preContext.text,
-                shadowHasContent: shadowEngine.isEnabled && !shadowEngine.shadow.tail.isEmpty
-            )
-            guard step.graphemesToDelete > 0 else {
-                return finish([.backspaceStopped], backspaceStep: step)
-            }
-
-            let hadSelection = hasSelection
-            if hadSelection {
-                bridge.deleteBackward()
-                invalidateProxySnapshot()
-                projectedContext = nil
-            } else {
-                for _ in 0..<step.graphemesToDelete {
-                    bridge.deleteBackward()
-                }
-                invalidateProxySnapshot()
-                shadowEngine.recordDelete(graphemes: step.graphemesToDelete, now: now)
-                noteLocalEdit()
-                if shadowEngine.isEnabled, preContext.text.count > step.graphemesToDelete || preContext.startsAtFieldStart {
-                    storeProjectedContext(from: preContext, deleting: step.graphemesToDelete, inserting: "")
-                }
-            }
-            shadowEngine.invalidateTransientRecords()
-            punctuation.noteUnrelatedAction()
-            return finish(
-                [.deleted(graphemes: step.graphemesToDelete)],
-                nextBackspaceDelay: step.nextDelay,
-                backspaceStep: step
-            )
+        let before = hostBefore()
+        let current = context()
+        let step = backspace.repeatTick(
+            observedContext: before,
+            hasText: hostHasText(given: before),
+            effectiveContext: current.text,
+            shadowHasContent: shadowEngine.isEnabled && !shadowEngine.shadow.tail.isEmpty
+        )
+        guard step.graphemesToDelete > 0 else {
+            return finish([.backspaceStopped], backspaceStep: step)
         }
+
+        if hasSelection {
+            bridge.deleteBackward()
+            forgetTextReads()
+            projectedContext = nil
+            selection = .none
+            touchDeleted = nil
+        } else {
+            let earlier = touchDeleted.flatMap { $0.generation == editGeneration ? $0.text : nil }
+            for _ in 0..<step.graphemesToDelete {
+                bridge.deleteBackward()
+            }
+            forgetTextReads()
+            let removed = shadowEngine.recordDelete(graphemes: step.graphemesToDelete, now: now)
+            noteLocalEdit()
+            project(from: current, deleting: step.graphemesToDelete, inserting: "")
+            // Still the whole of what this press took out, while every part of it is known.
+            if let earlier, removed.count == step.graphemesToDelete {
+                touchDeleted = TouchDeleted(text: removed + earlier, generation: editGeneration)
+            } else {
+                touchDeleted = nil
+            }
+        }
+        shadowEngine.invalidateTransientRecords()
+        punctuation.noteUnrelatedAction()
+        return finish(
+            [.deleted(graphemes: step.graphemesToDelete)],
+            nextBackspaceDelay: step.nextDelay,
+            backspaceStep: step
+        )
     }
 
     /// Backspace was released or its touch was cancelled.
     @discardableResult
     public func handleBackspaceUp(now: TimeInterval) -> YapTypingResult {
-        withProxySnapshot {
-            backspace.end()
-            return finish([])
+        beginPassiveAction()
+        backspace.end()
+        return finish([])
+    }
+
+    // MARK: - Delete swipe
+
+    /// How far one step of a Delete swipe may reach back. A word longer than this goes in
+    /// two steps: a step is one move of the finger, and must not stall it.
+    public static let sweepStepLimit = 48
+    /// How much of the swept text the Undo pill shows.
+    public static let sweepUndoLabelLimit = 18
+
+    /// The finger on Delete slid left: the key stops repeating and takes out a word for
+    /// every step the finger goes on, putting one back for every step it comes back.
+    ///
+    /// Nothing is swept in a secure or restricted field: the words would have to be
+    /// remembered to be put back, and nothing typed there is.
+    @discardableResult
+    public func handleBackspaceSweepBegan(now: TimeInterval) -> YapTypingResult {
+        prepare(now: now)
+        backspace.end()
+        punctuation.noteUnrelatedAction()
+        guard shadowEngine.isEnabled else {
+            sweep = nil
+            return finish([.ignored], reevaluatesAutoCap: false, refreshesQuickType: false)
         }
+        var seed: String?
+        if let touchDeleted, touchDeleted.generation == editGeneration {
+            seed = touchDeleted.text
+        }
+        touchDeleted = nil
+        sweep = Sweep(
+            seed: seed,
+            documentID: shadowEngine.shadow.documentID,
+            cursorToken: shadowEngine.shadow.cursorToken
+        )
+        return finish([], reevaluatesAutoCap: false, refreshesQuickType: false)
+    }
+
+    /// The swiping finger went one step further left: the word before the cursor goes,
+    /// with the spaces after it.
+    @discardableResult
+    public func handleBackspaceSweepDelete(now: TimeInterval) -> YapTypingResult {
+        prepare(now: now)
+        guard var active = currentSweep() else {
+            return finish([.ignored], reevaluatesAutoCap: false, refreshesQuickType: false)
+        }
+        let current = context()
+        var count = 0
+        // Only text that is known: what the host shows, or what the shadow typed there.
+        if !hasSelection, current.source != .unknown, current.relation != .contradictory {
+            count = min(YapBackspaceEngine.wordDeletionLength(in: current.text), Self.sweepStepLimit)
+        }
+        guard count > 0 else {
+            active.emptySteps += 1
+            sweep = active
+            return finish([.ignored], reevaluatesAutoCap: false, refreshesQuickType: false)
+        }
+        let chunk = String(current.text.suffix(count))
+        for _ in 0..<count {
+            bridge.deleteBackward()
+        }
+        forgetTextReads()
+        selection = .none
+        shadowEngine.recordDelete(graphemes: count, now: now)
+        shadowEngine.invalidateTransientRecords()
+        noteLocalEdit()
+        project(from: current, deleting: count, inserting: "")
+        active.chunks.append(chunk)
+        sweep = active
+        return finish([.sweepDeleted(graphemes: count)])
+    }
+
+    /// The swiping finger came one step back to the right: the last word it took goes
+    /// back in, exactly as it was.
+    @discardableResult
+    public func handleBackspaceSweepRestore(now: TimeInterval) -> YapTypingResult {
+        prepare(now: now)
+        guard var active = currentSweep() else {
+            return finish([.ignored], reevaluatesAutoCap: false, refreshesQuickType: false)
+        }
+        if active.emptySteps > 0 {
+            active.emptySteps -= 1
+            sweep = active
+            return finish([.ignored], reevaluatesAutoCap: false, refreshesQuickType: false)
+        }
+        guard !hasSelection, var chunk = active.chunks.popLast() else {
+            return finish([.ignored], reevaluatesAutoCap: false, refreshesQuickType: false)
+        }
+        if active.chunks.isEmpty, let seed = active.seed {
+            // All the way back: what the key took as it came down returns with the first
+            // word, so a swipe that is walked back leaves the text as it found it.
+            chunk += seed
+            active.seed = nil
+        }
+        insert(chunk, now: now)
+        shadowEngine.invalidateTransientRecords()
+        sweep = active
+        return finish([.sweepRestored(graphemes: chunk.count)])
+    }
+
+    /// The swiping finger lifted, or its touch was cancelled. What it took stays out, and
+    /// the bar offers it back until the next edit or cursor move.
+    @discardableResult
+    public func handleBackspaceSweepEnded(now: TimeInterval) -> YapTypingResult {
+        beginPassiveAction()
+        backspace.end()
+        let ended = currentSweep()
+        sweep = nil
+        guard let active = ended, !active.chunks.isEmpty else { return finish([]) }
+        sweepUndo = SweepUndo(
+            text: active.chunks.reversed().joined() + (active.seed ?? ""),
+            documentID: active.documentID,
+            cursorToken: active.cursorToken,
+            generation: editGeneration
+        )
+        return finish([])
+    }
+
+    /// What the Undo pill says for a swept block: its first words, in quotation marks.
+    public static func sweepUndoLabel(for text: String) -> String {
+        let flat = text.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        guard flat.count > sweepUndoLabelLimit else { return "Undo “\(flat)”" }
+        var head = String(flat.prefix(sweepUndoLabelLimit - 1))
+        while let last = head.last, last.isWhitespace { head.removeLast() }
+        return "Undo “\(head)…”"
+    }
+
+    // MARK: - Glide
+
+    /// A word was swiped. The best candidate goes in at once, after a space where the
+    /// text before the cursor ends in a word or closing punctuation, and the bar offers
+    /// the others in its place.
+    ///
+    /// - Parameter candidates: The decoder's words, best first, as the lexicon writes
+    ///   them. Shift and Caps Lock are applied here.
+    @discardableResult
+    public func handleGlide(candidates: [String], now: TimeInterval) -> YapTypingResult {
+        prepare(now: now)
+        backspace.end()
+        guard !policy.isRestricted else { return finish([.ignored]) }
+
+        let current = context()
+        let replacesSelection = hasSelection
+        let prefix = !replacesSelection && Self.needsSpaceBeforeWord(after: current.text) ? " " : ""
+        // The space that goes in first may be what starts a sentence: "Done." and then a
+        // swiped word is "Done. Thanks", as it would be had Space been pressed.
+        let startsSentence = !prefix.isEmpty && shift.state == .off && YapAutoCapEvaluator.shouldCapitalize(
+            contextBefore: current.text + prefix,
+            startsAtFieldStart: current.startsAtFieldStart,
+            traits: traits,
+            policy: policy
+        )
+
+        var shaped: [String] = []
+        for candidate in candidates where !candidate.isEmpty {
+            let word = shapedForShift(candidate, capitalizes: startsSentence)
+            if !shaped.contains(word) { shaped.append(word) }
+        }
+        guard let word = shaped.first else { return finish([.ignored]) }
+
+        insert(prefix + word, now: now)
+        shadowEngine.invalidateTransientRecords()
+        punctuation.noteUnrelatedAction()
+        shift.consumeForInsertedCharacter(isLetter: true)
+        if shadowEngine.isEnabled {
+            glide = GlideRecord(
+                prefix: prefix,
+                word: word,
+                candidates: Array(shaped.prefix(3)),
+                documentID: shadowEngine.shadow.documentID,
+                cursorToken: shadowEngine.shadow.cursorToken,
+                generation: editGeneration
+            )
+        }
+        return finish([.glideInserted])
+    }
+
+    /// Whether a word that starts here needs a space put before it: the text ends in a
+    /// word, an emoji or punctuation that closes. Never at the start of the field, after
+    /// whitespace, after anything that opens (a bracket, an opening quote) or after a mark
+    /// a word is written against, as in `@name`, `#tag`, `well-known` and `a/b`.
+    public static func needsSpaceBeforeWord(after contextBefore: String) -> Bool {
+        guard let last = contextBefore.last else { return false }
+        if last.isWhitespace || YapTextClass.openingDelimiters.contains(last) { return false }
+        if YapTextClass.isEmoji(last) { return true }
+        if last.isLetter || last.isNumber { return true }
+        if last == "\"" || last == "'" {
+            // A straight quote closes when it follows something, and opens otherwise.
+            guard let previous = contextBefore.dropLast().last else { return false }
+            return !previous.isWhitespace && !YapTextClass.openingDelimiters.contains(previous)
+        }
+        return wordClosers.contains(last)
+    }
+
+    /// Punctuation a new word stands a space away from.
+    private static let wordClosers: Set<Character> = [
+        ".", ",", "!", "?", ";", ":", ")", "]", "}", "”", "’", "»", "…", "%"
+    ]
+
+    /// A swiped word in the case Shift asks for: capitals under Caps Lock, a capital first
+    /// letter where the next letter would be one. A word with capitals of its own keeps them.
+    private func shapedForShift(_ word: String, capitalizes: Bool = false) -> String {
+        if shift.state == .capsLock { return word.uppercased() }
+        guard capitalizes || shift.isUppercaseActive, let first = word.first, first.isLowercase
+        else { return word }
+        return first.uppercased() + word.dropFirst()
     }
 
     // MARK: - Suggestions
@@ -578,6 +1100,7 @@ public final class YapTypingSessionCoordinator {
     @discardableResult
     public func handleSuggestionTap(slot: Int, now: TimeInterval) -> YapTypingResult {
         guard quickType.slots.indices.contains(slot), let candidate = quickType.slots[slot] else {
+            beginAction()
             return finish([.ignored])
         }
         return handleSuggestionTap(candidate, now: now)
@@ -587,72 +1110,93 @@ public final class YapTypingSessionCoordinator {
     /// by a space of Yap's own, which the next punctuation mark takes away again.
     @discardableResult
     public func handleSuggestionTap(_ candidate: YapQuickTypeCandidate, now: TimeInterval) -> YapTypingResult {
-        withProxySnapshot {
-            prepare(now: now)
-            backspace.end()
-            guard policy.allowsPredictions, shadowEngine.isEnabled else { return finish([.ignored]) }
-
-            // With text selected there is no word under the cursor to replace.
-            let current = context()
-            let replacesSelection = hasSelection
-            let token = replacesSelection ? nil : YapKeyboardCorrectorEngine.trailingToken(in: current.text)
-            var events: [YapTypingResult.Event] = [.suggestionAccepted]
-
-            switch candidate.kind {
-            case .undo:
-                guard !replacesSelection, let replacement = shadowEngine.lastAutoReplacement,
-                      shadowEngine.isCurrent(documentID: replacement.documentID, cursorToken: replacement.cursorToken),
-                      verify(replacement.expectedTail).allowsDestructiveEdit
-                else { return finish([.ignored]) }
-                let restored = replacement.original + replacement.triggerSuffix
-                replace(
-                    deleting: replacement.expectedTail.count,
-                    inserting: restored,
-                    now: now
-                )
-                storeProjectedContext(from: current, deleting: replacement.expectedTail.count, inserting: restored)
-                shadowEngine.invalidateTransientRecords()
-                corrector.suppress(replacement.original)
-                events = [.undidReplacement]
-
-            case .verbatim:
-                guard let token else { return finish([.ignored]) }
-                corrector.suppress(token.text)
-                insert(" ", now: now)
-                storeProjectedContext(from: current, deleting: 0, inserting: " ")
-                shadowEngine.invalidateTransientRecords()
-                markAutoSpace(after: token.text)
-
-            case .nextWord where token == nil:
-                insert(candidate.text + " ", now: now)
-                storeProjectedContext(from: current, deleting: 0, inserting: candidate.text + " ")
-                shadowEngine.invalidateTransientRecords()
-                corrector.noteAccepted(candidate.text)
-                markAutoSpace(after: candidate.text)
-
-            case .nextWord, .correction, .completion, .contraction, .textReplacement, .learnedTerm:
-                guard let token, verify(token.text).allowsDestructiveEdit else { return finish([.ignored]) }
-                replace(deleting: token.text.count, inserting: candidate.text + " ", now: now)
-                storeProjectedContext(from: current, deleting: token.text.count, inserting: candidate.text + " ")
-                shadowEngine.invalidateTransientRecords()
-                shadowEngine.lastAutoReplacement = LastAutoReplacement(
-                    original: token.text,
-                    replacement: candidate.text,
-                    triggerSuffix: " ",
-                    kind: candidate.kind == .textReplacement ? .textReplacement : .suggestion,
-                    documentID: shadowEngine.shadow.documentID,
-                    cursorToken: shadowEngine.shadow.cursorToken,
-                    timestamp: now
-                )
-                corrector.noteAccepted(candidate.text)
-                markAutoSpace(after: candidate.text)
+        prepare(now: now)
+        backspace.end()
+        // The Undo pill is no prediction: it is there wherever a Delete swipe was.
+        if candidate.kind == .restoreDeleted {
+            guard !hasSelection, let undo = currentSweepUndo(), undo.text == candidate.text else {
+                return finish([.ignored])
             }
-
+            sweepUndo = nil
+            insert(undo.text, now: now)
+            shadowEngine.invalidateTransientRecords()
             punctuation.noteUnrelatedAction()
-            shift.handleSeparator()
-            shift.consumeForInsertedCharacter(isLetter: true)
-            return finish(events)
+            return finish([.sweepUndone])
         }
+        guard policy.allowsPredictions, shadowEngine.isEnabled else { return finish([.ignored]) }
+
+        if candidate.kind == .glide {
+            // One of the other words the swipe could have been: it takes the place of the
+            // one that went in, once the host shows that word before the cursor.
+            guard !hasSelection, var record = currentGlide(), record.candidates.contains(candidate.text),
+                  candidate.text != record.word, verify(record.word).allowsDestructiveEdit
+            else { return finish([.ignored]) }
+            replace(deleting: record.word.count, inserting: candidate.text, now: now)
+            shadowEngine.invalidateTransientRecords()
+            punctuation.noteUnrelatedAction()
+            record.word = candidate.text
+            record.generation = editGeneration
+            glide = record
+            return finish([.glideReplaced])
+        }
+
+        // With text selected there is no word under the cursor to replace.
+        let token = hasSelection ? nil : YapKeyboardCorrectorEngine.trailingToken(in: context().text)
+        var events: [YapTypingResult.Event] = [.suggestionAccepted]
+
+        switch candidate.kind {
+        case .undo:
+            guard !hasSelection, let replacement = shadowEngine.lastAutoReplacement,
+                  shadowEngine.isCurrent(documentID: replacement.documentID, cursorToken: replacement.cursorToken),
+                  verify(replacement.expectedTail).allowsDestructiveEdit
+            else { return finish([.ignored]) }
+            replace(
+                deleting: replacement.expectedTail.count,
+                inserting: replacement.original + replacement.triggerSuffix,
+                now: now
+            )
+            shadowEngine.invalidateTransientRecords()
+            corrector.suppress(replacement.original)
+            events = [.undidReplacement]
+
+        case .verbatim:
+            guard let token else { return finish([.ignored]) }
+            corrector.suppress(token.text)
+            insert(" ", now: now)
+            shadowEngine.invalidateTransientRecords()
+            markAutoSpace(after: token.text)
+
+        case .nextWord where token == nil:
+            insert(candidate.text + " ", now: now)
+            shadowEngine.invalidateTransientRecords()
+            corrector.noteAccepted(candidate.text)
+            markAutoSpace(after: candidate.text)
+
+        case .glide, .restoreDeleted:
+            // Dealt with above.
+            return finish([.ignored])
+
+        case .nextWord, .correction, .completion, .contraction, .textReplacement, .learnedTerm:
+            guard let token, verify(token.text).allowsDestructiveEdit else { return finish([.ignored]) }
+            replace(deleting: token.text.count, inserting: candidate.text + " ", now: now)
+            shadowEngine.invalidateTransientRecords()
+            shadowEngine.lastAutoReplacement = LastAutoReplacement(
+                original: token.text,
+                replacement: candidate.text,
+                triggerSuffix: " ",
+                kind: candidate.kind == .textReplacement ? .textReplacement : .suggestion,
+                documentID: shadowEngine.shadow.documentID,
+                cursorToken: shadowEngine.shadow.cursorToken,
+                timestamp: now
+            )
+            corrector.noteAccepted(candidate.text)
+            markAutoSpace(after: candidate.text)
+        }
+
+        punctuation.noteUnrelatedAction()
+        shift.handleSeparator()
+        shift.consumeForInsertedCharacter(isLetter: true)
+        return finish(events)
     }
 
     // MARK: - Shift
@@ -660,30 +1204,29 @@ public final class YapTypingSessionCoordinator {
     /// Shift was tapped.
     @discardableResult
     public func handleShiftTap(now: TimeInterval) -> YapTypingResult {
-        withProxySnapshot {
-            let needsAutoCapCheck = shift.state == .manualOnce || shift.state == .capsLock
-            shift.handleShiftTap(now: now, autoCapWouldApply: needsAutoCapCheck ? autoCapWouldApply() : false)
-            return finish([.shiftChanged], reevaluatesAutoCap: false)
-        }
+        beginPassiveAction()
+        // Only a Shift that is being let go asks whether the next letter is a capital
+        // anyway: a Shift that is being put on does not look at the text at all.
+        let needsAutoCapCheck = shift.state == .manualOnce || shift.state == .capsLock
+        shift.handleShiftTap(now: now, autoCapWouldApply: needsAutoCapCheck ? autoCapWouldApply() : false)
+        return finish([.shiftChanged], reevaluatesAutoCap: false)
     }
 
     /// A finger came down on Shift. Letters typed while it stays down are capitals.
     @discardableResult
     public func handleShiftHoldBegan(now: TimeInterval) -> YapTypingResult {
-        withProxySnapshot {
-            shift.beginHold()
-            return finish([.shiftChanged], reevaluatesAutoCap: false)
-        }
+        beginPassiveAction()
+        shift.beginHold()
+        return finish([.shiftChanged], reevaluatesAutoCap: false)
     }
 
     /// The finger left Shift. With nothing typed meanwhile, this is a tap.
     @discardableResult
     public func handleShiftHoldEnded(now: TimeInterval) -> YapTypingResult {
-        withProxySnapshot {
-            let needsAutoCapCheck = shift.state == .manualOnce || shift.state == .capsLock
-            shift.endHold(now: now, autoCapWouldApply: needsAutoCapCheck ? autoCapWouldApply() : false)
-            return finish([.shiftChanged], reevaluatesAutoCap: false)
-        }
+        beginPassiveAction()
+        let needsAutoCapCheck = shift.state == .manualOnce || shift.state == .capsLock
+        shift.endHold(now: now, autoCapWouldApply: needsAutoCapCheck ? autoCapWouldApply() : false)
+        return finish([.shiftChanged], reevaluatesAutoCap: false)
     }
 
     /// The Shift touch was cancelled: the system took it away, or the finger slid off the
@@ -691,79 +1234,83 @@ public final class YapTypingSessionCoordinator {
     /// as it would have been before the finger came down.
     @discardableResult
     public func handleShiftHoldCancelled(now: TimeInterval) -> YapTypingResult {
-        withProxySnapshot {
-            shift.cancelHold()
-            return finish([.shiftChanged])
-        }
+        beginPassiveAction()
+        shift.cancelHold()
+        return finish([.shiftChanged])
     }
 
     // MARK: - Trackpad
 
     /// The held Space became the trackpad. No space is inserted, now or when it ends.
+    ///
+    /// - Parameter slides: The finger slid along Space instead of holding it still. The
+    ///   cursor then moves one character for every `YapTrackpadEngine.slidePointsPerCharacter`
+    ///   of travel, whatever the speed, so it stays under the finger.
     @discardableResult
-    public func handleTrackpadBegan(now: TimeInterval) -> YapTypingResult {
-        withProxySnapshot {
-            prepare(now: now)
-            backspace.end()
-            trackpad.activate(now: now)
-            readTrackpadContextBefore()
-            trackpadAfter = bridge.documentContextAfterInput
-            return finish([], reevaluatesAutoCap: false, refreshesQuickType: false)
-        }
+    public func handleTrackpadBegan(now: TimeInterval, slides: Bool = false) -> YapTypingResult {
+        prepare(now: now)
+        backspace.end()
+        trackpad.activate(
+            now: now, pointsPerCharacter: slides ? YapTrackpadEngine.slidePointsPerCharacter : nil
+        )
+        readTrackpadContextBefore()
+        trackpadAfter = hostAfter()
+        return finish([], reevaluatesAutoCap: false, refreshesQuickType: false)
     }
 
     /// The trackpad finger moved `deltaX` points since the last call.
     @discardableResult
     public func handleTrackpadDelta(deltaX: Double, now: TimeInterval) -> YapTypingResult {
-        withProxySnapshot {
-            guard trackpad.phase == .active else { return finish([.ignored], reevaluatesAutoCap: false, refreshesQuickType: false) }
+        beginAction()
+        guard trackpad.phase == .active else { return finish([.ignored], reevaluatesAutoCap: false, refreshesQuickType: false) }
 
-            // The view of the text taken when the trackpad began is walked locally, so a host
-            // that reports late cannot skew the offsets. It is read again only at its edges, and
-            // while a side is not known at all. A side that stays unknown moves nothing.
-            if deltaX < 0, trackpadBefore?.isEmpty ?? true {
-                readTrackpadContextBefore()
-            }
-            if deltaX > 0, trackpadAfter?.isEmpty ?? true {
-                trackpadAfter = bridge.documentContextAfterInput
-            }
-
-            let step = trackpad.accumulate(
-                deltaX: deltaX,
-                now: now,
-                contextBefore: trackpadBefore,
-                contextAfter: trackpadAfter,
-                contextBeforeIsWindow: trackpadBeforeIsWindow
-            )
-            guard step.utf16Offset != 0 else {
-                return finish([], trackpadStep: step, reevaluatesAutoCap: false, refreshesQuickType: false)
-            }
-
-            bridge.adjustTextPosition(byCharacterOffset: step.utf16Offset)
-            invalidateProxySnapshot()
-            projectedContext = nil
-            shadowEngine.recordCursorMove()
-            editGeneration &+= 1
-            shift.handleCursorMove()
-            punctuation.reset()
-            deferredBackspace = nil
-            advanceTrackpadView(by: step.graphemeSteps)
-            return finish([.cursorMoved], trackpadStep: step, reevaluatesAutoCap: false, refreshesQuickType: false)
+        // The view of the text taken when the trackpad began is walked locally, so a host
+        // that reports late cannot skew the offsets. It is read again only at its edges, and
+        // while a side is not known at all. A side that stays unknown moves nothing.
+        if deltaX < 0, trackpadBefore?.isEmpty ?? true {
+            readTrackpadContextBefore()
         }
+        if deltaX > 0, trackpadAfter?.isEmpty ?? true {
+            trackpadAfter = hostAfter()
+        }
+
+        let step = trackpad.accumulate(
+            deltaX: deltaX,
+            now: now,
+            contextBefore: trackpadBefore,
+            contextAfter: trackpadAfter,
+            contextBeforeIsWindow: trackpadBeforeIsWindow
+        )
+        guard step.utf16Offset != 0 else {
+            return finish([], trackpadStep: step, reevaluatesAutoCap: false, refreshesQuickType: false)
+        }
+
+        bridge.adjustTextPosition(byCharacterOffset: step.utf16Offset)
+        forgetTextReads()
+        // Moving the cursor leaves nothing selected, and nothing known of what is before it.
+        selection = .none
+        hostAgreedAtLastLook = false
+        settled = nil
+        projectedContext = nil
+        shadowEngine.recordCursorMove()
+        editGeneration &+= 1
+        shift.handleCursorMove()
+        punctuation.reset()
+        deferredBackspace = nil
+        advanceTrackpadView(by: step.graphemeSteps)
+        return finish([.cursorMoved], trackpadStep: step, reevaluatesAutoCap: false, refreshesQuickType: false)
     }
 
     /// The trackpad touch ended or was cancelled.
     @discardableResult
     public func handleTrackpadEnded(now: TimeInterval) -> YapTypingResult {
-        withProxySnapshot {
-            trackpad.end()
-            trackpadBefore = nil
-            trackpadBeforeIsWindow = false
-            trackpadAfter = nil
-            projectedContext = nil
-            let outcome = reconcile(now: now)
-            return finish([], reconcile: outcome)
-        }
+        beginAction()
+        trackpad.end()
+        trackpadBefore = nil
+        trackpadBeforeIsWindow = false
+        trackpadAfter = nil
+        let outcome = reconcile(now: now)
+        return finish([], reconcile: outcome)
     }
 
     // MARK: - Host and lifecycle
@@ -772,28 +1319,26 @@ public final class YapTypingSessionCoordinator {
     /// run loop. Compares the host with the shadow buffer and settles a waiting Backspace.
     @discardableResult
     public func handleHostCallback(now: TimeInterval) -> YapTypingResult {
-        withProxySnapshot {
-            projectedContext = nil
-            if snapDocumentID() != shadowEngine.shadow.documentID {
-                beginSession(now: now, resetCorrector: true)
-                return finish([.wiped], reconcile: .rebuiltFromHost)
-            }
-            // Before the journal is reconciled: a rebuild makes the shadow agree with whatever
-            // the host shows, and a cursor that moved would no longer be told apart.
-            cancelDeferredBackspaceIfTheCursorChanged()
-            let outcome = reconcile(now: now)
-            reconcilesSinceLocalEdit += 1
-
-            var events: [YapTypingResult.Event] = []
-            if let settled = settleDeferredBackspace(now: now) {
-                events.append(settled)
-            }
-            var needsRetry = deferredBackspace != nil
-            if case .lagging = outcome, reconcilesSinceLocalEdit <= YapTextShadowEngine.maxMismatchRetries {
-                needsRetry = true
-            }
-            return finish(events, reconcile: outcome, needsReconcileRetry: needsRetry)
+        beginAction()
+        if hostDocumentID() != shadowEngine.shadow.documentID {
+            beginSession(now: now, resetCorrector: true)
+            return finish([.wiped], reconcile: .rebuiltFromHost)
         }
+        // Before the journal is reconciled: a rebuild makes the shadow agree with whatever
+        // the host shows, and a cursor that moved would no longer be told apart.
+        cancelDeferredBackspaceIfTheCursorChanged()
+        let outcome = reconcile(now: now)
+        reconcilesSinceLocalEdit += 1
+
+        var events: [YapTypingResult.Event] = []
+        if let settled = settleDeferredBackspace(now: now) {
+            events.append(settled)
+        }
+        var needsRetry = deferredBackspace != nil
+        if case .lagging = outcome, reconcilesSinceLocalEdit <= YapTextShadowEngine.maxMismatchRetries {
+            needsRetry = true
+        }
+        return finish(events, reconcile: outcome, needsReconcileRetry: needsRetry)
     }
 
     /// Nothing was typed for `YapTextShadowEngine.idleReconcileInterval`.
@@ -805,16 +1350,16 @@ public final class YapTypingSessionCoordinator {
     /// The cursor was moved by something other than the trackpad.
     @discardableResult
     public func handleCursorMoved(now: TimeInterval) -> YapTypingResult {
-        withProxySnapshot {
-            projectedContext = nil
-            shadowEngine.recordCursorMove()
-            editGeneration &+= 1
-            shift.handleCursorMove()
-            punctuation.reset()
-            deferredBackspace = nil
-            let outcome = reconcile(now: now)
-            return finish([.cursorMoved], reconcile: outcome)
-        }
+        beginAction()
+        hostAgreedAtLastLook = false
+        selection = .unknown
+        shadowEngine.recordCursorMove()
+        editGeneration &+= 1
+        shift.handleCursorMove()
+        punctuation.reset()
+        deferredBackspace = nil
+        let outcome = reconcile(now: now)
+        return finish([.cursorMoved], reconcile: outcome)
     }
 
     /// The field's traits changed without the document changing.
@@ -823,44 +1368,48 @@ public final class YapTypingSessionCoordinator {
     /// one still on its way from the serial queue is refused when it arrives.
     @discardableResult
     public func handleTraitsChanged(_ traits: YapTextFieldTraits, now: TimeInterval) -> YapTypingResult {
-        withProxySnapshot {
-            guard traits != self.traits else { return finish([]) }
-            let wasShadowed = policy.allowsShadowBuffer
-            let becameSecure = !self.traits.isSecureTextEntry && traits.isSecureTextEntry
-            self.traits = traits
-            policy = traits.policy
-            projectedContext = nil
-            editGeneration &+= 1
-            quickType = policy.allowsPredictions && policy.allowsShadowBuffer ? .empty : .suppressed
-            if wasShadowed != policy.allowsShadowBuffer {
-                // The field became secure or restricted, or stopped being so: start clean.
-                // Entering a secure field also wipes session suppressions and accepted words.
-                beginSession(now: now, resetCorrector: traits.isSecureTextEntry)
-                return finish([.wiped])
-            }
-            if becameSecure {
-                corrector.resetSession()
-            }
-            return finish([])
+        beginAction()
+        guard traits != self.traits else { return finish([]) }
+        let wasShadowed = policy.allowsShadowBuffer
+        let becameSecure = !self.traits.isSecureTextEntry && traits.isSecureTextEntry
+        self.traits = traits
+        policy = traits.policy
+        editGeneration &+= 1
+        quickType = policy.allowsPredictions && policy.allowsShadowBuffer ? .empty : .suppressed
+        if wasShadowed != policy.allowsShadowBuffer {
+            // The field became secure or restricted, or stopped being so: start clean.
+            // Whatever was held to be given back (a swiped word, swept words, the Undo
+            // pill) goes with the old session, a swipe still under a finger too. Going
+            // into a secure field also wipes the words restored and accepted this session.
+            beginSession(now: now, resetCorrector: traits.isSecureTextEntry)
+            return finish([.wiped])
         }
+        if becameSecure {
+            corrector.resetSession()
+        }
+        // Any other change is a new generation: `finish` lets go of the swiped word, the
+        // Undo pill and the Delete key's last character, none of which stands any longer.
+        return finish([])
     }
 
     /// The focused field or document changed, or the keyboard appeared.
     @discardableResult
     public func handleDocumentChanged(traits: YapTextFieldTraits, now: TimeInterval) -> YapTypingResult {
-        withProxySnapshot {
-            self.traits = traits
-            policy = traits.policy
-            beginSession(now: now, resetCorrector: true)
-            return finish([.wiped])
-        }
+        beginAction()
+        self.traits = traits
+        policy = traits.policy
+        beginSession(now: now, resetCorrector: true)
+        return finish([.wiped])
     }
 
     /// The keyboard is going away, or memory is short. Everything typed is forgotten.
     @discardableResult
     public func handleDisappear() -> YapTypingResult {
+        beginAction()
+        hostAgreedAtLastLook = false
+        selection = .unknown
+        forgetRememberedText()
         shadowEngine.wipe()
-        projectedContext = nil
         editGeneration &+= 1
         corrector.resetSession()
         punctuation.reset()
@@ -877,157 +1426,10 @@ public final class YapTypingSessionCoordinator {
 
     // MARK: - Internals
 
-    @inline(__always)
-    private func withProxySnapshot<T>(_ body: () -> T) -> T {
-        let alreadyActive = activeSnapshot != nil
-        if !alreadyActive {
-            activeSnapshot = ProxySnapshot()
-        }
-        defer {
-            if !alreadyActive {
-                activeSnapshot = nil
-            }
-        }
-        return body()
-    }
-
-    @inline(__always)
-    private func invalidateProxySnapshot() {
-        if activeSnapshot != nil {
-            activeSnapshot = ProxySnapshot()
-        }
-    }
-
-    private func snapDocumentID() -> String? {
-        if var snap = activeSnapshot {
-            if !snap.hasDocumentID {
-                snap.documentID = bridge.documentIdentifier
-                snap.hasDocumentID = true
-                activeSnapshot = snap
-            }
-            return snap.documentID
-        }
-        return bridge.documentIdentifier
-    }
-
-    private func snapBefore() -> String? {
-        if var snap = activeSnapshot {
-            if !snap.hasBefore {
-                snap.before = bridge.documentContextBeforeInput
-                snap.hasBefore = true
-                activeSnapshot = snap
-            }
-            return snap.before
-        }
-        return bridge.documentContextBeforeInput
-    }
-
-    private func snapHasTextRaw() -> Bool {
-        if var snap = activeSnapshot {
-            if !snap.hasHasText {
-                snap.hasTextValue = bridge.hasText
-                snap.hasHasText = true
-                activeSnapshot = snap
-            }
-            return snap.hasTextValue
-        }
-        return bridge.hasText
-    }
-
-    /// Avoids a `bridge.hasText` XPC round-trip whenever `proxyBefore` is non-empty:
-    /// `YapTextShadowEngine` never reads `hasText` when `proxyBefore` contains text.
-    @inline(__always)
-    private func snapHasText(given proxyBefore: String?) -> Bool {
-        if let proxyBefore, !proxyBefore.isEmpty { return true }
-        return snapHasTextRaw()
-    }
-
-    /// Avoids a `bridge.documentContextAfterInput` XPC round-trip whenever `proxyBefore`
-    /// is non-empty or the field has no text: `YapTextShadowEngine` only inspects `proxyAfter`
-    /// to distinguish an explicit empty prefix at the start of a non-empty field.
-    @inline(__always)
-    private func snapAfter(given proxyBefore: String?, hasText: Bool) -> String? {
-        guard (proxyBefore ?? "").isEmpty, hasText else { return nil }
-        if var snap = activeSnapshot {
-            if !snap.hasAfter {
-                snap.after = bridge.documentContextAfterInput
-                snap.hasAfter = true
-                activeSnapshot = snap
-            }
-            return snap.after
-        }
-        return bridge.documentContextAfterInput
-    }
-
-    private func snapSelectedText() -> String? {
-        if var snap = activeSnapshot {
-            if !snap.hasSelectedText {
-                snap.selectedText = bridge.selectedText
-                snap.hasSelectedText = true
-                activeSnapshot = snap
-            }
-            return snap.selectedText
-        }
-        return bridge.selectedText
-    }
-
-    private static func applyingReplace(
-        to current: YapEffectiveContext,
-        deleting count: Int,
-        inserting text: String
-    ) -> YapEffectiveContext {
-        var updated = current
-        if count > 0 {
-            updated.text = String(updated.text.dropLast(count))
-        }
-        if !text.isEmpty {
-            updated.text += text
-        }
-        return updated
-    }
-
-    private func storeProjectedContext(from current: YapEffectiveContext, deleting count: Int, inserting text: String) {
-        guard shadowEngine.isEnabled else {
-            projectedContext = nil
-            return
-        }
-        var projectedText = current.text
-        if count > 0 {
-            if projectedText.count <= count && !current.startsAtFieldStart {
-                // Deleted past our known prefix window; fall back to live read on demand.
-                projectedContext = nil
-                return
-            }
-            projectedText = String(projectedText.dropLast(count))
-        }
-        if !text.isEmpty {
-            projectedText += text
-        }
-        let maxStored = 192
-        var startsAtStart = current.startsAtFieldStart
-        if projectedText.count > maxStored {
-            projectedText = String(projectedText.suffix(maxStored))
-            startsAtStart = false
-        }
-        projectedContext = ProjectedContext(
-            generation: editGeneration,
-            text: projectedText,
-            startsAtFieldStart: startsAtStart
-        )
-    }
-
-    private func effectiveContextForDecision() -> (text: String, startsAtFieldStart: Bool) {
-        if shadowEngine.isEnabled, let projected = projectedContext, projected.generation == editGeneration {
-            return (projected.text, projected.startsAtFieldStart)
-        }
-        let current = context()
-        return (current.text, current.startsAtFieldStart)
-    }
-
-    private func beginSession(now: TimeInterval, resetCorrector: Bool) {
-        projectedContext = nil
+    private func beginSession(now: TimeInterval, resetCorrector: Bool, looksAtSelection: Bool = true) {
         editGeneration &+= 1
-        shadowEngine.beginDocument(id: snapDocumentID(), enabled: policy.allowsShadowBuffer)
+        forgetRememberedText()
+        shadowEngine.beginDocument(id: hostDocumentID(), enabled: policy.allowsShadowBuffer)
         punctuation.reset()
         backspace.end()
         trackpad = YapTrackpadEngine()
@@ -1038,90 +1440,176 @@ public final class YapTypingSessionCoordinator {
         trackpadBeforeIsWindow = false
         trackpadAfter = nil
         if resetCorrector { corrector.resetSession() }
-        reconcile(now: now)
+        reconcile(now: now, looksAtSelection: looksAtSelection)
     }
 
     /// Runs before every action: a document that changed starts a new session, a Backspace
     /// still waiting is settled, and the host is compared with the journal.
+    ///
+    /// The selection is not asked about here. The action that follows asks where it could
+    /// delete something before the cursor, and an action that only inserts leaves none.
     private func prepare(now: TimeInterval) {
-        projectedContext = nil
-        if snapDocumentID() != shadowEngine.shadow.documentID {
-            beginSession(now: now, resetCorrector: true)
+        beginAction()
+        if hostDocumentID() != shadowEngine.shadow.documentID {
+            beginSession(now: now, resetCorrector: true, looksAtSelection: false)
             return
         }
         flushDeferredBackspace(now: now)
-        reconcile(now: now)
+        reconcile(now: now, looksAtSelection: false)
     }
 
+    /// - Parameter looksAtSelection: Ask the host whether text is selected, so the letters
+    ///   that follow can be typed without asking. Off the touch path, that is one read
+    ///   well spent; before an action it is left to the action.
     @discardableResult
-    private func reconcile(now: TimeInterval) -> YapShadowReconcileOutcome {
-        let before = snapBefore()
-        let hasText = snapHasText(given: before)
-        let after = snapAfter(given: before, hasText: hasText)
+    private func reconcile(now: TimeInterval, looksAtSelection: Bool = true) -> YapShadowReconcileOutcome {
+        let before = hostBefore()
+        let hasText = hostHasText(given: before)
         let outcome = shadowEngine.reconcile(
             proxyBefore: before,
             hasText: hasText,
-            documentID: snapDocumentID(),
-            proxyAfter: after,
+            documentID: hostDocumentID(),
+            proxyAfter: hostAfter(given: before, hasText: hasText),
             now: now
         )
         if outcome.invalidatedRecords {
-            projectedContext = nil
             editGeneration &+= 1
             shift.handleCursorMove()
             punctuation.reset()
         }
+        settled = nil
+        projectedContext = nil
+        noteHostLook(outcome, looksAtSelection: looksAtSelection)
         return outcome
     }
 
+    /// The host was just looked at: whether it agrees with the shadow, and whether anything
+    /// is selected. The letters that follow are typed on this until it is looked at again.
+    private func noteHostLook(_ outcome: YapShadowReconcileOutcome, looksAtSelection: Bool) {
+        switch outcome {
+        case .inSync, .fieldReset, .rebuiltFromHost:
+            hostAgreedAtLastLook = shadowEngine.hasBasis
+        case .lagging(let retry):
+            // Behind by edits of the keyboard's own, and not for long: it is catching up.
+            hostAgreedAtLastLook = retry == 0
+        case .unobservable, .disabled:
+            hostAgreedAtLastLook = false
+        }
+        if looksAtSelection {
+            _ = hasSelection
+        } else if let known = reads.selectedText {
+            selection = (known ?? "").isEmpty ? .none : .some
+        } else {
+            // Not asked: no letter is typed on the shadow's word alone until it is known,
+            // by the host's answer or by an edit of the keyboard's own, which leaves none.
+            selection = .unknown
+        }
+    }
+
     private func context() -> YapEffectiveContext {
-        let before = snapBefore()
-        let hasText = snapHasText(given: before)
-        let after = snapAfter(given: before, hasText: hasText)
+        if let settled { return settled }
+        let current: YapEffectiveContext
+        if trustsShadow && shadowEngine.isEnabled {
+            // Text the keyboard has just typed where the host agreed with the shadow, and
+            // whatever follows from it in the same turn (the capital after it, Return, the
+            // next bar): the shadow is what there is to go on until the host calls back, and
+            // asking a host that has had no time to show the edit changes nothing.
+            current = shadowEngine.localContext
+        } else if let projected = currentProjection() {
+            // What the keyboard's own edit left of the text it had just looked at: a
+            // delete, or an insert where the host was a step behind the shadow.
+            current = projected
+        } else {
+            current = hostContext()
+        }
+        settled = current
+        return current
+    }
+
+    private func hostContext() -> YapEffectiveContext {
+        let before = hostBefore()
+        let hasText = hostHasText(given: before)
         return shadowEngine.effectiveContextBefore(
             proxyBefore: before,
             hasText: hasText,
-            documentID: snapDocumentID(),
-            proxyAfter: after
+            documentID: hostDocumentID(),
+            proxyAfter: hostAfter(given: before, hasText: hasText)
+        )
+    }
+
+    /// The projection, while the edit it was made for is still the last thing that happened.
+    private func currentProjection() -> YapEffectiveContext? {
+        guard shadowEngine.isEnabled, let projected = projectedContext,
+              projected.generation == editGeneration
+        else { return nil }
+        return projected.context
+    }
+
+    /// Works out the text before the cursor after an edit of the keyboard's own, from the
+    /// text as the action had it just before. Call it once the edit is recorded.
+    ///
+    /// Nothing is projected from text the keyboard did not know (an unobservable host, or
+    /// one that contradicts the shadow), nor past the start of what it knew: the host is
+    /// asked then, as it always was.
+    private func project(from basis: YapEffectiveContext?, deleting count: Int, inserting text: String) {
+        projectedContext = nil
+        // Where the shadow is trusted it is the text, and nothing else is worked out.
+        guard shadowEngine.isEnabled, !trustsShadow, let basis, basis.source != .unknown else { return }
+        switch basis.relation {
+        case .confirmed, .emptyDocument, .truncated, .lagging:
+            break
+        case .contradictory, .unobservable:
+            return
+        }
+        var projected = basis.text
+        var startsAtFieldStart = basis.startsAtFieldStart
+        if count > 0 {
+            // Deleted to the edge of what was known, or past it: what is before that is not.
+            if projected.count <= count, !startsAtFieldStart { return }
+            projected = String(projected.dropLast(count))
+        }
+        projected += text
+        if projected.count > Self.projectedContextLimit {
+            projected = String(projected.suffix(Self.projectedContextLimit))
+            startsAtFieldStart = false
+        }
+        // As `localContext` is reported: the keyboard's own edits, not yet seen in the host.
+        projectedContext = ProjectedContext(
+            generation: editGeneration,
+            context: YapEffectiveContext(
+                text: projected,
+                source: .shadow,
+                startsAtFieldStart: startsAtFieldStart,
+                relation: .lagging
+            )
         )
     }
 
     /// Whether `expected` may be deleted from before the cursor right now: the shadow ends
     /// with it and the host itself reports that it does too.
     private func verify(_ expected: String) -> YapTailVerification {
-        let before = snapBefore()
+        let before = hostBefore()
         return shadowEngine.verifyTail(
             expected,
             proxyBefore: before,
-            hasText: snapHasText(given: before),
-            documentID: snapDocumentID(),
+            hasText: hostHasText(given: before),
+            documentID: hostDocumentID(),
             cursorToken: shadowEngine.shadow.cursorToken
         )
     }
 
     private func correctorContext(_ current: YapEffectiveContext) -> YapCorrectorContext {
-        correctorContext(text: current.text, startsAtFieldStart: current.startsAtFieldStart)
-    }
-
-    private func correctorContext(text: String, startsAtFieldStart: Bool) -> YapCorrectorContext {
         let limit = 160
         var pendingUndo: LastAutoReplacement?
         if let replacement = shadowEngine.lastAutoReplacement,
            shadowEngine.isCurrent(documentID: replacement.documentID, cursorToken: replacement.cursorToken) {
             pendingUndo = replacement
         }
-        let clipped: String
-        let starts: Bool
-        if text.count <= limit {
-            clipped = text
-            starts = startsAtFieldStart
-        } else {
-            clipped = String(text.suffix(limit))
-            starts = false
-        }
+        // Text that already fits is handed on as it is, not copied.
+        let fits = current.text.count <= limit
         return YapCorrectorContext(
-            contextBefore: clipped,
-            startsAtFieldStart: starts,
+            contextBefore: fits ? current.text : String(current.text.suffix(limit)),
+            startsAtFieldStart: current.startsAtFieldStart && fits,
             isCapsLockActive: shift.state == .capsLock,
             prefersCurlyApostrophe: policy.allowsSmartQuotes,
             traits: traits,
@@ -1140,6 +1628,8 @@ public final class YapTypingSessionCoordinator {
         return decision
     }
 
+    /// The text is only looked at where the answer depends on it: a field that
+    /// capitalizes words or sentences.
     private func autoCapWouldApply() -> Bool {
         guard policy.allowsAutoCap else { return false }
         switch traits.resolvedAutocapitalization {
@@ -1148,7 +1638,7 @@ public final class YapTypingSessionCoordinator {
         case .allCharacters:
             return true
         case .words, .sentences:
-            let current = effectiveContextForDecision()
+            let current = context()
             return YapAutoCapEvaluator.shouldCapitalize(
                 contextBefore: current.text,
                 startsAtFieldStart: current.startsAtFieldStart,
@@ -1159,9 +1649,57 @@ public final class YapTypingSessionCoordinator {
     }
 
     private func computeQuickType() -> YapQuickTypeBarState {
+        if let pinned = pinnedBar() { return pinned }
         guard policy.allowsPredictions, shadowEngine.isEnabled else { return .suppressed }
-        let current = effectiveContextForDecision()
-        return corrector.barState(in: correctorContext(text: current.text, startsAtFieldStart: current.startsAtFieldStart))
+        return corrector.barState(in: correctorContext(context()))
+    }
+
+    /// The bar the typing engine pins by itself, while what it is about still stands: the
+    /// other words a swipe could have been, or the Undo pill after a Delete swipe.
+    private func pinnedBar() -> YapQuickTypeBarState? {
+        if let undo = currentSweepUndo() {
+            return YapQuickTypeBarState(primary: YapQuickTypeCandidate(
+                text: undo.text, displayText: Self.sweepUndoLabel(for: undo.text), kind: .restoreDeleted
+            ))
+        }
+        if let record = currentGlide(), record.candidates.count > 1, policy.allowsPredictions {
+            let slots = record.candidates.map {
+                YapQuickTypeCandidate(text: $0, kind: .glide, willAutoApply: $0 == record.word)
+            }
+            return YapQuickTypeBarState(
+                verbatim: slots[0], primary: slots[1], secondary: slots.count > 2 ? slots[2] : nil
+            )
+        }
+        return nil
+    }
+
+    /// A bar worked out for the text, unless the typing engine has one of its own up.
+    private func merged(_ state: YapQuickTypeBarState) -> YapQuickTypeBarState {
+        pinnedBar() ?? state
+    }
+
+    /// The swiped word, while it is still the last thing that happened here.
+    private func currentGlide() -> GlideRecord? {
+        guard let glide, glide.generation == editGeneration,
+              shadowEngine.isCurrent(documentID: glide.documentID, cursorToken: glide.cursorToken)
+        else { return nil }
+        return glide
+    }
+
+    /// The Delete swipe in hand, while the cursor is still where it has been working.
+    private func currentSweep() -> Sweep? {
+        guard let sweep,
+              shadowEngine.isCurrent(documentID: sweep.documentID, cursorToken: sweep.cursorToken)
+        else { return nil }
+        return sweep
+    }
+
+    /// What the last Delete swipe took out, until the next edit or cursor move.
+    private func currentSweepUndo() -> SweepUndo? {
+        guard let sweepUndo, sweepUndo.generation == editGeneration,
+              shadowEngine.isCurrent(documentID: sweepUndo.documentID, cursorToken: sweepUndo.cursorToken)
+        else { return nil }
+        return sweepUndo
     }
 
     private func refresh() {
@@ -1182,14 +1720,25 @@ public final class YapTypingSessionCoordinator {
         reevaluatesAutoCap: Bool = true,
         refreshesQuickType: Bool = true
     ) -> YapTypingResult {
+        // A Shift the user set by hand is not the text's to change: nothing is worked out.
         if reevaluatesAutoCap, shift.state == .off || shift.state == .autoOnce {
             shift.applyAutoCapitalization(autoCapWouldApply())
         }
+        // A record that no longer stands is let go, so nothing typed outlives its use.
+        if glide != nil, currentGlide() == nil { glide = nil }
+        if sweepUndo != nil, currentSweepUndo() == nil { sweepUndo = nil }
+        if let touchDeleted, touchDeleted.generation != editGeneration { self.touchDeleted = nil }
+        // Only the Backspace that made it reads it, and it has by now.
+        lastRemoved = nil
+        let pinned = pinnedBar()
         var bar: YapQuickTypeBarState?
         if quickTypeMode == .inline {
-            if refreshesQuickType { quickType = computeQuickType() }
+            if refreshesQuickType || pinned != nil { quickType = computeQuickType() }
             bar = quickType
-        } else if quickTypeGeneration != editGeneration {
+        } else if let pinned {
+            // The engine's own bar is shown at once: it is not worked out on any queue.
+            quickType = pinned
+        } else if quickTypeGeneration != editGeneration || quickType.isPinned {
             // The stored bar was computed for other text. A tap on it must do nothing.
             quickType = policy.allowsPredictions && shadowEngine.isEnabled ? .empty : .suppressed
         }
@@ -1200,12 +1749,13 @@ public final class YapTypingSessionCoordinator {
             isUppercaseActive: shift.isUppercaseActive,
             quickType: bar,
             returnsToLettersLayer: returnsToLettersLayer,
-            isReturnEnabled: isReturnEnabled,
+            isReturnEnabled: returnEnabled(),
             nextBackspaceDelay: nextBackspaceDelay,
             backspaceStep: backspaceStep,
             trackpadStep: trackpadStep,
             reconcile: reconcile,
-            needsReconcileRetry: needsReconcileRetry
+            needsReconcileRetry: needsReconcileRetry,
+            pinnedQuickType: pinned
         )
     }
 
@@ -1214,47 +1764,66 @@ public final class YapTypingSessionCoordinator {
     private func noteLocalEdit() {
         reconcilesSinceLocalEdit = 0
         editGeneration &+= 1
+        settled = nil
     }
 
     private func insert(_ text: String, now: TimeInterval) {
+        // The text as the action had it just before, when it looked: what this leaves is
+        // worked out from that.
+        let basis = settled
         bridge.insertText(text)
-        invalidateProxySnapshot()
-        projectedContext = nil
+        noteOwnEdit(inserted: !text.isEmpty)
         shadowEngine.recordInsert(text, now: now)
         noteLocalEdit()
+        project(from: basis, deleting: 0, inserting: text)
     }
 
     private func replace(deleting count: Int, inserting text: String, now: TimeInterval) {
+        let basis = settled
         for _ in 0..<max(0, count) {
             bridge.deleteBackward()
         }
         if !text.isEmpty {
             bridge.insertText(text)
         }
-        invalidateProxySnapshot()
-        projectedContext = nil
+        noteOwnEdit(inserted: !text.isEmpty)
         shadowEngine.recordReplace(deleting: count, inserting: text, now: now)
         noteLocalEdit()
+        project(from: basis, deleting: max(0, count), inserting: text)
     }
 
-    private func plainDelete(now: TimeInterval, preContext: YapEffectiveContext? = nil) -> YapTypingResult.Event {
-        let hadSelection = hasSelection
-        bridge.deleteBackward()
-        invalidateProxySnapshot()
+    /// The keyboard changed the text. What the host said of it before no longer holds, and
+    /// nothing is selected any more: an insert replaces a selection and a delete removes it.
+    ///
+    /// After an insert made while the host agreed with the shadow, the shadow is the text
+    /// before the cursor: the rest of the action is decided from it, without asking a host
+    /// that has had no time to show the edit yet. After a delete the shadow alone is not
+    /// trusted: the text is what the delete left of what was just seen (`project`), and
+    /// where that is not known, or for whether the field is now empty, the host is asked.
+    private func noteOwnEdit(inserted: Bool) {
+        forgetTextReads()
         projectedContext = nil
+        selection = .none
+        if inserted, hostAgreedAtLastLook, shadowEngine.isEnabled {
+            trustsShadow = true
+        } else if !inserted {
+            trustsShadow = false
+        }
+    }
+
+    private func plainDelete(now: TimeInterval) -> YapTypingResult.Event {
+        let hadSelection = hasSelection
+        let basis = settled
+        bridge.deleteBackward()
+        noteOwnEdit(inserted: false)
+        lastRemoved = nil
         if !hadSelection {
             // Deleting a selection leaves the text before it as it was.
-            shadowEngine.recordDelete(graphemes: 1, now: now)
+            lastRemoved = shadowEngine.recordDelete(graphemes: 1, now: now)
         }
         shadowEngine.invalidateTransientRecords()
         noteLocalEdit()
-        if let preContext {
-            if hadSelection {
-                storeProjectedContext(from: preContext, deleting: 0, inserting: "")
-            } else {
-                storeProjectedContext(from: preContext, deleting: 1, inserting: "")
-            }
-        }
+        project(from: basis, deleting: hadSelection ? 0 : 1, inserting: "")
         return .deleted(graphemes: 1)
     }
 
@@ -1285,12 +1854,14 @@ public final class YapTypingSessionCoordinator {
     // MARK: Undo
 
     private enum PendingUndo {
+        case glide(GlideRecord)
         case smartDash(SmartDashUndo)
         case autoPeriod(AutoPeriodUndo)
         case replacement(LastAutoReplacement)
 
         var expectedTail: String {
             switch self {
+            case .glide(let record): return record.inserted
             case .smartDash(let undo): return undo.expectedTail
             case .autoPeriod(let undo): return undo.expectedTail
             case .replacement(let undo): return undo.expectedTail
@@ -1302,6 +1873,10 @@ public final class YapTypingSessionCoordinator {
     /// document and cursor position.
     private func pendingUndo() -> PendingUndo? {
         guard shadowEngine.isEnabled else { return nil }
+        // A swiped word comes out whole, with the space that went in before it.
+        if let record = currentGlide() {
+            return .glide(record)
+        }
         if let undo = shadowEngine.smartDashUndo,
            shadowEngine.isCurrent(documentID: undo.documentID, cursorToken: undo.cursorToken) {
             return .smartDash(undo)
@@ -1319,6 +1894,20 @@ public final class YapTypingSessionCoordinator {
 
     private func perform(_ undo: PendingUndo, now: TimeInterval) -> YapTypingResult.Event {
         switch undo {
+        case .glide(let record):
+            let count = record.inserted.count
+            let basis = settled
+            for _ in 0..<count {
+                bridge.deleteBackward()
+            }
+            noteOwnEdit(inserted: false)
+            shadowEngine.recordDelete(graphemes: count, now: now)
+            shadowEngine.invalidateTransientRecords()
+            noteLocalEdit()
+            project(from: basis, deleting: count, inserting: "")
+            glide = nil
+            lastRemoved = record.inserted
+            return .undidGlide
         case .smartDash(let dash):
             replace(deleting: dash.deleteCount, inserting: dash.restoredText, now: now)
             shadowEngine.invalidateTransientRecords()
@@ -1347,15 +1936,14 @@ public final class YapTypingSessionCoordinator {
     @discardableResult
     private func cancelDeferredBackspaceIfTheCursorChanged() -> Bool {
         guard let deferred = deferredBackspace else { return false }
-        let docID = snapDocumentID()
-        let before = snapBefore()
+        let before = hostBefore()
         let isWhereItWasPressed = !hasSelection
-            && docID == deferred.documentID
+            && hostDocumentID() == deferred.documentID
             && shadowEngine.isCurrent(documentID: deferred.documentID, cursorToken: deferred.cursorToken)
             && shadowEngine.hostContextIsExplained(
                 proxyBefore: before,
-                hasText: snapHasText(given: before),
-                documentID: docID
+                hasText: hostHasText(given: before),
+                documentID: hostDocumentID()
             )
         guard !isWhereItWasPressed else { return false }
         cancelDeferredBackspace()
@@ -1422,7 +2010,7 @@ public final class YapTypingSessionCoordinator {
             trackpadBefore = current.text
             trackpadBeforeIsWindow = false
         case .truncated:
-            trackpadBefore = snapBefore()
+            trackpadBefore = hostBefore()
             trackpadBeforeIsWindow = true
         case .lagging, .contradictory, .unobservable:
             trackpadBefore = nil

@@ -35,7 +35,8 @@ final class YapBuild8SettingsTests: XCTestCase {
             prefs.enableCapsLock, prefs.smartPunctuation, prefs.periodShortcut, prefs.adaptiveHitboxes,
             prefs.keyboardClicks, prefs.hapticFeedbackEnabled, prefs.hapticKeyPress, prefs.hapticModifiers,
             prefs.hapticTrackpad, prefs.keyPressCallouts, prefs.spacebarTrackpad, prefs.longPressAlternates,
-            prefs.slideChords, prefs.showToolbarExtras, prefs.autoReturnToLetters
+            prefs.slideChords, prefs.glideTyping, prefs.gboardGestures, prefs.showToolbarExtras,
+            prefs.autoReturnToLetters
         ] {
             XCTAssertTrue(isOn)
         }
@@ -59,6 +60,7 @@ final class YapBuild8SettingsTests: XCTestCase {
             "smartPunctuation", "periodShortcut", "adaptiveHitboxes",
             "keyboardClicks", "hapticFeedbackEnabled", "hapticKeyPress", "hapticModifiers", "hapticTrackpad",
             "keyPressCallouts", "spacebarTrackpad", "longPressAlternates", "slideChords",
+            "glideTyping", "gboardGestures",
             "defaultDeckMode", "autoListenOnKeyboardOpen", "showToolbarExtras", "autoReturnToLetters"
         ]
         XCTAssertEqual(settings.count, YapKeyboardPreferences.userConfigurableCount)
@@ -72,7 +74,8 @@ final class YapBuild8SettingsTests: XCTestCase {
             enableCapsLock: false, smartPunctuation: false, periodShortcut: false, adaptiveHitboxes: false,
             keyboardClicks: false, hapticFeedbackEnabled: false, hapticKeyPress: false, hapticModifiers: false,
             hapticTrackpad: false, keyPressCallouts: false, spacebarTrackpad: false, longPressAlternates: false,
-            slideChords: false, defaultDeckMode: .abc, autoListenOnKeyboardOpen: false, showToolbarExtras: false,
+            slideChords: false, glideTyping: false, gboardGestures: false, defaultDeckMode: .abc,
+            autoListenOnKeyboardOpen: false, showToolbarExtras: false,
             autoReturnToLetters: false, dictionaryResetGeneration: 4, dictionaryResetAt: Date(timeIntervalSince1970: 1_800_000_000)
         )
         XCTAssertFalse(changed.isAtDefaults)

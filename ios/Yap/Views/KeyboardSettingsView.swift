@@ -192,10 +192,11 @@ struct KeyboardSettingsView: View {
             toggle("Smart Punctuation", \.smartPunctuation, id: "smart_punctuation")
             toggle("“.” Shortcut", \.periodShortcut, id: "period_shortcut")
             toggle("Adaptive Hitboxes", \.adaptiveHitboxes, id: "adaptive_hitboxes")
+            toggle("Slide to Type", \.glideTyping, id: "glide_typing")
         } header: {
             Text("Typing & Autocorrect")
         } footer: {
-            Text("Double-tapping the space bar inserts a period followed by a space. Adaptive Hitboxes widens the touch area of the letters most likely to come next.")
+            Text("Double-tapping the space bar inserts a period followed by a space. Adaptive Hitboxes widens the touch area of the letters most likely to come next. Slide to Type lets you slide one finger from letter to letter to enter a word; the bar offers the other words it could have been, and Delete takes the whole word back out.")
         }
     }
 
@@ -212,12 +213,13 @@ struct KeyboardSettingsView: View {
             }
             toggle("Key Press Popup Callouts", \.keyPressCallouts, id: "callouts")
             toggle("Spacebar Cursor Trackpad", \.spacebarTrackpad, id: "trackpad")
+            toggle("Spacebar Slide & Swipe Delete", \.gboardGestures, id: "gboard_gestures")
             toggle("Long-Press Accents & Alternates", \.longPressAlternates, id: "alternates")
             toggle("One-Shot 123 & Shift Chords", \.slideChords, id: "slide_chords")
         } header: {
             Text("Touch, Sound & Feedback")
         } footer: {
-            Text("Touch and hold the space bar to slide the cursor. Hold 123 or Shift and slide onto a key to type a single symbol or capital, then snap back.")
+            Text("Touch and hold the space bar to slide the cursor. With Spacebar Slide & Swipe Delete on, sliding along the space bar moves the cursor straight away, and sliding left from Delete removes whole words: slide back to restore them, or tap Undo afterwards. Hold 123 or Shift and slide onto a key to type a single symbol or capital, then snap back.")
         }
     }
 

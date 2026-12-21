@@ -386,14 +386,7 @@ struct MeetingLibraryRow: View {
 
     var body: some View {
         HStack(spacing: 12) {
-            YapEditorialCoverSleeve(
-                seed: entry.id,
-                title: entry.title,
-                reference: entry.vibes?.artwork,
-                palette: entry.vibes?.palette,
-                style: .crispThumb,
-                isLocked: entry.isLocked
-            )
+            YapEditorialCoverSleeve(meeting: entry, style: .crispThumb)
 
             VStack(alignment: .leading, spacing: 3) {
                 Text(entry.title)

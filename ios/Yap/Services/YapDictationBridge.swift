@@ -215,6 +215,9 @@ final class YapAppModel: ObservableObject {
     @Published private(set) var finishCountdown: Int? = nil
     /// Pause was pressed on the meeting recording.
     @Published private(set) var isMeetingPaused: Bool = false
+    /// The meeting that was just stopped, while its speakers are gone over once more: its
+    /// page says "Identifying speakers…" until this is `nil` again.
+    @Published private(set) var identifyingSpeakersMeetingID: UUID? = nil
 
     // Marked Moments (Ambient & Meetings)
     @Published private(set) var bookmarks: [YapMomentBookmark] = []
@@ -338,6 +341,10 @@ final class YapAppModel: ObservableObject {
     private var finishingMeeting: FinishingMeeting?
     /// Saves that meeting once they are in. An intent that stopped it waits on this.
     private var meetingStopTask: Task<Void, Never>?
+    /// Who is who in each meeting being recorded or saved: what every utterance sounded
+    /// like, and which speaker that makes it. In memory only, and thrown away the moment
+    /// the meeting is saved or deleted.
+    private var speakerSessions: [UUID: YapMeetingSpeakerSession] = [:]
     #if targetEnvironment(simulator)
     private var simulatedMeetingTicks = 0
     #endif
@@ -2308,6 +2315,14 @@ final class YapAppModel: ObservableObject {
         // Every utterance cut from now on is this meeting's. The one being said right
         // now, to Ambient Listening, is cut here and stays Ambient's.
         speechService.setCaptureMeeting(meeting.id)
+        // Its speakers are told apart from the first sentence on. The speaker model, if
+        // this iPhone has it, is loaded now, off the main thread, so it is there before
+        // that sentence ends.
+        speakerSessions[meeting.id] = YapMeetingSpeakerSession(meetingID: meeting.id)
+        let meetingID = meeting.id
+        Task.detached(priority: .utility) {
+            await YapMobileDiarizer.shared.begin(meeting: meetingID)
+        }
         startMeetingLevelTimer()
         publishMeetingActivity(true)
         // Ambient Listening, if on, carries on underneath: its control stays lit.
@@ -2364,6 +2379,9 @@ final class YapAppModel: ObservableObject {
         stopConversationCaptureIfIdle()
 
         finishingMeeting = FinishingMeeting(meeting: meeting, clock: stoppedClock, waveform: meetingWaveform.bars)
+        if speakerSessions[meeting.id] != nil {
+            identifyingSpeakersMeetingID = meeting.id
+        }
         refreshLiveActivity()
 
         let background = YapBackgroundHold(name: "Yap meeting save")
@@ -2371,6 +2389,9 @@ final class YapAppModel: ObservableObject {
             defer { background.end() }
             guard let self else { return }
             let drained = await self.speechService.awaitAmbientDrain(meetingId: meeting.id)
+            // With every word in, the speakers are gone over once more, and what was
+            // measured of their voices is thrown away.
+            await self.settleSpeakers(ofMeeting: meeting.id)
             self.finishMeetingRecording(meeting, recorded: recorded, announces: announces, drained: drained)
         }
         meetingStopTask = saving
@@ -2421,6 +2442,108 @@ final class YapAppModel: ObservableObject {
         } else {
             refreshLiveActivity()
         }
+    }
+
+    // MARK: - Who Is Speaking
+
+    /// Who said the turn that is about to be written down in a meeting: "Speaker 1" for
+    /// the first voice heard, "Speaker 2" for the next, or the name the user has given
+    /// that speaker meanwhile.
+    ///
+    /// A turn that arrives after its meeting was saved (its transcription took longer
+    /// than the save waits) goes to whoever spoke last: what the voices sounded like is
+    /// gone by then.
+    private func speakerName(for voiceprint: YapVoiceprint?, meeting: UUID, turnID: UUID) -> String {
+        if speakerSessions[meeting] != nil {
+            return speakerSessions[meeting]?.speaker(for: voiceprint, turnID: turnID) ?? YapSpeakerLabel.generated(0)
+        }
+        return turns.last { $0.sessionId == meeting }?.speaker ?? YapSpeakerLabel.generated(0)
+    }
+
+    /// The meeting is over and its last words are in: every utterance is looked at
+    /// again next to all the others, fragments of one voice are joined, and the turns
+    /// get the speakers that come out of it. Then everything measured of the voices is
+    /// forgotten: nothing of it is ever written to disk.
+    private func settleSpeakers(ofMeeting id: UUID) async {
+        defer {
+            speakerSessions[id] = nil
+            if identifyingSpeakersMeetingID == id {
+                identifyingSpeakersMeetingID = nil
+            }
+            Task.detached(priority: .utility) {
+                await YapMobileDiarizer.shared.end(meeting: id)
+            }
+        }
+        guard let session = speakerSessions[id], session.hasVoiceprints else { return }
+        let current = Dictionary(
+            turns.filter { $0.sessionId == id }.map { ($0.id, $0.speaker) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        // Arithmetic on a few hundred short lists of numbers; still not the main thread's.
+        let labels = await Task.detached(priority: .userInitiated) {
+            session.refinedLabels(current: current)
+        }.value
+        let changed = store.relabelSpeakers(labels)
+        if changed > 0 {
+            turns = store.loadTurns()
+            recapEngine.clearCache()
+            YapWidgetReloader.shared.note(.turnPersisted)
+        }
+        if let index = meetings.firstIndex(where: { $0.id == id }), meetings[index].speakerEngine != session.engine {
+            meetings[index].speakerEngine = session.engine
+            store.saveMeetings(meetings)
+        }
+        // How many, and how they were told apart. Never who, and never what they said.
+        yapLog(.app, "meeting.speakers", [
+            "engine": session.engine?.rawValue,
+            "speakers": Set(turns.filter { $0.sessionId == id }.map { YapSpeakerPalette.normalized($0.speaker) }).count,
+            "relabeled": changed
+        ])
+    }
+
+    /// Calls one speaker of a meeting recorded here something else: "Speaker 1" becomes
+    /// "Raj" in every turn of theirs, at once and for good. In a meeting still being
+    /// recorded, what they say from here on is under the new name too.
+    func renameSpeaker(inMeetingID id: String, from old: String, to new: String) {
+        guard let name = YapSpeakerLabel.cleaned(new),
+              let uuid = YapMeetingLibrary.sessionID(fromLocalID: id) else { return }
+        speakerSessions[uuid]?.rename(from: old, to: name)
+        let changed = store.renameSpeaker(inMeetingID: id, from: old, to: name)
+        yapLog(.app, "meeting.speaker_renamed", ["turns": changed])
+        guard changed > 0 else { return }
+        turns = store.loadTurns()
+        recapEngine.clearCache()
+        refreshCatchUp()
+        YapWidgetReloader.shared.note(.turnPersisted)
+        YapHaptics.light()
+        sync.requestAutoSync(after: 6)
+    }
+
+    // MARK: - A Meeting's Cover
+
+    /// "New Cover": the next of the covers Yap composes for this meeting. Asked for on
+    /// a meeting from the Mac, it takes the place of the Mac's painted one here.
+    func regenerateMeetingCover(id: String) {
+        let current = library.entry(id)?.cover
+        let next = current?.source == .generated ? (current?.variant ?? 0) + 1 : (meetingAnnotations.covers[id]?.variant ?? -1) + 1
+        meetingAnnotations = store.setMeetingCover(id: id, YapMeetingCoverChoice(variant: next))
+        yapLog(.app, "cover.regenerated", ["variant": next])
+        YapHaptics.light()
+    }
+
+    /// "Use Photo as Cover": a whiteboard or a slide taken during the meeting.
+    func useMeetingPhotoAsCover(id: String, photoID: UUID) {
+        var choice = meetingAnnotations.covers[id] ?? YapMeetingCoverChoice()
+        choice.photoID = photoID
+        meetingAnnotations = store.setMeetingCover(id: id, choice)
+        YapHaptics.light()
+    }
+
+    /// "Reset Cover": back to the cover the meeting would have by itself, the Mac's
+    /// painted one or the first one composed here.
+    func resetMeetingCover(id: String) {
+        meetingAnnotations = store.setMeetingCover(id: id, nil)
+        YapHaptics.light()
     }
 
     /// "Pause" and "Resume" on a meeting recording, from its Live Activity or the Ambient
@@ -2671,6 +2794,17 @@ final class YapAppModel: ObservableObject {
         guard let uuid = YapMeetingLibrary.sessionID(fromLocalID: id), activeMeeting?.id != uuid else { return }
         meetings.removeAll { $0.id == uuid }
         store.saveMeetings(meetings)
+        // What its voices sounded like, if it was only just stopped, and its cover: the
+        // one the user picked, and the file composed for it.
+        speakerSessions[uuid] = nil
+        if identifyingSpeakersMeetingID == uuid {
+            identifyingSpeakersMeetingID = nil
+        }
+        meetingAnnotations = store.setMeetingCover(id: id, nil)
+        Task.detached(priority: .utility) {
+            await YapMobileDiarizer.shared.end(meeting: uuid)
+            await YapMeetingArtworkGenerator.shared.remove(meetingID: id)
+        }
         for bookmark in bookmarks where bookmark.sessionId == uuid {
             store.deleteBookmark(id: bookmark.id)
         }
@@ -2814,15 +2948,24 @@ final class YapAppModel: ObservableObject {
         let isAmbient = isAmbientListening || (ambientEndedAt.map { saidAt <= $0 } ?? false)
         guard meetingId != nil || isAmbient else { return }
 
-        // Who is speaking is not known on the iPhone yet.
+        // In a meeting the speakers are told apart by their voices. Ambient Listening
+        // does not: it has no beginning and no end to go over them in.
+        let turnID = UUID()
+        let speaker = meetingId.map { speakerName(for: acoustics.voiceprint, meeting: $0, turnID: turnID) }
+            ?? YapSpeakerLabel.unknown
         guard recordTurn(
-            speaker: "Speaker",
+            id: turnID,
+            speaker: speaker,
             rawText: text,
             saidAt: saidAt,
             source: meetingId != nil ? .meeting : .ambient,
             sessionId: meetingId,
             acoustics: acoustics
-        ) != nil else { return }
+        ) != nil else {
+            // Nothing was left of the words: its voice is not counted either.
+            if let meetingId { speakerSessions[meetingId]?.remove(turnID: turnID) }
+            return
+        }
         // The quick summary only; the on-device model runs when Catch-Up is opened. A
         // summary still on its way was made without this turn.
         summaryTickets.invalidate()
@@ -2843,6 +2986,7 @@ final class YapAppModel: ObservableObject {
     /// record of a conversation should not have somebody's sentence dropped from it.
     @discardableResult
     private func recordTurn(
+        id: UUID = UUID(),
         speaker: String,
         rawText: String,
         saidAt: Date,
@@ -2879,6 +3023,7 @@ final class YapAppModel: ObservableObject {
             : nil
 
         let turn = YapTranscriptTurn(
+            id: id,
             speaker: speaker,
             text: formatted,
             timestamp: saidAt,
@@ -3543,8 +3688,21 @@ final class YapAppModel: ObservableObject {
                 }
                 if Task.isCancelled { return }
                 guard self.isAmbientListening || self.activeMeeting != nil else { return }
+                // In a meeting the scripted people go through the same telling-apart a
+                // real microphone's do, each with a voice of their own, so the page shows
+                // "Speaker 1" and "Speaker 2" as an iPhone would.
+                let turnID = UUID()
+                let voice = ["Maya", "Alex", "You"].firstIndex(of: entry.speaker) ?? 0
+                let speaker = self.activeMeeting.map { meeting in
+                    self.speakerName(
+                        for: YapVoiceFingerprint.scripted(voice: voice, take: Int.random(in: 0..<1000)),
+                        meeting: meeting.id,
+                        turnID: turnID
+                    )
+                } ?? entry.speaker
                 guard self.recordTurn(
-                    speaker: entry.speaker,
+                    id: turnID,
+                    speaker: speaker,
                     rawText: entry.line,
                     saidAt: Date(),
                     source: self.activeMeeting != nil ? .meeting : .ambient,

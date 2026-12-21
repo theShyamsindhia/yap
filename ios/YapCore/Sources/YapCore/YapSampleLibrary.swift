@@ -44,7 +44,8 @@ public struct YapSampleLibrary: Equatable, Sendable {
         }
 
         func meeting(
-            _ title: String, minutesAgo: Double, minutes: Double, notes: String, marks: [Double], _ lines: [Line]
+            _ title: String, minutesAgo: Double, minutes: Double, notes: String, marks: [Double],
+            speakers engine: YapSpeakerEngine? = nil, _ lines: [Line]
         ) {
             let id = UUID()
             let start = now.addingTimeInterval(-minutesAgo * 60)
@@ -55,7 +56,8 @@ public struct YapSampleLibrary: Equatable, Sendable {
                 endedAt: start.addingTimeInterval(minutes * 60),
                 isActive: false,
                 participants: Array(Set(lines.map(\.speaker))).sorted(),
-                notes: notes
+                notes: notes,
+                speakerEngine: engine
             ))
             say(lines, minutesAgo: minutesAgo, spacing: minutes * 60 / Double(max(1, lines.count)), source: .meeting, session: id)
             for offset in marks {
@@ -65,7 +67,25 @@ public struct YapSampleLibrary: Equatable, Sendable {
             }
         }
 
-        // Two days ago.
+        // Two days ago. A stand-up as an iPhone without the speaker model leaves it: the
+        // voices told apart by pitch and timbre, one of them named by hand since, the
+        // other two still waiting for a name.
+        meeting(
+            "Stand-up · Sprint 14", minutesAgo: 2 * 24 * 60 + 420, minutes: 9,
+            notes: "",
+            marks: [201],
+            speakers: .acoustic,
+            [
+                Line(speaker: "You", text: "Quick round. I finished the cover renderer and it draws a cover in under a tenth of a second.", tags: [.focus], mood: .upbeat),
+                Line(speaker: "Speaker 2", text: "Nice. I'm still on the sync conflict from yesterday, the timestamps disagree by a few seconds.", mood: .tense),
+                Line(speaker: "Speaker 3", text: "I can pair with you on that after lunch. I'll bring the logs from the test phone.", tags: [.actionItem], mood: .focused),
+                Line(speaker: "Speaker 2", text: "That would help. Did we agree which clock wins when they disagree?", tags: [.question]),
+                Line(speaker: "You", text: "We decided the phone's clock wins for anything recorded on the phone.", tags: [.decision], mood: .focused),
+                Line(speaker: "Speaker 3", text: "Then it is a one-line fix. Ha, famous last words.", tags: [.laughter], mood: .upbeat),
+                Line(speaker: "You", text: "I'll write up the cover styles and send screenshots to the channel today.", tags: [.actionItem], mood: .focused),
+            ]
+        )
+
         meeting(
             "1:1 with Maya", minutesAgo: 2 * 24 * 60 + 190, minutes: 18,
             notes: "Maya wants the onboarding numbers before we talk headcount.",
@@ -118,6 +138,7 @@ public struct YapSampleLibrary: Equatable, Sendable {
             "Design Review · Keyboard Deck", minutesAgo: 270, minutes: 24,
             notes: "[03:12] Callout style needs a darker rim in Light.\n[14:22] Alex to measure key popup latency.",
             marks: [192, 862],
+            speakers: .neural,
             [
                 Line(speaker: "Maya", text: "Let's start with the key callouts. They feel right in Dark, but the rim disappears on the paper background.", tags: [.focus], mood: .focused),
                 Line(speaker: "Alex", text: "I can darken the hairline in Light without touching Dark. It is one color.", mood: .calm),

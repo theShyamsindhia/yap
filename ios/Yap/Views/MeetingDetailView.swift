@@ -4,10 +4,17 @@ import YapCore
 /// One meeting, wherever it was recorded: opened from the Meetings list, from Vibes, and
 /// from a meeting's row on the Ambient timeline.
 ///
-///   Crown     the cover washed across the top, behind the navigation bar
-///   Hero      the sleeve, the title (tap it to change it), who and how long, the mood
-///   Deck      the mood ribbon over the meeting's length, talk balance, sounds
+///   Crown      the cover washed across the top, behind the navigation bar
+///   Hero       the sleeve in the middle, the title under it (tap it to change it), when
+///              and how long, how it felt, and three things to do with it
+///   Speakers   who spoke and how much of it was theirs; a name can be given to each
+///   Mood       the mood ribbon over the meeting's length, and the sounds heard
 ///   Brief · Transcript · Moments & Notes
+///
+/// Three things on it are Yap's own drawing: the cover (sleeve and crown), the bar that
+/// shares the talking out, and the mood ribbon. Everything else is what iOS gives: the
+/// segmented control, bordered and glass buttons, grouped cards with dividers, a search
+/// field and menus, alerts and sheets, and the system's text styles.
 ///
 /// A meeting recorded here has its transcript, marks and photos. One from the Mac has what
 /// the Mac sent with its Vibes: the summary, the highlights and the moods.
@@ -45,6 +52,14 @@ struct MeetingDetailView: View {
     @State private var viewing: YapVisualMoment?
     @State private var isConfirmingDelete = false
     @State private var toast: String?
+    /// The speaker whose turns are the only ones shown, as `YapSpeakerPalette.normalized`.
+    @State private var speakerFilter: String?
+    /// The speaker being given a name, as they are called now.
+    @State private var renamingSpeaker: String?
+    @State private var speakerNameDraft = ""
+    @State private var isShowingCover = false
+    /// The Speaker Separation pack is on this iPhone. Looked up when the page appears.
+    @State private var hasSpeakerModel = false
 
     private var isPrivacyLocked: Bool {
         model.settings.privacyLockEnabled
@@ -82,19 +97,23 @@ struct MeetingDetailView: View {
 
     private func page(_ entry: YapMeetingLibraryEntry) -> some View {
         let tints = YapSpeakerPalette.tints(for: entry.speakers)
+        let palette = coverPalette(entry)
         return ScrollViewReader { scroller in
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 18, pinnedViews: [.sectionHeaders]) {
-                    hero(entry, tints: tints)
-                    deck(entry)
+                LazyVStack(alignment: .leading, spacing: 20, pinnedViews: [.sectionHeaders]) {
+                    hero(entry, palette: palette)
+                    if !isPrivacyLocked {
+                        speakersCard(entry, tints: tints, palette: palette, scroller: scroller)
+                    }
+                    deck(entry, palette: palette)
 
                     if isPrivacyLocked {
-                        Label("What was said is hidden while Privacy Lock is on: the brief, the transcript and the notes.", systemImage: "lock.fill")
-                            .font(.yap(14, relativeTo: .subheadline))
+                        Label("What was said is hidden while Privacy Lock is on: the brief, the transcript, who spoke and the notes.", systemImage: "lock.fill")
+                            .font(.subheadline)
                             .foregroundStyle(.secondary)
-                            .padding(14)
+                            .padding(16)
                             .frame(maxWidth: .infinity, alignment: .leading)
-                            .yapEditorialCard()
+                            .meetingCard()
                             .accessibilityIdentifier("meeting_detail_locked_note")
                     } else {
                         // The three tabs stay under the bar while what they show scrolls.
@@ -124,12 +143,7 @@ struct MeetingDetailView: View {
         .background(alignment: .top) {
             ZStack(alignment: .top) {
                 YapEditorialPalette.canvas
-                YapCoverCrownBackdrop(
-                    seed: entry.id,
-                    title: entry.title,
-                    reference: entry.vibes?.artwork,
-                    palette: entry.vibes?.palette
-                )
+                YapCoverCrownBackdrop(meeting: entry, height: 470)
             }
             .ignoresSafeArea()
         }
@@ -160,19 +174,39 @@ struct MeetingDetailView: View {
             YapVisualMomentDetailView(momentID: moment.id)
                 .environmentObject(model)
         }
+        .sheet(isPresented: $isShowingCover) {
+            MeetingCoverSheet(meetingID: entry.id)
+                .environmentObject(model)
+                .environmentObject(library)
+        }
         .confirmationDialog("Delete Meeting?", isPresented: $isConfirmingDelete, titleVisibility: .visible) {
             Button("Delete Meeting", role: .destructive) {
                 model.deleteMeeting(id: entry.id)
                 dismiss()
             }
         } message: {
-            Text("The meeting, its transcript and its marked moments are removed from this iPhone. This can't be undone.")
+            Text("The meeting, its transcript, its marked moments and its cover are removed from this iPhone. This can't be undone.")
+        }
+        .alert("Rename Speaker", isPresented: isRenamingSpeaker) {
+            TextField("Name", text: $speakerNameDraft)
+                .textInputAutocapitalization(.words)
+                .autocorrectionDisabled()
+            Button("Cancel", role: .cancel) {
+                renamingSpeaker = nil
+            }
+            Button("Save") {
+                commitSpeakerName(entry)
+            }
+        } message: {
+            Text("Every turn of \(renamingSpeaker ?? "this speaker") in this meeting gets the new name.")
         }
         .onAppear {
             // Coming back from a photo's sheet must not put the stored notes over what
             // was typed a moment ago.
             if !titleFocused { titleDraft = entry.title }
             if !notesLoaded { loadNotes(entry) }
+            hasSpeakerModel = YapMobileDiarizer.isNeuralInstalled
+            library.prepareCover(for: entry.id)
         }
         .onChange(of: entry.title) { _, title in
             if !titleFocused { titleDraft = title }
@@ -190,10 +224,23 @@ struct MeetingDetailView: View {
                 }
                 notesLoaded = false
                 notesDraft = ""
+                // Nor does anything else that names a speaker or quotes one stay up.
+                speakerFilter = nil
+                renamingSpeaker = nil
+                speakerNameDraft = ""
+                query = ""
+                focusedTurn = nil
+                viewing = nil
             }
         }
         .onChange(of: entry.notes) { _, _ in
             if !notesLoaded { loadNotes(entry) }
+        }
+        .onChange(of: entry.speakers) { _, speakers in
+            // The speaker being shown alone was renamed, or joined to another.
+            if let speakerFilter, !speakers.contains(where: { YapSpeakerPalette.normalized($0) == speakerFilter }) {
+                self.speakerFilter = nil
+            }
         }
         .onDisappear {
             saveNotesTask?.cancel()
@@ -203,9 +250,36 @@ struct MeetingDetailView: View {
 
     private static let scrollSpace = "meeting-detail-scroll"
 
-    /// Brief, Transcript, Moments & Notes. Where it rests in the page it has nothing behind
-    /// it; once it is held under the bar it gets the canvas, so what scrolls beneath it
-    /// does not show through.
+    /// The cover's own colors: what the cards are washed with and the pills are tinted
+    /// by. Until the meeting has a cover, the gradient its sleeve wears.
+    private func coverPalette(_ entry: YapMeetingLibraryEntry) -> YapVibesPalette {
+        entry.cover.palette ?? YapCuratedCovers.triad(forID: entry.id, title: entry.title).palette
+    }
+
+    private func photos(of entry: YapMeetingLibraryEntry) -> [YapVisualMoment] {
+        guard !isPrivacyLocked, let uuid = entry.uuid else { return [] }
+        return visual.moments.filter { $0.meetingId == uuid }.sorted { $0.capturedAt < $1.capturedAt }
+    }
+
+    private func marks(of entry: YapMeetingLibraryEntry) -> [YapMomentBookmark] {
+        model.bookmarks
+            .filter { $0.sessionId != nil && $0.sessionId == entry.uuid }
+            .sorted { $0.offsetSeconds < $1.offsetSeconds }
+    }
+
+    private func show(_ message: String) {
+        toast = message
+        Task { @MainActor in
+            try? await Task.sleep(for: .seconds(1.6))
+            if toast == message { toast = nil }
+        }
+    }
+
+    // MARK: - Tabs
+
+    /// Brief, Transcript, Moments & Notes: the system's segmented control. Where it rests
+    /// in the page it has nothing behind it; once it is held under the bar it gets the
+    /// canvas, frosted, so what scrolls beneath it does not show through.
     private var tabBar: some View {
         Picker("Section", selection: $tab) {
             ForEach(Tab.allCases) { tab in
@@ -217,11 +291,12 @@ struct MeetingDetailView: View {
         .background {
             GeometryReader { proxy in
                 let isHeld = proxy.frame(in: .named(Self.scrollSpace)).minY <= 1
-                YapEditorialPalette.canvas
+                Rectangle()
+                    .fill(.bar)
                     .opacity(isHeld ? 1 : 0)
                     .padding(.horizontal, -YapEditorialPalette.margin)
                     .overlay(alignment: .bottom) {
-                        YapHairline(faint: true)
+                        Divider()
                             .opacity(isHeld ? 1 : 0)
                             .padding(.horizontal, -YapEditorialPalette.margin)
                     }
@@ -231,92 +306,186 @@ struct MeetingDetailView: View {
         .accessibilityIdentifier("meeting_detail_tabs")
     }
 
-    private func photos(of entry: YapMeetingLibraryEntry) -> [YapVisualMoment] {
-        guard !isPrivacyLocked, let uuid = entry.uuid else { return [] }
-        return visual.moments.filter { $0.meetingId == uuid }.sorted { $0.capturedAt < $1.capturedAt }
-    }
-
-    private func show(_ message: String) {
-        toast = message
-        Task { @MainActor in
-            try? await Task.sleep(for: .seconds(1.6))
-            if toast == message { toast = nil }
-        }
-    }
-
     // MARK: - Hero
 
-    private func hero(_ entry: YapMeetingLibraryEntry, tints: [String: YapSpeakerTint]) -> some View {
-        HStack(alignment: .top, spacing: 14) {
-            YapEditorialCoverSleeve(
-                seed: entry.id,
-                title: entry.title,
-                reference: entry.vibes?.artwork,
-                palette: entry.vibes?.palette,
-                style: .heroMedium,
-                glyph: entry.isAmbient ? "waveform" : nil
-            )
-
-            VStack(alignment: .leading, spacing: 6) {
-                TextField("Title", text: $titleDraft, axis: .vertical)
-                    .font(.yap(22, .bold, relativeTo: .title2, limit: 1.3))
-                    .tracking(-0.4)
-                    .foregroundStyle(YapEditorialPalette.ink)
-                    .lineLimit(1...3)
-                    .submitLabel(.done)
-                    .focused($titleFocused)
-                    .onChange(of: titleDraft) { _, text in
-                        // Return on a title that can wrap is Done, not a new line.
-                        if text.contains("\n") {
-                            titleDraft = text.replacingOccurrences(of: "\n", with: " ")
-                            titleFocused = false
-                        }
-                    }
-                    .accessibilityLabel("Meeting title")
-                    .accessibilityHint("Double tap to rename")
-                    .accessibilityIdentifier("meeting_detail_title")
-
-                Text(meta(entry))
-                    .font(.yap(12, relativeTo: .caption1).monospacedDigit())
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-
-                if !entry.speakers.isEmpty, !isPrivacyLocked {
-                    YapSpeakerLegend(speakers: entry.speakers, tints: tints)
-                        .padding(.top, 1)
-                }
-
-                HStack(spacing: 6) {
-                    if let mood = entry.vibeMood {
-                        // The same color the mood has on the ribbon under it.
-                        YapEditorialTag(
-                            title: mood.label,
-                            dot: YapEditorialPalette.meetingMood(mood, scheme).opacity(mood == .neutral ? 0.3 : 1)
-                        )
-                    }
-                    if let chill = entry.vibes?.chillScore {
-                        YapEditorialTag(title: "\(chill) Chill")
-                            .accessibilityLabel("Chill score \(chill)")
-                    }
-                    YapEditorialTag(
-                        title: entry.source == .mac ? "From Mac" : "This iPhone",
-                        systemImage: entry.source == .mac ? "desktopcomputer" : "iphone"
-                    )
-                }
-                .padding(.top, 2)
+    private func hero(_ entry: YapMeetingLibraryEntry, palette: YapVibesPalette) -> some View {
+        VStack(spacing: 0) {
+            Button {
+                isShowingCover = true
+            } label: {
+                YapEditorialCoverSleeve(meeting: entry, style: .heroLarge, glyph: entry.isAmbient ? "waveform" : nil)
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .buttonStyle(MeetingSleeveButtonStyle())
+            .contextMenu { coverMenu(entry) }
+            .accessibilityLabel("Cover")
+            .accessibilityValue(coverDescription(entry))
+            .accessibilityHint("Shows the whole cover")
+            .accessibilityIdentifier("meeting_detail_cover")
+            .padding(.top, 10)
+            .padding(.bottom, 22)
+
+            TextField("Title", text: $titleDraft, axis: .vertical)
+                .font(.title2.bold())
+                .multilineTextAlignment(.center)
+                .lineLimit(1...3)
+                .submitLabel(.done)
+                .focused($titleFocused)
+                .onChange(of: titleDraft) { _, text in
+                    // Return on a title that can wrap is Done, not a new line.
+                    if text.contains("\n") {
+                        titleDraft = text.replacingOccurrences(of: "\n", with: " ")
+                        titleFocused = false
+                    }
+                }
+                .accessibilityLabel("Meeting title")
+                .accessibilityHint("Double tap to rename")
+                .accessibilityIdentifier("meeting_detail_title")
+
+            Text(meta(entry))
+                .font(.subheadline)
+                .monospacedDigit()
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.top, 4)
+                .accessibilityIdentifier("meeting_detail_meta")
+
+            facts(entry)
+                .padding(.top, 6)
+
+            actions(entry)
+                .padding(.top, 18)
         }
-        .padding(.top, 8)
+        .frame(maxWidth: .infinity)
     }
 
-    /// "Dec 20, 2:15 PM · 24:10 · 3 speakers · 3,120 words".
+    /// "Today, 2:15 PM · 24:10 · 3 speakers · 3,120 words". Under Privacy Lock, when and
+    /// how long, and nothing about who.
     private func meta(_ entry: YapMeetingLibraryEntry) -> String {
-        var parts = [entry.startedAt.formatted(.dateTime.month(.abbreviated).day().hour().minute())]
+        let day = YapMeetingLibrary.dayLabel(YapVibesDates.dayKey(for: entry.startedAt, calendar: .current))
+        var parts = ["\(day), \(entry.startedAt.formatted(date: .omitted, time: .shortened))"]
         if entry.durationSeconds > 0 { parts.append(YapEditorialFormat.clock(entry.durationSeconds)) }
-        if entry.speakerCount > 0 { parts.append(YapEditorialFormat.count(entry.speakerCount, "speaker")) }
-        if entry.wordCount > 0 { parts.append(YapEditorialFormat.words(entry.wordCount)) }
+        if !isPrivacyLocked {
+            if entry.speakerCount > 0 { parts.append(YapEditorialFormat.count(entry.speakerCount, "speaker")) }
+            if entry.wordCount > 0 { parts.append(YapEditorialFormat.words(entry.wordCount)) }
+        }
         return parts.joined(separator: " · ")
+    }
+
+    /// "● Calm · 84 Chill · This iPhone": how it felt and where it was recorded, as one
+    /// quiet line under the title, the way an album's genre and year are set.
+    private func facts(_ entry: YapMeetingLibraryEntry) -> some View {
+        HStack(spacing: 6) {
+            if let mood = entry.vibeMood {
+                HStack(spacing: 5) {
+                    // The same color the mood has on the ribbon under it.
+                    Circle()
+                        .fill(YapEditorialPalette.meetingMood(mood, scheme).opacity(mood == .neutral ? 0.3 : 1))
+                        .frame(width: 7, height: 7)
+                        .accessibilityHidden(true)
+                    Text(mood.label)
+                }
+                Text("·").accessibilityHidden(true)
+            }
+            if let chill = entry.vibes?.chillScore {
+                Text("\(chill) Chill")
+                    .accessibilityLabel("Chill score \(chill)")
+                Text("·").accessibilityHidden(true)
+            }
+            Label(
+                entry.source == .mac ? "From Mac" : "This iPhone",
+                systemImage: entry.source == .mac ? "desktopcomputer" : "iphone"
+            )
+            .labelStyle(.titleAndIcon)
+        }
+        .font(.footnote)
+        .foregroundStyle(.secondary)
+        .lineLimit(1)
+        .minimumScaleFactor(0.8)
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("meeting_detail_facts")
+    }
+
+    /// Three things to do with a meeting, each one tap away: copy what came out of it,
+    /// send it to somebody, and give it another cover. They are the system's own capsule
+    /// buttons, glass where iOS has it. What quotes the meeting is not offered while
+    /// Privacy Lock is on.
+    private func actions(_ entry: YapMeetingLibraryEntry) -> some View {
+        let shareable = shareText(entry)
+        return HStack(spacing: 10) {
+            if !isPrivacyLocked {
+                Button {
+                    if entry.brief.isEmpty {
+                        model.copyToClipboard(entry.transcriptText)
+                        show("Transcript Copied")
+                    } else {
+                        model.copyToClipboard(entry.shareableBrief)
+                        show("Brief Copied")
+                    }
+                } label: {
+                    MeetingActionLabel(
+                        title: entry.brief.isEmpty && entry.hasTranscript ? "Copy Text" : "Copy Brief", systemImage: "doc.on.doc"
+                    )
+                }
+                .disabled(shareable == nil)
+                .accessibilityIdentifier("meeting_detail_copy")
+
+                ShareLink(item: shareable ?? entry.title) {
+                    MeetingActionLabel(title: "Share", systemImage: "square.and.arrow.up")
+                }
+                .disabled(shareable == nil)
+                .accessibilityIdentifier("meeting_detail_share")
+            } else {
+                Button {
+                    titleFocused = true
+                } label: {
+                    MeetingActionLabel(title: "Rename", systemImage: "pencil")
+                }
+                .accessibilityIdentifier("meeting_detail_rename")
+            }
+
+            if canComposeCover(entry) {
+                Button {
+                    model.regenerateMeetingCover(id: entry.id)
+                } label: {
+                    MeetingActionLabel(title: "New Cover", systemImage: "sparkles")
+                }
+                .accessibilityHint("Composes another cover for this meeting")
+                .accessibilityIdentifier("meeting_detail_new_cover")
+            } else if !isPrivacyLocked {
+                Button {
+                    tab = .moments
+                    notesFocused = true
+                } label: {
+                    MeetingActionLabel(title: "Notes", systemImage: "square.and.pencil")
+                }
+                .accessibilityIdentifier("meeting_detail_notes")
+            }
+        }
+        .modifier(MeetingActionButtons())
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("meeting_detail_actions")
+    }
+
+    /// The brief and the transcript as one text, or whichever there is.
+    private func shareText(_ entry: YapMeetingLibraryEntry) -> String? {
+        guard entry.hasTranscript || !entry.brief.isEmpty else { return nil }
+        return entry.hasTranscript ? entry.shareableBrief + "\n\n" + entry.transcriptText : entry.shareableBrief
+    }
+
+    /// A cover is composed from how the meeting went, so one still being recorded has
+    /// to wait for it.
+    private func canComposeCover(_ entry: YapMeetingLibraryEntry) -> Bool {
+        !entry.isRecording
+    }
+
+    private func coverDescription(_ entry: YapMeetingLibraryEntry) -> String {
+        switch entry.cover.source {
+        case .generated: return entry.cover.style.map { "\($0.displayName), composed on this iPhone" } ?? "Composed on this iPhone"
+        case .mac: return "Painted on your Mac"
+        case .photo: return "A photo from this meeting"
+        case .pending, .hidden: return "Not made yet"
+        }
     }
 
     private func commitTitle(_ entry: YapMeetingLibraryEntry) {
@@ -327,6 +496,49 @@ struct MeetingDetailView: View {
         }
         if name != entry.title {
             model.renameMeeting(id: entry.id, to: name)
+        }
+    }
+
+    // MARK: - Cover
+
+    /// What can be done with the cover: on the sleeve's long press, and in the menu.
+    @ViewBuilder
+    private func coverMenu(_ entry: YapMeetingLibraryEntry) -> some View {
+        Button {
+            isShowingCover = true
+        } label: {
+            Label("View Full Cover", systemImage: "arrow.up.left.and.arrow.down.right")
+        }
+        if canComposeCover(entry) {
+            Button {
+                model.regenerateMeetingCover(id: entry.id)
+            } label: {
+                Label("Regenerate Cover Art", systemImage: "sparkles")
+            }
+        }
+        let photos = photos(of: entry)
+        if !photos.isEmpty {
+            Menu {
+                ForEach(photos) { photo in
+                    Button {
+                        model.useMeetingPhotoAsCover(id: entry.id, photoID: photo.id)
+                    } label: {
+                        Label(
+                            "\(photo.kind.displayLabel), \(photo.capturedAt.formatted(date: .omitted, time: .shortened))",
+                            systemImage: entry.cover.photoID == photo.id ? "checkmark" : photo.kind.symbolName
+                        )
+                    }
+                }
+            } label: {
+                Label("Use Photo as Cover", systemImage: "photo")
+            }
+        }
+        if entry.cover.isChosen {
+            Button {
+                model.resetMeetingCover(id: entry.id)
+            } label: {
+                Label(entry.vibes?.artwork != nil ? "Use the Mac's Cover" : "Reset Generated Cover", systemImage: "arrow.uturn.backward")
+            }
         }
     }
 
@@ -349,16 +561,17 @@ struct MeetingDetailView: View {
                         Label("Copy Transcript", systemImage: "text.quote")
                     }
                 }
-                if entry.hasTranscript || !entry.brief.isEmpty {
-                    ShareLink(item: entry.hasTranscript
-                        ? entry.shareableBrief + "\n\n" + entry.transcriptText
-                        : entry.shareableBrief)
+                if let text = shareText(entry) {
+                    ShareLink(item: text)
                 }
             }
             Button {
                 titleFocused = true
             } label: {
                 Label("Rename", systemImage: "pencil")
+            }
+            Section("Cover") {
+                coverMenu(entry)
             }
             if entry.session != nil {
                 Button(role: .destructive) {
@@ -374,7 +587,225 @@ struct MeetingDetailView: View {
         .accessibilityIdentifier("meeting_detail_menu")
     }
 
-    // MARK: - Mood & Activity Deck
+    // MARK: - Speakers
+
+    /// A name can be given to a speaker of a meeting whose transcript is here.
+    private func canRenameSpeakers(_ entry: YapMeetingLibraryEntry) -> Bool {
+        entry.hasTranscript && entry.uuid != nil && entry.turns.contains { $0.sessionId != nil }
+    }
+
+    private var isRenamingSpeaker: Binding<Bool> {
+        Binding(
+            get: { renamingSpeaker != nil },
+            set: { if !$0 { renamingSpeaker = nil } }
+        )
+    }
+
+    private func beginRenaming(_ speaker: String) {
+        // A name Yap gave is replaced; a name somebody gave is corrected.
+        speakerNameDraft = YapSpeakerLabel.isGenerated(speaker) ? "" : speaker
+        renamingSpeaker = speaker
+    }
+
+    private func commitSpeakerName(_ entry: YapMeetingLibraryEntry) {
+        defer {
+            renamingSpeaker = nil
+            speakerNameDraft = ""
+        }
+        guard let old = renamingSpeaker, let name = YapSpeakerLabel.cleaned(speakerNameDraft), name != old else { return }
+        model.renameSpeaker(inMeetingID: entry.id, from: old, to: name)
+        if speakerFilter == YapSpeakerPalette.normalized(old) {
+            speakerFilter = YapSpeakerPalette.normalized(name)
+        }
+        show("Renamed to \(name)")
+    }
+
+    /// Shows one speaker's turns alone, or everybody's again.
+    private func showOnly(_ speaker: String?) {
+        let key = speaker.map(YapSpeakerPalette.normalized)
+        YapHaptics.light()
+        speakerFilter = speakerFilter == key ? nil : key
+        if speakerFilter != nil {
+            query = ""
+            focusedTurn = nil
+            tab = .transcript
+        }
+    }
+
+    /// Who spoke, and how much of what was said was theirs: one bar cut in their colors,
+    /// and a row each. A row's menu gives that speaker a name, or shows their turns alone.
+    /// A meeting from the Mac has no transcript here, so it shows what the Mac counted:
+    /// how long you spoke and how long you listened.
+    @ViewBuilder
+    private func speakersCard(
+        _ entry: YapMeetingLibraryEntry, tints: [String: YapSpeakerTint], palette: YapVibesPalette, scroller: ScrollViewProxy
+    ) -> some View {
+        let shares = YapMeetingSpeakers.shares(turns: entry.turns)
+        let speaking = entry.vibes?.speakingSeconds ?? 0
+        let listening = entry.vibes?.listeningSeconds ?? 0
+        let isIdentifying = entry.uuid != nil && model.identifyingSpeakersMeetingID == entry.uuid
+        if !shares.isEmpty || speaking + listening > 0 || isIdentifying {
+            VStack(alignment: .leading, spacing: 0) {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    MeetingSectionHeader(
+                        title: shares.isEmpty ? "Talk Balance" : "Speakers",
+                        count: shares.isEmpty ? (entry.speakerCount > 0 ? entry.speakerCount : nil) : shares.count
+                    )
+                    if isIdentifying {
+                        HStack(spacing: 6) {
+                            ProgressView()
+                                .controlSize(.small)
+                            Text("Identifying speakers…")
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                        .accessibilityElement(children: .combine)
+                        .accessibilityIdentifier("meeting_detail_identifying")
+                    }
+                }
+                .padding(.bottom, 12)
+
+                if !shares.isEmpty {
+                    MeetingTalkShareBar(shares: shares, tints: tints, selected: speakerFilter)
+                        .padding(.bottom, 6)
+                    ForEach(Array(shares.enumerated()), id: \.element.id) { index, share in
+                        if index > 0 {
+                            Divider().padding(.leading, 22)
+                        }
+                        speakerRow(share, entry: entry, tints: tints)
+                    }
+                } else if speaking + listening > 0 {
+                    MeetingTalkBalance(speakingSeconds: speaking, listeningSeconds: listening)
+                }
+
+                speakerEngineNote(entry)
+            }
+            .padding(.horizontal, 16)
+            .padding(.top, 14)
+            .padding(.bottom, 10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .meetingCard(wash: palette.dominant.color)
+            .accessibilityElement(children: .contain)
+            .accessibilityIdentifier("meeting_detail_speakers")
+        }
+    }
+
+    /// One speaker: their color, their name, their share. The whole row is a menu.
+    private func speakerRow(
+        _ share: YapSpeakerTalkShare, entry: YapMeetingLibraryEntry, tints: [String: YapSpeakerTint]
+    ) -> some View {
+        let tint = YapSpeakerPalette.tint(for: share.speaker, in: tints)
+        let isSelected = speakerFilter == share.id
+        let canRename = canRenameSpeakers(entry)
+        // A name Yap gave is waiting for a real one, and says so.
+        let wantsName = canRename && YapSpeakerLabel.isGenerated(share.speaker)
+        return Menu {
+            if canRename {
+                Button {
+                    beginRenaming(share.speaker)
+                } label: {
+                    Label("Rename Speaker…", systemImage: "pencil")
+                }
+            }
+            Button {
+                showOnly(share.speaker)
+            } label: {
+                Label(
+                    isSelected ? "Show All Speakers" : "Show Only Their Turns",
+                    systemImage: isSelected ? "person.2" : "line.3.horizontal.decrease.circle"
+                )
+            }
+        } label: {
+            HStack(spacing: 10) {
+                Circle()
+                    .fill(tint.fillColor)
+                    .frame(width: 12, height: 12)
+                Text(share.speaker)
+                    .font(.body)
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                if wantsName {
+                    Label("Name", systemImage: "pencil")
+                        .labelStyle(.titleAndIcon)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 8)
+                if isSelected {
+                    Image(systemName: "line.3.horizontal.decrease.circle.fill")
+                        .foregroundStyle(tint.fillColor)
+                }
+                Text(share.percentLabel)
+                    .font(.body)
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
+                Image(systemName: "chevron.up.chevron.down")
+                    .font(.footnote.weight(.semibold))
+                    .foregroundStyle(.tertiary)
+            }
+            // A full row of iOS: forty-four points to hit.
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
+            // One thing to VoiceOver, not a dot, a name, a number and an arrow.
+            .accessibilityElement(children: .ignore)
+        }
+        .accessibilityLabel("\(share.speaker), \(share.percentLabel) of the talking")
+        .accessibilityHint(canRename ? "Renames this speaker, or shows only their turns" : "Shows only their turns")
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
+        .accessibilityIdentifier("meeting_detail_speaker_row")
+    }
+
+    /// How the speakers were told apart, said once and quietly under the list. A meeting
+    /// recorded without the speaker model was told apart by pitch and timbre alone, which
+    /// takes two voices that sound alike for one: the line says so and leads to Model
+    /// Storage.
+    @ViewBuilder
+    private func speakerEngineNote(_ entry: YapMeetingLibraryEntry) -> some View {
+        switch entry.speakerEngine {
+        case .acoustic?:
+            Divider()
+            if hasSpeakerModel {
+                Label("Voice fingerprint · Speaker AI is installed and tells the next meeting's speakers apart.", systemImage: "waveform")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                    .accessibilityIdentifier("meeting_detail_speaker_engine")
+            } else {
+                Button {
+                    model.openSettings(.models)
+                } label: {
+                    HStack(spacing: 8) {
+                        Label("Voice fingerprint · Install Speaker AI in Model Storage for higher accuracy", systemImage: "waveform")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.leading)
+                        Spacer(minLength: 4)
+                        Image(systemName: "chevron.right")
+                            .font(.footnote.weight(.semibold))
+                            .foregroundStyle(.tertiary)
+                    }
+                    .frame(minHeight: 44)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityHint("Opens Model Storage")
+                .accessibilityIdentifier("meeting_detail_install_speaker_model")
+            }
+        case .neural?:
+            Divider()
+            Label("Speaker AI · Told apart on this iPhone", systemImage: "person.wave.2")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                .accessibilityIdentifier("meeting_detail_speaker_engine")
+        case nil:
+            EmptyView()
+        }
+    }
+
+    // MARK: - Mood & Soundscape Deck
 
     private func bands(_ entry: YapMeetingLibraryEntry) -> [YapMoodBand] {
         if let vibes = entry.vibes {
@@ -388,28 +819,25 @@ struct MeetingDetailView: View {
     }
 
     @ViewBuilder
-    private func deck(_ entry: YapMeetingLibraryEntry) -> some View {
+    private func deck(_ entry: YapMeetingLibraryEntry, palette: YapVibesPalette) -> some View {
         let bands = bands(entry)
-        let speaking = entry.vibes?.speakingSeconds ?? 0
-        let listening = entry.vibes?.listeningSeconds ?? 0
         let sounds = entry.vibes?.sounds ?? []
-        if !bands.isEmpty || speaking + listening > 0 || !sounds.isEmpty {
-            // The card takes its wash from the cover: the painted one's own colors, or the
-            // gradient the sleeve wears until there is one.
-            let painted = entry.vibes?.artwork != nil ? entry.vibes?.palette : nil
-            let palette = painted ?? YapCuratedCovers.triad(forID: entry.id, title: entry.title).palette
-            // A painted cover lends its colors to the ribbon; without one the moods keep theirs.
-            let tint: YapEditorialMoodRibbon.Tint = painted != nil ? .cover(palette) : .meeting
-            VStack(alignment: .leading, spacing: 14) {
+        if !bands.isEmpty || !sounds.isEmpty {
+            // A cover the Mac painted lends its colors to the ribbon; otherwise the moods
+            // keep their own, and are named under it.
+            let tint: YapEditorialMoodRibbon.Tint = entry.cover.source == .mac ? .cover(palette) : .meeting
+            VStack(alignment: .leading, spacing: 12) {
+                MeetingSectionHeader(title: "Mood", trailing: entry.vibes?.chillScore.map { "\($0) Chill" })
                 if !bands.isEmpty {
                     VStack(alignment: .leading, spacing: 6) {
-                        YapEditorialMoodRibbon(bands: bands, height: 8, tint: tint)
+                        YapEditorialMoodRibbon(bands: bands, height: 10, tint: tint)
                         HStack {
                             Text(YapEditorialFormat.clock(0))
                             Spacer()
                             Text(YapEditorialFormat.clock(entry.durationSeconds))
                         }
-                        .font(.yap(11, mono: true, relativeTo: .caption2, limit: 1.25))
+                        .font(.caption)
+                        .monospacedDigit()
                         .foregroundStyle(.secondary)
                         .accessibilityHidden(true)
                         if tint == .meeting {
@@ -417,7 +845,8 @@ struct MeetingDetailView: View {
                         } else if let shares = entry.vibes?.moods, !shares.isEmpty {
                             // The cover's colors say when, not which: the moods are named in words.
                             Text(shares.prefix(3).map { "\($0.label) \($0.fraction.formatted(.percent.precision(.fractionLength(0))))" }.joined(separator: " · "))
-                                .font(.yap(12, relativeTo: .caption1).monospacedDigit())
+                                .font(.footnote)
+                                .monospacedDigit()
                                 .foregroundStyle(.secondary)
                         }
                     }
@@ -425,25 +854,26 @@ struct MeetingDetailView: View {
                     .accessibilityLabel("Mood over the meeting")
                 }
 
-                if speaking + listening > 0 {
-                    MeetingTalkBalance(speakingSeconds: speaking, listeningSeconds: listening)
-                }
-
                 if !sounds.isEmpty {
                     VibeFlowLayout(spacing: 6, lineSpacing: 6) {
                         ForEach(sounds) { sound in
-                            YapEditorialTag(
-                                title: sound.count > 1 ? "\(sound.label) \(sound.count)" : sound.label,
+                            Label(
+                                sound.count > 1 ? "\(sound.label) \(sound.count)" : sound.label,
                                 systemImage: VibeFormat.symbol(for: sound)
                             )
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(Color(.tertiarySystemFill), in: Capsule())
                             .accessibilityLabel(sound.count > 1 ? "\(sound.label), heard \(sound.count) times" : sound.label)
                         }
                     }
                 }
             }
-            .padding(14)
+            .padding(16)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .yapEditorialCard(wash: palette.dominant.color)
+            .meetingCard(wash: palette.dominant.color)
             .accessibilityElement(children: .contain)
             .accessibilityIdentifier("meeting_detail_deck")
         }
@@ -451,10 +881,16 @@ struct MeetingDetailView: View {
 
     // MARK: - Transcript
 
-    private func matches(_ entry: YapMeetingLibraryEntry) -> [UUID] {
+    /// The turns on screen: everybody's, or one speaker's.
+    private func shownTurns(_ entry: YapMeetingLibraryEntry) -> [YapTranscriptTurn] {
+        guard let speakerFilter else { return entry.turns }
+        return entry.turns.filter { YapSpeakerPalette.normalized($0.speaker) == speakerFilter }
+    }
+
+    private func matches(_ turns: [YapTranscriptTurn]) -> [UUID] {
         let needle = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !needle.isEmpty else { return [] }
-        return entry.turns.filter {
+        return turns.filter {
             $0.text.range(of: needle, options: [.caseInsensitive, .diacriticInsensitive]) != nil
                 || $0.speaker.range(of: needle, options: [.caseInsensitive, .diacriticInsensitive]) != nil
         }.map(\.id)
@@ -465,35 +901,54 @@ struct MeetingDetailView: View {
         _ entry: YapMeetingLibraryEntry, tints: [String: YapSpeakerTint], scroller: ScrollViewProxy
     ) -> some View {
         if entry.hasTranscript {
-            let found = matches(entry)
+            let turns = shownTurns(entry)
+            let found = matches(turns)
             let marked = Set(model.bookmarks
                 .filter { $0.sessionId != nil && $0.sessionId == entry.uuid }
                 .compactMap { YapMeetingLibrary.turn(for: $0, in: entry.turns)?.id })
             let start = entry.session?.startedAt ?? entry.turns.first?.timestamp ?? entry.startedAt
+            let canRename = canRenameSpeakers(entry)
 
-            VStack(alignment: .leading, spacing: 10) {
-                YapEditorialSearchField(prompt: "Search this transcript", text: $query, isFocused: $searchFocused)
-                    .accessibilityIdentifier("meeting_transcript_search")
-                if !query.trimmingCharacters(in: .whitespaces).isEmpty {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 6) {
+                    searchField
+                    speakerMenu(entry)
+                }
+                if let speakerFilter, let name = entry.speakers.first(where: { YapSpeakerPalette.normalized($0) == speakerFilter }) {
+                    // As Mail says which filter is on: in words, with the way out beside it.
                     HStack(spacing: 4) {
+                        Text("Filtered by: \(name) · \(YapEditorialFormat.count(turns.count, "turn"))")
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                        Spacer(minLength: 8)
+                        Button("Show All") {
+                            showOnly(nil)
+                        }
+                        .accessibilityIdentifier("meeting_transcript_show_all")
+                    }
+                    .font(.footnote)
+                    .frame(minHeight: 30)
+                }
+                if !query.trimmingCharacters(in: .whitespaces).isEmpty {
+                    HStack(spacing: 0) {
                         Text(found.isEmpty ? "No matches" : "\(min(matchIndex, found.count - 1) + 1) of \(found.count)")
-                            .font(.yap(12, mono: true, relativeTo: .caption1, limit: 1.25))
+                            .font(.footnote)
+                            .monospacedDigit()
                             .foregroundStyle(.secondary)
                         Spacer()
                         Button {
                             step(-1, in: found, scroller: scroller)
                         } label: {
-                            Image(systemName: "chevron.up").frame(width: 40, height: 34)
+                            Image(systemName: "chevron.up").frame(width: 44, height: 36)
                         }
                         .accessibilityLabel("Previous Match")
                         Button {
                             step(1, in: found, scroller: scroller)
                         } label: {
-                            Image(systemName: "chevron.down").frame(width: 40, height: 34)
+                            Image(systemName: "chevron.down").frame(width: 44, height: 36)
                         }
                         .accessibilityLabel("Next Match")
                     }
-                    .buttonStyle(YapQuietActionStyle(emphasized: true))
                     .disabled(found.isEmpty)
                 }
             }
@@ -503,7 +958,7 @@ struct MeetingDetailView: View {
             }
 
             LazyVStack(alignment: .leading, spacing: 0) {
-                ForEach(entry.turns) { turn in
+                ForEach(turns) { turn in
                     MeetingTurnRow(
                         turn: turn,
                         tint: YapSpeakerPalette.tint(for: turn.speaker, in: tints),
@@ -513,7 +968,8 @@ struct MeetingDetailView: View {
                         onCopy: {
                             model.copyToClipboard(turn.text)
                             show("Copied")
-                        }
+                        },
+                        onRenameSpeaker: canRename ? { beginRenaming(turn.speaker) } : nil
                     )
                     .id(turn.id)
                 }
@@ -530,32 +986,89 @@ struct MeetingDetailView: View {
                 } icon: {
                     Image(systemName: entry.source == .mac ? "desktopcomputer" : "clock.arrow.circlepath")
                 }
-                .font(.yap(14, relativeTo: .subheadline))
+                .font(.subheadline)
                 .foregroundStyle(.secondary)
                 .accessibilityIdentifier("meeting_transcript_on_mac_note")
 
                 let highlights = entry.vibes?.highlights ?? []
                 if !highlights.isEmpty {
-                    YapHairline(faint: true)
-                    YapEditorialSectionHeader(title: "Highlights", count: highlights.count)
+                    Divider()
+                    MeetingSectionHeader(title: "Highlights", count: highlights.count)
                     ForEach(Array(highlights.enumerated()), id: \.offset) { _, highlight in
-                        HStack(alignment: .firstTextBaseline, spacing: 10) {
-                            Circle()
-                                .fill(Color.secondary.opacity(0.6))
-                                .frame(width: 5, height: 5)
-                                .alignmentGuide(.firstTextBaseline) { $0[.bottom] + 4 }
-                                .accessibilityHidden(true)
+                        Label {
                             Text(highlight)
-                                .font(.yap(15, relativeTo: .subheadline))
+                                .font(.body)
                                 .fixedSize(horizontal: false, vertical: true)
+                        } icon: {
+                            Image(systemName: "circle.fill")
+                                .font(.system(size: 5))
+                                .foregroundStyle(.secondary)
+                                .accessibilityHidden(true)
                         }
                     }
                 }
             }
-            .padding(14)
+            .padding(16)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .yapEditorialCard()
+            .meetingCard()
         }
+    }
+
+    /// The system's search field, in the page: a magnifying glass, the words, and a
+    /// button that clears them.
+    private var searchField: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "magnifyingglass")
+                .foregroundStyle(.secondary)
+                .accessibilityHidden(true)
+            TextField("Search Transcript", text: $query)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .submitLabel(.search)
+                .focused($searchFocused)
+            if !query.isEmpty {
+                Button {
+                    query = ""
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Clear Search")
+            }
+        }
+        .font(.body)
+        .padding(.horizontal, 8)
+        .frame(minHeight: 36)
+        .background(Color(.tertiarySystemFill), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .accessibilityIdentifier("meeting_transcript_search")
+    }
+
+    /// Whose turns are shown: "All Speakers", or one of them. A menu, with a tick on the
+    /// one that is chosen.
+    private func speakerMenu(_ entry: YapMeetingLibraryEntry) -> some View {
+        Menu {
+            Picker("Speaker", selection: Binding(
+                get: { speakerFilter },
+                set: { key in
+                    speakerFilter = key
+                    focusedTurn = nil
+                }
+            )) {
+                Label("All Speakers", systemImage: "person.2").tag(String?.none)
+                ForEach(entry.speakers, id: \.self) { speaker in
+                    Text(speaker).tag(String?.some(YapSpeakerPalette.normalized(speaker)))
+                }
+            }
+        } label: {
+            Image(systemName: speakerFilter == nil ? "line.3.horizontal.decrease.circle" : "line.3.horizontal.decrease.circle.fill")
+                .font(.title3)
+                .frame(width: 44, height: 36)
+                .contentShape(Rectangle())
+        }
+        .accessibilityLabel("Filter by Speaker")
+        .accessibilityValue(entry.speakers.first { YapSpeakerPalette.normalized($0) == speakerFilter } ?? "All Speakers")
+        .accessibilityIdentifier("meeting_transcript_filter")
     }
 
     private func rail(_ id: UUID, found: [UUID]) -> MeetingTurnRow.Rail? {
@@ -576,6 +1089,8 @@ struct MeetingDetailView: View {
     private func jump(to turn: UUID, scroller: ScrollViewProxy) {
         YapHaptics.light()
         query = ""
+        // The turn may be somebody's who is not the one being shown alone.
+        speakerFilter = nil
         tab = .transcript
         focusedTurn = turn
         Task { @MainActor in
@@ -591,20 +1106,18 @@ struct MeetingDetailView: View {
 
     @ViewBuilder
     private func momentsAndNotes(_ entry: YapMeetingLibraryEntry, scroller: ScrollViewProxy) -> some View {
-        let marks = model.bookmarks
-            .filter { $0.sessionId != nil && $0.sessionId == entry.uuid }
-            .sorted { $0.offsetSeconds < $1.offsetSeconds }
+        let marks = marks(of: entry)
         let photos = photos(of: entry)
 
         // An Ambient moment's marks are on the Ambient timeline, on the moment itself.
         if !entry.isAmbient {
             VStack(alignment: .leading, spacing: 10) {
-                YapEditorialSectionHeader(title: "Bookmarks", count: marks.isEmpty ? nil : marks.count)
+                MeetingSectionHeader(title: "Bookmarks", count: marks.isEmpty ? nil : marks.count)
                 if marks.isEmpty {
                     Text(entry.source == .mac
                         ? "Moments marked on your Mac stay with the recording there."
                         : "Tap Bookmark while a meeting is recording to mark a moment worth coming back to.")
-                        .font(.yap(14, relativeTo: .subheadline))
+                        .font(.subheadline)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 } else {
@@ -614,15 +1127,17 @@ struct MeetingDetailView: View {
                             Button {
                                 if let turn { jump(to: turn.id, scroller: scroller) }
                             } label: {
-                                HStack(spacing: 5) {
+                                Label {
+                                    Text(mark.offsetLabel).monospacedDigit()
+                                } icon: {
                                     Image(systemName: "bookmark.fill")
-                                        .imageScale(.small)
                                         .foregroundStyle(YapEditorialPalette.ochre)
-                                    Text("[\(mark.offsetLabel)]")
-                                        .font(.yap(13, .medium, mono: true, relativeTo: .footnote, limit: 1.25))
                                 }
                             }
-                            .buttonStyle(YapChipButtonStyle(selected: false))
+                            .buttonStyle(.bordered)
+                            .buttonBorderShape(.capsule)
+                            .tint(.secondary)
+                            .foregroundStyle(.primary)
                             .disabled(turn == nil)
                             .accessibilityLabel("Bookmark at \(mark.offsetLabel)")
                             .accessibilityHint(turn == nil ? "" : "Shows this moment in the transcript")
@@ -643,35 +1158,43 @@ struct MeetingDetailView: View {
 
         if !photos.isEmpty {
             VStack(alignment: .leading, spacing: 10) {
-                YapEditorialSectionHeader(title: "Whiteboards & Slides", count: photos.count)
+                MeetingSectionHeader(title: "Whiteboards & Slides", count: photos.count)
                 ForEach(photos) { photo in
                     MeetingVisualCard(moment: photo) { viewing = photo }
+                        .contextMenu {
+                            Button {
+                                model.useMeetingPhotoAsCover(id: entry.id, photoID: photo.id)
+                                show("Cover Changed")
+                            } label: {
+                                Label("Use as Cover", systemImage: "photo")
+                            }
+                        }
                 }
             }
         }
 
         VStack(alignment: .leading, spacing: 8) {
-            YapEditorialSectionHeader(title: "Notes")
+            MeetingSectionHeader(title: "Notes")
             ZStack(alignment: .topLeading) {
                 if notesDraft.isEmpty {
                     Text("Write anything worth keeping. It is saved as you type.")
-                        .font(.yap(15, relativeTo: .subheadline))
+                        .font(.body)
                         .foregroundStyle(.tertiary)
-                        .padding(.horizontal, 15)
-                        .padding(.vertical, 16)
+                        .padding(.horizontal, 17)
+                        .padding(.vertical, 18)
                         .allowsHitTesting(false)
                 }
                 TextEditor(text: $notesDraft)
-                    .font(.yap(15, relativeTo: .subheadline))
+                    .font(.body)
                     .scrollContentBackground(.hidden)
                     .focused($notesFocused)
-                    .frame(minHeight: 180)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 8)
+                    .frame(minHeight: 200)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 10)
                     .accessibilityLabel("Meeting notes")
                     .accessibilityIdentifier("meeting_notes_editor")
             }
-            .yapEditorialCard()
+            .meetingCard()
             .onChange(of: notesDraft) { _, _ in
                 guard notesLoaded else { return }
                 saveNotesTask?.cancel()
@@ -684,8 +1207,9 @@ struct MeetingDetailView: View {
             }
             if entry.source == .mac {
                 Text("Kept on this iPhone. Notes written here are not sent to your Mac.")
-                    .font(.yap(12, relativeTo: .caption1))
-                    .foregroundStyle(.tertiary)
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 16)
             }
         }
     }
@@ -704,6 +1228,278 @@ struct MeetingDetailView: View {
     }
 }
 
+// MARK: - Native Surfaces
+
+/// A card of this page: the system's grouped surface with a continuous corner, as a row
+/// group in Settings or a card in Health has. Where a cover lends it color, a little of
+/// it is laid over.
+private struct MeetingCard: ViewModifier {
+    /// The cover's main color, for the two cards that carry a drawing of the meeting.
+    var wash: Color?
+
+    @Environment(\.colorScheme) private var scheme
+
+    func body(content: Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 18, style: .continuous)
+        content
+            .background {
+                shape.fill(Color(.secondarySystemGroupedBackground))
+                if let wash {
+                    shape.fill(wash.opacity(scheme == .dark ? 0.16 : 0.07))
+                }
+            }
+            .clipShape(shape)
+    }
+}
+
+extension View {
+    func meetingCard(wash: Color? = nil) -> some View {
+        modifier(MeetingCard(wash: wash))
+    }
+}
+
+/// A heading on the page, as a grouped list's is on iOS 26: semibold, in the label
+/// color, with a quiet count beside it and something small at the far end.
+struct MeetingSectionHeader: View {
+    let title: String
+    var count: Int? = nil
+    var trailing: String? = nil
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 6) {
+            Text(title)
+                .font(.headline)
+            if let count {
+                Text("\(count)")
+                    .font(.subheadline)
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
+            }
+            Spacer(minLength: 8)
+            if let trailing {
+                Text(trailing)
+                    .font(.subheadline)
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityAddTraits(.isHeader)
+    }
+}
+
+// MARK: - Hero Parts
+
+/// The sleeve sinks a little under the finger.
+private struct MeetingSleeveButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(configuration.isPressed ? 0.975 : 1)
+            .animation(.snappy(duration: 0.18), value: configuration.isPressed)
+    }
+}
+
+/// The three actions under a meeting's title are the system's capsule buttons: Liquid
+/// Glass on iOS 26, bordered before it.
+struct MeetingActionButtons: ViewModifier {
+    func body(content: Content) -> some View {
+        if #available(iOS 26.0, *) {
+            content
+                .buttonStyle(.glass)
+                .buttonBorderShape(.capsule)
+                .tint(.primary)
+        } else {
+            content
+                .buttonStyle(.bordered)
+                .buttonBorderShape(.capsule)
+                .tint(.primary)
+        }
+    }
+}
+
+/// What one of them says: an icon and a word on one line, as wide as its share of the
+/// row and tall enough to be hit with a thumb.
+struct MeetingActionLabel: View {
+    let title: String
+    let systemImage: String
+
+    var body: some View {
+        HStack(spacing: 5) {
+            Image(systemName: systemImage)
+                .imageScale(.small)
+            Text(title)
+                .lineLimit(1)
+        }
+        .font(.subheadline.weight(.semibold))
+        // Three share a row on a narrow iPhone: a word shrinks a little before it is cut.
+        .minimumScaleFactor(0.85)
+        .frame(maxWidth: .infinity, minHeight: 30)
+        .accessibilityElement(children: .combine)
+    }
+}
+
+// MARK: - Talk Share
+
+/// How the talking was shared out: one rounded bar, a stretch for each speaker in their
+/// color, as wide as their share of the words. With one speaker's turns shown alone, the
+/// others' stretches fade.
+struct MeetingTalkShareBar: View {
+    let shares: [YapSpeakerTalkShare]
+    let tints: [String: YapSpeakerTint]
+    /// The speaker being shown alone, as `YapSpeakerPalette.normalized`.
+    var selected: String? = nil
+    var height: CGFloat = 12
+
+    var body: some View {
+        GeometryReader { proxy in
+            let gap: CGFloat = 2
+            let room = max(0, proxy.size.width - gap * CGFloat(max(0, shares.count - 1)))
+            // Nobody who spoke is too thin to see, and the widths still add up.
+            let floor = min(8, room / CGFloat(max(1, shares.count)))
+            let spare = max(0, room - floor * CGFloat(shares.count))
+            HStack(spacing: gap) {
+                ForEach(shares) { share in
+                    let tint = YapSpeakerPalette.tint(for: share.speaker, in: tints)
+                    RoundedRectangle(cornerRadius: 3, style: .continuous)
+                        .fill(tint.fillColor)
+                        .opacity(selected == nil || selected == share.id ? 1 : 0.22)
+                        .frame(width: floor + spare * CGFloat(share.fraction))
+                }
+            }
+        }
+        .frame(height: height)
+        .clipShape(Capsule())
+        .animation(.snappy(duration: 0.24), value: selected)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Talk share: " + shares.map { "\($0.speaker) \($0.percentLabel)" }.joined(separator: ", "))
+        .accessibilityIdentifier("meeting_detail_talk_share")
+    }
+}
+
+// MARK: - The Whole Cover
+
+/// The cover by itself, in a sheet: as large as the sheet lets it be, with what it is and
+/// what can be done with it. Half the screen to begin with, the whole of it when pulled up.
+struct MeetingCoverSheet: View {
+    let meetingID: String
+
+    @EnvironmentObject private var model: YapAppModel
+    @EnvironmentObject private var library: YapEditorialLibraryModel
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            Group {
+                if let entry = library.entry(meetingID), !entry.isLocked {
+                    content(entry)
+                } else {
+                    ContentUnavailableView("No Cover", systemImage: "square.dashed")
+                }
+            }
+            .navigationTitle("Cover")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { dismiss() }
+                        .accessibilityIdentifier("meeting_cover_done")
+                }
+            }
+        }
+        .presentationDetents([.medium, .large])
+        .presentationDragIndicator(.visible)
+        .accessibilityIdentifier("meeting_cover_sheet")
+    }
+
+    private func content(_ entry: YapMeetingLibraryEntry) -> some View {
+        let cover = entry.cover
+        let palette = cover.palette ?? YapCuratedCovers.triad(forID: entry.id, title: entry.title).palette
+        return GeometryReader { proxy in
+            // The cover takes what the caption and the buttons leave it.
+            let side = max(120, min(proxy.size.width - 40, proxy.size.height - 150))
+            let shape = RoundedRectangle(cornerRadius: side > 260 ? 22 : 16, style: .continuous)
+            VStack(spacing: 14) {
+                ZStack {
+                    VibePaletteGradient(palette: palette)
+                    YapCoverPicture(
+                        reference: cover.reference,
+                        palette: palette,
+                        localCoverFilename: cover.photoFilename,
+                        generated: cover.generatedCover,
+                        pixels: YapMeetingCoverArt.pixels
+                    )
+                }
+                .frame(width: side, height: side)
+                .clipShape(shape)
+                .shadow(color: palette.dominant.color.opacity(0.35), radius: 24, y: 12)
+                .accessibilityHidden(true)
+
+                VStack(spacing: 2) {
+                    Text(title(cover))
+                        .font(.headline)
+                    Text(subtitle(cover))
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                        .lineLimit(2)
+                        .minimumScaleFactor(0.85)
+                }
+                .padding(.horizontal, 24)
+                .accessibilityElement(children: .combine)
+                .accessibilityIdentifier("meeting_cover_caption")
+
+                HStack(spacing: 10) {
+                    if !entry.isRecording {
+                        Button {
+                            model.regenerateMeetingCover(id: entry.id)
+                        } label: {
+                            MeetingActionLabel(title: "New Cover", systemImage: "sparkles")
+                        }
+                        .accessibilityIdentifier("meeting_cover_new")
+                    }
+                    if let generated = cover.generatedCover {
+                        ShareLink(item: generated.url) {
+                            MeetingActionLabel(title: "Share", systemImage: "square.and.arrow.up")
+                        }
+                    }
+                    if cover.isChosen {
+                        Button {
+                            model.resetMeetingCover(id: entry.id)
+                        } label: {
+                            MeetingActionLabel(title: "Reset", systemImage: "arrow.uturn.backward")
+                        }
+                        .accessibilityIdentifier("meeting_cover_reset")
+                    }
+                }
+                .modifier(MeetingActionButtons())
+                .padding(.horizontal, 20)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .padding(.vertical, 8)
+    }
+
+    private func title(_ cover: YapMeetingCover) -> String {
+        switch cover.source {
+        case .generated: return cover.style?.displayName ?? "Cover"
+        case .mac: return "Painted on Your Mac"
+        case .photo: return "Photo From This Meeting"
+        case .pending, .hidden: return "No Cover Yet"
+        }
+    }
+
+    private func subtitle(_ cover: YapMeetingCover) -> String {
+        switch cover.source {
+        case .generated:
+            return cover.localCoverURL == nil
+                ? "Being composed on this iPhone…"
+                : "Composed on this iPhone from how the meeting went: its moods, its speakers, its length and the hour."
+        case .mac: return "Your Mac painted this cover and sent it with the meeting."
+        case .photo: return "Chosen from the photos taken while it was recorded."
+        case .pending, .hidden: return "A cover is composed once the meeting is over."
+        }
+    }
+}
+
 // MARK: - Talk Balance
 
 /// How the time split between you and everyone else: one bar, both ends named. Your share
@@ -714,7 +1510,7 @@ struct MeetingTalkBalance: View {
 
     var body: some View {
         let total = speakingSeconds + listeningSeconds
-        VStack(spacing: 6) {
+        VStack(spacing: 8) {
             GeometryReader { proxy in
                 let share = total > 0 ? CGFloat(speakingSeconds / total) : 0.5
                 let width = max(0, proxy.size.width - 2)
@@ -723,36 +1519,30 @@ struct MeetingTalkBalance: View {
                         .fill(YapEditorialPalette.accent)
                         .frame(width: max(speakingSeconds > 0 ? 6 : 0, width * share))
                     Capsule()
-                        .fill(YapEditorialPalette.control)
+                        .fill(Color(.tertiarySystemFill))
                 }
             }
-            .frame(height: 6)
+            .frame(height: 12)
             HStack {
-                label("Speaking", speakingSeconds, .leading)
+                LabeledContent("Speaking", value: VibeFormat.duration(speakingSeconds))
+                    .fixedSize()
                 Spacer(minLength: 12)
-                label("Listening", listeningSeconds, .trailing)
+                LabeledContent("Listening", value: VibeFormat.duration(listeningSeconds))
+                    .fixedSize()
             }
+            .font(.subheadline)
+            .monospacedDigit()
         }
+        .padding(.bottom, 6)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("Talk balance: speaking \(VibeFormat.duration(speakingSeconds)), listening \(VibeFormat.duration(listeningSeconds))")
-    }
-
-    private func label(_ title: String, _ seconds: Double, _ alignment: HorizontalAlignment) -> some View {
-        HStack(spacing: 5) {
-            Text(title)
-                .foregroundStyle(.secondary)
-            Text(VibeFormat.duration(seconds))
-                .fontWeight(.medium)
-                .monospacedDigit()
-        }
-        .font(.yap(12, relativeTo: .caption1))
     }
 }
 
 // MARK: - Brief
 
 /// The summary, what was decided, what there is to do, what is still open, and the photos
-/// taken while it was being said.
+/// taken while it was being said. Each is a grouped card, its rows parted by dividers.
 private struct MeetingBriefSection: View {
     let entry: YapMeetingLibraryEntry
     let photos: [YapVisualMoment]
@@ -765,44 +1555,37 @@ private struct MeetingBriefSection: View {
     var body: some View {
         let brief = entry.brief
         if brief.isEmpty, photos.isEmpty {
-            VStack(alignment: .leading, spacing: 6) {
-                Text("Nothing to Brief Yet")
-                    .font(.yap(16, .semibold, relativeTo: .headline))
+            ContentUnavailableView {
+                Label("Nothing to Brief Yet", systemImage: "text.badge.checkmark")
+            } description: {
                 Text(entry.hasTranscript
                     ? "No decision, action item or open question was heard in this meeting. The transcript has everything that was said."
                     : "This meeting has no summary yet. It appears here once your Mac has written one and synced.")
-                    .font(.yap(14, relativeTo: .subheadline))
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
             }
-            .padding(14)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .yapEditorialCard()
+            .frame(maxWidth: .infinity)
+            .meetingCard()
             .accessibilityElement(children: .contain)
             .accessibilityIdentifier("meeting_brief_empty")
         } else {
-            VStack(alignment: .leading, spacing: 20) {
+            VStack(alignment: .leading, spacing: 24) {
                 if let summary = brief.summary {
                     VStack(alignment: .leading, spacing: 8) {
-                        YapEditorialSectionHeader(title: "Summary")
+                        MeetingSectionHeader(title: "Summary")
                         Text(summary)
-                            .font(.yap(16, relativeTo: .body))
-                            .lineSpacing(3)
-                            .foregroundStyle(YapEditorialPalette.ink)
+                            .font(.body)
                             .fixedSize(horizontal: false, vertical: true)
                             .textSelection(.enabled)
+                            .padding(16)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .meetingCard()
                             .accessibilityIdentifier("meeting_brief_summary")
                     }
                 }
 
                 if !brief.decisions.isEmpty {
                     section("Decisions", count: brief.decisions.count) {
-                        ForEach(brief.decisions) { item in
-                            line(item) {
-                                Image(systemName: "checkmark.seal.fill")
-                                    .font(.yap(13, relativeTo: .footnote, limit: 1.2))
-                                    .foregroundStyle(YapEditorialPalette.ink.opacity(0.7))
-                            }
+                        rows(brief.decisions) { item in
+                            line(item, systemImage: "checkmark.seal.fill", tint: .secondary)
                         }
                     }
                     .accessibilityElement(children: .contain)
@@ -811,8 +1594,16 @@ private struct MeetingBriefSection: View {
 
                 if !brief.actions.isEmpty {
                     let done = brief.actions.filter { model.isActionCompleted($0.id) }.count
-                    section("Action Items", count: brief.actions.count, trailing: done > 0 ? "\(done) done" : nil) {
-                        ForEach(brief.actions) { item in
+                    section("Action Items", count: brief.actions.count, trailing: "\(done) of \(brief.actions.count) done") {
+                        // How far through them: the system's progress bar.
+                        ProgressView(value: Double(done), total: Double(max(1, brief.actions.count)))
+                            .tint(YapTheme.success)
+                            .padding(.horizontal, 16)
+                            .padding(.top, 14)
+                            .padding(.bottom, 4)
+                            .animation(.snappy(duration: 0.24), value: done)
+                            .accessibilityHidden(true)
+                        rows(brief.actions) { item in
                             MeetingActionRow(item: item, onOpenTurn: onOpenTurn)
                         }
                     }
@@ -822,12 +1613,8 @@ private struct MeetingBriefSection: View {
 
                 if !brief.questions.isEmpty {
                     section("Open Questions", count: brief.questions.count) {
-                        ForEach(brief.questions) { item in
-                            line(item) {
-                                Circle()
-                                    .strokeBorder(YapEditorialPalette.ochre, lineWidth: 1.5)
-                                    .frame(width: 11, height: 11)
-                            }
+                        rows(brief.questions) { item in
+                            line(item, systemImage: "questionmark.circle", tint: YapEditorialPalette.ochre)
                         }
                     }
                     .accessibilityElement(children: .contain)
@@ -836,36 +1623,40 @@ private struct MeetingBriefSection: View {
 
                 if !brief.keyPoints.isEmpty {
                     section("Key Points", count: brief.keyPoints.count) {
-                        ForEach(Array(brief.keyPoints.enumerated()), id: \.offset) { _, point in
-                            HStack(alignment: .firstTextBaseline, spacing: 10) {
-                                Circle()
-                                    .fill(Color.secondary.opacity(0.6))
-                                    .frame(width: 5, height: 5)
-                                    .frame(width: 16)
-                                    .alignmentGuide(.firstTextBaseline) { $0[.bottom] + 4 }
-                                    .accessibilityHidden(true)
-                                Text(point)
-                                    .font(.yap(15, relativeTo: .subheadline))
-                                    .fixedSize(horizontal: false, vertical: true)
+                        ForEach(Array(brief.keyPoints.enumerated()), id: \.offset) { index, point in
+                            if index > 0 {
+                                Divider().padding(.leading, 48)
                             }
-                            .padding(.vertical, 7)
+                            Label {
+                                Text(point)
+                                    .font(.body)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            } icon: {
+                                Image(systemName: "circle.fill")
+                                    .font(.system(size: 6))
+                                    .foregroundStyle(.tertiary)
+                                    .accessibilityHidden(true)
+                            }
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 12)
+                            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
                         }
                     }
                 }
 
                 if !photos.isEmpty {
                     VStack(alignment: .leading, spacing: 10) {
-                        YapEditorialSectionHeader(title: "Whiteboards & Slides", count: photos.count)
+                        MeetingSectionHeader(title: "Whiteboards & Slides", count: photos.count)
                         ScrollView(.horizontal, showsIndicators: false) {
-                            HStack(spacing: 10) {
+                            HStack(spacing: 12) {
                                 ForEach(photos) { photo in
                                     Button {
                                         viewing = photo
                                     } label: {
-                                        VStack(alignment: .leading, spacing: 5) {
-                                            YapVisualThumbnail(moment: photo, side: 112, cornerRadius: 10)
+                                        VStack(alignment: .leading, spacing: 6) {
+                                            YapVisualThumbnail(moment: photo, side: 120, cornerRadius: 12)
                                             Text(photo.kind.displayLabel)
-                                                .font(.yap(12, .medium, relativeTo: .caption1, limit: 1.2))
+                                                .font(.caption)
                                                 .foregroundStyle(.secondary)
                                         }
                                     }
@@ -887,38 +1678,41 @@ private struct MeetingBriefSection: View {
     private func section<Rows: View>(
         _ title: String, count: Int, trailing: String? = nil, @ViewBuilder rows: () -> Rows
     ) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            HStack(alignment: .firstTextBaseline) {
-                YapEditorialSectionHeader(title: title, count: count)
-                if let trailing {
-                    Text(trailing)
-                        .font(.yap(12, mono: true, relativeTo: .caption1, limit: 1.25))
-                        .foregroundStyle(.secondary)
-                }
-            }
+        VStack(alignment: .leading, spacing: 8) {
+            MeetingSectionHeader(title: title, count: count, trailing: trailing)
             VStack(alignment: .leading, spacing: 0) {
                 rows()
             }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 5)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .yapEditorialCard()
+            .meetingCard()
+        }
+    }
+
+    /// The lines of one card, a divider between each two, inset past the icon as a
+    /// grouped list's are.
+    private func rows<Row: View>(_ items: [YapBriefItem], @ViewBuilder row: @escaping (YapBriefItem) -> Row) -> some View {
+        ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
+            if index > 0 {
+                Divider().padding(.leading, 48)
+            }
+            row(item)
         }
     }
 
     /// A decision or a question: its mark, the words, and who said them. With the
     /// transcript here, a tap shows the turn it was read off.
     @ViewBuilder
-    private func line<Mark: View>(_ item: YapBriefItem, @ViewBuilder mark: () -> Mark) -> some View {
-        let row = HStack(alignment: .firstTextBaseline, spacing: 10) {
-            mark()
-                .frame(width: 16)
-                .alignmentGuide(.firstTextBaseline) { $0[.bottom] - 1 }
-                .accessibilityHidden(true)
+    private func line(_ item: YapBriefItem, systemImage: String, tint: Color) -> some View {
+        let row = Label {
             MeetingBriefText(item: item, isDone: false)
-            Spacer(minLength: 0)
+        } icon: {
+            Image(systemName: systemImage)
+                .foregroundStyle(tint)
+                .accessibilityHidden(true)
         }
-        .padding(.vertical, 8)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
+        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
         .contentShape(Rectangle())
         if let turn = item.turnID {
             Button {
@@ -942,14 +1736,14 @@ private struct MeetingBriefText: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
             Text(item.text)
-                .font(.yap(15, relativeTo: .subheadline))
+                .font(.body)
                 .strikethrough(isDone, color: .secondary)
-                .foregroundStyle(isDone ? Color.secondary : YapEditorialPalette.ink)
+                .foregroundStyle(isDone ? .secondary : .primary)
                 .multilineTextAlignment(.leading)
                 .fixedSize(horizontal: false, vertical: true)
             if let speaker = item.speaker, !YapEditorialFormat.isGenericSpeaker(speaker) {
                 Text(speaker)
-                    .font(.yap(12, relativeTo: .caption1))
+                    .font(.footnote)
                     .foregroundStyle(.secondary)
             }
         }
@@ -957,7 +1751,8 @@ private struct MeetingBriefText: View {
     }
 }
 
-/// One thing to do, with a box to tick. Ticked, it stays where it is and is struck through.
+/// One thing to do, with a circle to tick, as Reminders has. Ticked, it stays where it is
+/// and is struck through.
 private struct MeetingActionRow: View {
     let item: YapBriefItem
     let onOpenTurn: (UUID) -> Void
@@ -966,36 +1761,40 @@ private struct MeetingActionRow: View {
 
     var body: some View {
         let done = model.isActionCompleted(item.id)
-        HStack(alignment: .firstTextBaseline, spacing: 10) {
+        HStack(alignment: .top, spacing: 4) {
             Button {
                 model.toggleActionCompleted(item.id)
             } label: {
                 Image(systemName: done ? "checkmark.circle.fill" : "circle")
-                    .font(.yap(20, relativeTo: .title3, limit: 1.2))
+                    .font(.title2)
                     .foregroundStyle(done ? YapTheme.success : Color.secondary)
-                    .frame(width: 30, height: 36)
+                    .frame(width: 44, height: 44)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .alignmentGuide(.firstTextBaseline) { $0[.bottom] - 12 }
             .accessibilityLabel(done ? "Done" : "Not done")
             .accessibilityHint("Double tap to change")
             .accessibilityIdentifier("meeting_action_checkbox")
 
-            if let turn = item.turnID {
-                Button {
-                    onOpenTurn(turn)
-                } label: {
+            Group {
+                if let turn = item.turnID {
+                    Button {
+                        onOpenTurn(turn)
+                    } label: {
+                        MeetingBriefText(item: item, isDone: done)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityHint("Shows it in the transcript")
+                } else {
                     MeetingBriefText(item: item, isDone: done)
-                        .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
-                .accessibilityHint("Shows it in the transcript")
-            } else {
-                MeetingBriefText(item: item, isDone: done)
             }
+            .padding(.vertical, 11)
         }
-        .padding(.vertical, 3)
+        .padding(.leading, 4)
+        .padding(.trailing, 16)
+        .frame(minHeight: 44)
         .animation(.snappy(duration: 0.18), value: done)
     }
 }
@@ -1003,7 +1802,9 @@ private struct MeetingActionRow: View {
 // MARK: - Transcript Turn
 
 /// One turn of a transcript: the speaker's dot and name in their color, when it was said,
-/// and the words. A turn a search or a mark points at carries a 2 pt rail down its side.
+/// and the words. Down its side runs a 2 pt rail in the speaker's color, so a change of
+/// voice can be seen along the page's edge; a turn a search or a mark points at carries
+/// the rail in ink or in ochre.
 struct MeetingTurnRow: View {
     enum Rail {
         /// The search found it.
@@ -1019,46 +1820,51 @@ struct MeetingTurnRow: View {
     var rail: Rail? = nil
     var isMarked = false
     var onCopy: (() -> Void)? = nil
+    /// Gives the speaker of this turn a name: a tap on the name, where that can be done.
+    var onRenameSpeaker: (() -> Void)? = nil
 
     @Environment(\.colorScheme) private var scheme
 
     var body: some View {
-        HStack(alignment: .top, spacing: 10) {
+        HStack(alignment: .top, spacing: 12) {
             RoundedRectangle(cornerRadius: 1, style: .continuous)
                 .fill(railColor)
                 .frame(width: 2)
                 .accessibilityHidden(true)
 
-            VStack(alignment: .leading, spacing: 4) {
+            VStack(alignment: .leading, spacing: 3) {
                 HStack(alignment: .firstTextBaseline, spacing: 6) {
-                    Circle()
-                        .fill(tint.fillColor)
-                        .frame(width: 6, height: 6)
-                        .alignmentGuide(.firstTextBaseline) { $0[.bottom] + 3 }
-                        .accessibilityHidden(true)
-                    Text(turn.speaker)
-                        .font(.yap(13, .semibold, relativeTo: .footnote))
-                        .foregroundStyle(tint.textColor(scheme))
+                    if let onRenameSpeaker {
+                        Button(action: onRenameSpeaker) {
+                            speakerName
+                                // Taller than the word, so it can be hit with a thumb.
+                                .padding(.vertical, 8)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .padding(.vertical, -8)
+                    } else {
+                        speakerName
+                    }
                     Text(stamp)
-                        .font(.yap(11, mono: true, relativeTo: .caption2, limit: 1.25))
-                        .foregroundStyle(.tertiary)
+                        .font(.caption)
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
                     if isMarked {
                         Image(systemName: "bookmark.fill")
-                            .font(.yap(10, relativeTo: .caption2, limit: 1.2))
+                            .font(.caption2)
                             .foregroundStyle(YapEditorialPalette.ochre)
                             .accessibilityLabel("Bookmarked")
                     }
                     Spacer(minLength: 0)
                 }
                 Text(turn.text)
-                    .font(.yap(15, relativeTo: .subheadline))
-                    .lineSpacing(2.5)
-                    .foregroundStyle(YapEditorialPalette.ink)
+                    .font(.body)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            .padding(.vertical, 9)
+            .padding(.vertical, 10)
         }
-        .background(rail == .focused ? YapEditorialPalette.stage : Color.clear)
+        .background(rail == .focused ? Color(.tertiarySystemFill) : Color.clear)
         .contentShape(Rectangle())
         .contextMenu {
             if let onCopy {
@@ -1066,18 +1872,40 @@ struct MeetingTurnRow: View {
                     Label("Copy", systemImage: "doc.on.doc")
                 }
             }
+            if let onRenameSpeaker {
+                Button(action: onRenameSpeaker) {
+                    Label("Rename Speaker…", systemImage: "pencil")
+                }
+            }
             ShareLink(item: "\(turn.speaker): \(turn.text)")
         }
         .accessibilityElement(children: .combine)
         .accessibilityLabel("\(turn.speaker), \(stamp). \(turn.text)")
+        .accessibilityActions {
+            if let onRenameSpeaker {
+                Button("Rename Speaker", action: onRenameSpeaker)
+            }
+        }
         .accessibilityIdentifier("meeting_turn_row")
+    }
+
+    private var speakerName: some View {
+        HStack(spacing: 5) {
+            Circle()
+                .fill(tint.fillColor)
+                .frame(width: 7, height: 7)
+                .accessibilityHidden(true)
+            Text(turn.speaker)
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(tint.textColor(scheme))
+        }
     }
 
     private var railColor: Color {
         switch rail {
-        case .focused?: return YapEditorialPalette.ink
+        case .focused?: return Color.primary
         case .match?: return YapEditorialPalette.ochre
-        case nil: return .clear
+        case nil: return tint.fillColor.opacity(0.4)
         }
     }
 }
@@ -1096,30 +1924,35 @@ struct MeetingVisualCard: View {
                 YapVisualThumbnail(moment: moment, side: 72, cornerRadius: 10)
                 VStack(alignment: .leading, spacing: 4) {
                     HStack(spacing: 6) {
-                        YapEditorialTag(title: moment.kind.displayLabel, systemImage: moment.kind.symbolName)
+                        Label(moment.kind.displayLabel, systemImage: moment.kind.symbolName)
+                            .font(.subheadline.weight(.semibold))
                         Text(moment.capturedAt.formatted(date: .omitted, time: .shortened))
-                            .font(.yap(11, mono: true, relativeTo: .caption2, limit: 1.25))
-                            .foregroundStyle(.tertiary)
+                            .font(.caption)
+                            .monospacedDigit()
+                            .foregroundStyle(.secondary)
                     }
                     if let caption = moment.trimmedCaption {
                         Text(caption)
-                            .font(.yap(15, relativeTo: .subheadline))
-                            .foregroundStyle(YapEditorialPalette.ink)
+                            .font(.body)
                             .lineLimit(2)
                             .multilineTextAlignment(.leading)
                     }
                     if let text = moment.trimmedOCRText {
                         Text(YapVisualOCRText.preview(text))
-                            .font(.yap(13, relativeTo: .footnote))
+                            .font(.footnote)
                             .foregroundStyle(.secondary)
                             .lineLimit(2)
                             .multilineTextAlignment(.leading)
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
+                Image(systemName: "chevron.right")
+                    .font(.footnote.weight(.semibold))
+                    .foregroundStyle(.tertiary)
+                    .padding(.top, 2)
             }
-            .padding(10)
-            .yapEditorialCard()
+            .padding(12)
+            .meetingCard()
         }
         .buttonStyle(.plain)
         .accessibilityHint("Shows the photo")

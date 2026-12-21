@@ -1442,18 +1442,22 @@ final class YapSpeechService: NSObject, ObservableObject {
                 }
                 // The sound tagger listens to the same audio while the words are recognized.
                 async let heard = Self.detectSounds(in: captured.utterance)
+                // So does whatever tells the speakers of a meeting apart. Only what the
+                // voice sounded like leaves this loop; the audio goes no further.
+                async let voice = Self.measureVoice(of: captured)
                 let text = await self.transcribe(
                     captured.utterance,
                     preferred: preferredEngine(),
                     isMeeting: captured.meetingId != nil
                 )
                 let sounds = await heard
+                let voiceprint = await voice
                 if let text, !text.isEmpty {
                     let prosody = await Self.measureProsody(of: captured.utterance, text: text)
                     onTurn(
                         text,
                         captured.startedAt,
-                        YapTurnAcoustics(sounds: sounds, prosody: prosody),
+                        YapTurnAcoustics(sounds: sounds, prosody: prosody, voiceprint: voiceprint),
                         captured.meetingId
                     )
                 } else if !sounds.isEmpty {
@@ -1482,6 +1486,17 @@ final class YapSpeechService: NSObject, ObservableObject {
             ])
         }
         return sounds
+    }
+
+    /// What the voice of an utterance said in a meeting sounded like, measured off the
+    /// main thread. `nil` for Ambient Listening, where the speakers are not told apart.
+    private nonisolated static func measureVoice(of captured: YapCapturedUtterance) async -> YapVoiceprint? {
+        guard let meeting = captured.meetingId else { return nil }
+        return await YapMobileDiarizer.shared.voiceprint(
+            samples: captured.utterance.samples,
+            speechSeconds: captured.utterance.speechDuration,
+            meeting: meeting
+        )
     }
 
     /// How loud, how even and how fast the utterance was, for the mood analyzer.

@@ -200,26 +200,38 @@ public enum YapIslandDictation: Equatable, Sendable {
 
 /// The wait an App Intent does for a stopped dictation to be delivered.
 public enum YapIslandDeliveryWait {
-    /// Waits until `isPending` says no, or until `cap` seconds have passed. Returns
-    /// `true` when the time ran out with the delivery still pending: the caller then has
-    /// to give up on it (`YapIslandDictation.timedOut`), because iOS may suspend Yap the
-    /// moment the intent returns and nothing would ever finish it.
+    public enum Outcome: Equatable, Sendable {
+        /// Nothing is pending any more.
+        case delivered
+        /// The time ran out with the delivery still pending. The caller has to give up on
+        /// it (`YapIslandDictation.timedOut`): iOS may suspend Yap the moment the intent
+        /// returns, and nothing would ever finish it.
+        case timedOut
+        /// The task that was waiting was cancelled with the delivery still pending. The
+        /// delivery is still wanted; it is the intent nobody waits for any more. The
+        /// caller sees the delivery through in a task of its own.
+        case cancelled
+    }
+
+    /// Waits until `isPending` says no, until `cap` seconds have passed, or until the
+    /// task that is waiting is cancelled, whichever comes first.
     ///
-    /// The wait keeps its pace when the intent's task is cancelled (`YapPolling.pause`):
-    /// the delivery is still wanted then, and a poll that stopped waiting would spin on
-    /// the main actor for the whole of `cap`.
+    /// A cancelled wait ends at once (`YapPolling.pause`). It used to go on to the end of
+    /// `cap` without ever sleeping, asking `isPending` on the main actor all the while.
     @MainActor
     public static func run(
         cap: TimeInterval = YapIslandDictationTiming.finishSafetyCap,
         poll: TimeInterval = 0.05,
         isPending: @MainActor () -> Bool
-    ) async -> Bool {
+    ) async -> Outcome {
         let deadline = Date().addingTimeInterval(max(0, cap))
         while isPending() {
-            guard Date() < deadline else { return true }
-            await YapPolling.pause(max(0.001, poll))
+            guard Date() < deadline else { return .timedOut }
+            guard await YapPolling.pause(max(0.001, poll)) else {
+                return .cancelled
+            }
         }
-        return false
+        return .delivered
     }
 }
 

@@ -1669,7 +1669,7 @@ final class YapRecordingSafetyTests: XCTestCase {
             return true
         }
         let waited = Date().timeIntervalSince(began)
-        XCTAssertTrue(timedOut)
+        XCTAssertEqual(timedOut, .timedOut)
         XCTAssertGreaterThanOrEqual(waited, 0.15)
         XCTAssertLessThan(waited, 5, "bounded: \(waited) s")
         XCTAssertGreaterThan(polls, 1)
@@ -1680,12 +1680,12 @@ final class YapRecordingSafetyTests: XCTestCase {
             left -= 1
             return left > 0
         }
-        XCTAssertFalse(delivered)
+        XCTAssertEqual(delivered, .delivered)
 
         // Nothing pending: no waiting at all.
         let idleBegan = Date()
         let idle = await YapIslandDeliveryWait.run(cap: 5, poll: 1) { false }
-        XCTAssertFalse(idle)
+        XCTAssertEqual(idle, .delivered)
         XCTAssertLessThan(Date().timeIntervalSince(idleBegan), 0.5)
     }
 
@@ -1701,7 +1701,7 @@ final class YapRecordingSafetyTests: XCTestCase {
 
         // The transcription never comes back.
         let timedOut = await YapIslandDeliveryWait.run(cap: 0.1, poll: 0.01) { island.isFinishing }
-        XCTAssertTrue(timedOut)
+        XCTAssertEqual(timedOut, .timedOut)
         island = try XCTUnwrap(island.timedOut(savedText: nil))
 
         XCTAssertFalse(island.isFinishing)

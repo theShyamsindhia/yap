@@ -528,11 +528,12 @@ enum YapAmbientCaptureFailure: Equatable {
 /// Ambient Listening on, and the microphone taken meanwhile, did so in the very turn the
 /// scene became active: for as long as they took, Yap was on screen and answered nothing.
 ///
-/// Everything here runs on one serial queue, in the order it was asked for: a stop that
-/// is asked for while a start is under way takes the engine down after it, and a start
-/// asked for after that brings it up again. `YapSpeechService` stays on the main actor,
-/// keeps what the rest of the app reads (`isEngineHot`), and decides what a start is
-/// worth by the time it comes back (`YapEngineStartLedger`).
+/// Everything here runs on one serial queue, in the order it was asked for
+/// (`YapEngineLane`): a stop that is asked for while a start is under way takes the engine
+/// down after it, and a start asked for after that brings it up again. The same goes for
+/// a microphone iOS takes away while a start is under way. `YapSpeechService` stays on
+/// the main actor, keeps what the rest of the app reads (`isEngineHot`), and decides what
+/// a start is worth by the time it comes back (`YapEngineStartLedger`).
 private final class YapAudioEngineHost: @unchecked Sendable {
     enum EngineError: LocalizedError {
         case noInput
@@ -564,19 +565,15 @@ private final class YapAudioEngineHost: @unchecked Sendable {
 
     /// How a start ended, numbered in the order the starts were made on the queue. Two
     /// can be under way at once, and the main actor takes the later one's word.
-    struct StartResult {
-        var order: UInt64
-        var outcome: Outcome
-    }
+    typealias StartResult = YapEngineLane.Start<Outcome>
 
-    private let queue = DispatchQueue(label: "com.yap-dictate.ios.audio-engine", qos: .userInitiated)
-    // Only ever touched on `queue`.
+    private let lane = YapEngineLane(label: "com.yap-dictate.ios.audio-engine")
+    // Only ever touched on `lane`.
     /// Replaced by a new one every time the engine is started from cold: an engine that
     /// was stopped, interrupted or suspended does not reliably start again.
     private var engine = AVAudioEngine()
     private var engineHasRun = false
     private var tapInstalled = false
-    private var startsMade: UInt64 = 0
 
     /// "MicrophoneBuiltIn>Speaker": the kinds of port in use, never a device's name.
     static var routeDescription: String {
@@ -586,44 +583,44 @@ private final class YapAudioEngineHost: @unchecked Sendable {
         return "\(inputs.isEmpty ? "none" : inputs)>\(outputs.isEmpty ? "none" : outputs)"
     }
 
-    private func onQueue<Value>(_ work: @escaping () -> Value) async -> Value {
-        await withCheckedContinuation { continuation in
-            queue.async {
-                continuation.resume(returning: work())
-            }
-        }
-    }
-
     // MARK: Asked From The Main Actor
 
+    // None of these is `async`: each has put its work on the queue by the time it
+    // returns, so what the main actor asks for in one order is done in that order.
+
     /// One attempt at getting the engine running with the tap in place. Does nothing when
-    /// it already is.
-    func start(box: YapCaptureBox, ambient: YapAmbientCaptureBox) async -> StartResult {
-        await onQueue {
-            let outcome = self.startOnQueue(box: box, ambient: ambient)
-            self.startsMade += 1
-            return StartResult(order: self.startsMade, outcome: outcome)
-        }
+    /// it already is. `answer` is called on the audio queue.
+    func start(box: YapCaptureBox, ambient: YapAmbientCaptureBox, answer: @escaping (StartResult) -> Void) {
+        lane.start({ self.startOnQueue(box: box, ambient: ambient) }, answer: answer)
     }
 
     /// Takes the engine down and lets go of the audio session. Not waited for.
     func stop() {
-        queue.async {
-            if self.tapInstalled {
-                self.engine.inputNode.removeTap(onBus: 0)
-                self.tapInstalled = false
-            }
-            if self.engine.isRunning {
-                self.engine.stop()
-                yapLog(.audio, "engine.stopped")
-            }
-            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        lane.enqueue {
+            self.takeDownOnQueue(releasesSession: .always)
+        }
+    }
+
+    /// iOS took the microphone: takes down whatever is there of the engine, and whatever
+    /// a start that is under way or waiting on the queue brings up. Not waited for.
+    func takeDownAfterLoss() {
+        lane.enqueue {
+            self.takeDownOnQueue(releasesSession: .ifEngineWasRunning)
+        }
+    }
+
+    /// The same, asked by the start numbered `order` when it comes back and finds that
+    /// the microphone was taken while it was starting. Left alone when a later start has
+    /// been made by then: that engine is somebody else's.
+    func takeDownAfterLoss(duringStart order: UInt64) {
+        lane.enqueue(unlessStartedAfter: order) {
+            self.takeDownOnQueue(releasesSession: .ifEngineWasRunning)
         }
     }
 
     /// Media services were reset: the engine there was is of no use, and its tap is gone.
     func mediaServicesWereReset() {
-        queue.async {
+        lane.enqueue {
             self.tapInstalled = false
             self.engineHasRun = true
         }
@@ -633,7 +630,7 @@ private final class YapAudioEngineHost: @unchecked Sendable {
     /// stopped: it is about that engine (or no engine in particular), and the engine is
     /// not running. An engine that has been replaced since still posts its own.
     func hasStopped(after source: ObjectIdentifier?) async -> Bool {
-        await onQueue {
+        await lane.value {
             guard source == nil || source == ObjectIdentifier(self.engine) else { return false }
             return !self.engine.isRunning
         }
@@ -677,6 +674,32 @@ private final class YapAudioEngineHost: @unchecked Sendable {
             box.process(buffer)
             ambient.process(buffer)
         }
+    }
+
+    private enum SessionRelease {
+        /// The engine was let go of: nobody wants the audio session.
+        case always
+        /// iOS took the microphone. When the engine is found stopped, iOS has taken the
+        /// audio session too, and Yap is waiting to be told that it may have it back: the
+        /// session is left to iOS. An engine that is found running came up after the
+        /// microphone was taken, with a session that was activated for it, and both go.
+        case ifEngineWasRunning
+    }
+
+    /// Takes down what is there: the tap, the engine, and the audio session with them.
+    /// Nothing is left that takes audio in, whatever a start before this one brought up.
+    private func takeDownOnQueue(releasesSession: SessionRelease) {
+        if tapInstalled {
+            engine.inputNode.removeTap(onBus: 0)
+            tapInstalled = false
+        }
+        let wasRunning = engine.isRunning
+        if wasRunning {
+            engine.stop()
+            yapLog(.audio, "engine.stopped")
+        }
+        guard wasRunning || releasesSession == .always else { return }
+        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
     }
 
     /// Throws away the current engine and makes a new one.
@@ -1095,12 +1118,22 @@ final class YapSpeechService: NSObject, ObservableObject {
     /// taken. Only a start that nothing happened to marks the engine as running.
     private func startEngineOnce() async -> EngineAttempt {
         let ticket = engineStarts.begin()
-        let result = await engineHost.start(box: box, ambient: ambientBox)
+        // On the audio queue before this turn of the main actor is over: a stop or a
+        // lost microphone that comes after the ticket is behind this start there.
+        let result = await withCheckedContinuation { continuation in
+            engineHost.start(box: box, ambient: ambientBox) { result in
+                continuation.resume(returning: result)
+            }
+        }
         switch engineStarts.verdict(for: ticket) {
         case .stopped:
             return .stopped
         case .lost:
+            // What this start brought up was taken down behind it (`engineWasLost`).
+            // Asked for once more from here, so that an engine nobody answers for is
+            // never left running, unless a later start has made it its own.
             yapLog(.audio, "engine.start_overtaken")
+            engineHost.takeDownAfterLoss(duringStart: result.order)
             return .overtaken
         case .stands:
             break
@@ -1431,8 +1464,12 @@ final class YapSpeechService: NSObject, ObservableObject {
 
     private func engineWasLost() {
         guard !isRunningOnSimulator else { return }
-        // A start that is under way on the audio queue is not taken at its word.
+        // A start that is under way on the audio queue is not taken at its word, and
+        // what it brings up is taken down again: queued here, behind every start asked
+        // for before now. The engine reads as stopped from here on, and it is. A start
+        // asked for after this builds a new one and never finds one left running.
         engineStarts.engineLost()
+        engineHost.takeDownAfterLoss()
         let wasHot = isEngineHot
         // Deliver whatever was captured before the microphone went away.
         if active != nil {

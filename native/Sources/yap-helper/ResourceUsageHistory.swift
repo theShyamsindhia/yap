@@ -976,11 +976,15 @@ struct PhoneResourceSample: Codable, Equatable, Sendable, Identifiable {
     }
 }
 
-/// `device.json` next to an iPhone's samples: which iPhone they are from and when it last
-/// sent some. Settings → Resources names the iPhone from it.
+/// `device.json` next to an iPhone's samples: which iPhone they are from, which Yap and iOS
+/// took them, and when it last sent some.
+///
+/// What the iPhone is called is not here and is never written beside the samples: that is
+/// its owner's name as often as not ("Raj’s iPhone"), and this folder is measurements.
+/// Settings → Resources names an iPhone from this Mac's list of paired iPhones instead
+/// (`PhoneResourceTelemetryMonitor.displayName`).
 struct PhoneResourceDeviceInfo: Codable, Equatable, Identifiable, Sendable {
     var deviceId: String
-    var deviceName: String
     var appVersion: String
     var osVersion: String
     var lastReceivedAt: Date
@@ -1388,8 +1392,14 @@ struct PhoneResourceTimeline: Equatable, Identifiable, Sendable {
 final class PhoneResourceTelemetryMonitor: ObservableObject, @unchecked Sendable {
     static let shared = PhoneResourceTelemetryMonitor()
 
+    /// What an iPhone is called once it is no longer paired with this Mac.
+    static let unpairedName = "iPhone"
+
     /// Every iPhone that has sent samples, the one heard from last first. Empty until one has.
     @Published private(set) var timelines: [PhoneResourceTimeline] = []
+    /// What each paired iPhone is called, by the folder its samples are in. Taken from this
+    /// Mac's list of paired iPhones and held in memory only: no name is kept with the samples.
+    @Published private(set) var pairedNames: [String: String] = [:]
 
     private let store: PhoneResourceTelemetryStore
     private let queue = DispatchQueue(label: "yap.resource.telemetry.iphone", qos: .utility)
@@ -1401,6 +1411,34 @@ final class PhoneResourceTelemetryMonitor: ObservableObject, @unchecked Sendable
 
     init(store: PhoneResourceTelemetryStore = PhoneResourceTelemetryStore()) {
         self.store = store
+    }
+
+    /// The iPhones paired with this Mac right now, as iPhone Sync lists them. Main thread.
+    func setPairedPhones(_ devices: [PhoneSyncDevice]) {
+        setPairedNames(Self.names(of: devices))
+    }
+
+    /// As above, from names already worked out with `names(of:)`. Main thread.
+    func setPairedNames(_ names: [String: String]) {
+        guard names != pairedNames else { return }
+        pairedNames = names
+    }
+
+    /// What each of `devices` is called, by the folder its samples go in.
+    static func names(of devices: [PhoneSyncDevice]) -> [String: String] {
+        var names: [String: String] = [:]
+        for device in devices {
+            guard let folder = PhoneResourceTelemetryStore.safeDeviceID(device.deviceId) else { continue }
+            let name = PhoneSyncText.clean(device.deviceName, limit: PhoneSyncLimits.deviceName)
+            if !name.isEmpty { names[folder] = name }
+        }
+        return names
+    }
+
+    /// What to call the iPhone whose samples are in `deviceId`: the name it is paired
+    /// under, or just "iPhone" once it is not paired with this Mac any more.
+    func displayName(forDevice deviceId: String) -> String {
+        pairedNames[deviceId] ?? Self.unpairedName
     }
 
     /// Settings → Resources came on screen.
@@ -1461,10 +1499,13 @@ final class PhoneResourceTelemetryMonitor: ObservableObject, @unchecked Sendable
 
     /// Test/preview helper: a monitor that shows `timelines` and never reads a file.
     @MainActor
-    static func preview(timelines: [PhoneResourceTimeline]) -> PhoneResourceTelemetryMonitor {
+    static func preview(
+        timelines: [PhoneResourceTimeline], paired: [PhoneSyncDevice] = []
+    ) -> PhoneResourceTelemetryMonitor {
         let monitor = PhoneResourceTelemetryMonitor()
         monitor.queue.sync { monitor.isPreviewMode = true }
         monitor.timelines = timelines
+        monitor.setPairedPhones(paired)
         return monitor
     }
 }

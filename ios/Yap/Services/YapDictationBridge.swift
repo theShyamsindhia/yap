@@ -4,6 +4,7 @@ import SwiftUI
 import UIKit
 import WidgetKit
 import YapCore
+import YapTelemetry
 
 /// The four tabs, in tab bar order: Ambient, Meetings, Vibes, Settings. Yap opens on
 /// Ambient. Dictation, which used to be a tab of its own (raw value `0`), is the second

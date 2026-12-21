@@ -1,5 +1,6 @@
 import SwiftUI
 import YapCore
+import YapTelemetry
 
 /// Settings → Privacy & Data → Resource Usage: what Yap has cost this iPhone today, and
 /// when the paired Mac was last sent it.

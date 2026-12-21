@@ -2,6 +2,7 @@ import Foundation
 import Network
 import UIKit
 import YapCore
+import YapTelemetry
 
 /// A Mac running Yap Sync, found over Bonjour.
 struct YapDiscoveredMac: Identifiable, Hashable {
@@ -61,7 +62,12 @@ final class YapSyncManager: ObservableObject {
     private let diagnosticLog: YapDiagnosticLog
     /// This iPhone's resource samples, and how far each Mac has been sent them.
     let telemetryStore: YapResourceTelemetryStore
-    private var isFlushingTelemetry = false
+    private let telemetryClient: YapResourceTelemetryClient
+    /// The upload under way and the Mac it is going to. `nil` when none is.
+    private var telemetryUpload: (macID: UUID, task: Task<YapResourceTelemetryFlushResult, Never>)?
+    /// Goes up each time an upload under way is called off. One that started before then
+    /// has nothing to report when it comes back.
+    private var telemetryUploadEpoch = 0
     /// A Mac that answered that it has no `/v1/telemetry` is not asked again before this.
     private var telemetryUnsupportedUntil: Date?
     let artwork: YapArtworkCache
@@ -109,6 +115,7 @@ final class YapSyncManager: ObservableObject {
         tokens: YapSyncTokenStoring = YapKeychainTokenStore(),
         diagnosticLog: YapDiagnosticLog = .shared,
         telemetryStore: YapResourceTelemetryStore = .shared,
+        telemetryClient: YapResourceTelemetryClient = YapResourceTelemetryClient(),
         artwork: YapArtworkCache = .shared,
         compute: YapMacComputeClient = YapMacComputeClient(),
         remoteAPI: YapRemoteMacAPI = YapRemoteMacAPI(transport: YapNetworkTransport())
@@ -118,6 +125,7 @@ final class YapSyncManager: ObservableObject {
         self.tokens = tokens
         self.diagnosticLog = diagnosticLog
         self.telemetryStore = telemetryStore
+        self.telemetryClient = telemetryClient
         self.artwork = artwork
         self.compute = compute
         self.remoteAPI = remoteAPI
@@ -357,7 +365,6 @@ final class YapSyncManager: ObservableObject {
         commit(next)
         updateComputePreference { _ in }
         activity = .idle
-        telemetryStore.retainWatermarks(forMacIDs: Set(next.macs.map(\.id)))
         if settingsChanged {
             onDataMerged?()
         }
@@ -693,13 +700,7 @@ final class YapSyncManager: ObservableObject {
             if reason != .afterSync, !isAutoSyncEnabled() { return false }
             if let until = telemetryUnsupportedUntil, Date() < until { return false }
         }
-        guard !isFlushingTelemetry else { return false }
-        isFlushingTelemetry = true
-        telemetrySync.isSyncing = true
-        defer {
-            isFlushingTelemetry = false
-            telemetrySync.isSyncing = false
-        }
+        guard telemetryUpload == nil else { return false }
 
         var candidates = state.endpointCandidates(extra: YapSyncEndpoint.parse(extraHost()))
         if let preferred {
@@ -709,22 +710,42 @@ final class YapSyncManager: ObservableObject {
         let info = Bundle.main.infoDictionary
         let version = info?["CFBundleShortVersionString"] as? String ?? ""
         let build = info?["CFBundleVersion"] as? String ?? ""
+        // Which iPhone and which Yap. What the iPhone is called is not sent: the Mac names
+        // it from its own list of paired iPhones.
         let identity = YapResourceTelemetryIdentity(
             deviceId: state.deviceId,
-            deviceName: deviceName,
             appVersion: build.isEmpty ? version : "\(version) (\(build))",
             osVersion: "\(UIDevice.current.systemName) \(UIDevice.current.systemVersion)"
         )
         // In the background there are a few seconds: one batch, and no long wait for it.
         let isBackground = reason == .background
-        let result = await YapResourceTelemetryUploader(store: telemetryStore, client: client).flush(
-            macID: mac.id,
-            token: token,
-            candidates: candidates,
-            identity: identity,
-            maxBatches: isBackground ? 1 : YapResourceTelemetryUploader.defaultMaxBatches,
-            timeout: isBackground ? Self.telemetryBackgroundTimeout : nil
-        )
+        let uploader = YapResourceTelemetryUploader(store: telemetryStore, client: telemetryClient)
+        let maxBatches = isBackground ? 1 : YapResourceTelemetryUploader.defaultMaxBatches
+        let timeout = isBackground ? Self.telemetryBackgroundTimeout : nil
+        // The ticket is taken here, while this Mac is known to be paired. If it is unpaired
+        // before the Mac answers, `commit` voids the ticket and calls the upload off: the
+        // answer moves no watermark, no further request goes, and nothing below runs.
+        let ticket = telemetryStore.beginSync(forMacID: mac.id)
+        let epoch = telemetryUploadEpoch
+        let upload = Task {
+            await uploader.flush(
+                ticket: ticket,
+                token: token,
+                candidates: candidates,
+                identity: identity,
+                maxBatches: maxBatches,
+                timeout: timeout
+            )
+        }
+        telemetryUpload = (mac.id, upload)
+        telemetrySync.isSyncing = true
+        let result = await upload.value
+        // Called off while it was out: that Mac is unpaired or no longer the primary, and
+        // what the card says is already about the Mac there is now.
+        guard epoch == telemetryUploadEpoch else { return false }
+        telemetryUpload = nil
+        telemetrySync.isSyncing = false
+        guard !result.wasCancelled else { return false }
 
         if let failure = result.failure {
             // A Mac running a Yap from before this: it will not have it in a minute either.
@@ -759,6 +780,16 @@ final class YapSyncManager: ObservableObject {
         telemetryUnsupportedUntil = nil
         telemetrySync.lastFailure = nil
         telemetrySync.lastSyncedAt = state.primaryMac.flatMap { telemetryStore.lastSyncedAt(forMacID: $0.id) }
+    }
+
+    /// Calls off the upload under way, if there is one. Its request may still be answered,
+    /// but nothing more is asked of that Mac and nothing it says is reported.
+    private func cancelTelemetryUpload() {
+        guard let upload = telemetryUpload else { return }
+        telemetryUploadEpoch += 1
+        upload.task.cancel()
+        telemetryUpload = nil
+        telemetrySync.isSyncing = false
     }
 
     private static func telemetryFailureText(_ failure: YapPeerSyncError) -> String {
@@ -1076,7 +1107,20 @@ final class YapSyncManager: ObservableObject {
         next.reconcilePairedMacs()
         store.saveSyncState(next)
         let previousPrimary = state.primaryMac?.id
+        let previousMacs = Set(state.macs.map(\.id))
         state = next
+        // Every way a Mac stops being paired or stops being the primary comes through
+        // here: Unpair, the last Mac going, a Mac that no longer takes this iPhone's token,
+        // another Mac made the primary.
+        let pairedMacs = Set(next.macs.map(\.id))
+        if !previousMacs.isSubset(of: pairedMacs) {
+            // A Mac that is gone is owed nothing: its watermark goes, and so does the leave
+            // an upload already on its way to it had to write one.
+            telemetryStore.retainWatermarks(forMacIDs: pairedMacs)
+        }
+        if let upload = telemetryUpload, !pairedMacs.contains(upload.macID) || next.primaryMac?.id != upload.macID {
+            cancelTelemetryUpload()
+        }
         if next.primaryMac?.id != previousPrimary {
             refreshTelemetrySyncStatus()
         }

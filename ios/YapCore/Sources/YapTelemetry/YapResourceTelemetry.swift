@@ -1,12 +1,18 @@
 import Foundation
+import YapCore
 
 // Yap's resource usage on the iPhone: how much memory and CPU it took, how warm the phone
 // was and what the battery did, and what Yap was doing at the time. Numbers and one of a
-// fixed set of activity names, never anything that was said, a transcript or a file name.
+// fixed set of activity names, never anything that was said, a transcript, a file name or
+// what the iPhone is called.
 //
 // Samples are kept as one small JSONL file a day in the app's own Application Support
 // folder. When a Mac is paired they are sent to it (`POST /v1/telemetry`) and land in
 // `~/Library/Application Support/yap/telemetry/iphone/<deviceId>/`, next to the Mac's own.
+//
+// This is its own target, not part of YapCore, on purpose: whatever is in YapCore is linked
+// into Yap Keyboard, the Live Activity and the Lock Screen camera as well, and none of
+// them samples or uploads. Only the Yap app links YapTelemetry.
 
 // MARK: - Activity Tag
 
@@ -442,24 +448,24 @@ public struct YapResourceUsageSummary: Equatable, Sendable {
 // MARK: - Wire Format (`POST /v1/telemetry`)
 
 /// Body of `POST /v1/telemetry`: samples a paired Mac has not been sent yet, oldest first.
+///
+/// What the iPhone is called is not in it. The Mac knows the iPhone it paired with by its
+/// token, and names it from its own list of paired iPhones.
 public struct YapResourceTelemetryUploadRequest: Codable, Equatable, Sendable {
     public static let path = "/v1/telemetry"
 
     public var deviceId: String
-    public var deviceName: String
     public var appVersion: String
     public var osVersion: String
     public var samples: [YapResourceSample]
 
     public init(
         deviceId: String,
-        deviceName: String,
         appVersion: String,
         osVersion: String,
         samples: [YapResourceSample]
     ) {
         self.deviceId = deviceId
-        self.deviceName = deviceName
         self.appVersion = appVersion
         self.osVersion = osVersion
         self.samples = samples
@@ -498,6 +504,15 @@ public struct YapResourceSyncWatermark: Codable, Equatable, Sendable {
     }
 }
 
+/// Leave to move one Mac's watermark, given when an upload to it starts
+/// (`YapResourceTelemetryStore.beginSync`). It stops being good the moment that Mac is
+/// unpaired, so an upload that was already on its way then can finish without leaving
+/// anything behind for a Mac the user is done with.
+public struct YapResourceSyncTicket: Equatable, Sendable {
+    public let macID: UUID
+    let generation: UInt64
+}
+
 /// The resource samples kept on this iPhone: one append-only JSONL file a day, a week of
 /// them, and a note of how far each paired Mac has been sent them.
 ///
@@ -505,6 +520,10 @@ public struct YapResourceSyncWatermark: Codable, Equatable, Sendable {
 /// Mac has answered `200`. So nothing is lost when Yap is killed between the two: the same
 /// samples go out again, and the Mac keeps one copy of each. And a watermark never moves
 /// back, so nothing is sent for ever.
+///
+/// A watermark is moved with a ticket, and unpairing a Mac deletes its watermark and voids
+/// its tickets under the one lock. Whichever comes first, an upload's answer or the
+/// unpairing, there is no watermark for that Mac afterwards.
 public final class YapResourceTelemetryStore: @unchecked Sendable {
     public static let defaultRetentionDays = 7
     /// The most samples one upload carries.
@@ -528,10 +547,18 @@ public final class YapResourceTelemetryStore: @unchecked Sendable {
     public let calendar: Calendar
 
     private let lock = NSLock()
-    private let encoder = JSONEncoder()
+    /// Keys in one order, always: a sample is the same line whenever it is written.
+    private let encoder: JSONEncoder = {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        return encoder
+    }()
     private let decoder = JSONDecoder()
     /// Read from disk once, then kept: `nil` until then.
     private var watermarks: [String: YapResourceSyncWatermark]?
+    /// One number for each Mac a ticket was given for. It goes up when that Mac is
+    /// unpaired, and a ticket with the number from before is no longer good.
+    private var generations: [String: UInt64] = [:]
     /// The newest sample written by this process, so the same tenth of a second is not
     /// written twice.
     private var lastAppendedTenths: Int64?
@@ -712,11 +739,45 @@ public final class YapResourceTelemetryStore: @unchecked Sendable {
         return Array(pending.prefix(limit))
     }
 
-    /// Records that `macID` has every sample up to and including `timestamp`. A time before
-    /// what it already has changes nothing.
-    public func markSynced(upTo timestamp: Date, forMacID macID: UUID, at now: Date = Date()) {
+    /// Leave to move `macID`'s watermark for as long as it stays paired. Take it while the
+    /// Mac is known to be paired, before the first request goes.
+    public func beginSync(forMacID macID: UUID) -> YapResourceSyncTicket {
         lock.lock()
         defer { lock.unlock() }
+        let generation = generations[macID.uuidString] ?? 0
+        generations[macID.uuidString] = generation
+        return YapResourceSyncTicket(macID: macID, generation: generation)
+    }
+
+    /// Whether the Mac `ticket` was given for has stayed paired since.
+    public func isCurrent(_ ticket: YapResourceSyncTicket) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return generations[ticket.macID.uuidString] == ticket.generation
+    }
+
+    /// Records that the ticket's Mac has every sample up to and including `timestamp`,
+    /// unless that Mac was unpaired since the ticket was given: then nothing is recorded,
+    /// and `false` comes back. A time before what the Mac already has changes nothing.
+    @discardableResult
+    public func markSynced(upTo timestamp: Date, ticket: YapResourceSyncTicket, at now: Date = Date()) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard generations[ticket.macID.uuidString] == ticket.generation else { return false }
+        recordSynced(upTo: timestamp, forMacID: ticket.macID, at: now)
+        return true
+    }
+
+    /// As above, with no ticket asked for. Not public: outside this module a watermark only
+    /// moves for a Mac that is still paired.
+    func markSynced(upTo timestamp: Date, forMacID macID: UUID, at now: Date = Date()) {
+        lock.lock()
+        defer { lock.unlock() }
+        recordSynced(upTo: timestamp, forMacID: macID, at: now)
+    }
+
+    /// Call with the lock held.
+    private func recordSynced(upTo timestamp: Date, forMacID macID: UUID, at now: Date) {
         var all = loadWatermarks()
         let value = Double(YapResourceSample.tenths(timestamp)) / 10
         if let existing = all[macID.uuidString], existing.lastSyncedTimestamp >= value {
@@ -743,11 +804,18 @@ public final class YapResourceTelemetryStore: @unchecked Sendable {
         return loadWatermarks()[macID.uuidString].map { Date(timeIntervalSince1970: $0.syncedAt) }
     }
 
-    /// Forgets how far Macs that are no longer paired were sent the samples.
+    /// Forgets how far Macs that are no longer paired were sent the samples, and voids
+    /// every ticket given for one of them: an upload to such a Mac that is still under way
+    /// cannot bring its watermark back.
+    ///
+    /// - Parameter macIDs: the Macs that are paired now.
     public func retainWatermarks(forMacIDs macIDs: Set<UUID>) {
         lock.lock()
         defer { lock.unlock() }
         let keep = Set(macIDs.map(\.uuidString))
+        for key in generations.keys where !keep.contains(key) {
+            generations[key, default: 0] += 1
+        }
         let all = loadWatermarks()
         let kept = all.filter { keep.contains($0.key) }
         guard kept.count != all.count else { return }
@@ -782,16 +850,15 @@ public final class YapResourceTelemetryStore: @unchecked Sendable {
 
 // MARK: - Uploading
 
-/// Who the samples are from, as the Mac files them.
+/// Which iPhone the samples are from and which Yap took them, as the Mac files them. The
+/// identifier is the one this iPhone paired under; what the iPhone is called is not sent.
 public struct YapResourceTelemetryIdentity: Equatable, Sendable {
     public var deviceId: String
-    public var deviceName: String
     public var appVersion: String
     public var osVersion: String
 
-    public init(deviceId: String, deviceName: String, appVersion: String, osVersion: String) {
+    public init(deviceId: String, appVersion: String, osVersion: String) {
         self.deviceId = deviceId
-        self.deviceName = deviceName
         self.appVersion = appVersion
         self.osVersion = osVersion
     }
@@ -808,21 +875,84 @@ public struct YapResourceTelemetryFlushResult: Equatable, Sendable {
     public var failure: YapPeerSyncError?
     /// More is waiting than this go was allowed to send.
     public var hasMore: Bool
+    /// It was stopped part-way: the Mac was unpaired, or the upload was cancelled. Nothing
+    /// was asked of the Mac after that, and nothing recorded for a Mac that was unpaired.
+    public var wasCancelled: Bool
 
-    public var succeeded: Bool { failure == nil }
+    public var succeeded: Bool { failure == nil && !wasCancelled }
 
     public init(
         sentSamples: Int = 0,
         batches: Int = 0,
         reached: YapSyncEndpoint? = nil,
         failure: YapPeerSyncError? = nil,
-        hasMore: Bool = false
+        hasMore: Bool = false,
+        wasCancelled: Bool = false
     ) {
         self.sentSamples = sentSamples
         self.batches = batches
         self.reached = reached
         self.failure = failure
         self.hasMore = hasMore
+        self.wasCancelled = wasCancelled
+    }
+}
+
+/// `POST /v1/telemetry` to a paired Mac.
+public struct YapResourceTelemetryClient: Sendable {
+    private let transport: YapSyncTransport
+    private let timeout: TimeInterval
+
+    public init(transport: YapSyncTransport, timeout: TimeInterval = 8) {
+        self.transport = transport
+        self.timeout = timeout
+    }
+
+    #if canImport(Network)
+    public init(timeout: TimeInterval = 8) {
+        self.init(transport: YapNetworkTransport(), timeout: timeout)
+    }
+    #endif
+
+    /// Sends resource samples. Throws unless the Mac answers `200` and says it took them,
+    /// so the caller only moves that Mac's watermark once the samples have landed. Returns
+    /// how many the Mac took.
+    ///
+    /// - Parameter timeout: for a request that has to fit in what is left of a background
+    ///   task. `nil` for the client's own.
+    @discardableResult
+    public func upload(
+        _ endpoint: YapSyncEndpoint,
+        token: String,
+        upload: YapResourceTelemetryUploadRequest,
+        timeout: TimeInterval? = nil
+    ) async throws -> Int {
+        let response = try await transport.send(
+            try Self.httpRequest(token: token, upload: upload),
+            to: endpoint,
+            timeout: timeout.map { min($0, self.timeout) } ?? self.timeout
+        )
+        try YapPeerSyncClient.check(response)
+        guard response.status == 200,
+              let answer = try? JSONDecoder().decode(YapResourceTelemetryUploadResponse.self, from: response.body),
+              answer.ok
+        else {
+            throw YapPeerSyncError.server(status: response.status, message: nil)
+        }
+        return answer.accepted
+    }
+
+    /// The same bearer token, sent the same way, as `POST /v1/logs`.
+    public static func httpRequest(
+        token: String,
+        upload: YapResourceTelemetryUploadRequest
+    ) throws -> YapHTTPRequest {
+        YapHTTPRequest(
+            method: "POST",
+            path: YapResourceTelemetryUploadRequest.path,
+            headers: ["Authorization": "Bearer \(token)"],
+            body: try JSONEncoder().encode(upload)
+        )
     }
 }
 
@@ -832,20 +962,42 @@ public struct YapResourceTelemetryFlushResult: Equatable, Sendable {
 /// tried in turn until one answers, where only a connection failure moves on to the next.
 /// A batch counts as sent on a `200` and nothing else. Anything other than that ends the
 /// go, and the same samples are waiting for the next one.
+///
+/// It stops the moment the Mac is unpaired or the task it runs in is cancelled: no request
+/// is started after that, and an answer that comes in afterwards for a Mac that was
+/// unpaired moves no watermark.
 public struct YapResourceTelemetryUploader: Sendable {
     /// A backlog is sent in at most this many requests at a time.
     public static let defaultMaxBatches = 6
 
     public let store: YapResourceTelemetryStore
-    public let client: YapPeerSyncClient
+    public let client: YapResourceTelemetryClient
 
-    public init(store: YapResourceTelemetryStore, client: YapPeerSyncClient) {
+    public init(store: YapResourceTelemetryStore, client: YapResourceTelemetryClient) {
         self.store = store
         self.client = client
     }
 
+    /// Sends `macID` what it has not had. For a caller that knows the Mac is paired right
+    /// now and stays to see the end of it; one that can be overtaken by an unpairing takes
+    /// its ticket first and passes that.
     public func flush(
         macID: UUID,
+        token: String,
+        candidates: [YapSyncEndpoint],
+        identity: YapResourceTelemetryIdentity,
+        maxBatches: Int = YapResourceTelemetryUploader.defaultMaxBatches,
+        batchLimit: Int = YapResourceTelemetryStore.maxBatchSamples,
+        timeout: TimeInterval? = nil
+    ) async -> YapResourceTelemetryFlushResult {
+        await flush(
+            ticket: store.beginSync(forMacID: macID), token: token, candidates: candidates, identity: identity,
+            maxBatches: maxBatches, batchLimit: batchLimit, timeout: timeout)
+    }
+
+    /// - Parameter ticket: taken from the store while the Mac was known to be paired.
+    public func flush(
+        ticket: YapResourceSyncTicket,
         token: String,
         candidates: [YapSyncEndpoint],
         identity: YapResourceTelemetryIdentity,
@@ -859,37 +1011,36 @@ public struct YapResourceTelemetryUploader: Sendable {
             return result
         }
         for _ in 0..<max(1, maxBatches) {
-            let batch = store.pendingSamples(forMacID: macID, limit: batchLimit)
+            guard isWanted(ticket) else { return stopped(result) }
+            let batch = store.pendingSamples(forMacID: ticket.macID, limit: batchLimit)
             guard let newest = batch.last else {
                 result.hasMore = false
                 return result
             }
             let upload = YapResourceTelemetryUploadRequest(
                 deviceId: identity.deviceId,
-                deviceName: identity.deviceName,
                 appVersion: identity.appVersion,
                 osVersion: identity.osVersion,
                 samples: batch
             )
             do {
                 if let reached = result.reached {
-                    try await client.uploadTelemetry(reached, token: token, upload: upload, timeout: timeout)
+                    try await client.upload(reached, token: token, upload: upload, timeout: timeout)
                 } else {
                     result.reached = try await sendToFirstReachable(
-                        candidates, token: token, upload: upload, timeout: timeout)
+                        candidates, ticket: ticket, token: token, upload: upload, timeout: timeout)
                 }
-            } catch let error as YapPeerSyncError {
-                result.failure = error
-                result.hasMore = true
-                return result
             } catch {
-                result.failure = .badResponse
+                // Stopped while it waited: that is why it failed, whatever the transport says.
+                guard isWanted(ticket), !(error is CancellationError) else { return stopped(result) }
+                result.failure = (error as? YapPeerSyncError) ?? .badResponse
                 result.hasMore = true
                 return result
             }
             // The Mac has them. Samples it found fault with and dropped are not sent
-            // again either: they would be dropped again, for ever.
-            store.markSynced(upTo: newest.timestamp, forMacID: macID)
+            // again either: they would be dropped again, for ever. But a Mac unpaired
+            // while it answered is owed no record of what it took.
+            guard store.markSynced(upTo: newest.timestamp, ticket: ticket) else { return stopped(result) }
             result.sentSamples += batch.count
             result.batches += 1
             result.hasMore = batch.count >= batchLimit
@@ -898,16 +1049,32 @@ public struct YapResourceTelemetryUploader: Sendable {
         return result
     }
 
+    /// Still paired, and nobody has called it off.
+    private func isWanted(_ ticket: YapResourceSyncTicket) -> Bool {
+        !Task.isCancelled && store.isCurrent(ticket)
+    }
+
+    private func stopped(_ result: YapResourceTelemetryFlushResult) -> YapResourceTelemetryFlushResult {
+        var result = result
+        result.wasCancelled = true
+        result.hasMore = true
+        return result
+    }
+
     private func sendToFirstReachable(
         _ candidates: [YapSyncEndpoint],
+        ticket: YapResourceSyncTicket,
         token: String,
         upload: YapResourceTelemetryUploadRequest,
         timeout: TimeInterval?
     ) async throws -> YapSyncEndpoint {
         var lastError = YapPeerSyncError.unreachable("")
         for candidate in candidates {
+            // The first address did not answer and the Mac was unpaired meanwhile: the
+            // second is not asked.
+            guard isWanted(ticket) else { throw CancellationError() }
             do {
-                try await client.uploadTelemetry(candidate, token: token, upload: upload, timeout: timeout)
+                try await client.upload(candidate, token: token, upload: upload, timeout: timeout)
                 return candidate
             } catch let error as YapPeerSyncError {
                 switch error {

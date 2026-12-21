@@ -96,6 +96,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     private var panelWatcher: MeetingPanelWatcher?
     private var reminderSyncCancellable: AnyCancellable?
     private var panelWatchCancellable: AnyCancellable?
+    private var pairedPhoneNamesCancellable: AnyCancellable?
     private var windowIsOpen = false
     private var lastSelectedMeetingIdForHooks: String?
     /// Open-loop ids already seen, so an ingest can tell which loops are new (`open_loop.changed`).
@@ -2020,6 +2021,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             phoneTelemetryReceived: { _ in PhoneResourceTelemetryMonitor.shared.telemetryArrived() }
         )
         let service = PhoneSyncService(host: host, model: store.phoneSync)
+        // Settings → Resources names an iPhone from the paired iPhones there are right now,
+        // so a rename or an unpairing shows at once and no name is kept with its samples.
+        pairedPhoneNamesCancellable = store.phoneSync.$snapshot
+            .map { PhoneResourceTelemetryMonitor.names(of: $0.devices) }
+            .removeDuplicates()
+            .sink { PhoneResourceTelemetryMonitor.shared.setPairedNames($0) }
         // Photos from `POST /v1/media`: where they belong, and what the Ambient Vault keeps out.
         ambientVaultSwitch.set(config.ambientEncryptWithSecureEnclave)
         let vaultSwitch = ambientVaultSwitch

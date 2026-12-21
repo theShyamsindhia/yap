@@ -113,13 +113,16 @@ final class PhoneResourceTelemetryTests: XCTestCase {
         return json
     }
 
+    /// - Parameter name: `nil` is what an iPhone sends: no name at all. A name is what one
+    ///   that sent it anyway would look like.
     private func upload(
-        _ rig: Rig, token: String?, samples: [Any], deviceId: String? = nil, name: String = "Raj’s iPhone"
+        _ rig: Rig, token: String?, samples: [Any], deviceId: String? = nil, name: String? = nil
     ) async throws -> PhoneSyncHTTPResponse {
-        let body: [String: Any] = [
-            "deviceId": deviceId ?? phoneID, "deviceName": name, "appVersion": "0.1.87 (10)",
+        var body: [String: Any] = [
+            "deviceId": deviceId ?? phoneID, "appVersion": "0.1.87 (10)",
             "osVersion": "iOS 27.3", "samples": samples,
         ]
+        if let name { body["deviceName"] = name }
         return await rig.engine.respond(
             to: try request("POST", PhoneSyncTelemetry.path, token: token, json: body), connection: connection)
     }
@@ -350,20 +353,147 @@ final class PhoneResourceTelemetryTests: XCTestCase {
         let info = try FileManager.default.attributesOfItem(atPath: folder.appendingPathComponent("device.json").path)
         XCTAssertEqual((info[.posixPermissions] as? NSNumber)?.intValue, 0o600)
 
-        // `device.json` is what Settings names the iPhone from, and what a probe reads.
+        // `device.json` is what a probe reads: which iPhone, which Yap, which iOS, when.
+        // Not what the iPhone is called, though it paired as "Raj’s iPhone".
         let device = try XCTUnwrap(
             try JSONSerialization.jsonObject(with: Data(contentsOf: folder.appendingPathComponent("device.json")))
                 as? [String: Any])
-        XCTAssertEqual(Set(device.keys), ["deviceId", "deviceName", "appVersion", "osVersion", "lastReceivedAt"])
+        XCTAssertEqual(Set(device.keys), ["deviceId", "appVersion", "osVersion", "lastReceivedAt"])
         XCTAssertEqual(device["deviceId"] as? String, phoneID)
-        XCTAssertEqual(device["deviceName"] as? String, "Raj’s iPhone")
         XCTAssertEqual(device["appVersion"] as? String, "0.1.87 (10)")
         XCTAssertEqual(device["osVersion"] as? String, "iOS 27.3")
         XCTAssertEqual(device["lastReceivedAt"] as? String, "2026-12-21T12:00:00Z")
 
         // Settings → Resources is told, once, on the main thread's behalf.
         XCTAssertEqual(rig.arrivals.devices.map(\.deviceId), [phoneID])
-        XCTAssertEqual(rig.arrivals.devices.first?.deviceName, "Raj’s iPhone")
+        XCTAssertEqual(
+            Mirror(reflecting: try XCTUnwrap(rig.arrivals.devices.first)).children.compactMap(\.label),
+            ["deviceId", "appVersion", "osVersion", "lastReceivedAt"])
+    }
+
+    func testTheIPhonesNameIsNeverWrittenWithItsSamples() async throws {
+        let rig = makeRig()
+        // It pairs under its owner's name, as iPhones do.
+        let token = try await pair(rig, name: "Raj’s iPhone")
+        /// Everything under `telemetry/iphone`, file names and contents, as one text.
+        func everythingOnDisk() throws -> String {
+            var text = ""
+            for path in files(under: rig.root) {
+                text += path + "\n"
+                text += String(decoding: try Data(contentsOf: rig.root.appendingPathComponent(path)), as: UTF8.self)
+            }
+            return text
+        }
+        func assertNoName(_ line: UInt = #line) throws {
+            let text = try everythingOnDisk()
+            XCTAssertFalse(text.isEmpty, line: line)
+            for word in ["Raj", "iPhone of", "deviceName", "Odd", "Work iPhone"] {
+                XCTAssertNil(text.range(of: word, options: .caseInsensitive), word, line: line)
+            }
+        }
+
+        // What this build's iPhone sends: no name. Nothing of the pairing's name is filed.
+        let plain = try await upload(rig, token: token, samples: [sample(0)])
+        XCTAssertEqual(plain.status, 200)
+        try assertNoName()
+        XCTAssertEqual(
+            Mirror(reflecting: try XCTUnwrap(rig.store.deviceInfo(deviceId: phoneID))).children.compactMap(\.label),
+            ["deviceId", "appVersion", "osVersion", "lastReceivedAt"])
+
+        // A body that carries a name all the same (an earlier build did) is taken for its
+        // samples, and the name is left unread.
+        let named = try await upload(rig, token: token, samples: [sample(30)], name: "Raj’s iPhone of Raj")
+        XCTAssertEqual(named.status, 200)
+        XCTAssertEqual(try object(named)["accepted"] as? Int, 1)
+        try assertNoName()
+        // Nor does a name get in by way of a field that is kept.
+        let sneaky = await rig.engine.respond(
+            to: try request("POST", PhoneSyncTelemetry.path, token: token, json: [
+                "deviceId": phoneID, "deviceName": "Raj’s iPhone", "name": "Raj", "model": "Raj’s iPhone",
+                "samples": [sample(60)],
+            ]),
+            connection: connection)
+        XCTAssertEqual(sneaky.status, 200)
+        try assertNoName()
+
+        // A `device.json` an earlier build left behind, name and all: still read, and
+        // written without the name the next time that iPhone sends anything.
+        let file = rig.root.appendingPathComponent("\(phoneID)/device.json")
+        try Data("""
+        {"appVersion":"0.1.87 (10)","deviceId":"\(phoneID)","deviceName":"Raj’s iPhone","lastReceivedAt":"2026-12-21T11:00:00Z","osVersion":"iOS 27.3"}
+        """.utf8).write(to: file)
+        XCTAssertEqual(rig.store.devices().map(\.deviceId), [phoneID])
+        XCTAssertEqual(rig.store.devices().first?.osVersion, "iOS 27.3")
+        let rewritten = try await upload(rig, token: token, samples: [sample(90)])
+        XCTAssertEqual(rewritten.status, 200)
+        try assertNoName()
+
+        // What is logged about it is a count.
+        let source = try String(
+            contentsOf: URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+                .deletingLastPathComponent().appendingPathComponent("Sources/yap-helper/PhoneSync.swift"),
+            encoding: .utf8)
+        let start = try XCTUnwrap(source.range(of: "private func keepTelemetry("))
+        let end = try XCTUnwrap(source.range(of: "\n    }\n", range: start.upperBound..<source.endIndex))
+        let keep = String(source[start.lowerBound..<end.upperBound])
+        XCTAssertFalse(keep.contains("deviceName"))
+        XCTAssertTrue(keep.contains(#"Log.info("phone sync: kept \(kept.stored) iPhone resource samples")"#))
+    }
+
+    func testSettingsNamesAnIPhoneFromThePairedIPhonesAndNotFromItsFiles() async throws {
+        let rig = makeRig("names", calendar: .current)
+        let other = "9E8D7C6B-5A4F-4E3D-8C2B-1A0F9E8D7C6B"
+        let token = try await pair(rig, name: "Raj’s iPhone")
+        let second = try await pair(rig, deviceId: other.lowercased(), name: "  Work\u{1B} iPhone\n")
+        rig.clock.now = Date()
+        _ = try await upload(rig, token: token, samples: [sample(0)])
+        _ = try await upload(rig, token: second, samples: [sample(0)], deviceId: other.lowercased())
+
+        // The names come from the list iPhone Sync keeps, matched by the folder an iPhone's
+        // samples are in, whatever case it paired its identifier in. One line, nothing a
+        // terminal would act on.
+        let paired = rig.engine.devices.devices
+        XCTAssertEqual(Set(paired.map(\.deviceName)).count, 2)
+        let names = PhoneResourceTelemetryMonitor.names(of: paired)
+        XCTAssertEqual(names, [phoneID: "Raj’s iPhone", other: "Work iPhone"])
+
+        let monitor = PhoneResourceTelemetryMonitor(store: rig.store)
+        // Before the list is known, and for an iPhone not on it: just "iPhone".
+        let unknown = await MainActor.run { monitor.displayName(forDevice: phoneID) }
+        XCTAssertEqual(unknown, "iPhone")
+        XCTAssertEqual(PhoneResourceTelemetryMonitor.unpairedName, "iPhone")
+        let shown = await MainActor.run { () -> [String] in
+            monitor.setPairedPhones(paired)
+            return [monitor.displayName(forDevice: phoneID), monitor.displayName(forDevice: other)]
+        }
+        XCTAssertEqual(shown, ["Raj’s iPhone", "Work iPhone"])
+
+        // Renamed and paired again: the new name, at once, with nothing rewritten on disk.
+        let before = try Data(contentsOf: rig.root.appendingPathComponent("\(phoneID)/device.json"))
+        _ = try await pair(rig, name: "Raj’s iPhone 17")
+        let renamed = await MainActor.run { () -> String in
+            monitor.setPairedPhones(rig.engine.devices.devices)
+            return monitor.displayName(forDevice: phoneID)
+        }
+        XCTAssertEqual(renamed, "Raj’s iPhone 17")
+        XCTAssertEqual(try Data(contentsOf: rig.root.appendingPathComponent("\(phoneID)/device.json")), before)
+
+        // Unpaired on this Mac: its samples are still listed, under "iPhone".
+        rig.engine.devices.unpair(deviceId: phoneID)
+        let afterUnpair = await MainActor.run { () -> [String] in
+            monitor.setPairedPhones(rig.engine.devices.devices)
+            return [monitor.displayName(forDevice: phoneID), monitor.displayName(forDevice: other)]
+        }
+        XCTAssertEqual(afterUnpair, ["iPhone", "Work iPhone"])
+        XCTAssertEqual(Set(rig.store.devices().map(\.deviceId)), [phoneID, other])
+
+        // An identifier no folder can have names nothing, and an empty name is no name.
+        XCTAssertEqual(
+            PhoneResourceTelemetryMonitor.names(of: [
+                PhoneSyncDevice(deviceId: "../x", deviceName: "Odd", tokenHash: "", pairedAt: 0),
+                PhoneSyncDevice(deviceId: "ABC", deviceName: " \n ", tokenHash: "", pairedAt: 0),
+            ]),
+            [:])
     }
 
     func testMalformedSamplesAreDroppedWithoutFailingTheBatch() async throws {
@@ -468,7 +598,7 @@ final class PhoneResourceTelemetryTests: XCTestCase {
 
         // Nor does the store keep anything handed to it under such a name.
         let direct = PhoneResourceDeviceInfo(
-            deviceId: "../escaped", deviceName: "x", appVersion: "", osVersion: "", lastReceivedAt: noon)
+            deviceId: "../escaped", appVersion: "", osVersion: "", lastReceivedAt: noon)
         XCTAssertNil(rig.store.ingest(
             [PhoneResourceSample(timestamp: noon, memoryMB: 1, cpuPercent: 1, activity: .idle)], from: direct, now: noon))
         XCTAssertEqual(rig.store.loadTodaySamples(deviceId: "../escaped", now: noon), [])
@@ -497,18 +627,22 @@ final class PhoneResourceTelemetryTests: XCTestCase {
             connection: connection)
         XCTAssertEqual(unnamed.status, 200)
         XCTAssertEqual(try lines(dayFile(rig)).count, 2)
-        // With no name given, the one it paired with is kept.
-        XCTAssertEqual(rig.store.deviceInfo(deviceId: phoneID)?.deviceName, "Raj’s iPhone")
+        XCTAssertEqual(rig.store.deviceInfo(deviceId: phoneID)?.deviceId, phoneID)
 
-        // A name is one line, of a sensible length, with nothing a terminal would act on.
-        let renamed = try await upload(
-            rig, token: token, samples: [sample(60)],
-            name: "Raj\u{1B}[31m’s\niPhone " + String(repeating: "x", count: 200))
-        XCTAssertEqual(renamed.status, 200)
-        let name = try XCTUnwrap(rig.store.deviceInfo(deviceId: phoneID)?.deviceName)
-        XCTAssertTrue(name.hasPrefix("Raj[31m’siPhone x"), name)
-        XCTAssertEqual(name.count, PhoneSyncLimits.deviceName)
-        XCTAssertFalse(name.unicodeScalars.contains { CharacterSet.controlCharacters.contains($0) })
+        // What is kept of the body besides its samples is the two versions: one line each,
+        // of a sensible length, with nothing a terminal would act on.
+        let versioned = await rig.engine.respond(
+            to: try request("POST", PhoneSyncTelemetry.path, token: token, json: [
+                "appVersion": "0.1\u{1B}[31m.87\n(10) " + String(repeating: "x", count: 200),
+                "osVersion": "iOS\u{07} 27.3", "samples": [sample(60)],
+            ]),
+            connection: connection)
+        XCTAssertEqual(versioned.status, 200)
+        let kept = try XCTUnwrap(rig.store.deviceInfo(deviceId: phoneID))
+        XCTAssertTrue(kept.appVersion.hasPrefix("0.1[31m.87(10) x"), kept.appVersion)
+        XCTAssertEqual(kept.appVersion.count, PhoneSyncTelemetry.versionLength)
+        XCTAssertEqual(kept.osVersion, "iOS 27.3")
+        XCTAssertFalse(kept.appVersion.unicodeScalars.contains { CharacterSet.controlCharacters.contains($0) })
 
         // An iPhone that paired under a name no folder can have is refused, not guessed at.
         let odd = try await pair(rig, deviceId: "iPhone of Raj/../x", name: "Odd")
@@ -518,7 +652,7 @@ final class PhoneResourceTelemetryTests: XCTestCase {
 
         // Two iPhones, two folders.
         let second = try await pair(rig, deviceId: other, name: "Work iPhone")
-        let secondUpload = try await upload(rig, token: second, samples: [sample(0, m: 99)], deviceId: other, name: "Work iPhone")
+        let secondUpload = try await upload(rig, token: second, samples: [sample(0, m: 99)], deviceId: other)
         XCTAssertEqual(secondUpload.status, 200)
         XCTAssertEqual(rig.store.devices().map(\.deviceId).sorted(), [phoneID, other].sorted())
         XCTAssertEqual(rig.store.loadTodaySamples(deviceId: other, now: noon).map(\.memoryMB), [99])
@@ -534,7 +668,7 @@ final class PhoneResourceTelemetryTests: XCTestCase {
             at: root.appendingPathComponent(phoneID), withDestinationURL: elsewhere)
         let store = PhoneResourceTelemetryStore(root: root, calendar: utc)
         let device = PhoneResourceDeviceInfo(
-            deviceId: phoneID, deviceName: "Raj’s iPhone", appVersion: "", osVersion: "", lastReceivedAt: noon)
+            deviceId: phoneID, appVersion: "", osVersion: "", lastReceivedAt: noon)
         let one = PhoneResourceSample(timestamp: noon, memoryMB: 1, cpuPercent: 1, activity: .idle)
         XCTAssertNil(store.ingest([one], from: device, now: noon))
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: elsewhere.path), [])
@@ -597,7 +731,7 @@ final class PhoneResourceTelemetryTests: XCTestCase {
         // A store made afresh, as after a relaunch, knows what is on file all the same.
         let relaunched = PhoneResourceTelemetryStore(root: rig.root, calendar: utc)
         let device = PhoneResourceDeviceInfo(
-            deviceId: phoneID, deviceName: "Raj’s iPhone", appVersion: "", osVersion: "", lastReceivedAt: noon)
+            deviceId: phoneID, appVersion: "", osVersion: "", lastReceivedAt: noon)
         let known = stored.prefix(5).map { $0 }
         XCTAssertEqual(
             relaunched.ingest(known, from: device, now: rig.clock.now),
@@ -608,7 +742,7 @@ final class PhoneResourceTelemetryTests: XCTestCase {
     func testAppendsAreWholeLinesEvenAfterATornWrite() throws {
         let store = PhoneResourceTelemetryStore(root: tmp.appendingPathComponent("torn"), calendar: utc)
         let device = PhoneResourceDeviceInfo(
-            deviceId: phoneID, deviceName: "Raj’s iPhone", appVersion: "", osVersion: "", lastReceivedAt: noon)
+            deviceId: phoneID, appVersion: "", osVersion: "", lastReceivedAt: noon)
         let first = PhoneResourceSample(timestamp: noon.addingTimeInterval(-60), memoryMB: 100, cpuPercent: 1, activity: .idle)
         XCTAssertEqual(store.ingest([first], from: device, now: noon)?.stored, 1)
 
@@ -640,7 +774,7 @@ final class PhoneResourceTelemetryTests: XCTestCase {
     func testFilesOlderThanSevenDaysArePruned() throws {
         let store = PhoneResourceTelemetryStore(root: tmp.appendingPathComponent("week"), calendar: utc)
         let device = PhoneResourceDeviceInfo(
-            deviceId: phoneID, deviceName: "Raj’s iPhone", appVersion: "", osVersion: "", lastReceivedAt: noon)
+            deviceId: phoneID, appVersion: "", osVersion: "", lastReceivedAt: noon)
         // A sample a day for the last eight days, kept as each day's "now" comes round.
         for daysAgo in (0...7).reversed() {
             let at = noon.addingTimeInterval(-Double(daysAgo) * 86_400)
@@ -728,7 +862,7 @@ final class PhoneResourceTelemetryTests: XCTestCase {
             ["\(phoneID)/device.json", "\(phoneID)/resources-2026-12-20.jsonl", "\(phoneID)/resources-2026-12-21.jsonl"])
 
         let device = try XCTUnwrap(rig.store.devices().first)
-        XCTAssertEqual(device.deviceName, "Raj’s iPhone")
+        XCTAssertEqual(device.deviceId, phoneID)
         XCTAssertEqual(device.lastReceivedAt, noon)
         let today = rig.store.loadTodaySamples(deviceId: phoneID, now: noon)
         XCTAssertEqual(today.count, 53)
@@ -822,7 +956,7 @@ final class PhoneResourceTelemetryTests: XCTestCase {
         rig.store.clear(deviceId: phoneID)
         XCTAssertEqual(files(under: rig.root), ["\(phoneID)/device.json"])
         XCTAssertEqual(rig.store.loadTodaySamples(deviceId: phoneID, now: noon), [])
-        XCTAssertEqual(rig.store.devices().map(\.deviceName), ["Raj’s iPhone"])
+        XCTAssertEqual(rig.store.devices().map(\.deviceId), [phoneID])
         // What it sends next has somewhere to go.
         let next = try await upload(rig, token: token, samples: [sample(-5)])
         XCTAssertEqual(try object(next)["accepted"] as? Int, 1)
@@ -844,7 +978,7 @@ final class PhoneResourceTelemetryTests: XCTestCase {
         let real = PhoneResourceTelemetryStore()
         XCTAssertTrue(real.refusesStorage)
         let device = PhoneResourceDeviceInfo(
-            deviceId: "XCTEST-GUARD-PROBE", deviceName: "Probe", appVersion: "", osVersion: "", lastReceivedAt: noon)
+            deviceId: "XCTEST-GUARD-PROBE", appVersion: "", osVersion: "", lastReceivedAt: noon)
         let one = PhoneResourceSample(timestamp: noon, memoryMB: 1, cpuPercent: 1, activity: .idle)
         // Nothing is written, read, pruned or cleared there under XCTest.
         XCTAssertNil(real.ingest([one], from: device, now: noon))
@@ -917,10 +1051,10 @@ final class PhoneResourceTelemetryTests: XCTestCase {
         let whileClosed = await timelines()
         XCTAssertEqual(whileClosed, [])
 
-        // Settings → Resources opens: the iPhone is there, by its own name.
+        // Settings → Resources opens: the iPhone is there.
         monitor.beginUIObserving()
         let opened = await timelines()
-        XCTAssertEqual(opened.map(\.device.deviceName), ["Raj’s iPhone"])
+        XCTAssertEqual(opened.map(\.device.deviceId), [phoneID])
         XCTAssertEqual(opened.first?.device.osVersion, "iOS 27.3")
         XCTAssertEqual(opened.first?.extras.peakThermalState, .fair)
         let before = opened.first?.samples.count ?? 0
@@ -935,7 +1069,7 @@ final class PhoneResourceTelemetryTests: XCTestCase {
         // Clear History for the iPhone empties its day and keeps it in the selector.
         monitor.clearHistory(deviceId: phoneID)
         let cleared = await timelines()
-        XCTAssertEqual(cleared.map(\.device.deviceName), ["Raj’s iPhone"])
+        XCTAssertEqual(cleared.map(\.device.deviceId), [phoneID])
         XCTAssertEqual(cleared.first?.samples, [])
         XCTAssertEqual(cleared.first?.summary, .empty)
         monitor.endUIObserving()

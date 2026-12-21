@@ -975,7 +975,7 @@ private struct OnboardingTriggersStep: View {
                 }
             }
 
-            Text("Yap Dictate and Yap Meeting are also in Control Center, with Yap Snap for the camera. The big microphone on the Dictate tab is always there.")
+            Text("Yap Dictate and Yap Meeting are also in Control Center, with Yap Snap for the camera. The big microphone is always there too: open the Meetings tab and switch to Dictation at the top.")
                 .font(.footnote)
                 .foregroundStyle(.secondary)
                 .padding(.horizontal, 16)

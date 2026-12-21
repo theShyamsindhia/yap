@@ -5,8 +5,9 @@ struct YapRootView: View {
     @State private var isShowingOnboarding = false
 
     var body: some View {
-        // Four tabs, Ambient first: it is where Yap opens. The keyboard's page is in
-        // Settings, where its sandbox can take the whole screen.
+        // Four tabs, Ambient first: it is where Yap opens. Dictation is the second half of
+        // the Meetings tab, and the keyboard's page is in Settings, where its sandbox can
+        // take the whole screen.
         TabView(selection: $model.selectedTab) {
             AmbientTabView()
                 .tint(YapTheme.control)
@@ -15,12 +16,12 @@ struct YapRootView: View {
                 }
                 .tag(YapTab.ambient)
 
-            DictateTabView()
+            MeetingsTabView()
                 .tint(YapTheme.control)
                 .tabItem {
-                    Label("Dictate", systemImage: "mic.fill")
+                    Label("Meetings", systemImage: "person.2.wave.2")
                 }
-                .tag(YapTab.dictate)
+                .tag(YapTab.meetings)
 
             VibesTabView()
                 .tint(YapTheme.control)
@@ -36,6 +37,8 @@ struct YapRootView: View {
                 }
                 .tag(YapTab.settings)
         }
+        // What the Meetings and Ambient tabs list, built once for both.
+        .environmentObject(model.library)
         // The tab bar is the one place the brand orange shows as a tint: it marks the
         // selected tab. Each tab's content is tinted neutral above.
         .tint(YapTheme.accent)

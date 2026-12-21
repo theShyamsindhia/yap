@@ -2196,7 +2196,7 @@ final class YapBuild8IntegrationTests: XCTestCase {
 
     // MARK: - The Build
 
-    func testEveryTargetIsVersion0187Build10() throws {
+    func testEveryTargetIsVersion0187Build11() throws {
         let project = try source("Yap.xcodeproj/project.pbxproj")
         func values(of key: String) -> [String] {
             project.components(separatedBy: .newlines)
@@ -2207,8 +2207,8 @@ final class YapBuild8IntegrationTests: XCTestCase {
         // Yap, Yap Keyboard, the widget extension, the tests and, since Build 9, the locked
         // camera extension, Debug and Release.
         XCTAssertEqual(values(of: "MARKETING_VERSION"), Array(repeating: "0.1.87", count: 10))
-        XCTAssertEqual(values(of: "CURRENT_PROJECT_VERSION"), Array(repeating: "10", count: 10))
-        XCTAssertEqual(YapChangelog.latest?.label, "0.1.87 (10)")
+        XCTAssertEqual(values(of: "CURRENT_PROJECT_VERSION"), Array(repeating: "11", count: 10))
+        XCTAssertEqual(YapChangelog.latest?.label, "0.1.87 (11)")
 
         // Each target by its name, Debug and Release: none is left a build behind.
         for target in ["Yap", "YapKeyboard", "YapLiveActivity", "YapLockedCameraCapture", "YapCoreTests"] {
@@ -2229,11 +2229,12 @@ final class YapBuild8IntegrationTests: XCTestCase {
                 let settings = String(project[start.upperBound..<close.lowerBound])
                 XCTAssertTrue(settings.contains("isa = XCBuildConfiguration;"), "\(target) \(id)")
                 XCTAssertTrue(settings.contains("MARKETING_VERSION = 0.1.87;"), "\(target) \(id)")
-                XCTAssertTrue(settings.contains("CURRENT_PROJECT_VERSION = 10;"), "\(target) \(id)")
+                XCTAssertTrue(settings.contains("CURRENT_PROJECT_VERSION = 11;"), "\(target) \(id)")
             }
         }
         XCTAssertFalse(project.contains("CURRENT_PROJECT_VERSION = 8;"))
         XCTAssertFalse(project.contains("CURRENT_PROJECT_VERSION = 9;"))
+        XCTAssertFalse(project.contains("CURRENT_PROJECT_VERSION = 10;"))
     }
 
     func testEveryNewFileIsInTheTargetItBelongsTo() throws {

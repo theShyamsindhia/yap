@@ -263,6 +263,8 @@ final class KeyboardThemeDeckView: UIView {
         clipsToBounds = true
         isMultipleTouchEnabled = true
         isUserInteractionEnabled = style == .keyboard
+        // A swatch is looked at, not typed on: it draws the caps it shows and no others.
+        renderer.prewarms = style == .keyboard
         stage.anchorPoint = .zero
         stage.addSublayer(renderer.capsContainer)
         stage.addSublayer(renderer.glyphContainer)

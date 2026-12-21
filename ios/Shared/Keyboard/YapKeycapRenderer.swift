@@ -38,6 +38,11 @@ struct YapKeycapRenderState {
 /// showing an image `YapKeycapSculptor` drew once and stretches by its middle; a press
 /// swaps that layer's `contents` for the pressed image. No key has a shadow path, a mask
 /// or a gradient of its own.
+///
+/// Nothing is drawn for the first time while typing. Every cap a key can turn into, and
+/// every symbol Shift and the microphone can show, is drawn when a theme is first put up
+/// (`warm`): Shift going white, Caps Lock, a Return that becomes Go, the microphone going
+/// live. After that a tap only ever finds what is already there.
 @MainActor
 final class YapKeycapRenderer {
     /// Keycap fills, under the glyphs.
@@ -96,6 +101,15 @@ final class YapKeycapRenderer {
     private let symbols = YapKeycapSymbolCache()
     private var labelsDimmed = false
 
+    /// Draws every cap and symbol the deck can come to show before a key asks for one.
+    /// On for a deck that is typed on. A swatch in the theme picker only ever shows what
+    /// it is first drawn with, and a page of fourteen has no use for the rest.
+    var prewarms = true
+    /// The caps of the palette that is up, all of them held by the sculptor.
+    private(set) var warmedCaps: [YapKeycapImageSpec] = []
+    /// How many symbol masks have ever been drawn. For the tests.
+    var symbolDrawCount: Int { symbols.drawCount }
+
     init() {
         capsContainer.masksToBounds = false
         glyphContainer.masksToBounds = false
@@ -109,6 +123,9 @@ final class YapKeycapRenderer {
         capsContainer.frame = bounds
         glyphContainer.frame = bounds
         indexByKey.removeAll(keepingCapacity: true)
+        if prewarms {
+            warm(for: snapshot, state: state)
+        }
 
         let keys = snapshot.keys.filter { $0.role != .blank }
         while slots.count < keys.count {
@@ -160,11 +177,107 @@ final class YapKeycapRenderer {
         glyphContainer.add(fade, forKey: "yap.labels")
     }
 
-    /// Drops the symbol masks. They are redrawn the next time the deck is.
+    /// Memory is short. Drops the symbol masks, which are redrawn the next time the deck
+    /// is, and every keycap image but those of the theme that is up.
     func purge() {
         symbols.purge()
-        // Keys on screen keep the images they show; the table is filled again as needed.
-        YapKeycapSculptor.shared.purge()
+        YapKeycapSculptor.shared.purge(keeping: warmedCaps)
+    }
+
+    // MARK: Warming
+
+    /// The symbols Shift shows across its states: outline, filled, Caps Lock.
+    static let shiftSymbols: [String] = {
+        var names: [String] = []
+        for state in YapShiftState.allCases {
+            for isHeld in [false, true] {
+                guard let name = YapKeycapTypography.symbolName(for: .shift, shiftState: state, isShiftHeld: isHeld),
+                      !names.contains(name) else { continue }
+                names.append(name)
+            }
+        }
+        return names
+    }()
+
+    /// The symbols the Mic key shows across the voice phases.
+    static let micSymbols: [String] = {
+        let phases: [YapKeyboardVoicePhase] = [
+            .ready, .connecting, .listening(hold: false), .listening(hold: true), .processing,
+            .needsWake, .needsFullAccess
+        ]
+        var names: [String] = []
+        for phase in phases where !names.contains(phase.micKey.symbolName) {
+            names.append(phase.micKey.symbolName)
+        }
+        return names
+    }()
+
+    /// The image a cap of these two fills is drawn from, at rest and pressed. The one
+    /// place a spec is made, so that what is warmed is exactly what a key asks for.
+    static func capSpecs(
+        fill: UIColor, pressedFill: UIColor, palette: YapKeyboardSurfacePalette, displayScale: CGFloat
+    ) -> (rest: YapKeycapImageSpec, pressed: YapKeycapImageSpec) {
+        let rest = YapKeycapImageSpec(
+            style: palette.surfaceStyle,
+            fill: YapThemeColor(fill),
+            stroke: palette.keyStroke.map { YapThemeColor($0) },
+            cornerRadius: palette.cornerRadius,
+            isPressed: false,
+            onDarkTray: palette.theme.trayIsDark,
+            scale: displayScale
+        )
+        var pressed = rest
+        pressed.fill = YapThemeColor(pressedFill)
+        pressed.isPressed = true
+        return (rest, pressed)
+    }
+
+    /// Every keycap image `palette` can put on a key while the keyboard is up: each kind
+    /// of cap at rest and pressed (letters, modifiers, Return as the accent and as a
+    /// plain key, Space, Delete, Shift while it is on or locked) and the microphone while
+    /// it is live. Kinds that share a color share an image. None for a flat theme.
+    static func reachableCapSpecs(
+        palette: YapKeyboardSurfacePalette, displayScale: CGFloat
+    ) -> [YapKeycapImageSpec] {
+        guard palette.surfaceStyle.isSculpted else { return [] }
+        var fills = YapKeycapRoleStyle.allCases.map { role -> (UIColor, UIColor) in
+            let finish = palette.finish(role)
+            return (finish.fill, finish.pressedFill)
+        }
+        fills.append((YapKeyboardVoiceAccent.fill, YapKeyboardVoiceAccent.pressedFill))
+        var specs: [YapKeycapImageSpec] = []
+        for (fill, pressedFill) in fills {
+            let pair = capSpecs(fill: fill, pressedFill: pressedFill, palette: palette, displayScale: displayScale)
+            for spec in [pair.rest, pair.pressed] where !specs.contains(spec) {
+                specs.append(spec)
+            }
+        }
+        return specs
+    }
+
+    /// Draws what the deck is not showing yet and may: the caps above, and the symbols
+    /// Shift and the microphone turn into. It runs with every redraw and draws only when
+    /// the theme, its appearance, the screen's scale or the text weight has changed, which
+    /// is when a keyboard comes up and never between two keystrokes.
+    private func warm(for snapshot: YapKeyLayoutSnapshot, state: YapKeycapRenderState) {
+        warmedCaps = Self.reachableCapSpecs(palette: state.palette, displayScale: state.displayScale)
+        YapKeycapSculptor.shared.warm(warmedCaps)
+
+        for key in snapshot.keys {
+            let names: [String]
+            switch key.role {
+            case .shift: names = Self.shiftSymbols
+            case .mic: names = Self.micSymbols
+            default: continue
+            }
+            var pointSize = YapKeycapTypography.symbolPointSize(for: key.role)
+            if snapshot.isLandscape { pointSize *= YapKeycapTypography.landscapeScale }
+            for name in names {
+                _ = symbols.mask(
+                    named: name, pointSize: pointSize, weight: state.palette.fontWeight, scale: state.displayScale
+                )
+            }
+        }
     }
 
     // MARK: One key
@@ -277,8 +390,9 @@ final class YapKeycapRenderer {
         // key that is busy starting or formatting.
         var opacity: Float = key.role == .return ? Float(snapshot.returnKey.labelOpacity) : 1
         if mic?.emphasis == .dimmed { opacity = 0.4 }
-        // Blank whispers the symbols on its function keys. A key that is saying something
-        // right now (Shift on, a named Return, the live microphone) says it out loud.
+        // Blank whispers the symbols on its function keys, at no less than 3 to 1 on the
+        // cap. A key that is saying something right now (Shift on, a named Return, the
+        // live microphone) says it out loud.
         if role == .modifier || role == .delete, mic?.isAccentFilled != true {
             opacity *= palette.functionLegendOpacity
         }
@@ -323,8 +437,8 @@ final class YapKeycapRenderer {
         // The letter gives the numeral in its corner a little room.
         let legendFrame = numeral == nil ? face : face.offsetBy(dx: 0, dy: 1.5)
         place(label, in: slot.text, style: style, frame: legendFrame, color: glyphColor, opacity: opacity, state: state)
-        showHomingMark(isHoming, in: slot, face: face, color: glyphColor, state: state)
-        showCornerNumeral(numeral, in: slot, face: face, color: glyphColor, state: state, isLandscape: snapshot.isLandscape)
+        showHomingMark(isHoming, in: slot, face: face, state: state)
+        showCornerNumeral(numeral, in: slot, face: face, state: state, isLandscape: snapshot.isLandscape)
 
         if let secondary = key.secondaryLabel, !secondary.isEmpty {
             var letters = YapKeycapTypography.keypadLetters
@@ -434,26 +548,17 @@ final class YapKeycapRenderer {
     private func sculptedCap(
         fill: UIColor, pressedFill: UIColor, state: YapKeycapRenderState
     ) -> (rest: YapKeycapImage, pressed: YapKeycapImage)? {
-        let palette = state.palette
-        var spec = YapKeycapImageSpec(
-            style: palette.surfaceStyle,
-            fill: YapThemeColor(fill),
-            stroke: palette.keyStroke.map { YapThemeColor($0) },
-            cornerRadius: palette.cornerRadius,
-            isPressed: false,
-            onDarkTray: palette.theme.trayIsDark,
-            scale: state.displayScale
+        let specs = Self.capSpecs(
+            fill: fill, pressedFill: pressedFill, palette: state.palette, displayScale: state.displayScale
         )
-        guard let rest = YapKeycapSculptor.shared.image(for: spec) else { return nil }
-        spec.fill = YapThemeColor(pressedFill)
-        spec.isPressed = true
-        guard let pressed = YapKeycapSculptor.shared.image(for: spec) else { return nil }
+        guard let rest = YapKeycapSculptor.shared.image(for: specs.rest),
+              let pressed = YapKeycapSculptor.shared.image(for: specs.pressed) else { return nil }
         return (rest, pressed)
     }
 
     /// Blank's mark on F and J: a short dash low on the cap, where a real one has a ridge.
     private func showHomingMark(
-        _ shows: Bool, in slot: Slot, face: CGRect, color: UIColor, state: YapKeycapRenderState
+        _ shows: Bool, in slot: Slot, face: CGRect, state: YapKeycapRenderState
     ) {
         guard shows else {
             slot.mark?.isHidden = true
@@ -468,7 +573,7 @@ final class YapKeycapRenderer {
         let size = CGSize(width: 9, height: 2)
         mark.isHidden = false
         mark.cornerRadius = size.height / 2
-        mark.backgroundColor = color.withAlphaComponent(state.palette.accessibility.increaseContrast ? 1 : 0.5).cgColor
+        mark.backgroundColor = state.palette.homingMarkFill.cgColor
         mark.frame = CGRect(
             x: (face.midX - size.width / 2).rounded(toScale: state.displayScale),
             y: (face.midY + face.height * 0.2).rounded(toScale: state.displayScale),
@@ -478,7 +583,7 @@ final class YapKeycapRenderer {
 
     /// Analog Orange's numerals: `1` to `0` in the corners of the top letter row.
     private func showCornerNumeral(
-        _ numeral: String?, in slot: Slot, face: CGRect, color: UIColor,
+        _ numeral: String?, in slot: Slot, face: CGRect,
         state: YapKeycapRenderState, isLandscape: Bool
     ) {
         guard let numeral else {
@@ -501,7 +606,7 @@ final class YapKeycapRenderer {
         corner.contentsScale = state.displayScale
         corner.font = font as CTFont
         corner.fontSize = font.pointSize
-        corner.foregroundColor = color.withAlphaComponent(state.palette.accessibility.increaseContrast ? 1 : 0.72).cgColor
+        corner.foregroundColor = state.palette.cornerNumeralLabel.cgColor
         if (corner.string as? String) != numeral {
             corner.string = numeral
         }

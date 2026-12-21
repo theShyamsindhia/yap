@@ -355,8 +355,13 @@ final class YapKeyboardHostedLayoutTests: XCTestCase {
         let shown = imageCount(caps)
         XCTAssertGreaterThanOrEqual(shown, 3)
         XCTAssertLessThanOrEqual(shown, 5)
-        // Each with its pressed twin, and nothing else is held.
-        XCTAssertLessThanOrEqual(YapKeycapSculptor.shared.count, 10)
+        // Held with them, drawn as the theme went up and not yet on any key: each one's
+        // pressed twin, Shift at rest, and the microphone while it is live. Nothing else.
+        let reachable = YapKeycapRenderer.reachableCapSpecs(
+            palette: deck.palette, displayScale: max(deck.traitCollection.displayScale, 1)
+        )
+        XCTAssertEqual(YapKeycapSculptor.shared.count, reachable.count)
+        XCTAssertLessThanOrEqual(reachable.count, 10)
         let image = try XCTUnwrap(caps.first?.contents.map { $0 as! CGImage })
         XCTAssertLessThanOrEqual(image.width * image.height * 4, 48 * 1024, "one keycap image is under 48 KB")
 
@@ -390,7 +395,13 @@ final class YapKeyboardHostedLayoutTests: XCTestCase {
         save(theme: .blank, appearance: .dark)
         wait { deck.palette.theme.themeID == .blank }
         XCTAssertTrue(deck.palette.theme.hidesLetterLegends)
-        XCTAssertEqual(deck.palette.functionLegendOpacity, 0.35, accuracy: 0.001)
+        // The symbols on its function keys are whispered, and no fainter than can be read.
+        XCTAssertEqual(
+            Double(deck.palette.functionLegendOpacity),
+            YapKeyboardTheme.variant(.blank, isDark: true).functionLegendOpacity, accuracy: 0.001
+        )
+        XCTAssertLessThan(deck.palette.functionLegendOpacity, 1)
+        XCTAssertGreaterThan(deck.palette.functionLegendOpacity, 0.5)
         XCTAssertEqual(host.askedHeight, height)
         assertShowsEveryKey(deck, width: width)
 
@@ -404,6 +415,340 @@ final class YapKeyboardHostedLayoutTests: XCTestCase {
             XCTAssertNotNil(cap.backgroundColor)
         }
         XCTAssertEqual(host.askedHeight, height)
+    }
+
+    // MARK: - Nothing Drawn While Typing
+
+    /// A palette for `theme` as the extension resolves one, over the system's material.
+    private func palette(
+        _ theme: YapKeyboardThemeID, isDark: Bool, increaseContrast: Bool = false
+    ) -> YapKeyboardSurfacePalette {
+        YapKeyboardSurfacePalette.resolve(
+            appearance: isDark ? .dark : .light,
+            fallbackIsDark: isDark,
+            overSystemBackdrop: true,
+            accessibility: YapKeyboardAccessibility(increaseContrast: increaseContrast),
+            theme: theme
+        )
+    }
+
+    /// The letters, numbers and symbols of a 402 pt keyboard with a Mic key, and the
+    /// letters again for a field whose Return is Go.
+    private func layouts() -> [YapKeyLayoutSnapshot] {
+        var all = [YapKeyboardLayer.letters, .numbers, .symbols].map {
+            YapKeyLayoutEngine.layout(YapKeyLayoutRequest(availableWidth: 402, layer: $0, showsGlobe: true, showsMic: true))
+        }
+        all.append(YapKeyLayoutEngine.layout(
+            YapKeyLayoutRequest(availableWidth: 402, layer: .letters, returnKeyType: .go, showsMic: true)
+        ))
+        return all
+    }
+
+    private func state(
+        _ palette: YapKeyboardSurfacePalette, shift: YapShiftState = .off, isShiftHeld: Bool = false,
+        voice: YapKeyboardVoicePhase = .ready
+    ) -> YapKeycapRenderState {
+        YapKeycapRenderState(
+            palette: palette, shiftState: shift, isShiftHeld: isShiftHeld,
+            isUppercase: isShiftHeld || shift.isUppercase, pressed: [], displayScale: 3, voicePhase: voice
+        )
+    }
+
+    /// The keycap layer a renderer draws `role` on, in a snapshot it has just rendered.
+    private func cap(of role: YapKeyRole, in snapshot: YapKeyLayoutSnapshot, _ renderer: YapKeycapRenderer) throws -> CALayer {
+        let keys = snapshot.keys.filter { $0.role != .blank }
+        let index = try XCTUnwrap(keys.firstIndex { $0.role == role })
+        return try XCTUnwrap(renderer.capsContainer.sublayers)[index]
+    }
+
+    /// Everything a keyboard does to its keys between coming up and going away: every
+    /// state of Shift, held and not, on every layer; every voice phase; a named Return;
+    /// and a finger on every key.
+    private func typeEverything(
+        on renderer: YapKeycapRenderer, palette: YapKeyboardSurfacePalette, layouts: [YapKeyLayoutSnapshot]
+    ) {
+        let phases: [YapKeyboardVoicePhase] = [
+            .ready, .connecting, .listening(hold: false), .listening(hold: true), .processing,
+            .needsWake, .needsFullAccess
+        ]
+        for snapshot in layouts {
+            for shift in YapShiftState.allCases {
+                for isHeld in [false, true] {
+                    renderer.render(snapshot, state: state(palette, shift: shift, isShiftHeld: isHeld))
+                    for key in snapshot.keys {
+                        renderer.setPressed(true, keyID: key.id)
+                        renderer.setPressed(false, keyID: key.id)
+                    }
+                }
+            }
+            for phase in phases {
+                renderer.render(snapshot, state: state(palette, voice: phase))
+                for key in snapshot.keys where key.role == .mic {
+                    renderer.setPressed(true, keyID: key.id)
+                    renderer.setPressed(false, keyID: key.id)
+                }
+            }
+        }
+    }
+
+    /// Round 1 of the review: Shift's white cap was drawn the first time Shift was tapped,
+    /// between two keystrokes. Now a theme's caps are all drawn when it is first put up,
+    /// and nothing a key can turn into is left to draw afterwards.
+    func testOnceAThemeIsUpShiftAndEveryOtherKeyDrawNothingNew() throws {
+        let sculptor = YapKeycapSculptor.shared
+        let layouts = layouts()
+        let letters = layouts[0]
+        for theme in YapKeyboardThemeID.allCases where theme != .systemGlass {
+            for isDark in [false, true] {
+                for increaseContrast in [false, true] {
+                    let name = "\(theme.rawValue) \(isDark ? "dark" : "light")\(increaseContrast ? " increased" : "")"
+                    let palette = palette(theme, isDark: isDark, increaseContrast: increaseContrast)
+                    XCTAssertTrue(palette.surfaceStyle.isSculpted, name)
+                    sculptor.purge()
+                    XCTAssertEqual(sculptor.count, 0)
+
+                    // The keyboard comes up: letters, Shift off, a plain Return, a cold Mic.
+                    let renderer = YapKeycapRenderer()
+                    renderer.render(letters, state: state(palette))
+                    let caps = sculptor.drawCount
+                    let symbols = renderer.symbolDrawCount
+                    let held = sculptor.count
+                    // Seven kinds of cap at the outside, each at rest and pressed.
+                    XCTAssertEqual(held, renderer.warmedCaps.count, name)
+                    XCTAssertGreaterThanOrEqual(held, 6, name)
+                    XCTAssertLessThanOrEqual(held, 14, name)
+                    XCTAssertEqual(Set(renderer.warmedCaps).count, held, "\(name): no image twice")
+                    let atRest = try XCTUnwrap(cap(of: .shift, in: letters, renderer).contents) as AnyObject
+
+                    // Shift is tapped: its cap is another image, and it was already there.
+                    renderer.render(letters, state: state(palette, shift: .manualOnce))
+                    let on = try XCTUnwrap(cap(of: .shift, in: letters, renderer).contents) as AnyObject
+                    XCTAssertFalse(on === atRest, "\(name): Shift while on wears a cap of its own")
+                    XCTAssertEqual(sculptor.drawCount, caps, "\(name): the first Shift drew a cap")
+                    XCTAssertEqual(renderer.symbolDrawCount, symbols, "\(name): the first Shift drew a symbol")
+                    // Twice for Caps Lock, and off again.
+                    renderer.render(letters, state: state(palette, shift: .capsLock))
+                    let locked = try XCTUnwrap(cap(of: .shift, in: letters, renderer).contents) as AnyObject
+                    XCTAssertTrue(locked === on, name)
+                    renderer.render(letters, state: state(palette))
+                    XCTAssertTrue(try XCTUnwrap(cap(of: .shift, in: letters, renderer).contents) as AnyObject === atRest, name)
+                    XCTAssertEqual(sculptor.drawCount, caps, name)
+                    XCTAssertEqual(renderer.symbolDrawCount, symbols, name)
+
+                    // And everything else a keyboard does while it is up.
+                    typeEverything(on: renderer, palette: palette, layouts: layouts)
+                    XCTAssertEqual(sculptor.drawCount, caps, "\(name): a cap was drawn while typing")
+                    XCTAssertEqual(renderer.symbolDrawCount, symbols, "\(name): a symbol was drawn while typing")
+                    XCTAssertEqual(sculptor.count, held, name)
+
+                    // Memory runs short: the theme that is up is kept, so the next key
+                    // still draws nothing.
+                    renderer.purge()
+                    XCTAssertEqual(sculptor.count, held, name)
+                    renderer.render(letters, state: state(palette, shift: .manualOnce))
+                    XCTAssertEqual(sculptor.drawCount, caps, name)
+                }
+            }
+        }
+
+        // System Glass has no images at all, and its Shift symbols are warmed the same.
+        sculptor.purge()
+        let glass = palette(.systemGlass, isDark: true)
+        let renderer = YapKeycapRenderer()
+        renderer.render(letters, state: state(glass))
+        XCTAssertTrue(renderer.warmedCaps.isEmpty)
+        let drawn = sculptor.drawCount
+        let symbols = renderer.symbolDrawCount
+        typeEverything(on: renderer, palette: glass, layouts: [letters])
+        XCTAssertEqual(sculptor.drawCount, drawn)
+        XCTAssertEqual(sculptor.count, 0)
+        XCTAssertEqual(renderer.symbolDrawCount, symbols)
+    }
+
+    /// The control for the test above: with warming off, as Round 1 had it, the first
+    /// Shift does draw. If this stops holding, the counters no longer tell the two apart.
+    func testWithoutWarmingTheFirstShiftDrawsItsCap() throws {
+        let sculptor = YapKeycapSculptor.shared
+        let letters = layouts()[0]
+        for theme in [YapKeyboardThemeID.bramsOrange, .porcelainSculpt, .swissGrid] {
+            sculptor.purge()
+            let palette = palette(theme, isDark: true)
+            let renderer = YapKeycapRenderer()
+            renderer.prewarms = false
+            renderer.render(letters, state: state(palette))
+            XCTAssertTrue(renderer.warmedCaps.isEmpty)
+            let caps = sculptor.drawCount
+            let symbols = renderer.symbolDrawCount
+            renderer.render(letters, state: state(palette, shift: .manualOnce))
+            XCTAssertGreaterThan(sculptor.drawCount, caps, theme.rawValue)
+            XCTAssertGreaterThan(renderer.symbolDrawCount, symbols, theme.rawValue)
+        }
+        sculptor.purge()
+    }
+
+    /// The real controller, as the extension makes it: every cap of its theme is held
+    /// once it is laid out, and typing, the microphone and a memory warning draw nothing.
+    func testTheRealKeyboardWarmsEveryCapWhenAThemeGoesUp() throws {
+        let sculptor = YapKeycapSculptor.shared
+        sculptor.purge()
+        save(theme: .bramsOrange, appearance: .dark)
+        let host = makeHost()
+        let width: CGFloat = 402
+        host.layOut(width: width)
+        let deck = try XCTUnwrap(host.surface).deck
+        assertShowsEveryKey(deck, width: width)
+
+        let reachable = YapKeycapRenderer.reachableCapSpecs(
+            palette: deck.palette, displayScale: max(deck.traitCollection.displayScale, 1)
+        )
+        // Letters, modifiers, vermilion Space and Delete, Return as a plain key and as
+        // Go, Shift while on, and the live microphone.
+        XCTAssertEqual(sculptor.count, reachable.count)
+        XCTAssertGreaterThanOrEqual(reachable.count, 10)
+        XCTAssertLessThanOrEqual(reachable.count, 14)
+        let drawn = sculptor.drawCount
+
+        func redraw() {
+            deck.setNeedsLayout()
+            deck.layoutIfNeeded()
+        }
+        // A letter is typed, which spends a Shift that was armed for the first capital.
+        let before = deck.session.shiftState
+        _ = deck.session.character("a", isShiftChord: false, now: YapKeyboardTypingSession.now())
+        redraw()
+        if before.isUppercase {
+            XCTAssertFalse(deck.session.shiftState.isUppercase)
+        }
+        XCTAssertEqual(sculptor.drawCount, drawn)
+        // The microphone goes live and comes back.
+        deck.session.voicePhase = .listening(hold: false)
+        redraw()
+        deck.session.voicePhase = .processing
+        redraw()
+        deck.session.voicePhase = .ready
+        redraw()
+        XCTAssertEqual(sculptor.drawCount, drawn)
+        // Another width: the same images stretch.
+        host.layOut(width: 390)
+        host.layOut(width: width)
+        XCTAssertEqual(sculptor.drawCount, drawn)
+        // A memory warning keeps the caps that are up.
+        deck.purgeCaches()
+        redraw()
+        XCTAssertEqual(sculptor.drawCount, drawn)
+        XCTAssertEqual(sculptor.count, reachable.count)
+
+        // Another theme is the one time more are drawn: all of its own, at once, and the
+        // table holds no more than two themes' worth.
+        save(theme: .porcelainSculpt, appearance: .light)
+        wait { deck.palette.theme.themeID == .porcelainSculpt }
+        redraw()
+        let porcelain = YapKeycapRenderer.reachableCapSpecs(
+            palette: deck.palette, displayScale: max(deck.traitCollection.displayScale, 1)
+        )
+        XCTAssertEqual(sculptor.drawCount, drawn + porcelain.count)
+        XCTAssertLessThanOrEqual(sculptor.count, 28)
+        let afterSwitch = sculptor.drawCount
+        _ = deck.session.character("b", isShiftChord: false, now: YapKeyboardTypingSession.now())
+        redraw()
+        XCTAssertEqual(sculptor.drawCount, afterSwitch)
+        sculptor.purge()
+    }
+
+    // MARK: - Blank, As It Is Drawn
+
+    /// The color in the middle of a keycap image: the face a legend is printed on, as the
+    /// sculptor shaded it, which is not quite the fill it was asked for.
+    private func face(of cap: CALayer) throws -> YapThemeColor {
+        let image = try XCTUnwrap(cap.contents.map { $0 as! CGImage })
+        var pixels = [UInt8](repeating: 0, count: image.width * image.height * 4)
+        let context = try XCTUnwrap(CGContext(
+            data: &pixels, width: image.width, height: image.height, bitsPerComponent: 8,
+            bytesPerRow: image.width * 4, space: try XCTUnwrap(CGColorSpace(name: CGColorSpace.sRGB)),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ))
+        context.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
+        let x = Int(cap.contentsCenter.midX * CGFloat(image.width))
+        let y = Int(cap.contentsCenter.midY * CGFloat(image.height))
+        let at = (y * image.width + x) * 4
+        XCTAssertEqual(pixels[at + 3], 255, "the face is opaque")
+        return YapThemeColor(
+            red: Double(pixels[at]) / 255, green: Double(pixels[at + 1]) / 255, blue: Double(pixels[at + 2]) / 255
+        )
+    }
+
+    /// What is printed on each key the renderer has just drawn, opacity and all, by key.
+    /// A renderer makes four glyph layers a key, in order, before any other: the legend,
+    /// the keypad letters, the symbol and the Mic key's dot.
+    private func legends(
+        in snapshot: YapKeyLayoutSnapshot, _ renderer: YapKeycapRenderer
+    ) throws -> [(key: YapKeySpec, cap: CALayer, ink: YapThemeColor?)] {
+        let keys = snapshot.keys.filter { $0.role != .blank }
+        let caps = try XCTUnwrap(renderer.capsContainer.sublayers)
+        let glyphs = try XCTUnwrap(renderer.glyphContainer.sublayers)
+        XCTAssertGreaterThanOrEqual(glyphs.count, keys.count * 4)
+        return try keys.enumerated().map { index, key in
+            let text = try XCTUnwrap(glyphs[index * 4] as? CATextLayer)
+            let symbol = glyphs[index * 4 + 2]
+            var ink: YapThemeColor?
+            if !symbol.isHidden, let color = symbol.backgroundColor {
+                let printed = YapThemeColor(UIColor(cgColor: color))
+                ink = printed.opacity(printed.alpha * Double(symbol.opacity))
+            } else if !text.isHidden, let color = text.foregroundColor {
+                let printed = YapThemeColor(UIColor(cgColor: color))
+                ink = printed.opacity(printed.alpha * Double(text.opacity))
+            }
+            return (key, caps[index], ink)
+        }
+    }
+
+    /// Round 1 of the review: Blank printed Delete, Shift, 123 and Return at 35%, which
+    /// came out at 1.65 to 1 on its chalk caps and 2.18 on its obsidian ones. Measured
+    /// here off the layers and the keycap image the real renderer draws.
+    func testBlanksSymbolsReadOnTheCapAsItIsDrawn() throws {
+        let layouts = layouts()
+        for isDark in [false, true] {
+            for increaseContrast in [false, true] {
+                let name = "blank \(isDark ? "dark" : "light")\(increaseContrast ? " increased" : "")"
+                let palette = palette(.blank, isDark: isDark, increaseContrast: increaseContrast)
+                let floor = increaseContrast ? YapKeyboardLegibility.text : YapKeyboardLegibility.symbol
+                var functionKeys = 0
+                for snapshot in layouts {
+                    // A renderer of its own for each layout, so its layers are in order.
+                    let renderer = YapKeycapRenderer()
+                    renderer.render(snapshot, state: state(palette))
+                    for (key, cap, ink) in try legends(in: snapshot, renderer) {
+                        let face = try face(of: cap)
+                        switch key.role {
+                        case .character:
+                            let isLetter = key.label.count == 1 && key.label.first?.isLetter == true
+                            if isLetter {
+                                XCTAssertNil(ink, "\(name): \(key.label) is blank")
+                            } else {
+                                // Numbers and punctuation print in full.
+                                let printed = try XCTUnwrap(ink, "\(name) \(key.label)")
+                                XCTAssertGreaterThanOrEqual(printed.compositedContrast(on: face), 4.5, "\(name) \(key.label)")
+                            }
+                        case .space, .blank:
+                            XCTAssertNil(ink, name)
+                        default:
+                            // Shift, Delete, 123, Globe, the microphone and Return.
+                            let printed = try XCTUnwrap(ink, "\(name) \(key.role)")
+                            XCTAssertGreaterThanOrEqual(
+                                printed.compositedContrast(on: face), floor, "\(name) \(key.role)"
+                            )
+                            if !increaseContrast, snapshot.returnKey.type == .default || key.role != .return {
+                                // Still a whisper: not the ink at full strength.
+                                XCTAssertLessThan(printed.alpha, 0.85, "\(name) \(key.role)")
+                            }
+                            functionKeys += 1
+                        }
+                    }
+                }
+                XCTAssertGreaterThanOrEqual(functionKeys, 20, name)
+            }
+        }
+        YapKeycapSculptor.shared.purge()
     }
 
     // MARK: - A Layer With a Transform

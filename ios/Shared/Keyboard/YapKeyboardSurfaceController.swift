@@ -35,6 +35,7 @@ public final class YapKeyboardSurfaceController: UIViewController {
         super.init(nibName: nil, bundle: nil)
         deck.isOverSystemBackdrop = isOverSystemBackdrop
         deck.overlay = overlay
+        deck.onPaletteChange = { [weak self] palette in self?.paintTray(palette) }
     }
 
     @available(*, unavailable)
@@ -49,7 +50,7 @@ public final class YapKeyboardSurfaceController: UIViewController {
 
     public override func viewDidLoad() {
         super.viewDidLoad()
-        view.backgroundColor = .clear
+        paintTray(deck.palette)
         view.clipsToBounds = false
 
         hosting.view.backgroundColor = .clear
@@ -113,6 +114,14 @@ public final class YapKeyboardSurfaceController: UIViewController {
         if layer.center != center {
             layer.center = center
         }
+    }
+
+    /// The theme's tray, behind the bar, the voice keyboard and the keys alike. System
+    /// Glass has none and the system's own keyboard material shows through; so does the
+    /// sandbox, which paints its backdrop itself.
+    private func paintTray(_ palette: YapKeyboardSurfacePalette) {
+        guard isViewLoaded else { return }
+        view.backgroundColor = palette.trayFill ?? .clear
     }
 
     private func setDeckActive(_ isActive: Bool) {

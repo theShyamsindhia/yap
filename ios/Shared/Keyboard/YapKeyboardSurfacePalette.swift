@@ -59,11 +59,35 @@ public struct YapKeyboardAccessibility: Equatable, Sendable {
 public struct YapKeyboardSurfacePalette: Equatable {
     /// The radius of a keycap on iOS 26 and later.
     ///
-    /// Keycaps are drawn with a continuous corner curve, which starts turning further from
-    /// the corner than a circle of the same radius does: at 8.5 pt the straight edge only
-    /// begins 10.7 pt in, and the key looks rounder than the system's. At 7 pt it begins
-    /// 8.7 pt in, which is where the system keyboard's does on iOS 27.
-    public static let glassEraKeycapCornerRadius: CGFloat = 7
+    /// Measured against the system keyboard on an iPhone 16 Pro on iOS 27, the two
+    /// keyboards photographed one after the other: with 7 pt here the system's corner was
+    /// the rounder at every row of pixels through the curve, by about a quarter, which
+    /// puts it at 8 to 8.5 pt. Keycaps are drawn with a continuous corner curve.
+    public static let glassEraKeycapCornerRadius: CGFloat = 8.5
+
+    /// What the keyboard's root is filled with in the extension: nothing the eye or a
+    /// screenshot can see, and not nothing.
+    ///
+    /// A keyboard extension is not sent a touch that lands where it has drawn nothing at
+    /// all. With a clear root, a tap in the gap between two keycaps, or between two rows,
+    /// never reached the keyboard: the key was not typed, and no code of Yap's ran to
+    /// know it. An alpha of one part in a thousand is under half a step of an 8-bit
+    /// channel, so it changes no pixel, and it is enough for the touch to be delivered.
+    public static let touchCatchingClear = UIColor(white: 0, alpha: 0.001)
+
+    /// The keys over the system's keyboard glass, as the system keyboard fills its own.
+    ///
+    /// On an iPhone 16 Pro on iOS 27 in Dark Mode the glass sheet under the keys reads
+    /// `RGB(32, 32, 32)` and a system keycap on it `RGB(68, 68, 68)`: white at 16%
+    /// (`32 + 0.16 × 223 = 67.7`). Yap's keys, at 24%, read 86 there and stood out as
+    /// brighter and more solid than the system's. In Light Mode the keys are white let
+    /// through a little, so the glass still tints them.
+    public enum GlassKeyFill {
+        public static let dark = UIColor(white: 1, alpha: 0.16)
+        public static let darkPressed = UIColor(white: 1, alpha: 0.30)
+        public static let light = UIColor(white: 1, alpha: 0.78)
+        public static let lightPressed = UIColor(white: 0.76, alpha: 0.72)
+    }
 
     public var isDark: Bool
     /// iOS 26 or later: one flat fill, corners that read as 8.5 pt, no key shadow.
@@ -107,6 +131,75 @@ public struct YapKeyboardSurfacePalette: Equatable {
 
     public var fontWeight: UIFont.Weight
 
+    // MARK: Theme
+
+    /// The theme this palette was resolved for, in its Light or its Dark. System Glass
+    /// unless the user picked another in Settings → Keyboard → Theme.
+    public var theme = YapKeyboardTheme.variant(.systemGlass, isDark: false)
+    /// How a keycap is built: one flat fill, or a small stretchable image drawn once.
+    public var surfaceStyle = YapKeycapSurfaceStyle.flatGlass
+    /// Painted behind the keys where they sit on the system's keyboard material. Nil
+    /// leaves the material alone, as System Glass does.
+    public var trayFill: UIColor?
+    /// The legend on Shift, 123, Globe, the microphone and a plain Return.
+    public var functionLabel = UIColor.label
+    public var spaceFill = UIColor.clear
+    public var spacePressedFill = UIColor.clear
+    public var deleteFill = UIColor.clear
+    public var deletePressedFill = UIColor.clear
+    public var deleteLabel = UIColor.label
+    /// A plain Return is drawn as the action key, not only Go, Search and Send.
+    public var accentsPlainReturn = false
+    /// How strongly the symbols on the function keys are printed. Blank whispers them,
+    /// at no less than 3 to 1 on the cap, and not at all with Increase Contrast on.
+    public var functionLegendOpacity: Float = 1
+    /// Blank's dash on F and J, as quiet as those symbols and no quieter.
+    public var homingMarkFill = UIColor.clear
+    /// Analog Orange's numerals in the corners of the top row.
+    public var cornerNumeralLabel = UIColor.clear
+    /// Shift's lamp, lit and unlit. Only Analog Orange has one.
+    public var lampOnFill = UIColor.clear
+    public var lampOffFill = UIColor.clear
+    /// The trail a gliding finger leaves over the keys. Yap's orange on System Glass; on
+    /// a theme, the theme's own accent, as deep as it takes to be seen on its letter caps.
+    public var glideTrailFill = YapKeyboardSurfacePalette.systemGlideTrail
+
+    /// The trail on System Glass: Yap's orange, `#FF6B2C`, let through enough for the
+    /// keys to show.
+    public static let systemGlideTrail = YapKeyboardVoiceAccent.fill.withAlphaComponent(
+        CGFloat(YapKeyboardThemeVariant.glideTrailOpacity)
+    )
+
+    /// One kind of keycap as it is drawn: its fill at rest and pressed, and its legend.
+    public struct Finish: Equatable {
+        public var fill: UIColor
+        public var pressedFill: UIColor
+        public var label: UIColor
+    }
+
+    public func finish(_ role: YapKeycapRoleStyle) -> Finish {
+        switch role {
+        case .alpha: return Finish(fill: keyFill, pressedFill: keyPressedFill, label: label)
+        case .modifier: return Finish(fill: functionFill, pressedFill: functionPressedFill, label: functionLabel)
+        case .action: return Finish(fill: actionFill, pressedFill: actionPressedFill, label: actionLabel)
+        case .space: return Finish(fill: spaceFill, pressedFill: spacePressedFill, label: secondaryLabel)
+        case .delete: return Finish(fill: deleteFill, pressedFill: deletePressedFill, label: deleteLabel)
+        case .activeModifier:
+            return Finish(fill: activeModifierFill, pressedFill: activeModifierFill, label: activeModifierGlyph)
+        }
+    }
+
+    /// The font a legend is set in: the system's, or its monospaced face on Blueprint,
+    /// a little smaller because every glyph there is as wide as an `m`.
+    public func legendFont(ofSize pointSize: CGFloat, weight: UIFont.Weight? = nil) -> UIFont {
+        switch theme.legendDesign {
+        case .system:
+            return UIFont.systemFont(ofSize: pointSize, weight: weight ?? fontWeight)
+        case .monospaced:
+            return UIFont.monospacedSystemFont(ofSize: (pointSize * 0.86 * 2).rounded() / 2, weight: weight ?? fontWeight)
+        }
+    }
+
     private static func gray(_ value: CGFloat, alpha: CGFloat = 1) -> UIColor {
         UIColor(red: value / 255, green: value / 255, blue: value / 255, alpha: alpha)
     }
@@ -126,17 +219,160 @@ public struct YapKeyboardSurfacePalette: Equatable {
     ///   - fallbackIsDark: the app's own color scheme, used only for `.default`.
     ///   - overSystemBackdrop: true in the extension, where the keys sit on the system's
     ///     keyboard material; false in the sandbox, which paints `sandboxBackdrop`.
+    ///   - theme: the look chosen in Settings → Keyboard → Theme.
+    ///   - themeAppearance: `.automatic` follows `appearance`; `.light` and `.dark` hold
+    ///     the theme there whatever the field and the system say.
     public static func resolve(
         appearance: YapKeyboardAppearanceMode,
         fallbackIsDark: Bool,
         overSystemBackdrop: Bool,
         accessibility: YapKeyboardAccessibility,
-        isGlassEra: Bool = YapKeyboardSurfacePalette.runsGlassEra
+        isGlassEra: Bool = YapKeyboardSurfacePalette.runsGlassEra,
+        theme: YapKeyboardThemeID = .systemGlass,
+        themeAppearance: YapKeyboardThemeAppearance = .automatic
     ) -> YapKeyboardSurfacePalette {
-        let dark = appearance.isDark(fallbackIsDark: fallbackIsDark)
-        // Translucent fills only make sense over the system material, and not when the
-        // user has asked for less transparency or more contrast.
-        let translucent = overSystemBackdrop && !accessibility.reduceTransparency && !accessibility.increaseContrast
+        let dark = themeAppearance.isDark(field: appearance, fallbackIsDark: fallbackIsDark)
+        // Held to the appearance the material behind is not in: dark keys on a light
+        // material, or the other way round.
+        let isHeldAgainstBackdrop = dark != appearance.isDark(fallbackIsDark: fallbackIsDark)
+        let system = systemGlass(
+            dark: dark,
+            overSystemBackdrop: overSystemBackdrop,
+            isHeldAgainstBackdrop: isHeldAgainstBackdrop,
+            accessibility: accessibility,
+            isGlassEra: isGlassEra
+        )
+        guard theme != .systemGlass else { return system }
+        return themed(
+            YapKeyboardTheme.variant(theme, isDark: dark),
+            from: system,
+            overSystemBackdrop: overSystemBackdrop,
+            accessibility: accessibility
+        )
+    }
+
+    /// The system keyboard's own look, for the system this runs on.
+    private static func systemGlass(
+        dark: Bool,
+        overSystemBackdrop: Bool,
+        isHeldAgainstBackdrop: Bool,
+        accessibility: YapKeyboardAccessibility,
+        isGlassEra: Bool
+    ) -> YapKeyboardSurfacePalette {
+        var palette = systemFills(
+            dark: dark,
+            // Translucent fills only make sense over the system material, and not when the
+            // user has asked for less transparency or more contrast, nor when the material
+            // is the other appearance's: white let through at 16% is no dark key on it.
+            translucent: overSystemBackdrop && !isHeldAgainstBackdrop
+                && !accessibility.reduceTransparency && !accessibility.increaseContrast,
+            accessibility: accessibility,
+            isGlassEra: isGlassEra
+        )
+        palette.theme = YapKeyboardTheme.variant(.systemGlass, isDark: dark)
+        palette.surfaceStyle = .flatGlass
+        palette.functionLabel = palette.label
+        palette.spaceFill = palette.keyFill
+        palette.spacePressedFill = palette.keyPressedFill
+        palette.deleteFill = palette.functionFill
+        palette.deletePressedFill = palette.functionPressedFill
+        palette.deleteLabel = palette.label
+        palette.glideTrailFill = systemGlideTrail
+        // The material is the other appearance's, so the keyboard brings its own.
+        palette.trayFill = overSystemBackdrop && isHeldAgainstBackdrop ? palette.sandboxBackdrop : nil
+        return palette
+    }
+
+    /// A theme of Yap's own over the system palette it replaces.
+    private static func themed(
+        _ variant: YapKeyboardThemeVariant,
+        from system: YapKeyboardSurfacePalette,
+        overSystemBackdrop: Bool,
+        accessibility: YapKeyboardAccessibility
+    ) -> YapKeyboardSurfacePalette {
+        let contrast = accessibility.increaseContrast
+        // With Increase Contrast on, every legend is black or white, whichever is further
+        // from its cap, and every cap has a line round it.
+        func legend(_ finish: YapKeycapFinish) -> UIColor {
+            UIColor(finish.legend(increaseContrast: contrast))
+        }
+        // And a theme may move its caps further from that ink: Blank's Dark does.
+        func cap(_ role: YapKeycapRoleStyle) -> YapKeycapFinish {
+            variant.finish(role, increaseContrast: contrast)
+        }
+        let alpha = cap(.alpha)
+        let modifier = cap(.modifier)
+        let action = cap(.action)
+        let space = cap(.space)
+        let delete = cap(.delete)
+        let activeModifier = cap(.activeModifier)
+        let tray = variant.tray ?? YapThemeColor(0x202020)
+        var palette = system
+        palette.theme = variant
+        palette.isDark = variant.isDark
+        palette.surfaceStyle = variant.surface
+        palette.sandboxBackdrop = UIColor(tray)
+        palette.trayFill = overSystemBackdrop
+            ? variant.trayFill(opaque: accessibility.reduceTransparency || contrast).map { UIColor($0) }
+            : nil
+
+        palette.keyFill = UIColor(alpha.fill)
+        palette.keyPressedFill = UIColor(alpha.pressedFill)
+        palette.label = legend(alpha)
+        palette.secondaryLabel = palette.label.withAlphaComponent(contrast ? 1 : 0.62)
+        palette.functionFill = UIColor(modifier.fill)
+        palette.functionPressedFill = UIColor(modifier.pressedFill)
+        palette.functionLabel = legend(modifier)
+        palette.activeModifierFill = UIColor(activeModifier.fill)
+        palette.activeModifierGlyph = legend(activeModifier)
+        palette.actionFill = UIColor(action.fill)
+        palette.actionPressedFill = UIColor(action.pressedFill)
+        palette.actionLabel = legend(action)
+        palette.spaceFill = UIColor(space.fill)
+        palette.spacePressedFill = UIColor(space.pressedFill)
+        palette.deleteFill = UIColor(delete.fill)
+        palette.deletePressedFill = UIColor(delete.pressedFill)
+        palette.deleteLabel = legend(delete)
+        palette.accentsPlainReturn = variant.accentsPlainReturn
+        palette.functionLegendOpacity = Float(variant.functionLegendOpacity(increaseContrast: contrast))
+        palette.homingMarkFill = UIColor(variant.homingMark(increaseContrast: contrast))
+        palette.cornerNumeralLabel = UIColor(variant.cornerNumeralLegend(increaseContrast: contrast))
+        palette.lampOnFill = UIColor(variant.accent)
+        palette.lampOffFill = UIColor(white: 0, alpha: 0.42)
+        palette.glideTrailFill = UIColor(variant.glideTrail(increaseContrast: contrast))
+
+        if contrast {
+            palette.keyStroke = variant.trayIsDark ? UIColor(white: 1, alpha: 0.7) : UIColor(white: 0, alpha: 0.7)
+        } else {
+            palette.keyStroke = variant.stroke.map { UIColor($0) }
+        }
+        // The bevel, the walls and the lip are in the keycap's image; no layer shadow.
+        palette.keyShadowOpacity = 0
+        palette.cornerRadius = CGFloat(variant.cornerRadius)
+
+        // Callouts and alternates are a keycap of the theme's own, solid: lifted a little
+        // on a dark deck so the plate stands off the key under it.
+        palette.plateFill = UIColor(variant.isDark ? alpha.fill.lightened(0.1) : alpha.fill)
+        palette.plateGlassTint = .clear
+        palette.plateStroke = UIColor(variant.alpha.legend.opacity(variant.isDark ? 0.2 : 0.14))
+        palette.plateShadowOpacity = variant.isDark ? 0.5 : 0.22
+        palette.usesGlassPlates = false
+        palette.selectionFill = UIColor(variant.accent)
+        palette.selectionLabel = variant.accent.contrast(against: .black) >= variant.accent.contrast(against: .white)
+            ? .black : .white
+        if !accessibility.boldText, variant.usesMediumLegends {
+            palette.fontWeight = .medium
+        }
+        return palette
+    }
+
+    /// The system's fills and labels for one appearance.
+    private static func systemFills(
+        dark: Bool,
+        translucent: Bool,
+        accessibility: YapKeyboardAccessibility,
+        isGlassEra: Bool
+    ) -> YapKeyboardSurfacePalette {
         let systemBlue = UIColor.systemBlue.resolvedColor(
             with: UITraitCollection(userInterfaceStyle: dark ? .dark : .light)
         )
@@ -146,12 +382,17 @@ public struct YapKeyboardSurfacePalette: Equatable {
 
         if isGlassEra {
             let fill: UIColor
-            if dark {
-                fill = translucent ? UIColor(white: 1, alpha: 0.24) : gray(0x44)
+            let pressed: UIColor
+            if translucent {
+                // Over the system's glass: let through as much as the system's own keys
+                // are, pressed ones included, so nothing on the deck is a solid slab.
+                fill = dark ? GlassKeyFill.dark : GlassKeyFill.light
+                pressed = dark ? GlassKeyFill.darkPressed : GlassKeyFill.lightPressed
             } else {
-                fill = translucent ? UIColor(white: 1, alpha: 0.96) : .white
+                // The sandbox, Reduce Transparency and Increase Contrast: solid fills.
+                fill = dark ? gray(0x44) : .white
+                pressed = dark ? gray(0x62) : rgb(0xCD, 0xCF, 0xD6)
             }
-            let pressed = dark ? gray(0x62) : rgb(0xCD, 0xCF, 0xD6)
             return YapKeyboardSurfacePalette(
                 isDark: dark,
                 isGlassEra: true,
@@ -213,17 +454,36 @@ public struct YapKeyboardSurfacePalette: Equatable {
     }
 }
 
+// MARK: - Theme colors
+
+extension UIColor {
+    /// A theme's color, as UIKit draws it.
+    public convenience init(_ color: YapThemeColor) {
+        self.init(
+            red: CGFloat(color.red), green: CGFloat(color.green), blue: CGFloat(color.blue),
+            alpha: CGFloat(color.alpha)
+        )
+    }
+}
+
 // MARK: - QuickType bar
 
 /// The colors of the three QuickType slots, as the system keyboard draws them on iOS 27.
 ///
 /// The candidate that Space or punctuation will put in sits in a neutral capsule with the
 /// label color on it, not a blue one. The other candidates are a step quieter than a key's
-/// label. Opaque values, measured over the keyboard's own backdrop.
+/// label.
 extension YapKeyboardSurfacePalette {
     /// The capsule behind the candidate that will be applied.
-    public static func quickTypeActiveFill(isDark: Bool) -> UIColor {
-        isDark ? rgb(115, 115, 115) : rgb(235, 237, 240)
+    ///
+    /// - Parameter translucent: the bar sits on the system's keyboard glass and the user
+    ///   has not asked for less transparency or more contrast. The capsule is then a tint
+    ///   of the glass, not a flat gray laid over it.
+    public static func quickTypeActiveFill(isDark: Bool, translucent: Bool = false) -> UIColor {
+        if translucent {
+            return isDark ? UIColor(white: 1, alpha: 0.16) : UIColor(white: 0, alpha: 0.08)
+        }
+        return isDark ? rgb(115, 115, 115) : rgb(235, 237, 240)
     }
 
     /// The candidate that will be applied.
@@ -342,9 +602,17 @@ public enum YapKeycapTypography {
 
 /// SF Symbols drawn once into small alpha masks. A keycap tints a mask with a plain
 /// background color, so changing Shift from outline to filled never redraws a glyph.
-/// At most a handful of entries, each a few kilobytes.
+/// A dozen entries or so for one look of the deck, each a few kilobytes: the symbols on
+/// the keys, and the ones Shift and the microphone turn into, which the renderer draws
+/// ahead of need.
 @MainActor
 final class YapKeycapSymbolCache {
+    /// Upper bound on cached alpha masks so changing display scale, bold-text or voice
+    /// phases across a long session never grows extension memory unboundedly. The mask
+    /// that goes is the one asked for longest ago, so everything the renderer has just
+    /// warmed for the deck that is up is still here when a key asks for it.
+    static let maxEntries = 32
+
     private struct Key: Hashable {
         var name: String
         var pointSize: CGFloat
@@ -352,21 +620,33 @@ final class YapKeycapSymbolCache {
         var scale: CGFloat
     }
 
-    private var images: [Key: CGImage] = [:]
+    /// A key that is drawn asks for its mask here, so a mask that is held costs one
+    /// lookup however many are: `YapRecencyCache` searches and shifts nothing.
+    private var images = YapRecencyCache<Key, CGImage>(capacity: YapKeycapSymbolCache.maxEntries)
+    /// How many masks have ever been drawn. It only goes up, for a test to see that a
+    /// tap on Shift drew none.
+    private(set) var drawCount = 0
+    /// How many masks are held. Never more than `maxEntries`.
+    var count: Int { images.count }
 
     func mask(named name: String, pointSize: CGFloat, weight: UIFont.Weight, scale: CGFloat) -> CGImage? {
         let key = Key(name: name, pointSize: pointSize, weight: weight, scale: scale)
-        if let cached = images[key] { return cached }
+        // Asked for again: the last to go.
+        if let cached = images.value(forKey: key) { return cached }
         let configuration = UIImage.SymbolConfiguration(pointSize: pointSize, weight: Self.symbolWeight(weight))
         guard let symbol = UIImage(systemName: name, withConfiguration: configuration) else { return nil }
         let format = UIGraphicsImageRendererFormat()
         format.scale = max(scale, 1)
         format.opaque = false
+        // Standard 8-bit range avoids 16-bit extended-range backing stores on wide-gamut displays.
+        format.preferredRange = .standard
         let rendered = UIGraphicsImageRenderer(size: symbol.size, format: format).image { _ in
             symbol.withTintColor(.black, renderingMode: .alwaysOriginal).draw(at: .zero)
         }
         guard let image = rendered.cgImage else { return nil }
-        images[key] = image
+        // When every place is taken, this one takes the mask asked for longest ago.
+        images.insert(image, forKey: key)
+        drawCount += 1
         return image
     }
 
@@ -375,6 +655,10 @@ final class YapKeycapSymbolCache {
     }
 
     private static func symbolWeight(_ weight: UIFont.Weight) -> UIImage.SymbolWeight {
-        weight == .semibold ? .semibold : .regular
+        switch weight {
+        case .semibold: return .semibold
+        case .medium: return .medium
+        default: return .regular
+        }
     }
 }

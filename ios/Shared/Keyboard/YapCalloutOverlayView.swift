@@ -19,6 +19,11 @@ private final class YapOverlayPlateView: UIView {
     /// Clipped to the plate's shape. Glyph layers go into `contentLayer`.
     private var backing: UIView
     private var isGlass = false
+    private var appliedPalette: YapKeyboardSurfacePalette?
+    private var appliedCornerRadius: CGFloat = -1
+    private var appliedDisplayScale: CGFloat = -1
+    private var shadowBoundsSize: CGSize = .zero
+    private var shadowCornerRadius: CGFloat = -1
 
     /// Where the plate's glyphs are drawn, above the fill.
     private(set) var contentLayer: CALayer
@@ -50,6 +55,12 @@ private final class YapOverlayPlateView: UIView {
 
     /// Restyles the plate. Glyph layers survive a change of backing.
     func apply(_ palette: YapKeyboardSurfacePalette, cornerRadius: CGFloat, displayScale: CGFloat) {
+        if appliedPalette == palette, appliedCornerRadius == cornerRadius, appliedDisplayScale == displayScale {
+            return
+        }
+        appliedPalette = palette
+        appliedCornerRadius = cornerRadius
+        appliedDisplayScale = displayScale
         let wantsGlass = palette.usesGlassPlates && Self.allowsGlass
         if wantsGlass != isGlass {
             let glyphs = contentLayer.sublayers ?? []
@@ -86,15 +97,238 @@ private final class YapOverlayPlateView: UIView {
 
     /// Moves the plate. Never animated: a callout that slid into place would trail the finger.
     func place(at frame: CGRect) {
-        UIView.performWithoutAnimation {
-            self.frame = frame
-            backing.frame = bounds
+        let sizeChanged = self.bounds.size != frame.size
+        if self.frame != frame {
+            UIView.performWithoutAnimation {
+                self.frame = frame
+                if sizeChanged || backing.frame != bounds {
+                    backing.frame = bounds
+                }
+            }
         }
-        layer.shadowPath = UIBezierPath(roundedRect: bounds, cornerRadius: layer.cornerRadius).cgPath
+        if layer.shadowOpacity > 0 {
+            let radius = layer.cornerRadius
+            if shadowBoundsSize != bounds.size || shadowCornerRadius != radius {
+                shadowBoundsSize = bounds.size
+                shadowCornerRadius = radius
+                layer.shadowPath = CGPath(
+                    roundedRect: bounds, cornerWidth: radius, cornerHeight: radius, transform: nil
+                )
+            }
+        } else if layer.shadowPath != nil {
+            shadowBoundsSize = .zero
+            shadowCornerRadius = -1
+            layer.shadowPath = nil
+        }
     }
 }
 
-/// The key-press callouts and the long-press row of alternates.
+/// The trail a gliding finger leaves: a tapered ribbon, widest under the finger and
+/// thinning to nothing along the last sixth of a second of its path. Yap's orange on
+/// System Glass, and the theme's own accent on a theme (`glideTrailFill`).
+///
+/// One `CAShapeLayer` whose path is a filled outline of that ribbon, rebuilt as the finger
+/// moves and on every frame while it rests, so the tail keeps shortening. A few dozen
+/// points at most: no bitmap, no blur, nothing a keyboard extension's memory would notice.
+/// The display link only runs while a finger is gliding.
+@MainActor
+final class YapGlideTrailLayer: CAShapeLayer {
+    /// How long a point stays part of the trail.
+    static let lifetime: CFTimeInterval = 0.160
+    /// How long the trail takes to fade once the finger lifts.
+    static let fadeOut: CFTimeInterval = 0.180
+    /// Half the ribbon's width under the finger.
+    static let headHalfWidth: CGFloat = 4.5
+    /// What the ribbon is filled with: the palette's trail color. A change is not
+    /// animated, and the color a trail began with is not changed under the finger by
+    /// anything but a change of theme or appearance.
+    var tint: UIColor = YapKeyboardSurfacePalette.systemGlideTrail {
+        didSet {
+            guard tint != oldValue else { return }
+            fillColor = tint.cgColor
+        }
+    }
+
+    private var points: [(point: CGPoint, time: CFTimeInterval)] = []
+    private var link: CADisplayLink?
+    private var isLive = false
+    private var isDirty = false
+
+    override init() {
+        super.init()
+        configure()
+    }
+
+    override init(layer: Any) {
+        super.init(layer: layer)
+        configure()
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    private func configure() {
+        fillColor = tint.cgColor
+        strokeColor = nil
+        lineJoin = .round
+        // Its own changes are never animated: the path follows the finger frame by frame.
+        actions = ["path": NSNull(), "opacity": NSNull(), "hidden": NSNull(), "fillColor": NSNull()]
+        isHidden = true
+    }
+
+    /// Starts a trail from the path the finger has already drawn.
+    func begin(points start: [CGPoint]) {
+        removeAnimation(forKey: "yap.trail.fade")
+        opacity = 1
+        isHidden = false
+        isLive = true
+        let now = CACurrentMediaTime()
+        // Only its last stretch: the rest would be gone by now had it been drawn live.
+        let recent = start.suffix(12)
+        points = recent.enumerated().map { offset, point in
+            (point, now - Self.lifetime * Double(recent.count - 1 - offset) / Double(max(recent.count, 1)))
+        }
+        rebuild(now: now)
+        if link == nil {
+            let link = CADisplayLink(target: YapTrailLinkTarget(self), selector: #selector(YapTrailLinkTarget.tick))
+            link.add(to: .main, forMode: .common)
+            self.link = link
+        }
+    }
+
+    /// Adds a point. The ribbon is redrawn by `flush()`, once for however many points one
+    /// touch event brought, or by the next frame, whichever comes first.
+    func extend(to point: CGPoint) {
+        guard isLive else { return }
+        points.append((point, CACurrentMediaTime()))
+        isDirty = true
+    }
+
+    func flush() {
+        guard isLive, isDirty else { return }
+        rebuild(now: CACurrentMediaTime())
+    }
+
+    /// The finger lifted: the trail fades where it is and is gone.
+    func end(animated: Bool) {
+        guard isLive else { return }
+        isLive = false
+        stopLink()
+        points.removeAll(keepingCapacity: true)
+        guard animated, path != nil else {
+            clear()
+            return
+        }
+        let fade = CABasicAnimation(keyPath: "opacity")
+        fade.fromValue = presentation()?.opacity ?? opacity
+        fade.toValue = 0
+        fade.duration = Self.fadeOut
+        fade.timingFunction = CAMediaTimingFunction(name: .easeOut)
+        opacity = 0
+        add(fade, forKey: "yap.trail.fade")
+    }
+
+    /// Gone at once, with nothing left behind: the keyboard is leaving.
+    func clear() {
+        isLive = false
+        stopLink()
+        points.removeAll()
+        removeAnimation(forKey: "yap.trail.fade")
+        path = nil
+        isHidden = true
+    }
+
+    fileprivate func tick() {
+        guard isLive else {
+            stopLink()
+            return
+        }
+        rebuild(now: CACurrentMediaTime())
+    }
+
+    private func stopLink() {
+        link?.invalidate()
+        link = nil
+    }
+
+    private func rebuild(now: CFTimeInterval) {
+        isDirty = false
+        let cutoff = now - Self.lifetime
+        if let firstLive = points.firstIndex(where: { $0.time >= cutoff }) {
+            if firstLive > 0 { points.removeFirst(firstLive) }
+        } else if let head = points.last {
+            // The finger is resting: only the point under it is left.
+            points = [head]
+        }
+        path = Self.ribbon(through: points.map(\.point), ages: points.map { now - $0.time })
+    }
+
+    /// The outline of a ribbon through `points`, as wide as each point is young.
+    static func ribbon(through points: [CGPoint], ages: [CFTimeInterval]) -> CGPath? {
+        guard let head = points.last else { return nil }
+        let path = CGMutablePath()
+        guard points.count >= 2 else {
+            // A finger at rest still shows where it is.
+            path.addEllipse(in: CGRect(
+                x: head.x - headHalfWidth, y: head.y - headHalfWidth,
+                width: headHalfWidth * 2, height: headHalfWidth * 2
+            ))
+            return path
+        }
+        var left: [CGPoint] = []
+        var right: [CGPoint] = []
+        left.reserveCapacity(points.count)
+        right.reserveCapacity(points.count)
+        for index in points.indices {
+            let before = points[max(index - 1, 0)]
+            let after = points[min(index + 1, points.count - 1)]
+            var dx = after.x - before.x
+            var dy = after.y - before.y
+            let length = (dx * dx + dy * dy).squareRoot()
+            if length > 0.001 {
+                dx /= length
+                dy /= length
+            } else {
+                dx = 1
+                dy = 0
+            }
+            // Thinner the older the point: nothing at the tail, full width at the finger.
+            let youth = CGFloat(max(0, min(1, 1 - ages[index] / lifetime)))
+            let half = headHalfWidth * youth.squareRoot()
+            left.append(CGPoint(x: points[index].x - dy * half, y: points[index].y + dx * half))
+            right.append(CGPoint(x: points[index].x + dy * half, y: points[index].y - dx * half))
+        }
+        path.move(to: left[0])
+        for point in left.dropFirst() { path.addLine(to: point) }
+        for point in right.reversed() { path.addLine(to: point) }
+        path.closeSubpath()
+        // A round end under the finger.
+        path.addEllipse(in: CGRect(
+            x: head.x - headHalfWidth, y: head.y - headHalfWidth,
+            width: headHalfWidth * 2, height: headHalfWidth * 2
+        ))
+        return path
+    }
+}
+
+/// What the trail's display link calls. The link keeps its target alive, so the target
+/// holds the layer weakly and the layer is free to go.
+@MainActor
+private final class YapTrailLinkTarget: NSObject {
+    private weak var layer: YapGlideTrailLayer?
+
+    init(_ layer: YapGlideTrailLayer) {
+        self.layer = layer
+    }
+
+    @objc func tick() {
+        layer?.tick()
+    }
+}
+
+/// The key-press callouts, the long-press row of alternates, and a gliding finger's trail.
 ///
 /// A sibling above both the accessory bar and the key deck, so a callout over the top row
 /// overlaps the bar instead of being cut off by it. It never takes a touch: the finger that
@@ -112,10 +346,35 @@ public final class YapCalloutOverlayView: UIView {
         }
     }
 
+    private struct GlyphCache: Equatable {
+        var string: String = ""
+        var pointSize: CGFloat = -1
+        var weight: UIFont.Weight = .regular
+        /// The theme's face: the system's, or its monospaced one on Blueprint.
+        var design: YapKeycapLegendDesign = .system
+        var color: UIColor = .clear
+        var scale: CGFloat = -1
+        var frame: CGRect = .null
+    }
+
+    private struct FontKey: Hashable {
+        var pointSize: CGFloat
+        var weight: UIFont.Weight
+        var design: YapKeycapLegendDesign
+    }
+
+    private struct CachedFont {
+        let ctFont: CTFont
+        /// The size the face is really set at: a monospaced legend is a little smaller.
+        let pointSize: CGFloat
+        let lineHeight: CGFloat
+    }
+
     @MainActor
     private final class Callout {
         let plate = YapOverlayPlateView()
         let glyph = YapStaticTextLayer()
+        var glyphCache = GlyphCache()
         var touchID: UInt64?
         /// When a lingering callout goes away, on the uptime clock.
         var dismissAt: TimeInterval?
@@ -127,6 +386,7 @@ public final class YapCalloutOverlayView: UIView {
         let plate = YapOverlayPlateView()
         let selection = YapStaticLayer()
         var cells: [YapStaticTextLayer] = []
+        var cellCaches: [GlyphCache] = []
         var touchID: UInt64?
         var geometry: YapAlternateRibbonGeometry?
         var selectedIndex: Int?
@@ -134,6 +394,9 @@ public final class YapCalloutOverlayView: UIView {
 
     private var callouts: [Callout] = []
     private var ribbon: Ribbon?
+    private var fontCache: [FontKey: CachedFont] = [:]
+    /// Made the first time a finger glides.
+    private var trail: YapGlideTrailLayer?
 
     public init(palette: YapKeyboardSurfacePalette) {
         self.palette = palette
@@ -167,12 +430,12 @@ public final class YapCalloutOverlayView: UIView {
         callout.plate.apply(palette, cornerRadius: geometry.cornerRadius, displayScale: displayScale)
         callout.plate.place(at: geometry.bubbleFrame)
         setGlyph(
-            callout.glyph, label,
+            callout.glyph, cache: &callout.glyphCache, label,
             style: YapKeycapTypography.plateStyle(for: label, pointSize: geometry.glyphPointSize),
             in: CGRect(origin: .zero, size: geometry.bubbleFrame.size),
             color: palette.label
         )
-        callout.plate.isHidden = false
+        if callout.plate.isHidden { callout.plate.isHidden = false }
     }
 
     /// Takes a finger's bubble away now, or at `deadline` on the uptime clock.
@@ -187,7 +450,13 @@ public final class YapCalloutOverlayView: UIView {
 
     /// The earliest moment a lingering bubble is due to go.
     public var nextDeadline: TimeInterval? {
-        callouts.compactMap(\.dismissAt).min()
+        var earliest: TimeInterval?
+        for callout in callouts {
+            if let deadline = callout.dismissAt, earliest == nil || deadline < earliest! {
+                earliest = deadline
+            }
+        }
+        return earliest
     }
 
     /// Hides every bubble whose time is up.
@@ -215,6 +484,51 @@ public final class YapCalloutOverlayView: UIView {
         callout.plate.isHidden = true
     }
 
+    // MARK: Glide trail
+
+    /// A finger has turned out to be gliding: its trail starts from the path so far.
+    ///
+    /// - Parameter reduceMotion: with Reduce Motion on the trail is still drawn, since it
+    ///   only follows the finger, and goes at once on lift instead of fading.
+    public func beginTrail(points: [CGPoint], reduceMotion: Bool) {
+        let trail = self.trail ?? makeTrail()
+        trailFades = !reduceMotion
+        trail.frame = bounds
+        trail.tint = palette.glideTrailFill
+        trail.begin(points: points)
+    }
+
+    public func extendTrail(to point: CGPoint) {
+        trail?.extend(to: point)
+    }
+
+    /// Redraws the trail for the points added since it was last drawn.
+    public func flushTrail() {
+        trail?.flush()
+    }
+
+    /// The gliding finger lifted.
+    public func endTrail() {
+        trail?.end(animated: trailFades)
+    }
+
+    /// No trail outlives the keyboard, the field or the layout it was drawn on.
+    public func cancelTrail() {
+        trail?.clear()
+    }
+
+    private var trailFades = true
+
+    private func makeTrail() -> YapGlideTrailLayer {
+        let trail = YapGlideTrailLayer()
+        trail.tint = palette.glideTrailFill
+        trail.contentsScale = displayScale
+        // Under the callouts and the alternates, over the keys.
+        layer.insertSublayer(trail, at: 0)
+        self.trail = trail
+        return trail
+    }
+
     // MARK: Alternates
 
     /// Opens the row of alternates for a finger.
@@ -230,6 +544,7 @@ public final class YapCalloutOverlayView: UIView {
             configure(cell)
             ribbon.plate.contentLayer.addSublayer(cell)
             ribbon.cells.append(cell)
+            ribbon.cellCaches.append(GlyphCache())
         }
         for cell in ribbon.cells[geometry.items.count...] {
             cell.isHidden = true
@@ -272,7 +587,7 @@ public final class YapCalloutOverlayView: UIView {
             let cell = geometry.cellFrames[position].offsetBy(dx: -origin.x, dy: -origin.y)
             let isSelected = position == index
             setGlyph(
-                ribbon.cells[position], item,
+                ribbon.cells[position], cache: &ribbon.cellCaches[position], item,
                 style: YapKeycapTypography.plateStyle(for: item, pointSize: 24),
                 in: cell,
                 color: isSelected ? palette.selectionLabel : palette.label
@@ -302,18 +617,25 @@ public final class YapCalloutOverlayView: UIView {
     /// Drops the pooled plates. They are rebuilt on the next key press.
     public func purge() {
         dismissAll()
+        trail?.clear()
+        trail?.removeFromSuperlayer()
+        trail = nil
         for callout in callouts {
             callout.plate.removeFromSuperview()
         }
         callouts.removeAll()
         ribbon?.plate.removeFromSuperview()
         ribbon = nil
+        fontCache.removeAll()
     }
 
     private func restyle() {
+        // The theme or its appearance changed: a trail under a finger changes with it.
+        trail?.tint = palette.glideTrailFill
         for callout in callouts where callout.touchID != nil {
             callout.plate.apply(palette, cornerRadius: callout.cornerRadius, displayScale: displayScale)
             callout.glyph.foregroundColor = palette.label.cgColor
+            callout.glyphCache.color = palette.label
         }
         if let ribbon, let geometry = ribbon.geometry, let index = ribbon.selectedIndex {
             ribbon.plate.apply(palette, cornerRadius: geometry.cornerRadius, displayScale: displayScale)
@@ -329,28 +651,53 @@ public final class YapCalloutOverlayView: UIView {
         glyph.isWrapped = false
     }
 
+    /// The theme's legend font at this size, made once and kept.
+    private func cachedFont(pointSize: CGFloat, weight: UIFont.Weight) -> CachedFont {
+        let key = FontKey(pointSize: pointSize, weight: weight, design: palette.theme.legendDesign)
+        if let existing = fontCache[key] { return existing }
+        let font = palette.legendFont(ofSize: pointSize, weight: weight)
+        let entry = CachedFont(ctFont: font as CTFont, pointSize: font.pointSize, lineHeight: ceil(font.lineHeight))
+        fontCache[key] = entry
+        return entry
+    }
+
     private func setGlyph(
         _ layer: YapStaticTextLayer,
+        cache: inout GlyphCache,
         _ string: String,
         style: YapKeycapLabelStyle,
         in frame: CGRect,
         color: UIColor
     ) {
-        let font = UIFont.systemFont(ofSize: style.pointSize, weight: palette.fontWeight)
-        let lineHeight = ceil(font.lineHeight)
-        layer.isHidden = false
-        layer.contentsScale = displayScale
-        layer.font = font as CTFont
-        layer.fontSize = style.pointSize
-        layer.foregroundColor = color.cgColor
-        if (layer.string as? String) != string {
-            layer.string = string
-        }
-        layer.frame = CGRect(
+        let weight = palette.fontWeight
+        let design = palette.theme.legendDesign
+        let scale = displayScale
+        let font = cachedFont(pointSize: style.pointSize, weight: weight)
+        let targetFrame = CGRect(
             x: frame.minX,
-            y: (frame.midY - lineHeight / 2 + style.baselineOffset).rounded(toScale: displayScale),
+            y: (frame.midY - font.lineHeight / 2 + style.baselineOffset).rounded(toScale: scale),
             width: frame.width,
-            height: lineHeight
+            height: font.lineHeight
         )
+        let next = GlyphCache(
+            string: string,
+            pointSize: style.pointSize,
+            weight: weight,
+            design: design,
+            color: color,
+            scale: scale,
+            frame: targetFrame
+        )
+        if layer.isHidden { layer.isHidden = false }
+        if cache == next { return }
+        if cache.scale != scale { layer.contentsScale = scale }
+        if cache.pointSize != style.pointSize || cache.weight != weight || cache.design != design {
+            layer.font = font.ctFont
+            layer.fontSize = font.pointSize
+        }
+        if cache.color != color { layer.foregroundColor = color.cgColor }
+        if cache.string != string { layer.string = string }
+        if cache.frame != targetFrame { layer.frame = targetFrame }
+        cache = next
     }
 }

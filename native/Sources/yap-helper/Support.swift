@@ -811,6 +811,10 @@ struct HistoryEntry: Codable, Identifiable, Equatable {
     let syncDevice: String?
     /// Where on that device it was dictated: `keyboard`, `app` or `actionButton`.
     let syncSource: String?
+    /// The formatted text local AI polish was given, recorded only when polish ran and changed it. Absent
+    /// otherwise, and in every entry written before this field existed. With `raw` (the model's output)
+    /// and `text` (what was pasted) it shows which step changed a word.
+    let rawBeforePolish: String?
 
     init(
         at: String, text: String, raw: String?, audioSeconds: Double?, transcribeMs: Double?, delivery: String,
@@ -820,7 +824,8 @@ struct HistoryEntry: Codable, Identifiable, Equatable {
         lowLatencyAudio: Bool? = nil, sent: Bool? = nil,
         emotion: String? = nil, emotionScore: Double? = nil,
         speaker: String? = nil, isYou: Bool? = nil,
-        syncId: String? = nil, syncDevice: String? = nil, syncSource: String? = nil
+        syncId: String? = nil, syncDevice: String? = nil, syncSource: String? = nil,
+        rawBeforePolish: String? = nil
     ) {
         self.at = at
         self.text = text
@@ -848,6 +853,7 @@ struct HistoryEntry: Codable, Identifiable, Equatable {
         self.syncId = syncId
         self.syncDevice = syncDevice
         self.syncSource = syncSource
+        self.rawBeforePolish = rawBeforePolish
     }
 
     /// True unless Voice ID explicitly flagged this dictation as spoken by someone else.
@@ -1066,11 +1072,12 @@ enum History {
         }
     }
 
-    /// `raw` is the model's output, recorded only when formatting changed it.
+    /// `raw` is the model's output, recorded only when formatting changed it. `rawBeforePolish` is the
+    /// formatted text local AI polish rewrote, recorded only when it is given and differs from `text`.
     @discardableResult
     static func append(
         text: String, raw: String?, audioSeconds: Double, transcribeMs: Double, delivery: String,
-        telemetry: HistoryTelemetry? = nil, to url: URL = Paths.history
+        telemetry: HistoryTelemetry? = nil, rawBeforePolish: String? = nil, to url: URL = Paths.history
     ) -> String {
         timestampLock.lock()
         let at = timestampFormatter.string(from: Date())
@@ -1084,6 +1091,9 @@ enum History {
             "delivery": delivery,
         ]
         if let raw, raw != text { entry["raw"] = raw }
+        if let rawBeforePolish, !rawBeforePolish.isEmpty, rawBeforePolish != text {
+            entry["rawBeforePolish"] = rawBeforePolish
+        }
         if let t = telemetry {
             if let v = t.model { entry["model"] = v }
             if let v = t.path { entry["path"] = v }

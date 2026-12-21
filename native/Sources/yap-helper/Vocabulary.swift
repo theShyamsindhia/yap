@@ -537,6 +537,9 @@ enum Vocabulary {
                     guard isIdentifier || length > 1 || (surface.lowercased() != term.lowercased() && surface.count != term.count)
                     else { continue }
                     if length > 1 && !isIdentifier && !isUserAlways {
+                        // Never fold sentence glue into a term that spells the same: "is this" is not IsThis,
+                        // "a status" is not AStatus, "I am" is not IAM, "to do" is not TODO.
+                        if isFunctionWordPhrase(span.map { String(text[$0]) }) { continue }
                         // Never collapse spoken prose into lowercase-initial camelCase code variables
                         // ("org threads" -> "orgThreads") or 3+ hump UI component names ("Org Chat input" -> "OrgChatInput").
                         let isCamelCaseCode = term.first?.isLowercase == true && term.dropFirst().contains(where: \.isUppercase)
@@ -1161,6 +1164,9 @@ enum Vocabulary {
         // A screen phrase that sounds like a run of function words is weak evidence.
         // Compare only the changed span, so a shared outer word cannot license the swap.
         if heardWords.allSatisfy({ trigramStopWords.contains($0.lowercased()) }) { return nil }
+        // Pronouns, contractions and articles are never what an acronym or identifier was misheard as:
+        // "I don't" is not IDENTITY, "I got my" is not "ack time", "this out" is not "a UUID".
+        if isFunctionWordPhrase(heardWords) { return nil }
         // Never swap spoken prose into a lowercase-initial camelCase code variable ("subconscious thread" -> "subconsciousThreadId").
         if screenWords.contains(where: { $0.first?.isLowercase == true && $0.dropFirst().contains(where: \.isUppercase) }) {
             return nil
@@ -1354,6 +1360,52 @@ enum Vocabulary {
     /// "can't", "won't", "shan't", "ain't": the part before "'t" is not the word plus "n".
     private static let negations: Set<String> = ["can", "won", "shan", "ain"]
 
+    // MARK: - Function words
+
+    /// Articles and possessives: the word that opens a noun phrase ("a status", "my channel").
+    private static let determiners: Set<String> = [
+        "a", "an", "the", "this", "that", "these", "those", "my", "your", "his", "her", "its", "our", "their",
+    ]
+    /// The glue of an ordinary sentence: pronouns, auxiliaries, prepositions, conjunctions and particles.
+    private static let functionWords: Set<String> = determiners.union([
+        "i", "me", "we", "us", "you", "he", "him", "she", "they", "them", "it", "who", "whom", "whose", "what",
+        "which", "am", "is", "are", "was", "were", "be", "been", "being", "do", "does", "did", "have", "has", "had",
+        "will", "would", "shall", "should", "can", "could", "may", "might", "must", "go", "to", "of", "in", "on",
+        "at", "by", "for", "with", "from", "into", "onto", "out", "up", "down", "off", "over", "under", "about",
+        "as", "than", "and", "or", "but", "nor", "so", "if", "then", "because", "when", "while", "where", "why",
+        "how", "not", "no", "just", "too", "also", "there", "here", "now", "some", "any", "all",
+    ])
+
+    /// Whether `word` is sentence glue, contractions included ("don't", "I'm", "it's", "we'll"). A noun's
+    /// possessive ("Priya's", "dog's") is not.
+    static func isFunctionWord(_ word: String) -> Bool {
+        let lower = word.lowercased().replacingOccurrences(of: "’", with: "'")
+            .trimmingCharacters(in: .punctuationCharacters)
+        guard let apostrophe = lower.firstIndex(of: "'") else { return functionWords.contains(lower) }
+        guard isEveryday(lower) else { return false }
+        // Every "n't" negates an auxiliary; the other endings hang off a pronoun.
+        if lower.hasSuffix("n't") { return true }
+        return functionWords.contains(String(lower[..<apostrophe]))
+    }
+
+    /// Whether two or more heard words are nothing but sentence glue ("I don't", "is this", "this out",
+    /// "in it"), or glue around a single ordinary word ("I got my"). Sharing letters or a sound with an
+    /// acronym or identifier on screen (IDENTITY, IsThis, INIT) says nothing about what was said.
+    static func isFunctionWordRun(_ words: [String]) -> Bool {
+        guard words.count >= 2 else { return false }
+        let glue = words.filter(isFunctionWord).count
+        if glue == words.count { return true }
+        return words.count >= 3 && glue >= words.count - 1 && isFunctionWord(words[0]) && words.allSatisfy(isEveryday)
+    }
+
+    /// `isFunctionWordRun`, or an ordinary noun phrase opened by its article ("a status", "the logs"),
+    /// which is not the identifier that happens to spell the same (AStatus).
+    static func isFunctionWordPhrase(_ words: [String]) -> Bool {
+        if isFunctionWordRun(words) { return true }
+        guard words.count >= 2, let first = words.first, determiners.contains(first.lowercased()) else { return false }
+        return words.allSatisfy(isEveryday)
+    }
+
     /// Transcript words that look like a mishearing of a vocabulary term (see `looksLikeMishearing`), plus
     /// learned terms whose exact Class A alias was heard (`aliases`: heard lowercased → term) and learned
     /// Class B terms whose everyday trigger word was heard (`classBTriggers`: heard lowercased → terms), so
@@ -1456,6 +1508,13 @@ enum Vocabulary {
         // soundAlike. Explicit aliases are accepted before this check.
         if span.wordKeys.count > 1, term.first?.isLowercase == true,
            !term.contains(" "), term.dropFirst().contains(where: \.isUppercase) { return false }
+        if span.wordKeys.count > 1 {
+            // Sentence glue is not a mishearing of a term, however alike the letters ("is this" and
+            // IsThis). With an article and its noun ("a status" and AStatus) the audio cannot tell the
+            // two apart either, so only a looser match ("my Yank" for Mayank) is left to the audio.
+            let heard = span.text.split(separator: " ").map(String.init)
+            if isFunctionWordRun(heard) || (span.key == termKey && isFunctionWordPhrase(heard)) { return false }
+        }
         if span.key == termKey { return span.text.lowercased() != term.lowercased() }
 
         let score = similarity(span.key, termKey, scratch: &scratch)

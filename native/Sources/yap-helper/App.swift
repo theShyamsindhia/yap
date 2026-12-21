@@ -3534,7 +3534,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             enriched.sent = sent
             historyTimestamp = History.append(
                 text: text, raw: raw, audioSeconds: audioSeconds, transcribeMs: Double(transcribeMs),
-                delivery: delivery.rawValue, telemetry: enriched)
+                delivery: delivery.rawValue, telemetry: enriched, rawBeforePolish: trace.polishedFrom)
         }
         // Tag dictation mood & optional Voice ID speaker verification asynchronously off the hot path.
         // `dictation.analyzed` fires from the same detached task, after the tags land.

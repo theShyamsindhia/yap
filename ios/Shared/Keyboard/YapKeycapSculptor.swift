@@ -36,6 +36,9 @@ struct YapKeycapImage {
 /// A theme uses at most seven kinds of cap (letters, modifiers, Return, Space, Delete,
 /// Shift while on, and the live microphone), each at rest and pressed: fourteen images at
 /// the outside, about half a megabyte, and less where kinds share a color.
+///
+/// All of them are drawn when a theme is first shown (`warm`), not when a key first
+/// needs one: the first tap on Shift finds its white cap already here.
 @MainActor
 final class YapKeycapSculptor {
     static let shared = YapKeycapSculptor()
@@ -85,6 +88,9 @@ final class YapKeycapSculptor {
 
     /// How many images are held. For the tests and the memory budget.
     var count: Int { images.count }
+    /// How many images have ever been drawn. It only goes up, so a test can tell that a
+    /// tap drew nothing: the number is what it was before.
+    private(set) var drawCount = 0
 
     func image(for spec: YapKeycapImageSpec) -> YapKeycapImage? {
         guard spec.style.isSculpted else { return nil }
@@ -94,11 +100,40 @@ final class YapKeycapSculptor {
         // whatever is asked for again.
         if images.count >= capacity { images.removeAll(keepingCapacity: true) }
         images[spec] = drawn
+        drawCount += 1
         return drawn
     }
 
-    func purge() {
-        images.removeAll()
+    /// Draws whichever of `specs` are not held yet, so that none of them is drawn later,
+    /// between two keystrokes. Every one of them is held when this returns: where there
+    /// is no room for them all, what goes is what `specs` does not name.
+    func warm(_ specs: [YapKeycapImageSpec]) {
+        var missing: [YapKeycapImageSpec] = []
+        for spec in specs where spec.style.isSculpted && images[spec] == nil && !missing.contains(spec) {
+            missing.append(spec)
+        }
+        guard !missing.isEmpty else { return }
+        if images.count + missing.count > capacity {
+            let wanted = Set(specs)
+            images = images.filter { wanted.contains($0.key) }
+        }
+        for spec in missing {
+            guard let drawn = Self.draw(spec) else { continue }
+            images[spec] = drawn
+            drawCount += 1
+        }
+    }
+
+    /// Memory is short: lets go of every image but those of `specs`, the caps of the
+    /// theme that is up. Dropping those as well would free nothing a layer is not still
+    /// showing, and would have them all drawn again on the next keystroke.
+    func purge(keeping specs: [YapKeycapImageSpec] = []) {
+        guard !specs.isEmpty else {
+            images.removeAll()
+            return
+        }
+        let kept = Set(specs)
+        images = images.filter { kept.contains($0.key) }
     }
 
     // MARK: Drawing

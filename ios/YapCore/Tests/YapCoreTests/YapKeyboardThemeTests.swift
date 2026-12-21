@@ -5,6 +5,9 @@ import XCTest
 /// own, how a theme is saved and read back, how Auto, Light and Dark resolve, and the two
 /// themes whose rules are about legends: Blank and Analog Orange.
 ///
+/// Legibility is measured as the eye gets it: a legend printed at part strength is laid
+/// over its cap first, and the contrast is that of the color that comes out.
+///
 /// The UIKit side (the keycap images, the deck, the picker) cannot run on the Mac, so its
 /// wiring is read from the source, as the other keyboard tests do.
 final class YapKeyboardThemeTests: XCTestCase {
@@ -182,6 +185,269 @@ final class YapKeyboardThemeTests: XCTestCase {
             XCTAssertNotEqual(variant.activeModifier.fill, variant.modifier.fill, name)
             XCTAssertGreaterThanOrEqual(variant.activeModifier.fill.contrast(against: variant.modifier.fill), 1.9, name)
         }
+    }
+
+    // MARK: - Legible As Printed
+
+    /// The face of a cap is not one flat color: a keycap's top is lit from above and a
+    /// cushion's dish is in shade. A legend has to read on all of it.
+    private func faces(of finish: YapKeycapFinish) -> [YapThemeColor] {
+        [
+            finish.fill,
+            finish.fill.darkened(0.05),
+            finish.fill.lightened(0.05),
+            finish.fill.mixed(with: finish.legend, 0.06)
+        ]
+    }
+
+    func testTheSymbolsOnTheFunctionKeysAreLegibleAsTheyArePrinted() {
+        for variant in everyVariant {
+            let name = "\(variant.themeID.rawValue) \(variant.isDark ? "dark" : "light")"
+            // Delete, Shift at rest, 123, a plain Return, Globe and the microphone: the
+            // symbol at the strength the theme prints it, over the cap it is printed on.
+            for role in [YapKeycapRoleStyle.modifier, .delete] {
+                let finish = variant.finish(role)
+                let printed = variant.functionLegend(role, increaseContrast: false)
+                XCTAssertEqual(printed.alpha, variant.functionLegendOpacity, "\(name) \(role.rawValue)")
+                for face in faces(of: finish) {
+                    XCTAssertGreaterThanOrEqual(
+                        printed.compositedContrast(on: face), YapKeyboardLegibility.symbol,
+                        "\(name) \(role.rawValue)"
+                    )
+                }
+                // Increase Contrast: black or white at full strength, 4.5 to 1 at the least.
+                let increased = variant.functionLegend(role, increaseContrast: true)
+                XCTAssertEqual(increased.alpha, 1, "\(name) \(role.rawValue)")
+                XCTAssertTrue(increased == .black || increased == .white, "\(name) \(role.rawValue)")
+                XCTAssertGreaterThanOrEqual(
+                    increased.compositedContrast(on: finish.fill), YapKeyboardLegibility.text,
+                    "\(name) \(role.rawValue)"
+                )
+                XCTAssertGreaterThanOrEqual(
+                    increased.compositedContrast(on: finish.fill), printed.compositedContrast(on: finish.fill),
+                    "\(name) \(role.rawValue): more contrast, never less"
+                )
+            }
+            // A key that is saying something is never whispered: Shift while it is on, and
+            // Return as the accent.
+            for role in [YapKeycapRoleStyle.alpha, .action, .space, .activeModifier] {
+                XCTAssertEqual(variant.functionLegend(role, increaseContrast: false), variant.finish(role).legend, name)
+            }
+            // With Increase Contrast every legend is 4.5 to 1 on its cap, the accents too.
+            for role in YapKeycapRoleStyle.allCases {
+                let finish = variant.finish(role)
+                XCTAssertGreaterThanOrEqual(
+                    finish.legend(increaseContrast: true).contrast(against: finish.fill),
+                    YapKeyboardLegibility.text, "\(name) \(role.rawValue)"
+                )
+                XCTAssertEqual(finish.legend(increaseContrast: false), finish.legend, "\(name) \(role.rawValue)")
+            }
+        }
+    }
+
+    func testBlanksFunctionKeysAndHomeKeysCanBeRead() {
+        // What Round 1 measured, the alpha counted: 35% of the ink on the cap.
+        let was = [false: 1.65, true: 2.18]
+        for isDark in [false, true] {
+            let blank = Theme.variant(.blank, isDark: isDark)
+            let modifier = blank.modifier
+            XCTAssertEqual(
+                modifier.legend.opacity(0.35).compositedContrast(on: modifier.fill), was[isDark] ?? 0, accuracy: 0.01
+            )
+            // Now: quiet, and past 3 to 1 with room for the cap's own shading.
+            let printed = blank.functionLegend(.modifier, increaseContrast: false)
+            XCTAssertGreaterThanOrEqual(printed.compositedContrast(on: modifier.fill), 3.4)
+            XCTAssertLessThanOrEqual(printed.compositedContrast(on: modifier.fill), 4.0, "and no louder than it has to be")
+            XCTAssertEqual(blank.delete, blank.modifier, "Delete is one more function cap")
+            XCTAssertGreaterThanOrEqual(
+                blank.functionLegend(.delete, increaseContrast: false).compositedContrast(on: blank.delete.fill), 3.4
+            )
+            // Increase Contrast: black on chalk, white on obsidian.
+            let increased = blank.functionLegend(.modifier, increaseContrast: true)
+            XCTAssertEqual(increased, isDark ? .white : .black)
+            XCTAssertGreaterThanOrEqual(increased.compositedContrast(on: modifier.fill), 15)
+
+            // The dash on F and J is all there is to find the home row by: as quiet as the
+            // symbols, and as legible.
+            let mark = blank.homingMark(increaseContrast: false)
+            XCTAssertEqual(mark.alpha, blank.functionLegendOpacity)
+            XCTAssertEqual(mark.opacity(1), blank.alpha.legend)
+            for face in faces(of: blank.alpha) {
+                XCTAssertGreaterThanOrEqual(mark.compositedContrast(on: face), YapKeyboardLegibility.symbol)
+            }
+            XCTAssertEqual(blank.homingMark(increaseContrast: true), isDark ? .white : .black)
+
+            // The letter keys are as blank as they were.
+            XCTAssertTrue(blank.hidesLetterLegends)
+            XCTAssertFalse(blank.showsLegend(forCharacterLabel: "a"))
+        }
+    }
+
+    func testWhatIsWrittenOnTheBarAndTheVoiceKeyboardIsLegible() {
+        for variant in everyVariant where variant.themeID != .systemGlass {
+            let name = "\(variant.themeID.rawValue) \(variant.isDark ? "dark" : "light")"
+            let tray = variant.trayBackdrop
+            XCTAssertEqual(tray, variant.tray, name)
+
+            // On the tray: the bar's text, its status and placeholders, and the QuickType
+            // candidates. Words, so 4.5 to 1 as they come out on the tray.
+            let label = variant.trayLabel(increaseContrast: false)
+            let secondary = variant.traySecondaryLabel(increaseContrast: false)
+            let candidate = variant.candidateLabel(increaseContrast: false)
+            XCTAssertEqual(label, variant.trayInk, name)
+            for (what, ink) in [("label", label), ("secondary", secondary), ("candidate", candidate)] {
+                XCTAssertGreaterThanOrEqual(
+                    ink.compositedContrast(on: tray), YapKeyboardLegibility.text, "\(name) \(what)"
+                )
+                XCTAssertEqual(ink.opacity(1), variant.trayInk, "\(name) \(what): the theme's own ink")
+            }
+            // Quieter than the label where there is room to be, and never the other way.
+            XCTAssertGreaterThanOrEqual(secondary.alpha, 0.64, name)
+            XCTAssertGreaterThanOrEqual(candidate.alpha, 0.72, name)
+            XCTAssertLessThanOrEqual(secondary.alpha, candidate.alpha, name)
+            XCTAssertLessThanOrEqual(candidate.alpha, 1, name)
+            // The candidate that will be applied sits on a letter cap, in its legend.
+            XCTAssertGreaterThanOrEqual(variant.alpha.legend.contrast(against: variant.alpha.fill), YapKeyboardLegibility.text, name)
+
+            // On the voice keyboard's keys: the pad's captions and the word on Space.
+            for (what, finish) in [("pad", variant.alpha), ("space", variant.space)] {
+                let caption = finish.caption(increaseContrast: false)
+                XCTAssertGreaterThanOrEqual(
+                    caption.compositedContrast(on: finish.fill), YapKeyboardLegibility.text, "\(name) \(what)"
+                )
+                XCTAssertGreaterThanOrEqual(caption.alpha, 0.66, "\(name) \(what)")
+                XCTAssertEqual(caption.opacity(1), finish.legend, "\(name) \(what)")
+            }
+            // The symbols on Delete and Return: 3 to 1, as on the letter keyboard.
+            for finish in [variant.modifier, variant.delete, variant.action] {
+                XCTAssertGreaterThanOrEqual(
+                    finish.legend.contrast(against: finish.fill), YapKeyboardLegibility.symbol, name
+                )
+            }
+            // The hairlines are decoration until contrast is asked for.
+            XCTAssertEqual(variant.trayDivider(increaseContrast: false), variant.trayInk.opacity(0.16), name)
+        }
+    }
+
+    func testIncreaseContrastPrintsTheBarAndTheVoiceKeyboardInBlackOrWhite() {
+        for variant in everyVariant where variant.themeID != .systemGlass {
+            let name = "\(variant.themeID.rawValue) \(variant.isDark ? "dark" : "light")"
+            let tray = variant.trayBackdrop
+            let strongest: YapThemeColor = variant.trayIsDark ? .white : .black
+            // Everything written on the tray, at full strength.
+            let inks: [(String, YapThemeColor, YapThemeColor)] = [
+                ("label", variant.trayLabel(increaseContrast: true), variant.trayLabel(increaseContrast: false)),
+                ("secondary", variant.traySecondaryLabel(increaseContrast: true), variant.traySecondaryLabel(increaseContrast: false)),
+                ("candidate", variant.candidateLabel(increaseContrast: true), variant.candidateLabel(increaseContrast: false))
+            ]
+            for (what, increased, usual) in inks {
+                XCTAssertEqual(increased, strongest, "\(name) \(what)")
+                XCTAssertGreaterThanOrEqual(
+                    increased.compositedContrast(on: tray), YapKeyboardLegibility.increasedText, "\(name) \(what)"
+                )
+                // More than it was, for everything that was quieted. A label is the ink
+                // itself, which on Swiss Grid's black tray is white already.
+                if what == "label" {
+                    XCTAssertGreaterThanOrEqual(
+                        increased.compositedContrast(on: tray), usual.compositedContrast(on: tray), "\(name) \(what)"
+                    )
+                } else {
+                    XCTAssertGreaterThan(
+                        increased.compositedContrast(on: tray), usual.compositedContrast(on: tray), "\(name) \(what)"
+                    )
+                }
+            }
+            // The captions on the letter caps: as strong as the legend, which is black or white.
+            let caption = variant.alpha.caption(increaseContrast: true)
+            XCTAssertEqual(caption, variant.alpha.legend(increaseContrast: true), name)
+            XCTAssertEqual(caption.alpha, 1, name)
+            XCTAssertGreaterThanOrEqual(
+                caption.compositedContrast(on: variant.alpha.fill), YapKeyboardLegibility.increasedText, name
+            )
+            XCTAssertGreaterThan(
+                caption.compositedContrast(on: variant.alpha.fill),
+                variant.alpha.caption(increaseContrast: false).compositedContrast(on: variant.alpha.fill), name
+            )
+            // The caps of a color of their own: 4.5 to 1 at the least, whatever the color.
+            for finish in [variant.modifier, variant.space, variant.delete, variant.action] {
+                XCTAssertGreaterThanOrEqual(
+                    finish.caption(increaseContrast: true).compositedContrast(on: finish.fill),
+                    YapKeyboardLegibility.text, name
+                )
+                XCTAssertGreaterThanOrEqual(
+                    finish.legend(increaseContrast: true).contrast(against: finish.fill),
+                    finish.legend.contrast(against: finish.fill), name
+                )
+            }
+            // And the hairlines are lines that can be seen.
+            let divider = variant.trayDivider(increaseContrast: true)
+            XCTAssertGreaterThanOrEqual(divider.compositedContrast(on: tray), YapKeyboardLegibility.symbol, name)
+            XCTAssertGreaterThanOrEqual(divider.alpha, 0.5, name)
+        }
+    }
+
+    func testTheTwoSurfacesRoundOneMeasuredNowRead() {
+        // QuickType on Blank's Light: 72% of the ink on its chalk tray was 3.24 to 1.
+        let blank = Theme.variant(.blank, isDark: false)
+        XCTAssertEqual(blank.trayInk.opacity(0.72).compositedContrast(on: blank.trayBackdrop), 3.24, accuracy: 0.01)
+        let candidate = blank.candidateLabel(increaseContrast: false)
+        XCTAssertGreaterThanOrEqual(candidate.compositedContrast(on: blank.trayBackdrop), 4.5)
+        XCTAssertEqual(candidate.alpha, 0.89, accuracy: 0.011, "as much of the ink as it takes, and no more")
+
+        // The voice keyboard's captions on Analog Orange's Light: 66% of the legend on a
+        // chalk cap was 2.81 to 1.
+        let orange = Theme.variant(.bramsOrange, isDark: false)
+        XCTAssertEqual(orange.alpha.legend.opacity(0.66).compositedContrast(on: orange.alpha.fill), 2.81, accuracy: 0.01)
+        let caption = orange.alpha.caption(increaseContrast: false)
+        XCTAssertGreaterThanOrEqual(caption.compositedContrast(on: orange.alpha.fill), 4.5)
+        XCTAssertEqual(caption.alpha, 0.90, accuracy: 0.011)
+        // "space" on the vermilion bar.
+        XCTAssertGreaterThanOrEqual(orange.space.caption(increaseContrast: false).compositedContrast(on: orange.space.fill), 4.5)
+
+        // A theme with contrast to spare keeps the quiet it asked for.
+        let swiss = Theme.variant(.swissGrid, isDark: true)
+        XCTAssertEqual(swiss.candidateLabel(increaseContrast: false), swiss.trayInk.opacity(0.72))
+        XCTAssertEqual(swiss.traySecondaryLabel(increaseContrast: false), swiss.trayInk.opacity(0.64))
+        XCTAssertEqual(swiss.alpha.caption(increaseContrast: false), swiss.alpha.legend.opacity(0.66))
+    }
+
+    func testAColorIsMeasuredAsItIsSeen() {
+        let paper = YapThemeColor(0xEEEEEE)
+        let ink = YapThemeColor(0x222222)
+        // Laid over at its own alpha: nothing of it at 0, all of it at 1, half way at a half.
+        XCTAssertEqual(ink.opacity(0).composited(over: paper), paper)
+        XCTAssertEqual(ink.opacity(1).composited(over: paper), ink)
+        let half = ink.opacity(0.5).composited(over: paper)
+        XCTAssertEqual(half.red, (0x22 + 0xEE) / 2.0 / 255, accuracy: 0.0001)
+        XCTAssertEqual(half.alpha, 1, "what the eye gets is opaque")
+        // `contrast(against:)` does not count alpha; this does.
+        XCTAssertEqual(ink.opacity(0.3).contrast(against: paper), ink.contrast(against: paper), accuracy: 0.0001)
+        XCTAssertEqual(ink.opacity(1).compositedContrast(on: paper), ink.contrast(against: paper), accuracy: 0.0001)
+        XCTAssertEqual(ink.opacity(0).compositedContrast(on: paper), 1, accuracy: 0.0001)
+        XCTAssertLessThan(ink.opacity(0.3).compositedContrast(on: paper), ink.opacity(0.6).compositedContrast(on: paper))
+        XCTAssertLessThan(ink.opacity(0.6).compositedContrast(on: paper), ink.contrast(against: paper))
+
+        // Black or white, whichever is further: 4.58 to 1 at the very worst.
+        XCTAssertEqual(YapThemeColor.strongest(on: paper), .black)
+        XCTAssertEqual(YapThemeColor.strongest(on: ink), .white)
+        for value in stride(from: 0, through: 255, by: 5) {
+            let grey = YapThemeColor(red: Double(value) / 255, green: Double(value) / 255, blue: Double(value) / 255)
+            XCTAssertGreaterThanOrEqual(YapThemeColor.strongest(on: grey).contrast(against: grey), 4.58, "\(value)")
+        }
+
+        // Quieted: the opacity asked for where that reads, more where it does not, and
+        // full strength where even that falls short.
+        XCTAssertEqual(ink.quieted(to: 0.7, on: paper, keeping: 4.5), ink.opacity(0.7))
+        let raised = ink.quieted(to: 0.3, on: paper, keeping: 4.5)
+        XCTAssertGreaterThan(raised.alpha, 0.3)
+        XCTAssertLessThan(raised.alpha, 0.7)
+        XCTAssertGreaterThanOrEqual(raised.compositedContrast(on: paper), 4.5)
+        XCTAssertLessThan(raised.opacity(raised.alpha - 0.02).compositedContrast(on: paper), 4.5, "no stronger than it takes")
+        XCTAssertEqual(raised.alpha, (raised.alpha * 100).rounded() / 100, accuracy: 0.000001, "a whole hundredth")
+        let faint = YapThemeColor(0xCCCCCC)
+        XCTAssertEqual(faint.quieted(to: 0.5, on: paper, keeping: 4.5), faint.opacity(1))
+        XCTAssertEqual(YapKeyboardLegibility.text, 4.5)
+        XCTAssertEqual(YapKeyboardLegibility.symbol, 3.0)
     }
 
     func testSystemGlassLeavesTheSystemsMaterialAlone() {
@@ -503,9 +769,16 @@ final class YapKeyboardThemeTests: XCTestCase {
     func testBlankWhispersItsFunctionKeysAndSpeaksUpForIncreaseContrast() {
         for isDark in [false, true] {
             let blank = Theme.variant(.blank, isDark: isDark)
-            XCTAssertEqual(blank.functionLegendOpacity, 0.35)
-            XCTAssertEqual(blank.functionLegendOpacity(increaseContrast: false), 0.35)
+            let whisper = isDark ? 0.56 : 0.78
+            XCTAssertEqual(blank.functionLegendOpacity, whisper)
+            XCTAssertEqual(blank.functionLegendOpacity(increaseContrast: false), whisper)
             XCTAssertEqual(blank.functionLegendOpacity(increaseContrast: true), 1)
+            // Still a whisper: quieter than the numbers and symbols, which print in full.
+            let modifier = blank.modifier
+            XCTAssertLessThan(
+                blank.functionLegend(.modifier, increaseContrast: false).compositedContrast(on: modifier.fill),
+                modifier.legend.contrast(against: modifier.fill) - 1.5
+            )
             // Quiet in color too: nothing on the deck is an accent, Return included.
             XCTAssertFalse(blank.accentsPlainReturn)
             XCTAssertEqual(blank.space, blank.alpha, "Space is one more blank cap")
@@ -540,6 +813,22 @@ final class YapKeyboardThemeTests: XCTestCase {
             XCTAssertNil(orange.cornerNumeral(forOutput: nil))
         }
         XCTAssertEqual(Theme.topRowNumerals.count, 10)
+
+        // Subtle, and read all the same: 72% of the letter's ink, 3 to 1 on the cap as it
+        // comes out, and black or white with Increase Contrast on.
+        for isDark in [false, true] {
+            let orange = Theme.variant(.bramsOrange, isDark: isDark)
+            let numeral = orange.cornerNumeralLegend(increaseContrast: false)
+            XCTAssertEqual(numeral, orange.alpha.legend.opacity(0.72))
+            XCTAssertGreaterThanOrEqual(numeral.compositedContrast(on: orange.alpha.fill), YapKeyboardLegibility.symbol)
+            XCTAssertLessThan(
+                numeral.compositedContrast(on: orange.alpha.fill), orange.alpha.legend.contrast(against: orange.alpha.fill),
+                "quieter than the letter it sits over"
+            )
+            let increased = orange.cornerNumeralLegend(increaseContrast: true)
+            XCTAssertEqual(increased, isDark ? .white : .black)
+            XCTAssertGreaterThanOrEqual(increased.compositedContrast(on: orange.alpha.fill), YapKeyboardLegibility.increasedText)
+        }
         XCTAssertEqual(Set(Theme.topRowNumerals.values), Set(["1", "2", "3", "4", "5", "6", "7", "8", "9", "0"]))
 
         // No other theme prints them.
@@ -646,6 +935,10 @@ final class YapKeyboardThemeTests: XCTestCase {
         // Accessibility: an opaque tray, a line round every cap and legends at full strength.
         XCTAssertTrue(palette.contains("variant.trayFill(opaque: accessibility.reduceTransparency || contrast)"))
         XCTAssertTrue(palette.contains("variant.functionLegendOpacity(increaseContrast: contrast)"))
+        // Every legend and Blank's home marks come from the theme, where they are measured.
+        XCTAssertTrue(palette.contains("UIColor(finish.legend(increaseContrast: contrast))"))
+        XCTAssertTrue(palette.contains("palette.homingMarkFill = UIColor(variant.homingMark(increaseContrast: contrast))"))
+        XCTAssertTrue(palette.contains("palette.cornerNumeralLabel = UIColor(variant.cornerNumeralLegend(increaseContrast: contrast))"))
         XCTAssertTrue(palette.contains("palette.keyStroke = variant.trayIsDark ? UIColor(white: 1, alpha: 0.7) : UIColor(white: 0, alpha: 0.7)"))
         // No themed plate is glass: a callout is a keycap of the theme's own.
         XCTAssertTrue(palette.contains("palette.usesGlassPlates = false"))
@@ -666,19 +959,44 @@ final class YapKeyboardThemeTests: XCTestCase {
 
         // The SwiftUI bar and voice keyboard take their colors from the same theme.
         let view = code(try source("Shared/YapKeyboardView.swift"))
-        XCTAssertTrue(view.contains("YapKeyboardPalette.resolve(themeVariant)"))
+        XCTAssertTrue(view.contains(
+            "YapKeyboardPalette.resolve(themeVariant, increaseContrast: colorSchemeContrast == .increased)"
+        ))
+        XCTAssertTrue(view.contains("@Environment(\\.colorSchemeContrast) private var colorSchemeContrast"))
         XCTAssertTrue(view.contains("typing.settings.themeVariant(field: typing.field.appearance, fallbackIsDark: colorScheme == .dark)"))
         XCTAssertTrue(view.contains("themeVariant.trayIsDark ? .dark : .light"))
         // The voice-only keyboard's Space, Delete and Return wear the theme's own caps
         // where it sets them apart: Analog Orange's vermilion, Porcelain's cobalt.
-        XCTAssertTrue(view.contains("spaceTone: variant.space == variant.alpha ? nil : YapKeycapTone(variant.space),"))
-        XCTAssertTrue(view.contains("deleteTone: variant.delete == variant.modifier ? nil : YapKeycapTone(variant.delete),"))
-        XCTAssertTrue(view.contains("returnTone: variant.accentsPlainReturn ? YapKeycapTone(variant.action) : nil,"))
+        XCTAssertTrue(view.contains("? nil : YapKeycapTone(variant.space, increaseContrast: increaseContrast),"))
+        XCTAssertTrue(view.contains("? nil : YapKeycapTone(variant.delete, increaseContrast: increaseContrast),"))
+        XCTAssertTrue(view.contains("? YapKeycapTone(variant.action, increaseContrast: increaseContrast) : nil,"))
         XCTAssertTrue(view.contains("palette: palette, tone: palette.spaceTone, insets: cellInsets,"))
         XCTAssertTrue(view.contains("tone: palette.deleteTone,"))
         XCTAssertTrue(view.contains("palette: palette, isFunction: true, tone: palette.returnTone, insets: cellInsets,"))
         // System Glass is the system's own look, as it was before there were themes.
         XCTAssertTrue(view.contains("guard variant.themeID != .systemGlass, let tray = variant.tray else {"))
+
+        // Nothing written on a themed bar or voice keyboard is at an opacity of the
+        // view's own: each color is the theme's, measured on what is behind it.
+        let themed = try XCTUnwrap(view.range(of: "_ variant: YapKeyboardThemeVariant, increaseContrast: Bool = false"))
+        let themedEnd = try XCTUnwrap(view[themed.upperBound...].range(of: "\n    }\n"))
+        let resolve = String(view[themed.upperBound..<themedEnd.lowerBound])
+        for line in [
+            "label: color(variant.trayLabel(increaseContrast: increaseContrast)),",
+            "secondaryLabel: color(variant.traySecondaryLabel(increaseContrast: increaseContrast)),",
+            "keySecondaryLabel: color(variant.alpha.caption(increaseContrast: increaseContrast)),",
+            "functionKeyLabel: color(variant.modifier.legend(increaseContrast: increaseContrast)),",
+            "divider: color(variant.trayDivider(increaseContrast: increaseContrast)),",
+            "candidateLabel: color(variant.candidateLabel(increaseContrast: increaseContrast)),",
+            "let keyInk = color(variant.alpha.legend(increaseContrast: increaseContrast))"
+        ] {
+            XCTAssertTrue(resolve.contains(line), line)
+        }
+        XCTAssertFalse(resolve.contains("ink.opacity("))
+        XCTAssertEqual(count(of: ".opacity(", in: resolve), 1, "the shadow under a key, and nothing that is read")
+        XCTAssertTrue(view.contains("caption = Color(uiColor: UIColor(finish.caption(increaseContrast: increaseContrast)))"))
+        XCTAssertTrue(view.contains(".foregroundStyle(palette.spaceTone?.caption ?? palette.keySecondaryLabel)"))
+        XCTAssertFalse(view.contains("spaceTone?.label.opacity("))
     }
 
     func testASculptedKeyIsOneStretchedImageAndAPressSwapsIt() throws {
@@ -690,7 +1008,8 @@ final class YapKeyboardThemeTests: XCTestCase {
         XCTAssertTrue(renderer.contains("cap.contents = slot.isPressed ? sculpted.pressed.image : sculpted.rest.image"))
         XCTAssertTrue(renderer.contains("cap.contentsCenter = sculpted.rest.center"))
         XCTAssertTrue(renderer.contains("cap.contentsScale = state.displayScale"))
-        XCTAssertTrue(renderer.contains("YapKeycapSculptor.shared.image(for: spec)"))
+        XCTAssertTrue(renderer.contains("YapKeycapSculptor.shared.image(for: specs.rest)"))
+        XCTAssertTrue(renderer.contains("YapKeycapSculptor.shared.image(for: specs.pressed)"))
         // A sculpted cap has no shadow, border or mask of its own for the compositor.
         let sculptedBranch = try XCTUnwrap(renderer.range(of: "if let sculpted {"))
         let flatBranch = try XCTUnwrap(renderer.range(of: "} else {\n            slot.image = nil"))
@@ -719,7 +1038,67 @@ final class YapKeyboardThemeTests: XCTestCase {
         XCTAssertTrue(renderer.contains("numeral = theme.cornerNumeral(forOutput: key.output)"))
         XCTAssertTrue(renderer.contains("label = theme.printedLegend(for: label)"))
         XCTAssertTrue(renderer.contains("opacity *= palette.functionLegendOpacity"))
+        XCTAssertTrue(renderer.contains("mark.backgroundColor = state.palette.homingMarkFill.cgColor"))
+        XCTAssertTrue(renderer.contains("corner.foregroundColor = state.palette.cornerNumeralLabel.cgColor"))
+        // No opacity a legend is printed at is the renderer's own to pick.
+        XCTAssertFalse(renderer.contains("withAlphaComponent(state.palette.accessibility.increaseContrast"))
         XCTAssertTrue(renderer.contains("showLamp(theme.showsShiftLamp && key.role == .shift, isLit: isShiftOn"))
+    }
+
+    func testEveryCapAKeyCanTurnIntoIsDrawnBeforeItIsNeeded() throws {
+        let renderer = code(try source("Shared/Keyboard/YapKeycapRenderer.swift"))
+        // Each redraw starts by warming, and warming only draws what is not held yet.
+        let render = try XCTUnwrap(renderer.range(of: "func render(_ snapshot: YapKeyLayoutSnapshot, state: YapKeycapRenderState) {"))
+        let renderEnd = try XCTUnwrap(renderer[render.upperBound...].range(of: "\n    }\n"))
+        let body = String(renderer[render.upperBound..<renderEnd.lowerBound])
+        let warms = try XCTUnwrap(body.range(of: "warm(for: snapshot, state: state)"))
+        let configures = try XCTUnwrap(body.range(of: "configure(slots[index], key: key, snapshot: snapshot, state: state)"))
+        XCTAssertLessThan(warms.lowerBound, configures.lowerBound, "before the first key is drawn")
+        XCTAssertTrue(renderer.contains("var prewarms = true"))
+
+        // What is warmed: every kind of cap, Shift while it is on among them, Return as
+        // the accent and as a plain key, and the microphone while it is live.
+        XCTAssertEqual(
+            Set(YapKeycapRoleStyle.allCases), [.alpha, .modifier, .action, .space, .delete, .activeModifier],
+            "a new kind of cap has to be warmed as well"
+        )
+        XCTAssertTrue(renderer.contains("var fills = YapKeycapRoleStyle.allCases.map { role -> (UIColor, UIColor) in"))
+        XCTAssertTrue(renderer.contains("fills.append((YapKeyboardVoiceAccent.fill, YapKeyboardVoiceAccent.pressedFill))"))
+        XCTAssertTrue(renderer.contains("for spec in [pair.rest, pair.pressed] where !specs.contains(spec) {"))
+        XCTAssertTrue(renderer.contains("warmedCaps = Self.reachableCapSpecs(palette: state.palette, displayScale: state.displayScale)"))
+        XCTAssertTrue(renderer.contains("YapKeycapSculptor.shared.warm(warmedCaps)"))
+        // A key asks for its image with the very spec that was warmed.
+        XCTAssertEqual(count(of: "YapKeycapImageSpec(", in: renderer), 1)
+        XCTAssertEqual(count(of: "Self.capSpecs(", in: renderer), 1)
+        XCTAssertTrue(renderer.contains("let pair = capSpecs(fill: fill, pressedFill: pressedFill, palette: palette, displayScale: displayScale)"))
+        // And the symbols Shift and the microphone turn into.
+        XCTAssertTrue(renderer.contains("case .shift: names = Self.shiftSymbols"))
+        XCTAssertTrue(renderer.contains("case .mic: names = Self.micSymbols"))
+        XCTAssertTrue(renderer.contains("for state in YapShiftState.allCases {"))
+        XCTAssertEqual(Set(YapShiftState.allCases.map(\.symbolName)), ["shift", "shift.fill", "capslock.fill"])
+
+        let sculptor = code(try source("Shared/Keyboard/YapKeycapSculptor.swift"))
+        XCTAssertTrue(sculptor.contains("func warm(_ specs: [YapKeycapImageSpec]) {"))
+        XCTAssertTrue(sculptor.contains("private(set) var drawCount = 0"))
+        XCTAssertEqual(count(of: "drawCount += 1", in: sculptor), 2, "counted wherever an image is drawn")
+        XCTAssertEqual(count(of: "Self.draw(spec)", in: sculptor), 2)
+        // Warming never pushes out what it is warming.
+        XCTAssertTrue(sculptor.contains("if images.count + missing.count > capacity {"))
+        XCTAssertTrue(sculptor.contains("images = images.filter { wanted.contains($0.key) }"))
+        // A memory warning keeps the theme that is up and lets the rest go.
+        XCTAssertTrue(sculptor.contains("func purge(keeping specs: [YapKeycapImageSpec] = []) {"))
+        XCTAssertTrue(renderer.contains("YapKeycapSculptor.shared.purge(keeping: warmedCaps)"))
+
+        // The picker's swatches are not typed on, and there are fourteen on a page.
+        let picker = code(try source("Yap/Views/KeyboardThemePickerView.swift"))
+        XCTAssertTrue(picker.contains("renderer.prewarms = style == .keyboard"))
+
+        // The hosted tests put it to the real renderer and the real controller.
+        let hosted = code(try source("YapKeyboardTests/YapKeyboardHostedLayoutTests.swift"))
+        XCTAssertTrue(hosted.contains("func testOnceAThemeIsUpShiftAndEveryOtherKeyDrawNothingNew() throws {"))
+        XCTAssertTrue(hosted.contains("func testWithoutWarmingTheFirstShiftDrawsItsCap() throws {"))
+        XCTAssertTrue(hosted.contains("func testTheRealKeyboardWarmsEveryCapWhenAThemeGoesUp() throws {"))
+        XCTAssertTrue(hosted.contains("func testBlanksSymbolsReadOnTheCapAsItIsDrawn() throws {"))
     }
 
     func testKeycapImagesAreDrawnOnceAndKeptSmall() throws {
@@ -739,7 +1118,7 @@ final class YapKeyboardThemeTests: XCTestCase {
         XCTAssertTrue(sculptor.contains("private let capacity = YapKeyboardHost.isAppExtension ? 28 : 640"))
         XCTAssertTrue(sculptor.contains("if images.count >= capacity { images.removeAll(keepingCapacity: true) }"))
         let renderer = code(try source("Shared/Keyboard/YapKeycapRenderer.swift"))
-        XCTAssertTrue(renderer.contains("YapKeycapSculptor.shared.purge()"))
+        XCTAssertTrue(renderer.contains("YapKeycapSculptor.shared.purge(keeping: warmedCaps)"))
         // Drawn with Core Graphics and nothing heavier.
         for banned in ["import SwiftUI", "import CoreImage", "import Metal", "import SpriteKit", "CIFilter", "UIVisualEffectView", "UIGlassEffect"] {
             XCTAssertFalse(sculptor.contains(banned), banned)

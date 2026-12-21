@@ -126,8 +126,13 @@ public struct YapKeyboardSurfacePalette: Equatable {
     public var deleteLabel = UIColor.label
     /// A plain Return is drawn as the action key, not only Go, Search and Send.
     public var accentsPlainReturn = false
-    /// How strongly the symbols on the function keys are printed. Blank whispers them.
+    /// How strongly the symbols on the function keys are printed. Blank whispers them,
+    /// at no less than 3 to 1 on the cap, and not at all with Increase Contrast on.
     public var functionLegendOpacity: Float = 1
+    /// Blank's dash on F and J, as quiet as those symbols and no quieter.
+    public var homingMarkFill = UIColor.clear
+    /// Analog Orange's numerals in the corners of the top row.
+    public var cornerNumeralLabel = UIColor.clear
     /// Shift's lamp, lit and unlit. Only Analog Orange has one.
     public var lampOnFill = UIColor.clear
     public var lampOffFill = UIColor.clear
@@ -255,9 +260,7 @@ public struct YapKeyboardSurfacePalette: Equatable {
         // With Increase Contrast on, every legend is black or white, whichever is further
         // from its cap, and every cap has a line round it.
         func legend(_ finish: YapKeycapFinish) -> UIColor {
-            guard contrast else { return UIColor(finish.legend) }
-            let fill = finish.fill
-            return fill.contrast(against: .black) >= fill.contrast(against: .white) ? .black : .white
+            UIColor(finish.legend(increaseContrast: contrast))
         }
         let tray = variant.tray ?? YapThemeColor(0x202020)
         var palette = system
@@ -288,6 +291,8 @@ public struct YapKeyboardSurfacePalette: Equatable {
         palette.deleteLabel = legend(variant.delete)
         palette.accentsPlainReturn = variant.accentsPlainReturn
         palette.functionLegendOpacity = Float(variant.functionLegendOpacity(increaseContrast: contrast))
+        palette.homingMarkFill = UIColor(variant.homingMark(increaseContrast: contrast))
+        palette.cornerNumeralLabel = UIColor(variant.cornerNumeralLegend(increaseContrast: contrast))
         palette.lampOnFill = UIColor(variant.accent)
         palette.lampOffFill = UIColor(white: 0, alpha: 0.42)
 
@@ -540,7 +545,8 @@ public enum YapKeycapTypography {
 
 /// SF Symbols drawn once into small alpha masks. A keycap tints a mask with a plain
 /// background color, so changing Shift from outline to filled never redraws a glyph.
-/// At most a handful of entries, each a few kilobytes.
+/// A dozen entries at the outside, each a few kilobytes: the symbols on the keys, and
+/// the ones Shift and the microphone turn into, which the renderer draws ahead of need.
 @MainActor
 final class YapKeycapSymbolCache {
     private struct Key: Hashable {
@@ -551,6 +557,9 @@ final class YapKeycapSymbolCache {
     }
 
     private var images: [Key: CGImage] = [:]
+    /// How many masks have ever been drawn. It only goes up, for a test to see that a
+    /// tap on Shift drew none.
+    private(set) var drawCount = 0
 
     func mask(named name: String, pointSize: CGFloat, weight: UIFont.Weight, scale: CGFloat) -> CGImage? {
         let key = Key(name: name, pointSize: pointSize, weight: weight, scale: scale)
@@ -565,6 +574,7 @@ final class YapKeycapSymbolCache {
         }
         guard let image = rendered.cgImage else { return nil }
         images[key] = image
+        drawCount += 1
         return image
     }
 

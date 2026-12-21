@@ -55,11 +55,16 @@ public struct YapKeycapTone: Equatable {
     public var fill: Color
     public var pressedFill: Color
     public var label: Color
+    /// A word on the cap, such as "space": quieter than the symbol where that still reads.
+    public var caption: Color
 
-    public init(_ finish: YapKeycapFinish) {
+    /// - Parameter increaseContrast: the legend is black or white, whichever is further
+    ///   from the cap, and the caption is as strong as the legend.
+    public init(_ finish: YapKeycapFinish, increaseContrast: Bool = false) {
         fill = Color(uiColor: UIColor(finish.fill))
         pressedFill = Color(uiColor: UIColor(finish.pressedFill))
-        label = Color(uiColor: UIColor(finish.legend))
+        label = Color(uiColor: UIColor(finish.legend(increaseContrast: increaseContrast)))
+        caption = Color(uiColor: UIColor(finish.caption(increaseContrast: increaseContrast)))
     }
 }
 
@@ -157,30 +162,42 @@ public struct YapKeyboardPalette {
     /// The bar and the voice keyboard in a theme's colors: its tray behind them, its
     /// letter cap for the keys and the pad, its modifier cap for Delete and Return, and
     /// its ink for everything written on the tray. System Glass is the system's own look.
-    public static func resolve(_ variant: YapKeyboardThemeVariant) -> YapKeyboardPalette {
+    ///
+    /// No opacity here is a fixed one. A theme says how quiet its secondary text may be,
+    /// and each color comes back as quiet as that or as strong as it takes to read on
+    /// what is behind it: 4.5 to 1 for words, whatever the tray and the cap. With
+    /// Increase Contrast on, everything written is black or white at full strength.
+    public static func resolve(
+        _ variant: YapKeyboardThemeVariant, increaseContrast: Bool = false
+    ) -> YapKeyboardPalette {
         guard variant.themeID != .systemGlass, let tray = variant.tray else {
             return resolve(variant.isDark ? .dark : .light)
         }
-        let ink = Color(uiColor: UIColor(variant.trayInk))
-        let keyInk = Color(uiColor: UIColor(variant.alpha.legend))
+        func color(_ themeColor: YapThemeColor) -> Color {
+            Color(uiColor: UIColor(themeColor))
+        }
+        let keyInk = color(variant.alpha.legend(increaseContrast: increaseContrast))
         return YapKeyboardPalette(
-            key: Color(uiColor: UIColor(variant.alpha.fill)),
-            keyPressed: Color(uiColor: UIColor(variant.alpha.pressedFill)),
-            functionKey: Color(uiColor: UIColor(variant.modifier.fill)),
-            functionKeyPressed: Color(uiColor: UIColor(variant.modifier.pressedFill)),
+            key: color(variant.alpha.fill),
+            keyPressed: color(variant.alpha.pressedFill),
+            functionKey: color(variant.modifier.fill),
+            functionKeyPressed: color(variant.modifier.pressedFill),
             keyShadow: Color.black.opacity(variant.trayIsDark ? 0.5 : 0.18),
-            backdrop: Color(uiColor: UIColor(tray)),
-            label: ink,
-            secondaryLabel: ink.opacity(0.64),
+            backdrop: color(tray),
+            label: color(variant.trayLabel(increaseContrast: increaseContrast)),
+            secondaryLabel: color(variant.traySecondaryLabel(increaseContrast: increaseContrast)),
             keyLabel: keyInk,
-            keySecondaryLabel: keyInk.opacity(0.66),
-            functionKeyLabel: Color(uiColor: UIColor(variant.modifier.legend)),
-            spaceTone: variant.space == variant.alpha ? nil : YapKeycapTone(variant.space),
-            deleteTone: variant.delete == variant.modifier ? nil : YapKeycapTone(variant.delete),
-            returnTone: variant.accentsPlainReturn ? YapKeycapTone(variant.action) : nil,
-            divider: ink.opacity(0.16),
-            candidateLabel: ink.opacity(0.72),
-            activeCandidateFill: Color(uiColor: UIColor(variant.alpha.fill)),
+            keySecondaryLabel: color(variant.alpha.caption(increaseContrast: increaseContrast)),
+            functionKeyLabel: color(variant.modifier.legend(increaseContrast: increaseContrast)),
+            spaceTone: variant.space == variant.alpha
+                ? nil : YapKeycapTone(variant.space, increaseContrast: increaseContrast),
+            deleteTone: variant.delete == variant.modifier
+                ? nil : YapKeycapTone(variant.delete, increaseContrast: increaseContrast),
+            returnTone: variant.accentsPlainReturn
+                ? YapKeycapTone(variant.action, increaseContrast: increaseContrast) : nil,
+            divider: color(variant.trayDivider(increaseContrast: increaseContrast)),
+            candidateLabel: color(variant.candidateLabel(increaseContrast: increaseContrast)),
+            activeCandidateFill: color(variant.alpha.fill),
             activeCandidateLabel: keyInk,
             cornerRadius: CGFloat(variant.cornerRadius),
             showsBarHairline: false
@@ -511,6 +528,8 @@ public struct YapKeyboardView: View {
     @ObservedObject private var typing: YapKeyboardTypingSession
 
     @Environment(\.colorScheme) private var colorScheme
+    /// Increase Contrast, in Settings → Accessibility → Display & Text Size.
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
     @Environment(\.displayScale) private var displayScale
 
     @State private var drawer: Drawer? = nil
@@ -584,7 +603,7 @@ public struct YapKeyboardView: View {
     }
 
     private var palette: YapKeyboardPalette {
-        YapKeyboardPalette.resolve(themeVariant)
+        YapKeyboardPalette.resolve(themeVariant, increaseContrast: colorSchemeContrast == .increased)
     }
 
     /// Under the letter keys the bar is as tall as the key layout reserves for it.
@@ -1409,7 +1428,7 @@ public struct YapKeyboardView: View {
             ) {
                 Text("space")
                     .font(.system(size: 16))
-                    .foregroundStyle(palette.spaceTone?.label.opacity(0.8) ?? palette.keySecondaryLabel)
+                    .foregroundStyle(palette.spaceTone?.caption ?? palette.keySecondaryLabel)
             }
             .accessibilityLabel("Space")
             .accessibilityIdentifier("yap_keyboard_space")

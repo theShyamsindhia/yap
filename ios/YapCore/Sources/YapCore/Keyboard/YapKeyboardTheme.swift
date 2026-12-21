@@ -185,6 +185,66 @@ public struct YapThemeColor: Hashable, Sendable {
         let darker = min(luminance, other.luminance)
         return (lighter + 0.05) / (darker + 0.05)
     }
+
+    /// What the eye gets when this color is laid over `backdrop` at its own alpha. Opaque.
+    public func composited(over backdrop: YapThemeColor) -> YapThemeColor {
+        let a = min(max(alpha, 0), 1)
+        return YapThemeColor(
+            red: red * a + backdrop.red * (1 - a),
+            green: green * a + backdrop.green * (1 - a),
+            blue: blue * a + backdrop.blue * (1 - a)
+        )
+    }
+
+    /// The contrast of this color as it is seen on `backdrop`: its alpha counted, which
+    /// `contrast(against:)` does not do. A legend at a third of its strength is judged as
+    /// the faint color it comes out as, not as the ink it was mixed from.
+    public func compositedContrast(on backdrop: YapThemeColor) -> Double {
+        let ground = backdrop.opacity(1)
+        return composited(over: ground).contrast(against: ground)
+    }
+
+    /// Black or white, whichever stands further from `backdrop`: what Increase Contrast
+    /// prints everything in. Never less than 4.58 to 1, whatever the backdrop.
+    public static func strongest(on backdrop: YapThemeColor) -> YapThemeColor {
+        backdrop.contrast(against: .black) >= backdrop.contrast(against: .white) ? .black : .white
+    }
+
+    /// This color at `opacity`, or as much stronger as it takes to reach `ratio` on
+    /// `backdrop`: quiet where quiet is still legible, and no quieter than that.
+    ///
+    /// One opacity cannot serve every theme. At 72% the ink of a QuickType candidate is
+    /// 10.5 to 1 on Swiss Grid's black tray and 3.2 to 1 on Blank's chalk one. Full
+    /// strength is the most there is to give: a color that falls short of `ratio` even
+    /// then comes back opaque.
+    public func quieted(to opacity: Double, on backdrop: YapThemeColor, keeping ratio: Double) -> YapThemeColor {
+        let preferred = min(max(opacity, 0), 1)
+        func reads(_ alpha: Double) -> Bool {
+            self.opacity(alpha).compositedContrast(on: backdrop) >= ratio
+        }
+        if reads(preferred) { return self.opacity(preferred) }
+        guard reads(1) else { return self.opacity(1) }
+        var low = preferred
+        var high = 1.0
+        for _ in 0..<20 {
+            let middle = (low + high) / 2
+            if reads(middle) { high = middle } else { low = middle }
+        }
+        // Up to the next hundredth: a whole number to read in a test, and a hair to spare.
+        let rounded = min((high * 100).rounded(.up) / 100, 1)
+        return self.opacity(reads(rounded) ? rounded : 1)
+    }
+}
+
+/// How legible what is printed on the keyboard has to be, as WCAG contrast ratios of the
+/// color as it is seen: laid over what is behind it, its opacity counted.
+public enum YapKeyboardLegibility {
+    /// Words: QuickType candidates, captions, the status in the bar.
+    public static let text = 4.5
+    /// Symbols and marks: the glyphs on the function keys, Blank's homing dashes.
+    public static let symbol = 3.0
+    /// Words with Increase Contrast on, where the backdrop is a tray or a letter cap.
+    public static let increasedText = 7.0
 }
 
 /// One kind of keycap: what it is filled with, at rest and under a finger, and the color
@@ -203,6 +263,20 @@ public struct YapKeycapFinish: Hashable, Sendable {
 
     public init(_ fill: UInt32, legend: UInt32) {
         self.init(fill: YapThemeColor(fill), legend: YapThemeColor(legend))
+    }
+
+    /// What is printed on the cap: the theme's own color, or with Increase Contrast on,
+    /// black or white, whichever is further from the cap.
+    public func legend(increaseContrast: Bool) -> YapThemeColor {
+        increaseContrast ? .strongest(on: fill) : legend
+    }
+
+    /// A caption on the cap, such as "space" or "Tap to finish": a step quieter than the
+    /// legend where that still reads as text, and at full strength with Increase Contrast.
+    public func caption(increaseContrast: Bool) -> YapThemeColor {
+        let ink = legend(increaseContrast: increaseContrast)
+        guard !increaseContrast else { return ink }
+        return ink.quieted(to: 0.66, on: fill, keeping: YapKeyboardLegibility.text)
     }
 }
 
@@ -287,7 +361,8 @@ public struct YapKeyboardThemeVariant: Hashable, Sendable {
     /// The letters that carry a homing mark instead.
     public var homingKeys: [String]
     /// How strongly the symbols on Shift, Delete, 123, Return, Globe and the microphone
-    /// are printed, 0 to 1.
+    /// are printed, 0 to 1. Blank whispers them, and a whisper is still read: what comes
+    /// out on the cap is `YapKeyboardLegibility.symbol` to 1 or better.
     public var functionLegendOpacity: Double
     /// The top letter row carries `1` to `0` in its corners.
     public var showsTopRowNumerals: Bool
@@ -356,6 +431,68 @@ public struct YapKeyboardThemeVariant: Hashable, Sendable {
     /// Contrast on, whatever the theme asks for.
     public func functionLegendOpacity(increaseContrast: Bool) -> Double {
         increaseContrast ? 1 : functionLegendOpacity
+    }
+
+    /// The symbol on a function key as it is printed, opacity and all: Shift at rest,
+    /// 123, Globe, the microphone and a plain Return for `.modifier`, Delete for `.delete`.
+    /// The other kinds of cap are never whispered and print their legend as it is.
+    public func functionLegend(_ role: YapKeycapRoleStyle, increaseContrast: Bool) -> YapThemeColor {
+        let ink = finish(role).legend(increaseContrast: increaseContrast)
+        guard role == .modifier || role == .delete else { return ink }
+        return ink.opacity(functionLegendOpacity(increaseContrast: increaseContrast))
+    }
+
+    /// Blank's dash on F and J as it is drawn: the letter cap's ink, as quiet as the
+    /// symbols on the function keys and no quieter. It is all there is to find the home
+    /// row by.
+    public func homingMark(increaseContrast: Bool) -> YapThemeColor {
+        alpha.legend(increaseContrast: increaseContrast)
+            .opacity(functionLegendOpacity(increaseContrast: increaseContrast))
+    }
+
+    /// The numeral in the corner of a top-row key as it is printed: the letter cap's ink
+    /// at 72%, or as much more of it as it takes to stay 3 to 1 on the cap.
+    public func cornerNumeralLegend(increaseContrast: Bool) -> YapThemeColor {
+        let ink = alpha.legend(increaseContrast: increaseContrast)
+        guard !increaseContrast else { return ink }
+        return ink.quieted(to: 0.72, on: alpha.fill, keeping: YapKeyboardLegibility.symbol)
+    }
+
+    // MARK: On the Tray
+
+    /// What the bar and the voice keyboard are written on: the theme's tray, or for
+    /// System Glass, which has none, the system keyboard's backdrop without its material.
+    public var trayBackdrop: YapThemeColor {
+        tray?.opacity(1) ?? YapThemeColor(isDark ? 0x202020 : 0xE2E3E8)
+    }
+
+    /// Text on the tray: the theme's ink, or black or white with Increase Contrast on.
+    public func trayLabel(increaseContrast: Bool) -> YapThemeColor {
+        increaseContrast ? .strongest(on: trayBackdrop) : trayInk
+    }
+
+    /// The quieter text on the tray: the status in the bar, a placeholder, "Release to
+    /// insert". As quiet as 64% where that still reads as text.
+    public func traySecondaryLabel(increaseContrast: Bool) -> YapThemeColor {
+        let ink = trayLabel(increaseContrast: increaseContrast)
+        guard !increaseContrast else { return ink }
+        return ink.quieted(to: 0.64, on: trayBackdrop, keeping: YapKeyboardLegibility.text)
+    }
+
+    /// A QuickType candidate that is not the one about to be applied: a step quieter than
+    /// a label, as the system's are, and still text.
+    public func candidateLabel(increaseContrast: Bool) -> YapThemeColor {
+        let ink = trayLabel(increaseContrast: increaseContrast)
+        guard !increaseContrast else { return ink }
+        return ink.quieted(to: 0.72, on: trayBackdrop, keeping: YapKeyboardLegibility.text)
+    }
+
+    /// The hairlines between QuickType candidates and round the status pill. Decoration
+    /// at 16% of the ink, and a line that can be seen with Increase Contrast on.
+    public func trayDivider(increaseContrast: Bool) -> YapThemeColor {
+        let ink = trayLabel(increaseContrast: increaseContrast)
+        guard increaseContrast else { return ink.opacity(0.16) }
+        return ink.quieted(to: 0.5, on: trayBackdrop, keeping: YapKeyboardLegibility.symbol)
     }
 }
 
@@ -489,7 +626,8 @@ public enum YapKeyboardTheme {
                 id, isDark: false, surface: .pbtDish, tray: 0xD6D1C7, trayInk: 0x4F4A41,
                 alpha: cap(0xEFEBE2, 0x5A554B), modifier: cap(0xE3DED3, 0x5A554B),
                 action: cap(0x6B665B, 0xF4F1EA), accentsPlainReturn: false, cornerRadius: 7.5,
-                hidesLetterLegends: true, homingKeys: ["f", "j"], functionLegendOpacity: 0.35
+                // Quiet, and still 3 to 1 on the cap: 3.5 here. At 0.35 it was 1.65.
+                hidesLetterLegends: true, homingKeys: ["f", "j"], functionLegendOpacity: 0.78
             )
         case .atelierBraun:
             return make(
@@ -588,7 +726,8 @@ public enum YapKeyboardTheme {
                 id, isDark: true, surface: .pbtDish, tray: 0x0A0A0B, trayInk: 0xB9B6AE,
                 alpha: cap(0x242426, 0xB9B6AE), modifier: cap(0x1B1B1D, 0xB9B6AE),
                 action: cap(0xB9B6AE, 0x1A1A1C), accentsPlainReturn: false, cornerRadius: 7.5,
-                hidesLetterLegends: true, homingKeys: ["f", "j"], functionLegendOpacity: 0.35
+                // The same whisper on obsidian, where less of the ink goes further: 3.6.
+                hidesLetterLegends: true, homingKeys: ["f", "j"], functionLegendOpacity: 0.56
             )
         case .atelierBraun:
             return make(

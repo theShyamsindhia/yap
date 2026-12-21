@@ -520,7 +520,7 @@ private struct YapLaunchpadStatusMark: View {
                         .accessibilityLabel("Keyboard ready")
                 }
                 if state.showsComputer {
-                    Image(systemName: "desktopcomputer")
+                    Image(systemName: state.snapshot.computerSymbolName ?? YapWidgetPrivacy.computerSymbolName)
                         .accessibilityLabel(state.snapshot.computeLine)
                 }
             }
@@ -541,7 +541,9 @@ private struct YapLaunchpadComputeLine: View {
                 .frame(height: 0.5)
                 .accessibilityHidden(true)
             HStack(spacing: 4) {
-                Image(systemName: state.snapshot.computerLabel == nil ? "cpu" : "desktopcomputer")
+                Image(systemName: state.snapshot.computerLabel == nil
+                    ? "cpu"
+                    : (state.snapshot.computerSymbolName ?? YapWidgetPrivacy.computerSymbolName))
                 Text(state.snapshot.computeLine)
                     .lineLimit(1)
                 Spacer(minLength: 4)

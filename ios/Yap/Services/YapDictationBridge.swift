@@ -3253,6 +3253,18 @@ final class YapAppModel: ObservableObject {
                 self?.followRemoteMacSessions(isPaired: !ids.isEmpty)
             }
             .store(in: &widgetObservations)
+        // Another symbol was chosen for a paired Mac, or it took another name: its card and
+        // its Live Activity follow at once. Handed on a turn later, when `sync` has the
+        // new value for the service to read.
+        sync.$state
+            .map { $0.macs.map { [$0.id.uuidString, $0.macName, $0.resolvedIconSymbolName] } }
+            .removeDuplicates()
+            .dropFirst()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                self?.remoteMac.pairedMacsChanged()
+            }
+            .store(in: &widgetObservations)
         followRemoteMacSessions()
     }
 

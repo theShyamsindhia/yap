@@ -85,7 +85,7 @@ struct ComputeSettingsView: View {
                         sync.setComputeMode(.specificMac(mac.id))
                     } label: {
                         HStack(spacing: 12) {
-                            Image(systemName: YapMacSymbol.name(for: mac))
+                            Image(systemName: mac.resolvedIconSymbolName)
                                 .foregroundStyle(.secondary)
                                 .frame(width: 26)
                             Text(mac.macName)
@@ -373,7 +373,7 @@ private struct ComputeMacRow: View {
             // The name, whether it answers, and its models each get a line of their own,
             // so a long name is never squeezed by the status beside it.
             HStack(spacing: 12) {
-                Image(systemName: YapMacSymbol.name(for: mac))
+                Image(systemName: mac.resolvedIconSymbolName)
                     .font(.title3)
                     .foregroundStyle(.secondary)
                     .frame(width: 30)

@@ -1137,6 +1137,22 @@ extension YapSyncManager {
         commit(next)
     }
 
+    /// The symbol a paired Mac goes by: in Mac Sync and Compute, on its card, on its Live
+    /// Activity and in the Dynamic Island. Only one of `YapDeviceIconCatalog.all` is kept;
+    /// `nil` hands the choice back to the Mac's name.
+    ///
+    /// Saved at once, to the shared container the widgets read. What follows from the
+    /// change is the app's to do, which watches `state`: the widgets are drawn again and
+    /// a Live Activity that is up for this Mac is updated in place.
+    func setIcon(_ symbolName: String?, for macID: UUID) {
+        var next = store.loadSyncState()
+        next.reconcilePairedMacs()
+        guard var mac = next.pairedMac(id: macID), mac.chooseIcon(symbolName) else { return }
+        next.updatePairedMac(id: macID) { $0.chooseIcon(symbolName) }
+        commit(next)
+        yapLog(.sync, "mac.icon", ["chosen": mac.iconSymbolName != nil])
+    }
+
     /// The order paired Macs are asked in, first to last.
     func setComputePriority(_ order: [UUID]) {
         updateComputePreference { $0.macPriorityOrder = order }

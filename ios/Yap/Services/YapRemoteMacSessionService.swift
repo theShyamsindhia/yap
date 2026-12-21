@@ -376,7 +376,10 @@ final class YapRemoteMacSessionService {
     }
 
     /// Keeps the newest answers, and says so only when something that is shown changed.
-    private func replaceSessions(with next: [YapRemoteMacSession]) {
+    /// Each is given the symbol its Mac goes by now: the Mac does not know it, this iPhone does.
+    private func replaceSessions(with answered: [YapRemoteMacSession]) {
+        let macs = pairedMacs()
+        let next = answered.map { $0.withIcon(of: macs) }
         let looksTheSame = next.count == sessions.count
             && zip(next, sessions).allSatisfy { $0.showsSame(as: $1) }
         sessions = next
@@ -398,6 +401,15 @@ final class YapRemoteMacSessionService {
         }
         reconcile()
         onChange?()
+    }
+
+    /// Another symbol was chosen for a paired Mac, or it was renamed: its card and its
+    /// Live Activity show it now, without waiting for the Mac's next answer. The activity
+    /// is updated in place; nothing is ended and started again.
+    func pairedMacsChanged() {
+        guard !sessions.isEmpty else { return }
+        replaceSessions(with: sessions)
+        reconcile()
     }
 
     // MARK: - The Live Activity
@@ -447,7 +459,8 @@ final class YapRemoteMacSessionService {
             status,
             privacyLocked: locked,
             showsCatchUp: showsCatchUp,
-            catchUpWindow: catchUpWindow()
+            catchUpWindow: catchUpWindow(),
+            iconSymbolName: session.resolvedIconSymbolName
         )
     }
 

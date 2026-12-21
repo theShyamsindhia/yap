@@ -28,6 +28,9 @@ public enum YapLiveActivityOwner: String, Codable, Sendable {
 /// The four `remote…` fields were added in Build 8. An activity that was started by a
 /// build before then has none of them and reads as this iPhone's own: its Stop button
 /// still stops this iPhone's session. One missing or malformed field costs that field.
+///
+/// `remoteIconSymbolName` came with the symbol picker. An activity from before it has
+/// none, and is drawn with the symbol its computer's name suggests.
 public struct YapLiveActivityIdentity: Codable, Hashable, Sendable {
     /// Identifies the app launch that started the activity.
     public var launchId: String
@@ -39,13 +42,19 @@ public struct YapLiveActivityIdentity: Codable, Hashable, Sendable {
     public var remoteMacName: String?
     /// One id for one session on one computer (`YapRemoteMacSession.id`).
     public var remoteSessionId: String?
+    /// The symbol the computer went by when the activity was started, one of
+    /// `YapDeviceIconCatalog.all`. Attributes cannot change while an activity is up, so the
+    /// state carries the symbol as well (`YapLiveActivityContent.remoteIconSymbolName`),
+    /// and that one wins: this is what is drawn when the state has none.
+    public var remoteIconSymbolName: String?
 
     public init(
         launchId: String,
         isRemoteMac: Bool = false,
         remoteMacId: String? = nil,
         remoteMacName: String? = nil,
-        remoteSessionId: String? = nil
+        remoteSessionId: String? = nil,
+        remoteIconSymbolName: String? = nil
     ) {
         self.launchId = launchId
         self.isRemoteMac = isRemoteMac
@@ -55,6 +64,8 @@ public struct YapLiveActivityIdentity: Codable, Hashable, Sendable {
             ? Self.clean(remoteMacName).map { YapLiveActivityPayload.clip($0, maxBytes: YapLiveActivityPayload.maximumNameBytes) }
             : nil
         self.remoteSessionId = isRemoteMac ? Self.clean(remoteSessionId) : nil
+        // Only a symbol on the list is carried: nothing else is ever handed to the system.
+        self.remoteIconSymbolName = isRemoteMac ? YapDeviceIconCatalog.validated(remoteIconSymbolName) : nil
     }
 
     /// The attributes of the activity that shows `session`.
@@ -64,7 +75,8 @@ public struct YapLiveActivityIdentity: Codable, Hashable, Sendable {
             isRemoteMac: true,
             remoteMacId: session.macID.uuidString,
             remoteMacName: session.macName,
-            remoteSessionId: session.id
+            remoteSessionId: session.id,
+            remoteIconSymbolName: session.resolvedIconSymbolName
         )
     }
 
@@ -75,7 +87,8 @@ public struct YapLiveActivityIdentity: Codable, Hashable, Sendable {
             isRemoteMac: (try? c.decodeIfPresent(Bool.self, forKey: .isRemoteMac)) ?? false,
             remoteMacId: try? c.decodeIfPresent(String.self, forKey: .remoteMacId),
             remoteMacName: try? c.decodeIfPresent(String.self, forKey: .remoteMacName),
-            remoteSessionId: try? c.decodeIfPresent(String.self, forKey: .remoteSessionId)
+            remoteSessionId: try? c.decodeIfPresent(String.self, forKey: .remoteSessionId),
+            remoteIconSymbolName: try? c.decodeIfPresent(String.self, forKey: .remoteIconSymbolName)
         )
     }
 
@@ -94,6 +107,19 @@ public struct YapLiveActivityIdentity: Codable, Hashable, Sendable {
     }
 
     public static let fallbackComputerName = "Computer"
+
+    /// The symbol on the badge when the state names none: the one the activity was started
+    /// with, or, for an activity from before the picker, the one its computer's name
+    /// suggests ("laptopcomputer" when the name says nothing).
+    public var resolvedRemoteIconSymbolName: String {
+        YapDeviceIconCatalog.resolvedSymbolName(chosen: remoteIconSymbolName, name: remoteMacName ?? "")
+    }
+
+    /// The symbol to draw now. `current` is the state's (`remoteIconSymbolName` of
+    /// `YapLiveActivityContent`), which follows the picker while the activity is up.
+    public func resolvedRemoteIconSymbolName(current: String?) -> String {
+        YapDeviceIconCatalog.validated(current) ?? resolvedRemoteIconSymbolName
+    }
 
     private static func clean(_ text: String?) -> String? {
         guard let trimmed = text?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
@@ -142,12 +168,15 @@ public extension YapLiveActivityContent {
     /// - Parameters:
     ///   - privacyLocked: this iPhone's Privacy Lock, as the store has it right now.
     ///   - showsCatchUp: the Catch-Up button was pressed: the bullets take the line's place.
+    ///   - iconSymbolName: the symbol the computer goes by right now. It is in the state so
+    ///     that choosing another one redraws an activity that is already up.
     /// - Returns: `nil` for a computer that is neither listening nor recording.
     static func remoteMac(
         _ status: YapRemoteMacStatus,
         privacyLocked: Bool,
         showsCatchUp: Bool = false,
         catchUpWindow: YapCatchUpWindow = .fiveMinutes,
+        iconSymbolName: String? = nil,
         now: Date = Date()
     ) -> YapLiveActivityContent? {
         let mode: YapLiveSessionMode
@@ -183,7 +212,8 @@ public extension YapLiveActivityContent {
             catchUpWindowMinutes: catchUp?.windowMinutes ?? 0,
             catchUpBullets: catchUp?.bullets ?? [],
             pausedByUser: status.isPaused,
-            frozenElapsed: frozen
+            frozenElapsed: frozen,
+            remoteIconSymbolName: iconSymbolName
         )
         .fittedToPayload()
     }
@@ -393,6 +423,14 @@ public enum YapRemoteMacActivityPolicy {
 public extension YapRemoteMacSession {
     var isMeeting: Bool {
         status.mode == .meeting
+    }
+
+    /// The same session with the symbol its Mac goes by now. A session of a Mac that is
+    /// not in `macs` keeps none, and its name decides.
+    func withIcon(of macs: [YapPairedMac]) -> YapRemoteMacSession {
+        var stamped = self
+        stamped.macIconSymbolName = macs.first { $0.id == macID }?.resolvedIconSymbolName
+        return stamped
     }
 
     /// "Recording Meeting", "Ambient Listening", or that it is paused.

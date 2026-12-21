@@ -11,6 +11,7 @@ struct YapRootView: View {
         TabView(selection: $model.selectedTab) {
             AmbientTabView()
                 .tint(YapTheme.control)
+                .environment(\.yapIsTabShown, model.selectedTab == .ambient)
                 .tabItem {
                     Label("Ambient", systemImage: "waveform")
                 }
@@ -18,6 +19,7 @@ struct YapRootView: View {
 
             MeetingsTabView()
                 .tint(YapTheme.control)
+                .environment(\.yapIsTabShown, model.selectedTab == .meetings)
                 .tabItem {
                     Label("Meetings", systemImage: "person.2.wave.2")
                 }
@@ -25,6 +27,7 @@ struct YapRootView: View {
 
             VibesTabView()
                 .tint(YapTheme.control)
+                .environment(\.yapIsTabShown, model.selectedTab == .vibes)
                 .tabItem {
                     Label("Vibes", systemImage: "sparkles")
                 }
@@ -32,6 +35,7 @@ struct YapRootView: View {
 
             SettingsTabView()
                 .tint(YapTheme.control)
+                .environment(\.yapIsTabShown, model.selectedTab == .settings)
                 .tabItem {
                     Label("Settings", systemImage: "gearshape")
                 }

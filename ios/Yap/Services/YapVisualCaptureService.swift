@@ -5,7 +5,7 @@ import UIKit
 import YapCore
 import YapVision
 
-/// Photos taken in Yap: whiteboards, slides, moments and Vibes covers.
+/// Photos and video clips taken in Yap: whiteboards, slides, moments and Vibes covers.
 ///
 /// One shutter press does all of this without another tap:
 ///
@@ -15,6 +15,10 @@ import YapVision
 ///   2. Apple Vision reads the text in it, on this iPhone, off the main thread.
 ///   3. The text joins Quick Catch-Up, a cover shows in Vibes, and the photo goes to the
 ///      paired Mac (`YapVisualMediaSync`).
+///
+/// A clip is kept the same way, as a movie beside its first frame (`capture(clip:kind:)`).
+/// The frame is its photo everywhere a photo is shown small, and its text is read like a
+/// photo's. The movie stays on this iPhone: it is not sent to the Mac.
 ///
 /// Nothing that was written in a photo or said about it is ever logged.
 @MainActor
@@ -213,9 +217,26 @@ final class YapVisualCaptureService: ObservableObject {
         case lockedCamera = "locked_camera"
     }
 
-    func openCamera(from source: CameraSource) {
-        yapLog(.app, "camera.open", ["source": source.rawValue, "meeting": app?.activeMeeting != nil])
+    /// What the camera opens set to: Photo, unless whoever opened it asked for Video.
+    private(set) var requestedMedia: YapCaptureMedia = .photo
+
+    func openCamera(from source: CameraSource, media: YapCaptureMedia = .photo) {
+        yapLog(.app, "camera.open", [
+            "source": source.rawValue, "meeting": app?.activeMeeting != nil, "media": media.rawValue
+        ])
+        requestedMedia = media
         isCameraPresented = true
+    }
+
+    /// Yap is using the microphone, or is about to: Ambient Listening, a meeting, a
+    /// dictation, a voice caption, the keyboard's voice bridge keeping it warm. A clip
+    /// taken now is the picture alone (`YapClipAudio`), so that it cannot take the
+    /// microphone from any of them.
+    var isMicrophoneInUse: Bool {
+        guard let app else { return true }
+        return app.isAmbientListening || app.activeMeeting != nil
+            || app.isDictating || app.islandDictation != nil || captioningID != nil
+            || app.speechService.isEngineHot || app.speechService.isAmbientCapturing
     }
 
     /// What the camera opens on: a whiteboard while a meeting is being recorded, on this
@@ -266,6 +287,17 @@ final class YapVisualCaptureService: ObservableObject {
     /// for a photo of `kind` taken now. `nil` when nothing is being recorded anywhere.
     func captureDestinationLabel(for kind: YapVisualMomentKind) -> String? {
         captureDestination.label(for: kind)
+    }
+
+    /// `Meeting`, `Ambient`: the line under "Saved" for a clip of `kind` taken now. A
+    /// clip stays on this iPhone, so the Mac is never named in it.
+    func clipDestinationLabel(for kind: YapVisualMomentKind) -> String? {
+        guard let app else { return nil }
+        return YapCaptureDestination(
+            localMeetingTitle: app.activeMeeting?.title,
+            isLocalAmbient: app.isAmbientListening,
+            remoteSession: nil
+        ).label(for: kind)
     }
 
     // MARK: - Capture
@@ -344,6 +376,76 @@ final class YapVisualCaptureService: ObservableObject {
             mediaSync.uploadPendingSoon(after: Self.uploadDelayAfterCapture, reason: .afterCapture)
         }
         return moment
+    }
+
+    /// Stores the clip the camera just recorded and returns the new moment, already in
+    /// the timeline. Its first frame is its photo; the text in that frame is read
+    /// afterwards, as a photo's is. `nil` when the file is not a clip or could not be
+    /// kept, and then nothing of it is left behind.
+    ///
+    /// The clip is not sent to the Mac and not copied to Photos: it stays in Yap.
+    ///
+    /// - Parameter recordedMeetingId: the meeting that was being recorded as the clip
+    ///   began. The clip is that meeting's, also when it has been stopped since.
+    @discardableResult
+    func capture(
+        clip: YapRecordedClip,
+        kind requestedKind: YapVisualMomentKind,
+        meetingId recordedMeetingId: UUID? = nil
+    ) async -> YapVisualMoment? {
+        // A day's cover is a picture, and the Mac's cover of the day is a photo it was
+        // sent. A clip taken with Cover selected is a moment.
+        let kind = Self.clipKind(for: requestedKind)
+        let startedAt = Date()
+        let meetingId = YapCaptureAttribution.meetingId(recorded: recordedMeetingId, active: app?.activeMeeting?.id)
+        guard let prepared = await YapVisualVideoProcessor.prepare(movieAt: clip.url) else {
+            try? FileManager.default.removeItem(at: clip.url)
+            yapLog(.app, "camera.capture_failed", ["kind": kind.rawValue, "stage": "prepare", "video": true])
+            return nil
+        }
+        let id = UUID()
+        let moment = YapVisualMoment(
+            id: id,
+            capturedAt: clip.startedAt,
+            kind: kind,
+            meetingId: meetingId,
+            dominantPalette: prepared.palette,
+            video: YapVisualVideo(
+                filename: YapVisualVideo.filename(for: id),
+                durationSeconds: prepared.durationSeconds,
+                pixelWidth: prepared.pixelWidth,
+                pixelHeight: prepared.pixelHeight,
+                hasAudio: clip.hasAudio,
+                byteCount: prepared.byteCount
+            )
+        )
+        guard store.addVisualMoment(moment, posterJPEG: prepared.poster.jpegData, movieAt: clip.url) else {
+            yapLog(.app, "camera.capture_failed", ["kind": kind.rawValue, "stage": "store", "video": true])
+            return nil
+        }
+        reload()
+        // Sizes and timings only.
+        yapLog(.app, "camera.captured", [
+            "kind": kind.rawValue,
+            "video": true,
+            "bytes": prepared.byteCount,
+            "seconds": Int(prepared.durationSeconds.rounded()),
+            "width": prepared.pixelWidth,
+            "height": prepared.pixelHeight,
+            "sound": clip.hasAudio,
+            "meeting": meetingId != nil,
+            "ms": Int(Date().timeIntervalSince(startedAt) * 1000)
+        ])
+        if kind.readsText, app?.settings.visualCaptureAutoOCR ?? true {
+            readText(of: moment, jpegData: prepared.poster.jpegData)
+        }
+        return moment
+    }
+
+    /// What a clip taken in a mode is kept as: the mode's own kind, except that a clip
+    /// is never a day's cover.
+    static func clipKind(for kind: YapVisualMomentKind) -> YapVisualMomentKind {
+        kind == .dayCover ? .ambientPhoto : kind
     }
 
     /// How long a new photo waits before it goes to the Mac: long enough for an Undo right

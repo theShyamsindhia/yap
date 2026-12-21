@@ -1026,6 +1026,20 @@ final class YapBuild9KeyboardCameraTests: XCTestCase {
         XCTAssertTrue(live.contains("Button(\"Copy\") {"))
         XCTAssertTrue(live.contains("Button(\"Reset\") {"))
         XCTAssertTrue(live.contains("sandbox.isLiveFocused.toggle()"))
+        // "Show Keyboard" is drawn in the label color with the background color on it,
+        // like `YapPrimaryButtonStyle`: dark on light, light on dark. A prominent bordered
+        // button takes the tab's tint, which is the label color, and its white text with it.
+        XCTAssertFalse(sandbox.contains(".borderedProminent"))
+        let focus = try XCTUnwrap(live.range(of: "sandbox.isLiveFocused.toggle()"))
+        let focusButton = String(live[focus.upperBound...].prefix(700))
+        XCTAssertTrue(focusButton.contains("Text(sandbox.isLiveFocused ? \"Hide Keyboard\" : \"Show Keyboard\")"))
+        XCTAssertTrue(focusButton.contains(".font(.subheadline.weight(.semibold))"))
+        XCTAssertTrue(focusButton.contains(".foregroundStyle(Color(uiColor: .systemBackground))"))
+        XCTAssertTrue(focusButton.contains(".background(Color(uiColor: .label), in: Capsule())"))
+        XCTAssertTrue(focusButton.contains(".buttonStyle(.plain)\n                .accessibilityIdentifier(\"keyboard_sandbox_live_focus\")"))
+        let primary = block(in: code(try source("Yap/Views/YapRootView.swift")), from: "struct YapPrimaryButtonStyle: ButtonStyle {")
+        XCTAssertTrue(primary.contains(".foregroundStyle(Color(uiColor: .systemBackground))"))
+        XCTAssertTrue(primary.contains(".background(Color(uiColor: .label), in: Capsule())"))
         // The five field types that change what a keyboard is asked for.
         XCTAssertTrue(sandbox.contains("static let liveFields: [KeyboardSandboxField] = [.standard, .search, .email, .url, .numbers]"))
         XCTAssertTrue(view.contains("fieldSwitcher(KeyboardSandboxField.liveFields)"))
@@ -1403,21 +1417,405 @@ final class YapBuild9KeyboardCameraTests: XCTestCase {
         XCTAssertTrue(importer.contains("for await update in LockedCameraCaptureManager.shared.sessionContentUpdates {"))
         XCTAssertTrue(importer.contains("case .initial(let urls):"))
         XCTAssertTrue(importer.contains("case .added(let url):"))
+        // Every folder, however it was announced, goes through the one intake, which
+        // imports a folder once at a time (`YapLockedCaptureIntake`, tested below).
         let session = block(in: importer, from: "private func importSession(at directory: URL) async {")
-        XCTAssertTrue(session.contains("YapLockedCaptureFile.photos(inDirectoryListing: names)"))
-        XCTAssertTrue(session.contains("guard ledger.claim(file) else { continue }"))
-        // Through the same door as a photo from Yap's own camera, at the time it was taken.
-        XCTAssertTrue(session.contains("await YapVisualCaptureService.shared.capture("))
-        XCTAssertTrue(session.contains("photoData: data, kind: file.kind, capturedAt: file.capturedAt"))
-        // The folder is handed back only when everything in it is in.
-        let failedCheck = try XCTUnwrap(session.range(of: "if failed == 0 {"))
-        let invalidate = try XCTUnwrap(session.range(of: "invalidateSessionContent(at: directory)"))
-        XCTAssertLessThan(failedCheck.lowerBound, invalidate.lowerBound)
+        XCTAssertTrue(session.contains("await intake.importSession(at: directory)"))
+        XCTAssertEqual(count(of: "YapLockedCaptureIntake(", in: importer), 1)
+        XCTAssertEqual(count(of: "invalidateSessionContent(at:", in: importer), 1)
+        XCTAssertFalse(importer.contains("YapLockedCaptureLedger"), "the intake keeps the ledger")
+        let intake = block(in: importer, from: "private lazy var intake = YapLockedCaptureIntake(")
+        XCTAssertTrue(intake.contains("FileManager.default.contentsOfDirectory(atPath: directory.path)"))
+        // Through the same door as a photo from Yap's own camera, at the time it was taken
+        // and for the meeting it was taken in.
+        XCTAssertTrue(intake.contains("await YapVisualCaptureService.shared.capture("))
+        XCTAssertTrue(intake.contains(
+            "photoData: data, kind: file.kind, capturedAt: file.capturedAt, meetingId: file.meetingId"
+        ))
+        // The folder is handed back by the intake alone, when it says everything is in.
+        let handBack = block(in: intake, from: "handBack: { directory in")
+        XCTAssertTrue(handBack.contains("LockedCameraCaptureManager.shared.invalidateSessionContent(at: directory)"))
+        let core = code(try source("YapCore/Sources/YapCore/YapLockedCameraCapture.swift"))
+        let run = block(in: core, from: "public func importSession(at directory: URL) async {")
+        XCTAssertTrue(run.contains("guard gate.begin(key) else { return }"))
+        let failedCheck = try XCTUnwrap(run.range(of: "if found, pass.failed == 0 {"))
+        let handedBack = try XCTUnwrap(run.range(of: "await handBack(directory)"))
+        XCTAssertLessThan(failedCheck.lowerBound, handedBack.lowerBound)
+        XCTAssertEqual(count(of: "handBack(directory)", in: core), 1)
+        let pass = block(in: core, from: "private func importOnce(at directory: URL) async -> Pass {")
+        XCTAssertTrue(pass.contains("YapLockedCaptureFile.photos(inDirectoryListing: names)"))
+        XCTAssertTrue(pass.contains("guard ledger.claim(file) else { continue }"))
 
         let service = code(try source("Yap/Services/YapVisualCaptureService.swift"))
         XCTAssertTrue(service.contains("capturedAt: Date? = nil"))
         XCTAssertTrue(service.contains("capturedAt: capturedAt ?? startedAt,"))
         XCTAssertTrue(service.contains("case lockedCamera = \"locked_camera\""))
+    }
+
+    // MARK: - A Locked-Camera Photo Keeps Its Meeting
+
+    func testALockedCameraPhotoNamesTheMeetingItWasTakenIn() throws {
+        let id = try XCTUnwrap(UUID(uuidString: "3F2504E0-4F89-11D3-9A0C-0305E82C3301"))
+        let meeting = try XCTUnwrap(UUID(uuidString: "9B1DEB4D-3B7D-4BAD-9BDD-2B0D7B3DCB6D"))
+        let taken = Date(timeIntervalSince1970: 1_766_000_000.25)
+        let file = YapLockedCaptureFile(kind: .whiteboard, capturedAt: taken, id: id, meetingId: meeting)
+        XCTAssertEqual(
+            file.fileName,
+            "yap-snap_whiteboard_1766000000250_3F2504E0-4F89-11D3-9A0C-0305E82C3301_9B1DEB4D-3B7D-4BAD-9BDD-2B0D7B3DCB6D.jpg"
+        )
+
+        // The name gives the meeting back with the rest, in one piece: there is no second
+        // file that could be missing.
+        let read = try XCTUnwrap(YapLockedCaptureFile(fileName: file.fileName))
+        XCTAssertEqual(read.meetingId, meeting)
+        XCTAssertEqual(read.kind, .whiteboard)
+        XCTAssertEqual(read.id, id)
+        XCTAssertEqual(read.capturedAt.timeIntervalSince1970, 1_766_000_000.25, accuracy: 0.001)
+        XCTAssertEqual(YapLockedCaptureFile(fileName: "/private/var/session/\(file.fileName)")?.meetingId, meeting)
+        for kind in YapVisualMomentKind.allCases {
+            let name = YapLockedCaptureFile(kind: kind, capturedAt: taken, id: id, meetingId: meeting).fileName
+            XCTAssertEqual(YapLockedCaptureFile(fileName: name)?.meetingId, meeting, kind.rawValue)
+            XCTAssertEqual(YapLockedCaptureFile(fileName: name)?.kind, kind)
+        }
+
+        // Taken with no meeting, or by a build that did not say: no meeting, same name as before.
+        let plain = YapLockedCaptureFile(kind: .slide, capturedAt: taken, id: id)
+        XCTAssertNil(plain.meetingId)
+        XCTAssertEqual(plain.fileName, "yap-snap_slide_1766000000250_3F2504E0-4F89-11D3-9A0C-0305E82C3301.jpg")
+        XCTAssertNil(try XCTUnwrap(YapLockedCaptureFile(fileName: plain.fileName)).meetingId)
+
+        // A fifth part that is not a meeting, or a sixth part, is not one of Yap's names.
+        for name in [
+            "yap-snap_slide_1766000000250_3F2504E0-4F89-11D3-9A0C-0305E82C3301_not-a-meeting.jpg",
+            "yap-snap_slide_1766000000250_3F2504E0-4F89-11D3-9A0C-0305E82C3301_.jpg",
+            "yap-snap_slide_1766000000250_3F2504E0-4F89-11D3-9A0C-0305E82C3301_9B1DEB4D-3B7D-4BAD-9BDD-2B0D7B3DCB6D_x.jpg"
+        ] {
+            XCTAssertNil(YapLockedCaptureFile(fileName: name), name)
+        }
+
+        // A folder's listing keeps each photo's meeting, in the order they were taken.
+        let before = YapLockedCaptureFile(kind: .ambientPhoto, capturedAt: taken.addingTimeInterval(-60))
+        let after = YapLockedCaptureFile(kind: .slide, capturedAt: taken.addingTimeInterval(60), meetingId: meeting)
+        let photos = YapLockedCaptureFile.photos(inDirectoryListing: [after.fileName, file.fileName, before.fileName])
+        XCTAssertEqual(photos.map(\.id), [before.id, id, after.id])
+        XCTAssertEqual(photos.map(\.meetingId), [nil, meeting, meeting])
+    }
+
+    func testTheLockedCameraIsToldWhichMeetingIsBeingRecorded() throws {
+        let meeting = try XCTUnwrap(UUID(uuidString: "9B1DEB4D-3B7D-4BAD-9BDD-2B0D7B3DCB6D"))
+        let recording = YapCameraCaptureContext(activeMeetingId: meeting)
+        XCTAssertEqual(recording, YapCameraCaptureContext(preferredKind: .whiteboard, isMeetingActive: true, meetingId: meeting))
+        let idle = YapCameraCaptureContext(activeMeetingId: nil)
+        XCTAssertEqual(idle, YapCameraCaptureContext(preferredKind: .ambientPhoto, isMeetingActive: false, meetingId: nil))
+
+        // It survives the trip through the capture intent's app context.
+        let data = try JSONEncoder().encode(recording)
+        XCTAssertEqual(try JSONDecoder().decode(YapCameraCaptureContext.self, from: data), recording)
+        XCTAssertEqual(try JSONDecoder().decode(YapCameraCaptureContext.self, from: data).meetingId, meeting)
+        XCTAssertEqual(
+            try JSONDecoder().decode(YapCameraCaptureContext.self, from: try JSONEncoder().encode(idle)), idle
+        )
+        // A context from a build that named no meeting, or one that is not a UUID: no
+        // meeting, and the rest of the context is still read.
+        let older = try JSONDecoder().decode(
+            YapCameraCaptureContext.self, from: Data(#"{"preferredKind":"slide","isMeetingActive":true}"#.utf8)
+        )
+        XCTAssertEqual(older, YapCameraCaptureContext(preferredKind: .slide, isMeetingActive: true))
+        XCTAssertNil(older.meetingId)
+        let odd = try JSONDecoder().decode(
+            YapCameraCaptureContext.self,
+            from: Data(#"{"preferredKind":"slide","isMeetingActive":true,"meetingId":"the standup"}"#.utf8)
+        )
+        XCTAssertEqual(odd, YapCameraCaptureContext(preferredKind: .slide, isMeetingActive: true))
+
+        // The app writes it whenever the meeting changes, Yap on screen or not, and once
+        // more as it leaves the screen; the writes land in the order they were made.
+        let app = code(try source("Yap/YapApp.swift"))
+        XCTAssertTrue(app.contains("YapLockedCameraHandoff.publishContext(meetingId: model.activeMeeting?.id)"))
+        let service = code(try source("Yap/Services/YapVisualCaptureService.swift"))
+        let attach = block(in: service, from: "func attach(to app: YapAppModel) {")
+        XCTAssertTrue(attach.contains(
+            "app.$activeMeeting\n            .map { $0?.id }\n            .removeDuplicates()\n            .sink { meetingId in\n"
+                + "                YapLockedCameraHandoff.publishContext(meetingId: meetingId)"
+        ))
+        let importer = code(try source("Yap/Services/YapLockedCaptureImporter.swift"))
+        let publish = block(in: importer, from: "func publishContext(meetingId: UUID?) {")
+        XCTAssertTrue(publish.contains("YapCameraCaptureContext(activeMeetingId: meetingId)"))
+        XCTAssertTrue(publish.contains("publishing = Task { [previous = publishing] in\n            await previous?.value"))
+        XCTAssertTrue(publish.contains("try? await YapCaptureVisualNoteIntent.updateAppContext(context)"))
+
+        // The locked camera reads it and puts it in the name of every photo it writes.
+        let locked = code(try source("YapLockedCameraCapture/YapLockedCameraCaptureExtension.swift"))
+        let adopt = block(in: locked, from: "private func adoptAppContext() async {")
+        XCTAssertTrue(adopt.contains("meetingId = context.meetingId"))
+        XCTAssertTrue(locked.contains("camera.capture(kind: kind, meetingId: meetingId)"))
+        XCTAssertTrue(locked.contains("self.remember(Shot(kind: kind, meetingId: meetingId), for: settings.uniqueID)"))
+        let save = block(in: locked, from: "private func save(_ data: Data, shot: Shot) -> Bool {")
+        XCTAssertTrue(save.contains("YapLockedCaptureFile(kind: shot.kind, meetingId: shot.meetingId)"))
+        XCTAssertTrue(save.contains("contentURL.appendingPathComponent(file.fileName), options: .atomic"))
+        XCTAssertFalse(locked.contains("YapLockedCaptureFile(kind: kind)"))
+    }
+
+    func testAPhotoIsFiledUnderTheMeetingItNamesWhateverIsBeingRecordedNow() throws {
+        let original = UUID()
+        let next = UUID()
+        // The meeting it was taken in has ended; nothing is being recorded.
+        XCTAssertEqual(YapCaptureAttribution.meetingId(recorded: original, active: nil), original)
+        // Another meeting is being recorded by the time Yap brings the photo in.
+        XCTAssertEqual(YapCaptureAttribution.meetingId(recorded: original, active: next), original)
+        // A photo that names no meeting goes to the one being recorded, as before.
+        XCTAssertEqual(YapCaptureAttribution.meetingId(recorded: nil, active: next), next)
+        XCTAssertNil(YapCaptureAttribution.meetingId(recorded: nil, active: nil))
+
+        // That rule is the one the photo store goes by, for every photo it is given.
+        let service = code(try source("Yap/Services/YapVisualCaptureService.swift"))
+        XCTAssertTrue(service.contains("meetingId recordedMeetingId: UUID? = nil"))
+        XCTAssertTrue(service.contains(
+            "let meetingId = YapCaptureAttribution.meetingId(recorded: recordedMeetingId, active: app?.activeMeeting?.id)"
+        ))
+        XCTAssertFalse(service.contains("let meetingId = app?.activeMeeting?.id"))
+        XCTAssertTrue(service.contains("meetingId: meetingId,\n            useAsDayCover:"))
+    }
+
+    /// A session folder, a photo store and a system for `YapLockedCaptureIntake`, with a
+    /// read that waits until the test lets it go.
+    @MainActor
+    private final class LockedCameraRig {
+        var onDisk: [String]
+        /// What happened, in order.
+        var events: [String] = []
+        /// The meeting being recorded as photos are brought in.
+        var activeMeeting: UUID?
+        /// Photo id to the meeting it was filed under.
+        var filed: [UUID: UUID?] = [:]
+        /// Photos whose read fails.
+        var unreadable: Set<UUID> = []
+        /// Reads wait here when set, until `releaseRead` is called.
+        var holdsReads = false
+        var waiting: [CheckedContinuation<Void, Never>] = []
+        /// Runs once as the first read begins: a photo that arrives mid-import, for one.
+        var onFirstRead: (() -> Void)?
+        var passes: [YapLockedCaptureIntake.Pass] = []
+        private(set) var intake: YapLockedCaptureIntake!
+
+        init(_ photos: [YapLockedCaptureFile], extra: [String] = []) {
+            onDisk = photos.map(\.fileName) + extra
+            intake = YapLockedCaptureIntake(
+                listing: { [unowned self] _ in self.onDisk },
+                take: { [unowned self] url, file in
+                    self.events.append("read began")
+                    self.onFirstRead?()
+                    self.onFirstRead = nil
+                    if self.holdsReads {
+                        await withCheckedContinuation { self.waiting.append($0) }
+                    }
+                    self.events.append("read ended")
+                    guard !self.unreadable.contains(file.id), self.onDisk.contains(url.lastPathComponent) else {
+                        return false
+                    }
+                    self.filed[file.id] = YapCaptureAttribution.meetingId(
+                        recorded: file.meetingId, active: self.activeMeeting
+                    )
+                    return true
+                },
+                remove: { [unowned self] url in
+                    self.onDisk.removeAll { $0 == url.lastPathComponent }
+                },
+                handBack: { [unowned self] _ in
+                    // The system deletes what is left in the folder.
+                    self.events.append("handed back")
+                    self.onDisk = []
+                },
+                report: { [unowned self] pass in
+                    self.passes.append(pass)
+                }
+            )
+        }
+
+        func releaseRead() {
+            waiting.removeFirst().resume()
+        }
+
+        func waitForRead(_ count: Int = 1, file: StaticString = #filePath, line: UInt = #line) async {
+            let deadline = Date().addingTimeInterval(5)
+            while waiting.count < count, Date() < deadline {
+                try? await Task.sleep(nanoseconds: 1_000_000)
+            }
+            XCTAssertEqual(waiting.count, count, "the read never began", file: file, line: line)
+        }
+    }
+
+    @MainActor
+    func testAPhotoTakenInAMeetingJoinsItAfterTheMeetingHasEnded() async {
+        let meeting = UUID()
+        let inMeeting = YapLockedCaptureFile(kind: .whiteboard, capturedAt: Date(timeIntervalSince1970: 1_766_000_000), meetingId: meeting)
+        let later = YapLockedCaptureFile(kind: .ambientPhoto, capturedAt: Date(timeIntervalSince1970: 1_766_000_900))
+        // What the extension wrote, read back from the names alone.
+        let rig = LockedCameraRig([inMeeting, later])
+        // The meeting was stopped before Yap ran again: nothing is being recorded.
+        rig.activeMeeting = nil
+        await rig.intake.importSession(at: URL(fileURLWithPath: "/private/var/sessions/A"))
+
+        XCTAssertEqual(rig.filed[inMeeting.id], .some(meeting), "the photo is the meeting's it was taken in")
+        XCTAssertEqual(rig.filed[later.id], .some(nil), "a photo taken outside a meeting joins none")
+        XCTAssertEqual(rig.passes, [YapLockedCaptureIntake.Pass(files: 2, imported: 2, failed: 0)])
+        XCTAssertEqual(rig.events.last, "handed back")
+
+        // And while another meeting is being recorded: still its own.
+        let next = UUID()
+        let second = LockedCameraRig([inMeeting, later])
+        second.activeMeeting = next
+        await second.intake.importSession(at: URL(fileURLWithPath: "/private/var/sessions/B"))
+        XCTAssertEqual(second.filed[inMeeting.id], .some(meeting))
+        XCTAssertEqual(second.filed[later.id], .some(next))
+    }
+
+    // MARK: - One Import of a Folder at a Time
+
+    func testASessionFolderIsImportedByOneImportAtATime() {
+        let folder = YapLockedCaptureSessionGate.key(for: URL(fileURLWithPath: "/private/var/sessions/A"))
+        // However its URL is spelled, it is one folder.
+        for spelling in [
+            URL(fileURLWithPath: "/private/var/sessions/A/"),
+            URL(fileURLWithPath: "/private/var/sessions/A", isDirectory: true),
+            URL(fileURLWithPath: "/private/var/sessions/B/../A"),
+            URL(fileURLWithPath: "/private/var/sessions/./A/")
+        ] {
+            XCTAssertEqual(YapLockedCaptureSessionGate.key(for: spelling), folder, spelling.absoluteString)
+        }
+        let other = YapLockedCaptureSessionGate.key(for: URL(fileURLWithPath: "/private/var/sessions/B"))
+        XCTAssertNotEqual(other, folder)
+
+        var gate = YapLockedCaptureSessionGate()
+        XCTAssertFalse(gate.isImporting(folder))
+        XCTAssertTrue(gate.begin(folder))
+        XCTAssertTrue(gate.isImporting(folder))
+        XCTAssertFalse(gate.takeRequest(folder), "nobody has asked again")
+        // Announced again, twice, while it is being read: neither gets to import it.
+        XCTAssertFalse(gate.begin(folder))
+        XCTAssertFalse(gate.begin(folder))
+        // Another folder is nobody's yet.
+        XCTAssertTrue(gate.begin(other))
+        XCTAssertFalse(gate.takeRequest(other))
+        // The import under way is told once, and goes round once for both.
+        XCTAssertTrue(gate.takeRequest(folder))
+        XCTAssertFalse(gate.takeRequest(folder))
+        XCTAssertTrue(gate.isImporting(folder))
+        gate.end(folder)
+        XCTAssertFalse(gate.isImporting(folder))
+        XCTAssertTrue(gate.isImporting(other))
+        // Done with: the next announcement imports it again.
+        XCTAssertTrue(gate.begin(folder))
+        XCTAssertFalse(gate.takeRequest(folder), "a request from before is not carried over")
+    }
+
+    @MainActor
+    func testTwoImportsOfOneFolderNeverHandItBackWhileAPhotoIsBeingRead() async {
+        let photo = YapLockedCaptureFile(kind: .slide, meetingId: UUID())
+        let rig = LockedCameraRig([photo])
+        rig.holdsReads = true
+        let folder = URL(fileURLWithPath: "/private/var/sessions/A")
+
+        let first = Task { @MainActor in await rig.intake.importSession(at: folder) }
+        await rig.waitForRead()
+        XCTAssertEqual(rig.events, ["read began"])
+        XCTAssertTrue(rig.intake.isImporting(folder))
+
+        // The folder is announced again and "Open Yap" asks for it too, under other
+        // spellings of its path, while the first import is still reading the photo. Each
+        // comes back at once, having read nothing and handed nothing back.
+        await rig.intake.importSession(at: URL(fileURLWithPath: "/private/var/sessions/A/"))
+        await rig.intake.importSession(at: URL(fileURLWithPath: "/private/var/sessions/B/../A"))
+        XCTAssertEqual(rig.events, ["read began"], "the folder was touched under an import that is still reading it")
+        XCTAssertEqual(rig.onDisk, [photo.fileName])
+        XCTAssertEqual(rig.filed, [:])
+        XCTAssertTrue(rig.intake.isImporting(folder))
+
+        // The read finishes: the photo is in, and only then does the folder go back, once.
+        rig.releaseRead()
+        await first.value
+        XCTAssertEqual(rig.events, ["read began", "read ended", "handed back"])
+        XCTAssertEqual(rig.filed[photo.id], .some(photo.meetingId))
+        XCTAssertEqual(rig.onDisk, [])
+        XCTAssertFalse(rig.intake.isImporting(folder))
+        // The second look, for the ones that asked, found the folder empty of new work.
+        XCTAssertEqual(rig.passes, [YapLockedCaptureIntake.Pass(files: 1, imported: 1, failed: 0)])
+
+        // Nothing is left to do for the next announcement, and nothing is handed back twice.
+        await rig.intake.importSession(at: folder)
+        XCTAssertEqual(rig.events, ["read began", "read ended", "handed back"])
+    }
+
+    @MainActor
+    func testAPhotoThatArrivesDuringAnImportGoesInBeforeTheFolderIsHandedBack() async {
+        let first = YapLockedCaptureFile(kind: .whiteboard, capturedAt: Date(timeIntervalSince1970: 1_766_000_000))
+        let second = YapLockedCaptureFile(kind: .slide, capturedAt: Date(timeIntervalSince1970: 1_766_000_030))
+        let third = YapLockedCaptureFile(kind: .slide, capturedAt: Date(timeIntervalSince1970: 1_766_000_060))
+        let folder = URL(fileURLWithPath: "/private/var/sessions/A")
+
+        // Announced again because a photo was added, while the first is being read.
+        let rig = LockedCameraRig([first])
+        rig.holdsReads = true
+        let running = Task { @MainActor in await rig.intake.importSession(at: folder) }
+        await rig.waitForRead()
+        rig.onDisk.append(second.fileName)
+        await rig.intake.importSession(at: folder)
+        XCTAssertEqual(rig.events, ["read began"])
+        rig.holdsReads = false
+        rig.releaseRead()
+        await running.value
+        XCTAssertEqual(rig.events, ["read began", "read ended", "read began", "read ended", "handed back"])
+        XCTAssertEqual(Set(rig.filed.keys), [first.id, second.id])
+        XCTAssertEqual(rig.passes.map(\.imported), [1, 1])
+
+        // Written with no announcement at all, after the folder was listed: it is seen in
+        // the look the intake takes before it hands anything back.
+        let quiet = LockedCameraRig([first])
+        quiet.onFirstRead = { quiet.onDisk.append(third.fileName) }
+        await quiet.intake.importSession(at: folder)
+        XCTAssertEqual(quiet.events, ["read began", "read ended", "read began", "read ended", "handed back"])
+        XCTAssertEqual(Set(quiet.filed.keys), [first.id, third.id])
+    }
+
+    @MainActor
+    func testAFolderWithAPhotoThatWouldNotImportIsKeptAndTriedAgain() async {
+        let good = YapLockedCaptureFile(kind: .whiteboard, capturedAt: Date(timeIntervalSince1970: 1_766_000_000))
+        let bad = YapLockedCaptureFile(kind: .slide, capturedAt: Date(timeIntervalSince1970: 1_766_000_030))
+        let folder = URL(fileURLWithPath: "/private/var/sessions/A")
+        let rig = LockedCameraRig([good, bad], extra: [".DS_Store"])
+        rig.unreadable = [bad.id]
+
+        await rig.intake.importSession(at: folder)
+        XCTAssertEqual(rig.passes, [YapLockedCaptureIntake.Pass(files: 3, imported: 1, failed: 1)])
+        XCTAssertFalse(rig.events.contains("handed back"), "a folder with a photo still in it was handed back")
+        XCTAssertEqual(rig.onDisk, [bad.fileName, ".DS_Store"])
+        XCTAssertFalse(rig.intake.isImporting(folder))
+
+        // Asked for again while the retry is failing: still kept, and it ends.
+        rig.holdsReads = true
+        let retry = Task { @MainActor in await rig.intake.importSession(at: folder) }
+        await rig.waitForRead()
+        await rig.intake.importSession(at: folder)
+        rig.holdsReads = false
+        rig.releaseRead()
+        await retry.value
+        XCTAssertFalse(rig.events.contains("handed back"))
+        XCTAssertEqual(rig.onDisk, [bad.fileName, ".DS_Store"])
+        XCTAssertEqual(rig.filed.count, 1, "the photo that is in is not taken in twice")
+
+        // Readable at last: it goes in, and the folder goes back with what is not Yap's.
+        rig.unreadable = []
+        await rig.intake.importSession(at: folder)
+        XCTAssertEqual(Set(rig.filed.keys), [good.id, bad.id])
+        XCTAssertEqual(rig.events.filter { $0 == "handed back" }.count, 1)
+        XCTAssertEqual(rig.events.last, "handed back")
+        XCTAssertEqual(rig.onDisk, [])
+
+        // A folder with nothing in it is left alone.
+        let empty = LockedCameraRig([])
+        await empty.intake.importSession(at: folder)
+        XCTAssertEqual(empty.events, [])
+        XCTAssertEqual(empty.passes, [])
     }
 
     func testTheAppNeverLoadsTheLockedCameraFrameworkUnconditionally() throws {

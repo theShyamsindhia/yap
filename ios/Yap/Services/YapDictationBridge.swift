@@ -869,11 +869,12 @@ final class YapAppModel: ObservableObject {
         case YapLiveActivityAction.markMoment.rawValue:
             // The mark is made in the session that is running: a meeting's is on the
             // Meetings tab, Ambient Listening's on the Ambient tab. The live workspace
-            // stays open, since the mark is counted there; another meeting's page does not.
+            // stays open, since the mark is counted there; another meeting's page does not,
+            // and neither does a day's or a meeting's page pushed on the Ambient tab.
             if activeMeeting != nil {
                 showMeetingsTab(.meetings, route: meetingsNavigation.path == [.live] ? .live : nil)
             } else {
-                selectedTab = .ambient
+                showAmbientTab()
             }
             markMoment()
         case YapLiveActivityAction.stopSession.rawValue:

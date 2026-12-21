@@ -209,6 +209,16 @@ final class YapBuild9MeetingsAmbientTests: XCTestCase {
         // A mark keeps the live workspace it is counted in, and no other meeting's page.
         let mark = block(in: links, from: "case YapLiveActivityAction.markMoment.rawValue:")
         XCTAssertTrue(mark.contains("showMeetingsTab(.meetings, route: meetingsNavigation.path == [.live] ? .live : nil)"))
+        // With no meeting the mark is Ambient Listening's: the Ambient tab from its top,
+        // not with the day's or the meeting's page that was last pushed there still on it.
+        XCTAssertTrue(mark.contains("} else {\n                showAmbientTab()\n            }\n            markMoment()"))
+        XCTAssertFalse(mark.contains("selectedTab ="))
+        // What that does to a page left open there: gone, and the tab's own sheets told.
+        var ambientPages = YapTabNavigation<String>(path: ["day-2026-12-19", "meeting"])
+        let token = ambientPages.rootResetToken
+        ambientPages.show()
+        XCTAssertEqual(ambientPages.path, [])
+        XCTAssertNotEqual(ambientPages.rootResetToken, token)
 
         // A widget's link: Dictation and Ambient from their tops, before what the link
         // names (a dictation, a photo) is opened there.

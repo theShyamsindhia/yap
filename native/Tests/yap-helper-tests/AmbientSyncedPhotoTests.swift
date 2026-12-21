@@ -213,18 +213,19 @@ final class AmbientSyncedPhotoTests: XCTestCase {
         var env = environment()
         env.liveAmbientDraftStartedAt = t0.addingTimeInterval(-10)
 
-        // The meeting being recorded right now.
+        // The meeting being recorded right now has it. The open draft has it as well, and names
+        // no moment yet: never the episode that just ended.
         env.activeMeeting = .init(id: "meeting-live", startedAt: t0.addingTimeInterval(-120))
         XCTAssertEqual(
             PhoneSyncMediaTarget.resolve(try upload(at: taken, kind: .whiteboard), environment: env),
-            PhoneSyncMediaTarget(attachment: .meeting, sessionId: "meeting-live"))
+            PhoneSyncMediaTarget(attachment: .meeting, sessionId: "meeting-live", alsoAmbient: true))
 
         // A finished meeting on disk that was running when the photo was taken.
         env.activeMeeting = nil
         try writeSession(id: "meeting-done", start: t0.addingTimeInterval(-400), duration: 420, isAmbient: false)
         XCTAssertEqual(
             PhoneSyncMediaTarget.resolve(try upload(at: taken, kind: .slide), environment: env),
-            PhoneSyncMediaTarget(attachment: .meeting, sessionId: "meeting-done"))
+            PhoneSyncMediaTarget(attachment: .meeting, sessionId: "meeting-done", alsoAmbient: true))
 
         // An episode that has its identifier is named, draft or no draft.
         try FileManager.default.removeItem(at: meetings.appendingPathComponent("meeting-done"))

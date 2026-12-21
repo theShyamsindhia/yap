@@ -1990,6 +1990,10 @@ final class PhoneSyncEngine: @unchecked Sendable {
             }
             return await remoteAction(request)
         default:
+            // `DELETE /v1/media/<id>`: a photo taken back after Undo or Delete on the iPhone.
+            if PhoneSyncMedia.isItemPath(request.path) {
+                return await media.respondToDelete(request, device: authenticate(request))
+            }
             guard request.path.hasPrefix(PhoneSyncArtwork.pathPrefix) else { return .error(404, "Not found") }
             guard request.method == "GET" else { return .error(405, "Method not allowed", headers: ["Allow": "GET"]) }
             // Nothing about an identifier is said to a caller that is not a paired iPhone.
@@ -2291,7 +2295,7 @@ final class PhoneSyncEngine: @unchecked Sendable {
              PhoneSyncRemoteRoute.status, PhoneSyncRemoteRoute.action:
             return true
         default:
-            return path.hasPrefix(PhoneSyncArtwork.pathPrefix)
+            return path.hasPrefix(PhoneSyncArtwork.pathPrefix) || PhoneSyncMedia.isItemPath(path)
         }
     }
 

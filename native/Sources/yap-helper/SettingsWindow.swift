@@ -559,6 +559,58 @@ final class AppStore: ObservableObject {
         reloadAmbientSyncedMedia()
     }
 
+    /// Pictures a paired iPhone took for meetings on this Mac (`SyncedMedia`), oldest first: for
+    /// the meeting being recorded and for saved ones. `meetingPhotos(for:)` picks one meeting's.
+    @Published var meetingSyncedMedia: [AmbientSyncedPhoto] = []
+    /// Pictures for those photos supplied by a preview, so a render never reads a file.
+    var meetingPhotoPreviewImages: [String: NSImage] = [:]
+    private var meetingMediaLoadGeneration = 0
+
+    /// The pictures kept with one meeting, oldest first.
+    func meetingPhotos(for meetingId: String?) -> [AmbientSyncedPhoto] {
+        MeetingSyncedPhotos.photos(for: meetingId, in: meetingSyncedMedia)
+    }
+
+    /// Reads the meetings' pictures again, off the main thread, and publishes them only when
+    /// they changed: a photo arrived for the meeting being recorded, the iPhone took one back,
+    /// a meeting was deleted. What is Ambient's stays out while the Ambient Vault is on.
+    func reloadMeetingSyncedMedia(
+        ambientVaultOn: Bool? = nil,
+        root: URL = PhoneSyncMedia.rootDirectory,
+        meetingsRoot: URL = MeetingStore.rootDirectory
+    ) {
+        meetingMediaLoadGeneration &+= 1
+        let generation = meetingMediaLoadGeneration
+        // A test that named no folder of its own never reads this Mac's real photos.
+        guard !TestDataGuard.refusesToTouch(root) else { return }
+        let locked = (ambientVaultOn ?? config.ambientEncryptWithSecureEnclave) && AmbientVault.isHardwareAvailable
+        if locked {
+            // The vault is on: what is Ambient's leaves this instant, before anything is read.
+            let kept = meetingSyncedMedia.filter {
+                $0.attachedTo == PhoneSyncMediaAttachment.meeting.rawValue && $0.kind != .ambientPhoto
+            }
+            if kept.count != meetingSyncedMedia.count { meetingSyncedMedia = kept }
+        }
+        Task.detached(priority: .utility) { [weak self] in
+            let photos = MeetingSyncedPhotos.load(root: root, meetingsRoot: meetingsRoot, ambientVaultLocked: locked)
+            await MainActor.run { [weak self] in
+                guard let self, self.meetingMediaLoadGeneration == generation else { return }
+                guard self.meetingSyncedMedia != photos else { return }
+                // A picture that is gone (taken back, deleted with its meeting) is not kept
+                // decoded either, unless Ambient still shows it.
+                let still = Set(photos.map(\.id)).union(self.ambientSyncedMedia.map(\.id))
+                AmbientPhotoImageCache.evict(self.meetingSyncedMedia.filter { !still.contains($0.id) })
+                self.meetingSyncedMedia = photos
+            }
+        }
+    }
+
+    /// Reads every synced photo again, for Ambient and for Meetings.
+    func reloadSyncedMedia(ambientVaultOn: Bool? = nil) {
+        reloadAmbientSyncedMedia(ambientVaultOn: ambientVaultOn)
+        reloadMeetingSyncedMedia(ambientVaultOn: ambientVaultOn)
+    }
+
     var onPinAmbientNow: (() -> Void)?
     var onForgetAmbientMoment: ((String) -> Void)?
     /// Test/preview hook: transcripts, saved items and view state for the Ambient Timeline, so

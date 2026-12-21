@@ -72,10 +72,13 @@ struct AmbientSyncedPhoto: Identifiable, Equatable, Sendable {
     /// What the iPhone read in the picture.
     let ocrText: String?
     let attachedTo: String
-    /// The Ambient moment it was kept with, when there was one to name.
+    /// The Ambient moment it was kept with, when there was one to name. Never a meeting: a
+    /// meeting's picture that is Ambient's as well names its Ambient moment here.
     let sessionId: String?
     let imageURL: URL
     let bytes: Int
+    /// The meeting it is kept with, when it is a meeting's picture.
+    var meetingId: String? = nil
 
     var kindLabel: String {
         switch kind {
@@ -560,7 +563,7 @@ enum AmbientTimelineStore {
         cuesURL: URL = cuesURL,
         mediaRoot: URL = PhoneSyncMedia.rootDirectory,
         homeCovers: URL = PhoneSyncVibes.coversDirectory("home")
-    ) -> (loops: [AmbientOpenLoop], cues: [AmbientTimelineCue], media: (removedCount: Int, withdrewDayCover: Bool)) {
+    ) -> (loops: [AmbientOpenLoop], cues: [AmbientTimelineCue], media: PhoneSyncMediaFiles.Pruned) {
         MeetingRetentionManager.permanentlyDeleteSession(id: id, root: root)
         let loops = AmbientOpenLoopStore.prune(sessionIds: [id], in: loopsURL)
         let cues = pruneCues(sessionIds: [id], within: span, in: cuesURL)
@@ -569,6 +572,7 @@ enum AmbientTimelineStore {
         environment.meetingsRoot = root
         environment.homeCovers = homeCovers
         // A photo with no session, taken within the slack of the moment, was shown inside it.
+        // A picture that is a meeting's as well stays with its meeting and leaves Ambient.
         let media = PhoneSyncMediaFiles.prune(
             sessionIds: [id], within: span.map(photoSpan(around:)), environment: environment)
         return (loops, cues, media)
@@ -948,6 +952,10 @@ extension AmbientTimelineStore {
     /// vault off, a photo kept with a session that has been sealed is returned only when that
     /// session is the unlocked one, and one whose session cannot be looked up is never returned.
     ///
+    /// A picture kept with a meeting that is Ambient's as well is returned too, under the Ambient
+    /// moment it names, and under the same rules: a locked vault hides it here even though its
+    /// meeting still shows it.
+    ///
     /// `span` limits the day folders read to those that could hold a photo taken in it.
     static func loadSyncedPhotos(
         root: URL = PhoneSyncMedia.rootDirectory,
@@ -959,6 +967,36 @@ extension AmbientTimelineStore {
         calendar: Calendar = .current
     ) -> [AmbientSyncedPhoto] {
         if ambientVaultLocked, unlockedSessionId == nil { return [] }
+        var sealed: [String: Bool] = [:]
+        var photos: [AmbientSyncedPhoto] = []
+        for (record, directory) in newestSyncedRecords(root: root, within: span, calendar: calendar) {
+            guard PhoneSyncMediaFiles.isAmbientCapture(record) else { continue }
+            // The Ambient moment it belongs to. A meeting's picture that is Ambient's as well is
+            // judged by that moment and by the vault, exactly as one kept with Ambient alone.
+            let moment = record.ambientSession
+            // A locked vault gives up only what was kept with the session just unlocked.
+            if ambientVaultLocked, moment == nil || moment != unlockedSessionId { continue }
+            if let moment {
+                guard let safe = PhoneSyncMedia.sessionComponent(moment) else { continue }
+                let isSealed = sealed[safe] ?? isSessionEncrypted(meetingsRoot.appendingPathComponent(safe, isDirectory: true))
+                sealed[safe] = isSealed
+                if isSealed, moment != unlockedSessionId { continue }
+            }
+            guard let photo = syncedPhoto(record, in: directory) else { continue }
+            if let span, !span.contains(photo.capturedAt) { continue }
+            photos.append(photo)
+        }
+        return photos.sorted {
+            $0.capturedAt != $1.capturedAt ? $0.capturedAt > $1.capturedAt : $0.id < $1.id
+        }
+    }
+
+    /// Every sidecar this endpoint wrote under `root`, with the folder it is in: of an edited
+    /// photo only the newest version, and a photo filed under two days only once. `span` limits
+    /// the day folders read to those that could hold a photo taken in it.
+    static func newestSyncedRecords(
+        root: URL, within span: ClosedRange<Date>? = nil, calendar: Calendar = .current
+    ) -> [(record: PhoneSyncMediaRecord, directory: URL)] {
         let margin: TimeInterval = 36 * 3600
         let earliest = span.map { PhoneSyncVibes.dayKey(for: $0.lowerBound.addingTimeInterval(-margin), calendar: calendar) }
         let latest = span.map { PhoneSyncVibes.dayKey(for: $0.upperBound.addingTimeInterval(margin), calendar: calendar) }
@@ -976,37 +1014,28 @@ extension AmbientTimelineStore {
                 folders[record.id] = directory
             }
         }
-
-        var sealed: [String: Bool] = [:]
-        var photos: [AmbientSyncedPhoto] = []
         var seen = Set<String>()
-        for record in PhoneSyncMediaRevisions.newest(found) {
-            // One photo filed under two days is still one photo.
-            guard seen.insert(record.id).inserted else { continue }
-            guard PhoneSyncMediaFiles.isAmbientCapture(record), let kind = PhoneSyncMediaKind(rawValue: record.kind),
-                  let taken = QuickRecapCollector.parseISO8601(record.capturedAt), let directory = folders[record.id]
-            else { continue }
-            if let span, !span.contains(taken) { continue }
-            // A locked vault gives up only what was kept with the session just unlocked.
-            if ambientVaultLocked, record.sessionId == nil || record.sessionId != unlockedSessionId { continue }
-            if let session = record.sessionId {
-                guard let safe = PhoneSyncMedia.sessionComponent(session) else { continue }
-                let isSealed = sealed[safe] ?? isSessionEncrypted(meetingsRoot.appendingPathComponent(safe, isDirectory: true))
-                sealed[safe] = isSealed
-                if isSealed, session != unlockedSessionId { continue }
-            }
-            let imageURL = directory.appendingPathComponent(record.fileName, isDirectory: false)
-            // A regular file of this Mac's own: a link is not one, whatever it points at.
-            guard PhoneSyncFileStamp.of(imageURL) != nil else { continue }
-            photos.append(AmbientSyncedPhoto(
-                id: record.id, momentId: record.momentId, capturedAt: taken,
-                receivedAt: QuickRecapCollector.parseISO8601(record.receivedAt) ?? taken, kind: kind,
-                dateKey: record.dateKey, caption: record.caption, ocrText: record.ocrText,
-                attachedTo: record.attachedTo, sessionId: record.sessionId, imageURL: imageURL, bytes: record.bytes))
+        return PhoneSyncMediaRevisions.newest(found).compactMap { record in
+            guard seen.insert(record.id).inserted, let directory = folders[record.id] else { return nil }
+            return (record, directory)
         }
-        return photos.sorted {
-            $0.capturedAt != $1.capturedAt ? $0.capturedAt > $1.capturedAt : $0.id < $1.id
-        }
+    }
+
+    /// A sidecar as a photo to show, or nil when it is not one: a kind this Mac does not know, a
+    /// time it cannot read, or a picture that is not a regular file of this Mac's own (a link is
+    /// not one, whatever it points at).
+    static func syncedPhoto(_ record: PhoneSyncMediaRecord, in directory: URL) -> AmbientSyncedPhoto? {
+        guard let kind = PhoneSyncMediaKind(rawValue: record.kind),
+              let taken = QuickRecapCollector.parseISO8601(record.capturedAt)
+        else { return nil }
+        let imageURL = directory.appendingPathComponent(record.fileName, isDirectory: false)
+        guard PhoneSyncFileStamp.of(imageURL) != nil else { return nil }
+        return AmbientSyncedPhoto(
+            id: record.id, momentId: record.momentId, capturedAt: taken,
+            receivedAt: QuickRecapCollector.parseISO8601(record.receivedAt) ?? taken, kind: kind,
+            dateKey: record.dateKey, caption: record.caption, ocrText: record.ocrText,
+            attachedTo: record.attachedTo, sessionId: record.ambientSession, imageURL: imageURL, bytes: record.bytes,
+            meetingId: record.meetingSession)
     }
 
     /// The moment a photo is shown in, or nil when it stands on the rail by itself.

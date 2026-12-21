@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.1.85 · Dec 20, 2026
+
+- **Paired iPhone Remote Live Activity & Control (`GET /v1/remote/status`, `POST /v1/remote/action`):** Mirror and control this Mac’s active Ambient or Meeting session from a paired iPhone (Start Meeting, Mark, Catch-Up, Pause/Resume, Stop) with full `AmbientVault` lock redaction.
+- **Streaming Compute Offload (`POST /v1/compute/stream/*`):** Stream iPhone dictation and Ambient/Meeting audio to your paired Mac over your local network for higher-accuracy recognition, while interactive Mac dictation always keeps priority (`503 busy` preemption with seamless iPhone fallback).
+- **Dictation Pipeline Hardening:**
+  - Spoken durations and measurements stay natural: *"past three hours"* and *"last three, four hours"* no longer abbreviate to `3 h` / `4 h`, while *"twenty four hours"* still becomes `24 hours` and currency, dates, and percentages still normalize.
+  - Auto-learned global replacements for ordinary English words (such as `file → fal`) now heal automatically to context-only, while proper-noun and pinned dictionary rules are preserved.
+  - Function-word phrases (`is this`, `a status`, `I am`, `to do`) are protected from collapsing into on-screen identifiers.
+  - Stricter local LLM polish validation rejects paraphrasing and invented clauses while keeping punctuation, filler removal, and learned hints.
+  - Preserves clarifying *"I mean"* questions, eliminates *"The the"* correction splices, protects email local-parts from inline-code backticks, and records `rawBeforePolish` in dictation history.
+- **Yap for iOS `0.1.87 (8)` (TestFlight):** Native iOS ABC QWERTY keyboard, 7 configurable Lock Screen & Home Screen widgets plus a `Yap Ambient` Control and Toggle Ambient/Meeting Shortcuts, an Ambient-first 4-tab redesign with grouped Settings and 21 live Keyboard settings, Upgrader Onboarding, and in-app What’s New.
+
 ## 0.1.84 · Dec 20, 2026
 
 - **Paired Mac Compute Offload:** Adds `GET /v1/compute/capabilities`, `POST /v1/compute/transcribe`, and `POST /v1/compute/polish`, plus an **Allow iPhone compute offload** toggle in **Settings → General → iPhone Sync**, letting paired iPhones use this Mac’s Parakeet + `YapFormatter-65M` + `YapRepair-22M` + MLX LLM with strict interactive-dictation preemption and low-priority LLM queueing.

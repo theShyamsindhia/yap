@@ -480,13 +480,19 @@ final class YapWidgetsIntegrationTests: XCTestCase {
         // Yap already had, and only then: the store says it changed on every save.
         let adopt = block(in: model, from: "private func adoptStoredTimeline() {")
         for (changed, event) in [
-            ("if stored.turns != turns {", "turnPersisted"), ("if stored.history != history {", "dictationsChanged"),
-            ("if stored.bookmarks != bookmarks {", "bookmarksChanged"),
+            ("YapStoredValue.adopt(store.loadTurns(), over: turns) {", "turnPersisted"),
+            ("YapStoredValue.adopt(store.loadHistory(), over: history) {", "dictationsChanged"),
+            ("YapStoredValue.adopt(store.loadBookmarks(), over: bookmarks) {", "bookmarksChanged"),
         ] {
             XCTAssertTrue(adopt.contains("\(changed)\n            YapWidgetReloader.shared.note(.\(event))"), event)
         }
         XCTAssertTrue(block(in: model, from: "func reloadFromStore() {").contains("adoptStoredTimeline()"))
-        XCTAssertTrue(block(in: model, from: "observe(.storeUpdated) { model in").contains("model.adoptStoredTimeline()"))
+        // The store saying it changed leads to the same place, a burst of notices at a time.
+        XCTAssertTrue(
+            block(in: model, from: "YapDarwinNotifier.shared.observe(.storeUpdated) { [weak self] in")
+                .contains("self?.adoptStoreUpdate()")
+        )
+        XCTAssertTrue(block(in: model, from: "private func adoptStoreUpdate() {").contains("adoptStoredTimeline()"))
     }
 
     func testASessionIsToldWhenItStartsStopsPausesAndCarriesOn() throws {
@@ -595,7 +601,9 @@ final class YapWidgetsIntegrationTests: XCTestCase {
 
         // The route button on the Compute & Sync widget saves the choice without opening
         // Yap. Yap takes it over, or the next dictation would go where it used to.
-        XCTAssertTrue(block(in: model, from: "observe(.storeUpdated) { model in").contains("model.sync.adoptStoredComputePreference()"))
+        XCTAssertTrue(
+            block(in: model, from: "private func adoptStoreUpdate() {").contains("sync.adoptStoredComputePreference()")
+        )
         let sync = code(try source("Yap/Services/YapSyncManager.swift"))
         let adopt = block(in: sync, from: "func adoptStoredComputePreference() {")
         XCTAssertTrue(adopt.contains("var stored = store.loadComputePreference()"))

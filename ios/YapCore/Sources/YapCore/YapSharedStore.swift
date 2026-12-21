@@ -123,6 +123,7 @@ public final class YapSharedStore: @unchecked Sendable {
         case formerPrivateCovers = "yap.shared.formerPrivateCovers.v1"
         case privateCoverDays = "yap.shared.privateCoverDays.v1"
         case photoCoverVersions = "yap.shared.photoCoverVersions.v1"
+        case meetingAnnotations = "yap.shared.meetingAnnotations.v1"
     }
 
     public let appGroupID: String
@@ -249,6 +250,14 @@ public final class YapSharedStore: @unchecked Sendable {
         turns.removeAll { $0.id == id }
         saveTurns(turns)
         rememberDeletedTurns([id])
+    }
+
+    /// Removes several turns at once: a meeting's transcript, when the meeting is deleted.
+    public func deleteTurns(ids: [UUID]) {
+        guard !ids.isEmpty else { return }
+        let removing = Set(ids)
+        saveTurns(loadTurns().filter { !removing.contains($0.id) })
+        rememberDeletedTurns(ids)
     }
 
     private func rememberDeletedTurns(_ ids: [UUID]) {
@@ -865,6 +874,17 @@ public final class YapSharedStore: @unchecked Sendable {
     func savePhotoCoverVersionRecords(_ versions: [YapPhotoCoverVersion]) {
         guard versions != loadPhotoCoverVersionRecords() else { return }
         save(versions, for: .photoCoverVersions, mirrorToDefaults: false)
+    }
+
+    // MARK: - Meeting Annotations
+    // The record only. What is built on it is in `YapMeetingLibrary.swift`.
+
+    func loadMeetingAnnotationRecord() -> YapMeetingAnnotations? {
+        load(YapMeetingAnnotations.self, for: .meetingAnnotations)
+    }
+
+    func saveMeetingAnnotationRecord(_ annotations: YapMeetingAnnotations) {
+        save(annotations, for: .meetingAnnotations, mirrorToDefaults: false)
     }
 
     // MARK: - Low-Level Persistence

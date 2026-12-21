@@ -299,7 +299,7 @@ public enum YapCameraReadout {
 
     /// `0:14`, `12:05`: how long a clip has been recording, or lasts.
     public static func clock(_ seconds: Double) -> String {
-        let whole = Int((seconds.isFinite ? max(0, seconds) : 0).rounded(.down))
+        let whole = Int(min(max(seconds.isFinite ? seconds : 0, 0), YapPlaybackTimeline.longest).rounded(.down))
         return String(format: "%d:%02d", whole / 60, whole % 60)
     }
 }
@@ -577,6 +577,16 @@ public struct YapPlaybackTimeline: Equatable, Sendable {
     /// was written down, not how long it took to say.
     public static let wordsPerSecond = 2.6
 
+    /// The latest anything in a conversation is taken to be, in seconds: some thirty years.
+    /// A time beyond it is a broken date, and is kept from overflowing what is worked out
+    /// from it.
+    public static let longest: Double = 1_000_000_000
+
+    /// `seconds` as a time in a conversation: from 0 to `longest`, and 0 for no number.
+    private static func bounded(_ seconds: Double) -> Double {
+        seconds.isFinite ? min(max(seconds, 0), longest) : 0
+    }
+
     /// How long the conversation is: once round the platter.
     public var span: Double
     public var turns: [Turn]
@@ -588,9 +598,9 @@ public struct YapPlaybackTimeline: Equatable, Sendable {
     public init(duration: Double, turns: [(offset: Double, words: Int)], others: [Double] = []) {
         var laid: [Turn] = []
         for (index, turn) in turns.enumerated() {
-            let start = max(0, turn.offset.isFinite ? turn.offset : 0)
+            let start = Self.bounded(turn.offset)
             let spoken = Double(max(1, turn.words)) / Self.wordsPerSecond + 0.5
-            var end = start + spoken
+            var end = Self.bounded(start + spoken)
             if index + 1 < turns.count, turns[index + 1].offset > start {
                 end = min(end, turns[index + 1].offset)
             }
@@ -598,8 +608,8 @@ public struct YapPlaybackTimeline: Equatable, Sendable {
         }
         self.turns = laid
         // Never shorter than what is in it: the last turn, the last photo.
-        let latest = (laid.map(\.end) + others.filter(\.isFinite)).max() ?? 0
-        span = max(duration.isFinite ? duration : 0, latest, 0)
+        let latest = (laid.map(\.end) + others.map(Self.bounded)).max() ?? 0
+        span = max(Self.bounded(duration), latest)
     }
 
     public var starts: [Double] {
@@ -616,11 +626,18 @@ public struct YapPlaybackTimeline: Equatable, Sendable {
     public func density(buckets: Int) -> [Double] {
         guard buckets > 0 else { return [] }
         var counts = Array(repeating: 0.0, count: buckets)
-        guard span > 0 else { return counts }
         let width = span / Double(buckets)
+        // `span` and `turns` can be set from outside, to anything. A span too short to be
+        // divided has a width of nothing.
+        guard width.isFinite, width > 0 else { return counts }
+        /// The part `seconds` is in: kept within them before it is made a whole number.
+        func part(at seconds: Double) -> Int {
+            let place = seconds / width
+            return place.isNaN ? 0 : Int(min(max(place, 0), Double(buckets - 1)))
+        }
         for turn in turns where turn.words > 0 {
-            let first = min(buckets - 1, max(0, Int(turn.start / width)))
-            let last = min(buckets - 1, max(first, Int(max(turn.start, turn.end - 0.001) / width)))
+            let first = part(at: turn.start)
+            let last = max(first, part(at: turn.end - 0.001))
             // Its words are spread over the parts it was said in.
             let share = Double(turn.words) / Double(last - first + 1)
             for bucket in first...last {

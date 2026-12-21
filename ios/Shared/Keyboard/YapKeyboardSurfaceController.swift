@@ -6,13 +6,14 @@ import YapCore
 /// The keyboard's three layers, stacked the same way in the extension and in the sandbox:
 ///
 ///     view
-///      ├── chrome   SwiftUI: accessory bar, voice deck, Catch-Up and Snippets
+///      ├── chrome   SwiftUI: accessory bar, voice-only keyboard, Catch-Up and Snippets
 ///      ├── deck     YapKeyDeckSurfaceView: the one UIKit touch plane for the keys
 ///      └── overlay  YapCalloutOverlayView: callouts and alternates, never touched
 ///
 /// All three fill the view. The deck only claims touches under the accessory bar and is
-/// hidden while the voice deck is up; the overlay is on top of both, so a callout over the
-/// top row overlaps the bar instead of being clipped by it.
+/// hidden on the voice-only keyboard; on Native Keyboard it is up the whole time, while
+/// dictating included. The overlay is on top of both, so a callout over the top row
+/// overlaps the bar instead of being clipped by it.
 @MainActor
 public final class YapKeyboardSurfaceController: UIViewController {
     public let session: YapKeyboardTypingSession

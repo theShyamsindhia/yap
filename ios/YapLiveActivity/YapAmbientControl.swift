@@ -3,10 +3,10 @@ import SwiftUI
 import WidgetKit
 import YapCore
 
-/// "Yap Ambient": a control next to Yap Dictate, Yap Meeting and Yap Snap, wherever
+/// "Ambient": a control next to Dictate, Record Meeting and Snap Whiteboard, wherever
 /// controls can be put.
 ///
-/// A toggle like Yap Meeting. Off while idle; lit, as "Listening", while Ambient
+/// A toggle like Record Meeting. Off while idle; lit, as "Listening", while Ambient
 /// Listening is on. Turning it on runs `YapSetAmbientIntent` in the Yap app: the Live
 /// Activity comes up and Ambient Listening starts in the background. Turning it off
 /// stops Ambient Listening and nothing else: a meeting that is being recorded on top of
@@ -24,18 +24,18 @@ struct YapAmbientControl: ControlWidget {
     var body: some ControlWidgetConfiguration {
         StaticControlConfiguration(kind: Self.kind, provider: Provider()) { isListening in
             ControlWidgetToggle(
-                "Yap Ambient",
+                "Ambient",
                 isOn: isListening,
                 action: YapSetAmbientIntent()
             ) { isOn in
                 Label(isOn ? "Listening" : "Ambient", systemImage: isOn ? "waveform.circle.fill" : "waveform.circle")
             }
-            // Orange like Yap Dictate, the other control that listens. Red is kept for a
-            // recording: Yap Meeting, and the dot in the Live Activity.
+            // Orange like Dictate, the other control that listens. Red is kept for a
+            // recording: Record Meeting, and the dot in the Live Activity.
             .tint(.orange)
         }
-        .displayName("Yap Ambient")
-        .description("Toggle Ambient Listening in a Live Activity without opening Yap.")
+        .displayName("Ambient")
+        .description("Toggle Ambient Listening in a Live Activity without opening the app.")
     }
 
     struct Provider: ControlValueProvider {

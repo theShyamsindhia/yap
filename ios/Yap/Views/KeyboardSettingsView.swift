@@ -7,9 +7,10 @@ import YapCore
 ///
 ///   Setup                     whether the keyboard is added and has Full Access
 ///   Keyboard Sandbox          the keyboard itself, full screen, to try out
+///   Keyboard Mode             Voice-Only, the default, or Native Keyboard (Beta)
 ///   Typing & Autocorrect      what happens to the letters as they are typed
 ///   Touch, Sound & Feedback   clicks, haptics, and the gestures on the keys
-///   Voice & Layout            the deck it opens on and the voice bridge
+///   Voice & Layout            the voice bridge and the keyboard's bar
 ///   Reset                     the keyboard's dictionary, and these settings
 ///
 /// The preferences are `YapKeyboardPreferences` in the shared store. Each change is saved
@@ -29,6 +30,7 @@ struct KeyboardSettingsView: View {
         List {
             setupSection
             sandboxSection
+            modeSection
             typingSection
             feedbackSection
             voiceSection
@@ -134,7 +136,7 @@ struct KeyboardSettingsView: View {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Try Keyboard Sandbox")
                             .foregroundStyle(YapTheme.textPrimary)
-                        Text("Test typing, autocorrect, haptics & voice")
+                        Text("Try the live keyboard, or preview both modes")
                             .font(.footnote)
                             .foregroundStyle(.secondary)
                     }
@@ -144,6 +146,37 @@ struct KeyboardSettingsView: View {
                 .padding(.vertical, 2)
             }
             .accessibilityIdentifier("keyboard_try_sandbox")
+        }
+    }
+
+    // MARK: - Keyboard Mode
+
+    /// Which keyboard Yap Keyboard is. Chosen here and nowhere else: neither keyboard has
+    /// a key that switches to the other. Voice-Only is the default; Native Keyboard is
+    /// marked Beta wherever it is named.
+    private var modeSection: some View {
+        Section {
+            Picker(selection: model.keyboardBinding(\.defaultDeckMode)) {
+                ForEach(YapKeyboardDeckMode.allCases) { mode in
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(mode.displayTitle)
+                        Text(mode.summary)
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
+                    .tag(mode)
+                    .accessibilityIdentifier("keyboard_pref_mode_\(mode.rawValue)")
+                }
+            } label: {
+                EmptyView()
+            }
+            .pickerStyle(.inline)
+            .labelsHidden()
+            .accessibilityIdentifier("keyboard_pref_default_mode")
+        } header: {
+            Text("Keyboard Mode")
+        } footer: {
+            Text("Voice-Only is the default. Native Keyboard is in beta: a full letter keyboard whose Mic key is push-to-talk, so the letters never leave the screen. The typing and touch settings below apply to it.")
         }
     }
 
@@ -192,13 +225,6 @@ struct KeyboardSettingsView: View {
 
     private var voiceSection: some View {
         Section {
-            Picker("Default Keyboard Mode", selection: model.keyboardBinding(\.defaultDeckMode)) {
-                ForEach(YapKeyboardDeckMode.allCases) { mode in
-                    Text(mode.displayTitle).tag(mode)
-                }
-            }
-            .accessibilityIdentifier("keyboard_pref_default_mode")
-
             VoiceBridgeToggleRow()
 
             toggle("Auto-Listen on Keyboard Open", \.autoListenOnKeyboardOpen, id: "auto_listen")

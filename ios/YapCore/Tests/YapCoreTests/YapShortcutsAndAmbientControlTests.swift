@@ -507,7 +507,7 @@ final class YapShortcutsAndAmbientControlTests: XCTestCase {
         let shared = code(try source("Shared/YapLiveActivityAttributes.swift"))
 
         let ambient = block(in: shared, from: "struct YapToggleAmbientIntent: LiveActivityIntent {")
-        XCTAssertTrue(ambient.contains(#"static let title: LocalizedStringResource = "Toggle Ambient Listening""#))
+        XCTAssertTrue(ambient.contains(#"static let title: LocalizedStringResource = "Ambient Listening""#))
         XCTAssertTrue(ambient.contains(
             #""Starts, stops, or toggles Ambient Listening in the background with a Live Activity.""#
         ))
@@ -518,12 +518,12 @@ final class YapShortcutsAndAmbientControlTests: XCTestCase {
         XCTAssertFalse(ambient.contains("runMeeting"))
 
         let meeting = block(in: shared, from: "struct YapToggleMeetingIntent: LiveActivityIntent {")
-        XCTAssertTrue(meeting.contains(#"static let title: LocalizedStringResource = "Toggle Meeting Notes""#))
+        XCTAssertTrue(meeting.contains(#"static let title: LocalizedStringResource = "Record Meeting""#))
         XCTAssertTrue(meeting.contains(
             #""Starts, stops, or toggles meeting recording and notes in the background with a Live Activity.""#
         ))
         XCTAssertTrue(meeting.contains(#"categoryName: "Meetings""#))
-        XCTAssertTrue(meeting.contains(#"Summary("\(\.$action) Meeting Notes")"#))
+        XCTAssertTrue(meeting.contains(#"Summary("\(\.$action) Meeting Recording")"#))
         XCTAssertTrue(meeting.contains("center.runMeeting(requested)"))
         XCTAssertTrue(meeting.contains("kind: YapControlKind.meeting"))
         XCTAssertFalse(meeting.contains("runAmbient"))
@@ -558,11 +558,14 @@ final class YapShortcutsAndAmbientControlTests: XCTestCase {
         XCTAssertEqual(shortcuts.count, 6)
         XCTAssertLessThanOrEqual(shortcuts.count, 10)
 
+        // The short title, and the words every one of its phrases says. For the meeting
+        // those differ: "Record Meeting" names the shortcut, and a phrase that starts with
+        // the action reads "Start Meeting Recording", not "Start Record Meeting".
         let expected = [
-            ("YapToggleAmbientIntent()", "Ambient Listening", "waveform.circle"),
-            ("YapToggleMeetingIntent()", "Meeting Notes", "record.circle")
+            ("YapToggleAmbientIntent()", "Ambient Listening", "waveform.circle", "Ambient Listening"),
+            ("YapToggleMeetingIntent()", "Record Meeting", "record.circle", "Meeting")
         ]
-        for (intent, title, symbol) in expected {
+        for (intent, title, symbol, spoken) in expected {
             let matching = shortcuts.filter { $0.contains("intent: \(intent)") }
             XCTAssertEqual(matching.count, 1, intent)
             guard let shortcut = matching.first else { continue }
@@ -574,7 +577,7 @@ final class YapShortcutsAndAmbientControlTests: XCTestCase {
             for phrase in phrases {
                 // Every phrase has to name the app, and exactly once.
                 XCTAssertEqual(phrase.components(separatedBy: #"\(.applicationName)"#).count - 1, 1, phrase)
-                XCTAssertTrue(phrase.contains(title), phrase)
+                XCTAssertTrue(phrase.contains(spoken), phrase)
             }
             // One that says which of the three: "Start …", "Stop …", "Toggle …".
             XCTAssertTrue(phrases.contains { $0.contains(#"\(\.$action)"#) }, intent)
@@ -590,14 +593,14 @@ final class YapShortcutsAndAmbientControlTests: XCTestCase {
         let control = code(file)
         XCTAssertTrue(control.contains("@available(iOS 18.0, *)\nstruct YapAmbientControl: ControlWidget {"))
         XCTAssertTrue(control.contains("static let kind = YapControlKind.ambient"))
-        XCTAssertTrue(control.contains("\"Yap Ambient\",\n                isOn: isListening,\n                action: YapSetAmbientIntent()"))
+        XCTAssertTrue(control.contains("\"Ambient\",\n                isOn: isListening,\n                action: YapSetAmbientIntent()"))
         XCTAssertTrue(control.contains(
             #"Label(isOn ? "Listening" : "Ambient", systemImage: isOn ? "waveform.circle.fill" : "waveform.circle")"#
         ))
         XCTAssertTrue(control.contains(".tint(.orange)"))
-        XCTAssertTrue(control.contains(#".displayName("Yap Ambient")"#))
+        XCTAssertTrue(control.contains(#".displayName("Ambient")"#))
         XCTAssertTrue(control.contains(
-            #".description("Toggle Ambient Listening in a Live Activity without opening Yap.")"#
+            #".description("Toggle Ambient Listening in a Live Activity without opening the app.")"#
         ))
         XCTAssertTrue(control.contains("YapSharedStore.shared.isControlActive(YapControlKind.ambient)"))
 

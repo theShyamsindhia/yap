@@ -2795,8 +2795,8 @@ final class YapVisualCaptureTests: XCTestCase {
         )
         XCTAssertTrue(control.contains("struct YapCameraControl: ControlWidget"))
         XCTAssertTrue(control.contains("ControlWidgetButton(action: YapCaptureVisualNoteIntent())"))
-        XCTAssertTrue(control.contains(#"Label("Snap Note", systemImage: "camera.viewfinder")"#))
-        XCTAssertTrue(control.contains(#".displayName("Yap Snap")"#))
+        XCTAssertTrue(control.contains(#"Label("Snap Whiteboard", systemImage: "camera.viewfinder")"#))
+        XCTAssertTrue(control.contains(#".displayName("Snap Whiteboard")"#))
         XCTAssertEqual(YapControlKind.camera, "com.yap-dictate.ios.control.camera")
         XCTAssertEqual(Set([YapControlKind.camera, YapControlKind.dictate, YapControlKind.meeting]).count, 3)
         let bundle = try String(
@@ -2816,7 +2816,8 @@ final class YapVisualCaptureTests: XCTestCase {
         let project = try String(
             contentsOf: ios.appendingPathComponent("Yap.xcodeproj/project.pbxproj"), encoding: .utf8
         )
-        XCTAssertEqual(project.components(separatedBy: "YapCameraCaptureIntent.swift in Sources */,").count - 1, 2)
+        // The app, the widget extension and, since Build 9, the locked camera extension.
+        XCTAssertEqual(project.components(separatedBy: "YapCameraCaptureIntent.swift in Sources */,").count - 1, 3)
         XCTAssertEqual(project.components(separatedBy: "YapCameraControl.swift in Sources */,").count - 1, 1)
         XCTAssertFalse(FileManager.default.fileExists(atPath: ios.appendingPathComponent("Yap/Intents/YapCameraCaptureIntent.swift").path))
     }

@@ -24,6 +24,8 @@ struct YapKeycapRenderState {
     var isUppercase: Bool
     var pressed: Set<YapKeyID>
     var displayScale: CGFloat
+    /// What the voice key is doing: the Mic keycap is drawn for it.
+    var voicePhase: YapKeyboardVoicePhase = .ready
 }
 
 /// Draws the key deck with a small pool of layers: one keycap and one glyph per key.
@@ -44,6 +46,8 @@ final class YapKeycapRenderer {
         let secondary = YapStaticTextLayer()
         let icon = YapStaticLayer()
         let iconMask = YapStaticLayer()
+        /// The dot in the Mic key's corner while a tap would leave this app.
+        let badge = YapStaticLayer()
         var keyID: YapKeyID?
         var fill: UIColor = .clear
         var pressedFill: UIColor = .clear
@@ -58,6 +62,7 @@ final class YapKeycapRenderer {
             }
             icon.mask = iconMask
             iconMask.contentsGravity = .resizeAspect
+            badge.isHidden = true
         }
 
         func setHidden(_ hidden: Bool) {
@@ -65,6 +70,7 @@ final class YapKeycapRenderer {
             text.isHidden = hidden
             secondary.isHidden = hidden
             icon.isHidden = hidden
+            if hidden { badge.isHidden = true }
         }
     }
 
@@ -94,6 +100,7 @@ final class YapKeycapRenderer {
             glyphContainer.addSublayer(slot.text)
             glyphContainer.addSublayer(slot.secondary)
             glyphContainer.addSublayer(slot.icon)
+            glyphContainer.addSublayer(slot.badge)
             slots.append(slot)
         }
         for (index, key) in keys.enumerated() {
@@ -153,8 +160,14 @@ final class YapKeycapRenderer {
         // Fill.
         let isShiftOn = key.role == .shift && (state.isShiftHeld || state.shiftState.isUppercase)
         let isAction = key.role == .return && snapshot.returnKey.fill == .systemBlue
+        let mic: YapMicKeyAppearance? = key.role == .mic ? state.voicePhase.micKey : nil
         let glyphColor: UIColor
         switch key.role {
+        case .mic where mic?.isAccentFilled == true:
+            // Live: the one key on the deck that is ever the accent color.
+            slot.fill = YapKeyboardVoiceAccent.fill
+            slot.pressedFill = YapKeyboardVoiceAccent.pressedFill
+            glyphColor = YapKeyboardVoiceAccent.glyph
         case .character, .space:
             slot.fill = palette.keyFill
             slot.pressedFill = palette.keyPressedFill
@@ -200,11 +213,28 @@ final class YapKeycapRenderer {
             cap.shadowPath = nil
         }
 
-        // Glyph. A disabled Return keeps its place and fades its label.
-        let opacity: Float = key.role == .return ? Float(snapshot.returnKey.labelOpacity) : 1
+        // The Mic key's corner dot: a tap opens Yap, or Settings, before anything is heard.
+        if let mic, mic.showsAttentionDot {
+            let side: CGFloat = 6
+            slot.badge.isHidden = false
+            slot.badge.backgroundColor = YapKeyboardVoiceAccent.fill.cgColor
+            slot.badge.cornerRadius = side / 2
+            slot.badge.frame = CGRect(
+                x: (cap.frame.maxX - side - 5).rounded(toScale: state.displayScale),
+                y: (cap.frame.minY + 5).rounded(toScale: state.displayScale),
+                width: side, height: side
+            )
+        } else {
+            slot.badge.isHidden = true
+        }
+
+        // Glyph. A disabled Return keeps its place and fades its label, and so does a Mic
+        // key that is busy starting or formatting.
+        var opacity: Float = key.role == .return ? Float(snapshot.returnKey.labelOpacity) : 1
+        if mic?.emphasis == .dimmed { opacity = 0.4 }
         let symbol = YapKeycapTypography.symbolName(
             for: key.role, shiftState: state.shiftState, isShiftHeld: state.isShiftHeld,
-            returnKeyType: snapshot.returnKey.type
+            returnKeyType: snapshot.returnKey.type, voicePhase: state.voicePhase
         )
         if let symbol {
             slot.text.isHidden = true

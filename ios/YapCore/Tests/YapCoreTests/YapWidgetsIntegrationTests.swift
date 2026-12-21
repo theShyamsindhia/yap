@@ -205,29 +205,46 @@ final class YapWidgetsIntegrationTests: XCTestCase {
         XCTAssertTrue(model.contains("@Published var widgetDestination: YapWidgetLink.Destination? = nil"))
         let open = block(in: model, from: "func open(_ destination: YapWidgetLink.Destination) {")
         for (place, tab) in [
-            ("case .vibes:", "selectedTab = .vibes"), ("case .history:", "selectedTab = .dictate"),
-            ("case .ambient, .visualNotes:", "selectedTab = .ambient"), ("case .compute:", "selectedTab = .settings"),
+            ("case .vibes:", "selectedTab = .vibes"), ("case .history:", "showMeetingsTab(.dictation)"),
+            ("case .ambient, .visualNotes:", "showAmbientTab()"), ("case .compute:", "selectedTab = .settings"),
         ] {
             assertOrder(place, tab, in: open)
         }
+        // Dictations are the second half of the Meetings tab: the link brings that half up,
+        // from the top of the tab, as the Ambient tab is brought up from its top.
+        XCTAssertTrue(open.contains("case .history:\n            showMeetingsTab(.dictation)"))
+        XCTAssertTrue(block(in: model, from: "func showMeetingsTab(_ segment: YapMeetingsSegment, route: YapMeetingsRoute? = nil) {")
+            .contains("selectedTab = .meetings\n        meetingsSegment = segment"))
+        XCTAssertTrue(block(in: model, from: "func showAmbientTab() {").contains("selectedTab = .ambient"))
         // Quick Catch-Up's sheet is not left covering what was asked for.
         XCTAssertTrue(open.contains("isShowingCatchUpSheet = false"))
         XCTAssertTrue(open.contains("widgetDestination = destination == .ambient ? nil : destination"))
 
         // Each tab takes what is meant for it, once, and also when it is first drawn: a
         // link that launched Yap arrives before the tab has been.
-        let takers: [(file: String, takes: String, shows: String)] = [
-            ("Yap/Views/VibesTabView.swift", "guard case .vibes(let day, let focus) = destination else { return }", "open(day: day, focus: focus)"),
-            ("Yap/Views/DictateTabView.swift", "guard case .history(let id) = destination else { return }", "openedDictationID = "),
-            ("Yap/Views/AmbientTabView.swift", "guard case .visualNotes(let id) = destination else { return }", "open(photo: id, scroller: scroller)"),
-            ("Yap/Views/SettingsTabView.swift", "guard destination == .compute else { return }", "isShowingCompute = true"),
+        //
+        // Dictation and Ambient watch the link together with their tab being asked for
+        // from its top (`YapTabNavigation.rootResetToken`), in one handler: a link that
+        // names a dictation or a photo also clears the tab, and the two must not race.
+        let plain = ".onChange(of: model.widgetDestination, initial: true) { _, destination in"
+        let withReset = "), initial: true) { before, request in"
+        let takers: [(file: String, watches: String, takes: String, shows: String)] = [
+            ("Yap/Views/VibesTabView.swift", plain, "guard case .vibes(let day, let focus) = destination else { return }", "open(day: day, focus: focus)"),
+            ("Yap/Views/DictateTabView.swift", withReset, "guard case .history(let id) = request.destination else {", "openedDictationID = id.flatMap"),
+            ("Yap/Views/AmbientTabView.swift", withReset, "guard case .visualNotes(let id) = request.destination else {", "open(photo: id, scroller: scroller)"),
+            ("Yap/Views/SettingsTabView.swift", plain, "guard destination == .compute else { return }", "isShowingCompute = true"),
         ]
         for taker in takers {
             let view = code(try source(taker.file))
-            let taking = block(in: view, from: ".onChange(of: model.widgetDestination, initial: true) { _, destination in")
+            let taking = block(in: view, from: taker.watches)
             assertOrder(taker.takes, "model.widgetDestination = nil", in: taking)
             assertOrder("model.widgetDestination = nil", taker.shows, in: taking)
-            XCTAssertEqual(count(of: ".onChange(of: model.widgetDestination", in: view), 1, taker.file)
+            // One place in each file takes the link.
+            XCTAssertEqual(count(of: "model.widgetDestination = nil", in: view), 1, taker.file)
+            XCTAssertEqual(count(of: "initial: true)", in: view), 1, taker.file)
+            if taker.watches == withReset {
+                XCTAssertTrue(view.contains("destination: model.widgetDestination, reset: model."), taker.file)
+            }
         }
 
         // A day, a dictation or a photo that is gone opens the tab without it.
@@ -345,7 +362,8 @@ final class YapWidgetsIntegrationTests: XCTestCase {
         let phases = project.components(separatedBy: "isa = PBXSourcesBuildPhase;").dropFirst().map {
             $0.components(separatedBy: "runOnlyForDeploymentPostprocessing").first ?? ""
         }
-        XCTAssertEqual(phases.count, 4)
+        // The app, the keyboard, the tests, the widgets and, since Build 9, the locked camera.
+        XCTAssertEqual(phases.count, 5)
         func phase(with file: String) throws -> String {
             let found = phases.filter { $0.contains("/* \(file) in Sources */") }
             XCTAssertEqual(found.count, 1, file)

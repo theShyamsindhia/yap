@@ -4,45 +4,25 @@ import YapCore
 
 // MARK: - State, Metrics & Palette
 
-/// What the voice key is doing. Derived by the host (keyboard extension or in-app sandbox).
-public enum YapKeyboardVoicePhase: Equatable, Sendable {
-    /// The voice bridge is live: hold or tap to dictate without leaving the current app.
-    case ready
-    /// Waiting for Yap to answer. Bounded by `YapBridgeTiming.wakeAckTimeout`, never indefinite.
-    case connecting
-    case listening(hold: Bool)
-    case processing
-    /// Yap is suspended, so the next tap opens it once to take the microphone.
-    case needsWake
-    case needsFullAccess
-
-    public var isListening: Bool {
-        if case .listening = self { return true }
-        return false
-    }
-
-    public var isBusy: Bool {
-        switch self {
-        case .connecting, .listening, .processing: return true
-        case .ready, .needsWake, .needsFullAccess: return false
-        }
-    }
-}
-
 /// Geometry of the SwiftUI part of the keyboard: the bar, the voice deck and its drawers.
 /// The letter keys are measured by `YapKeyLayoutEngine`, from the keyboard's own width.
 public enum YapKeyboardMetrics {
-    public static let barHeight: CGFloat = 38
+    /// The voice-only keyboard's top bar: the status pill and the drawer toggles.
+    public static let barHeight: CGFloat = 44
     public static let keyHeight: CGFloat = 43
     public static let rowGap: CGFloat = 11
-    public static let keyGap: CGFloat = 7
+    public static let keyGap: CGFloat = 6
     public static let topInset: CGFloat = 3
     /// Room for the window picker and five lines of Catch-Up, so a bullet is never cut
     /// through the middle.
     public static let drawerHeight: CGFloat = 128
 
-    /// Dictation deck: bar, voice key, one key row.
-    public static let voiceDeckHeight: CGFloat = 226
+    /// The voice-only keyboard: bar, dictation pad, one row of keys. As tall as the
+    /// system keyboard, so switching to it with Globe does not move the text above.
+    public static let voiceDeckHeight: CGFloat = 268
+    /// The same in landscape on iPhone, without and with a drawer.
+    public static let compactVoiceDeckHeight: CGFloat = 164
+    public static let compactDrawerDeckHeight: CGFloat = 216
     /// Dictation deck with the Catch-Up or Snippets drawer open.
     public static let drawerDeckHeight: CGFloat = voiceDeckHeight + drawerHeight
     /// The width assumed for the letter keys before the keyboard has been laid out once.
@@ -64,7 +44,7 @@ public enum YapKeyboardMetrics {
             )
         }
         if compact {
-            return drawerOpen ? 208 : 156
+            return drawerOpen ? compactDrawerDeckHeight : compactVoiceDeckHeight
         }
         return drawerOpen ? drawerDeckHeight : voiceDeckHeight
     }
@@ -166,6 +146,12 @@ public struct YapKeyboardActions {
     public var onDiscardPending: () -> Void
     /// The Catch-Up window was switched in the drawer; it is remembered everywhere.
     public var onCatchUpWindowChange: ((YapCatchUpWindow) -> Void)?
+    /// The Catch-Up drawer was opened: the host reads the transcript now, if it has not.
+    public var onCatchUpOpen: (() -> Void)?
+    /// A quick punctuation key on the voice-only keyboard: `,` `.` or `?`. The host puts
+    /// it against the word before it (`YapQuickPunctuation`). Without this it is typed as
+    /// any other text.
+    public var onInsertPunctuation: ((String) -> Void)?
     public var onNextKeyboard: (() -> Void)?
     /// Called when the deck changes size, so a keyboard extension can update its height constraint.
     public var onLayoutChange: ((_ isQwerty: Bool, _ drawerOpen: Bool) -> Void)?
@@ -185,6 +171,8 @@ public struct YapKeyboardActions {
         onInsertPending: @escaping () -> Void = {},
         onDiscardPending: @escaping () -> Void = {},
         onCatchUpWindowChange: ((YapCatchUpWindow) -> Void)? = nil,
+        onCatchUpOpen: (() -> Void)? = nil,
+        onInsertPunctuation: ((String) -> Void)? = nil,
         onNextKeyboard: (() -> Void)? = nil,
         onLayoutChange: ((_ isQwerty: Bool, _ drawerOpen: Bool) -> Void)? = nil
     ) {
@@ -202,6 +190,8 @@ public struct YapKeyboardActions {
         self.onInsertPending = onInsertPending
         self.onDiscardPending = onDiscardPending
         self.onCatchUpWindowChange = onCatchUpWindowChange
+        self.onCatchUpOpen = onCatchUpOpen
+        self.onInsertPunctuation = onInsertPunctuation
         self.onNextKeyboard = onNextKeyboard
         self.onLayoutChange = onLayoutChange
     }
@@ -312,17 +302,106 @@ private struct YapRepeatingKey<Label: View>: View {
     }
 }
 
+/// A key that is felt and heard the moment a finger lands and acts when it lifts, like a
+/// key on the system keyboard. A finger that slides well off the key before lifting types
+/// nothing.
+private struct YapMomentaryKey<Label: View>: View {
+    let palette: YapKeyboardPalette
+    var isFunction: Bool = false
+    var insets: EdgeInsets
+    /// Touch-down: the click and the haptic.
+    var onDown: () -> Void = {}
+    let action: () -> Void
+    @ViewBuilder var label: () -> Label
+
+    @State private var isDown = false
+    @State private var isInside = true
+    @State private var size: CGSize = .zero
+
+    /// How far outside its cell a finger may drift and still press the key.
+    private static var slop: CGFloat { 14 }
+
+    var body: some View {
+        label()
+            .foregroundStyle(palette.label)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(YapKeycapShape(palette: palette, isFunction: isFunction, isPressed: isDown && isInside))
+            .padding(insets)
+            .contentShape(Rectangle())
+            .onGeometryChange(for: CGSize.self) { $0.size } action: { size = $0 }
+            .gesture(
+                DragGesture(minimumDistance: 0)
+                    .onChanged { value in
+                        if !isDown {
+                            isDown = true
+                            isInside = true
+                            onDown()
+                        }
+                        let bounds = CGRect(origin: .zero, size: size).insetBy(dx: -Self.slop, dy: -Self.slop)
+                        let inside = size == .zero || bounds.contains(value.location)
+                        if inside != isInside { isInside = inside }
+                    }
+                    .onEnded { _ in
+                        let commits = isDown && isInside
+                        isDown = false
+                        isInside = true
+                        if commits { action() }
+                    }
+            )
+            .accessibilityAddTraits(.isButton)
+            .accessibilityAction { action() }
+    }
+}
+
+/// The dot that says the microphone is open: Yap's orange, breathing. Still, with Reduce
+/// Motion on.
+private struct YapLiveDot: View {
+    var size: CGFloat = 8
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var isDim = false
+
+    var body: some View {
+        Circle()
+            .fill(YapTheme.accent)
+            .frame(width: size, height: size)
+            .overlay {
+                Circle()
+                    .stroke(YapTheme.accent.opacity(0.35), lineWidth: 2)
+                    .scaleEffect(isDim ? 1.9 : 1)
+                    .opacity(isDim ? 0 : 1)
+            }
+            .opacity(isDim ? 0.55 : 1)
+            .onAppear {
+                guard !reduceMotion else { return }
+                withAnimation(.easeInOut(duration: 0.85).repeatForever(autoreverses: true)) {
+                    isDim = true
+                }
+            }
+            .accessibilityHidden(true)
+    }
+}
+
 // MARK: - Keyboard
 
-/// The SwiftUI part of Yap's keyboard: the accessory bar, the voice deck and the Catch-Up
-/// and Snippets drawers. Shared by the real `YapKeyboard` extension (clear background, so
-/// the system's keyboard material shows through) and the in-app sandbox (which paints the
-/// system backdrop color itself).
+/// The SwiftUI part of Yap's keyboard. Shared by the real `YapKeyboard` extension (clear
+/// background, so the system's keyboard material shows through) and the in-app sandbox
+/// (which paints the system backdrop color itself).
 ///
-/// The letter keys are not here. They are one UIKit touch surface,
-/// `YapKeyDeckSurfaceView`, laid over the space this view leaves under the bar by
-/// `YapKeyboardSurfaceController`. The two share a `YapKeyboardTypingSession`: this view
-/// shows its QuickType slots and switches it between voice and letters.
+/// It is one of two keyboards, and which one is a setting (Settings → Keyboard), never a
+/// key: neither has a control that switches to the other.
+///
+///   Voice-Only, the default      a status pill and the Catch-Up and Snippets toggles,
+///                                the dictation pad, and one row of keys: Globe, `,` `.`
+///                                `?`, Space, Delete and Return
+///   Native Keyboard (Beta)       the accessory bar over the letter keys. The letters are
+///                                not here: they are one UIKit touch surface,
+///                                `YapKeyDeckSurfaceView`, laid over the space this view
+///                                leaves under the bar by `YapKeyboardSurfaceController`.
+///                                Dictation is push-to-talk on their own Mic key, and the
+///                                letters stay on screen throughout; the bar becomes the
+///                                recording strip meanwhile.
+///
+/// The two share a `YapKeyboardTypingSession`: this view shows its QuickType slots.
 public struct YapKeyboardView: View {
     private enum Drawer: Equatable {
         case catchUp
@@ -335,15 +414,15 @@ public struct YapKeyboardView: View {
     public var audioLevel: Double
     /// Short transient status for the bar, for example "Inserted" or "Didn't catch that".
     public var note: String?
-    /// A dictation was just inserted: the bar offers Copy and Insert Again for it.
+    /// A dictation was just inserted: the bar offers Undo, Copy and Insert Again for it.
     public var showsResultActions: Bool
     /// A finished dictation is waiting because the cursor may not be where it was asked
     /// for: the bar asks, with Insert and Discard, instead of inserting it blindly.
     public var hasPendingResult: Bool
     public var needsInputModeSwitchKey: Bool
     public var canUndo: Bool
-    /// The last dictation went in without being asked for here (on the way back from
-    /// waking Yap, or from the Action Button): Undo leads the bar until it is used or
+    /// The last dictation went in without being asked for here (from the hardware button
+    /// shortcut, or on the way back from Yap): Undo leads the bar until it is used or
     /// something is typed.
     public var offersUndoFirst: Bool
     public var snippets: [YapSnippet]
@@ -410,7 +489,7 @@ public struct YapKeyboardView: View {
         self._selectedWindow = State(initialValue: defaultCatchUpWindow)
     }
 
-    /// The letter keys are up, not the voice deck.
+    /// Native Keyboard: the letter keys are up.
     private var isQwerty: Bool {
         typing.isDeckActive
     }
@@ -427,7 +506,8 @@ public struct YapKeyboardView: View {
 
     /// Under the letter keys the bar is as tall as the key layout reserves for it.
     private var barHeight: CGFloat {
-        isQwerty ? typing.barHeight : YapKeyboardMetrics.barHeight
+        if isQwerty { return typing.barHeight }
+        return isCompact ? 36 : YapKeyboardMetrics.barHeight
     }
 
     private var keyHeight: CGFloat {
@@ -452,19 +532,26 @@ public struct YapKeyboardView: View {
         )
     }
 
+    /// A drawer is open. Only ever on the voice-only keyboard: over the letters there is
+    /// nowhere for one to go without hiding them.
+    private var openDrawer: Drawer? {
+        isQwerty ? nil : drawer
+    }
+
     public var body: some View {
         VStack(spacing: 0) {
             accessoryBar
 
-            if let drawer, !isQwerty {
-                drawerView(drawer)
+            if let openDrawer {
+                drawerView(openDrawer)
                     .frame(height: isCompact ? nil : YapKeyboardMetrics.drawerHeight)
                     .frame(maxHeight: isCompact ? .infinity : nil)
                     .transition(.opacity)
             }
 
             if isQwerty {
-                // The UIKit key deck is laid over this space and takes its touches.
+                // The UIKit key deck is laid over this space and takes its touches. It is
+                // there the whole time, while dictating included.
                 Color.clear
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .allowsHitTesting(false)
@@ -480,10 +567,10 @@ public struct YapKeyboardView: View {
         .background(paintsBackdrop ? palette.backdrop : Color.clear)
         .environment(\.colorScheme, resolvedScheme)
         .onChange(of: typing.isDeckActive) { _, _ in
-            actions.onLayoutChange?(isQwerty, drawer != nil && !isQwerty)
+            actions.onLayoutChange?(isQwerty, openDrawer != nil)
         }
         .onChange(of: drawer) { _, _ in
-            actions.onLayoutChange?(isQwerty, drawer != nil && !isQwerty)
+            actions.onLayoutChange?(isQwerty, openDrawer != nil)
         }
         .onChange(of: typing.settings.showToolbarExtras) { _, shows in
             // Switched off in Yap with a drawer open: it has no button left to close it.
@@ -491,15 +578,14 @@ public struct YapKeyboardView: View {
                 drawer = nil
             }
         }
-        .onChange(of: phase) { _, newPhase in
-            guard newPhase.isListening else { return }
-            // The bar shows live words while listening, so a drawer would only get in the way.
-            if drawer != nil {
-                drawer = nil
+        .onChange(of: phase, initial: true) { _, newPhase in
+            // The Mic key on the letters is drawn for the same phase the pad is.
+            if typing.voicePhase != newPhase {
+                typing.voicePhase = newPhase
             }
-            // Listening belongs on the voice deck, where the key that finishes it is.
-            if isQwerty {
-                typing.isDeckActive = false
+            // The pad shows the live words while listening: a drawer would only be in the way.
+            if newPhase.isListening, drawer != nil {
+                drawer = nil
             }
         }
         .onChange(of: defaultCatchUpWindow) { _, window in
@@ -510,22 +596,22 @@ public struct YapKeyboardView: View {
         }
     }
 
-    // MARK: - Accessory Bar (QuickType-style)
+    // MARK: - Accessory Bar
 
     /// What the bar is for right now. One thing at a time: it never shows the same control
     /// twice, and never repeats what the voice key already says.
     private enum BarMode {
-        /// Starting or listening: the words so far, and Cancel.
+        /// Starting or listening.
         case capture
         /// A dictation is waiting to be placed: Insert or Discard.
         case pending
-        /// A dictation was just inserted: Copy, Insert Again.
+        /// A dictation was just inserted: Undo, Copy, Insert Again.
         case result
         case standard
     }
 
     private var barMode: BarMode {
-        if phase.isListening || phase == .connecting {
+        if phase.isCapturing {
             return .capture
         }
         if hasPendingResult {
@@ -539,7 +625,7 @@ public struct YapKeyboardView: View {
 
     /// The three QuickType slots, while the letter keys are up and there is something to
     /// suggest. Capture, a waiting dictation, a fresh result or a passing note come first,
-    /// and a field that allows no predictions shows Yap's own controls.
+    /// and a field that allows no predictions shows Yap's own status line.
     private var quickTypeState: YapQuickTypeBarState? {
         guard isQwerty, typing.settings.predictiveBar else { return nil }
         let activity: YapAccessoryBarContent.Activity
@@ -568,8 +654,8 @@ public struct YapKeyboardView: View {
     }
 
     /// Slot 0 keeps what was typed or offers to take a correction back, slot 1 is the best
-    /// candidate, slot 2 the next. A compact toggle at the edge leads back to the voice
-    /// deck, where Catch-Up and Snippets are.
+    /// candidate, slot 2 the next. The three slots are the whole bar: there is no button
+    /// beside them, and none that leaves the letters.
     ///
     /// Hairlines stand between ordinary predictions. The ones on either side of the
     /// candidate that will be applied are hidden, so its capsule stands by itself.
@@ -583,23 +669,8 @@ public struct YapKeyboardView: View {
                 }
                 quickTypeSlot(state.slots[slot], slot: slot)
             }
-            barDivider
-                .opacity(applies[2] ? 0 : 1)
-            Button {
-                typing.feedback.barTap()
-                typing.isDeckActive = false
-            } label: {
-                Image(systemName: "waveform")
-                    .font(.system(size: 17))
-                    .foregroundStyle(palette.secondaryLabel)
-                    .frame(width: 44, height: barHeight)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Voice")
-            .accessibilityIdentifier("yap_keyboard_mode")
         }
-        .padding(.leading, 4)
+        .padding(.horizontal, 4)
         .frame(height: barHeight)
     }
 
@@ -650,14 +721,15 @@ public struct YapKeyboardView: View {
         HStack(spacing: 0) {
             switch barMode {
             case .capture:
-                captureStatus
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.leading, 14)
-                    .padding(.trailing, 8)
-                barButton("Cancel", systemImage: nil, compact: false, isOn: false, identifier: "yap_keyboard_cancel") {
-                    actions.onVoiceCancel()
+                if isQwerty {
+                    recordingStrip
+                } else {
+                    statusPill
+                        .padding(.leading, 10)
+                    Spacer(minLength: 8)
+                    cancelButton
+                        .padding(.trailing, 6)
                 }
-                .padding(.trailing, 6)
 
             case .pending:
                 barText("Dictation ready", identifier: "yap_keyboard_pending_status")
@@ -705,19 +777,37 @@ public struct YapKeyboardView: View {
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
-                // The standing actions make room by shrinking to their symbols.
-                barActionRow(compact: true)
+                // The drawer toggles make room by shrinking to their symbols.
+                drawerToggles(compact: true)
                     .layoutPriority(1)
                     .padding(.trailing, 6)
 
             case .standard:
-                barText(statusText, identifier: "yap_keyboard_status")
+                standardStatus
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.leading, 14)
+                    .padding(.leading, isQwerty ? 14 : 10)
                     .padding(.trailing, 8)
-                barActions
-                    .layoutPriority(1)
-                    .padding(.trailing, 6)
+                HStack(spacing: 0) {
+                    if !isQwerty, canUndo {
+                        // What the keyboard last put in can always be taken back out.
+                        barButton(
+                            "Undo",
+                            systemImage: "arrow.uturn.backward",
+                            compact: true,
+                            isOn: false,
+                            identifier: "yap_keyboard_undo"
+                        ) {
+                            actions.onUndo()
+                        }
+                        if typing.settings.showToolbarExtras { barDivider }
+                    }
+                    ViewThatFits(in: .horizontal) {
+                        drawerToggles(compact: false)
+                        drawerToggles(compact: true)
+                    }
+                }
+                .layoutPriority(1)
+                .padding(.trailing, 6)
             }
         }
         .frame(height: barHeight)
@@ -730,21 +820,158 @@ public struct YapKeyboardView: View {
         }
     }
 
-    private var captureStatus: some View {
-        HStack(spacing: 7) {
+    /// The voice-only keyboard leads with its status pill, or with a passing note in its
+    /// place. Over the letters there is only the note, or what would otherwise go unseen.
+    @ViewBuilder
+    private var standardStatus: some View {
+        if isQwerty {
+            barText(statusText, identifier: "yap_keyboard_status")
+        } else if let note, !note.isEmpty {
+            barText(note, identifier: "yap_keyboard_status")
+                .padding(.leading, 4)
+        } else {
+            statusPill
+        }
+    }
+
+    // MARK: Status Pill
+
+    /// "Bridge Ready", "Tap to Wake", "Listening", "Processing", "Full Access": what a
+    /// press on the pad will do, said once, where the eye lands first. The only color in
+    /// it is the dot, and the dot is only orange while the microphone is open.
+    private var statusPill: some View {
+        HStack(spacing: 6) {
+            statusGlyph
+                .frame(width: 12, height: 12)
+            Text(phase.statusTitle)
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(palette.label)
+                .lineLimit(1)
+                .fixedSize()
+        }
+        .padding(.leading, 9)
+        .padding(.trailing, 11)
+        .frame(height: isCompact ? 24 : 28)
+        .background(Capsule().fill(palette.key))
+        .overlay(
+            Capsule().strokeBorder(
+                phase.statusIsLive ? YapTheme.accent.opacity(0.6) : palette.divider,
+                lineWidth: phase.statusIsLive ? 1 : 1 / max(displayScale, 1)
+            )
+        )
+        .shadow(color: palette.keyShadow, radius: 0, x: 0, y: 1)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(phase.statusTitle)
+        .accessibilityIdentifier("yap_keyboard_status_pill")
+    }
+
+    @ViewBuilder
+    private var statusGlyph: some View {
+        switch phase {
+        case .ready:
+            Circle()
+                .fill(YapTheme.success)
+                .frame(width: 8, height: 8)
+        case .needsWake:
+            // Hollow: the bridge is not up. The accent says a tap is asked for.
+            Circle()
+                .strokeBorder(YapTheme.accent, lineWidth: 1.5)
+                .frame(width: 9, height: 9)
+        case .listening:
+            YapLiveDot(size: 8)
+        case .connecting, .processing:
+            ProgressView()
+                .controlSize(.mini)
+                .tint(palette.secondaryLabel)
+        case .needsFullAccess:
+            Image(systemName: "lock.fill")
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(palette.secondaryLabel)
+        }
+    }
+
+    // MARK: Recording Strip (Native Keyboard)
+
+    /// The bar while a dictation is being taken on the letter keyboard: a live dot, the
+    /// level, the words so far, what ends it, and a way out. The letters stay up under it.
+    ///
+    /// Held: "Release to insert". Hands-free: Done finishes, as a second tap on Mic does.
+    private var recordingStrip: some View {
+        HStack(spacing: 8) {
             if phase.isListening {
-                Circle()
-                    .fill(YapTheme.recording)
-                    .frame(width: 6, height: 6)
-                    .accessibilityHidden(true)
+                YapLiveDot(size: 8)
+            } else {
+                ProgressView()
+                    .controlSize(.mini)
+                    .tint(palette.secondaryLabel)
             }
+            YapWaveformView(
+                level: audioLevel,
+                isActive: phase.isListening,
+                barCount: 9,
+                tint: YapTheme.accent,
+                maxBarHeight: min(20, barHeight - 18),
+                barWidth: 2.5,
+                spacing: 2.5
+            )
+            .accessibilityHidden(true)
             Text(liveText.isEmpty ? (phase.isListening ? "Listening…" : "Starting…") : liveText)
-                .font(.system(size: 16))
+                .font(.system(size: 15))
                 .foregroundStyle(liveText.isEmpty ? palette.secondaryLabel : palette.label)
                 .lineLimit(1)
                 .truncationMode(.head)
+                .frame(maxWidth: .infinity, alignment: .leading)
                 .accessibilityIdentifier("yap_keyboard_live_text")
+            if phase == .listening(hold: true) {
+                Text("Release to insert")
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(palette.secondaryLabel)
+                    .lineLimit(1)
+                    .fixedSize()
+                    .accessibilityIdentifier("yap_keyboard_release_hint")
+            } else if phase == .listening(hold: false) {
+                Button {
+                    typing.feedback.tap()
+                    actions.onVoiceTap()
+                } label: {
+                    Text("Done")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 12)
+                        .frame(height: min(28, barHeight - 10))
+                        .background(Capsule().fill(YapTheme.accent))
+                        .frame(height: barHeight)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Done")
+                .accessibilityHint("Finishes the dictation and inserts it")
+                .accessibilityIdentifier("yap_keyboard_done")
+            }
+            cancelButton
         }
+        .padding(.leading, 12)
+        .padding(.trailing, 4)
+        .accessibilityIdentifier("yap_keyboard_recording_strip")
+    }
+
+    /// Stop listening and keep nothing.
+    private var cancelButton: some View {
+        Button {
+            typing.feedback.tap()
+            actions.onVoiceCancel()
+        } label: {
+            Image(systemName: "xmark.circle.fill")
+                .font(.system(size: 20))
+                .symbolRenderingMode(.hierarchical)
+                .foregroundStyle(palette.secondaryLabel)
+                .frame(width: 36, height: barHeight)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Cancel")
+        .accessibilityHint("Stops the dictation and discards it")
+        .accessibilityIdentifier("yap_keyboard_cancel")
     }
 
     private func barText(_ text: String, identifier: String) -> some View {
@@ -756,9 +983,8 @@ public struct YapKeyboardView: View {
             .accessibilityIdentifier(identifier)
     }
 
-    /// A passing note, or nothing. The voice key says what it does and what it is doing
-    /// ("Hold to talk", "Formatting…"), so the bar does not say it again. On the letter
-    /// keys there is no voice key, and the bar reports what would otherwise go unseen.
+    /// A passing note, or nothing. Over the letters there is no pad to say what the voice
+    /// key is doing, so the bar reports what would otherwise go unseen.
     private var statusText: String {
         if let note, !note.isEmpty {
             return note
@@ -771,21 +997,18 @@ public struct YapKeyboardView: View {
         }
     }
 
-    /// Text actions like the QuickType bar; symbols when the keyboard is too narrow for them.
-    private var barActions: some View {
-        barActionRow(compact: typing.surfaceWidth > 0 && typing.surfaceWidth < 380)
-    }
-
-    private func barActionRow(compact: Bool) -> some View {
-        HStack(spacing: 0) {
-            // "Show Catch-Up & Snippets Bar" in Settings → Keyboard. Off leaves the bar
-            // with the one button that switches between voice and the letters.
-            if typing.settings.showToolbarExtras {
+    /// Catch-Up and Snippets: "Show Catch-Up & Snippets Bar" in Settings → Keyboard, and
+    /// the voice-only keyboard only. Over the letters they would have to hide the keys,
+    /// and the letters never leave the screen.
+    @ViewBuilder
+    private func drawerToggles(compact: Bool) -> some View {
+        if !isQwerty, typing.settings.showToolbarExtras {
+            HStack(spacing: 0) {
                 barButton(
                     "Catch-Up",
                     systemImage: "sparkles",
                     compact: compact,
-                    isOn: drawer == .catchUp && !isQwerty,
+                    isOn: drawer == .catchUp,
                     identifier: "yap_keyboard_catchup"
                 ) {
                     toggleDrawer(.catchUp)
@@ -795,28 +1018,17 @@ public struct YapKeyboardView: View {
                     "Snippets",
                     systemImage: "text.badge.plus",
                     compact: compact,
-                    isOn: drawer == .snippets && !isQwerty,
+                    isOn: drawer == .snippets,
                     identifier: "yap_keyboard_snippets"
                 ) {
                     toggleDrawer(.snippets)
                 }
-                barDivider
-            }
-            barButton(
-                isQwerty ? "Voice" : "ABC",
-                systemImage: nil,
-                compact: compact,
-                isOn: false,
-                identifier: "yap_keyboard_mode"
-            ) {
-                // The deck opens on the field's first layer with Shift as the text needs it.
-                typing.isDeckActive.toggle()
             }
         }
     }
 
-    /// What can be done with the dictation that was just inserted. Undo is here only on the
-    /// letter keys: the voice deck has an Undo key of its own right below.
+    /// What can be done with the dictation that was just inserted: Undo, Copy, Insert
+    /// Again. They shrink to their symbols when the keyboard is too narrow for the words.
     private var resultActions: some View {
         ViewThatFits(in: .horizontal) {
             resultActionRow(compact: false)
@@ -826,6 +1038,18 @@ public struct YapKeyboardView: View {
 
     private func resultActionRow(compact: Bool) -> some View {
         HStack(spacing: 0) {
+            if canUndo {
+                barButton(
+                    "Undo",
+                    systemImage: "arrow.uturn.backward",
+                    compact: compact,
+                    isOn: false,
+                    identifier: "yap_keyboard_result_undo"
+                ) {
+                    actions.onUndo()
+                }
+                barDivider
+            }
             barButton("Copy", systemImage: "doc.on.doc", compact: compact, isOn: false, identifier: "yap_keyboard_result_copy") {
                 actions.onCopyLast()
             }
@@ -838,18 +1062,6 @@ public struct YapKeyboardView: View {
                 identifier: "yap_keyboard_result_insert_again"
             ) {
                 actions.onInsertLastAgain()
-            }
-            if isQwerty, canUndo {
-                barDivider
-                barButton(
-                    "Undo",
-                    systemImage: "arrow.uturn.backward",
-                    compact: compact,
-                    isOn: false,
-                    identifier: "yap_keyboard_result_undo"
-                ) {
-                    actions.onUndo()
-                }
             }
         }
     }
@@ -876,7 +1088,7 @@ public struct YapKeyboardView: View {
             Group {
                 if compact, let systemImage {
                     Image(systemName: systemImage)
-                        .font(.system(size: 16))
+                        .font(.system(size: 16, weight: isOn ? .semibold : .regular))
                 } else {
                     Text(title)
                         .font(.system(size: 15, weight: isOn ? .semibold : .regular))
@@ -887,21 +1099,23 @@ public struct YapKeyboardView: View {
             .foregroundStyle(isOn ? palette.label : palette.secondaryLabel)
             .opacity(isEnabled ? 1 : 0.4)
             .padding(.horizontal, 8)
+            .frame(minWidth: compact ? 36 : nil)
             .frame(height: barHeight)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .disabled(!isEnabled)
         .accessibilityLabel(title)
+        .accessibilityAddTraits(isOn ? .isSelected : [])
         .accessibilityIdentifier(identifier)
     }
 
     private func toggleDrawer(_ target: Drawer) {
-        if isQwerty {
-            typing.isDeckActive = false
-            drawer = target
-        } else {
-            drawer = (drawer == target) ? nil : target
+        let opens = drawer != target
+        drawer = opens ? target : nil
+        if opens, target == .catchUp {
+            // The transcript is read now, the first time it is wanted, and not before.
+            actions.onCatchUpOpen?()
         }
     }
 
@@ -1058,103 +1272,165 @@ public struct YapKeyboardView: View {
         .frame(height: 36)
     }
 
-    // MARK: - Voice Deck
+    // MARK: - Voice-Only Keyboard
 
     private var voiceDeck: some View {
         VStack(spacing: 0) {
-            if !(isCompact && drawer != nil) {
-                voiceKey
+            if !(isCompact && openDrawer != nil) {
+                voicePad
                     .frame(minHeight: 44, maxHeight: .infinity)
             }
-
-            HStack(spacing: 0) {
-                if needsInputModeSwitchKey, let onNextKeyboard = actions.onNextKeyboard {
-                    Button(action: onNextKeyboard) {
-                        Image(systemName: "globe")
-                            .font(.system(size: 20))
-                    }
-                    .buttonStyle(YapKeyStyle(palette: palette, isFunction: true, insets: cellInsets))
-                    .frame(width: 50)
-                    .accessibilityLabel("Next Keyboard")
-                }
-
-                // Takes back exactly what the keyboard last inserted. Holding Delete is
-                // what removes whole words, as on the system keyboard.
-                Button {
-                    typing.feedback.tap()
-                    actions.onUndo()
-                } label: {
-                    HStack(spacing: 5) {
-                        Image(systemName: "arrow.uturn.backward")
-                            .font(.system(size: 16))
-                        Text("Undo")
-                            .font(.system(size: 16))
-                    }
-                    .opacity(canUndo ? 1 : 0.35)
-                }
-                .buttonStyle(YapKeyStyle(palette: palette, isFunction: true, insets: cellInsets))
-                .frame(width: 92)
-                .disabled(!canUndo)
-                .accessibilityLabel("Undo")
-                .accessibilityIdentifier("yap_keyboard_undo")
-
-                Button {
-                    typing.feedback.tap()
-                    actions.onInsertText(" ")
-                } label: {
-                    Text("space")
-                        .font(.system(size: 16))
-                        .foregroundStyle(palette.secondaryLabel)
-                }
-                .buttonStyle(YapKeyStyle(palette: palette, insets: cellInsets))
-                .accessibilityLabel("Space")
-                .accessibilityIdentifier("yap_keyboard_space")
-
-                YapRepeatingKey(
-                    palette: palette,
-                    insets: cellInsets,
-                    action: actions.onDeleteBackward,
-                    acceleratedAction: actions.onDeleteWord,
-                    haptic: { typing.feedback.tap() }
-                ) {
-                    Image(systemName: "delete.left")
-                        .font(.system(size: 21))
-                }
-                .frame(width: 54)
-                .accessibilityLabel("Delete")
-                .accessibilityIdentifier("yap_keyboard_backspace")
-
-                returnKey
-                    .frame(width: 92)
-            }
-            .padding(.horizontal, YapKeyboardMetrics.keyGap / 2)
-            .frame(height: rowCellHeight)
+            utilityStrip
         }
         .padding(.top, YapKeyboardMetrics.topInset - rowGap / 2)
     }
 
-    private var returnKey: some View {
-        Button {
-            typing.feedback.tap()
-            actions.onNewLine()
-        } label: {
-            Image(systemName: "return")
-                .font(.system(size: 20))
+    /// The row under the pad: Globe when the system asks for it, `,` `.` `?`, Space, Delete
+    /// and Return. Keycaps like the system's, clicked and felt as a finger lands.
+    private var utilityStrip: some View {
+        HStack(spacing: 0) {
+            if needsInputModeSwitchKey, let onNextKeyboard = actions.onNextKeyboard {
+                YapMomentaryKey(
+                    palette: palette, isFunction: true, insets: cellInsets,
+                    onDown: { typing.feedback.keyDown(.modifier) },
+                    action: onNextKeyboard
+                ) {
+                    Image(systemName: "globe")
+                        .font(.system(size: 20))
+                }
+                .frame(width: 46)
+                .accessibilityLabel("Next Keyboard")
+                .accessibilityIdentifier("yap_keyboard_globe")
+            }
+
+            ForEach(YapQuickPunctuation.marks, id: \.self) { mark in
+                YapMomentaryKey(
+                    palette: palette, insets: cellInsets,
+                    onDown: { typing.feedback.keyDown(.character) },
+                    action: { insertPunctuation(mark) }
+                ) {
+                    Text(mark)
+                        .font(.system(size: 22))
+                        // A comma and a period sit low in their line: lifted to the key's middle.
+                        .baselineOffset(mark == "?" ? 0 : 5)
+                }
+                .frame(width: isCompact ? 44 : 38)
+                .accessibilityLabel(Self.punctuationName(mark))
+                .accessibilityIdentifier("yap_keyboard_punctuation_\(Self.punctuationName(mark).lowercased().replacingOccurrences(of: " ", with: "_"))")
+            }
+
+            YapMomentaryKey(
+                palette: palette, insets: cellInsets,
+                onDown: { typing.feedback.keyDown(.space) },
+                action: { actions.onInsertText(" ") }
+            ) {
+                Text("space")
+                    .font(.system(size: 16))
+                    .foregroundStyle(palette.secondaryLabel)
+            }
+            .accessibilityLabel("Space")
+            .accessibilityIdentifier("yap_keyboard_space")
+
+            // A tap deletes a character. Held, it repeats, and after a second and a half
+            // goes on to whole words, as on the system keyboard.
+            YapRepeatingKey(
+                palette: palette,
+                insets: cellInsets,
+                action: actions.onDeleteBackward,
+                acceleratedAction: actions.onDeleteWord,
+                haptic: { typing.feedback.keyDown(.delete) }
+            ) {
+                Image(systemName: "delete.left")
+                    .font(.system(size: 21))
+            }
+            .frame(width: 50)
+            .accessibilityLabel("Delete")
+            .accessibilityIdentifier("yap_keyboard_backspace")
+
+            YapMomentaryKey(
+                palette: palette, isFunction: true, insets: cellInsets,
+                onDown: { typing.feedback.keyDown(.modifier) },
+                action: actions.onNewLine
+            ) {
+                Image(systemName: "return")
+                    .font(.system(size: 19))
+            }
+            .frame(width: isCompact ? 84 : 64)
+            .accessibilityLabel("Return")
+            .accessibilityIdentifier("yap_keyboard_return")
         }
-        .buttonStyle(YapKeyStyle(palette: palette, isFunction: true, insets: cellInsets))
-        .accessibilityLabel("Return")
-        .accessibilityIdentifier("yap_keyboard_return")
+        .padding(.horizontal, YapKeyboardMetrics.keyGap / 2)
+        .frame(height: rowCellHeight)
     }
 
-    // MARK: - Voice Key (hold to dictate, tap for hands-free)
+    private func insertPunctuation(_ mark: String) {
+        if let onInsertPunctuation = actions.onInsertPunctuation {
+            onInsertPunctuation(mark)
+        } else {
+            actions.onInsertText(mark)
+        }
+    }
 
-    private var voiceKey: some View {
-        YapKeycapShape(palette: palette, isPressed: isVoiceDown, cornerRadius: 12)
+    private static func punctuationName(_ mark: String) -> String {
+        switch mark {
+        case ",": return "Comma"
+        case ".": return "Period"
+        case "?": return "Question Mark"
+        default: return mark
+        }
+    }
+
+    // MARK: - Dictation Pad (hold to talk, tap for hands-free)
+
+    /// The corner radius of the pad: a keycap's, scaled up to its size.
+    private var padRadius: CGFloat {
+        isCompact ? 16 : 22
+    }
+
+    /// The pad: one large key. Hold it to talk, tap it for hands-free; cold, one tap opens
+    /// Yap to wake the microphone. It is drawn as a keycap, the keyboard's own material,
+    /// lit from above; the accent appears on it only while it is listening.
+    private var voicePad: some View {
+        let shape = RoundedRectangle(cornerRadius: padRadius, style: .continuous)
+        let isLive = phase.isListening
+        return shape
+            .fill(isVoiceDown ? palette.keyPressed : palette.key)
             .overlay {
-                voiceKeyContent
-                    .padding(.horizontal, 16)
+                // Lit from above, as a raised key is: a highlight that fades by the middle.
+                shape
+                    .fill(
+                        LinearGradient(
+                            colors: [Color.white.opacity(resolvedScheme == .dark ? 0.07 : 0.6), .clear],
+                            startPoint: .top,
+                            endPoint: .center
+                        )
+                    )
+                    .opacity(isVoiceDown ? 0 : 1)
                     .allowsHitTesting(false)
             }
+            .overlay {
+                shape
+                    .strokeBorder(
+                        isLive ? YapTheme.accent.opacity(0.85) : palette.divider,
+                        lineWidth: isLive ? 1.5 : 1 / max(displayScale, 1)
+                    )
+                    .allowsHitTesting(false)
+            }
+            .shadow(
+                color: isLive ? YapTheme.accent.opacity(0.28) : Color.black.opacity(resolvedScheme == .dark ? 0.35 : 0.12),
+                radius: isLive ? 7 : 1.5,
+                x: 0,
+                y: isLive ? 0 : 1
+            )
+            .overlay {
+                padContent
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, isCompact ? 4 : 10)
+                    .allowsHitTesting(false)
+            }
+            .scaleEffect(isVoiceDown ? 0.985 : 1)
+            .animation(.snappy(duration: 0.14), value: isVoiceDown)
+            .animation(.snappy(duration: 0.22), value: isLive)
             .contentShape(Rectangle())
             .gesture(
                 DragGesture(minimumDistance: 0)
@@ -1164,7 +1440,7 @@ public struct YapKeyboardView: View {
                 down ? voicePressBegan() : voicePressEnded()
             }
             .accessibilityElement(children: .ignore)
-            .accessibilityLabel(voiceAccessibilityLabel)
+            .accessibilityLabel(phase.micKey.accessibilityLabel)
             .accessibilityAddTraits(.isButton)
             .accessibilityAction { actions.onVoiceTap() }
             .accessibilityIdentifier("yap_keyboard_dictate_button")
@@ -1176,11 +1452,12 @@ public struct YapKeyboardView: View {
     private func voicePressBegan() {
         holdTask?.cancel()
         isHolding = false
+        typing.feedback.tap()
         holdTask = Task { @MainActor in
             try? await Task.sleep(for: .milliseconds(Int(YapBridgeTiming.holdThreshold * 1000)))
             guard !Task.isCancelled else { return }
             isHolding = true
-            typing.feedback.tap()
+            typing.feedback.holdBegan()
             actions.onVoiceHoldBegan()
         }
     }
@@ -1192,95 +1469,165 @@ public struct YapKeyboardView: View {
             isHolding = false
             actions.onVoiceHoldEnded()
         } else {
-            typing.feedback.tap()
             actions.onVoiceTap()
         }
     }
 
-    private var voiceAccessibilityLabel: String {
+    @ViewBuilder
+    private var padContent: some View {
         switch phase {
-        case .ready: return "Dictate. Hold to talk, or double tap for hands-free."
-        case .connecting: return "Starting dictation"
-        case .listening: return "Finish dictation and insert"
-        case .processing: return "Formatting dictation"
-        case .needsWake: return "Wake Yap"
-        case .needsFullAccess: return "Allow Full Access in Settings"
+        case .ready:
+            padIdle(
+                symbol: phase.micKey.symbolName,
+                showsDot: false,
+                title: nil,
+                caption: "Hold to Talk  ·  Tap for Hands-Free"
+            )
+        case .needsWake:
+            padIdle(
+                symbol: phase.micKey.symbolName,
+                showsDot: true,
+                title: "Open Yap to Wake Mic",
+                caption: "One tap, then come straight back and hold to talk"
+            )
+        case .needsFullAccess:
+            padIdle(
+                symbol: phase.micKey.symbolName,
+                showsDot: true,
+                title: "Allow Full Access",
+                caption: "Settings → Keyboards → Yap Keyboard"
+            )
+        case .connecting:
+            padProgress(caption: "Starting…")
+        case .processing:
+            padProgress(caption: "Processing…")
+        case .listening(let hold):
+            padListening(hold: hold)
+        }
+    }
+
+    /// The glyph in its well. A dot in the well's corner says a press leaves this app
+    /// first, exactly as it does on the letter keyboard's Mic key.
+    private func padGlyph(_ symbol: String, showsDot: Bool) -> some View {
+        let side: CGFloat = isCompact ? 34 : 50
+        return ZStack {
+            Circle()
+                .fill(palette.label.opacity(resolvedScheme == .dark ? 0.10 : 0.06))
+            Circle()
+                .strokeBorder(palette.divider, lineWidth: 1 / max(displayScale, 1))
+            Image(systemName: symbol)
+                .font(.system(size: isCompact ? 16 : 22, weight: .medium))
+                .foregroundStyle(palette.label)
+        }
+        .frame(width: side, height: side)
+        .overlay(alignment: .topTrailing) {
+            if showsDot {
+                Circle()
+                    .fill(YapTheme.accent)
+                    .frame(width: 9, height: 9)
+                    .overlay(Circle().strokeBorder(palette.key, lineWidth: 1.5))
+                    .offset(x: 1, y: -1)
+            }
         }
     }
 
     @ViewBuilder
-    private var voiceKeyContent: some View {
-        switch phase {
-        case .ready:
-            voiceIdle(symbol: "mic.fill", title: nil, caption: "Hold to talk  ·  Tap for hands-free")
-        case .connecting:
-            voiceProgress(caption: "Starting…")
-        case .processing:
-            voiceProgress(caption: "Formatting…")
-        case .listening(let hold):
-            VStack(spacing: isCompact ? 4 : 10) {
-                YapWaveformView(
-                    level: audioLevel,
-                    isActive: true,
-                    barCount: 13,
-                    tint: palette.label,
-                    maxBarHeight: isCompact ? 18 : 30,
-                    barWidth: 3,
-                    spacing: 4
-                )
-                HStack(spacing: 6) {
-                    Circle()
-                        .fill(YapTheme.recording)
-                        .frame(width: 6, height: 6)
-                    Text(hold ? "Release to insert" : "Tap to finish")
-                        .font(.system(size: 13))
-                        .foregroundStyle(palette.secondaryLabel)
-                }
+    private func padIdle(symbol: String, showsDot: Bool, title: String?, caption: String) -> some View {
+        if isCompact {
+            HStack(spacing: 12) {
+                padGlyph(symbol, showsDot: showsDot)
+                padLabels(title: title, caption: caption, alignment: .leading)
             }
-        case .needsWake:
-            voiceIdle(
-                symbol: "mic.fill",
-                title: "Tap to wake Yap",
-                caption: "Opens Yap for a moment to turn on the microphone"
-            )
-        case .needsFullAccess:
-            voiceIdle(
-                symbol: "lock.fill",
-                title: "Allow Full Access in Settings",
-                caption: "Settings → Keyboards → Yap Keyboard → Allow Full Access"
-            )
+        } else {
+            VStack(spacing: title == nil ? 10 : 7) {
+                HStack(spacing: 14) {
+                    // Warm, the microphone sits in a level meter at rest: the same bars
+                    // that move once it is listening. Cold there is no level to show.
+                    if title == nil { padRestingLevel(mirrored: true) }
+                    padGlyph(symbol, showsDot: showsDot)
+                    if title == nil { padRestingLevel(mirrored: false) }
+                }
+                padLabels(title: title, caption: caption, alignment: .center)
+            }
         }
     }
 
-    private func voiceIdle(symbol: String, title: String?, caption: String) -> some View {
-        VStack(spacing: isCompact ? 2 : 6) {
-            Image(systemName: symbol)
-                .font(.system(size: title == nil ? 26 : 20))
-                .foregroundStyle(palette.label)
+    /// Bar heights of the level meter at rest, from the microphone outward.
+    private static let restingLevel: [CGFloat] = [14, 22, 10, 17, 8, 12, 6, 8, 4]
+
+    /// One side of the resting level meter, fading away from the microphone.
+    private func padRestingLevel(mirrored: Bool) -> some View {
+        let heights = mirrored ? Array(Self.restingLevel.reversed()) : Self.restingLevel
+        let count = heights.count
+        return HStack(alignment: .center, spacing: 3.5) {
+            ForEach(Array(heights.enumerated()), id: \.offset) { index, height in
+                // How far this bar is from the microphone, 0 at the well and 1 at the edge.
+                let distance = Double(mirrored ? count - 1 - index : index) / Double(max(count - 1, 1))
+                Capsule()
+                    .fill(palette.label.opacity(0.22 - 0.15 * distance))
+                    .frame(width: 3, height: height)
+            }
+        }
+        .frame(height: 24)
+        .accessibilityHidden(true)
+    }
+
+    private func padLabels(title: String?, caption: String, alignment: HorizontalAlignment) -> some View {
+        VStack(alignment: alignment, spacing: 2) {
             if let title {
                 Text(title)
-                    .font(.system(size: 16, weight: .medium))
+                    .font(.system(size: 16, weight: .semibold))
                     .foregroundStyle(palette.label)
                     .lineLimit(1)
                     .minimumScaleFactor(0.8)
             }
-            if !isCompact || title == nil {
-                Text(caption)
-                    .font(.system(size: 13))
-                    .foregroundStyle(palette.secondaryLabel)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.7)
-            }
+            Text(caption)
+                .font(.system(size: 13, weight: title == nil ? .medium : .regular))
+                .foregroundStyle(palette.secondaryLabel)
+                .lineLimit(1)
+                .minimumScaleFactor(0.7)
         }
     }
 
-    private func voiceProgress(caption: String) -> some View {
+    private func padProgress(caption: String) -> some View {
         VStack(spacing: isCompact ? 4 : 10) {
             ProgressView()
                 .tint(palette.label)
             Text(caption)
-                .font(.system(size: 13))
+                .font(.system(size: 13, weight: .medium))
                 .foregroundStyle(palette.secondaryLabel)
+        }
+    }
+
+    /// Listening: the level across the pad, the words so far under it, and what ends it.
+    private func padListening(hold: Bool) -> some View {
+        VStack(spacing: isCompact ? 3 : 7) {
+            YapWaveformView(
+                level: audioLevel,
+                isActive: true,
+                barCount: isCompact ? 21 : 27,
+                tint: YapTheme.accent,
+                maxBarHeight: isCompact ? 16 : 34,
+                barWidth: 3,
+                spacing: 3.5
+            )
+            if !isCompact {
+                // The end of what has been heard: the newest words are the ones watched.
+                Text(liveText.isEmpty ? "Listening…" : YapLiveTranscriptTail.tail(of: liveText))
+                    .font(.system(size: 15))
+                    .foregroundStyle(liveText.isEmpty ? palette.secondaryLabel : palette.label)
+                    .lineLimit(2)
+                    .truncationMode(.head)
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: .infinity)
+                    .accessibilityIdentifier("yap_keyboard_live_text")
+            }
+            HStack(spacing: 6) {
+                YapLiveDot(size: 6)
+                Text(hold ? "Release to insert" : "Tap to finish")
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(palette.secondaryLabel)
+            }
         }
     }
 }

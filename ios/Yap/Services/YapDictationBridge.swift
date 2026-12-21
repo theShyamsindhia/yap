@@ -5,14 +5,29 @@ import UIKit
 import WidgetKit
 import YapCore
 
-/// The four tabs, in tab bar order: Ambient, Dictate, Vibes, Settings. Yap opens on
-/// Ambient. The keyboard's page, which used to be a tab of its own (raw value `2`), is in
-/// Settings (`YapSettingsRoute.keyboard`).
+/// The four tabs, in tab bar order: Ambient, Meetings, Vibes, Settings. Yap opens on
+/// Ambient. Dictation, which used to be a tab of its own (raw value `0`), is the second
+/// half of the Meetings tab (`YapMeetingsSegment.dictation`). The keyboard's page, which
+/// used to be a tab too (raw value `2`), is in Settings (`YapSettingsRoute.keyboard`).
 enum YapTab: Int, Hashable, CaseIterable {
     case ambient = 1
-    case dictate = 0
+    case meetings = 0
     case vibes = 4
     case settings = 3
+}
+
+/// The two halves of the Meetings tab, switched between at its top.
+enum YapMeetingsSegment: String, Hashable, CaseIterable {
+    case meetings = "Meetings"
+    case dictation = "Dictation"
+}
+
+/// A page of the Meetings tab, pushed on `YapAppModel.meetingsNavigation`.
+enum YapMeetingsRoute: Hashable {
+    /// The workspace of the meeting being recorded.
+    case live
+    /// One meeting, by its id in the library.
+    case meeting(String)
 }
 
 /// A page of Settings that can be opened from outside it: by a link
@@ -78,6 +93,19 @@ final class YapAppModel: ObservableObject {
     static let shared = YapAppModel()
 
     @Published var selectedTab: YapTab = .ambient
+    /// Which half of the Meetings tab is showing.
+    @Published var meetingsSegment: YapMeetingsSegment = .meetings
+    /// What is pushed in the Meetings tab. Kept here, like `settingsPath`, so a link can
+    /// replace it: a link to the tab itself leaves no meeting's page from before on top
+    /// of it (`showMeetingsTab`).
+    @Published var meetingsNavigation = YapTabNavigation<YapMeetingsRoute>()
+    /// What is pushed in the Ambient tab. A link to that tab empties it (`showAmbientTab`).
+    @Published var ambientNavigation = YapTabNavigation<VibeRoute>()
+    /// The action items ticked off, and titles and notes given to meetings from the Mac.
+    @Published private(set) var meetingAnnotations = YapMeetingAnnotations()
+    /// Meetings a paired Mac would have sent, for looking at the library with. Only ever
+    /// filled by a Debug build's "Load Sample" menu.
+    @Published private(set) var sampleMacMeetings: [YapVibesMeeting] = []
     /// What is pushed in the Settings tab, the page on screen last.
     @Published var settingsPath: [YapSettingsRoute] = []
     @Published var history: [YapDictationItem] = []
@@ -214,6 +242,8 @@ final class YapAppModel: ObservableObject {
     let notifier = YapLocalNotifier.shared
     /// What the Vibes tab shows; follows this model and `sync`.
     let vibes = YapVibesModel()
+    /// What the Meetings and Ambient tabs list; follows this model and `vibes`.
+    let library = YapEditorialLibraryModel()
     private let moodAnalyzer = YapMoodAnalyzer()
     /// Remembers when each Ambient Alert rule last fired.
     private var alertEngine = YapAmbientAlertEngine()
@@ -342,6 +372,7 @@ final class YapAppModel: ObservableObject {
         self.turns = loadedTurns
         self.meetings = store.loadMeetings()
         self.bookmarks = store.loadBookmarks()
+        self.meetingAnnotations = store.loadMeetingAnnotations()
         self.learnedCorrections = store.loadActiveLearnedCorrections()
         self.keyboardPreferences = store.loadKeyboardPreferences()
         self.selectedCatchUpWindow = loadedSettings.defaultCatchUpWindow
@@ -416,6 +447,7 @@ final class YapAppModel: ObservableObject {
         notifier.activate()
         vibes.attach(to: self)
         YapVisualCaptureService.shared.attach(to: self)
+        library.attach(to: self)
         setupWidgetReloads()
 
         let info = Bundle.main.infoDictionary
@@ -770,7 +802,13 @@ final class YapAppModel: ObservableObject {
 
         switch host {
         case "dictate":
-            selectedTab = .dictate
+            if YapKeyboardWakeLink.request(from: url) == .wakeOnly {
+                // Yap Keyboard asked for the microphone and nothing else (`wake=1`): warm
+                // the bridge and show the way back. See `YapKeyboardWakeReturn.swift`.
+                handleKeyboardWake()
+                break
+            }
+            showMeetingsTab(.dictation)
             if value("source") == "keyboard" {
                 // Cold wake from Yap Keyboard: take the microphone now, keep it warm, and let
                 // the user go straight back to the app they were typing in.
@@ -813,6 +851,11 @@ final class YapAppModel: ObservableObject {
             openSettings(YapSettingsRoute(linkName: name))
         case "camera":
             YapVisualCaptureService.shared.openCamera(from: .link)
+        case "meeting", "meetings":
+            // The Meetings tab, on its list. `yap://meeting/live` opens the workspace of
+            // the meeting being recorded, when there is one.
+            let page = url.pathComponents.first(where: { $0 != "/" })?.lowercased()
+            showMeetingsTab(.meetings, route: page == "live" && activeMeeting != nil ? .live : nil)
         case "vibes", "history", "ambient", "compute":
             // From a widget: a place in Yap, and what to show there.
             if let destination = YapWidgetLink.destination(for: url) {
@@ -824,7 +867,15 @@ final class YapAppModel: ObservableObject {
             YapNeuralPipeline.runSelfTest()
         #endif
         case YapLiveActivityAction.markMoment.rawValue:
-            selectedTab = .ambient
+            // The mark is made in the session that is running: a meeting's is on the
+            // Meetings tab, Ambient Listening's on the Ambient tab. The live workspace
+            // stays open, since the mark is counted there; another meeting's page does not,
+            // and neither does a day's or a meeting's page pushed on the Ambient tab.
+            if activeMeeting != nil {
+                showMeetingsTab(.meetings, route: meetingsNavigation.path == [.live] ? .live : nil)
+            } else {
+                showAmbientTab()
+            }
             markMoment()
         case YapLiveActivityAction.stopSession.rawValue:
             stopLiveSession()
@@ -844,15 +895,41 @@ final class YapAppModel: ObservableObject {
             // Tapping the Live Activity itself: show the session it belongs to.
             if case .completed(_, _, let completion) = islandDictation,
                completion.kind == .meetingSaved || completion.title == YapDictationCompletion.nothingRecordedTitle {
-                selectedTab = .ambient
+                // "Meeting Saved": the list it was saved to.
+                showMeetingsTab(.meetings)
             } else if islandDictation != nil {
-                selectedTab = .dictate
+                showMeetingsTab(.dictation)
+            } else if activeMeeting != nil {
+                // The meeting being recorded: its live workspace.
+                showMeetingsTab(.meetings, route: .live)
+            } else if isAmbientListening {
+                showAmbientTab()
             } else {
-                selectedTab = (activeMeeting != nil || isAmbientListening) ? .ambient : .dictate
+                showMeetingsTab(.dictation)
             }
         default:
             break
         }
+    }
+
+    /// Brings the Meetings tab forward on one of its halves: the meetings themselves, or
+    /// Dictation. `route` is a page of the tab to open on top.
+    ///
+    /// Whatever was pushed there before is replaced, as `openSettings` replaces it: with
+    /// no `route` the tab is shown from its top. A link to the tab (`yap://meetings`,
+    /// `yap://dictate`, the Live Activity's tap) used to arrive under the meeting that
+    /// had been open when Yap was last looked at.
+    func showMeetingsTab(_ segment: YapMeetingsSegment, route: YapMeetingsRoute? = nil) {
+        selectedTab = .meetings
+        meetingsSegment = segment
+        meetingsNavigation.show(route)
+    }
+
+    /// Brings the Ambient tab forward from its top: a day's or a meeting's page that was
+    /// pushed there is not left over what a link asked for.
+    func showAmbientTab() {
+        selectedTab = .ambient
+        ambientNavigation.show()
     }
 
     /// Brings Settings forward on `route`, or on its first page for `nil` or a page that
@@ -879,9 +956,11 @@ final class YapAppModel: ObservableObject {
         case .vibes:
             selectedTab = .vibes
         case .history:
-            selectedTab = .dictate
+            // Dictation is the top of the Meetings tab: no meeting's page is left over it.
+            showMeetingsTab(.dictation)
         case .ambient, .visualNotes:
-            selectedTab = .ambient
+            // The timeline, where a photo is opened from, and not a page pushed on it.
+            showAmbientTab()
         case .compute:
             selectedTab = .settings
             // Compute is shown from the top of Settings, whatever page was open there.
@@ -2116,7 +2195,7 @@ final class YapAppModel: ObservableObject {
     /// instead: Ambient Listening is turned on from here, on the Ambient tab.
     func startAmbientInForeground() {
         yapLog(.app, "ambient.foreground_fallback")
-        selectedTab = .ambient
+        showAmbientTab()
         guard !isAmbientListening else { return }
         toggleAmbientListening()
     }
@@ -2494,12 +2573,125 @@ final class YapAppModel: ObservableObject {
     }
 
     /// The microphone could not be had in the background and iOS has brought Yap forward
-    /// instead: the meeting is started from here, on the Ambient tab.
+    /// instead: the meeting is started from here, on the Meetings tab.
     func startMeetingInForeground() {
         yapLog(.app, "meeting.foreground_fallback")
-        selectedTab = .ambient
+        showMeetingsTab(.meetings)
         guard activeMeeting == nil else { return }
         toggleMeetingRecording()
+    }
+
+    /// "Record" on the Meetings tab: starts a meeting, under `title` when one was typed.
+    /// Returns whether a meeting is being recorded afterwards. It is not when a dictation
+    /// has the microphone, or the meeting before is still being saved; the reason is in
+    /// `ambientStatusMessage`.
+    @discardableResult
+    func startMeeting(titled title: String) -> Bool {
+        guard activeMeeting == nil else { return true }
+        toggleMeetingRecording()
+        guard activeMeeting != nil else { return false }
+        renameActiveMeeting(title)
+        return true
+    }
+
+    // MARK: - A Meeting After It Was Recorded
+
+    /// Gives a meeting another title: the one being recorded, one recorded earlier, or one
+    /// from the Mac (which keeps its own title on the Mac).
+    func renameMeeting(id: String, to title: String) {
+        if let active = activeMeeting, YapMeetingLibrary.localID(active.id) == id {
+            renameActiveMeeting(title)
+            return
+        }
+        meetingAnnotations = store.renameMeeting(id: id, to: title)
+        meetings = store.loadMeetings()
+    }
+
+    /// Saves a meeting's notes. The meeting being recorded keeps them as it goes.
+    func setMeetingNotes(id: String, _ notes: String) {
+        if var active = activeMeeting, YapMeetingLibrary.localID(active.id) == id {
+            guard active.notes != notes else { return }
+            active.notes = notes
+            activeMeeting = active
+            if let index = meetings.firstIndex(where: { $0.id == active.id }) {
+                meetings[index] = active
+                store.saveMeetings(meetings)
+            }
+            return
+        }
+        meetingAnnotations = store.setMeetingNotes(id: id, notes)
+        meetings = store.loadMeetings()
+    }
+
+    /// Saves the notes of a meeting recorded here, by the meeting's own id: the live
+    /// workspace's editor, which knows which meeting it was opened for.
+    ///
+    /// The meeting does not have to be the one being recorded still. Stop ends the
+    /// recording at once, and notes typed a moment before it, or while the Live Activity
+    /// stopped the meeting from outside, are written to the meeting in the list
+    /// (`YapMeetingNotesSave`). `setMeetingNotes(id:_:)` is for a meeting's own page.
+    func saveMeetingNotes(_ notes: String, forSessionID id: UUID) {
+        var active = activeMeeting
+        var all = meetings
+        let isListChanged = YapMeetingNotesSave.apply(notes, toSessionID: id, active: &active, meetings: &all)
+        if active != activeMeeting {
+            activeMeeting = active
+        }
+        guard isListChanged else { return }
+        meetings = all
+        store.saveMeetings(all)
+    }
+
+    /// "+ 12:34" in the live workspace: a line in the notes that starts with where the
+    /// recording is now. Returns the notes with it.
+    @discardableResult
+    func stampActiveMeetingNotes() -> String? {
+        guard let active = activeMeeting else { return nil }
+        let stamp = "[\(YapEditorialFormat.clock(meetingElapsed() ?? 0))] "
+        let notes = active.notes
+        let next = notes.isEmpty || notes.hasSuffix("\n") ? notes + stamp : notes + "\n" + stamp
+        setMeetingNotes(id: YapMeetingLibrary.localID(active.id), next)
+        YapHaptics.light()
+        return next
+    }
+
+    func isActionCompleted(_ key: String) -> Bool {
+        meetingAnnotations.completedActions.contains(key)
+    }
+
+    /// Ticks an action item off, or back on.
+    func toggleActionCompleted(_ key: String) {
+        meetingAnnotations = store.setActionCompleted(key, !isActionCompleted(key))
+        YapHaptics.light()
+    }
+
+    /// Removes a meeting recorded on this iPhone, with its transcript and its marks. A
+    /// meeting from the Mac is the Mac's to delete.
+    func deleteMeeting(id: String) {
+        guard let uuid = YapMeetingLibrary.sessionID(fromLocalID: id), activeMeeting?.id != uuid else { return }
+        meetings.removeAll { $0.id == uuid }
+        store.saveMeetings(meetings)
+        for bookmark in bookmarks where bookmark.sessionId == uuid {
+            store.deleteBookmark(id: bookmark.id)
+        }
+        bookmarks = store.loadBookmarks()
+        YapWidgetReloader.shared.note(.bookmarksChanged)
+        deleteTurns(turns.filter { $0.sessionId == uuid })
+    }
+
+    /// Marks a moment that has already passed: "Bookmark" on an Ambient moment's drawer.
+    /// A second tap takes the mark away again.
+    func toggleBookmark(on episode: YapAmbientEpisode) {
+        if episode.bookmarks.isEmpty {
+            store.appendBookmark(YapMomentBookmark(timestamp: episode.start, source: .ambient, offsetSeconds: 0))
+        } else {
+            for bookmark in episode.bookmarks {
+                store.deleteBookmark(id: bookmark.id)
+            }
+        }
+        bookmarks = store.loadBookmarks()
+        YapWidgetReloader.shared.note(.bookmarksChanged)
+        YapHaptics.light()
     }
 
     /// Reads the microphone's level a few times a second while a meeting is recorded,
@@ -2754,12 +2946,23 @@ final class YapAppModel: ObservableObject {
     }
 
     #if DEBUG
-    /// Replaces the timeline with a scripted conversation. Debug builds only: it overwrites
-    /// whatever was captured, so it must never ship.
+    /// Replaces the timeline with three scripted days: Ambient moments with quiet between
+    /// them, meetings with decisions, action items and marks, and two meetings as a paired
+    /// Mac would have sent them. Debug builds only: it overwrites whatever was captured,
+    /// so it must never ship.
     func seedSampleConversation() {
-        let sample = YapSharedStore.makeSampleConversation(now: Date())
-        store.saveTurns(sample)
+        let sample = YapSampleLibrary.make(now: Date())
+        store.saveTurns(sample.turns)
         turns = store.loadTurns()
+        // The meetings recorded for real stay; the sample's go in front of them.
+        let kept = meetings.filter { meeting in !sample.sessions.contains { $0.title == meeting.title } }
+        meetings = (sample.sessions + kept).sorted { $0.startedAt > $1.startedAt }
+        store.saveMeetings(meetings)
+        store.clearBookmarks()
+        sample.bookmarks.forEach(store.appendBookmark)
+        bookmarks = store.loadBookmarks()
+        sampleMacMeetings = sample.macMeetings
+        YapWidgetReloader.shared.note(.bookmarksChanged)
         recapEngine.clearCache()
         refreshCatchUp()
         YapWidgetReloader.shared.note(.turnPersisted)
@@ -2772,6 +2975,7 @@ final class YapAppModel: ObservableObject {
         store.clearBookmarks()
         turns = []
         bookmarks = []
+        sampleMacMeetings = []
         recapEngine.clearCache()
         refreshCatchUp()
         YapWidgetReloader.shared.note(.turnPersisted)
@@ -2780,6 +2984,15 @@ final class YapAppModel: ObservableObject {
 
     func deleteTurn(_ turn: YapTranscriptTurn) {
         store.deleteTurn(id: turn.id)
+        turns = store.loadTurns()
+        recapEngine.clearCache()
+        refreshCatchUp()
+        YapWidgetReloader.shared.note(.turnPersisted)
+    }
+
+    /// Removes several turns at once: a whole Ambient moment.
+    func deleteTurns(_ removing: [YapTranscriptTurn]) {
+        store.deleteTurns(ids: removing.map(\.id))
         turns = store.loadTurns()
         recapEngine.clearCache()
         refreshCatchUp()

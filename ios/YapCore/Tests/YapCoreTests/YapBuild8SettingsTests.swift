@@ -151,8 +151,9 @@ final class YapBuild8SettingsTests: XCTestCase {
 
     func testDeckModesAreNamedForThePicker() {
         XCTAssertEqual(YapKeyboardDeckMode.allCases, [.voice, .abc])
-        XCTAssertEqual(YapKeyboardDeckMode.voice.displayTitle, "Voice Deck")
-        XCTAssertEqual(YapKeyboardDeckMode.abc.displayTitle, "ABC Keyboard")
+        // Renamed in Build 9: the letters are a keyboard of their own, and in beta.
+        XCTAssertEqual(YapKeyboardDeckMode.voice.displayTitle, "Voice-Only")
+        XCTAssertEqual(YapKeyboardDeckMode.abc.displayTitle, "Native Keyboard (Beta)")
         XCTAssertEqual(YapKeyboardDeckMode.abc.id, "abc")
     }
 

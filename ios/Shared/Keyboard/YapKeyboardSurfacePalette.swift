@@ -1,6 +1,23 @@
 import UIKit
 import YapCore
 
+/// Which process the keyboard's code is running in.
+public enum YapKeyboardHost {
+    /// True in `YapKeyboard.appex`, false in the Yap app's sandbox. An extension has a
+    /// fraction of an app's memory, so a few things are done more cheaply there.
+    public static let isAppExtension: Bool = Bundle.main.bundleURL.pathExtension == "appex"
+}
+
+/// The one accent on the keys: Yap's orange `#FF6B2C`, and only for what is live. A Mic
+/// key that is listening is filled with it; nothing else on the deck ever is.
+public enum YapKeyboardVoiceAccent {
+    public static let fill = UIColor(red: 1.0, green: 0.420, blue: 0.173, alpha: 1)
+    public static let pressedFill = UIColor(red: 0.90, green: 0.36, blue: 0.13, alpha: 1)
+    /// The glyph on the accent.
+    public static let glyph = UIColor.white
+}
+
+
 /// The accessibility settings the key deck draws differently for. A plain value so a
 /// palette can be resolved for any combination, not only the one the device is in.
 public struct YapKeyboardAccessibility: Equatable, Sendable {
@@ -289,11 +306,15 @@ public enum YapKeycapTypography {
     ///   system's return arrow, as it does on iOS 27; one a field has named (`Go`,
     ///   `Search`, `Send`, `Done`, `Next`, `Join`, `Route`) keeps its word. Nil for a
     ///   caller that only asks about the other keys.
+    ///   - voicePhase: what the voice key is doing. The Mic keycap shows it: a microphone
+    ///     when a hold dictates right here, an arrow out of the app when a tap first has to
+    ///     open Yap, a waveform while it is listening (`YapKeyboardVoicePhase.micKey`).
     public static func symbolName(
         for role: YapKeyRole,
         shiftState: YapShiftState,
         isShiftHeld: Bool,
-        returnKeyType: YapReturnKeyType? = nil
+        returnKeyType: YapReturnKeyType? = nil,
+        voicePhase: YapKeyboardVoicePhase = .ready
     ) -> String? {
         switch role {
         case .shift:
@@ -301,7 +322,7 @@ public enum YapKeycapTypography {
             return isShiftHeld || shiftState.isUppercase ? "shift.fill" : "shift"
         case .delete: return "delete.left"
         case .globe: return "globe"
-        case .mic: return "mic.fill"
+        case .mic: return voicePhase.micKey.symbolName
         case .return: return returnKeyType == .default ? "return" : nil
         default: return nil
         }

@@ -107,6 +107,17 @@ final class YapVisualCaptureService: ObservableObject {
                 }
             }
             .store(in: &subscriptions)
+        // The locked camera is told which meeting is being recorded as soon as that changes,
+        // and once now. A meeting can start or end with Yap off screen, from the Action
+        // Button or the Live Activity, and the camera opened next must name the right one
+        // in its photos.
+        app.$activeMeeting
+            .map { $0?.id }
+            .removeDuplicates()
+            .sink { meetingId in
+                YapLockedCameraHandoff.publishContext(meetingId: meetingId)
+            }
+            .store(in: &subscriptions)
         // The capture intent asks here. One that ran before this line is answered now.
         YapCameraLaunchRequests.shared.install { [weak self] in
             self?.openCamera(from: .intent)
@@ -177,8 +188,11 @@ final class YapVisualCaptureService: ObservableObject {
 
     enum CameraSource: String {
         case ambientTab = "ambient_tab"
+        case meetingsTab = "meetings_tab"
         case intent
         case link
+        /// "Open Yap" in the locked camera.
+        case lockedCamera = "locked_camera"
     }
 
     func openCamera(from source: CameraSource) {
@@ -201,14 +215,24 @@ final class YapVisualCaptureService: ObservableObject {
     /// Stores what the camera just took and returns the new moment, already in the timeline.
     /// Its text is read afterwards and arrives through `moments`. `nil` when the data is
     /// not a photo or could not be written.
+    ///
+    /// - Parameter capturedAt: when the photo was taken, for one that was not taken just
+    ///   now: a photo from the locked camera is brought in the next time Yap runs, and
+    ///   belongs in the timeline where it was taken. `nil` is now.
+    /// - Parameter meetingId: the meeting the photo was taken in, for one that says so
+    ///   itself: a photo from the locked camera names the meeting that was being recorded
+    ///   as it was taken, and stays that meeting's when it is brought in after the meeting
+    ///   has ended. `nil` is the meeting being recorded now, if any.
     @discardableResult
     func capture(
         photoData: Data,
         kind: YapVisualMomentKind,
-        useAsDayCover: Bool = false
+        useAsDayCover: Bool = false,
+        capturedAt: Date? = nil,
+        meetingId recordedMeetingId: UUID? = nil
     ) async -> YapVisualMoment? {
         let startedAt = Date()
-        let meetingId = app?.activeMeeting?.id
+        let meetingId = YapCaptureAttribution.meetingId(recorded: recordedMeetingId, active: app?.activeMeeting?.id)
         // "Save Snaps to Photos" is settled now, as the shutter is pressed, and not once
         // the photo has been prepared: Privacy Lock coming on in between calls the copy
         // off for good, even when the lock is off again by the time the photo is ready.
@@ -224,7 +248,7 @@ final class YapVisualCaptureService: ObservableObject {
         }
 
         let moment = YapVisualMoment(
-            capturedAt: startedAt,
+            capturedAt: capturedAt ?? startedAt,
             kind: kind,
             meetingId: meetingId,
             useAsDayCover: useAsDayCover || kind == .dayCover,

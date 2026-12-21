@@ -1,7 +1,17 @@
 import SwiftUI
 import YapCore
 
-struct DictateTabView: View {
+/// What a link asked of Dictation: a dictation to open, and how many times the Meetings
+/// tab was asked for from its top (`YapTabNavigation.rootResetToken`).
+private struct DictationLinkRequest: Equatable {
+    var destination: YapWidgetLink.Destination?
+    var reset: Int
+}
+
+/// Dictation, the second half of the Meetings tab: the microphone, what is being heard,
+/// and what was dictated. It has no navigation stack of its own; the Meetings tab's is
+/// the one it pushes a dictation onto.
+struct DictateContentView: View {
     @EnvironmentObject private var model: YapAppModel
     @EnvironmentObject private var sync: YapSyncManager
     @State private var toast: String? = nil
@@ -15,75 +25,83 @@ struct DictateTabView: View {
 
     /// How long a touch has to stay down to count as a hold instead of a tap.
     private static let holdThreshold: Duration = .milliseconds(220)
-    /// The dictation the Recent Dictations widget was tapped on.
+    /// The dictation being read in full: one tapped in the list, or the one the Recent
+    /// Dictations widget was tapped on.
     @State private var openedDictationID: UUID?
+    @State private var query = ""
+    @FocusState private var searchFocused: Bool
 
     var body: some View {
-        NavigationStack {
-            List {
-                if model.showsReturnToAppHint {
-                    returnToAppSection
-                }
+        List {
+            if model.showsReturnToAppHint {
+                returnToAppRow
+            }
 
-                dictateSection
+            dictateRow
 
-                if let banner = model.dictationStatusBanner {
-                    bannerSection(banner)
-                }
+            if let banner = model.dictationStatusBanner {
+                bannerRow(banner)
+            }
 
-                if isLive {
-                    liveSection
-                }
+            if isLive {
+                liveRow
+            }
 
-                recentSection
-            }
-            .listStyle(.insetGrouped)
-            .navigationTitle("Dictate")
-            .navigationBarTitleDisplayMode(.large)
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button {
-                        isShowingSnippets = true
-                    } label: {
-                        Image(systemName: "text.badge.plus")
-                    }
-                    .accessibilityLabel("Snippets")
-                    .accessibilityIdentifier("dictate_snippets_button")
+            recentSection
+        }
+        .listStyle(.plain)
+        .scrollContentBackground(.hidden)
+        .scrollDismissesKeyboard(.interactively)
+        .environment(\.defaultMinListRowHeight, 1)
+        .yapEditorialCanvas()
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button {
+                    isShowingSnippets = true
+                } label: {
+                    Image(systemName: "text.badge.plus")
                 }
+                .accessibilityLabel("Snippets")
+                .accessibilityIdentifier("dictate_snippets_button")
             }
-            .sheet(isPresented: $isShowingSnippets) {
-                DictateSnippetsSheet { message in
-                    show(message)
-                }
-                .environmentObject(model)
-                .presentationDetents([.medium, .large])
+        }
+        .sheet(isPresented: $isShowingSnippets) {
+            DictateSnippetsSheet { message in
+                show(message)
             }
-            .overlay(alignment: .top) {
-                if let toast {
-                    Text(toast)
-                        .font(.footnote.weight(.medium))
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 8)
-                        .background(.regularMaterial, in: Capsule())
-                        .padding(.top, 6)
-                        .transition(.move(edge: .top).combined(with: .opacity))
-                }
+            .environmentObject(model)
+            .presentationDetents([.medium, .large])
+        }
+        .overlay(alignment: .top) {
+            if let toast {
+                YapEditorialToast(message: toast)
+                    .padding(.top, 6)
             }
-            .animation(.snappy(duration: 0.2), value: toast)
-            .task {
-                // So the caption under the microphone says where a dictation would go now.
-                sync.checkComputeIfStale()
-            }
-            .navigationDestination(item: $openedDictationID) { id in
-                if let item = model.history.first(where: { $0.id == id }) {
-                    DictationDetailView(item: item)
-                }
+        }
+        .animation(.snappy(duration: 0.2), value: toast)
+        .task {
+            // So the caption under the microphone says where a dictation would go now.
+            sync.checkComputeIfStale()
+        }
+        .navigationDestination(item: $openedDictationID) { id in
+            if let item = model.history.first(where: { $0.id == id }) {
+                DictationDetailView(item: item)
             }
         }
         // `yap://history`, and `?id=` for one dictation in full. Asked for again when this
-        // tab is first drawn: a link that launched Yap got here before the tab did.
-        .onChange(of: model.widgetDestination, initial: true) { _, destination in
-            guard case .history(let id) = destination else { return }
+        // half is first drawn: a link that launched Yap got here before it did. One
+        // handler for the link and for the tab being asked for from its top, so which
+        // comes first is never left to chance.
+        .onChange(of: DictationLinkRequest(
+            destination: model.widgetDestination, reset: model.meetingsNavigation.rootResetToken
+        ), initial: true) { before, request in
+            guard case .history(let id) = request.destination else {
+                // `yap://dictate`: the microphone, not under a dictation opened earlier.
+                if request.reset != before.reset {
+                    openedDictationID = nil
+                }
+                return
+            }
             model.widgetDestination = nil
             // One that has been deleted since the widget was drawn, or none: the list.
             openedDictationID = id.flatMap { id in
@@ -105,26 +123,38 @@ struct DictateTabView: View {
         (isAppDictation || model.isPolishingDictation) && !model.livePartialText.isEmpty
     }
 
+    /// A row that sits straight on the canvas: no fill, no separator of the list's own.
+    private func canvasRow<Content: View>(
+        top: CGFloat = 0, bottom: CGFloat = 0, @ViewBuilder _ content: () -> Content
+    ) -> some View {
+        content()
+            .listRowBackground(Color.clear)
+            .listRowSeparator(.hidden)
+            .listRowInsets(EdgeInsets(
+                top: top, leading: YapEditorialPalette.margin, bottom: bottom, trailing: YapEditorialPalette.margin
+            ))
+    }
+
     // MARK: - Opened By Yap Keyboard
 
     /// Shown only while Yap is on screen because the keyboard woke it. The voice bridge's
     /// own switch and settings are in Settings → Keyboard.
-    private var returnToAppSection: some View {
-        Section {
-            HStack(spacing: 8) {
-                Circle()
-                    .fill(YapTheme.recording)
-                    .frame(width: 8, height: 8)
-                    .accessibilityHidden(true)
+    private var returnToAppRow: some View {
+        canvasRow(top: 10) {
+            HStack(spacing: 10) {
+                YapPulsingDot()
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Listening")
-                        .font(.body.weight(.medium))
+                        .font(.yap(16, .semibold, relativeTo: .body))
                     // Finishing from the keyboard tells Yap which field the text is for.
                     Text("Head back to your app and tap Done there")
-                        .font(.subheadline)
+                        .font(.yap(14, relativeTo: .subheadline))
                         .foregroundStyle(.secondary)
                 }
+                Spacer(minLength: 0)
             }
+            .padding(14)
+            .yapEditorialCard()
             .accessibilityElement(children: .combine)
             .accessibilityLabel("Listening — head back to your app and tap Done there")
             .accessibilityIdentifier("home_return_to_app")
@@ -133,9 +163,9 @@ struct DictateTabView: View {
 
     // MARK: - Dictate
 
-    private var dictateSection: some View {
-        Section {
-            VStack(spacing: 10) {
+    private var dictateRow: some View {
+        canvasRow(top: 22, bottom: 14) {
+            VStack(spacing: 12) {
                 // A tap starts a hands-free dictation and another tap finishes it. Holding
                 // dictates for as long as the finger is down. The button is the tap; the
                 // gesture beside it only watches for a hold.
@@ -159,23 +189,22 @@ struct DictateTabView: View {
                                 level: model.audioLevel,
                                 isActive: true,
                                 barCount: 17,
-                                tint: YapTheme.textPrimary,
+                                tint: YapEditorialPalette.ink,
                                 maxBarHeight: 22
                             )
                             .transition(.opacity)
                         } else {
                             Text("Tap or Hold to Dictate")
-                                .font(.headline)
+                                .font(.yap(17, .semibold, relativeTo: .headline))
+                                .tracking(-0.2)
                                 .transition(.opacity)
                         }
                     }
-                    .frame(height: 24)
+                    .frame(minHeight: 24)
 
                     HStack(spacing: 6) {
                         if isAppDictation {
-                            Circle()
-                                .fill(YapTheme.recording)
-                                .frame(width: 7, height: 7)
+                            YapPulsingDot(size: 7)
                                 .transition(.scale.combined(with: .opacity))
                         } else if model.isPolishingDictation || sync.isOffloadingDictation {
                             ProgressView()
@@ -184,7 +213,7 @@ struct DictateTabView: View {
                         }
                         Text(caption)
                     }
-                    .font(.footnote)
+                    .font(.yap(13, relativeTo: .footnote))
                     .foregroundStyle(.secondary)
                     .accessibilityIdentifier("home_dictate_caption")
 
@@ -195,15 +224,10 @@ struct DictateTabView: View {
                 }
             }
             .frame(maxWidth: .infinity)
-            .padding(.top, 10)
-            .padding(.bottom, 6)
             .animation(.snappy(duration: 0.2), value: isAppDictation)
             .animation(.snappy(duration: 0.2), value: model.isPolishingDictation)
             .animation(.snappy(duration: 0.2), value: sync.isOffloadingDictation)
             .animation(.snappy(duration: 0.2), value: model.settings.autoPasteToMacEnabled)
-            // The control sits straight on the page, like the record area in Voice Memos.
-            .listRowBackground(Color.clear)
-            .listRowInsets(EdgeInsets())
         }
     }
 
@@ -272,11 +296,12 @@ struct DictateTabView: View {
                     .lineLimit(1)
                     .minimumScaleFactor(0.8)
             }
-            .font(.caption.weight(.medium))
+            .font(.yap(12, .medium, relativeTo: .caption1, limit: 1.25))
             .foregroundStyle(.secondary)
-            .padding(.horizontal, 10)
-            .padding(.vertical, 5)
-            .background(Color(uiColor: .tertiarySystemFill), in: Capsule())
+            .padding(.horizontal, 11)
+            .frame(minHeight: 30)
+            .background(YapEditorialPalette.control, in: Capsule())
+            .overlay { Capsule().strokeBorder(YapEditorialPalette.hairline, lineWidth: 0.5) }
             .contentShape(Capsule())
         }
         .buttonStyle(.plain)
@@ -310,116 +335,179 @@ struct DictateTabView: View {
 
     // MARK: - Error Banner
 
-    private func bannerSection(_ banner: String) -> some View {
-        Section {
+    private func bannerRow(_ banner: String) -> some View {
+        canvasRow(bottom: 10) {
             HStack(alignment: .firstTextBaseline, spacing: 10) {
                 Label(banner, systemImage: "exclamationmark.circle")
-                    .font(.subheadline)
+                    .font(.yap(14, relativeTo: .subheadline))
                     .foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, alignment: .leading)
                 Button {
                     model.dictationStatusBanner = nil
                 } label: {
                     Image(systemName: "xmark")
-                        .font(.footnote.weight(.semibold))
+                        .font(.yap(13, .semibold, relativeTo: .footnote, limit: 1.2))
                         .foregroundStyle(.secondary)
-                        .frame(width: 28, height: 28)
+                        .frame(width: 32, height: 32)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.borderless)
                 .accessibilityLabel("Dismiss")
                 .accessibilityIdentifier("home_banner_dismiss")
             }
+            .padding(.leading, 14)
+            .padding(.trailing, 6)
+            .padding(.vertical, 8)
+            .yapEditorialCard()
         }
     }
 
     // MARK: - Live Transcript
 
-    private var liveSection: some View {
-        Section {
-            Text(model.livePartialText)
-                .font(.body)
-                .foregroundStyle(.secondary)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .accessibilityIdentifier("home_transcript_text")
-            if model.isPolishingDictation {
-                // The words are in; the formatting models and the polish are at work.
-                HStack(spacing: 8) {
-                    ProgressView()
-                        .controlSize(.small)
-                    Text("Polishing…")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
+    private var liveRow: some View {
+        canvasRow(bottom: 10) {
+            VStack(alignment: .leading, spacing: 10) {
+                Text(model.livePartialText)
+                    .font(.yap(16, relativeTo: .body))
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .accessibilityIdentifier("home_transcript_text")
+                if model.isPolishingDictation {
+                    // The words are in; the formatting models and the polish are at work.
+                    HStack(spacing: 8) {
+                        ProgressView()
+                            .controlSize(.small)
+                        Text("Polishing…")
+                            .font(.yap(13, relativeTo: .footnote))
+                            .foregroundStyle(.secondary)
+                    }
+                    .accessibilityElement(children: .combine)
+                    .accessibilityIdentifier("home_polishing_row")
                 }
-                .accessibilityElement(children: .combine)
-                .accessibilityIdentifier("home_polishing_row")
             }
+            .padding(14)
+            .yapEditorialCard()
         }
     }
 
     // MARK: - Recent
 
+    /// The newest thirty, or every dictation the search matches.
+    private var shownHistory: [YapDictationItem] {
+        let needle = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !needle.isEmpty else { return Array(model.history.prefix(30)) }
+        return model.history.filter {
+            $0.formattedText.range(of: needle, options: [.caseInsensitive, .diacriticInsensitive]) != nil
+        }
+    }
+
+    @ViewBuilder
     private var recentSection: some View {
-        Section {
-            if model.history.isEmpty {
+        canvasRow(top: 14, bottom: 8) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Text("Recent")
+                    .font(.yap(22, .bold, relativeTo: .title2, limit: 1.3))
+                    .tracking(-0.4)
+                    .accessibilityAddTraits(.isHeader)
+                if !model.history.isEmpty {
+                    YapCountBadge(count: model.history.count)
+                }
+                Spacer(minLength: 0)
+            }
+        }
+
+        if model.history.isEmpty {
+            canvasRow(bottom: 24) {
                 Text("Dictations from Yap, Yap Keyboard, the Action Button and your Mac appear here.")
-                    .font(.subheadline)
+                    .font(.yap(14, relativeTo: .subheadline))
                     .foregroundStyle(.secondary)
-            } else {
-                ForEach(model.history.prefix(30)) { item in
-                    NavigationLink {
-                        DictationDetailView(item: item)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        } else {
+            canvasRow(bottom: 6) {
+                YapEditorialSearchField(prompt: "Search dictations", text: $query, isFocused: $searchFocused)
+                    .accessibilityIdentifier("dictate_search_field")
+            }
+
+            let shown = shownHistory
+            if shown.isEmpty {
+                canvasRow(top: 18, bottom: 24) {
+                    Text("No dictation matches “\(query)”.")
+                        .font(.yap(14, relativeTo: .subheadline))
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+            ForEach(Array(shown.enumerated()), id: \.element.id) { index, item in
+                canvasRow {
+                    Button {
+                        openedDictationID = item.id
                     } label: {
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text(item.formattedText)
-                                .font(.body)
-                                .lineLimit(4)
-                            HStack(spacing: 5) {
-                                Image(systemName: item.source.symbolName)
-                                    .imageScale(.small)
-                                Text(rowCaption(for: item))
-                                    .lineLimit(1)
-                                    .truncationMode(.tail)
+                        VStack(spacing: 0) {
+                            if index > 0 {
+                                YapHairline(faint: true)
                             }
-                            .font(.footnote)
-                            .foregroundStyle(.secondary)
+                            HStack(alignment: .center, spacing: 10) {
+                                VStack(alignment: .leading, spacing: 5) {
+                                    Text(item.formattedText)
+                                        .font(.yap(16, relativeTo: .body))
+                                        .foregroundStyle(YapEditorialPalette.ink)
+                                        .lineLimit(4)
+                                        .multilineTextAlignment(.leading)
+                                    HStack(spacing: 5) {
+                                        Image(systemName: item.source.symbolName)
+                                            .imageScale(.small)
+                                        Text(rowCaption(for: item))
+                                            .lineLimit(1)
+                                            .truncationMode(.tail)
+                                    }
+                                    .font(.yap(12, relativeTo: .caption1).monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                                }
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                Image(systemName: "chevron.right")
+                                    .font(.yap(11, .semibold, relativeTo: .caption2, limit: 1.2))
+                                    .foregroundStyle(.quaternary)
+                                    .accessibilityHidden(true)
+                            }
+                            .padding(.vertical, 12)
                         }
-                        .padding(.vertical, 2)
+                        .contentShape(Rectangle())
                     }
-                    .swipeActions(edge: .trailing) {
-                        Button(role: .destructive) {
-                            model.deleteHistoryItem(item)
-                        } label: {
-                            Label("Delete", systemImage: "trash")
-                        }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("dictate_recent_row")
+                }
+                .swipeActions(edge: .trailing) {
+                    Button(role: .destructive) {
+                        model.deleteHistoryItem(item)
+                    } label: {
+                        Label("Delete", systemImage: "trash")
                     }
-                    .swipeActions(edge: .leading) {
-                        Button {
-                            model.copyToClipboard(item.formattedText)
-                            show("Copied")
-                        } label: {
-                            Label("Copy", systemImage: "doc.on.doc")
-                        }
-                        .tint(Color(uiColor: .systemGray))
+                }
+                .swipeActions(edge: .leading) {
+                    Button {
+                        model.copyToClipboard(item.formattedText)
+                        show("Copied")
+                    } label: {
+                        Label("Copy", systemImage: "doc.on.doc")
                     }
-                    .contextMenu {
-                        Button {
-                            model.copyToClipboard(item.formattedText)
-                            show("Copied")
-                        } label: {
-                            Label("Copy", systemImage: "doc.on.doc")
-                        }
-                        ShareLink(item: item.formattedText)
-                        Button(role: .destructive) {
-                            model.deleteHistoryItem(item)
-                        } label: {
-                            Label("Delete", systemImage: "trash")
-                        }
+                    .tint(Color(uiColor: .systemGray))
+                }
+                .contextMenu {
+                    Button {
+                        model.copyToClipboard(item.formattedText)
+                        show("Copied")
+                    } label: {
+                        Label("Copy", systemImage: "doc.on.doc")
+                    }
+                    ShareLink(item: item.formattedText)
+                    Button(role: .destructive) {
+                        model.deleteHistoryItem(item)
+                    } label: {
+                        Label("Delete", systemImage: "trash")
                     }
                 }
             }
-        } header: {
-            Text("Recent")
         }
     }
 
@@ -580,6 +668,8 @@ struct DictationDetailView: View {
             }
         }
         .listStyle(.insetGrouped)
+        .scrollContentBackground(.hidden)
+        .yapEditorialCanvas()
         .navigationTitle("Dictation")
         .navigationBarTitleDisplayMode(.inline)
     }

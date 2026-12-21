@@ -1,3 +1,4 @@
+import AVKit
 import SwiftUI
 import UIKit
 import YapCore
@@ -281,6 +282,8 @@ struct YapVisualMomentDetailView: View {
     @State private var isConfirmingDelete = false
     @State private var isEditingCaption = false
     @State private var captionDraft = ""
+    /// Plays the clip, when this is one.
+    @State private var player: AVPlayer?
 
     var body: some View {
         NavigationStack {
@@ -296,7 +299,7 @@ struct YapVisualMomentDetailView: View {
                 }
             }
             .background(YapTheme.background)
-            .navigationTitle(visual.moment(momentID)?.kind.displayLabel ?? "Photo")
+            .navigationTitle(visual.moment(momentID)?.displayLabel ?? "Photo")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
@@ -311,6 +314,7 @@ struct YapVisualMomentDetailView: View {
             if visual.captioningID == momentID {
                 visual.finishVoiceCaption()
             }
+            player?.pause()
         }
         .accessibilityIdentifier("visual_detail_view")
     }
@@ -394,35 +398,38 @@ struct YapVisualMomentDetailView: View {
                 }
             }
 
-            Section {
-                Toggle(isOn: Binding(
-                    get: { moment.useAsDayCover },
-                    set: { visual.setDayCover(moment, $0) }
-                )) {
-                    YapRowLabel("Use as Vibes Cover", systemImage: "sparkles")
+            // A day's cover is a picture: a clip is not offered as one.
+            if !moment.isVideo {
+                Section {
+                    Toggle(isOn: Binding(
+                        get: { moment.useAsDayCover },
+                        set: { visual.setDayCover(moment, $0) }
+                    )) {
+                        YapRowLabel("Use as Vibes Cover", systemImage: "sparkles")
+                    }
+                    .accessibilityIdentifier("visual_detail_cover_toggle")
+                } footer: {
+                    // With "Real-Photo Day Covers" off the switch still keeps the choice, and
+                    // the line under it says that Vibes does not show it, and where to change
+                    // that.
+                    Text(YapPhotoCoverCopy.detailFooter(
+                        day: moment.capturedAt.formatted(.dateTime.weekday(.wide).month().day()),
+                        useRealPhotoDayCovers: model.settings.useRealPhotoDayCovers
+                    ))
+                    .accessibilityIdentifier("visual_detail_cover_footer")
                 }
-                .accessibilityIdentifier("visual_detail_cover_toggle")
-            } footer: {
-                // With "Real-Photo Day Covers" off the switch still keeps the choice, and
-                // the line under it says that Vibes does not show it, and where to change
-                // that.
-                Text(YapPhotoCoverCopy.detailFooter(
-                    day: moment.capturedAt.formatted(.dateTime.weekday(.wide).month().day()),
-                    useRealPhotoDayCovers: model.settings.useRealPhotoDayCovers
-                ))
-                .accessibilityIdentifier("visual_detail_cover_footer")
             }
 
             Section {
-                if let url = model.store.visualMomentImageURL(for: moment) {
+                if let url = model.store.visualMomentVideoURL(for: moment) ?? model.store.visualMomentImageURL(for: moment) {
                     ShareLink(item: url) {
-                        YapRowLabel("Share Photo", systemImage: "square.and.arrow.up")
+                        YapRowLabel(moment.isVideo ? "Share Clip" : "Share Photo", systemImage: "square.and.arrow.up")
                     }
                 }
                 Button(role: .destructive) {
                     isConfirmingDelete = true
                 } label: {
-                    Label("Delete Photo", systemImage: "trash")
+                    Label(moment.isVideo ? "Delete Clip" : "Delete Photo", systemImage: "trash")
                         .foregroundStyle(YapTheme.danger)
                 }
                 .accessibilityIdentifier("visual_detail_delete")
@@ -434,13 +441,16 @@ struct YapVisualMomentDetailView: View {
                 filename: moment.imageFilename, maxPixel: YapVisualImageProcessor.maxLongEdge
             )
         }
-        .confirmationDialog("Delete Photo?", isPresented: $isConfirmingDelete, titleVisibility: .visible) {
-            Button("Delete Photo", role: .destructive) {
+        .confirmationDialog(moment.isVideo ? "Delete Clip?" : "Delete Photo?", isPresented: $isConfirmingDelete, titleVisibility: .visible) {
+            Button(moment.isVideo ? "Delete Clip" : "Delete Photo", role: .destructive) {
+                player?.pause()
                 visual.delete(moment)
                 dismiss()
             }
         } message: {
-            Text("The photo and the text read from it are removed from this iPhone. This can't be undone.")
+            Text(moment.isVideo
+                ? "The clip and the text read from it are removed from this iPhone. This can't be undone."
+                : "The photo and the text read from it are removed from this iPhone. This can't be undone.")
         }
         .alert("Caption", isPresented: $isEditingCaption) {
             TextField("What is this?", text: $captionDraft)
@@ -454,7 +464,25 @@ struct YapVisualMomentDetailView: View {
     @ViewBuilder
     private func photo(_ moment: YapVisualMoment) -> some View {
         let shape = RoundedRectangle(cornerRadius: 18, style: .continuous)
-        if let image {
+        if let video = moment.video, let url = model.store.visualMomentVideoURL(for: moment) {
+            // The clip itself, with the system's own controls.
+            VideoPlayer(player: player)
+                .aspectRatio(
+                    video.pixelWidth > 0 && video.pixelHeight > 0
+                        ? CGFloat(video.pixelWidth) / CGFloat(video.pixelHeight) : 4 / 3,
+                    contentMode: .fit
+                )
+                .frame(maxWidth: .infinity)
+                .frame(maxHeight: 460)
+                .clipShape(shape)
+                .onAppear {
+                    if player == nil {
+                        player = AVPlayer(url: url)
+                    }
+                }
+                .accessibilityLabel("\(moment.displayLabel), \(video.durationLabel)")
+                .accessibilityIdentifier("visual_detail_video")
+        } else if let image {
             Image(uiImage: image)
                 .resizable()
                 .scaledToFit()
@@ -477,7 +505,11 @@ struct YapVisualMomentDetailView: View {
             let title = (model.meetings.first { $0.id == meetingId } ?? model.activeMeeting.flatMap { $0.id == meetingId ? $0 : nil })?.title
             parts.append(title.map { $0.isEmpty ? "Meeting" : $0 } ?? "Meeting")
         }
-        if model.sync.isPaired {
+        if let video = moment.video {
+            // A clip stays on this iPhone, and says whether it has sound.
+            parts.append(video.durationLabel)
+            parts.append(video.hasAudio ? "Kept on this iPhone" : "No sound · kept on this iPhone")
+        } else if model.sync.isPaired {
             let name = model.sync.state.macName ?? "your Mac"
             parts.append(moment.isSyncedToMac ? "Saved on \(name)" : "Waiting to sync")
         }

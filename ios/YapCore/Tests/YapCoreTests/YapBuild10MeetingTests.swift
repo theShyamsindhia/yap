@@ -1843,7 +1843,7 @@ final class YapBuild10MeetingTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(detail.components(separatedBy: "minHeight: 44").count - 1, 5)
 
         // Who spoke is on the page only while the lock is off...
-        let page = block(in: detail, from: "private func page(_ entry: YapMeetingLibraryEntry) -> some View {")
+        let page = block(in: detail, from: "private func pageLayout(_ entry: YapMeetingLibraryEntry) -> some View {")
         XCTAssertTrue(page.contains("if !isPrivacyLocked {\n                        speakersCard("))
         XCTAssertEqual(detail.components(separatedBy: "speakersCard(").count - 1, 2, "declared once, drawn once")
         // ...the lock takes down everything that names a speaker or quotes one...
@@ -1864,7 +1864,10 @@ final class YapBuild10MeetingTests: XCTestCase {
         XCTAssertTrue(library.contains("let photos = isPrivacyLocked ? [] : (entry.uuid.flatMap { photosByMeeting[$0] } ?? [])"))
         // Every row of the Meetings list wears the meeting's cover.
         XCTAssertTrue(code(try source("Yap/Views/MeetingsTabView.swift")).contains("YapEditorialCoverSleeve(meeting: entry, style: .crispThumb)"))
-        XCTAssertTrue(detail.contains("YapEditorialCoverSleeve(meeting: entry, style: .heroLarge"))
+        // The page's cover: large on its own, a small sleeve in the title block of a deck.
+        XCTAssertTrue(detail.contains("YapEditorialCoverSleeve(meeting: entry, style: style"))
+        XCTAssertTrue(detail.contains("coverButton(entry, style: .heroLarge)"))
+        XCTAssertTrue(detail.contains("coverButton(entry, style: .crispThumb)"))
         XCTAssertTrue(detail.contains("YapCoverCrownBackdrop(meeting: entry"))
     }
 

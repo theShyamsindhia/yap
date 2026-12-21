@@ -8,11 +8,15 @@ private struct AmbientLinkRequest: Equatable {
     var reset: Int
 }
 
-/// The Ambient tab, where Yap opens: one day of what was heard, as a timeline.
+/// The Ambient tab, where Yap opens: the deck that says what is being heard right now,
+/// and under it one day of what was heard, as a timeline.
 ///
-///   Crown        the day's cover washed across the top, behind the navigation bar
+///   Deck         the first screen: the platter or the screen of the housing chosen in
+///                Settings, the newest line, the newest photo, and Rec Meeting, Mark,
+///                Snap, Catch-Up (`YapAmbientDeckView`)
+///   Crown        the day's cover washed across the top of the timeline
 ///   Day          the sleeve with the date, a step to the day before and after, the day's count
-///   Status       the caret and the clock while listening; Listen, Mark, Catch-Up, Snap
+///   Notes        why the microphone could not be taken, and where the audio goes
 ///   A paired Mac's session, only while one is running
 ///   Filter       All · Bookmarked · Visuals
 ///   Scrubber     the day from left to right: moments, meetings, and now
@@ -145,11 +149,33 @@ struct AmbientTabView: View {
 
     // MARK: - Page
 
+    /// Where the timeline begins, under the deck: Search brings it to the top.
+    private static let timelineAnchor = "ambient-timeline"
+
     private func timelinePage(scroller: ScrollViewProxy) -> some View {
         let day = library.ambientDay(dayKey) ?? YapAmbientDay(key: dayKey, items: [])
         let vibesDay = model.vibes.snapshot.days.first { $0.date == dayKey }
-        return ScrollView {
+        let deck = model.deck
+        return GeometryReader { viewport in
+        ScrollView {
             LazyVStack(alignment: .leading, spacing: 0) {
+                // The deck is the whole of the first screen, edge to edge.
+                YapAmbientDeckView(
+                    viewportHeight: viewport.size.height,
+                    onOpenVisual: { openedPhoto = OpenedPhoto(id: $0.id) },
+                    onSearch: hasTimeline && !isPrivacyLocked ? {
+                        withAnimation(.snappy(duration: 0.25)) {
+                            isSearching = true
+                            scroller.scrollTo(Self.timelineAnchor, anchor: .top)
+                        }
+                        searchFocused = true
+                    } : nil,
+                    onToast: show
+                )
+                .yapDeckPullDown(deck)
+                .padding(.horizontal, -YapEditorialPalette.margin)
+                .padding(.top, -4)
+
                 AmbientDayHeader(
                     dayKey: dayKey,
                     todayKey: todayKey,
@@ -166,9 +192,23 @@ struct AmbientTabView: View {
                     },
                     onOpenVibes: vibesDay == nil ? nil : { model.ambientNavigation.path.append(.day(dayKey)) }
                 )
+                .padding(.top, 14)
+                // The day's cover, washed across the top of its timeline.
+                .background(alignment: .top) {
+                    YapCoverCrownBackdrop(
+                        seed: dayKey,
+                        reference: vibesDay?.artwork,
+                        palette: vibesDay?.displayPalette,
+                        localCoverFilename: vibesDay?.localCoverFilename,
+                        height: 300
+                    )
+                    .padding(.horizontal, -YapEditorialPalette.margin - 8)
+                    .allowsHitTesting(false)
+                }
+                .id(Self.timelineAnchor)
 
-                statusBar
-                    .padding(.top, 16)
+                statusNotes
+                    .padding(.top, 12)
 
                 if let remote = model.remoteMacSession {
                     YapRemoteMacSessionCard(session: remote)
@@ -211,20 +251,12 @@ struct AmbientTabView: View {
             .padding(.bottom, 32)
         }
         .scrollDismissesKeyboard(.interactively)
-        .background(alignment: .top) {
-            ZStack(alignment: .top) {
-                YapEditorialPalette.canvas
-                YapCoverCrownBackdrop(
-                    seed: dayKey,
-                    reference: vibesDay?.artwork,
-                    palette: vibesDay?.displayPalette,
-                    localCoverFilename: vibesDay?.localCoverFilename,
-                    height: 300
-                )
-            }
-            .ignoresSafeArea()
         }
-        .toolbarBackground(.hidden, for: .navigationBar)
+        .background {
+            YapEditorialPalette.canvas.ignoresSafeArea()
+        }
+        .yapDeckBars(deck)
+        .yapDeckTabBar(deck)
         .navigationTitle("Ambient")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
@@ -277,55 +309,10 @@ struct AmbientTabView: View {
         return model.isAmbientListening ? .ambient : .idle
     }
 
-    private var statusBar: some View {
+    /// What the deck has no room for: the search field, why the microphone could not be
+    /// taken, and where the audio goes.
+    private var statusNotes: some View {
         VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 10) {
-                statusLine
-                Spacer(minLength: 6)
-                primaryControl
-            }
-
-            HStack(spacing: 16) {
-                if model.canMarkMoment {
-                    Button {
-                        model.markMoment()
-                        show("Moment Marked")
-                    } label: {
-                        Label("Mark", systemImage: "bookmark")
-                    }
-                    .accessibilityLabel("Mark Moment")
-                    .accessibilityIdentifier("ambient_mark_moment_button")
-                }
-                Button {
-                    model.refreshCatchUp()
-                    model.isShowingCatchUpSheet = true
-                } label: {
-                    Label("Catch Up", systemImage: "clock.arrow.circlepath")
-                }
-                .accessibilityHint("Summarizes the last few minutes")
-                .accessibilityIdentifier("ambient_open_catchup_button")
-                Button {
-                    visual.openCamera(from: .ambientTab)
-                } label: {
-                    Label("Snap", systemImage: "camera.viewfinder")
-                }
-                .accessibilityLabel("Snap Whiteboard")
-                .accessibilityIdentifier("ambient_snap_button")
-                Spacer(minLength: 0)
-                if hasTimeline, !isSearching, !isPrivacyLocked {
-                    Button {
-                        withAnimation(.snappy(duration: 0.2)) { isSearching = true }
-                        searchFocused = true
-                    } label: {
-                        Image(systemName: "magnifyingglass")
-                            .frame(width: 36, alignment: .trailing)
-                    }
-                    .accessibilityLabel("Search Timeline")
-                    .accessibilityIdentifier("ambient_search_button")
-                }
-            }
-            .buttonStyle(YapQuietActionStyle(emphasized: true))
-
             if isSearching {
                 YapEditorialSearchField(
                     prompt: "Search what was heard",
@@ -353,114 +340,6 @@ struct AmbientTabView: View {
                 .fixedSize(horizontal: false, vertical: true)
         }
         .animation(.snappy(duration: 0.2), value: captureState)
-    }
-
-    /// The caret and the clock while Yap is listening; a quiet line while it is not.
-    @ViewBuilder
-    private var statusLine: some View {
-        switch captureState {
-        case .idle:
-            VStack(alignment: .leading, spacing: 1) {
-                Text("Not Listening")
-                    .font(.yap(15, .semibold, relativeTo: .subheadline))
-                Text(routeCaption)
-                    .font(.yap(12, relativeTo: .caption1))
-                    .foregroundStyle(.secondary)
-            }
-            .accessibilityElement(children: .combine)
-        case .ambient:
-            HStack(spacing: 8) {
-                YapAmbientCaret(animate: !model.speechService.isAmbientCapturePaused)
-                VStack(alignment: .leading, spacing: 1) {
-                    HStack(spacing: 6) {
-                        Text(model.speechService.isAmbientCapturePaused ? "Paused" : "Listening")
-                            .font(.yap(15, .semibold, relativeTo: .subheadline))
-                        if let since = model.ambientListeningSince, !model.speechService.isAmbientCapturePaused {
-                            TimelineView(.periodic(from: .now, by: 1)) { context in
-                                Text(YapElapsedFormat.clock(context.date.timeIntervalSince(since)))
-                                    .font(.yap(14, mono: true, relativeTo: .subheadline, limit: 1.2))
-                                    .foregroundStyle(.secondary)
-                            }
-                        }
-                    }
-                    Text(model.speechService.isAmbientCapturePaused ? "The microphone is in use elsewhere" : routeCaption)
-                        .font(.yap(12, relativeTo: .caption1))
-                        .foregroundStyle(.secondary)
-                }
-            }
-            .accessibilityElement(children: .combine)
-            .accessibilityLabel(model.speechService.isAmbientCapturePaused ? "Ambient Listening paused" : "Ambient Listening")
-        case .meeting:
-            HStack(spacing: 8) {
-                YapPulsingDot(isActive: !model.isMeetingPaused)
-                VStack(alignment: .leading, spacing: 1) {
-                    TimelineView(.periodic(from: .now, by: 1)) { context in
-                        Text("\(model.isMeetingPaused ? "Meeting Paused" : "Recording Meeting") \(YapElapsedFormat.clock(model.meetingElapsed(at: context.date) ?? 0))")
-                            .font(.yap(15, .semibold, relativeTo: .subheadline).monospacedDigit())
-                    }
-                    Text(model.activeMeeting?.title ?? "")
-                        .font(.yap(12, relativeTo: .caption1))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                }
-            }
-            .accessibilityElement(children: .combine)
-        }
-    }
-
-    /// One thing to do first: start listening, stop, or go to the meeting.
-    @ViewBuilder
-    private var primaryControl: some View {
-        switch captureState {
-        case .idle:
-            Button {
-                YapHaptics.light()
-                model.toggleAmbientListening()
-            } label: {
-                HStack(spacing: 6) {
-                    Circle()
-                        .fill(YapEditorialPalette.accentInk)
-                        .frame(width: 7, height: 7)
-                    Text("Listen")
-                }
-            }
-            .buttonStyle(YapRecordButtonStyle())
-            .accessibilityLabel("Start Ambient Listening")
-            .accessibilityIdentifier("ambient_toggle_button")
-        case .ambient:
-            Button {
-                YapHaptics.light()
-                model.toggleAmbientListening()
-            } label: {
-                Label("Stop", systemImage: "stop.fill")
-            }
-            .buttonStyle(YapMatteButtonStyle())
-            .accessibilityLabel("Stop Ambient Listening")
-            .accessibilityIdentifier("ambient_toggle_button")
-        case .meeting:
-            Button {
-                model.showMeetingsTab(.meetings, route: .live)
-            } label: {
-                HStack(spacing: 4) {
-                    Text("Open")
-                    Image(systemName: "arrow.right").imageScale(.small)
-                }
-            }
-            .buttonStyle(YapMatteButtonStyle())
-            .accessibilityLabel("Open Live Meeting")
-            .accessibilityIdentifier("ambient_open_meeting_button")
-        }
-    }
-
-    /// "On device · Parakeet", or the Mac the audio is streamed to.
-    private var routeCaption: String {
-        if let mac = model.ambientStreamingMacName {
-            return "Streaming · \(mac)"
-        }
-        switch model.effectiveSpeechEngine {
-        case .parakeetLocal: return "On device · Parakeet"
-        case .appleOnDevice: return "On device · Apple Speech"
-        }
     }
 
     /// Where the audio really goes right now.

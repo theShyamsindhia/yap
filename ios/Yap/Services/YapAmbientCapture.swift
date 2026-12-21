@@ -171,9 +171,16 @@ final class YapAmbientCaptureBox: @unchecked Sendable {
         lock.lock()
         // Capture may have stopped, or been paused, while this buffer was being
         // converted: the core looks again and takes nothing in if so.
+        let keptFor = core.admitsAudio ? core.meetingId : nil
         let finished = core.append(samples, level: level)
         let continuation = self.continuation
         lock.unlock()
+
+        // What the capture took in for a meeting is that meeting's audio, when its audio
+        // is being kept (`YapMeetingAudioRecorder`). Only copied here, never written.
+        if let keptFor {
+            YapMeetingAudioRecorder.shared.append(samples, meeting: keptFor)
+        }
 
         for captured in finished {
             deliver(captured, to: continuation)

@@ -465,6 +465,9 @@ public final class YapKeyDeckSurfaceView: UIView {
 
             case .glideBegan(_, let points):
                 overlay?.beginTrail(points: points, reduceMotion: palette.accessibility.reduceMotion)
+                // After short memory let the word list go, it is read again while the
+                // finger is still travelling, not when it lifts.
+                session.glideBegan()
             case .glideMoved(_, let point):
                 overlay?.extendTrail(to: point)
             case .glideEnded(_, let points, let fallback):

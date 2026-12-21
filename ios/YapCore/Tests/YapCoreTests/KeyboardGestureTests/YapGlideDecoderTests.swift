@@ -275,3 +275,106 @@ extension YapGlideDecoderTests {
         }
     }
 }
+
+// MARK: - The English list is only kept while it is wanted
+
+extension YapGlideDecoderTests {
+    func testPurgingLetsTheParsedListGoAndTheNextGlideReadsItAgain() {
+        // Other tests' decoders hold the list they were made with. Start from one that
+        // only this test and the cache hold.
+        let words = YapGlideLexicon.english.count
+        YapGlideLexicon.purgeCache()
+        XCTAssertFalse(YapGlideLexicon.isEnglishCached)
+
+        weak var held: YapGlideLexicon?
+        autoreleasepool {
+            let first = YapGlideLexicon.english
+            held = first
+            XCTAssertTrue(YapGlideLexicon.isEnglishCached)
+            XCTAssertTrue(YapGlideLexicon.english === first, "parsed once while it is kept")
+            XCTAssertTrue(YapGlideDecoder().lexicons.first === first)
+        }
+        XCTAssertNotNil(held, "kept by the cache and by nothing else")
+
+        YapGlideLexicon.purgeCache()
+        XCTAssertFalse(YapGlideLexicon.isEnglishCached)
+        XCTAssertNil(held, "freed: nothing else was holding it")
+        // Purging what is not there is nothing.
+        YapGlideLexicon.purgeCache()
+        XCTAssertFalse(YapGlideLexicon.isEnglishCached)
+
+        // The next decoder reads the list again, and reads glides as before.
+        let decoder = YapGlideDecoder()
+        XCTAssertTrue(YapGlideLexicon.isEnglishCached)
+        XCTAssertEqual(decoder.lexicons.first?.count, words)
+        for word in Self.namedWords {
+            let path = YapGlideSynthesizer.human(word, on: geometry, seed: 7)
+            XCTAssertEqual(decoder.decode(path: path, geometry: geometry).first?.word, word)
+        }
+    }
+
+    func testADecoderMadeBeforeAPurgeKeepsReadingAndIsWhatKeepsItsList() {
+        YapGlideLexicon.purgeCache()
+        weak var held: YapGlideLexicon?
+        autoreleasepool {
+            let decoder = YapGlideDecoder()
+            held = decoder.lexicons.first
+            YapGlideLexicon.purgeCache()
+            XCTAssertNotNil(held, "the decoder still has it")
+            let path = YapGlideSynthesizer.human("keyboard", on: geometry, seed: 7)
+            XCTAssertEqual(decoder.decode(path: path, geometry: geometry).first?.word, "keyboard")
+            XCTAssertFalse(YapGlideLexicon.isEnglishCached, "decoding with it does not put it back")
+        }
+        // The keyboard drops its decoder when it purges: with it goes the list.
+        XCTAssertNil(held)
+    }
+
+    func testAWarmUpAskedForBeforeAPurgeIsNotCarriedOutAfterIt() {
+        YapGlideLexicon.purgeCache()
+        let asked = YapGlideLexicon.cacheEpoch
+        // Memory ran short, or the field became a password field, before it could run.
+        YapGlideLexicon.purgeCache()
+        XCTAssertFalse(YapGlideLexicon.warmEnglish(ifNotPurgedSince: asked))
+        XCTAssertFalse(YapGlideLexicon.isEnglishCached)
+
+        // One asked for since is carried out, off the main thread as the keyboard does it.
+        let again = YapGlideLexicon.cacheEpoch
+        let done = expectation(description: "warmed")
+        DispatchQueue.global(qos: .userInitiated).async {
+            XCTAssertTrue(YapGlideLexicon.warmEnglish(ifNotPurgedSince: again))
+            done.fulfill()
+        }
+        wait(for: [done], timeout: 5)
+        XCTAssertTrue(YapGlideLexicon.isEnglishCached)
+        // And a second one finds it there.
+        let kept = YapGlideLexicon.english
+        XCTAssertTrue(YapGlideLexicon.warmEnglish(ifNotPurgedSince: again))
+        XCTAssertTrue(YapGlideLexicon.english === kept)
+    }
+
+    func testTheListIsParsedOnceHoweverManyThreadsAskAndPurgingIsSafeAmongThem() {
+        let words = YapGlideLexicon.english.count
+        YapGlideLexicon.purgeCache()
+        let lock = NSLock()
+        var seen: [YapGlideLexicon] = []
+        DispatchQueue.concurrentPerform(iterations: 8) { _ in
+            let lexicon = YapGlideLexicon.english
+            lock.lock()
+            seen.append(lexicon)
+            lock.unlock()
+        }
+        XCTAssertEqual(seen.count, 8)
+        XCTAssertTrue(seen.allSatisfy { $0 === seen[0] })
+
+        // Readers, warm-ups and purges all at once: every reader gets a whole list.
+        DispatchQueue.concurrentPerform(iterations: 24) { index in
+            switch index % 3 {
+            case 0: YapGlideLexicon.purgeCache()
+            case 1: YapGlideLexicon.warmEnglish(ifNotPurgedSince: YapGlideLexicon.cacheEpoch)
+            default: XCTAssertEqual(YapGlideLexicon.english.count, words)
+            }
+        }
+        YapGlideLexicon.purgeCache()
+        XCTAssertFalse(YapGlideLexicon.isEnglishCached)
+    }
+}

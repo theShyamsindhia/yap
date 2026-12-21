@@ -30,6 +30,7 @@ public final class YapUITextCheckerAdapter: YapSpellChecking, @unchecked Sendabl
     private let gate = DispatchSemaphore(value: 1)
     private let cacheLock = NSLock()
     private var enabled = true
+    private var deferredRelease = false
 
     /// Off for the voice-only keyboard: no `UITextChecker` is made, and every question is
     /// answered "nothing to say". The checker and its dictionaries cost a keyboard
@@ -98,6 +99,13 @@ public final class YapUITextCheckerAdapter: YapSpellChecking, @unchecked Sendabl
         return result
     }
 
+    /// Pre-warms `UITextChecker` and resolves `language` on a background queue so the
+    /// first Space or punctuation press never stalls the main thread on cold init.
+    public func prewarm(language: String = "en_US") {
+        guard isEnabled else { return }
+        _ = withChecker({ _, _ in true }, forLanguage: { language })
+    }
+
     // MARK: Memory
 
     /// Forgets every remembered answer. Call when the keyboard goes away.
@@ -111,8 +119,17 @@ public final class YapUITextCheckerAdapter: YapSpellChecking, @unchecked Sendabl
     /// Lets the checker itself go, on a memory warning. The next word makes a new one.
     public func releaseChecker() {
         forget()
-        // Never waits on the main thread: a checker that is busy right now is kept.
-        guard gate.wait(timeout: Thread.isMainThread ? .now() : .distantFuture) == .success else { return }
+        // Never waits on the main thread: if a lookup is in flight, mark a deferred
+        // release so it frees the checker immediately before releasing the gate.
+        guard gate.wait(timeout: Thread.isMainThread ? .now() : .distantFuture) == .success else {
+            cacheLock.lock()
+            deferredRelease = true
+            cacheLock.unlock()
+            return
+        }
+        cacheLock.lock()
+        deferredRelease = false
+        cacheLock.unlock()
         checker = nil
         resolvedLanguages.removeAll()
         gate.signal()
@@ -129,7 +146,17 @@ public final class YapUITextCheckerAdapter: YapSpellChecking, @unchecked Sendabl
         guard isEnabled else { return nil }
         let deadline: DispatchTime = Thread.isMainThread ? .now() + mainThreadBudget : .distantFuture
         guard gate.wait(timeout: deadline) == .success else { return nil }
-        defer { gate.signal() }
+        defer {
+            cacheLock.lock()
+            let shouldRelease = deferredRelease
+            if shouldRelease { deferredRelease = false }
+            cacheLock.unlock()
+            if shouldRelease {
+                self.checker = nil
+                self.resolvedLanguages.removeAll()
+            }
+            gate.signal()
+        }
         // Switched off while this caller was waiting its turn.
         guard isEnabled else { return nil }
         let checker = self.checker ?? UITextChecker()

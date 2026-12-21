@@ -355,10 +355,14 @@ public struct YapTouchArbiter: Sendable {
     public var nextDeadline: TimeInterval? {
         var earliest: TimeInterval?
         for touch in touches where !touch.cancelled && !touch.committed {
-            for deadline in [touch.alternateDeadline, touch.trackpadDeadline, touch.longPressDeadline] {
-                if let deadline, earliest.map({ deadline < $0 }) ?? true {
-                    earliest = deadline
-                }
+            if let deadline = touch.alternateDeadline, earliest.map({ deadline < $0 }) ?? true {
+                earliest = deadline
+            }
+            if let deadline = touch.trackpadDeadline, earliest.map({ deadline < $0 }) ?? true {
+                earliest = deadline
+            }
+            if let deadline = touch.longPressDeadline, earliest.map({ deadline < $0 }) ?? true {
+                earliest = deadline
             }
         }
         return earliest
@@ -369,6 +373,9 @@ public struct YapTouchArbiter: Sendable {
     /// Fingers that landed in one `touchesBegan`. They are taken oldest first; fingers
     /// with the same timestamp keep the order UIKit delivered them in.
     public mutating func touchesBegan(_ events: [YapTouchEvent]) -> [YapTouchEffect] {
+        guard events.count > 1 else {
+            return events.first.map { touchBegan($0) } ?? []
+        }
         let ordered = events.enumerated().sorted { left, right in
             left.element.timestamp != right.element.timestamp
                 ? left.element.timestamp < right.element.timestamp
@@ -471,9 +478,12 @@ public struct YapTouchArbiter: Sendable {
         var resolved = request
         resolved.layer = request.keyboardType.resolvedLayer(layer)
         let previousLayer = snapshot.layer
+        hitboxContext.keyboardType = request.keyboardType
+        if resolved == displayRequest, previousLayer == resolved.layer {
+            return effects
+        }
         displayRequest = resolved
         snapshot = YapKeyLayoutEngine.layout(resolved)
-        hitboxContext.keyboardType = request.keyboardType
         if snapshot.layer != previousLayer {
             effects.append(.layerChanged(snapshot.layer, cause: .external))
         }

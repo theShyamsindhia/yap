@@ -257,10 +257,15 @@ public enum YapAdaptiveHitboxEngine {
         }
         var best = base
         var bestScore = score(point: location, key: base, logProbability: logProbability(base))
-        for candidate in snapshot.keys where candidate.id != base.id && candidate.isLetter {
-            let distance = YapKeyLayoutSnapshot.distance(from: location, to: candidate.visualFrame)
+        let maxDist = min(neighborRadius, neighborWinDistance)
+        let maxDistSq = maxDist * maxDist
+        let keys = snapshot.keys
+        for index in snapshot.letterKeyIndices {
+            let candidate = keys[index]
+            if candidate.id == base.id { continue }
+            let distSq = YapKeyLayoutSnapshot.distanceSquared(from: location, to: candidate.visualFrame)
             // Looked at within 14 pt, but only allowed to win from within 4.5 pt.
-            guard distance <= neighborRadius, distance <= neighborWinDistance else { continue }
+            guard distSq <= maxDistSq else { continue }
             let candidateScore = score(point: location, key: candidate, logProbability: logProbability(candidate))
             if candidateScore > bestScore {
                 best = candidate

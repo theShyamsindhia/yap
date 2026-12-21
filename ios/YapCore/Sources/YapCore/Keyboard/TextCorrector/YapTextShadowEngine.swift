@@ -508,16 +508,12 @@ public struct YapTextShadowEngine: Sendable {
         case emptyDocument
     }
 
-    /// The tails a pending replacement passes through between its deletion and its insertion,
-    /// each with the index of that operation. A host that takes the deletion and drops the
-    /// insertion (a full field, a field that filters its input) stops there, showing the text
-    /// that came before the replaced word.
-    private func halfAppliedStates() -> [(tail: String, operation: Int)] {
-        shadow.pendingOperations.enumerated().compactMap { index, operation in
-            guard operation.kind == .replace, !operation.deleted.isEmpty, !operation.inserted.isEmpty
-            else { return nil }
-            return (String(operation.beforeTail.dropLast(operation.deleted.count)), index)
-        }
+    /// The tail of state `stateIndex` in the virtual sequence `[beforeFirst, after0, after1, ...]`.
+    /// When `pending` is empty, `stateIndex == 0` returns `shadow.tail`.
+    @inline(__always)
+    private func journalState(at stateIndex: Int, pending: [ShadowOperation]) -> String {
+        if pending.isEmpty { return shadow.tail }
+        return stateIndex == 0 ? pending[0].beforeTail : pending[stateIndex - 1].afterTail
     }
 
     private func match(proxyBefore: String?, hasText: Bool) -> Match {
@@ -537,12 +533,21 @@ public struct YapTextShadowEngine: Sendable {
             return .unobservable
         }
 
-        // Every state the journal knows, oldest first. The last is the current tail. State
-        // `index` is the tail before pending operation `index`.
-        var states = [pending.first?.beforeTail ?? shadow.tail]
-        states.append(contentsOf: pending.map(\.afterTail))
-        let last = states.count - 1
-        let halfApplied = halfAppliedStates()
+        // Zero-allocation fast path when no edits are pending (common steady state).
+        if pending.isEmpty {
+            if YapTextClass.ends(proxy, with: shadow.tail) {
+                return .confirmed(strong: true)
+            }
+            if !proxy.isEmpty, shadow.tail.hasSuffix(proxy) {
+                return .confirmed(strong: false)
+            }
+            return .contradictory
+        }
+
+        // Virtual sequence of journal states, oldest first:
+        // state 0 = pending[0].beforeTail, state i = pending[i - 1].afterTail, state `last` = current tail.
+        let stateCount = pending.count + 1
+        let last = stateCount - 1
 
         func stale(firstUnconfirmed: Int) -> Match {
             .stale(index: firstUnconfirmed - 1, firstUnconfirmedAt: pending[firstUnconfirmed].timestamp)
@@ -551,7 +556,15 @@ public struct YapTextShadowEngine: Sendable {
         // The host ends with a journal state. The longest such state is the most specific:
         // "aaa" then a delete leaves "aa", and a host still showing "aaa" is behind, not current.
         var best: (firstUnconfirmed: Int, length: Int)?
-        for (index, state) in states.enumerated() {
+        var hasReplaceOps = false
+        for index in 0..<stateCount {
+            if index < pending.count,
+               pending[index].kind == .replace,
+               !pending[index].deleted.isEmpty,
+               !pending[index].inserted.isEmpty {
+                hasReplaceOps = true
+            }
+            let state = journalState(at: index, pending: pending)
             // An empty state fits any host, so an earlier one only counts when the host is
             // empty too. The current one counts always: nothing is known, and the host is adopted.
             if state.isEmpty, index != last, !proxy.isEmpty { continue }
@@ -561,13 +574,20 @@ public struct YapTextShadowEngine: Sendable {
                 best = (index, length)
             }
         }
-        // A replacement the host took half of. It only counts where no whole state fits as well.
-        for half in halfApplied {
-            if half.tail.isEmpty, !proxy.isEmpty { continue }
-            guard YapTextClass.ends(proxy, with: half.tail) else { continue }
-            let length = half.tail.count
-            if best == nil || length > best!.length {
-                best = (half.operation, length)
+        // A replacement the host took half of. Only scanned when a replace op exists.
+        if hasReplaceOps {
+            for index in pending.indices {
+                let operation = pending[index]
+                guard operation.kind == .replace, !operation.deleted.isEmpty, !operation.inserted.isEmpty else {
+                    continue
+                }
+                let halfTail = operation.beforeTail.dropLast(operation.deleted.count)
+                if halfTail.isEmpty, !proxy.isEmpty { continue }
+                guard halfTail.isEmpty || proxy.hasSuffix(halfTail) else { continue }
+                let length = halfTail.count
+                if best == nil || length > best!.length {
+                    best = (index, length)
+                }
             }
         }
         if let best {
@@ -577,18 +597,37 @@ public struct YapTextShadowEngine: Sendable {
 
         // The host shows a window shorter than the tail that agrees with it.
         if !proxy.isEmpty {
-            // Every earlier state that ends the way the window does, by the first operation
-            // the host would not have finished if that is the state it shows.
-            var earlier = states.indices.dropLast().filter { states[$0].hasSuffix(proxy) }
-            earlier.append(contentsOf: halfApplied.filter { $0.tail.hasSuffix(proxy) }.map(\.operation))
+            var oldestEarlier: Int?
+            var newestEarlier: Int?
+            func noteEarlier(_ opIndex: Int) {
+                if oldestEarlier == nil || opIndex < oldestEarlier! { oldestEarlier = opIndex }
+                if newestEarlier == nil || opIndex > newestEarlier! { newestEarlier = opIndex }
+            }
+            for index in 0..<last {
+                if journalState(at: index, pending: pending).hasSuffix(proxy) {
+                    noteEarlier(index)
+                }
+            }
+            if hasReplaceOps {
+                for index in pending.indices {
+                    let operation = pending[index]
+                    guard operation.kind == .replace, !operation.deleted.isEmpty, !operation.inserted.isEmpty else {
+                        continue
+                    }
+                    let halfTail = operation.beforeTail.dropLast(operation.deleted.count)
+                    if halfTail.hasSuffix(proxy) {
+                        noteEarlier(index)
+                    }
+                }
+            }
 
-            if states[last].hasSuffix(proxy) {
+            if journalState(at: last, pending: pending).hasSuffix(proxy) {
                 // "xxteh" then " teh" typed into a full field: a window of "teh" is what the
                 // host shows whether the second word arrived or not.
-                if let oldest = earlier.min() { return .ambiguousWindow(firstUnconfirmed: oldest) }
+                if let oldest = oldestEarlier { return .ambiguousWindow(firstUnconfirmed: oldest) }
                 return .confirmed(strong: false)
             }
-            if let newest = earlier.max() { return stale(firstUnconfirmed: newest) }
+            if let newest = newestEarlier { return stale(firstUnconfirmed: newest) }
         }
         return .contradictory
     }

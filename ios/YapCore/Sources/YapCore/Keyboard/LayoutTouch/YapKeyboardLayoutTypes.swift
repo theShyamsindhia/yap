@@ -510,7 +510,7 @@ public struct YapKeyboardMetrics: Equatable, Sendable {
 
 /// What the layout engine is asked for. Everything comes from the keyboard view's own
 /// bounds and the field's traits, never from the screen.
-public struct YapKeyLayoutRequest: Equatable, Sendable {
+public struct YapKeyLayoutRequest: Equatable, Hashable, Sendable {
     /// `view.bounds.width`.
     public var availableWidth: CGFloat
     /// `view.bounds.height`, or nil to lay out at the natural height.
@@ -591,6 +591,8 @@ public struct YapKeyLayoutSnapshot: Equatable, Sendable {
     /// The host gave under 100 pt: only the accessory bar is shown and there are no keys.
     public let isCollapsed: Bool
     private let indexByID: [YapKeyID: Int]
+    /// Indices into `keys` for all letter keys, precomputed once per layout snapshot.
+    public let letterKeyIndices: [Int]
 
     public init(
         request: YapKeyLayoutRequest,
@@ -612,15 +614,21 @@ public struct YapKeyLayoutSnapshot: Equatable, Sendable {
         self.keys = keys
         self.returnKey = returnKey
         self.isCollapsed = isCollapsed
-        var index: [YapKeyID: Int] = [:]
+        var index: [YapKeyID: Int] = Dictionary(minimumCapacity: keys.count)
         var rows: [[YapKeyID]] = []
+        var letterIndices: [Int] = []
+        letterIndices.reserveCapacity(26)
         for (offset, key) in keys.enumerated() {
             index[key.id] = offset
             while rows.count <= key.row { rows.append([]) }
             rows[key.row].append(key.id)
+            if key.isLetter {
+                letterIndices.append(offset)
+            }
         }
         self.indexByID = index
         self.rows = rows
+        self.letterKeyIndices = letterIndices
     }
 
     public var keyboardType: YapKeyboardType { request.keyboardType }
@@ -676,9 +684,15 @@ public struct YapKeyLayoutSnapshot: Equatable, Sendable {
 
     /// How far `point` is from `rect`; zero inside it.
     public static func distance(from point: CGPoint, to rect: CGRect) -> CGFloat {
+        distanceSquared(from: point, to: rect).squareRoot()
+    }
+
+    /// Squared distance from `point` to `rect`; zero inside it.
+    @inline(__always)
+    public static func distanceSquared(from point: CGPoint, to rect: CGRect) -> CGFloat {
         let dx = max(rect.minX - point.x, 0, point.x - rect.maxX)
         let dy = max(rect.minY - point.y, 0, point.y - rect.maxY)
-        return (dx * dx + dy * dy).squareRoot()
+        return dx * dx + dy * dy
     }
 }
 

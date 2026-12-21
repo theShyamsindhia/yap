@@ -176,28 +176,35 @@ public struct YapKeyboardPalette {
         func color(_ themeColor: YapThemeColor) -> Color {
             Color(uiColor: UIColor(themeColor))
         }
-        let keyInk = color(variant.alpha.legend(increaseContrast: increaseContrast))
+        // The caps as the letter keyboard draws them: a theme may move them further from
+        // their ink with Increase Contrast on.
+        func cap(_ role: YapKeycapRoleStyle) -> YapKeycapFinish {
+            variant.finish(role, increaseContrast: increaseContrast)
+        }
+        let alpha = cap(.alpha)
+        let modifier = cap(.modifier)
+        let keyInk = color(alpha.legend(increaseContrast: increaseContrast))
         return YapKeyboardPalette(
-            key: color(variant.alpha.fill),
-            keyPressed: color(variant.alpha.pressedFill),
-            functionKey: color(variant.modifier.fill),
-            functionKeyPressed: color(variant.modifier.pressedFill),
+            key: color(alpha.fill),
+            keyPressed: color(alpha.pressedFill),
+            functionKey: color(modifier.fill),
+            functionKeyPressed: color(modifier.pressedFill),
             keyShadow: Color.black.opacity(variant.trayIsDark ? 0.5 : 0.18),
             backdrop: color(tray),
             label: color(variant.trayLabel(increaseContrast: increaseContrast)),
             secondaryLabel: color(variant.traySecondaryLabel(increaseContrast: increaseContrast)),
             keyLabel: keyInk,
-            keySecondaryLabel: color(variant.alpha.caption(increaseContrast: increaseContrast)),
-            functionKeyLabel: color(variant.modifier.legend(increaseContrast: increaseContrast)),
+            keySecondaryLabel: color(alpha.caption(increaseContrast: increaseContrast)),
+            functionKeyLabel: color(modifier.legend(increaseContrast: increaseContrast)),
             spaceTone: variant.space == variant.alpha
-                ? nil : YapKeycapTone(variant.space, increaseContrast: increaseContrast),
+                ? nil : YapKeycapTone(cap(.space), increaseContrast: increaseContrast),
             deleteTone: variant.delete == variant.modifier
-                ? nil : YapKeycapTone(variant.delete, increaseContrast: increaseContrast),
+                ? nil : YapKeycapTone(cap(.delete), increaseContrast: increaseContrast),
             returnTone: variant.accentsPlainReturn
-                ? YapKeycapTone(variant.action, increaseContrast: increaseContrast) : nil,
+                ? YapKeycapTone(cap(.action), increaseContrast: increaseContrast) : nil,
             divider: color(variant.trayDivider(increaseContrast: increaseContrast)),
             candidateLabel: color(variant.candidateLabel(increaseContrast: increaseContrast)),
-            activeCandidateFill: color(variant.alpha.fill),
+            activeCandidateFill: color(alpha.fill),
             activeCandidateLabel: keyInk,
             cornerRadius: CGFloat(variant.cornerRadius),
             showsBarHairline: false

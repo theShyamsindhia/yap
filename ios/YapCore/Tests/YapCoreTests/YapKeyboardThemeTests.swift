@@ -249,38 +249,133 @@ final class YapKeyboardThemeTests: XCTestCase {
         // What Round 1 measured, the alpha counted: 35% of the ink on the cap.
         let was = [false: 1.65, true: 2.18]
         for isDark in [false, true] {
+            let name = "blank \(isDark ? "dark" : "light")"
             let blank = Theme.variant(.blank, isDark: isDark)
             let modifier = blank.modifier
             XCTAssertEqual(
                 modifier.legend.opacity(0.35).compositedContrast(on: modifier.fill), was[isDark] ?? 0, accuracy: 0.01
             )
-            // Now: quiet, and past 3 to 1 with room for the cap's own shading.
-            let printed = blank.functionLegend(.modifier, increaseContrast: false)
-            XCTAssertGreaterThanOrEqual(printed.compositedContrast(on: modifier.fill), 3.4)
-            XCTAssertLessThanOrEqual(printed.compositedContrast(on: modifier.fill), 4.0, "and no louder than it has to be")
+            XCTAssertEqual(blank.surface, .pbtDish, name)
             XCTAssertEqual(blank.delete, blank.modifier, "Delete is one more function cap")
-            XCTAssertGreaterThanOrEqual(
-                blank.functionLegend(.delete, increaseContrast: false).compositedContrast(on: blank.delete.fill), 3.4
-            )
-            // Increase Contrast: black on chalk, white on obsidian.
-            let increased = blank.functionLegend(.modifier, increaseContrast: true)
-            XCTAssertEqual(increased, isDark ? .white : .black)
-            XCTAssertGreaterThanOrEqual(increased.compositedContrast(on: modifier.fill), 15)
+
+            // Read against the cap as it is drawn, not the fill it was asked for: the top
+            // of a PBT cap is shaded, and a dark one comes out lighter than its fill.
+            for role in [YapKeycapRoleStyle.modifier, .delete] {
+                let face = blank.legendBackdrop(role, increaseContrast: false)
+                let printed = blank.functionLegend(role, increaseContrast: false)
+                XCTAssertGreaterThanOrEqual(printed.compositedContrast(on: face), 3.5, "\(name) \(role.rawValue)")
+                XCTAssertLessThanOrEqual(
+                    printed.compositedContrast(on: face), 4.1, "\(name) \(role.rawValue): no louder than it has to be"
+                )
+                XCTAssertLessThan(printed.alpha, 0.85, "\(name) \(role.rawValue): still a whisper")
+                // Increase Contrast: black on chalk, white on obsidian.
+                let increased = blank.functionLegend(role, increaseContrast: true)
+                XCTAssertEqual(increased, isDark ? .white : .black, name)
+                XCTAssertGreaterThanOrEqual(
+                    increased.compositedContrast(on: blank.legendBackdrop(role, increaseContrast: true)), 15,
+                    "\(name) \(role.rawValue)"
+                )
+            }
 
             // The dash on F and J is all there is to find the home row by: as quiet as the
-            // symbols, and as legible.
+            // symbols, and as legible. Round 2 measured Dark's at 3.34 on the cap as drawn
+            // and 14.91 with Increase Contrast on.
             let mark = blank.homingMark(increaseContrast: false)
             XCTAssertEqual(mark.alpha, blank.functionLegendOpacity)
             XCTAssertEqual(mark.opacity(1), blank.alpha.legend)
-            for face in faces(of: blank.alpha) {
-                XCTAssertGreaterThanOrEqual(mark.compositedContrast(on: face), YapKeyboardLegibility.symbol)
+            let face = blank.legendBackdrop(.alpha, increaseContrast: false)
+            XCTAssertGreaterThanOrEqual(mark.compositedContrast(on: face), 3.5, name)
+            // Anywhere on the top of the cap, its lightest edge too, it is a mark.
+            let top = YapKeycapDishTop(fill: blank.alpha.fill)
+            for shade in [top.upper, top.lower] + faces(of: blank.alpha) {
+                XCTAssertGreaterThanOrEqual(mark.compositedContrast(on: shade), YapKeyboardLegibility.symbol, name)
             }
-            XCTAssertEqual(blank.homingMark(increaseContrast: true), isDark ? .white : .black)
+            let increasedMark = blank.homingMark(increaseContrast: true)
+            XCTAssertEqual(increasedMark, isDark ? .white : .black)
+            XCTAssertGreaterThanOrEqual(
+                increasedMark.compositedContrast(on: blank.legendBackdrop(.alpha, increaseContrast: true)), 15, name
+            )
 
             // The letter keys are as blank as they were.
             XCTAssertTrue(blank.hidesLetterLegends)
             XCTAssertFalse(blank.showsLegend(forCharacterLabel: "a"))
         }
+
+        // The two numbers Round 2 asked for on Dark's home keys, with room to spare.
+        let dark = Theme.variant(.blank, isDark: true)
+        XCTAssertEqual(dark.functionLegendOpacity, 0.62)
+        XCTAssertGreaterThanOrEqual(
+            dark.homingMark(increaseContrast: false)
+                .compositedContrast(on: dark.legendBackdrop(.alpha, increaseContrast: false)), 3.6
+        )
+        XCTAssertGreaterThanOrEqual(
+            YapThemeColor.white.contrast(against: dark.legendBackdrop(.alpha, increaseContrast: true)), 15.5
+        )
+        // And what it was: 0.56 on the same top, and white on a cap no darker than its fill.
+        XCTAssertEqual(
+            dark.alpha.legend.opacity(0.56)
+                .compositedContrast(on: dark.legendBackdrop(.alpha, increaseContrast: false)),
+            3.34, accuracy: 0.05
+        )
+        XCTAssertLessThan(YapThemeColor.white.contrast(against: YapKeycapDishTop(fill: dark.alpha.fill).underLegend), 15)
+    }
+
+    func testAPBTCapsTopIsShadedAndADarkOneIsLighterThanItsFill() {
+        let obsidian = YapThemeColor(0x242426)
+        let top = YapKeycapDishTop(fill: obsidian)
+        XCTAssertEqual(top.upper, obsidian.lightened(0.05))
+        XCTAssertEqual(top.lower, obsidian.darkened(0.05))
+        XCTAssertEqual(top.color(at: 0), top.upper)
+        XCTAssertEqual(top.color(at: 1), top.lower)
+        XCTAssertGreaterThan(top.underLegend.luminance, obsidian.luminance)
+        // A chalk cap catches more light along its far edge.
+        let chalk = YapThemeColor(0xEFEBE2)
+        XCTAssertTrue(YapKeycapDishTop.isPale(chalk))
+        XCTAssertFalse(YapKeycapDishTop.isPale(obsidian))
+        XCTAssertEqual(YapKeycapDishTop(fill: chalk).upper, chalk.lightened(0.3))
+        XCTAssertEqual(YapKeycapDishTop(fill: chalk).lower, chalk.darkened(0.02))
+        // Only a PBT cap is read against that; the others against their fill.
+        let porcelain = Theme.variant(.porcelainSculpt, isDark: true)
+        XCTAssertEqual(porcelain.legendBackdrop(.alpha, increaseContrast: false), porcelain.alpha.fill)
+    }
+
+    func testIncreaseContrastMovesACapAwayFromItsInkOnlyWhereAThemeAsks() {
+        for variant in everyVariant {
+            let name = "\(variant.themeID.rawValue) \(variant.isDark ? "dark" : "light")"
+            for role in YapKeycapRoleStyle.allCases {
+                let finish = variant.finish(role)
+                XCTAssertEqual(variant.finish(role, increaseContrast: false), finish, name)
+                let increased = variant.finish(role, increaseContrast: true)
+                if variant.increasedContrastDepth == 0 {
+                    XCTAssertEqual(increased, finish, name)
+                    continue
+                }
+                // Further from black or white, whichever it is printed in, and never nearer.
+                let ink = finish.legend(increaseContrast: true)
+                XCTAssertEqual(increased.legend(increaseContrast: true), ink, "\(name) \(role.rawValue)")
+                XCTAssertGreaterThan(
+                    ink.contrast(against: increased.fill), ink.contrast(against: finish.fill), "\(name) \(role.rawValue)"
+                )
+                XCTAssertGreaterThanOrEqual(
+                    ink.contrast(against: increased.pressedFill), ink.contrast(against: finish.pressedFill),
+                    "\(name) \(role.rawValue)"
+                )
+                XCTAssertEqual(increased.legend, finish.legend)
+            }
+        }
+        // Blank's Dark is the one that asks: white is all the ink there is.
+        let asking = everyVariant.filter { $0.increasedContrastDepth > 0 }
+        XCTAssertEqual(asking.map(\.themeID), [.blank])
+        XCTAssertEqual(asking.map(\.isDark), [true])
+        let dark = Theme.variant(.blank, isDark: true)
+        XCTAssertEqual(dark.finish(.alpha, increaseContrast: true).fill, dark.alpha.fill.darkened(0.2))
+        // Its Return is a pale cap with black on it, and goes the other way.
+        XCTAssertEqual(dark.finish(.action, increaseContrast: true).fill, dark.action.fill.lightened(0.2))
+        // The letter cap is still not the function cap, and neither is the tray.
+        let alpha = dark.finish(.alpha, increaseContrast: true).fill
+        let modifier = dark.finish(.modifier, increaseContrast: true).fill
+        XCTAssertGreaterThan(alpha.luminance, modifier.luminance)
+        XCTAssertGreaterThan(modifier.luminance, try XCTUnwrap(dark.tray).luminance)
     }
 
     func testWhatIsWrittenOnTheBarAndTheVoiceKeyboardIsLegible() {
@@ -769,7 +864,7 @@ final class YapKeyboardThemeTests: XCTestCase {
     func testBlankWhispersItsFunctionKeysAndSpeaksUpForIncreaseContrast() {
         for isDark in [false, true] {
             let blank = Theme.variant(.blank, isDark: isDark)
-            let whisper = isDark ? 0.56 : 0.78
+            let whisper = isDark ? 0.62 : 0.8
             XCTAssertEqual(blank.functionLegendOpacity, whisper)
             XCTAssertEqual(blank.functionLegendOpacity(increaseContrast: false), whisper)
             XCTAssertEqual(blank.functionLegendOpacity(increaseContrast: true), 1)
@@ -967,9 +1062,9 @@ final class YapKeyboardThemeTests: XCTestCase {
         XCTAssertTrue(view.contains("themeVariant.trayIsDark ? .dark : .light"))
         // The voice-only keyboard's Space, Delete and Return wear the theme's own caps
         // where it sets them apart: Analog Orange's vermilion, Porcelain's cobalt.
-        XCTAssertTrue(view.contains("? nil : YapKeycapTone(variant.space, increaseContrast: increaseContrast),"))
-        XCTAssertTrue(view.contains("? nil : YapKeycapTone(variant.delete, increaseContrast: increaseContrast),"))
-        XCTAssertTrue(view.contains("? YapKeycapTone(variant.action, increaseContrast: increaseContrast) : nil,"))
+        XCTAssertTrue(view.contains("? nil : YapKeycapTone(cap(.space), increaseContrast: increaseContrast),"))
+        XCTAssertTrue(view.contains("? nil : YapKeycapTone(cap(.delete), increaseContrast: increaseContrast),"))
+        XCTAssertTrue(view.contains("? YapKeycapTone(cap(.action), increaseContrast: increaseContrast) : nil,"))
         XCTAssertTrue(view.contains("palette: palette, tone: palette.spaceTone, insets: cellInsets,"))
         XCTAssertTrue(view.contains("tone: palette.deleteTone,"))
         XCTAssertTrue(view.contains("palette: palette, isFunction: true, tone: palette.returnTone, insets: cellInsets,"))
@@ -984,11 +1079,15 @@ final class YapKeyboardThemeTests: XCTestCase {
         for line in [
             "label: color(variant.trayLabel(increaseContrast: increaseContrast)),",
             "secondaryLabel: color(variant.traySecondaryLabel(increaseContrast: increaseContrast)),",
-            "keySecondaryLabel: color(variant.alpha.caption(increaseContrast: increaseContrast)),",
-            "functionKeyLabel: color(variant.modifier.legend(increaseContrast: increaseContrast)),",
+            "keySecondaryLabel: color(alpha.caption(increaseContrast: increaseContrast)),",
+            "functionKeyLabel: color(modifier.legend(increaseContrast: increaseContrast)),",
             "divider: color(variant.trayDivider(increaseContrast: increaseContrast)),",
             "candidateLabel: color(variant.candidateLabel(increaseContrast: increaseContrast)),",
-            "let keyInk = color(variant.alpha.legend(increaseContrast: increaseContrast))"
+            "let keyInk = color(alpha.legend(increaseContrast: increaseContrast))",
+            // The caps are the ones the letter keyboard draws, Increase Contrast and all.
+            "variant.finish(role, increaseContrast: increaseContrast)",
+            "key: color(alpha.fill),",
+            "functionKey: color(modifier.fill),"
         ] {
             XCTAssertTrue(resolve.contains(line), line)
         }

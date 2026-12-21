@@ -278,6 +278,16 @@ public struct YapKeycapFinish: Hashable, Sendable {
         guard !increaseContrast else { return ink }
         return ink.quieted(to: 0.66, on: fill, keeping: YapKeyboardLegibility.text)
     }
+
+    /// The cap with its fill moved `amount` of the way from its ink, 0 to 1: darker under
+    /// a light legend, lighter under a dark one. Black or white on it only gains.
+    public func deepened(_ amount: Double) -> YapKeycapFinish {
+        guard amount > 0 else { return self }
+        let away: YapThemeColor = YapThemeColor.strongest(on: fill) == .white ? .black : .white
+        return YapKeycapFinish(
+            fill: fill.mixed(with: away, amount), pressedFill: pressedFill.mixed(with: away, amount), legend: legend
+        )
+    }
 }
 
 // MARK: - How a Keycap Is Made
@@ -296,6 +306,45 @@ public enum YapKeycapSurfaceStyle: String, CaseIterable, Sendable {
     /// Drawn once into a small stretchable image, not as a layer's own fill.
     public var isSculpted: Bool {
         self != .flatGlass
+    }
+}
+
+/// The flat top of a PBT keycap at rest, which is not one color. Lit from above, it runs
+/// from lighter than its fill along the far edge to a little darker along the near one,
+/// and on a dark cap all of it but the near edge is lighter than the fill: 0x242426 is
+/// 0x282829 where a symbol sits. A legend is read against that, not against the fill.
+///
+/// The keycap's image is drawn from this, so what is measured here is what is on screen.
+public struct YapKeycapDishTop: Hashable, Sendable {
+    /// Along the far edge.
+    public var upper: YapThemeColor
+    /// Along the near edge.
+    public var lower: YapThemeColor
+
+    public init(fill: YapThemeColor) {
+        let pale = Self.isPale(fill)
+        upper = fill.lightened(pale ? 0.3 : 0.05)
+        lower = fill.darkened(pale ? 0.02 : 0.05)
+    }
+
+    /// Near white: a porcelain or chalk cap, whose rim can only get brighter by a little
+    /// and whose shading has to come from grey.
+    public static func isPale(_ color: YapThemeColor) -> Bool {
+        color.luminance > 0.66
+    }
+
+    /// How far down the top its middle band lies, 0 to 1. The image stretches there, so
+    /// on a key of any height this is the color under a symbol, and under Blank's dash.
+    public static let legendDepth = 0.58
+
+    /// The color `depth` of the way down the top, 0 at the far edge and 1 at the near one.
+    public func color(at depth: Double) -> YapThemeColor {
+        upper.mixed(with: lower, depth)
+    }
+
+    /// What a symbol in the middle of the key is printed on.
+    public var underLegend: YapThemeColor {
+        color(at: Self.legendDepth)
     }
 }
 
@@ -364,6 +413,10 @@ public struct YapKeyboardThemeVariant: Hashable, Sendable {
     /// are printed, 0 to 1. Blank whispers them, and a whisper is still read: what comes
     /// out on the cap is `YapKeyboardLegibility.symbol` to 1 or better.
     public var functionLegendOpacity: Double
+    /// How far every cap's fill moves away from its ink with Increase Contrast on, 0 to 1.
+    /// White on Blank's obsidian letter cap is 14.7 to 1 as the cap is drawn, and white
+    /// is all the ink there is: the cap has to give the rest.
+    public var increasedContrastDepth: Double
     /// The top letter row carries `1` to `0` in its corners.
     public var showsTopRowNumerals: Bool
     /// Shift carries a small lamp that lights while it is on.
@@ -379,6 +432,19 @@ public struct YapKeyboardThemeVariant: Hashable, Sendable {
         case .delete: return delete
         case .activeModifier: return activeModifier
         }
+    }
+
+    /// The finish of one kind of keycap as it is drawn: the theme's own, or with Increase
+    /// Contrast on, the same cap `increasedContrastDepth` further from its ink.
+    public func finish(_ role: YapKeycapRoleStyle, increaseContrast: Bool) -> YapKeycapFinish {
+        increaseContrast ? finish(role).deepened(increasedContrastDepth) : finish(role)
+    }
+
+    /// What a symbol on a cap of `role` is read against: the cap's fill, or on a PBT cap
+    /// the band of its shaded top that the symbol sits on.
+    public func legendBackdrop(_ role: YapKeycapRoleStyle, increaseContrast: Bool) -> YapThemeColor {
+        let fill = finish(role, increaseContrast: increaseContrast).fill
+        return surface == .pbtDish ? YapKeycapDishTop(fill: fill).underLegend : fill
     }
 
     /// The tray reads as dark, whatever the variant is called: text on it is light, and
@@ -544,6 +610,7 @@ public enum YapKeyboardTheme {
         hidesLetterLegends: Bool = false,
         homingKeys: [String] = [],
         functionLegendOpacity: Double = 1,
+        increasedContrastDepth: Double = 0,
         showsTopRowNumerals: Bool = false,
         showsShiftLamp: Bool = false
     ) -> YapKeyboardThemeVariant {
@@ -569,6 +636,7 @@ public enum YapKeyboardTheme {
             hidesLetterLegends: hidesLetterLegends,
             homingKeys: homingKeys,
             functionLegendOpacity: functionLegendOpacity,
+            increasedContrastDepth: increasedContrastDepth,
             showsTopRowNumerals: showsTopRowNumerals,
             showsShiftLamp: showsShiftLamp
         )
@@ -626,8 +694,9 @@ public enum YapKeyboardTheme {
                 id, isDark: false, surface: .pbtDish, tray: 0xD6D1C7, trayInk: 0x4F4A41,
                 alpha: cap(0xEFEBE2, 0x5A554B), modifier: cap(0xE3DED3, 0x5A554B),
                 action: cap(0x6B665B, 0xF4F1EA), accentsPlainReturn: false, cornerRadius: 7.5,
-                // Quiet, and still 3 to 1 on the cap: 3.5 here. At 0.35 it was 1.65.
-                hidesLetterLegends: true, homingKeys: ["f", "j"], functionLegendOpacity: 0.78
+                // Quiet, and still read: 3.7 to 1 on the cap as it is drawn. At 0.35 it
+                // was 1.65.
+                hidesLetterLegends: true, homingKeys: ["f", "j"], functionLegendOpacity: 0.8
             )
         case .atelierBraun:
             return make(
@@ -726,8 +795,12 @@ public enum YapKeyboardTheme {
                 id, isDark: true, surface: .pbtDish, tray: 0x0A0A0B, trayInk: 0xB9B6AE,
                 alpha: cap(0x242426, 0xB9B6AE), modifier: cap(0x1B1B1D, 0xB9B6AE),
                 action: cap(0xB9B6AE, 0x1A1A1C), accentsPlainReturn: false, cornerRadius: 7.5,
-                // The same whisper on obsidian, where less of the ink goes further: 3.6.
-                hidesLetterLegends: true, homingKeys: ["f", "j"], functionLegendOpacity: 0.56
+                // The same whisper on obsidian, where less of the ink goes further. The top
+                // of a dark cap is drawn lighter than its fill, so 0.56 came out at 3.3 on
+                // F and J; 0.62 is 3.7 there and 4.0 on the function keys. White on that
+                // top is 14.7, so with Increase Contrast the caps go a fifth darker: 16.
+                hidesLetterLegends: true, homingKeys: ["f", "j"], functionLegendOpacity: 0.62,
+                increasedContrastDepth: 0.2
             )
         case .atelierBraun:
             return make(

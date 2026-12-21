@@ -264,7 +264,7 @@ final class YapKeycapSculptor {
     /// Near white: a porcelain or chalk cap, whose rim can only get brighter by a little
     /// and whose shading has to come from grey.
     private static func isPale(_ color: YapThemeColor) -> Bool {
-        color.luminance > 0.66
+        YapKeycapDishTop.isPale(color)
     }
 
     // MARK: Cushioned bevel
@@ -350,10 +350,12 @@ final class YapKeycapSculptor {
             width: key.width - 4.5, height: key.height - 6 - travel * 0.25
         ).intersection(key.insetBy(dx: 2.25, dy: 1.25))
         let topRadius = max(radius - 1.75, 2)
+        // The shading a legend is read against, which YapCore measures: `YapKeycapDishTop`.
+        let shading = YapKeycapDishTop(fill: face)
         fill(
             path(top, radius: topRadius),
-            top: spec.isPressed ? face : face.lightened(pale ? 0.3 : 0.05),
-            bottom: face.darkened(pale ? 0.02 : 0.05),
+            top: spec.isPressed ? face : shading.upper,
+            bottom: shading.lower,
             in: context
         )
         if pale {

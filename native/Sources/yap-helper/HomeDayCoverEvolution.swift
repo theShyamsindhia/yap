@@ -636,23 +636,92 @@ enum HomeDayCoverEvolution {
         CoverColorPalette.invalidateCache(forImageAt: file.url)
     }
 
+    /// What is left of a cover on screen once covers were taken out of `directory`. Asked on the
+    /// main thread the instant one is withdrawn, before the day is read again: one `stat` per
+    /// picture, and nothing is decoded.
+    enum Remaining: Equatable {
+        /// The picture shown (`shownPath`) is gone: nothing of the cover may stay on screen.
+        case nothing
+        /// The picture shown is still there. The manifest lists only versions that still are.
+        case cover(HomeDayCoverManifest?)
+    }
+
+    static func remaining(shownPath: String, manifest: HomeDayCoverManifest?, directory: URL) -> Remaining {
+        guard FileManager.default.fileExists(atPath: shownPath) else { return .nothing }
+        guard var manifest else { return .cover(nil) }
+        manifest.versions.removeAll {
+            !FileManager.default.fileExists(atPath: directory.appendingPathComponent($0.fileName).path)
+        }
+        return .cover(manifest)
+    }
+
     /// Read-only lookup for Home & History day chapters: checks `v3` landscape first, then `v2` instant fallback.
     /// Zero GPU work, ever.
+    ///
+    /// `vault` says what the Ambient Vault keeps off this Mac's screen right now. A cover it
+    /// withholds is never returned and is not in the manifest that is: the day shows the newest
+    /// cover that is not withheld, or none.
     static func cachedCover(
         forDayKey dayKey: String,
-        directory: URL = LocalImageGenerator.homeCoversDirectory
+        directory: URL = LocalImageGenerator.homeCoversDirectory,
+        vault: HomeCoverVault
     ) -> (url: URL, manifest: HomeDayCoverManifest, entry: HomeDayCoverVersion)? {
         for tag in [LocalImageGenerator.landscapeCoverCacheVersion, LocalImageGenerator.coverCacheVersion] {
             let mURL = manifestURL(dayKey: dayKey, versionTag: tag, directory: directory)
             guard let data = try? Data(contentsOf: mURL),
-                  let manifest = try? JSONDecoder().decode(HomeDayCoverManifest.self, from: data),
-                  let entry = manifest.currentEntry
+                  let saved = try? JSONDecoder().decode(HomeDayCoverManifest.self, from: data),
+                  var manifest = vault.shown(saved),
+                  let current = manifest.currentEntry
             else { continue }
-            let url = directory.appendingPathComponent(entry.fileName)
-            if FileManager.default.fileExists(atPath: url.path) {
+            // Something was withheld: the cover is the newest one left that is still on disk.
+            let candidates = manifest == saved ? [current] : [current] + manifest.versions.reversed()
+            for entry in candidates {
+                let url = directory.appendingPathComponent(entry.fileName)
+                guard FileManager.default.fileExists(atPath: url.path) else { continue }
+                if entry.version != current.version { manifest.activeVersion = entry.version }
                 return (url, manifest, entry)
             }
         }
         return nil
+    }
+}
+
+/// What the Ambient Vault keeps off Home and History on this Mac: a day cover that is a photo
+/// from an Ambient moment, while the vault is locked or the moment it was kept with is sealed.
+/// The rule paired iPhones are held to (`PhoneSyncMediaDayCover.isWithheld`), asked every time
+/// a cover is read, so a cover cached before the vault was locked is not shown after.
+struct HomeCoverVault: Sendable {
+    /// The Ambient Vault is on (and this Mac can seal).
+    var ambientVaultLocked: Bool
+    /// Ambient moments being sealed this instant: theirs are withheld before the seal is on disk.
+    var sealingSessionIds: Set<String> = []
+    var meetingsRoot: URL = MeetingStore.rootDirectory
+    var isSessionEncrypted: @Sendable (URL) -> Bool = { AmbientVault.isSessionEncrypted(in: $0) }
+
+    func withholds(_ entry: HomeDayCoverVersion) -> Bool {
+        guard entry.fromAmbient == true else { return false }
+        if let session = entry.ambientSessionId, sealingSessionIds.contains(session) { return true }
+        return PhoneSyncMediaDayCover.isWithheld(
+            entry, ambientVaultLocked: ambientVaultLocked, meetingsRoot: meetingsRoot,
+            isSessionEncrypted: isSessionEncrypted)
+    }
+
+    /// Something in `manifest` may not be shown.
+    func withholdsAny(in manifest: HomeDayCoverManifest?) -> Bool {
+        manifest?.versions.contains(where: withholds) ?? false
+    }
+
+    /// `manifest` as it may be shown: without the versions that are withheld, and with the
+    /// newest one left as its cover when the cover itself was. Nil when nothing is left.
+    func shown(_ manifest: HomeDayCoverManifest) -> HomeDayCoverManifest? {
+        let kept = manifest.versions.filter { !withholds($0) }
+        guard kept.count != manifest.versions.count else { return manifest }
+        guard !kept.isEmpty else { return nil }
+        var shown = manifest
+        shown.versions = kept
+        if let active = shown.activeVersion, !kept.contains(where: { $0.version == active }) {
+            shown.activeVersion = nil
+        }
+        return shown
     }
 }

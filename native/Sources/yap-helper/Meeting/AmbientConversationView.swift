@@ -35,6 +35,12 @@ struct AmbientConversationView: View {
     let previewPlayback: AmbientTimelinePreview.Playback?
     let unlockedSession: UnlockedAmbientSession?
     var dayPalette: CoverColorPalette? = nil
+    /// Photos a paired iPhone took during this moment, set into the transcript where they were
+    /// taken. A photo taken after the last committed turn of a conversation that is still going
+    /// comes last.
+    var photos: [AmbientSyncedPhoto] = []
+    /// Opens one of those photos large.
+    var onOpenPhoto: (AmbientSyncedPhoto) -> Void = { _ in }
     let onBack: () -> Void
     let onForget: () -> Void
 
@@ -123,7 +129,7 @@ struct AmbientConversationView: View {
     // MARK: Derived data
 
     private var derivedKey: String {
-        "\(moment.id)|\(revision)|\(doc == nil ? 0 : 1)|\(cues.count)|\(allCues.count)|\(quotes.count)|\(profiles.count)|\(scheme == .dark ? "d" : "l")"
+        "\(moment.id)|\(revision)|\(doc == nil ? 0 : 1)|\(cues.count)|\(allCues.count)|\(quotes.count)|\(profiles.count)|\(scheme == .dark ? "d" : "l")|\(AmbientMomentDrawer.photoKey(photos))"
     }
 
     private var derived: Derived {
@@ -139,9 +145,10 @@ struct AmbientConversationView: View {
         let key = derivedKey
         let moment = moment, cues = cues, allCues = allCues, quotes = quotes, revision = revision
         let timestamp = focus.timestampSeconds
+        let photos = photos
         let result = await PageLoading.run {
             var prepared = Self.makeDerived(doc: doc, key: key, moment: moment, cues: cues, allCues: allCues,
-                             quotes: quotes, revision: revision)
+                             quotes: quotes, revision: revision, photos: photos)
             if let timestamp, let id = AmbientTimelineStore.segmentId(nearest: timestamp, in: doc.segments) {
                 prepared.focusSegment = doc.segments.first { $0.id == id }
             }
@@ -160,12 +167,13 @@ struct AmbientConversationView: View {
 
     nonisolated static func makeDerived(
         doc: MeetingTranscriptDocument, key: String, moment: AmbientTimelineMoment,
-        cues: [AmbientTimelineCue], allCues: [AmbientTimelineCue], quotes: [MeetingMoment], revision: Int
+        cues: [AmbientTimelineCue], allCues: [AmbientTimelineCue], quotes: [MeetingMoment], revision: Int,
+        photos: [AmbientSyncedPhoto] = []
     ) -> Derived {
         let clock = AmbientMomentClock(doc: doc, fallbackDuration: moment.durationSeconds)
         let runs = AmbientTimelineStore.soundRuns(for: doc, sessionStart: moment.start, cues: allCues)
         let lines = AmbientTimelineStore.transcriptLines(
-            doc: doc, runs: runs, cues: cues, sessionStart: moment.start, clock: clock)
+            doc: doc, runs: runs, cues: cues, sessionStart: moment.start, clock: clock, photos: photos)
         let speakerList = AmbientSpeakerInfo.list(for: doc)
         let tagged = doc.segments.reduce(0) { $0 + ($1.moodEmotion == nil ? 0 : 1) }
         var result = Derived(
@@ -184,6 +192,16 @@ struct AmbientConversationView: View {
                                 speakers: speakerList.map { ($0, $0.seconds) }, runs: runs.filter { all.contains($0.start) },
                                 strip: .init(doc.segments))
         if result.chapters.count >= 2 {
+            // A photo taken in the quiet between two conversations is in neither one's span. It
+            // goes with the nearer one, so every photo can be found from some conversation.
+            let scopes = result.chapters.map { Self.scope(result, chapterIndex: $0.index) }
+            var strays: [Int: [AmbientTranscriptLine]] = [:]
+            for line in lines where line.isPhoto && !scopes.contains(where: { $0.contains(line.time) }) {
+                let nearest = scopes.indices.min { a, b in
+                    Self.distance(from: line.time, to: scopes[a]) < Self.distance(from: line.time, to: scopes[b])
+                }
+                if let nearest { strays[result.chapters[nearest].index, default: []].append(line) }
+            }
             // Lines are sorted. Walk the episode once, preserving one second of padding per chapter.
             var cursor = 0
             for chapter in result.chapters {
@@ -197,12 +215,21 @@ struct AmbientConversationView: View {
                 let speakers = speakerList.compactMap { speaker in seconds[speaker.id].map { (speaker, $0) } }
                     .sorted { $0.1 > $1.1 }
                 let slice = lines[start..<cursor]
-                result.pages[chapter.index] = Page(rows: slice.map(Row.line), speakers: speakers,
+                // Strays sit wholly before or wholly after the span, in the order they were taken.
+                let stray = strays[chapter.index] ?? []
+                let before = stray.filter { $0.time < scope.lo }
+                let after = stray.filter { $0.time >= scope.lo }
+                result.pages[chapter.index] = Page(rows: (before + slice + after).map(Row.line), speakers: speakers,
                     runs: slice.compactMap { if case .sound(let run) = $0 { return run }; return nil },
                     strip: .init(chapter.segments))
             }
         }
         return result
+    }
+
+    /// How far `time` is outside a scope: zero inside it.
+    nonisolated private static func distance(from time: Double, to scope: Scope) -> Double {
+        time < scope.lo ? scope.lo - time : (time > scope.hi ? time - scope.hi : 0)
     }
 
     private func scope(_ derived: Derived) -> Scope {
@@ -281,7 +308,10 @@ struct AmbientConversationView: View {
             guard !key.revision.isEmpty, !key.query.isEmpty, let doc else { searchResult = nil; return }
             let rows = await PageLoading.run {
                 (derived.pages[key.chapter]?.rows ?? []).filter { row in
-                    guard !Task.isCancelled, case .line(.turn(let seg)) = row else { return false }
+                    guard !Task.isCancelled else { return false }
+                    // A photo is found by its caption, by what was read in it, or by its kind.
+                    if case .line(.photo(let photo, _)) = row { return photo.matches(key.query) }
+                    guard case .line(.turn(let seg)) = row else { return false }
                     let name = derived.speakers[seg.speakerId]?.name ?? doc.resolvedLabel(for: seg.speakerId)
                     return seg.text.lowercased().contains(key.query) || name.lowercased().contains(key.query)
                 }
@@ -674,7 +704,9 @@ struct AmbientConversationView: View {
     }
 
     nonisolated private static func wholeEpisodeRows(derived: Derived, scope: Scope) -> [Row] {
-        let visible = derived.lines.filter { scope.contains($0.time) }
+        // The whole episode holds every photo, also one taken after the last committed turn of
+        // a conversation that is still going: its time is past the end of the clock.
+        let visible = derived.lines.filter { scope.contains($0.time) || (scope.chapter == nil && $0.isPhoto) }
         guard scope.chapter == nil, derived.chapters.count >= 2 else { return visible.map(Row.line) }
         // The whole episode: a heading where each conversation begins, with the quiet before it.
         var out: [Row] = []
@@ -802,6 +834,17 @@ struct AmbientConversationView: View {
                     }
                 )
                 .padding(.leading, 10)
+            case .photo(let photo, let time):
+                AmbientInlinePhotoRow(
+                    photo: photo,
+                    timeLabel: AmbientFormat.clock(timeOffset(time, derived: derived)),
+                    previewImage: store.ambientPreview?.photoImages[photo.id],
+                    onOpen: { onOpenPhoto(photo) }
+                )
+                .padding(.vertical, 2)
+                .padding(.leading, 10)
+                .padding(.trailing, 6)
+                .id("cphoto-\(photo.id)")
             }
         }
     }
@@ -940,10 +983,17 @@ struct AmbientConversationView: View {
     private func copy(scope: Scope) {
         let text: String
         if let doc {
-            text = doc.segments
-                .filter { scope.contains($0.start) && !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-                .map { "\(doc.resolvedLabel(for: $0.speakerId)): \($0.text)" }
-                .joined(separator: "\n")
+            // The photos on this page, each where it was taken: `[Photo 2:00 PM] …`.
+            let shown: [AmbientSyncedPhoto] = (derived.pages[scope.chapter?.index ?? -1]?.rows ?? []).compactMap {
+                if case .line(.photo(let photo, _)) = $0 { return photo }
+                return nil
+            }
+            text = AmbientTimelineStore.transcriptCopy(
+                doc: doc,
+                segments: doc.segments.filter {
+                    scope.contains($0.start) && !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                },
+                photos: shown, sessionStart: moment.start, clock: derived.clock)
         } else {
             text = moment.record.previewText
         }

@@ -25,8 +25,17 @@ import UniformTypeIdentifiers
 ///   its colours and its manifest entry are taken back.
 /// - A moment edited on the iPhone arrives under a new `id` and the same `momentId`. The newer
 ///   version replaces the older one, so a catch-up never tells of the same photo twice.
+/// - A photo taken while this Mac records a meeting and Ambient is on belongs to both: it is
+///   kept with the meeting and says it is Ambient's as well (`alsoAttachedToAmbient`,
+///   `ambientSessionId`). It is one file, shown in both, and each side lets go of it without
+///   taking it from the other.
+/// - `DELETE /v1/media/<id>` takes a photo back after Undo or Delete on the iPhone that sent it:
+///   by the identifier of one version, or by the photo's own (`momentId`). Only a paired iPhone
+///   may ask, only for what it sent itself, and the answer says nothing about the photo.
 enum PhoneSyncMedia {
     static let path = "/v1/media"
+    /// `DELETE /v1/media/<id>`: what comes after this is the photo's identifier.
+    static let itemPathPrefix = path + "/"
     /// The largest request body this one endpoint takes, and only from a paired iPhone: the
     /// socket asks who is calling before it keeps any of it. Every other body stops at 2 MB.
     static let maxBodyBytes = 10 * 1024 * 1024
@@ -69,6 +78,18 @@ enum PhoneSyncMedia {
     /// has already found to be a paired iPhone gets the larger limit.
     static func bodyLimit(forPath path: String, method: String = "POST", authorized: Bool) -> Int {
         path == Self.path && method == "POST" && authorized ? maxBodyBytes : PhoneSyncProtocol.maxBodyBytes
+    }
+
+    /// Whether `path` names one photo (`/v1/media/<id>`), whatever follows the slash.
+    static func isItemPath(_ path: String) -> Bool {
+        path.hasPrefix(itemPathPrefix)
+    }
+
+    /// The identifier in `/v1/media/<id>`, uppercase, or nil when what follows the slash is not
+    /// exactly a UUID: nothing with a slash, a dot, a percent sign or an escape gets through.
+    static func itemID(inPath path: String) -> String? {
+        guard isItemPath(path) else { return nil }
+        return canonicalID(String(path.dropFirst(itemPathPrefix.count)))
     }
 
     /// `raw` as `UUID().uuidString` writes it, or nil when it is not exactly a UUID. A photo's
@@ -250,6 +271,16 @@ struct PhoneSyncMediaResponse: Codable, Equatable, Sendable {
     var artworkId: String?
     var artworkEtag: String?
     var dayCoverUpdated: Bool
+    /// True when a photo kept with a meeting is Ambient's as well. Left out otherwise.
+    var alsoAttachedToAmbient: Bool? = nil
+    /// The Ambient moment such a photo is also kept with, once it has an identifier.
+    var ambientSessionId: String? = nil
+}
+
+/// `DELETE /v1/media/<id>` reply when the photo was removed. Nothing of the photo is in it.
+struct PhoneSyncMediaDeleteResponse: Codable, Equatable, Sendable {
+    var ok = true
+    var deleted = true
 }
 
 /// `<ID>.json`, beside the photo it describes.
@@ -279,6 +310,31 @@ struct PhoneSyncMediaRecord: Codable, Equatable, Sendable {
     var deviceId: String?
     /// The day cover made from this photo, in the Home covers folder.
     var dayCoverFileName: String?
+    /// A photo kept with a meeting (`attachedTo` is `meeting`) that is Ambient's as well: it was
+    /// taken while this Mac recorded the meeting with Ambient on. Absent from every sidecar
+    /// written before photos could belong to both, and from every photo that belongs to one.
+    var alsoAttachedToAmbient: Bool?
+    /// The Ambient moment such a photo is also kept with. Nil while that moment has no
+    /// identifier yet, and when the photo was taken with Ambient on and no moment open.
+    var ambientSessionId: String?
+}
+
+extension PhoneSyncMediaRecord {
+    var isKeptWithMeeting: Bool { attachedTo == PhoneSyncMediaAttachment.meeting.rawValue }
+
+    /// Kept with a meeting and Ambient's as well.
+    var isAlsoAmbient: Bool {
+        isKeptWithMeeting && (alsoAttachedToAmbient == true || ambientSessionId != nil)
+    }
+
+    /// The Ambient moment this photo belongs to: its own session when it is kept with Ambient,
+    /// the one it names beside its meeting when it belongs to both. Never a meeting.
+    var ambientSession: String? {
+        attachedTo == PhoneSyncMediaAttachment.ambient.rawValue ? sessionId : (isKeptWithMeeting ? ambientSessionId : nil)
+    }
+
+    /// The meeting this photo is kept with.
+    var meetingSession: String? { isKeptWithMeeting ? sessionId : nil }
 }
 
 // MARK: - Checking an upload
@@ -436,6 +492,23 @@ struct PhoneSyncMediaEnvironment: Sendable {
         var ambientVaultLocked = true
         var activeMeeting: Session?
         var liveAmbient: Session?
+        /// When the open Ambient episode began, while it has no identifier yet: its first slice
+        /// is still being heard or transcribed. Nil once it has one, and while Ambient is muted
+        /// or sealed by the vault.
+        var liveAmbientDraftStartedAt: Date?
+        /// Ambient is switched on, not muted and not sealed by the vault, whether or not a
+        /// moment is open: it stands aside while a meeting is recorded, and still counts. A
+        /// photo a meeting takes then is Ambient's as well.
+        var ambientListening = false
+
+        /// What the Ambient controller says in one answer: the vault, the open episode once it
+        /// has an identifier, when it began while it has none, and whether Ambient is on.
+        struct Episode: Equatable, Sendable {
+            var vaultLocked: Bool
+            var session: Session?
+            var draftStartedAt: Date?
+            var listening = false
+        }
 
         /// How often `read` looks again when a meeting started or stopped while it was looking.
         static let readAttempts = 4
@@ -451,13 +524,27 @@ struct PhoneSyncMediaEnvironment: Sendable {
             meeting: PhoneSyncLiveMeetingSnapshot, vaultSwitch: PhoneSyncLiveFlag,
             ambient: () -> (vaultLocked: Bool, session: Session?)
         ) -> Live {
+            read(meeting: meeting, vaultSwitch: vaultSwitch, episode: {
+                let now = ambient()
+                return Episode(vaultLocked: now.vaultLocked, session: now.session)
+            })
+        }
+
+        /// The same, for an Ambient controller that also says when an episode with no
+        /// identifier yet began. A locked vault never says: nothing Ambient is taken then.
+        static func read(
+            meeting: PhoneSyncLiveMeetingSnapshot, vaultSwitch: PhoneSyncLiveFlag, episode ambient: () -> Episode
+        ) -> Live {
             var before = meeting.read()
             var state = Live()
             for _ in 0..<max(1, readAttempts) {
                 let episode = ambient()
                 let locked = vaultSwitch.isOn || episode.vaultLocked
                 let after = meeting.read()
-                state = Live(ambientVaultLocked: locked, activeMeeting: after.session, liveAmbient: episode.session)
+                state = Live(
+                    ambientVaultLocked: locked, activeMeeting: after.session, liveAmbient: episode.session,
+                    liveAmbientDraftStartedAt: locked || episode.session != nil ? nil : episode.draftStartedAt,
+                    ambientListening: !locked && episode.listening)
                 if after.generation == before.generation { break }
                 before = after
             }
@@ -472,10 +559,24 @@ struct PhoneSyncMediaEnvironment: Sendable {
     var ambientVaultLocked = true
     var activeMeeting: Session?
     var liveAmbient: Session?
+    /// When the open Ambient episode began, while it has no identifier yet (see `Live`). A photo
+    /// taken since then is the open episode's: it is kept with no session, and given the
+    /// episode's identifier the moment its first slice is committed.
+    var liveAmbientDraftStartedAt: Date?
+    /// Ambient is on, not muted and not sealed (see `Live`).
+    var ambientListening = false
     var calendar: Calendar = .current
     var isSessionEncrypted: @Sendable (URL) -> Bool = { AmbientVault.isSessionEncrypted(in: $0) }
     /// A photo became the cover of this day, or stopped being it. Called off the main thread.
     var dayCoverChanged: @Sendable (String) -> Void = { _ in }
+    /// A photo was kept (its sidecar is written, the versions it replaces are gone and the
+    /// folder is within its quota), or one was taken back by the iPhone that sent it
+    /// (`DELETE /v1/media/<id>`) and is gone. Also, before the newer version it was replaced
+    /// by, for an earlier version that was Ambient's: its caption and what was read in it are
+    /// not the photo's any more. Called off the main thread, never for a photo that was
+    /// declined or could not be saved. What listens reads the folder again, and can tell a
+    /// photo that is gone by `PhoneSyncMediaFiles.isKept`.
+    var mediaChanged: @Sendable (PhoneSyncMediaRecord) -> Void = { _ in }
     /// The vault and the sessions as they are this instant. The store asks on its own queue,
     /// first before it looks for a copy it already has and again before the sidecar that says a
     /// photo was kept, and each time works out afresh where the photo belongs. So a vault locked,
@@ -494,6 +595,8 @@ struct PhoneSyncMediaEnvironment: Sendable {
         fresh.ambientVaultLocked = now.ambientVaultLocked
         fresh.activeMeeting = now.activeMeeting
         fresh.liveAmbient = now.liveAmbient
+        fresh.liveAmbientDraftStartedAt = now.liveAmbientDraftStartedAt
+        fresh.ambientListening = now.ambientListening
         return fresh
     }
 
@@ -526,6 +629,28 @@ struct PhoneSyncMediaEnvironment: Sendable {
 }
 
 enum PhoneSyncMediaFiles {
+    /// Held around every change to a kept photo's sidecar, photo and day cover: the store's
+    /// own queue saving one, the Ambient controller giving a first slice's photos their session,
+    /// and Forget removing them. So a sidecar is never rewritten after it was removed, and never
+    /// half one writer's and half another's. Recursive: `remove` takes it inside the others.
+    ///
+    /// Nothing that waits on another queue is done while it is held.
+    static let sidecarLock = NSRecursiveLock()
+
+    /// Runs `body` with `sidecarLock` held.
+    static func withSidecarLock<Value>(_ body: () throws -> Value) rethrows -> Value {
+        sidecarLock.lock()
+        defer { sidecarLock.unlock() }
+        return try body()
+    }
+
+    /// A record as its sidecar holds it: pretty-printed, keys in order.
+    static func encoded(_ record: PhoneSyncMediaRecord) -> Data? {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        return try? encoder.encode(record)
+    }
+
     /// True when `url` is a folder of this Mac's own, made if it was missing. A link to somewhere
     /// else is not one, whatever it points at.
     ///
@@ -579,21 +704,34 @@ enum PhoneSyncMediaFiles {
         return found
     }
 
+    /// Whether `record` is still kept under `root`: its sidecar is there, in a day's folder
+    /// that is a folder, and is what this endpoint writes. False once it was taken back,
+    /// replaced by a newer version, forgotten or pruned.
+    static func isKept(_ record: PhoneSyncMediaRecord, in root: URL) -> Bool {
+        guard PhoneSyncMedia.isDateKey(record.dateKey) else { return false }
+        let directory = root.appendingPathComponent(record.dateKey, isDirectory: true)
+        guard PhoneSyncFileStamp.isDirectory(directory) else { return false }
+        return self.record(inSidecar: "\(record.id).json", of: directory) != nil
+    }
+
     /// Removes one kept photo: its sidecar first, so a photo is never left described by nothing
     /// but its absence, then the photo, then the day cover made from it, then its day's folder
     /// if that is now empty. `record` must have come from `record(inSidecar:of:)`. True when
-    /// the cover it took away was the one the day showed.
+    /// it took a cover out of its day, whether or not that was the day's cover: the day must be
+    /// read again either way (see `PhoneSyncMediaDayCover.withdraw`).
     @discardableResult
     static func remove(
         _ record: PhoneSyncMediaRecord, from directory: URL, environment: PhoneSyncMediaEnvironment
     ) -> Bool {
-        unlink(directory.appendingPathComponent("\(record.id).json").path)
-        unlink(directory.appendingPathComponent(record.fileName).path)
-        let wasCover = record.dayCoverFileName.map {
-            PhoneSyncMediaDayCover.withdraw(fileName: $0, dayKey: record.dateKey, environment: environment)
-        } ?? false
-        rmdir(directory.path)
-        return wasCover
+        withSidecarLock {
+            unlink(directory.appendingPathComponent("\(record.id).json").path)
+            unlink(directory.appendingPathComponent(record.fileName).path)
+            let wasCover = record.dayCoverFileName.map {
+                PhoneSyncMediaDayCover.withdraw(fileName: $0, dayKey: record.dateKey, environment: environment)
+            } ?? false
+            rmdir(directory.path)
+            return wasCover
+        }
     }
 
     /// The record of a photo already kept, whichever day it was filed under.
@@ -604,6 +742,313 @@ enum PhoneSyncMediaFiles {
             if let found = record(at: url), found.id == id { return found }
         }
         return nil
+    }
+
+    // MARK: Ambient: a first slice's photos, and Forget
+
+    /// How far either side of a span the day folders are looked in: a day is named in the
+    /// iPhone's time zone, which need not be this Mac's.
+    private static let dayMargin: TimeInterval = 36 * 3600
+
+    /// Whether `record` is a picture Ambient has: kept with an Ambient moment, an Ambient photo
+    /// wherever it was kept, or a meeting's picture that is Ambient's as well. A `dayCover` is a
+    /// picture chosen for a day, not one.
+    static func isAmbientCapture(_ record: PhoneSyncMediaRecord) -> Bool {
+        guard record.kind != PhoneSyncMediaKind.dayCover.rawValue else { return false }
+        return record.attachedTo == PhoneSyncMediaAttachment.ambient.rawValue
+            || record.kind == PhoneSyncMediaKind.ambientPhoto.rawValue
+            || record.isAlsoAmbient
+    }
+
+    /// What Forget, a meeting being deleted or an iPhone taking a photo back did to the folder.
+    struct Pruned: Equatable, Sendable {
+        /// Photos that are gone: sidecar, picture and the day cover made from it.
+        var removedCount = 0
+        /// Photos that belonged to a meeting and to Ambient and now belong to one of them.
+        var detachedCount = 0
+        /// A cover made from one of them left its day: the cover the day showed, or another version.
+        var withdrewDayCover = false
+        /// The Ambient moments that photos which are gone were kept with: what tells of a
+        /// moment's photos (`recent.md`) must stop telling of these.
+        var removedAmbientSessions: Set<String> = []
+
+        /// Anything at all changed, so whoever shows photos reads the folder again.
+        var changedMedia: Bool { removedCount > 0 || detachedCount > 0 }
+
+        func merging(_ other: Pruned) -> Pruned {
+            Pruned(
+                removedCount: removedCount + other.removedCount, detachedCount: detachedCount + other.detachedCount,
+                withdrewDayCover: withdrewDayCover || other.withdrewDayCover,
+                removedAmbientSessions: removedAmbientSessions.union(other.removedAmbientSessions))
+        }
+    }
+
+    /// Writes `record` over its own sidecar in `directory`. With `sidecarLock` held.
+    private static func rewrite(_ record: PhoneSyncMediaRecord, in directory: URL) -> Bool {
+        guard let data = encoded(record) else { return false }
+        return write(data, to: directory.appendingPathComponent("\(record.id).json"))
+    }
+
+    /// Whether the meeting `record` is kept with is still on this Mac: saved in `meetingsRoot`,
+    /// or being recorded. A photo is not kept for a meeting that is gone.
+    private static func meetingIsKept(_ record: PhoneSyncMediaRecord, environment: PhoneSyncMediaEnvironment) -> Bool {
+        guard let session = record.meetingSession, let safe = PhoneSyncMedia.sessionComponent(session) else { return false }
+        if environment.activeMeeting?.id == session { return true }
+        return PhoneSyncFileStamp.isDirectory(environment.meetingsRoot.appendingPathComponent(safe, isDirectory: true))
+    }
+
+    /// The sidecars in the day folders that could hold a photo taken in `span` (every day
+    /// folder when `span` is nil), each read as `record(inSidecar:of:)` reads it.
+    private static func records(
+        in root: URL, near span: ClosedRange<Date>?, calendar: Calendar = .current
+    ) -> [(record: PhoneSyncMediaRecord, directory: URL)] {
+        let earliest = span.map { PhoneSyncVibes.dayKey(for: $0.lowerBound.addingTimeInterval(-dayMargin), calendar: calendar) }
+        let latest = span.map { PhoneSyncVibes.dayKey(for: $0.upperBound.addingTimeInterval(dayMargin), calendar: calendar) }
+        var found: [(record: PhoneSyncMediaRecord, directory: URL)] = []
+        for day in dayFolders(in: root).sorted() {
+            if let earliest, let latest, day < earliest || day > latest { continue }
+            let directory = root.appendingPathComponent(day, isDirectory: true)
+            for name in ((try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? []).sorted()
+            where name.hasSuffix(".json") && !name.hasPrefix(".") {
+                guard let record = record(inSidecar: name, of: directory) else { continue }
+                found.append((record, directory))
+            }
+        }
+        return found
+    }
+
+    /// Gives the photos of an Ambient episode's first slice the identifier the episode has just
+    /// been given. A photo taken before then was kept with Ambient and no session, because
+    /// there was none to name.
+    ///
+    /// Only a photo kept with Ambient with no session, or kept with a meeting and Ambient's as
+    /// well with no Ambient moment named (`ambientSessionId`), taken inside `span`, whose picture
+    /// is still a file beside its sidecar. Never a `dayCover`, never a photo that is only a
+    /// meeting's, never one that already names its moment. The sidecar is read and rewritten with
+    /// `sidecarLock` held, so one that was replaced or removed meanwhile is not brought back.
+    /// A day cover made from such a photo is told its session too (in `homeCovers`), so the
+    /// vault can withhold the cover if that moment is sealed later.
+    /// Returns how many photos were given the session.
+    @discardableResult
+    static func assignSessionId(
+        _ sessionId: String, toUnattachedAmbientIn span: ClosedRange<Date>, root: URL = PhoneSyncMedia.rootDirectory,
+        homeCovers: URL = PhoneSyncVibes.coversDirectory("home")
+    ) -> Int {
+        guard PhoneSyncMedia.sessionComponent(sessionId) != nil, !TestDataGuard.refusesToTouch(root) else { return 0 }
+        return withSidecarLock {
+            var assigned = 0
+            for (found, directory) in records(in: root, near: span) {
+                guard found.kind != PhoneSyncMediaKind.dayCover.rawValue,
+                      let taken = QuickRecapCollector.parseISO8601(found.capturedAt), span.contains(taken),
+                      PhoneSyncFileStamp.of(directory.appendingPathComponent(found.fileName)) != nil
+                else { continue }
+                var record = found
+                if found.attachedTo == PhoneSyncMediaAttachment.ambient.rawValue, found.sessionId == nil {
+                    record.sessionId = sessionId
+                } else if found.isKeptWithMeeting, found.alsoAttachedToAmbient == true, found.ambientSessionId == nil {
+                    // The meeting keeps it. Only the Ambient moment beside it is named.
+                    record.ambientSessionId = sessionId
+                } else {
+                    continue
+                }
+                guard rewrite(record, in: directory) else { continue }
+                assigned += 1
+                if let cover = record.dayCoverFileName {
+                    PhoneSyncMediaDayCover.setAmbientSession(
+                        sessionId, fileName: cover, dayKey: record.dateKey, directory: homeCovers)
+                }
+            }
+            // A count only: never a caption, a word that was read, or a file's name.
+            if assigned > 0 { Log.info("phone sync: \(assigned) photos joined the open Ambient episode") }
+            return assigned
+        }
+    }
+
+    /// Forget, for photos: removes what Ambient was sent in the time being forgotten, each as
+    /// `remove` removes one (sidecar, photo, the day cover made from it).
+    ///
+    /// - Anything kept with a session in `sessionIds` goes, whatever it is: the session is gone.
+    /// - An Ambient capture (`isAmbientCapture`) taken at or after `cutoff` goes.
+    /// - An Ambient capture that names no Ambient moment, taken inside `span`, goes.
+    /// - A meeting's picture that is Ambient's as well, and names a moment in `sessionIds`, goes
+    ///   from Ambient.
+    ///
+    /// A picture that belongs to a meeting and to Ambient is not removed while its meeting is
+    /// still on this Mac: Ambient lets go of it (its sidecar no longer says it is Ambient's) and
+    /// the meeting keeps the file. An `ambientPhoto` is Ambient's by what it is, so it goes.
+    ///
+    /// A whiteboard that is only a meeting's and a picture chosen as a day's cover are neither,
+    /// so they stay unless their own session is one being forgotten.
+    @discardableResult
+    static func prune(
+        sessionIds: Set<String> = [], since cutoff: Date? = nil, within span: ClosedRange<Date>? = nil,
+        environment: PhoneSyncMediaEnvironment
+    ) -> Pruned {
+        guard !sessionIds.isEmpty || cutoff != nil || span != nil else { return Pruned() }
+        // The folders of a real install are never emptied by a test that forgot to name its own.
+        guard !TestDataGuard.refusesToTouch(environment.root), !TestDataGuard.refusesToTouch(environment.homeCovers)
+        else { return Pruned() }
+        let outcome: (pruned: Pruned, days: Set<String>) = withSidecarLock {
+            var pruned = Pruned()
+            var changedDays = Set<String>()
+            for (record, directory) in records(in: environment.root, near: nil) {
+                let sessionGone = record.sessionId.map(sessionIds.contains) ?? false
+                var ambientGone = record.isKeptWithMeeting && (record.ambientSessionId.map(sessionIds.contains) ?? false)
+                if !sessionGone, !ambientGone, isAmbientCapture(record),
+                   let taken = QuickRecapCollector.parseISO8601(record.capturedAt)
+                {
+                    if let cutoff, taken >= cutoff { ambientGone = true }
+                    // With no moment named: kept with nothing, or a meeting's that is Ambient's too.
+                    if let span, record.ambientSession == nil, record.sessionId == nil || record.isAlsoAmbient,
+                       span.contains(taken)
+                    {
+                        ambientGone = true
+                    }
+                }
+                guard sessionGone || ambientGone else { continue }
+                if !sessionGone, record.isAlsoAmbient, record.kind != PhoneSyncMediaKind.ambientPhoto.rawValue,
+                   meetingIsKept(record, environment: environment)
+                {
+                    // Its meeting is still here: only Ambient forgets it.
+                    var kept = record
+                    kept.alsoAttachedToAmbient = nil
+                    kept.ambientSessionId = nil
+                    if rewrite(kept, in: directory) {
+                        pruned.detachedCount += 1
+                        continue
+                    }
+                    // It could not be made the meeting's alone. Forget is kept: it goes.
+                }
+                if remove(record, from: directory, environment: environment) { changedDays.insert(record.dateKey) }
+                pruned.removedCount += 1
+            }
+            pruned.withdrewDayCover = !changedDays.isEmpty
+            return (pruned, changedDays)
+        }
+        // Counts only: never a caption, a word that was read, or a file's name.
+        if outcome.pruned.changedMedia {
+            Log.info(
+                "phone sync: forget removed \(outcome.pruned.removedCount) photos, "
+                    + "kept \(outcome.pruned.detachedCount) for their meetings")
+        }
+        for day in outcome.days.sorted() { environment.dayCoverChanged(day) }
+        return outcome.pruned
+    }
+
+    // MARK: A meeting deleted
+
+    /// A meeting was deleted, or discarded as empty: the photos kept with it go with it,
+    /// whatever they are (an Ambient moment made a meeting keeps its photos under its name).
+    ///
+    /// A picture that is Ambient's as well stays for Ambient: its sidecar now says it is kept
+    /// with Ambient (with the moment it named, if any) and nothing of the meeting. The day cover
+    /// made from it is withdrawn either way: it was made as a meeting's, and a cover that says
+    /// so is one the Ambient Vault would not withhold.
+    @discardableResult
+    static func pruneMeeting(id: String, environment: PhoneSyncMediaEnvironment) -> Pruned {
+        guard PhoneSyncMedia.sessionComponent(id) != nil,
+              !TestDataGuard.refusesToTouch(environment.root), !TestDataGuard.refusesToTouch(environment.homeCovers)
+        else { return Pruned() }
+        let outcome: (pruned: Pruned, days: Set<String>) = withSidecarLock {
+            var pruned = Pruned()
+            var changedDays = Set<String>()
+            for (record, directory) in records(in: environment.root, near: nil) where record.sessionId == id {
+                guard record.isAlsoAmbient else {
+                    if remove(record, from: directory, environment: environment) { changedDays.insert(record.dateKey) }
+                    pruned.removedCount += 1
+                    if let moment = record.ambientSession { pruned.removedAmbientSessions.insert(moment) }
+                    continue
+                }
+                var kept = record
+                kept.attachedTo = PhoneSyncMediaAttachment.ambient.rawValue
+                kept.sessionId = record.ambientSessionId
+                kept.alsoAttachedToAmbient = nil
+                kept.ambientSessionId = nil
+                kept.dayCoverFileName = nil
+                kept.useAsDayCover = false
+                guard rewrite(kept, in: directory) else {
+                    // It could not be handed over, and the meeting is gone: nothing is left behind.
+                    if remove(record, from: directory, environment: environment) { changedDays.insert(record.dateKey) }
+                    pruned.removedCount += 1
+                    if let moment = record.ambientSession { pruned.removedAmbientSessions.insert(moment) }
+                    continue
+                }
+                pruned.detachedCount += 1
+                if let cover = record.dayCoverFileName,
+                   PhoneSyncMediaDayCover.withdraw(fileName: cover, dayKey: record.dateKey, environment: environment)
+                {
+                    changedDays.insert(record.dateKey)
+                }
+            }
+            pruned.withdrewDayCover = !changedDays.isEmpty
+            return (pruned, changedDays)
+        }
+        if outcome.pruned.changedMedia {
+            Log.info(
+                "phone sync: a deleted meeting took \(outcome.pruned.removedCount) photos with it, "
+                    + "left \(outcome.pruned.detachedCount) to Ambient")
+        }
+        for day in outcome.days.sorted() { environment.dayCoverChanged(day) }
+        return outcome.pruned
+    }
+
+    /// Meetings were combined into one and the originals deleted: their photos are the
+    /// combined meeting's now. Nothing else about them changes. Returns how many moved.
+    @discardableResult
+    static func moveMeetingPhotos(from old: Set<String>, to id: String, environment: PhoneSyncMediaEnvironment) -> Int {
+        guard !old.isEmpty, !old.contains(id), PhoneSyncMedia.sessionComponent(id) != nil,
+              !TestDataGuard.refusesToTouch(environment.root)
+        else { return 0 }
+        return withSidecarLock {
+            var moved = 0
+            for (record, directory) in records(in: environment.root, near: nil) {
+                guard let session = record.meetingSession, old.contains(session) else { continue }
+                var kept = record
+                kept.sessionId = id
+                if rewrite(kept, in: directory) { moved += 1 }
+            }
+            if moved > 0 { Log.info("phone sync: \(moved) photos followed their meetings into a combined one") }
+            return moved
+        }
+    }
+
+    // MARK: Taken back by the iPhone (`DELETE /v1/media/<id>`)
+
+    /// Removes the photo an iPhone takes back: the one kept under `id`, every version of the
+    /// photo whose own identifier (`momentId`) is `id`, and every other version of the photo
+    /// those are versions of. Undo leaves nothing of it. Only what `deviceId` sent itself: one
+    /// iPhone cannot take another's photo away.
+    ///
+    /// The Ambient Vault is not asked: taking a photo off this Mac tells nobody anything, and a
+    /// photo undone on the iPhone must not outlive a locked vault. Nothing is followed: a sidecar
+    /// or a day's folder that is a link is not read, and a picture is unlinked by name, so a
+    /// link in its place is removed and what it points at is left alone.
+    /// Returns the sidecars of what went, and the days a cover went from with them: any cover
+    /// made from one of them, the day's own or not.
+    static func takeBack(
+        id: String, deviceId: String, environment: PhoneSyncMediaEnvironment
+    ) -> (removed: [PhoneSyncMediaRecord], coverDays: Set<String>) {
+        guard PhoneSyncMedia.canonicalID(id) == id,
+              !TestDataGuard.refusesToTouch(environment.root), !TestDataGuard.refusesToTouch(environment.homeCovers)
+        else { return ([], []) }
+        return withSidecarLock {
+            let sent = records(in: environment.root, near: nil).filter {
+                $0.record.deviceId.map { PhoneSyncText.sameID($0, deviceId) } ?? false
+            }
+            // The photo itself, however it was named: by one version, or by its own identifier.
+            var moments: Set<String> = [id]
+            for (record, _) in sent where record.id == id {
+                if let moment = record.momentId { moments.insert(moment) }
+            }
+            var removed: [PhoneSyncMediaRecord] = []
+            var coverDays = Set<String>()
+            for (record, directory) in sent
+            where moments.contains(record.id) || (record.momentId.map(moments.contains) ?? false) {
+                if remove(record, from: directory, environment: environment) { coverDays.insert(record.dateKey) }
+                removed.append(record)
+            }
+            return (removed, coverDays)
+        }
     }
 }
 
@@ -648,19 +1093,59 @@ enum PhoneSyncMediaImage {
     }
 }
 
-/// Which meeting or Ambient moment a photo belongs to.
+/// Which meeting or Ambient moment a photo belongs to, or both.
 struct PhoneSyncMediaTarget: Equatable, Sendable {
     var attachment: PhoneSyncMediaAttachment
     var sessionId: String?
     /// The session is sealed by the Ambient Vault.
     var sealed = false
+    /// Kept with a meeting, and Ambient's as well: Ambient was on when the meeting had it.
+    var alsoAmbient = false
+    /// The Ambient moment such a photo is also kept with, when one could be named.
+    var ambientSessionId: String?
+
+    /// The Ambient moment the photo belongs to, whichever way it is kept.
+    var ambientSession: String? { attachment == .ambient ? sessionId : ambientSessionId }
+
+    /// A meeting's photo, kept with Ambient as well when Ambient has a claim to it: `moment` is
+    /// the open or saved Ambient moment that heard the same time, and `unnamed` says Ambient was
+    /// on with no moment to name. A locked vault and a sealed moment have no claim: the photo is
+    /// then the meeting's alone, and says nothing of Ambient.
+    private static func meeting(
+        _ id: String, moment: PhoneSyncMediaTarget?, unnamed: Bool, environment: PhoneSyncMediaEnvironment
+    ) -> PhoneSyncMediaTarget {
+        var target = PhoneSyncMediaTarget(attachment: .meeting, sessionId: id)
+        guard !environment.ambientVaultLocked else { return target }
+        if let moment, moment.attachment == .ambient, !moment.sealed, let session = moment.sessionId {
+            target.alsoAmbient = true
+            target.ambientSessionId = session
+        } else if unnamed {
+            target.alsoAmbient = true
+        }
+        return target
+    }
 
     static func resolve(_ upload: PhoneSyncMediaUpload, environment: PhoneSyncMediaEnvironment) -> PhoneSyncMediaTarget {
         guard upload.kind != .dayCover else { return PhoneSyncMediaTarget(attachment: .dayCover) }
         let root = environment.meetingsRoot
+        let taken = upload.capturedAt
+        let slack: TimeInterval = 60
+        // What Ambient has open at the time the photo was taken: an episode with an identifier,
+        // or one that has none yet (its first slice is still being heard).
+        var ambient: PhoneSyncMediaTarget?
+        if let live = environment.liveAmbient, taken >= live.startedAt.addingTimeInterval(-slack) {
+            ambient = PhoneSyncMediaTarget(attachment: .ambient, sessionId: live.id)
+        }
+        var draftClaims = false
+        if environment.liveAmbient == nil, let draftStart = environment.liveAmbientDraftStartedAt {
+            draftClaims = taken >= draftStart.addingTimeInterval(-slack)
+        }
+
         if let wanted = upload.meetingId {
             if let active = environment.activeMeeting, PhoneSyncText.sameID(active.id, wanted) {
-                return PhoneSyncMediaTarget(attachment: .meeting, sessionId: active.id)
+                return meeting(
+                    active.id, moment: ambient, unnamed: draftClaims || environment.ambientListening,
+                    environment: environment)
             }
             if let live = environment.liveAmbient, PhoneSyncText.sameID(live.id, wanted) {
                 return PhoneSyncMediaTarget(attachment: .ambient, sessionId: live.id)
@@ -681,15 +1166,20 @@ struct PhoneSyncMediaTarget: Equatable, Sendable {
         }
 
         // Nothing named, or nothing by that name: go by when the photo was taken.
-        let taken = upload.capturedAt
-        let slack: TimeInterval = 60
+        //
+        // The meeting being recorded has it. So does Ambient, when Ambient is on: with the
+        // moment it has open, or with none to name (Ambient stands aside while a meeting is
+        // recorded, and a photo taken then still shows in both).
         if let active = environment.activeMeeting, taken >= active.startedAt.addingTimeInterval(-slack) {
-            return PhoneSyncMediaTarget(attachment: .meeting, sessionId: active.id)
+            return meeting(
+                active.id, moment: ambient, unnamed: draftClaims || environment.ambientListening,
+                environment: environment)
         }
-        var ambient: PhoneSyncMediaTarget?
-        if let live = environment.liveAmbient, taken >= live.startedAt.addingTimeInterval(-slack) {
-            ambient = PhoneSyncMediaTarget(attachment: .ambient, sessionId: live.id)
-        }
+        // The open episode has no identifier yet, and the photo was taken since it began: it is
+        // that episode's. It is kept with no session, never with an earlier episode that ended
+        // within the slack, and is given the episode's identifier when its first slice commits
+        // (`PhoneSyncMediaFiles.assignSessionId`). A meeting that owns the moment still has it.
+        var savedMeeting: String?
         for name in (try? FileManager.default.contentsOfDirectory(atPath: root.path)) ?? [] where !name.hasPrefix(".") {
             let directory = root.appendingPathComponent(name, isDirectory: true)
             guard PhoneSyncFileStamp.isDirectory(directory), let summary = MeetingStore.loadSummary(in: directory),
@@ -699,11 +1189,19 @@ struct PhoneSyncMediaTarget: Equatable, Sendable {
             if summary.durationSeconds > 0 { end = max(end, start.addingTimeInterval(summary.durationSeconds)) }
             guard taken >= start.addingTimeInterval(-slack), taken <= end.addingTimeInterval(slack) else { continue }
             let sealed = summary.isEncrypted || environment.isSessionEncrypted(directory)
-            // A meeting wins over the Ambient moment that overheard it.
-            guard sealed || summary.isAmbient else { return PhoneSyncMediaTarget(attachment: .meeting, sessionId: summary.id) }
+            guard sealed || summary.isAmbient else {
+                // A saved meeting that owns the moment: the first one found, as before.
+                if savedMeeting == nil { savedMeeting = summary.id }
+                continue
+            }
+            guard !draftClaims else { continue }
             if ambient == nil || (ambient?.sealed == true && !sealed) {
                 ambient = PhoneSyncMediaTarget(attachment: .ambient, sessionId: summary.id, sealed: sealed)
             }
+        }
+        // A meeting has it, and so does the Ambient moment that overheard it.
+        if let savedMeeting {
+            return meeting(savedMeeting, moment: ambient, unnamed: draftClaims, environment: environment)
         }
         return ambient ?? PhoneSyncMediaTarget(attachment: .ambient)
     }
@@ -973,9 +1471,35 @@ enum PhoneSyncMediaDayCover {
         return change
     }
 
+    /// Names the Ambient moment a photo's cover came from, once that moment has an identifier.
+    /// A cover made from a photo of an episode's first slice was recorded as Ambient's with no
+    /// session (there was none yet), and a cover with no session cannot be withheld when its
+    /// moment is sealed. Only a version that is Ambient's and names no session is changed.
+    @discardableResult
+    static func setAmbientSession(_ sessionId: String, fileName name: String, dayKey: String, directory: URL) -> Bool {
+        guard isCoverName(name, dayKey: dayKey), PhoneSyncMedia.sessionComponent(sessionId) != nil,
+              !TestDataGuard.refusesToTouch(directory)
+        else { return false }
+        return HomeDayCoverEvolution.withManifestLock {
+            guard var manifest = manifest(dayKey: dayKey, directory: directory),
+                  let index = manifest.versions.firstIndex(where: { $0.fileName == name }),
+                  manifest.versions[index].fromAmbient == true, manifest.versions[index].ambientSessionId == nil
+            else { return false }
+            manifest.versions[index].ambientSessionId = sessionId
+            let manifestURL = HomeDayCoverEvolution.manifestURL(
+                dayKey: dayKey, versionTag: LocalImageGenerator.landscapeCoverCacheVersion, directory: directory)
+            guard let data = try? JSONEncoder().encode(manifest) else { return false }
+            return PhoneSyncMediaFiles.write(data, to: manifestURL)
+        }
+    }
+
     /// Takes a photo's cover out of its day: the version leaves the manifest and its files are
-    /// deleted. Used when the photo itself is removed to keep `SyncedMedia` within its quota.
-    /// True when it was the cover the day showed.
+    /// deleted. Used whenever the photo itself is removed.
+    ///
+    /// True when a version left the manifest, whichever it was. Not only when it was the
+    /// manifest's own cover: while the Ambient Vault withholds that one, the cover Home and
+    /// History show is an older version, and every version is offered in the picker. Whoever
+    /// shows the day has to read it again whichever version went.
     @discardableResult
     static func withdraw(fileName name: String, dayKey: String, environment: PhoneSyncMediaEnvironment) -> Bool {
         let directory = environment.homeCovers
@@ -987,14 +1511,13 @@ enum PhoneSyncMediaDayCover {
                 HomeDayCoverEvolution.removeCoverFiles(named: name, in: directory)
                 return false
             }
-            let wasCurrent = manifest.currentEntry?.fileName == name
             manifest.versions.removeAll { $0.fileName == name }
             if manifest.activeVersion == version.version { manifest.activeVersion = nil }
             let manifestURL = HomeDayCoverEvolution.manifestURL(
                 dayKey: dayKey, versionTag: LocalImageGenerator.landscapeCoverCacheVersion, directory: directory)
             guard let data = try? JSONEncoder().encode(manifest), environment.write(data, manifestURL) else { return false }
             HomeDayCoverEvolution.removeCoverFiles(named: name, in: directory)
-            return wasCurrent
+            return true
         }
     }
 }
@@ -1127,12 +1650,14 @@ enum PhoneSyncMediaRevisions {
 
     /// Removes every earlier version of the photo `kept` is the newest version of: sidecar,
     /// photo, and the day cover made from it. Runs on the store's queue once `kept` is saved,
-    /// so the photo is on this Mac throughout. Returns how many versions went.
+    /// so the photo is on this Mac throughout. Returns the sidecars of the versions that went.
     @discardableResult
-    static func supersede(with kept: PhoneSyncMediaRecord, environment: PhoneSyncMediaEnvironment) -> Int {
-        guard kept.momentId != nil else { return 0 }
+    static func supersede(
+        with kept: PhoneSyncMediaRecord, environment: PhoneSyncMediaEnvironment
+    ) -> [PhoneSyncMediaRecord] {
+        guard kept.momentId != nil else { return [] }
         let root = environment.root
-        var removed = 0
+        var removed: [PhoneSyncMediaRecord] = []
         var changedDays = Set<String>()
         for day in PhoneSyncMediaFiles.dayFolders(in: root) {
             let directory = root.appendingPathComponent(day, isDirectory: true)
@@ -1144,11 +1669,11 @@ enum PhoneSyncMediaRevisions {
                 if PhoneSyncMediaFiles.remove(record, from: directory, environment: environment) {
                     changedDays.insert(record.dateKey)
                 }
-                removed += 1
+                removed.append(record)
             }
         }
-        if removed > 0 { Log.info("phone sync: visual media replaced \(removed) earlier versions") }
-        // A day that showed the old version's cover and was given no new one.
+        if !removed.isEmpty { Log.info("phone sync: visual media replaced \(removed.count) earlier versions") }
+        // A day that lost the old version's cover and was given no new one.
         for day in changedDays.sorted() where day != kept.dateKey || kept.dayCoverFileName == nil {
             environment.dayCoverChanged(day)
         }
@@ -1330,7 +1855,8 @@ final class PhoneSyncMediaStore: @unchecked Sendable {
                     image: upload.image, id: upload.id, dayKey: dateKey, caption: upload.caption,
                     capturedAt: upload.capturedAt,
                     fromAmbient: upload.kind == .ambientPhoto || target.attachment == .ambient,
-                    ambientSessionId: target.sessionId, environment: environment, now: now)
+                    // The moment the vault asks about: the Ambient one when the photo names one.
+                    ambientSessionId: target.ambientSessionId ?? target.sessionId, environment: environment, now: now)
             }
             let fresh = snapshot.current()
             let current = PhoneSyncMediaTarget.resolve(upload, environment: fresh)
@@ -1358,33 +1884,106 @@ final class PhoneSyncMediaStore: @unchecked Sendable {
         }
 
         // Written last: the sidecar is what says the photo was kept.
-        let record = PhoneSyncMediaRecord(
+        var record = PhoneSyncMediaRecord(
             id: upload.id, momentId: upload.momentId, capturedAt: PhoneSyncDictations.timestamp(upload.capturedAt),
             receivedAt: PhoneSyncDictations.timestamp(now), kind: upload.kind.rawValue, dateKey: dateKey,
             caption: upload.caption, ocrText: upload.ocrText, attachedTo: target.attachment.rawValue,
             sessionId: target.sessionId, useAsDayCover: upload.wantsDayCover, mimeType: upload.format.contentType,
-            fileName: fileName, bytes: photo.count, deviceId: device.deviceId, dayCoverFileName: cover?.applied.fileName)
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        guard let data = try? encoder.encode(record),
-              environment.write(data, directory.appendingPathComponent("\(upload.id).json"))
-        else {
+            fileName: fileName, bytes: photo.count, deviceId: device.deviceId, dayCoverFileName: cover?.applied.fileName,
+            // Said only of a photo that belongs to both: every other sidecar is as it always was.
+            alsoAttachedToAmbient: target.alsoAmbient ? true : nil, ambientSessionId: target.ambientSessionId)
+        // The sidecar, the versions it replaces and the quota are one change to the folder:
+        // a first slice's photos being given their session, or a Forget, waits for all of it.
+        let replaced: [PhoneSyncMediaRecord]? = PhoneSyncMediaFiles.withSidecarLock {
+            guard let data = PhoneSyncMediaFiles.encoded(record),
+                  environment.write(data, directory.appendingPathComponent("\(upload.id).json"))
+            else { return nil }
+            cover?.commit()
+            // This version is kept, so the versions of the same photo it replaces can go.
+            let replaced = PhoneSyncMediaRevisions.supersede(with: record, environment: environment)
+            PhoneSyncMediaPruner.prune(keeping: upload.id, environment: environment)
+            return replaced
+        }
+        guard let replaced else {
             // No sidecar, so no photo: and no cover, colours or manifest entry left pointing at one.
             undo()
             return couldNotSave()
         }
-        cover?.commit()
         // Sizes and counts only: never a caption, never a word that was on the whiteboard.
         Log.info(
             "phone sync: saved visual media kind=\(upload.kind.rawValue) bytes=\(photo.count) "
                 + "ocr_chars=\(upload.ocrText?.count ?? 0) day_cover=\(cover != nil)")
-        // This version is kept, so the versions of the same photo it replaces can go.
-        PhoneSyncMediaRevisions.supersede(with: record, environment: environment)
-        PhoneSyncMediaPruner.prune(keeping: upload.id, environment: environment)
+        // The open episode may have been given its identifier between the last look and the
+        // sidecar: its first slice's photos were then given theirs before this one was there to
+        // be found. Looked at once more, off the lock, so this photo is not the one left out.
+        // The same for a meeting's photo that is Ambient's as well and could name no moment.
+        let awaitsMoment = record.attachedTo == PhoneSyncMediaAttachment.ambient.rawValue
+            ? record.sessionId == nil
+            : record.isKeptWithMeeting && record.alsoAttachedToAmbient == true && record.ambientSessionId == nil
+        if awaitsMoment {
+            let later = snapshot.current()
+            let claimed = PhoneSyncMediaTarget.resolve(upload, environment: later)
+            if claimed.attachment == .ambient || claimed.alsoAmbient, !claimed.sealed,
+               let session = claimed.ambientSession,
+               later.liveAmbient?.id == session, !later.vaultWithholds(upload, at: claimed),
+               // A second either side: the sidecar keeps the time to the second.
+               PhoneSyncMediaFiles.assignSessionId(
+                   session,
+                   toUnattachedAmbientIn: upload.capturedAt.addingTimeInterval(-1)...upload.capturedAt.addingTimeInterval(1),
+                   root: environment.root, homeCovers: environment.homeCovers) > 0,
+               // Read back: what is told and answered is what the sidecar says now.
+               let current = PhoneSyncMediaFiles.record(inSidecar: "\(upload.id).json", of: directory)
+            {
+                record = current
+            }
+        }
         if cover != nil { environment.dayCoverChanged(dateKey) }
+        // What an earlier version said of the photo is no longer so: told first, and gone.
+        for earlier in replaced where PhoneSyncMediaFiles.isAmbientCapture(earlier) { environment.mediaChanged(earlier) }
+        environment.mediaChanged(record)
         return .json(200, PhoneSyncMediaResponse(
-            id: upload.echoedID, saved: true, attachedTo: target.attachment.rawValue, sessionId: target.sessionId,
-            artworkId: cover?.applied.artworkId, artworkEtag: cover?.applied.artworkEtag, dayCoverUpdated: cover != nil))
+            id: upload.echoedID, saved: true, attachedTo: target.attachment.rawValue, sessionId: record.sessionId,
+            artworkId: cover?.applied.artworkId, artworkEtag: cover?.applied.artworkEtag, dayCoverUpdated: cover != nil,
+            alsoAttachedToAmbient: record.alsoAttachedToAmbient, ambientSessionId: record.ambientSessionId))
+    }
+
+    // MARK: `DELETE /v1/media/<id>`
+
+    /// Answers `DELETE /v1/media/<id>`: the iPhone that sent a photo takes it back, after Undo
+    /// or Delete there. `device` is the paired iPhone the bearer token belongs to.
+    ///
+    /// - `401` for anyone who is not a paired iPhone, before the identifier is even looked at.
+    /// - `400` unless what follows `/v1/media/` is exactly a UUID.
+    /// - `404` when this Mac keeps nothing under it that this iPhone sent.
+    /// - `200` and `{"ok":true,"deleted":true}` when the photo, its sidecar and the day cover made
+    ///   from it are gone. Never a caption, a word that was read or a file's name.
+    ///
+    /// Removals wait their turn on the queue uploads use, so a photo whose upload arrived first
+    /// is kept and then removed, not removed and then kept. The Ambient Vault is not asked: a
+    /// photo undone on the iPhone leaves this Mac while the vault is locked too.
+    func respondToDelete(_ request: PhoneSyncHTTPRequest, device: PhoneSyncDevice?) async -> PhoneSyncHTTPResponse {
+        // Who is asking comes first: nothing about a path is said to anyone else.
+        guard let device else { return .error(401, "Unauthorized", headers: ["WWW-Authenticate": "Bearer"]) }
+        guard request.method == "DELETE" else { return .error(405, "Method not allowed", headers: ["Allow": "DELETE"]) }
+        guard let id = PhoneSyncMedia.itemID(inPath: request.path) else { return .error(400, "Invalid id") }
+        let environment = await self.environment()
+        return await withCheckedContinuation { continuation in
+            queue.async {
+                let taken = PhoneSyncMediaFiles.takeBack(id: id, deviceId: device.deviceId, environment: environment)
+                guard !taken.removed.isEmpty else {
+                    continuation.resume(returning: .error(404, "Not found"))
+                    return
+                }
+                // Kinds and counts only.
+                let kinds = Set(taken.removed.map(\.kind)).sorted().joined(separator: ",")
+                Log.info(
+                    "phone sync: visual media taken back count=\(taken.removed.count) kinds=\(kinds) "
+                        + "day_cover=\(!taken.coverDays.isEmpty)")
+                for day in taken.coverDays.sorted() { environment.dayCoverChanged(day) }
+                for record in taken.removed { environment.mediaChanged(record) }
+                continuation.resume(returning: .json(200, PhoneSyncMediaDeleteResponse()))
+            }
+        }
     }
 
     /// The reply for a photo that was already kept. Its artwork is named only while the photo
@@ -1398,7 +1997,8 @@ final class PhoneSyncMediaStore: @unchecked Sendable {
         return PhoneSyncMediaResponse(
             id: id, saved: true, attachedTo: record.attachedTo, sessionId: record.sessionId,
             artworkId: cover?.artworkId, artworkEtag: cover?.artworkEtag,
-            dayCoverUpdated: record.dayCoverFileName != nil)
+            dayCoverUpdated: record.dayCoverFileName != nil,
+            alsoAttachedToAmbient: record.alsoAttachedToAmbient, ambientSessionId: record.ambientSessionId)
     }
 }
 

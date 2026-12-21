@@ -21,6 +21,10 @@ struct AmbientTimelinePreview {
     /// Optional synthetic cover PNG for deterministic off-screen preview renders.
     var coverImageURL: URL? = nil
     var coverCaptionLine: String? = nil
+    /// Photos from a paired iPhone, so a preview shows them without reading `SyncedMedia`.
+    var syncedPhotos: [AmbientSyncedPhoto] = []
+    /// Thumbnails for those photos by photo id, so a preview never decodes a file either.
+    var photoImages: [String: NSImage] = [:]
 }
 
 /// A request to open a moment and start playing at one transcript time (a saved quote, a scrubber tap).
@@ -1209,6 +1213,16 @@ struct AmbientDayScrubber: View {
                 .contentShape(Rectangle())
                 .help("\(AmbientFormat.time.string(from: c.at)) · \(c.title)")
                 .offset(x: x(c.at) - 3.5, y: Self.baselineY - 4.5)
+        case .photo(let p):
+            // A photo no moment holds: a small dot just above the rail, where it was taken.
+            Circle()
+                .fill(secondaryAccentColor ?? VibePalette.mood(.neutral, scheme))
+                .frame(width: 3, height: 3)
+                .frame(width: 7, height: 9)
+                .contentShape(Rectangle())
+                .help("\(AmbientFormat.time.string(from: p.capturedAt)) · \(p.kindLabel)")
+                .accessibilityLabel("\(p.kindLabel) at \(AmbientFormat.time.string(from: p.capturedAt))")
+                .offset(x: x(p.capturedAt) - 3.5, y: Self.baselineY - 8.5)
         case .quiet:
             EmptyView()
         }

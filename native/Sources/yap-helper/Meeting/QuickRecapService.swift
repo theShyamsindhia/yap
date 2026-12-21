@@ -57,6 +57,11 @@ struct LiveAmbientRecapInput: Sendable {
     var isVaultLocked: Bool
     var hasActiveLockedEpisode: Bool
     var activeDocument: MeetingTranscriptDocument?
+    /// When the open episode began, while its first slice has not been committed and it has no
+    /// session identifier yet. Nil once it has one, and while Ambient is muted or vault-locked.
+    var activeDraftStartedAt: Date? = nil
+    /// Ambient is muted for privacy right now: it hears nothing and is sent nothing.
+    var isPrivacyMuted: Bool = false
 }
 
 struct QuickRecapTurn: Identifiable, Equatable, Sendable {

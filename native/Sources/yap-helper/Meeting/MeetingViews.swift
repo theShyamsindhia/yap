@@ -836,7 +836,12 @@ struct HomeNotetakerView: View {
                     pendingDeleteSession = nil
                 }
             } message: { session in
-                Text("“\(session.title)” (audio, transcript, and notes) will be moved to the Trash.")
+                let photos = store.meetingPhotos(for: session.id).count
+                Text(
+                    "“\(session.title)” (audio, transcript, and notes) will be moved to the Trash."
+                        + (photos == 0
+                            ? ""
+                            : " \(photos == 1 ? "The photo" : "The \(photos) photos") your iPhone sent for it will be deleted from this Mac."))
             }
             .alert(
                 "Re-transcribe this meeting?",
@@ -2014,6 +2019,14 @@ struct HomeNotetakerView: View {
             .padding(.horizontal, 14)
             .padding(.bottom, 8)
 
+            // Whiteboards, slides and photos the paired iPhone took for this meeting, as they arrive.
+            let livePhotos = store.meetingPhotos(for: store.activeMeetingId)
+            if !livePhotos.isEmpty {
+                MeetingSyncedPhotosBar(photos: livePhotos, previewImages: store.meetingPhotoPreviewImages)
+                    .padding(.horizontal, 14)
+                    .padding(.bottom, 9)
+            }
+
             if store.collabRoom.isInLiveRoom {
                 CollabParticipantBar(store: store)
                     .padding(.horizontal, 12)
@@ -2510,6 +2523,14 @@ struct HomeNotetakerView: View {
                 RoomVoiceIDSaveBanner(store: store, meetingId: doc.id)
                     .padding(.horizontal, 14)
                     .padding(.bottom, 8)
+            }
+
+            // Whiteboards, slides and photos the paired iPhone took for this meeting.
+            let savedPhotos = store.meetingPhotos(for: doc.id)
+            if !savedPhotos.isEmpty {
+                MeetingSyncedPhotosBar(photos: savedPhotos, previewImages: store.meetingPhotoPreviewImages)
+                    .padding(.horizontal, 18)
+                    .padding(.bottom, 10)
             }
 
             // Only show Transcript/Notes switcher if Notes isn't already open side-by-side.

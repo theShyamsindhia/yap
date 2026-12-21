@@ -492,7 +492,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         setupUpdater()
         ambientController.applyConfig(config)
         ambientController.runLaunchMaintenance()
-        store?.reloadAmbientSyncedMedia(ambientVaultOn: config.ambientEncryptWithSecureEnclave)
+        store?.reloadSyncedMedia(ambientVaultOn: config.ambientEncryptWithSecureEnclave)
         runBackgroundDataMigrationsIfNeeded()
 
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
@@ -948,7 +948,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             self?.quickRecapLiveTail?.clearCache()
             self?.ambientController.forgetSession(id: id) { [weak self] _ in
                 self?.store?.reloadMeetings()
-                self?.store?.reloadAmbientSyncedMedia()
+                self?.store?.reloadSyncedMedia()
             }
         }
         store.onEnforceStoragePolicy = { [weak self] in
@@ -1390,7 +1390,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         }
         if previous.ambientEncryptWithSecureEnclave != normalized.ambientEncryptWithSecureEnclave {
             // The Ambient Vault was switched: its photos leave the timeline, or come back.
-            store?.reloadAmbientSyncedMedia(ambientVaultOn: normalized.ambientEncryptWithSecureEnclave)
+            store?.reloadSyncedMedia(ambientVaultOn: normalized.ambientEncryptWithSecureEnclave)
         }
 
         if previous.hotkeys != normalized.hotkeys
@@ -2045,9 +2045,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                     episode = .init(id: document.id, startedAt: started)
                 }
                 // An episode still on its first slice has no identifier, only a start.
+                // Ambient that is on still has a claim to a meeting's photo, moment open or not.
                 return PhoneSyncMediaEnvironment.Live.Episode(
                     vaultLocked: liveAmbient.isVaultLocked, session: episode,
-                    draftStartedAt: liveAmbient.activeDraftStartedAt)
+                    draftStartedAt: liveAmbient.activeDraftStartedAt,
+                    listening: liveAmbient.isEnabled && !liveAmbient.isPrivacyMuted && !liveAmbient.isVaultLocked)
             })
         }
         service.engine.media.environment = { [weak self] in
@@ -2058,6 +2060,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             environment.activeMeeting = now.activeMeeting
             environment.liveAmbient = now.liveAmbient
             environment.liveAmbientDraftStartedAt = now.liveAmbientDraftStartedAt
+            environment.ambientListening = now.ambientListening
             environment.live = live
             environment.dayCoverChanged = { [weak self] _ in
                 DispatchQueue.main.async {
@@ -2065,19 +2068,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                     self?.store?.refreshCachedHomeCover()
                 }
             }
-            // A photo was kept: Ambient shows it at once, and an agent reading `recent.md` sees
+            // A photo was kept, or the iPhone took one back: the meeting being recorded, a saved
+            // meeting and Ambient show the change at once, and an agent reading `recent.md` sees
             // it beside what is being said. Only its kind and where it belongs are read here.
             environment.mediaChanged = { [weak self] record in
                 DispatchQueue.main.async {
                     guard let self else { return }
-                    self.store?.reloadAmbientSyncedMedia()
-                    guard record.attachedTo == PhoneSyncMediaAttachment.ambient.rawValue,
-                          record.kind != PhoneSyncMediaKind.dayCover.rawValue,
+                    self.store?.reloadSyncedMedia()
+                    // Ambient's, whether it is kept with Ambient or with a meeting as well.
+                    guard PhoneSyncMediaFiles.isAmbientCapture(record),
                           self.config.ambientAgentContext, !self.config.ambientEncryptWithSecureEnclave
                     else { return }
                     // The controller refuses when it is muted, sealed, or has no open episode
-                    // that this photo belongs to.
-                    self.ambientController.refreshAgentContextForSyncedMedia(sessionId: record.sessionId)
+                    // that this photo belongs to. `recent.md` is written from the folder as it
+                    // is now, so a photo that was taken back is no longer in it.
+                    self.ambientController.refreshAgentContextForSyncedMedia(sessionId: record.ambientSession)
                 }
             }
             return environment
@@ -4571,6 +4576,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             if CollabSessionState.load(in: dir) == nil,
                MeetingStore.isEmptySession(doc, in: dir, inMemoryNotes: liveDraftNotes) {
                 MeetingStore.discardSessionDirectory(dir)
+                self.forgetSyncedPhotos(ofMeeting: doc.id)
                 Log.info("meeting: discarded empty session \(doc.id) (0 words, no notes)")
                 if self.store?.selectedMeetingId == doc.id {
                     self.store?.selectMeeting(id: nil)
@@ -4858,7 +4864,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         }
         // A first slice's photos were given their session, or Forget removed some.
         ambientController.onMediaUpdated = { [weak self] in
-            DispatchQueue.main.async { self?.store?.reloadAmbientSyncedMedia() }
+            DispatchQueue.main.async { self?.store?.reloadSyncedMedia() }
         }
         ambientController.onDayCoverWithdrawn = { [weak self] in
             DispatchQueue.main.async {
@@ -4935,7 +4941,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         ambientController.forget(window) { [weak self] count in
             guard let self else { return }
             self.store?.reloadMeetings()
-            self.store?.reloadAmbientSyncedMedia()
+            self.store?.reloadSyncedMedia()
             if self.config.hud && self.phase.isIdle && !self.speaker.isSpeaking {
                 let detail = count == 0
                     ? "Cleared in-memory buffer"
@@ -5421,6 +5427,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             store?.selectedMeetingNotes = savedNotes
             store?.selectMeeting(id: stoppedId)
         } else if !queued {
+            // Too short to keep: its folder is gone, and nothing is kept for it.
+            if let stoppedId, !FileManager.default.fileExists(atPath: MeetingStore.sessionDirectory(id: stoppedId).path) {
+                forgetSyncedPhotos(ofMeeting: stoppedId)
+            }
             if store?.selectedMeetingId == stoppedId {
                 store?.selectMeeting(id: nil)
             }
@@ -5441,6 +5451,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         }
         do {
             try MeetingStore.deleteSession(id: id, activeSessionId: meetingController.activeSessionID)
+            forgetSyncedPhotos(ofMeeting: id)
             store?.removeMeetingLoops(id: id)
             if store?.selectedMeetingId == id {
                 store?.selectMeeting(id: nil)
@@ -5448,6 +5459,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             store?.reloadMeetings()
         } catch {
             hud.flash(symbol: "exclamationmark.triangle.fill", "Could not delete", detail: error.localizedDescription, for: 2.5)
+        }
+    }
+
+    /// A meeting left this Mac (deleted, or discarded as empty): the photos a paired iPhone
+    /// sent for it go with it, and a day cover made from one is withdrawn. A picture that is
+    /// Ambient's as well stays for Ambient. Off the main thread: it reads the whole folder.
+    private func forgetSyncedPhotos(ofMeeting id: String) {
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let pruned = MeetingSyncedPhotos.forgetMeeting(id: id)
+            guard pruned.changedMedia || pruned.withdrewDayCover else { return }
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.store?.reloadSyncedMedia()
+                if pruned.withdrewDayCover {
+                    self.store?.homeCoverRevision += 1
+                    self.store?.refreshCachedHomeCover()
+                }
+            }
         }
     }
 
@@ -5638,12 +5667,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                     title: title,
                     moveOriginalsToTrash: trashOriginals
                 )
+                if trashOriginals {
+                    // The originals are gone: their photos are the combined meeting's now.
+                    var environment = PhoneSyncMediaEnvironment()
+                    environment.root = PhoneSyncMedia.rootDirectory
+                    PhoneSyncMediaFiles.moveMeetingPhotos(
+                        from: Set(combined.sourceIds), to: combined.document.id, environment: environment)
+                }
                 DispatchQueue.main.async {
                     guard let self else {
                         completion(.success(combined.document.id))
                         return
                     }
                     self.store?.reloadMeetings()
+                    self.store?.reloadSyncedMedia()
                     self.store?.selectMeeting(id: combined.document.id)
                     // Panels are not copied into a combined meeting; agents regenerate them from this event.
                     if !combined.usedCustomTitle && MeetingTitleGenerator.isAvailable {

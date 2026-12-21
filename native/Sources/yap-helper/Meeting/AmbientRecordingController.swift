@@ -1077,7 +1077,7 @@ final class AmbientRecordingController: @unchecked Sendable {
                 DispatchQueue.main.async {
                     loopsCb?(result.loops)
                     cuesCb?(result.cues)
-                    if media.removedCount > 0 { mediaCb?() }
+                    if media.changedMedia { mediaCb?() }
                     if media.withdrewDayCover { coverCb?() }
                     forgottenCb?(receipt)
                     completion?(true)
@@ -1278,7 +1278,7 @@ final class AmbientRecordingController: @unchecked Sendable {
                 for span in mediaSpans {
                     let more = PhoneSyncMediaFiles.prune(
                         within: AmbientTimelineStore.photoSpan(around: span), environment: storage.mediaEnvironment)
-                    media = (media.removedCount + more.removedCount, media.withdrewDayCover || more.withdrewDayCover)
+                    media = media.merging(more)
                 }
                 // A commit that was already queued here may have rewritten recent.md.
                 AmbientAgentContextBridge.clear()
@@ -1286,7 +1286,7 @@ final class AmbientRecordingController: @unchecked Sendable {
                 DispatchQueue.main.async {
                     loopsCb?(updatedLoops)
                     cuesCb?(updatedCues)
-                    if media.removedCount > 0 { mediaCb?() }
+                    if media.changedMedia { mediaCb?() }
                     if media.withdrewDayCover { coverCb?() }
                     forgottenCb?(receipt)
                     completion?(scrubbedCount)
@@ -1658,7 +1658,7 @@ final class AmbientRecordingController: @unchecked Sendable {
                 }
                 var prunedLoops: [AmbientOpenLoop]? = nil
                 var prunedCues: [AmbientTimelineCue]? = nil
-                var prunedMedia = (removedCount: 0, withdrewDayCover: false)
+                var prunedMedia = PhoneSyncMediaFiles.Pruned()
                 if !deletedIds.isEmpty {
                     prunedLoops = AmbientOpenLoopStore.prune(sessionIds: deletedIds, since: nil, in: storage.loopsURL)
                     prunedCues = AmbientTimelineStore.pruneCues(sessionIds: deletedIds, since: nil, in: storage.cuesURL)
@@ -1676,7 +1676,7 @@ final class AmbientRecordingController: @unchecked Sendable {
                 DispatchQueue.main.async {
                     if let loopsOut { loopsCb?(loopsOut) }
                     if let cuesOut { cuesCb?(cuesOut) }
-                    if mediaOut.removedCount > 0 { mediaCb?() }
+                    if mediaOut.changedMedia { mediaCb?() }
                     if mediaOut.withdrewDayCover { coverCb?() }
                     for sid in notifyIds { updatedCb?(sid) }
                     completion(resultCount)
@@ -2922,7 +2922,8 @@ final class AmbientRecordingController: @unchecked Sendable {
                     isEnabled: isEnabled,
                     isVaultLocked: vaultLocked,
                     hasActiveLockedEpisode: false,
-                    activeDocument: nil
+                    activeDocument: nil,
+                    isPrivacyMuted: true
                 )
             }
             if vaultLocked {

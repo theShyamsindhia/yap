@@ -41,6 +41,10 @@ struct AmbientConversationView: View {
     var photos: [AmbientSyncedPhoto] = []
     /// Opens one of those photos large.
     var onOpenPhoto: (AmbientSyncedPhoto) -> Void = { _ in }
+    /// Files dropped on this Mac, camera snaps and screen grabs attached during this moment.
+    var attachments: [AmbientLocalAttachment] = []
+    var attachmentPrivacy: AmbientLocalAttachmentPrivacy = .open
+    var onDeleteAttachment: (AmbientLocalAttachment) -> Void = { _ in }
     let onBack: () -> Void
     let onForget: () -> Void
 
@@ -60,6 +64,10 @@ struct AmbientConversationView: View {
     @State private var triedLoading = false
     @State private var cache: Derived?
     @State private var searchResult: (key: SearchKey, rows: [Row])?
+    /// The hardware look chosen in Settings, for the playback platter beside the transcript.
+    @AppStorage(HardwareDeckStyle.storageKey) private var deckStyleRaw = HardwareDeckStyle.default.rawValue
+    /// A turn the platter asked the transcript to scroll to.
+    @State private var platterScrollTarget: String?
 
     /// Seconds of air kept around a conversation when it is scoped.
     nonisolated static let scopePad: Double = 1
@@ -80,6 +88,10 @@ struct AmbientConversationView: View {
         var index = MeetingTimelineIndex([])
         var pages: [Int: Page] = [:]
         var focusSegment: MeetingSegment?
+        /// Who spoke when, for the playback platter: worked out once per load, not per frame.
+        var deckArcs: [PlaybackSpeakerArc] = []
+        /// Marks, photos and attached files at their times round the platter's rim.
+        var deckPins: [PlaybackPin] = []
     }
 
     /// Scoped rows and speaker durations live only for this reader's current document.
@@ -129,7 +141,7 @@ struct AmbientConversationView: View {
     // MARK: Derived data
 
     private var derivedKey: String {
-        "\(moment.id)|\(revision)|\(doc == nil ? 0 : 1)|\(cues.count)|\(allCues.count)|\(quotes.count)|\(profiles.count)|\(scheme == .dark ? "d" : "l")|\(AmbientMomentDrawer.photoKey(photos))"
+        "\(moment.id)|\(revision)|\(doc == nil ? 0 : 1)|\(cues.count)|\(allCues.count)|\(quotes.count)|\(profiles.count)|\(scheme == .dark ? "d" : "l")|\(AmbientMomentDrawer.photoKey(photos))|\(AmbientMomentDrawer.attachmentKey(attachments))"
     }
 
     private var derived: Derived {
@@ -145,10 +157,10 @@ struct AmbientConversationView: View {
         let key = derivedKey
         let moment = moment, cues = cues, allCues = allCues, quotes = quotes, revision = revision
         let timestamp = focus.timestampSeconds
-        let photos = photos
+        let photos = photos, attachments = attachments
         let result = await PageLoading.run {
             var prepared = Self.makeDerived(doc: doc, key: key, moment: moment, cues: cues, allCues: allCues,
-                             quotes: quotes, revision: revision, photos: photos)
+                             quotes: quotes, revision: revision, photos: photos, attachments: attachments)
             if let timestamp, let id = AmbientTimelineStore.segmentId(nearest: timestamp, in: doc.segments) {
                 prepared.focusSegment = doc.segments.first { $0.id == id }
             }
@@ -162,18 +174,40 @@ struct AmbientConversationView: View {
                     forLabel: speaker.name, fallbackIndex: speaker.index, isYou: speaker.isYou, profiles: profiles),
                 isYou: speaker.isYou, scheme: scheme)
         }
+        // The platter: every turn in its speaker's colour, and everything pinned to the moment.
+        let clock = ready.clock
+        ready.deckArcs = PlaybackDeckContent.arcs(
+            segments: doc.segments, origin: clock.base, duration: clock.total
+        ) { ready.colors[$0.speakerId] ?? Color.white.opacity(0.6) }
+        var pins: [PlaybackPin] = quotes.map {
+            PlaybackPin(id: "mark-\($0.id)", time: clock.display($0.timestampSeconds), content: .mark)
+        }
+        pins += photos.map {
+            PlaybackPin(
+                id: "photo-\($0.id)",
+                time: clock.display(AmbientTimelineStore.photoTime(for: $0, sessionStart: moment.start, clock: clock)),
+                content: .photo($0))
+        }
+        pins += attachments.map {
+            PlaybackPin(
+                id: "file-\($0.id)",
+                time: clock.display(AmbientTimelineStore.attachmentTime(for: $0, sessionStart: moment.start, clock: clock)),
+                content: .attachment($0))
+        }
+        ready.deckPins = pins
         cache = ready
     }
 
     nonisolated static func makeDerived(
         doc: MeetingTranscriptDocument, key: String, moment: AmbientTimelineMoment,
         cues: [AmbientTimelineCue], allCues: [AmbientTimelineCue], quotes: [MeetingMoment], revision: Int,
-        photos: [AmbientSyncedPhoto] = []
+        photos: [AmbientSyncedPhoto] = [], attachments: [AmbientLocalAttachment] = []
     ) -> Derived {
         let clock = AmbientMomentClock(doc: doc, fallbackDuration: moment.durationSeconds)
         let runs = AmbientTimelineStore.soundRuns(for: doc, sessionStart: moment.start, cues: allCues)
         let lines = AmbientTimelineStore.transcriptLines(
-            doc: doc, runs: runs, cues: cues, sessionStart: moment.start, clock: clock, photos: photos)
+            doc: doc, runs: runs, cues: cues, sessionStart: moment.start, clock: clock, photos: photos,
+            attachments: attachments)
         let speakerList = AmbientSpeakerInfo.list(for: doc)
         let tagged = doc.segments.reduce(0) { $0 + ($1.moodEmotion == nil ? 0 : 1) }
         var result = Derived(
@@ -196,7 +230,7 @@ struct AmbientConversationView: View {
             // goes with the nearer one, so every photo can be found from some conversation.
             let scopes = result.chapters.map { Self.scope(result, chapterIndex: $0.index) }
             var strays: [Int: [AmbientTranscriptLine]] = [:]
-            for line in lines where line.isPhoto && !scopes.contains(where: { $0.contains(line.time) }) {
+            for line in lines where line.isVisual && !scopes.contains(where: { $0.contains(line.time) }) {
                 let nearest = scopes.indices.min { a, b in
                     Self.distance(from: line.time, to: scopes[a]) < Self.distance(from: line.time, to: scopes[b])
                 }
@@ -259,7 +293,25 @@ struct AmbientConversationView: View {
         let playhead: Double? = isThis && player.isAvailable && (player.isPlaying || player.currentTime > 0)
             ? clock.transcriptTime(forAudio: player.currentTime) : nil
 
-        return ScrollViewReader { proxy in
+        return GeometryReader { geo in
+        HStack(spacing: 0) {
+        PlaybackDeckColumn(
+            layout: derived.key.isEmpty
+                ? .rail
+                : DeckLayout.resolve(design: deckStyle.playbackDesignSize, available: geo.size, reserve: 420),
+            style: deckStyle,
+            content: deckContent(derived: derived, scope: scope),
+            actions: deckActions(derived: derived, playhead: playhead),
+            player: player,
+            platterTime: { audio in
+                guard isThis, player.isAvailable, player.isPlaying || audio > 0 else { return nil }
+                return clock.display(clock.transcriptTime(forAudio: audio))
+            },
+            isThis: isThis,
+            privacy: attachmentPrivacy,
+            photoPreviewImages: store.ambientPreview?.photoImages ?? [:],
+            attachmentPreviewImages: store.attachments.previewImages)
+        ScrollViewReader { proxy in
             VStack(alignment: .leading, spacing: 0) {
                 VStack(alignment: .leading, spacing: 0) {
                     topBar(scope: scope, derived: derived)
@@ -293,6 +345,14 @@ struct AmbientConversationView: View {
             .onChange(of: "\(focus.nonce)|\(derived.key)", initial: true) { _, _ in
                 applyFocus(proxy: proxy)
             }
+            .onChange(of: platterScrollTarget) { _, target in
+                guard let target else { return }
+                platterScrollTarget = nil
+                withAnimation(.easeOut(duration: 0.25)) { proxy.scrollTo(target, anchor: .center) }
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .onAppear {
@@ -311,6 +371,8 @@ struct AmbientConversationView: View {
                     guard !Task.isCancelled else { return false }
                     // A photo is found by its caption, by what was read in it, or by its kind.
                     if case .line(.photo(let photo, _)) = row { return photo.matches(key.query) }
+                    // Something attached on this Mac is found by its name or its kind.
+                    if case .line(.attachment(let attachment, _)) = row { return attachment.matches(key.query) }
                     guard case .line(.turn(let seg)) = row else { return false }
                     let name = derived.speakers[seg.speakerId]?.name ?? doc.resolvedLabel(for: seg.speakerId)
                     return seg.text.lowercased().contains(key.query) || name.lowercased().contains(key.query)
@@ -328,6 +390,75 @@ struct AmbientConversationView: View {
             if !isLoading, isThis, !player.isAvailable { pendingAudioTime = nil }
         }
         .onChange(of: self.playhead.currentTime) { _, _ in stopAtScopeEnd() }
+    }
+
+    // MARK: Playback platter
+
+    private var deckStyle: HardwareDeckStyle {
+        store.playbackDeckPreviewStyle ?? HardwareDeckStyle.resolve(deckStyleRaw)
+    }
+
+    /// What the platter draws: the whole moment, whichever conversation is in view.
+    private func deckContent(derived: Derived, scope: Scope) -> PlaybackDeckContent {
+        let noAudio = isThis && triedLoading && !player.isLoading && !player.isAvailable && pendingAudioTime == nil
+        let pins = derived.deckPins.count
+        var content = PlaybackDeckContent()
+        content.kicker = moment.record.isPinned ? "Saved conversation" : "Ambient conversation"
+        content.title = displayTitle
+        content.subtitle = subtitle(scope: scope, derived: derived)
+            + (pins == 0 ? "" : " · \(pins) \(pins == 1 ? "pin" : "pins")")
+        content.duration = derived.clock.total
+        content.arcs = derived.deckArcs
+        content.pins = derived.deckPins
+        content.hasAudio = !noAudio
+        content.marks = quotes.count
+        return content
+    }
+
+    private func deckActions(derived: Derived, playhead: Double?) -> PlaybackDeckActions {
+        let clock = derived.clock
+        let whole = Self.scope(derived, chapterIndex: nil)
+        // The platter is the whole moment: a seek outside the conversation in view shows it all.
+        func transcriptTime(_ platter: Double) -> Double {
+            clock.base + min(clock.total, max(0, platter))
+        }
+        func seek(_ platter: Double, commit: Bool) {
+            let t = max(transcriptTime(platter), clock.base + clock.audioOffset)
+            if !self.scope(derived).contains(t) { chapterIndex = nil }
+            if isThis, player.isAvailable, let audio = clock.audioTime(for: t) {
+                player.seek(to: audio)
+            } else if commit {
+                play(fromTranscript: t, clock: clock)
+            }
+            guard commit, let doc, let id = AmbientTimelineStore.segmentId(nearest: t, in: doc.segments) else { return }
+            highlightedId = id
+            platterScrollTarget = Self.turnAnchor(id)
+        }
+        let head = playhead.map { clock.display($0) } ?? 0
+        var actions = PlaybackDeckActions()
+        actions.togglePlay = { togglePlay(scope: self.scope(derived).chapter == nil ? whole : self.scope(derived), clock: clock) }
+        actions.seek = { time, commit in seek(time, commit: commit) }
+        actions.skip = { delta in seek(head + delta, commit: true) }
+        actions.mark = {
+            guard let doc else { return }
+            let t = transcriptTime(head)
+            guard let id = derived.index.activeSegmentID(at: t)
+                ?? AmbientTimelineStore.segmentId(nearest: t, in: doc.segments),
+                let segment = doc.segments.first(where: { $0.id == id })
+            else { return }
+            store.toggleAmbientTurnBookmark(
+                sessionId: moment.id, segment: segment,
+                speakerName: derived.speakers[segment.speakerId]?.name ?? doc.resolvedLabel(for: segment.speakerId))
+        }
+        // A file dropped here lands at the playhead: at the wall-clock time that part was heard.
+        let target = AmbientLocalAttachment.Target.ambient(sessionId: moment.id)
+        let landsAt = moment.start.addingTimeInterval(head)
+        actions.chooseFiles = { store.chooseFilesToAttach(target: target, capturedAt: landsAt) }
+        actions.attach = { urls in store.attachments.attach(urls: urls, target: target, capturedAt: landsAt) }
+        actions.cycleRate = { player.cyclePlaybackRate() }
+        actions.openPhoto = onOpenPhoto
+        actions.deleteAttachment = onDeleteAttachment
+        return actions
     }
 
     // MARK: Top bar
@@ -706,7 +837,7 @@ struct AmbientConversationView: View {
     nonisolated private static func wholeEpisodeRows(derived: Derived, scope: Scope) -> [Row] {
         // The whole episode holds every photo, also one taken after the last committed turn of
         // a conversation that is still going: its time is past the end of the clock.
-        let visible = derived.lines.filter { scope.contains($0.time) || (scope.chapter == nil && $0.isPhoto) }
+        let visible = derived.lines.filter { scope.contains($0.time) || (scope.chapter == nil && $0.isVisual) }
         guard scope.chapter == nil, derived.chapters.count >= 2 else { return visible.map(Row.line) }
         // The whole episode: a heading where each conversation begins, with the quiet before it.
         var out: [Row] = []
@@ -845,6 +976,18 @@ struct AmbientConversationView: View {
                 .padding(.leading, 10)
                 .padding(.trailing, 6)
                 .id("cphoto-\(photo.id)")
+            case .attachment(let attachment, let time):
+                AmbientInlineAttachmentRow(
+                    attachment: attachment,
+                    timeLabel: AmbientFormat.clock(timeOffset(time, derived: derived)),
+                    privacy: attachmentPrivacy,
+                    previewImage: store.attachments.previewImages[attachment.id],
+                    onDelete: { onDeleteAttachment(attachment) }
+                )
+                .padding(.vertical, 2)
+                .padding(.leading, 10)
+                .padding(.trailing, 6)
+                .id("cattachment-\(attachment.id)")
             }
         }
     }

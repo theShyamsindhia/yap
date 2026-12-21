@@ -141,7 +141,7 @@ final class AppStore: ObservableObject {
             case "hotkey": return .shortcuts
             case "storage", "model", "localllm", "tts", "imggen": return .models
             case "meetings", "nearby": return .meetings
-            case "ambient": return .ambient
+            case "ambient", "hardwareDeck": return .ambient
             case "vibes", "vibesLayout", "vibesMood": return .vibes
             case "ai", "skills", "agents": return .ai
             case "resources", "usage", "performance", "telemetry": return .resources
@@ -571,9 +571,24 @@ final class AppStore: ObservableObject {
     private var cachedOpenLoopGroups: (revision: Int, groups: [AmbientOpenLoopGroup])?
     @Published private(set) var homeLibrary = HomeLibrarySnapshot()
     @Published private(set) var meetingSessions: [MeetingSessionRecord] = [] {
-        didSet { timelineRevision &+= 1 }
+        didSet {
+            timelineRevision &+= 1
+            refreshAttachmentPrivacy()
+        }
     }
-    @Published var ambientSnapshot = AmbientRecordingController.Snapshot()
+
+    /// A moment was sealed, unsealed or forgotten: what was attached while it was heard follows
+    /// it at once. Nothing is read again unless the rule actually changed.
+    private func refreshAttachmentPrivacy() {
+        guard ambientPreview == nil else { return }
+        let next = AmbientLocalAttachmentPrivacy.current(
+            ambientVaultLocked: ambientVaultIsLocked(),
+            unlockedSessionId: ambientMediaUnlockedSessionId, sessions: meetingSessions)
+        if next != attachments.privacy { attachments.reload(privacy: next) }
+    }
+    @Published var ambientSnapshot = AmbientRecordingController.Snapshot() {
+        didSet { ambientDeckSession.update(ambientSnapshot) }
+    }
     @Published var ambientSearchStatus = ""
     var onReloadAmbientSearch: (() -> Void)?
     @Published var openLoops: [AmbientOpenLoop] = AmbientOpenLoopStore.load() {
@@ -597,6 +612,17 @@ final class AppStore: ObservableObject {
     @Published var ambientSyncedMedia: [AmbientSyncedPhoto] = [] {
         didSet { timelineRevision &+= 1 }
     }
+    /// Files dropped on this Mac, camera snaps and screen grabs, for Ambient and for meetings.
+    /// Its own observable: an attachment landing redraws only the views that show them.
+    let attachments = LocalAttachmentsModel()
+    /// How long Ambient has been listening without a break, for a deck's clock and platter.
+    let ambientDeckSession = AmbientDeckSessionClock()
+    /// The Mac microphone's level as Ambient hears it, `0...1`. A level only: never audio.
+    var ambientMicLevelProvider: (() -> Float)?
+    /// Opens (or closes) the floating Quick Capture panel.
+    var onToggleQuickCapture: (() -> Void)?
+    /// Opens Quick Catch-Up, as its hotkey does.
+    var onToggleQuickRecap: (() -> Void)?
     /// The one sealed Ambient moment unlocked with Touch ID right now, whose photos may be read.
     private(set) var ambientMediaUnlockedSessionId: String?
     private var ambientMediaLoadGeneration = 0
@@ -614,6 +640,16 @@ final class AppStore: ObservableObject {
         if let unlockedSessionId { ambientMediaUnlockedSessionId = unlockedSessionId }
         ambientMediaLoadGeneration &+= 1
         let generation = ambientMediaLoadGeneration
+        // What was attached on this Mac follows the vault exactly as the photos do.
+        if let preview = ambientPreview {
+            attachments.applyPreview(
+                preview.localAttachments, images: preview.attachmentImages,
+                withheld: preview.withheldAttachments)
+        } else {
+            attachments.reload(privacy: AmbientLocalAttachmentPrivacy.current(
+                ambientVaultLocked: ambientVaultIsLocked(ambientVaultOn),
+                unlockedSessionId: ambientMediaUnlockedSessionId, sessions: meetingSessions))
+        }
         if let preview = ambientPreview {
             // Previews never read disk.
             if ambientSyncedMedia != preview.syncedPhotos { ambientSyncedMedia = preview.syncedPhotos }
@@ -646,6 +682,7 @@ final class AppStore: ObservableObject {
     func lockAmbientSyncedMedia() {
         guard let id = ambientMediaUnlockedSessionId else { return }
         ambientMediaUnlockedSessionId = nil
+        attachments.lock(sessionId: id)
         // Home never shows a sealed moment's photo as its cover, unlocked or not. Held to that
         // again here, so nothing of the moment outlives its lock.
         if homeCoverManifest?.versions.contains(where: { $0.fromAmbient == true && $0.ambientSessionId == id }) == true {
@@ -1003,6 +1040,10 @@ final class AppStore: ObservableObject {
     var previewTranscriptSearch: String? = nil
     /// Optional deterministic cover art URLs for off-screen preview tests (never set in production).
     var previewMeetingCoverURL: URL? = nil
+    /// Test/preview hook: fixed levels (and a style) for the live-meeting deck. Always nil in the running app.
+    var meetingDeckPreview: MeetingDeckPreview? = nil
+    /// Test/preview hook: the style the playback deck is drawn in. Always nil in the running app.
+    var playbackDeckPreviewStyle: HardwareDeckStyle? = nil
     var previewVibesCoverURL: URL? = nil
     var previewVibesReport: VibeAnalytics.Report? = nil
 
@@ -1825,6 +1866,11 @@ final class AppStore: ObservableObject {
         ambientSnapshot = snapshot
         ambientPreview = timeline
         ambientSyncedMedia = timeline?.syncedPhotos ?? []
+        // A preview never reads the attachments folder, and its deck keeps a fixed clock.
+        attachments.applyPreview(
+            timeline?.localAttachments ?? [], images: timeline?.attachmentImages ?? [:],
+            withheld: timeline?.withheldAttachments ?? 0)
+        if let deck = timeline?.deck { ambientDeckSession.applyPreview(deck.listeningSince) }
     }
 
     /// Populates an in-memory meeting document for deterministic UI preview tests.
@@ -2015,6 +2061,18 @@ final class AppStore: ObservableObject {
         undoManager.setActionName(shown ? "Show Today’s Summary" : "Hide Today’s Summary")
         showsHomeStats = shown
         UserDefaults.standard.set(shown, forKey: HomeStatsStyle.visibilityKey)
+    }
+
+    /// Chooses the hardware look. It is kept in `UserDefaults`, where every view that draws a
+    /// deck reads it with `@AppStorage`, so nothing here needs to be published.
+    func setHardwareDeckStyle(_ style: HardwareDeckStyle, defaults: UserDefaults = .standard) {
+        let previous = HardwareDeckStyle.current(in: defaults)
+        guard previous != style else { return }
+        undoManager.registerUndo(withTarget: self) { target in
+            target.setHardwareDeckStyle(previous, defaults: defaults)
+        }
+        undoManager.setActionName("Hardware Deck Style")
+        HardwareDeckStyle.store(style, in: defaults)
     }
 
     func setVibeLayoutStyle(_ style: VibeLayoutStyle) {
@@ -5849,6 +5907,9 @@ private struct SettingsView: View {
     @State private var searchQuery = ""
     @State private var editingLearned: LearnedEntry?
     @State private var confirmForgetAllLearned = false
+    /// The hardware look of Ambient, a live meeting and playback. Read with `@AppStorage`, as
+    /// every window that draws a deck reads it, so choosing one changes them all at once.
+    @AppStorage(HardwareDeckStyle.storageKey) private var hardwareDeckStyleRaw = HardwareDeckStyle.default.rawValue
     @Environment(\.colorScheme) private var scheme
 
     init(store: AppStore) {
@@ -5895,6 +5956,7 @@ private struct SettingsView: View {
         SearchEntry(id: "vocab-snippets", sectionID: "snippets", title: "Snippets", keywords: "snippets trigger expansion expand shortcut phrase boilerplate address signature iphone sync", category: .vocabulary),
         SearchEntry(id: "meetings-settings", sectionID: "meetings", title: "Meetings & diarization", keywords: "meeting capture online call room mic language hinglish multilingual exclude dictation diarization nemotron wespeaker mood emotion heatmap sensevoice noise denoise localvqe echo reverb cam++ campplus speaker matching embedder auto-identification sensitivity strict balanced relaxed voice id confidence unsure", category: .meetings),
         SearchEntry(id: "lyla", sectionID: "lyla", title: "LYLA assistant (Beta)", keywords: "ambient hey lyla hands-free hands free dictate wake word send message read screen narration custom commands semantic exact phrase trigger threshold script shortcut shell", category: .ambient),
+        SearchEntry(id: "ambient-deck", sectionID: "hardwareDeck", title: "Hardware deck style", keywords: "hardware deck style appearance look monolith disc te composer sampler alabaster platter knob keys ambient meeting playback rotary dial theme", category: .ambient),
         SearchEntry(id: "ambient-recording", sectionID: "ambient", title: "Always-On Ambient Recording", keywords: "ambient always on listening background capture conversations timeline airpods", category: .ambient),
         SearchEntry(id: "ambient-privacy", sectionID: "ambient", title: "Ambient privacy controls", keywords: "privacy mute snooze forget erase delete pause last 15 minutes hour episode", category: .ambient),
         SearchEntry(id: "ambient-defer", sectionID: "ambient", title: "Defer processing on low battery or high heat", keywords: "battery thermal heat low power defer postpone transcription energy", category: .ambient),
@@ -5976,6 +6038,7 @@ private struct SettingsView: View {
                                 if ids.contains("meetings") { meetingsSection.id("meetings") }
                                 if ids.contains("nearby") { NearbySettingsSection(store: store).id("nearby") }
                                 if ids.contains("lyla") { LylaSettingsSection(store: store).id("lyla") }
+                                if ids.contains("hardwareDeck") { hardwareDeckSection.id("hardwareDeck") }
                                 if ids.contains("ambient") { ambientSection.id("ambient") }
                                 if ids.contains("ai") { AISettingsSection(store: store).id("ai") }
                                 if ids.contains("resources") { resourceTimelineSection.id("resources") }
@@ -6013,6 +6076,7 @@ private struct SettingsView: View {
                                 meetingsSection.id("meetings")
                                 NearbySettingsSection(store: store).id("nearby")
                             case .ambient:
+                                hardwareDeckSection.id("hardwareDeck")
                                 LylaSettingsSection(store: store).id("lyla")
                                 ambientSection.id("ambient")
                             case .vibes:
@@ -6986,6 +7050,22 @@ private struct SettingsView: View {
             return "Names a saved voice on a close match. Likely matches show the name with a ? to confirm."
         case .relaxed:
             return "Names saved voices readily, also in far-field rooms. Faint matches show the name with a ? to confirm."
+        }
+    }
+
+    /// The look of the recording decks: Ambient, a live meeting and saved-conversation playback.
+    private var hardwareDeckSection: some View {
+        Section {
+            HardwareDeckStylePicker(
+                selection: Binding(
+                    get: { HardwareDeckStyle.resolve(hardwareDeckStyleRaw) },
+                    set: { store.setHardwareDeckStyle($0) }
+                )
+            )
+        } header: {
+            Text("Hardware Deck")
+        } footer: {
+            Text("How Ambient, a live meeting and saved-conversation playback are drawn. It follows Light and Dark, and changes every open window at once.")
         }
     }
 

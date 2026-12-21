@@ -155,6 +155,8 @@ final class AmbientRecordingController: @unchecked Sendable {
         var homeCoversDir: URL
         /// `recent.md`, the rolling context coding agents read. A test names its own.
         var agentContextURL: URL
+        /// Files dropped, snapped or grabbed on this Mac for Ambient: Forget removes them from here.
+        var attachmentsRoot: URL
 
         init(
             meetingsRoot: URL = MeetingStore.rootDirectory,
@@ -162,8 +164,10 @@ final class AmbientRecordingController: @unchecked Sendable {
             loopsURL: URL = AmbientOpenLoopStore.defaultURL,
             mediaRoot: URL = PhoneSyncMedia.rootDirectory,
             homeCoversDir: URL = PhoneSyncVibes.coversDirectory("home"),
-            agentContextURL: URL = AmbientAgentContextBridge.recentMarkdownURL
+            agentContextURL: URL = AmbientAgentContextBridge.recentMarkdownURL,
+            attachmentsRoot: URL = AmbientLocalAttachmentStore.rootDirectory
         ) {
+            self.attachmentsRoot = attachmentsRoot
             self.meetingsRoot = meetingsRoot
             self.cuesURL = cuesURL
             self.loopsURL = loopsURL
@@ -184,6 +188,11 @@ final class AmbientRecordingController: @unchecked Sendable {
 
     private let workQueue = DispatchQueue(label: "yap.ambient.controller", qos: .utility)
     private static let workQueueKey = DispatchSpecificKey<UInt8>()
+    /// How loud the microphone is right now, for a deck's meters. A number, never audio.
+    private let levelMeter = AmbientLevelMeter()
+    /// The microphone's level as Ambient hears it, `0...1`, falling to silence when nothing has
+    /// been heard for a moment. Safe from any thread.
+    var micLevel: Float { levelMeter.current() }
     private let router = AmbientAudioRouter()
     private let micRing = SPSCFloatRingBuffer(minCapacity: 16_000 * 16)
     private let sysRing = SPSCFloatRingBuffer(minCapacity: 16_000 * 16)
@@ -1070,7 +1079,8 @@ final class AmbientRecordingController: @unchecked Sendable {
                 let result = AmbientTimelineStore.forgetMoment(
                     id: id, span: span, root: storage.meetingsRoot,
                     loopsURL: storage.loopsURL, cuesURL: storage.cuesURL,
-                    mediaRoot: storage.mediaRoot, homeCovers: storage.homeCoversDir)
+                    mediaRoot: storage.mediaRoot, homeCovers: storage.homeCoversDir,
+                    attachmentsRoot: storage.attachmentsRoot)
                 // A commit that was already on this queue may have rewritten recent.md.
                 AmbientAgentContextBridge.clear(at: storage.agentContextURL)
                 Log.info("ambient: forgot moment \(id) (\(result.cues.count) cue(s), \(result.loops.count) open loop(s) remain)")
@@ -1283,7 +1293,12 @@ final class AmbientRecordingController: @unchecked Sendable {
                     let more = PhoneSyncMediaFiles.prune(
                         within: AmbientTimelineStore.photoSpan(around: span), environment: storage.mediaEnvironment)
                     media = media.merging(more)
+                    media.removedCount += AmbientLocalAttachmentStore.prune(
+                        within: AmbientTimelineStore.photoSpan(around: span), root: storage.attachmentsRoot)
                 }
+                // Files dropped, snapped or grabbed on this Mac in that time go as well.
+                media.removedCount += AmbientLocalAttachmentStore.prune(
+                    sessionIds: idsToScrub, since: mediaSince, root: storage.attachmentsRoot)
                 // A commit that was already queued here may have rewritten recent.md.
                 AmbientAgentContextBridge.clear(at: storage.agentContextURL)
                 Log.info("ambient: privacy forget (\(window.rawValue)) permanently scrubbed \(scrubbedCount) episode(s)")
@@ -1669,6 +1684,8 @@ final class AmbientRecordingController: @unchecked Sendable {
                     // An episode erased whole takes the photos kept with it.
                     prunedMedia = PhoneSyncMediaFiles.prune(
                         sessionIds: Set(deletedIds), environment: storage.mediaEnvironment)
+                    prunedMedia.removedCount += AmbientLocalAttachmentStore.prune(
+                        sessionIds: Set(deletedIds), root: storage.attachmentsRoot)
                 }
 
                 Log.info("ambient: retroactive peer erase (\(Int(clampedSeconds)) s) removed \(finalErased) segment(s)")
@@ -1991,6 +2008,7 @@ final class AmbientRecordingController: @unchecked Sendable {
                 sysChunk = nil
             }
 
+            levelMeter.note(micChunk)
             let dMic = gateMic.analyzeDSP(micChunk)
             let dSys = sysChunk.map { gateSys.analyzeDSP($0) }
             processChunkLocked(
@@ -3995,5 +4013,42 @@ struct SystemTapDemandGate: Equatable {
 
     mutating func reset() {
         firstActiveAt = nil
+    }
+}
+
+// MARK: - Live level (for a deck's meters)
+
+/// The loudness of the newest chunk of microphone audio, kept as one number. Written on the
+/// controller's queue as audio is drained, read from the main thread by a meter. It holds no
+/// audio: only how loud the room was a moment ago.
+final class AmbientLevelMeter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var level: Float = 0
+    private var notedAt: TimeInterval = 0
+    /// A level older than this is silence: the microphone gate has closed.
+    static let staleAfter: TimeInterval = 0.6
+
+    /// Root mean square of `chunk`, scaled as the dictation meter scales it, in `0...1`.
+    static func level(of chunk: [Float]) -> Float {
+        guard !chunk.isEmpty else { return 0 }
+        var sum: Float = 0
+        for sample in chunk { sum += sample * sample }
+        let rms = (sum / Float(chunk.count)).squareRoot()
+        return rms.isFinite ? min(1, max(0, rms * 8)) : 0
+    }
+
+    func note(_ chunk: [Float], at now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+        let next = Self.level(of: chunk)
+        lock.lock()
+        // Rises at once, falls gently, so a meter does not flicker between syllables.
+        level = max(next, level * 0.7)
+        notedAt = now
+        lock.unlock()
+    }
+
+    func current(at now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Float {
+        lock.lock()
+        defer { lock.unlock() }
+        return now - notedAt > Self.staleAfter ? 0 : level
     }
 }

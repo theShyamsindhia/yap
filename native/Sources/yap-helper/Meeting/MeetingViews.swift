@@ -561,6 +561,13 @@ struct HomeNotetakerView: View {
     @State private var showMeetingCoverPopover = false
     /// Viewport-aware scroll-to-generate queue + per-meeting cover revisions for `Home → Meetings` rows.
     @StateObject private var listCoverPrefetcher = MeetingListCoverPrefetchQueue()
+    /// The hardware look chosen in Settings, for the live-meeting deck and the playback platter.
+    @AppStorage(HardwareDeckStyle.storageKey) private var deckStyleRaw = HardwareDeckStyle.default.rawValue
+    @AppStorage("yap.hardwareDeck.folded") private var deckFolded = false
+    /// Files being dragged over the live meeting.
+    @State private var liveDropTargeted = false
+    /// A photo opened large from a deck's visuals strip or the platter's rim.
+    @State private var deckLightboxPhoto: AmbientSyncedPhoto?
 
     var body: some View {
         canvasWithMeetingAlerts
@@ -1832,7 +1839,79 @@ struct HomeNotetakerView: View {
 
     // MARK: - Live Recording Canvas
 
+    private var liveDeckStyle: HardwareDeckStyle {
+        store.meetingDeckPreview?.style ?? HardwareDeckStyle.resolve(deckStyleRaw)
+    }
+
+    private var playbackDeckStyle: HardwareDeckStyle {
+        store.playbackDeckPreviewStyle ?? HardwareDeckStyle.resolve(deckStyleRaw)
+    }
+
+    /// Where a header begins beside a deck column `deckWidth` wide: clear of the traffic lights
+    /// when the column does not already cover them.
+    private func headerLeadingInset(beside deckWidth: CGFloat) -> CGFloat {
+        guard let windowChrome else { return 12 }
+        return max(12, windowChrome.leadingInset - deckWidth)
+    }
+
+    private func stopLiveMeeting() {
+        if store.collabRoom.phase == .hosting && store.collabRoom.participants.count >= 2 {
+            showHostLeaveOrEndDialog = true
+        } else {
+            store.onStopMeeting?()
+        }
+    }
+
+    /// The meeting being recorded: its deck in the style chosen in Settings, beside its notes.
+    /// Files dropped anywhere on it are attached at the meeting's clock.
     private var liveRecordingCanvas: some View {
+        GeometryReader { geo in
+            let style = liveDeckStyle
+            let chromeHeight = windowChrome?.barHeight ?? 0
+            let layout = DeckLayout.resolve(
+                design: style.meetingDesignSize,
+                available: CGSize(width: geo.size.width, height: geo.size.height - chromeHeight),
+                reserve: 300, collapsed: deckFolded && store.meetingDeckPreview == nil)
+            let deck = DeckTheme.resolve(style, scheme: scheme)
+            HStack(spacing: 0) {
+                LiveMeetingDeckColumn(
+                    store: store, attachments: store.attachments, layout: layout, style: style,
+                    topInset: chromeHeight, dropTargeted: liveDropTargeted,
+                    onStop: { stopLiveMeeting() },
+                    onOpenPhoto: { deckLightboxPhoto = $0 },
+                    onExpand: {
+                        withAnimation(.easeOut(duration: 0.18)) { deckFolded = false }
+                        DeckWindow.grow(toFit: CGSize(
+                            width: style.meetingDesignSize.width, height: style.meetingDesignSize.height))
+                    })
+                DeckSeam(deck: deck, vertical: true)
+                liveRecordingContent(
+                    deckIsFull: layout != .rail,
+                    deckWidth: LiveMeetingDeckColumn.width(layout, style: style) + 1.5)
+            }
+        }
+        .overlay {
+            if liveDropTargeted {
+                DeckDropHighlight(label: "Drop to attach at \(MeetingFormatting.clock(store.meetingElapsedSeconds))")
+                    .padding(8)
+            }
+        }
+        .onDrop(of: AttachmentDrop.types, isTargeted: $liveDropTargeted) { providers in
+            AttachmentDrop.handle(providers) { urls in store.attachToLive(urls: urls) }
+        }
+        .overlay(alignment: .bottomTrailing) { MeetingAttachmentNotice(attachments: store.attachments) }
+        .background { QuickCaptureShortcutButton(store: store) }
+        .sheet(item: $deckLightboxPhoto) { photo in
+            AmbientPhotoLightboxView(photo: photo, previewImage: store.meetingPhotoPreviewImages[photo.id]) {
+                deckLightboxPhoto = nil
+            }
+        }
+        .animation(.easeOut(duration: 0.15), value: liveDropTargeted)
+    }
+
+    /// Everything beside the deck: the header, the title and the notes or the live transcript.
+    /// With the deck drawn in full, Stop and Pause are its keys and the visuals are its strip.
+    private func liveRecordingContent(deckIsFull: Bool, deckWidth: CGFloat) -> some View {
         VStack(alignment: .leading, spacing: 0) {
             // Compact live header with Back to Meetings, elapsed pill, live meters, and red Stop
             HStack(spacing: 8) {
@@ -1879,6 +1958,7 @@ struct HomeNotetakerView: View {
 
                 Spacer(minLength: 4)
 
+                if !deckIsFull {
                 if !sideBySideNotesActive {
                     liveLevelMeters
                 }
@@ -1921,11 +2001,7 @@ struct HomeNotetakerView: View {
                 )
 
                 Button {
-                    if store.collabRoom.phase == .hosting && store.collabRoom.participants.count >= 2 {
-                        showHostLeaveOrEndDialog = true
-                    } else {
-                        store.onStopMeeting?()
-                    }
+                    stopLiveMeeting()
                 } label: {
                     HStack(spacing: 5) {
                         RoundedRectangle(cornerRadius: 1.5, style: .continuous)
@@ -1941,8 +2017,9 @@ struct HomeNotetakerView: View {
                 }
                 .buttonStyle(.plain)
                 .help(stopHelp)
+                }
             }
-            .padding(.leading, windowChrome?.leadingInset ?? 12)
+            .padding(.leading, headerLeadingInset(beside: deckWidth))
             .padding(.trailing, 12)
             .frame(height: windowChrome?.barHeight)
             .padding(.top, windowChrome == nil ? 10 : 0)
@@ -2020,9 +2097,15 @@ struct HomeNotetakerView: View {
             .padding(.bottom, 8)
 
             // Whiteboards, slides and photos the paired iPhone took for this meeting, as they arrive.
+            // With the deck drawn in full they are its Attached Visuals strip instead.
             let livePhotos = store.meetingPhotos(for: store.activeMeetingId)
-            if !livePhotos.isEmpty {
+            if !deckIsFull, !livePhotos.isEmpty {
                 MeetingSyncedPhotosBar(photos: livePhotos, previewImages: store.meetingPhotoPreviewImages)
+                    .padding(.horizontal, 14)
+                    .padding(.bottom, 9)
+            }
+            if !deckIsFull {
+                MeetingLocalAttachmentsBar(attachments: store.attachments, meetingId: store.activeMeetingId)
                     .padding(.horizontal, 14)
                     .padding(.bottom, 9)
             }
@@ -2214,7 +2297,23 @@ struct HomeNotetakerView: View {
         let layout = transcriptCache.key == layoutKey ? transcriptCache : TranscriptLayoutCache()
         let filteredSegments = layout.filteredSegments
 
-        return VStack(alignment: .leading, spacing: 0) {
+        return GeometryReader { geo in
+        let deckStyle = playbackDeckStyle
+        let chromeHeight = windowChrome?.barHeight ?? 0
+        // The platter needs the transcript beside it: with Notes open instead, it stands down.
+        let deckLayout: DeckLayout = sideBySideNotesActive || detailPane == .transcript
+            ? DeckLayout.resolve(
+                design: deckStyle.playbackDesignSize,
+                available: CGSize(width: geo.size.width, height: geo.size.height - chromeHeight), reserve: 460)
+            : .rail
+        let deckWidth = PlaybackDeckColumn.width(deckLayout, style: deckStyle)
+        HStack(spacing: 0) {
+        SavedMeetingPlaybackDeck(
+            store: store, attachments: store.attachments, audioPlayer: audioPlayer, doc: doc,
+            layout: deckLayout, style: deckStyle, topInset: chromeHeight,
+            onReveal: { time in revealTranscriptTurn(at: time, in: layout.timelineIndex) },
+            onOpenPhoto: { deckLightboxPhoto = $0 })
+        VStack(alignment: .leading, spacing: 0) {
             VStack(alignment: .leading, spacing: 0) {
             // Header row: Back + inline-editable Title + Copy + Overflow menu
             HStack(spacing: 6) {
@@ -2338,7 +2437,7 @@ struct HomeNotetakerView: View {
                     companionRailToggleButton
                 }
             }
-            .padding(.leading, windowChrome?.leadingInset ?? 12)
+            .padding(.leading, headerLeadingInset(beside: deckWidth))
             .padding(.trailing, 12)
             .frame(height: windowChrome?.barHeight)
             .padding(.top, windowChrome == nil ? 12 : 0)
@@ -2532,6 +2631,12 @@ struct HomeNotetakerView: View {
                     .padding(.horizontal, 18)
                     .padding(.bottom, 10)
             }
+            // Files dropped on this Mac, camera snaps and screen grabs attached to this meeting.
+            MeetingLocalAttachmentsBar(
+                attachments: store.attachments, meetingId: doc.id,
+                meetingStart: PageLoading.parseISO8601Date(doc.createdAt))
+            .padding(.horizontal, 18)
+            .padding(.bottom, 10)
 
             // Only show Transcript/Notes switcher if Notes isn't already open side-by-side.
             if !sideBySideNotesActive {
@@ -2874,6 +2979,15 @@ struct HomeNotetakerView: View {
                     ),
                     placeholder: "Add notes, decisions, or action items for this meeting…"
                 )
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        }
+        }
+        .overlay(alignment: .bottomTrailing) { MeetingAttachmentNotice(attachments: store.attachments) }
+        .sheet(item: $deckLightboxPhoto) { photo in
+            AmbientPhotoLightboxView(photo: photo, previewImage: store.meetingPhotoPreviewImages[photo.id]) {
+                deckLightboxPhoto = nil
             }
         }
         .background(alignment: .top) {

@@ -349,22 +349,21 @@ enum PhoneSyncTelemetry {
     static let versionLength = 32
 }
 
-/// `POST /v1/telemetry` body.
+/// `POST /v1/telemetry` body. What the iPhone is called is not part of it: a body that
+/// carries a name all the same has it left unread.
 struct PhoneSyncTelemetryRequest: Decodable, Equatable, Sendable {
     var deviceId: String
-    var deviceName: String
     var appVersion: String
     var osVersion: String
     var samples: [PhoneSyncTelemetrySample]
 
     private enum CodingKeys: String, CodingKey {
-        case deviceId, deviceName, appVersion, osVersion, samples
+        case deviceId, appVersion, osVersion, samples
     }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         deviceId = (try? c.decodeIfPresent(String.self, forKey: .deviceId)) ?? ""
-        deviceName = (try? c.decodeIfPresent(String.self, forKey: .deviceName)) ?? ""
         appVersion = (try? c.decodeIfPresent(String.self, forKey: .appVersion)) ?? ""
         osVersion = (try? c.decodeIfPresent(String.self, forKey: .osVersion)) ?? ""
         // `samples` has to be a list. An entry in it that is not a sample is dropped on its own.
@@ -2162,6 +2161,9 @@ final class PhoneSyncEngine: @unchecked Sendable {
     /// An identifier that could not safely name a folder is refused outright, the body's as
     /// much as the paired one, and nothing is written anywhere for it. A sample that cannot
     /// be one is dropped on its own; the rest of the batch is kept.
+    ///
+    /// The iPhone's name is not filed with them, neither the one it paired under nor one a
+    /// body might carry: `device.json` says which iPhone, which Yap and which iOS, and when.
     private func keepTelemetry(_ body: PhoneSyncTelemetryRequest, device: PhoneSyncDevice) async -> PhoneSyncHTTPResponse {
         // As it was sent, with nothing trimmed off: an identifier with a line break in it is
         // not one this Mac tidies up, it is one it refuses.
@@ -2170,10 +2172,8 @@ final class PhoneSyncEngine: @unchecked Sendable {
         else { return .error(400, "Invalid device id") }
         let now = host.now()
         let samples = body.samples.prefix(PhoneSyncTelemetry.maxSamples).compactMap { $0.validated(now: now) }
-        let given = PhoneSyncText.clean(body.deviceName, limit: PhoneSyncLimits.deviceName)
         let info = PhoneResourceDeviceInfo(
             deviceId: deviceId,
-            deviceName: given.isEmpty ? device.deviceName : given,
             appVersion: PhoneSyncText.clean(body.appVersion, limit: PhoneSyncTelemetry.versionLength),
             osVersion: PhoneSyncText.clean(body.osVersion, limit: PhoneSyncTelemetry.versionLength),
             lastReceivedAt: now)

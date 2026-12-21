@@ -1572,48 +1572,6 @@ public final class YapPeerSyncClient: Sendable {
         )
     }
 
-    // MARK: Resource Telemetry
-
-    /// Sends resource samples (`POST /v1/telemetry`). Throws unless the Mac answers `200`,
-    /// so the caller only moves that Mac's watermark once the samples have landed. Returns
-    /// how many the Mac took.
-    ///
-    /// - Parameter timeout: for a request that has to fit in what is left of a background
-    ///   task. `nil` for the client's own.
-    @discardableResult
-    public func uploadTelemetry(
-        _ endpoint: YapSyncEndpoint,
-        token: String,
-        upload: YapResourceTelemetryUploadRequest,
-        timeout: TimeInterval? = nil
-    ) async throws -> Int {
-        let response = try await transport.send(
-            try Self.telemetryHTTPRequest(token: token, upload: upload),
-            to: endpoint,
-            timeout: timeout.map { min($0, self.timeout) } ?? self.timeout
-        )
-        try Self.check(response)
-        guard response.status == 200,
-              let answer = try? JSONDecoder().decode(YapResourceTelemetryUploadResponse.self, from: response.body),
-              answer.ok
-        else {
-            throw YapPeerSyncError.server(status: response.status, message: nil)
-        }
-        return answer.accepted
-    }
-
-    public static func telemetryHTTPRequest(
-        token: String,
-        upload: YapResourceTelemetryUploadRequest
-    ) throws -> YapHTTPRequest {
-        YapHTTPRequest(
-            method: "POST",
-            path: YapResourceTelemetryUploadRequest.path,
-            headers: ["Authorization": "Bearer \(token)"],
-            body: try JSONEncoder().encode(upload)
-        )
-    }
-
     // MARK: Vibes & Cover Art
 
     /// `GET /v1/vibes`: the Mac's moods, sounds, days, meetings and trends.
@@ -1842,7 +1800,10 @@ public final class YapPeerSyncClient: Sendable {
         }
     }
 
-    private static func check(_ response: YapHTTPResponse) throws {
+    /// Throws what a paired Mac's refusal means: `401`/`403` is a token it no longer takes,
+    /// anything else outside `2xx` is its status and the message in its body. A client
+    /// in another module (`YapTelemetry`) reads a Mac's answer the same way.
+    public static func check(_ response: YapHTTPResponse) throws {
         guard !(200..<300).contains(response.status) else { return }
         let message = errorMessage(in: response.body)
         switch response.status {

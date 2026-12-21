@@ -774,12 +774,15 @@ final class WindowPreviewTests: XCTestCase {
                     t = t.addingTimeInterval(60)
                 }
                 let device = PhoneResourceDeviceInfo(
-                    deviceId: "0F2A6C1E-7B3D-4C5E-9A6F-1D2E3B4C5A6F", deviceName: "Raj’s iPhone",
+                    deviceId: "0F2A6C1E-7B3D-4C5E-9A6F-1D2E3B4C5A6F",
                     appVersion: "0.1.87 (10)", osVersion: "iOS 27.3", lastReceivedAt: refNow.addingTimeInterval(-140))
                 store.resourcePreviewNow = refNow
                 store.resourcePreviewMonitor = ResourceUsageMonitor.preview(samples: [], now: refNow)
+                // The name is the one the iPhone is paired under, not one kept with its samples.
                 store.resourcePreviewPhoneMonitor = PhoneResourceTelemetryMonitor.preview(
-                    timelines: [PhoneResourceTimeline(device: device, samples: phoneSamples)])
+                    timelines: [PhoneResourceTimeline(device: device, samples: phoneSamples)],
+                    paired: [PhoneSyncDevice(
+                        deviceId: device.deviceId, deviceName: "Raj’s iPhone", tokenHash: "", pairedAt: 0)])
                 store.resourcePreviewDeviceID = device.deviceId
             }),
             ("speaker-profiles-voice-id", CGSize(width: 780, height: 560), { store in

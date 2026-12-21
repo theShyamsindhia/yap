@@ -7,6 +7,8 @@ import SwiftUI
 /// Once a paired iPhone has sent its own samples (`POST /v1/telemetry`), a device selector
 /// appears and the same card shows that iPhone's day instead, with its thermal state,
 /// battery and when it last synced underneath. Until then there is no selector at all.
+/// An iPhone goes by the name it is paired under, looked up as the card is drawn, and by
+/// "iPhone" once it is unpaired: its name is not kept with its samples.
 struct ResourceTimelineSection: View {
     enum ChartTrack: String, CaseIterable, Identifiable {
         case both = "Both"
@@ -157,7 +159,7 @@ struct ResourceTimelineSection: View {
 
     private var clearMessageText: String {
         if let phoneTimeline {
-            return "Removes the resource telemetry \(phoneTimeline.device.deviceName) has sent this Mac. Nothing on the iPhone changes, and your dictations, meetings, and models are untouched."
+            return "Removes the resource telemetry \(phoneMonitor.displayName(forDevice: phoneTimeline.id)) has sent this Mac. Nothing on the iPhone changes, and your dictations, meetings, and models are untouched."
         }
         return "Removes saved daily resource telemetry files from ~/Library/Application Support/yap/telemetry/. Your dictations, meetings, and models are untouched."
     }
@@ -179,7 +181,7 @@ struct ResourceTimelineSection: View {
                 Picker("Device", selection: selection) {
                     Text("This Mac").tag("")
                     ForEach(phoneMonitor.timelines) { timeline in
-                        Text(timeline.device.deviceName).tag(timeline.id)
+                        Text(phoneMonitor.displayName(forDevice: timeline.id)).tag(timeline.id)
                     }
                 }
                 .labelsHidden()
@@ -190,7 +192,7 @@ struct ResourceTimelineSection: View {
                 Picker("Device", selection: selection) {
                     Text("This Mac").tag("")
                     ForEach(phoneMonitor.timelines) { timeline in
-                        Text(timeline.device.deviceName).tag(timeline.id)
+                        Text(phoneMonitor.displayName(forDevice: timeline.id)).tag(timeline.id)
                     }
                 }
                 .labelsHidden()

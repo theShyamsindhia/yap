@@ -3,6 +3,7 @@ import Darwin
 import Foundation
 import UIKit
 import YapCore
+import YapTelemetry
 
 // What Yap costs this iPhone: memory, CPU, heat and battery, sampled a few times a minute
 // and written down as numbers (`YapResourceTelemetryStore`). Only the Yap app does this.

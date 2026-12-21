@@ -73,14 +73,9 @@ enum MeetingStorageTier {
     static let micArchiveName = "mic.m4a"
     static let sysArchiveName = "sys.m4a"
 
-    /// Encodes 16 kHz mono Float samples to compact AAC-LC `.m4a` atomically. With
-    /// `filePermissions`, the file has that mode from the moment it is created, before any audio
-    /// is written to it, whatever the process umask is.
+    /// Encodes 16 kHz mono Float samples to compact AAC-LC `.m4a` atomically.
     @discardableResult
-    static func writeCompactAAC(
-        samples16k: [Float], to destinationURL: URL, bitRate: Int = compactBitRate,
-        filePermissions: mode_t? = nil
-    ) -> Bool {
+    static func writeCompactAAC(samples16k: [Float], to destinationURL: URL, bitRate: Int = compactBitRate) -> Bool {
         guard !samples16k.isEmpty else { return false }
         guard let pcmFormat = AVAudioFormat(
             commonFormat: .pcmFormatFloat32,
@@ -93,12 +88,6 @@ enum MeetingStorageTier {
         let tmpURL = destinationURL.deletingLastPathComponent()
             .appendingPathComponent(".\(destinationURL.lastPathComponent).\(UUID().uuidString.prefix(8)).tmp.m4a")
         try? fm.removeItem(at: tmpURL)
-        if let filePermissions {
-            // The encoder writes into the file it finds, so the mode set here is the one it keeps.
-            let fd = open(tmpURL.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, filePermissions)
-            guard fd >= 0 else { return false }
-            close(fd)
-        }
 
         let settings: [String: Any] = [
             AVFormatIDKey: kAudioFormatMPEG4AAC,
@@ -114,11 +103,6 @@ enum MeetingStorageTier {
                     commonFormat: .pcmFormatFloat32,
                     interleaved: false
                 )
-                // Should the encoder ever replace the file instead, it is private again before audio goes in.
-                if let filePermissions, chmod(tmpURL.path, filePermissions) != 0 {
-                    try? fm.removeItem(at: tmpURL)
-                    return false
-                }
                 let chunkFrames = 65_536
                 guard let buffer = AVAudioPCMBuffer(pcmFormat: pcmFormat, frameCapacity: AVAudioFrameCount(chunkFrames)),
                       let dst = buffer.floatChannelData?[0]

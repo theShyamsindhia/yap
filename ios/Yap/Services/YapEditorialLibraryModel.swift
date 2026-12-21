@@ -135,16 +135,24 @@ final class YapEditorialLibraryModel: ObservableObject {
         let key = "\(entry.id)|\(signature)"
         guard composing.insert(key).inserted else { return }
         let fingerprint = YapMeetingCoverFingerprint(entry: entry)
+        let covers = self.covers
+        // Taken now, while the meeting is known to be there: if it is deleted before
+        // the cover is drawn, or while it is, the cover is not written after it.
+        let token = covers.token(for: entry.id)
         // iOS does not let an app that is not in front use the GPU.
         let usesGPU = UIApplication.shared.applicationState == .active
         Task { @MainActor [weak self] in
-            let made = await YapMeetingArtworkGenerator.shared.cover(
-                for: fingerprint, variant: cover.variant, usesGPU: usesGPU
+            let made = await covers.cover(
+                for: fingerprint, variant: cover.variant, usesGPU: usesGPU, token: token
             )
             guard let self else { return }
             if made != nil {
                 self.resolveCovers()
                 // Asked for again only if something about the meeting changes.
+                self.composing.remove(key)
+            } else if !covers.isCurrent(token, for: entry.id) {
+                // Not a failure: the meeting was deleted. One that comes back under
+                // the same name is composed for like any other.
                 self.composing.remove(key)
             }
         }

@@ -17,54 +17,30 @@ import YapCore
 /// Yap keeps it under `maxImages` covers and `maxBytes`, and removes a meeting's cover
 /// when the meeting is deleted.
 ///
+/// The files themselves, and the rule that a cover whose meeting was deleted while it
+/// was being drawn is never written, are `YapMeetingCoverFiles`. This draws the pictures
+/// and keeps the decoded ones.
+///
 /// Nothing that was said is in a cover or in its name: a recipe is shapes and colors.
-actor YapMeetingArtworkGenerator {
+final class YapMeetingArtworkGenerator: Sendable {
     static let shared = YapMeetingArtworkGenerator()
 
-    static let directoryName = "meeting-covers"
-    static let maxImages = 160
-    static let maxBytes = 60 * 1024 * 1024
+    static let directoryName = YapMeetingCoverFiles.directoryName
+    static let maxImages = YapMeetingCoverFiles.maxImages
+    static let maxBytes = YapMeetingCoverFiles.maxBytes
 
-    nonisolated let directory: URL
-    private let fileManager = FileManager.default
-    private let state = SharedState()
-    private var inFlight: [String: Task<URL?, Never>] = [:]
-    /// The cover being drawn, or the last one that was. One at a time: a list of forty
-    /// meetings is not forty megapixel canvases at once.
-    private var lastDrawing: Task<URL?, Never>?
+    let files: YapMeetingCoverFiles
+    var directory: URL { files.directory }
+    private let decoded = DecodedCovers()
 
-    /// What a view may read without waiting for the actor: the decoded covers, and which
-    /// recipe each meeting's file was made from.
-    private final class SharedState: @unchecked Sendable {
-        private let lock = NSLock()
-        private var signatures: [String: String?] = [:]
+    /// The decoded covers: what a view may show without waiting.
+    private final class DecodedCovers: @unchecked Sendable {
         private let images: NSCache<NSString, UIImage> = {
             let cache = NSCache<NSString, UIImage>()
             cache.countLimit = 96
             cache.totalCostLimit = 48 * 1024 * 1024
             return cache
         }()
-
-        func signature(_ name: String, read: () -> String?) -> String? {
-            lock.lock()
-            defer { lock.unlock() }
-            if let known = signatures[name] { return known }
-            let found = read()
-            signatures[name] = .some(found)
-            return found
-        }
-
-        func setSignature(_ signature: String?, _ name: String) {
-            lock.lock()
-            signatures[name] = .some(signature)
-            lock.unlock()
-        }
-
-        func forgetSignatures() {
-            lock.lock()
-            signatures.removeAll()
-            lock.unlock()
-        }
 
         func image(_ key: String) -> UIImage? {
             images.object(forKey: key as NSString)
@@ -83,32 +59,19 @@ actor YapMeetingArtworkGenerator {
     init(directory: URL? = nil) {
         let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
             ?? FileManager.default.temporaryDirectory
-        self.directory = directory ?? caches.appendingPathComponent(Self.directoryName, isDirectory: true)
+        files = YapMeetingCoverFiles(
+            directory: directory ?? caches.appendingPathComponent(Self.directoryName, isDirectory: true)
+        )
     }
 
     // MARK: - Names
 
-    /// The file name a meeting's cover goes under. A meeting recorded here is
-    /// `iphone-<uuid>`, which is a file name already; an id with anything else in it is
-    /// named by its hash, so no id ever becomes a path.
-    nonisolated static func fileName(for meetingID: String) -> String {
-        let allowed = Set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_")
-        if !meetingID.isEmpty, meetingID.count <= 80, meetingID.allSatisfy(allowed.contains) {
-            return meetingID
-        }
-        var hash: UInt64 = 14_695_981_039_346_656_037
-        for byte in meetingID.utf8 {
-            hash = (hash ^ UInt64(byte)) &* 1_099_511_628_211
-        }
-        return "m-" + String(hash, radix: 16)
+    static func fileName(for meetingID: String) -> String {
+        YapMeetingCoverFiles.fileName(for: meetingID)
     }
 
-    nonisolated func coverURL(for meetingID: String) -> URL {
-        directory.appendingPathComponent(Self.fileName(for: meetingID) + ".jpg", isDirectory: false)
-    }
-
-    private nonisolated func signatureURL(for meetingID: String) -> URL {
-        directory.appendingPathComponent(Self.fileName(for: meetingID) + ".sig", isDirectory: false)
+    func coverURL(for meetingID: String) -> URL {
+        files.coverURL(for: meetingID)
     }
 
     // MARK: - Reading
@@ -147,38 +110,36 @@ actor YapMeetingArtworkGenerator {
 
     /// The cover on disk for a meeting, or `nil` when it has none. Read from disk once and
     /// remembered.
-    nonisolated func storedCover(for meetingID: String) -> Stored? {
-        let name = Self.fileName(for: meetingID)
-        let text = state.signature(name) {
-            guard FileManager.default.fileExists(atPath: coverURL(for: meetingID).path),
-                  let data = try? Data(contentsOf: signatureURL(for: meetingID)), data.count <= 128,
-                  let text = String(data: data, encoding: .utf8), !text.isEmpty else { return nil }
-            return text
-        }
-        return text.flatMap(Stored.init(record:))
+    func storedCover(for meetingID: String) -> Stored? {
+        files.record(for: meetingID).flatMap(Stored.init(record:))
     }
 
     /// Where the cover for `signature` is, when it has been made.
-    nonisolated func coverURL(for meetingID: String, signature: String) -> URL? {
+    func coverURL(for meetingID: String, signature: String) -> URL? {
         storedCover(for: meetingID)?.signature == signature ? coverURL(for: meetingID) : nil
     }
 
-    private nonisolated static func imageKey(_ url: URL, _ signature: String, _ maxPixel: Int) -> String {
+    private static func imageKey(_ url: URL, _ signature: String, _ maxPixel: Int) -> String {
         "\(url.lastPathComponent)|\(signature)|\(maxPixel)"
     }
 
     /// A cover that is already decoded at this size, without waiting.
-    nonisolated func memoryImage(at url: URL, signature: String, maxPixel: Int) -> UIImage? {
-        state.image(Self.imageKey(url, signature, maxPixel))
+    func memoryImage(at url: URL, signature: String, maxPixel: Int) -> UIImage? {
+        decoded.image(Self.imageKey(url, signature, maxPixel))
     }
 
     /// The cover decoded no larger than `maxPixel` on a side: a row's sleeve does not
-    /// need a megapixel.
-    nonisolated func image(at url: URL, signature: String, maxPixel: Int) async -> UIImage? {
+    /// need a megapixel. `nil` for a cover whose meeting was deleted while it was read:
+    /// its picture is not kept in memory either.
+    func image(at url: URL, signature: String, maxPixel: Int) async -> UIImage? {
         let key = Self.imageKey(url, signature, maxPixel)
-        if let ready = state.image(key) { return ready }
-        let state = self.state
-        return await Task.detached(priority: .userInitiated) {
+        if let ready = decoded.image(key) { return ready }
+        // The file is named after its meeting.
+        let name = url.deletingPathExtension().lastPathComponent
+        let token = files.token(for: name)
+        let files = self.files
+        let decoded = self.decoded
+        return await Task.detached(priority: .userInitiated) { () -> UIImage? in
             guard let source = CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary) else {
                 return nil
             }
@@ -189,52 +150,55 @@ actor YapMeetingArtworkGenerator {
             ]
             guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else { return nil }
             let image = UIImage(cgImage: cgImage)
-            state.setImage(image, key)
-            return image
+            let kept = files.ifCurrent(token, for: name) {
+                decoded.setImage(image, key)
+            }
+            return kept ? image : nil
         }.value
     }
 
     // MARK: - Composing
 
+    /// Taken at the moment a cover is decided on, and handed to `cover`: a cover decided
+    /// on before its meeting was deleted is not made after it.
+    func token(for meetingID: String) -> YapMeetingCoverFiles.Token {
+        files.token(for: meetingID)
+    }
+
+    /// `false` once the meeting's cover has been removed since `token` was taken.
+    func isCurrent(_ token: YapMeetingCoverFiles.Token, for meetingID: String) -> Bool {
+        files.isCurrent(token, for: meetingID)
+    }
+
     /// Makes the cover for a meeting if the one on disk is not it, and returns where it
-    /// is. `nil` when it could not be drawn or saved; the sleeve keeps its gradient.
+    /// is. `nil` when it could not be drawn or saved, or when the meeting was deleted
+    /// meanwhile; the sleeve keeps its gradient.
     ///
-    /// - Parameter usesGPU: `false` while Yap is not in front.
+    /// - Parameters:
+    ///   - token: from `token(for:)`, taken when the cover was decided on.
+    ///   - usesGPU: `false` while Yap is not in front.
     func cover(
         for fingerprint: YapMeetingCoverFingerprint,
         variant: Int,
-        usesGPU: Bool
+        usesGPU: Bool,
+        token: YapMeetingCoverFiles.Token
     ) async -> URL? {
         let meetingID = fingerprint.meetingID
+        guard files.isCurrent(token, for: meetingID) else { return nil }
         let signature = YapMeetingCoverArt.signature(for: fingerprint, variant: variant)
         if let ready = coverURL(for: meetingID, signature: signature) { return ready }
-        // Several views asking for the same cover share one drawing of it.
-        let key = "\(meetingID)|\(signature)"
-        if let running = inFlight[key] {
-            return await running.value
-        }
-        let url = coverURL(for: meetingID)
-        let signatureURL = signatureURL(for: meetingID)
-        let directory = self.directory
         let record = Stored(
             variant: max(0, variant), signature: signature,
             palette: YapMeetingCoverArt.palette(for: fingerprint, variant: variant).vibesPalette
         ).record
-        let before = lastDrawing
-        let task = Task.detached(priority: .utility) { () -> URL? in
-            _ = await before?.value
+        let made = await files.make(meetingID: meetingID, signature: signature, record: record, token: token) {
+            // Deleted while this waited its turn.
+            guard !Task.isCancelled else { return nil }
             let startedAt = CFAbsoluteTimeGetCurrent()
             let recipe = YapMeetingCoverArt.recipe(for: fingerprint, variant: variant)
             guard let image = YapMeetingCoverRenderer.image(for: recipe, usesGPU: usesGPU),
                   let data = YapMeetingCoverRenderer.jpegData(image) else {
                 yapLog(.app, "cover.failed", ["style": recipe.style.rawValue, "gpu": usesGPU])
-                return nil
-            }
-            do {
-                try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-                try data.write(to: url, options: .atomic)
-                try Data(record.utf8).write(to: signatureURL, options: .atomic)
-            } catch {
                 return nil
             }
             // Which composition and how long it took. Never whose meeting it is.
@@ -244,80 +208,31 @@ actor YapMeetingArtworkGenerator {
                 "bytes": data.count,
                 "ms": Int((CFAbsoluteTimeGetCurrent() - startedAt) * 1000),
             ])
-            return url
+            return data
         }
-        inFlight[key] = task
-        lastDrawing = task
-        let made = await task.value
-        inFlight[key] = nil
         if made != nil {
-            state.setSignature(record, Self.fileName(for: meetingID))
             // The picture under this name is another one now.
-            state.removeImages()
-            prune(keeping: Self.fileName(for: meetingID))
+            decoded.removeImages()
         }
         return made
     }
 
     // MARK: - Removing
 
-    /// The meeting was deleted: its cover goes with it.
+    /// The meeting was deleted: its cover goes with it, now. One that is being drawn for
+    /// it, or read into memory, is not kept when it is done.
     func remove(meetingID: String) {
-        try? fileManager.removeItem(at: coverURL(for: meetingID))
-        try? fileManager.removeItem(at: signatureURL(for: meetingID))
-        state.setSignature(nil, Self.fileName(for: meetingID))
-        state.removeImages()
+        files.remove(meetingID: meetingID)
+        decoded.removeImages()
     }
 
     func removeAll() {
-        try? fileManager.removeItem(at: directory)
-        state.forgetSignatures()
-        state.removeImages()
+        files.removeAll()
+        decoded.removeImages()
     }
 
     /// How many covers are on disk.
     func count() -> Int {
-        let files = (try? fileManager.contentsOfDirectory(atPath: directory.path)) ?? []
-        return files.filter { $0.hasSuffix(".jpg") }.count
-    }
-
-    /// Removes the covers looked at longest ago until at most `maxImages` and `maxBytes`
-    /// are left. The one that was just made always stays.
-    private func prune(keeping kept: String) {
-        let keys: [URLResourceKey] = [.contentModificationDateKey, .fileSizeKey]
-        guard let files = try? fileManager.contentsOfDirectory(
-            at: directory, includingPropertiesForKeys: keys, options: [.skipsHiddenFiles]
-        ) else { return }
-        var covers: [(name: String, used: Date, bytes: Int)] = []
-        for file in files {
-            let name = file.deletingPathExtension().lastPathComponent
-            switch file.pathExtension {
-            case "jpg":
-                let values = try? file.resourceValues(forKeys: Set(keys))
-                covers.append((name, values?.contentModificationDate ?? .distantPast, values?.fileSize ?? 0))
-            case "sig":
-                // A signature with no picture says nothing.
-                if !fileManager.fileExists(atPath: directory.appendingPathComponent(name + ".jpg").path) {
-                    try? fileManager.removeItem(at: file)
-                }
-            default:
-                // Nothing but covers belongs here.
-                try? fileManager.removeItem(at: file)
-            }
-        }
-        guard covers.count > Self.maxImages || covers.reduce(0, { $0 + $1.bytes }) > Self.maxBytes else { return }
-        covers.sort { $0.used > $1.used }
-        var count = 0
-        var bytes = 0
-        for cover in covers {
-            if cover.name == kept || (count < Self.maxImages && bytes + cover.bytes <= Self.maxBytes) {
-                count += 1
-                bytes += cover.bytes
-            } else {
-                try? fileManager.removeItem(at: directory.appendingPathComponent(cover.name + ".jpg"))
-                try? fileManager.removeItem(at: directory.appendingPathComponent(cover.name + ".sig"))
-                state.setSignature(nil, cover.name)
-            }
-        }
+        files.count()
     }
 }

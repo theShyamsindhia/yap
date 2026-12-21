@@ -40,6 +40,7 @@ sources=(
   Shared/Keyboard/YapKeyboardFeedback.swift
   Shared/Keyboard/YapKeyboardSurfacePalette.swift
   Shared/Keyboard/YapKeycapRenderer.swift
+  Shared/Keyboard/YapKeycapSculptor.swift
   Shared/Keyboard/YapKeyDeckSurfaceView.swift
   Shared/Keyboard/YapCalloutOverlayView.swift
   Shared/Keyboard/YapUITextCheckerAdapter.swift

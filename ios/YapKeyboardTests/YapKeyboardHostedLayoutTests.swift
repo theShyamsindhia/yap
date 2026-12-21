@@ -290,6 +290,122 @@ final class YapKeyboardHostedLayoutTests: XCTestCase {
         try assertFillsHost(host, width: width, height: YapKeyboardMetrics.voiceDeckHeight)
     }
 
+    // MARK: - Themes
+
+    /// Settings → Keyboard → Theme, as Yap would save it: into this test's store.
+    private func save(theme: YapKeyboardThemeID, appearance: YapKeyboardThemeAppearance) {
+        var preferences = YapKeyboardPreferences.default
+        preferences.defaultDeckMode = .abc
+        preferences.themeID = theme
+        preferences.themeAppearance = appearance
+        XCTAssertTrue(store.saveKeyboardPreferences(preferences))
+    }
+
+    /// The keycap layers that are on screen: the first container the deck draws into.
+    private func keycaps(of deck: YapKeyDeckSurfaceView) -> [CALayer] {
+        (deck.layer.sublayers?.first?.sublayers ?? []).filter { !$0.isHidden }
+    }
+
+    /// How many different images those keycaps show between them.
+    private func imageCount(_ caps: [CALayer]) -> Int {
+        Set(caps.compactMap { $0.contents.map { ObjectIdentifier($0 as AnyObject) } }).count
+    }
+
+    /// The real controller, as the extension makes it, wearing a theme: the tray is painted
+    /// behind all three layers, and every key is one of a handful of images drawn once.
+    func testAThemedKeyboardPaintsItsTrayAndDrawsEveryKeyFromAFewImages() throws {
+        YapKeycapSculptor.shared.purge()
+        save(theme: .bramsOrange, appearance: .dark)
+        let host = makeHost()
+        let width: CGFloat = 402
+        host.layOut(width: width)
+        let surface = try XCTUnwrap(host.surface)
+        let deck = surface.deck
+        assertShowsEveryKey(deck, width: width)
+
+        let variant = YapKeyboardTheme.variant(.bramsOrange, isDark: true)
+        XCTAssertEqual(deck.palette.theme, variant)
+        XCTAssertEqual(deck.palette.surfaceStyle, .pbtDish)
+        XCTAssertTrue(deck.palette.isDark)
+        // The tray: the theme's own, over the system's keyboard material.
+        let tray = YapThemeColor(try XCTUnwrap(surface.view.backgroundColor))
+        let wanted = try XCTUnwrap(variant.tray)
+        XCTAssertEqual(tray.red, wanted.red, accuracy: 0.004)
+        XCTAssertEqual(tray.green, wanted.green, accuracy: 0.004)
+        XCTAssertEqual(tray.blue, wanted.blue, accuracy: 0.004)
+        XCTAssertGreaterThanOrEqual(tray.alpha, 0.93)
+
+        // One layer a key, showing an image stretched by its middle: no fill, border,
+        // shadow or mask of its own for the compositor to work out.
+        let caps = keycaps(of: deck)
+        XCTAssertEqual(caps.count, deck.snapshot.keys.filter { $0.role != .blank }.count)
+        for cap in caps {
+            XCTAssertNotNil(cap.contents)
+            XCTAssertNil(cap.backgroundColor)
+            XCTAssertNil(cap.shadowPath)
+            XCTAssertEqual(cap.shadowOpacity, 0)
+            XCTAssertEqual(cap.borderWidth, 0)
+            XCTAssertNil(cap.mask)
+            XCTAssertFalse(cap.shouldRasterize)
+            XCTAssertGreaterThan(cap.contentsCenter.width, 0)
+            XCTAssertLessThan(cap.contentsCenter.width, 0.2)
+        }
+        // Letters, modifiers, the vermilion of Space and Delete, and Shift while it is
+        // armed for the first capital: thirty-odd keys, at most five images.
+        let shown = imageCount(caps)
+        XCTAssertGreaterThanOrEqual(shown, 3)
+        XCTAssertLessThanOrEqual(shown, 5)
+        // Each with its pressed twin, and nothing else is held.
+        XCTAssertLessThanOrEqual(YapKeycapSculptor.shared.count, 10)
+        let image = try XCTUnwrap(caps.first?.contents.map { $0 as! CGImage })
+        XCTAssertLessThanOrEqual(image.width * image.height * 4, 48 * 1024, "one keycap image is under 48 KB")
+
+        // Laid out again at another width, nothing new is drawn: the same images stretch.
+        let drawn = YapKeycapSculptor.shared.count
+        host.layOut(width: 390)
+        host.layOut(width: 402)
+        XCTAssertEqual(YapKeycapSculptor.shared.count, drawn)
+        XCTAssertEqual(imageCount(keycaps(of: deck)), shown)
+    }
+
+    func testChangingTheThemeWhileUpRedrawsTheKeysAndTheTray() throws {
+        save(theme: .porcelainSculpt, appearance: .light)
+        let host = makeHost()
+        let width: CGFloat = 402
+        host.layOut(width: width)
+        let surface = try XCTUnwrap(host.surface)
+        let deck = surface.deck
+        XCTAssertEqual(deck.palette.theme, YapKeyboardTheme.variant(.porcelainSculpt, isDark: false))
+        XCTAssertEqual(deck.palette.surfaceStyle, .sculptedBevel)
+        XCTAssertNotNil(surface.view.backgroundColor)
+        let height = host.askedHeight
+
+        // Held to Dark in Yap while this keyboard is up.
+        save(theme: .porcelainSculpt, appearance: .dark)
+        wait { deck.palette.isDark }
+        XCTAssertEqual(deck.palette.theme, YapKeyboardTheme.variant(.porcelainSculpt, isDark: true))
+        XCTAssertLessThan(YapThemeColor(try XCTUnwrap(surface.view.backgroundColor)).luminance, 0.02)
+
+        // Blank: the letters lose their legends, and nothing about the layout moves.
+        save(theme: .blank, appearance: .dark)
+        wait { deck.palette.theme.themeID == .blank }
+        XCTAssertTrue(deck.palette.theme.hidesLetterLegends)
+        XCTAssertEqual(deck.palette.functionLegendOpacity, 0.35, accuracy: 0.001)
+        XCTAssertEqual(host.askedHeight, height)
+        assertShowsEveryKey(deck, width: width)
+
+        // Back to System Glass: flat fills on the system's own material, and no tray.
+        save(theme: .systemGlass, appearance: .automatic)
+        wait { deck.palette.theme.themeID == .systemGlass }
+        XCTAssertEqual(deck.palette.surfaceStyle, .flatGlass)
+        XCTAssertEqual(surface.view.backgroundColor, .clear)
+        for cap in keycaps(of: deck) {
+            XCTAssertNil(cap.contents)
+            XCTAssertNotNil(cap.backgroundColor)
+        }
+        XCTAssertEqual(host.askedHeight, height)
+    }
+
     // MARK: - A Layer With a Transform
 
     /// A layer that is scaled keeps the host's size as its own and stays in the middle.

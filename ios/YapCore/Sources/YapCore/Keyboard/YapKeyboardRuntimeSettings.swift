@@ -8,7 +8,7 @@ import Foundation
 ///
 ///     session.settings = YapKeyboardRuntimeSettings(preferences: store.loadKeyboardPreferences())
 ///
-/// Each of the 21 settings in `YapKeyboardPreferences` has a field of its own here, 21 in
+/// Each of the 23 settings in `YapKeyboardPreferences` has a field of its own here, 23 in
 /// all, and `init(preferences:)` copies it as it was set: nothing is folded into anything
 /// else. It lives in YapCore, next to the preferences, so that mapping is unit tested; the
 /// keyboard extension and the in-app sandbox both read it from there.
@@ -77,6 +77,13 @@ public struct YapKeyboardRuntimeSettings: Equatable, Sendable {
     /// Show Catch-Up and Snippets on the keyboard's bar.
     public var showToolbarExtras: Bool
 
+    // MARK: Theme
+
+    /// What the letter keys look like.
+    public var themeID: YapKeyboardThemeID
+    /// Whether the theme follows the field between Light and Dark or is held to one.
+    public var themeAppearance: YapKeyboardThemeAppearance
+
     public init(
         autoCapitalization: Bool = true,
         autoCorrection: Bool = true,
@@ -98,7 +105,9 @@ public struct YapKeyboardRuntimeSettings: Equatable, Sendable {
         autoReturnToLetters: Bool = true,
         defaultToABC: Bool = false,
         autoListenOnOpen: Bool = true,
-        showToolbarExtras: Bool = true
+        showToolbarExtras: Bool = true,
+        themeID: YapKeyboardThemeID = YapKeyboardThemeID.defaultTheme,
+        themeAppearance: YapKeyboardThemeAppearance = YapKeyboardThemeAppearance.defaultAppearance
     ) {
         self.autoCapitalization = autoCapitalization
         self.autoCorrection = autoCorrection
@@ -121,6 +130,8 @@ public struct YapKeyboardRuntimeSettings: Equatable, Sendable {
         self.defaultToABC = defaultToABC
         self.autoListenOnOpen = autoListenOnOpen
         self.showToolbarExtras = showToolbarExtras
+        self.themeID = themeID
+        self.themeAppearance = themeAppearance
     }
 
     public static let `default` = YapKeyboardRuntimeSettings()
@@ -133,13 +144,24 @@ public struct YapKeyboardRuntimeSettings: Equatable, Sendable {
     public var effectiveModifierHaptics: Bool { hapticFeedbackEnabled && modifierHaptics }
     /// The trackpad and the alternates are felt.
     public var effectiveTrackpadHaptics: Bool { hapticFeedbackEnabled && trackpadHaptics }
+
+    // MARK: What is drawn
+
+    /// The theme as it is drawn for a field, in its Light or its Dark.
+    ///
+    /// - Parameters:
+    ///   - field: the field's `keyboardAppearance`.
+    ///   - fallbackIsDark: the system's scheme, for a field that says nothing.
+    public func themeVariant(field: YapKeyboardAppearanceMode, fallbackIsDark: Bool) -> YapKeyboardThemeVariant {
+        YapKeyboardTheme.variant(themeID, appearance: themeAppearance, field: field, fallbackIsDark: fallbackIsDark)
+    }
 }
 
 // MARK: - From the User's Preferences
 
 public extension YapKeyboardRuntimeSettings {
     /// What the keyboard does for these preferences: every setting on Settings → Keyboard,
-    /// one for one, 21 settings into 21 fields.
+    /// one for one, 23 settings into 23 fields.
     ///
     ///   Typing & Autocorrect      autoCapitalization, autoCorrection, checkSpelling,
     ///                             predictiveTextBar, enableCapsLock, smartPunctuation,
@@ -149,6 +171,7 @@ public extension YapKeyboardRuntimeSettings {
     ///                             spacebarTrackpad, longPressAlternates, slideChords
     ///   Voice & Layout            defaultDeckMode, autoListenOnKeyboardOpen,
     ///                             showToolbarExtras, autoReturnToLetters
+    ///   Theme                     themeID, themeAppearance
     ///
     /// Each haptic is copied as its own switch stands, whatever the master switch says, so
     /// turning the master switch back on brings back exactly what was chosen. What is felt
@@ -175,7 +198,9 @@ public extension YapKeyboardRuntimeSettings {
             autoReturnToLetters: preferences.autoReturnToLetters,
             defaultToABC: preferences.defaultDeckMode == .abc,
             autoListenOnOpen: preferences.autoListenOnKeyboardOpen,
-            showToolbarExtras: preferences.showToolbarExtras
+            showToolbarExtras: preferences.showToolbarExtras,
+            themeID: preferences.themeID,
+            themeAppearance: preferences.themeAppearance
         )
     }
 }

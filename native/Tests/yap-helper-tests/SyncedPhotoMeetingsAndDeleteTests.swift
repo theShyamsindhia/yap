@@ -1563,6 +1563,130 @@ final class SyncedPhotoMeetingsAndDeleteTests: XCTestCase {
         XCTAssertNotNil(store.homeCoverImage)
     }
 
+    /// While the vault withholds the day's own cover, the cover on screen is an older version.
+    /// Taking that one back (or one that could only be picked) is a change to the day all the
+    /// same: Home and History are told, and stop showing it before anything is read again.
+    @MainActor
+    func testTakingBackTheCoverShownInPlaceOfAWithheldOneLeavesHomeAndHistoryAtOnce() async throws {
+        let day = HomeDayCoverEvolution.dayKey(for: Date())
+        let rig = makeRig()
+        let token = try await pair(rig)
+        // Two photos chosen as the day's cover, then one from an Ambient moment that is sealed.
+        let older = UUID().uuidString
+        let newer = UUID().uuidString
+        let secret = UUID().uuidString
+        for (id, caption) in [(older, "Holiday"), (newer, "Harbour")] {
+            let kept = try await post(rig, token: token, try body(id: id, [
+                "kind": "dayCover", "useAsDayCover": true, "dateKey": day, "caption": caption,
+            ]))
+            XCTAssertTrue(kept.dayCoverUpdated)
+        }
+        rig.box.media.liveAmbient = .init(id: "amb-1", startedAt: t0.addingTimeInterval(-600))
+        let ambient = try await post(rig, token: token, try body(id: secret, [
+            "kind": "ambientPhoto", "useAsDayCover": true, "dateKey": day, "caption": "Secret whiteboard",
+        ]))
+        XCTAssertTrue(ambient.dayCoverUpdated)
+        try seal(try writeSession(id: "amb-1", start: t0.addingTimeInterval(-600), isAmbient: true))
+
+        func record(_ id: String) -> PhoneSyncMediaRecord? {
+            PhoneSyncMediaFiles.record(inSidecar: "\(id).json", of: media.appendingPathComponent(day, isDirectory: true))
+        }
+        func onDisk() -> HomeDayCoverManifest? { PhoneSyncMediaDayCover.manifest(dayKey: day, directory: covers) }
+        let olderFile = try XCTUnwrap(record(older)?.dayCoverFileName)
+        let newerFile = try XCTUnwrap(record(newer)?.dayCoverFileName)
+        let secretFile = try XCTUnwrap(record(secret)?.dayCoverFileName)
+        // On disk the day's cover is the Ambient photo. What may be shown is the newest other one.
+        XCTAssertEqual(onDisk()?.currentEntry?.fileName, secretFile)
+        XCTAssertEqual(onDisk()?.versions.map(\.fileName), [olderFile, newerFile, secretFile])
+        let open = vault(locked: false)
+        XCTAssertEqual(
+            HomeDayCoverEvolution.cachedCover(forDayKey: day, directory: covers, vault: open)?.entry.fileName, newerFile)
+
+        let store = AppStore(config: Config(), state: DaemonState())
+        store.homeCoverRoots = (covers, meetings)
+        store.refreshCachedHomeCover()
+        await settle("the newest cover that is not withheld") {
+            store.homeCoverManifest?.currentEntry?.fileName == newerFile
+        }
+        XCTAssertEqual(store.homeCoverManifest?.versions.map(\.fileName), [olderFile, newerFile])
+        let shownPath = try XCTUnwrap(store.homeCoverBackdrop?.imagePath)
+        XCTAssertEqual(URL(fileURLWithPath: shownPath).lastPathComponent, newerFile)
+        // What a History day header holds for that day: the same cover, the same versions.
+        let history = (path: shownPath, manifest: store.homeCoverManifest)
+
+        // 1. A version that is not on screen, only in the picker, is taken back by the iPhone.
+        var told = rig.box.coverChanges.count
+        let first = try await delete(rig, token: token, older)
+        XCTAssertEqual(first.status, 200)
+        XCTAssertEqual(rig.box.coverChanges.count, told + 1, "the day changed, though its cover on disk did not")
+        XCTAssertEqual(rig.box.coverChanges.last, day)
+        XCTAssertEqual(onDisk()?.versions.map(\.fileName), [newerFile, secretFile])
+        XCTAssertEqual(onDisk()?.currentEntry?.fileName, secretFile)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: covers.appendingPathComponent(olderFile).path))
+        // History: the header keeps its cover and stops listing the version that is gone.
+        guard case .cover(let listed) = HomeDayCoverEvolution.remaining(
+            shownPath: history.path, manifest: history.manifest, directory: covers)
+        else { return XCTFail("the cover shown is still on disk") }
+        XCTAssertEqual(listed?.versions.map(\.fileName), [newerFile])
+        // Home: the same, before this returns, and the picture is not cleared for a frame.
+        var revision = store.homeCoverRevision
+        let image = store.homeCoverImage
+        store.homeDayCoversChanged()
+        XCTAssertEqual(store.homeCoverManifest?.versions.map(\.fileName), [newerFile])
+        XCTAssertTrue(store.homeCoverImage === image)
+        XCTAssertNotNil(store.homeCoverBackdrop)
+        XCTAssertGreaterThan(store.homeCoverRevision, revision, "History's day covers are read again")
+        try await Task.sleep(nanoseconds: 300_000_000)
+        XCTAssertEqual(store.homeCoverManifest?.currentEntry?.fileName, newerFile)
+        XCTAssertEqual(store.homeCoverManifest?.versions.map(\.fileName), [newerFile])
+
+        // 2. The cover on screen itself is taken back. It was never the manifest's own cover.
+        told = rig.box.coverChanges.count
+        let taken = PhoneSyncMediaFiles.takeBack(id: newer, deviceId: "IPHONE-1", environment: rig.box.media)
+        XCTAssertEqual(taken.removed.map(\.id), [newer])
+        XCTAssertEqual(taken.coverDays, [day])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: shownPath))
+        XCTAssertEqual(onDisk()?.versions.map(\.fileName), [secretFile], "the Ambient photo is not touched")
+        // History: nothing of the header's cover may stay.
+        XCTAssertEqual(
+            HomeDayCoverEvolution.remaining(shownPath: history.path, manifest: listed, directory: covers), .nothing)
+        XCTAssertNil(HomeDayCoverEvolution.cachedCover(forDayKey: day, directory: covers, vault: open))
+        // Home: gone before this returns, and nothing read afterwards brings a cover back.
+        XCTAssertNotNil(store.homeCoverImage, "nothing has told the store yet")
+        revision = store.homeCoverRevision
+        store.homeDayCoversChanged()
+        XCTAssertNil(store.homeCoverManifest)
+        XCTAssertNil(store.homeCoverImage)
+        XCTAssertNil(store.homeCoverBackdrop)
+        XCTAssertGreaterThan(store.homeCoverRevision, revision)
+        try await Task.sleep(nanoseconds: 300_000_000)
+        XCTAssertNil(store.homeCoverManifest)
+        XCTAssertNil(store.homeCoverImage)
+        XCTAssertNil(store.homeCoverBackdrop)
+
+        // The same through the endpoint: the app is told of the day when the shown one goes.
+        let again = UUID().uuidString
+        _ = try await post(rig, token: token, try body(id: again, [
+            "kind": "dayCover", "useAsDayCover": true, "dateKey": day, "caption": "Harbour",
+        ]))
+        // A photo that becomes the cover is the manifest's own: the Ambient one is chosen again.
+        let secretVersion = try XCTUnwrap(onDisk()?.versions.first { $0.fileName == secretFile }?.version)
+        XCTAssertTrue(HomeDayCoverEvolution.selectVersion(secretVersion, dayKey: day, directory: covers))
+        XCTAssertEqual(onDisk()?.currentEntry?.fileName, secretFile)
+        told = rig.box.coverChanges.count
+        let last = try await delete(rig, token: token, again)
+        XCTAssertEqual(last.status, 200)
+        XCTAssertEqual(Array(rig.box.coverChanges.dropFirst(told)), [day])
+
+        // A photo with no cover made from it changes no day.
+        let plain = UUID().uuidString
+        _ = try await post(rig, token: token, try body(id: plain, ["dateKey": day]))
+        told = rig.box.coverChanges.count
+        XCTAssertEqual(
+            PhoneSyncMediaFiles.takeBack(id: plain, deviceId: "IPHONE-1", environment: rig.box.media).coverDays, [])
+        XCTAssertEqual(rig.box.coverChanges.count, told)
+    }
+
     /// An Ambient session as `recent.md` is written from it: `spokeAgo` seconds ago, or silent.
     private func ambientDocument(_ id: String, now: Date, spokeAgo: TimeInterval?) -> MeetingTranscriptDocument {
         let start = now.addingTimeInterval(-3600)

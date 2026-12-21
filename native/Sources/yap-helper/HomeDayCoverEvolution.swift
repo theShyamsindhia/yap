@@ -636,6 +636,25 @@ enum HomeDayCoverEvolution {
         CoverColorPalette.invalidateCache(forImageAt: file.url)
     }
 
+    /// What is left of a cover on screen once covers were taken out of `directory`. Asked on the
+    /// main thread the instant one is withdrawn, before the day is read again: one `stat` per
+    /// picture, and nothing is decoded.
+    enum Remaining: Equatable {
+        /// The picture shown (`shownPath`) is gone: nothing of the cover may stay on screen.
+        case nothing
+        /// The picture shown is still there. The manifest lists only versions that still are.
+        case cover(HomeDayCoverManifest?)
+    }
+
+    static func remaining(shownPath: String, manifest: HomeDayCoverManifest?, directory: URL) -> Remaining {
+        guard FileManager.default.fileExists(atPath: shownPath) else { return .nothing }
+        guard var manifest else { return .cover(nil) }
+        manifest.versions.removeAll {
+            !FileManager.default.fileExists(atPath: directory.appendingPathComponent($0.fileName).path)
+        }
+        return .cover(manifest)
+    }
+
     /// Read-only lookup for Home & History day chapters: checks `v3` landscape first, then `v2` instant fallback.
     /// Zero GPU work, ever.
     ///

@@ -2078,11 +2078,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             environment.liveAmbientDraftStartedAt = now.liveAmbientDraftStartedAt
             environment.ambientListening = now.ambientListening
             environment.live = live
+            // A cover was added to a day or taken out of one, the day's own or another version.
             environment.dayCoverChanged = { [weak self] _ in
-                DispatchQueue.main.async {
-                    self?.store?.homeCoverRevision += 1
-                    self?.store?.refreshCachedHomeCover()
-                }
+                DispatchQueue.main.async { self?.store?.homeDayCoversChanged() }
             }
             // A photo was kept, or the iPhone took one back: the meeting being recorded, a saved
             // meeting and Ambient show the change at once, and an agent reading `recent.md` sees
@@ -4884,10 +4882,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             DispatchQueue.main.async { self?.store?.reloadSyncedMedia() }
         }
         ambientController.onDayCoverWithdrawn = { [weak self] in
-            DispatchQueue.main.async {
-                self?.store?.homeCoverRevision += 1
-                self?.store?.refreshCachedHomeCover()
-            }
+            DispatchQueue.main.async { self?.store?.homeDayCoversChanged() }
         }
         ambientController.onEpisodeEarlyTitle = { [weak self] doc in
             DispatchQueue.main.async {
@@ -5494,10 +5489,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.store?.reloadSyncedMedia()
-                if pruned.withdrewDayCover {
-                    self.store?.homeCoverRevision += 1
-                    self.store?.refreshCachedHomeCover()
-                }
+                if pruned.withdrewDayCover { self.store?.homeDayCoversChanged() }
             }
         }
     }

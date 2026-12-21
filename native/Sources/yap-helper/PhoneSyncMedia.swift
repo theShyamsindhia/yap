@@ -717,7 +717,8 @@ enum PhoneSyncMediaFiles {
     /// Removes one kept photo: its sidecar first, so a photo is never left described by nothing
     /// but its absence, then the photo, then the day cover made from it, then its day's folder
     /// if that is now empty. `record` must have come from `record(inSidecar:of:)`. True when
-    /// the cover it took away was the one the day showed.
+    /// it took a cover out of its day, whether or not that was the day's cover: the day must be
+    /// read again either way (see `PhoneSyncMediaDayCover.withdraw`).
     @discardableResult
     static func remove(
         _ record: PhoneSyncMediaRecord, from directory: URL, environment: PhoneSyncMediaEnvironment
@@ -765,7 +766,7 @@ enum PhoneSyncMediaFiles {
         var removedCount = 0
         /// Photos that belonged to a meeting and to Ambient and now belong to one of them.
         var detachedCount = 0
-        /// One of them was the cover a day showed.
+        /// A cover made from one of them left its day: the cover the day showed, or another version.
         var withdrewDayCover = false
         /// The Ambient moments that photos which are gone were kept with: what tells of a
         /// moment's photos (`recent.md`) must stop telling of these.
@@ -1022,7 +1023,8 @@ enum PhoneSyncMediaFiles {
     /// photo undone on the iPhone must not outlive a locked vault. Nothing is followed: a sidecar
     /// or a day's folder that is a link is not read, and a picture is unlinked by name, so a
     /// link in its place is removed and what it points at is left alone.
-    /// Returns the sidecars of what went, and the days whose cover went with them.
+    /// Returns the sidecars of what went, and the days a cover went from with them: any cover
+    /// made from one of them, the day's own or not.
     static func takeBack(
         id: String, deviceId: String, environment: PhoneSyncMediaEnvironment
     ) -> (removed: [PhoneSyncMediaRecord], coverDays: Set<String>) {
@@ -1492,8 +1494,12 @@ enum PhoneSyncMediaDayCover {
     }
 
     /// Takes a photo's cover out of its day: the version leaves the manifest and its files are
-    /// deleted. Used when the photo itself is removed to keep `SyncedMedia` within its quota.
-    /// True when it was the cover the day showed.
+    /// deleted. Used whenever the photo itself is removed.
+    ///
+    /// True when a version left the manifest, whichever it was. Not only when it was the
+    /// manifest's own cover: while the Ambient Vault withholds that one, the cover Home and
+    /// History show is an older version, and every version is offered in the picker. Whoever
+    /// shows the day has to read it again whichever version went.
     @discardableResult
     static func withdraw(fileName name: String, dayKey: String, environment: PhoneSyncMediaEnvironment) -> Bool {
         let directory = environment.homeCovers
@@ -1505,14 +1511,13 @@ enum PhoneSyncMediaDayCover {
                 HomeDayCoverEvolution.removeCoverFiles(named: name, in: directory)
                 return false
             }
-            let wasCurrent = manifest.currentEntry?.fileName == name
             manifest.versions.removeAll { $0.fileName == name }
             if manifest.activeVersion == version.version { manifest.activeVersion = nil }
             let manifestURL = HomeDayCoverEvolution.manifestURL(
                 dayKey: dayKey, versionTag: LocalImageGenerator.landscapeCoverCacheVersion, directory: directory)
             guard let data = try? JSONEncoder().encode(manifest), environment.write(data, manifestURL) else { return false }
             HomeDayCoverEvolution.removeCoverFiles(named: name, in: directory)
-            return wasCurrent
+            return true
         }
     }
 }
@@ -1668,7 +1673,7 @@ enum PhoneSyncMediaRevisions {
             }
         }
         if !removed.isEmpty { Log.info("phone sync: visual media replaced \(removed.count) earlier versions") }
-        // A day that showed the old version's cover and was given no new one.
+        // A day that lost the old version's cover and was given no new one.
         for day in changedDays.sorted() where day != kept.dateKey || kept.dayCoverFileName == nil {
             environment.dayCoverChanged(day)
         }

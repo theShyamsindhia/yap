@@ -24,6 +24,7 @@ struct PrivacySettingsView: View {
         Form {
             lockSection
             diagnosticsSection
+            YapResourceUsageSection()
             exportSection
             clearSection
         }
@@ -72,7 +73,7 @@ struct PrivacySettingsView: View {
         } header: {
             Text("Diagnostics")
         } footer: {
-            Text("The log holds timings and the health of each part of Yap. It never includes what you said, a transcript or audio.")
+            Text("The log holds timings and the health of each part of Yap. It never includes what you said, a transcript or audio. Resource usage goes to your Mac with it.")
         }
     }
 

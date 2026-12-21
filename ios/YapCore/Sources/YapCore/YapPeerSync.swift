@@ -1800,7 +1800,10 @@ public final class YapPeerSyncClient: Sendable {
         }
     }
 
-    private static func check(_ response: YapHTTPResponse) throws {
+    /// Throws what a paired Mac's refusal means: `401`/`403` is a token it no longer takes,
+    /// anything else outside `2xx` is its status and the message in its body. A client
+    /// in another module (`YapTelemetry`) reads a Mac's answer the same way.
+    public static func check(_ response: YapHTTPResponse) throws {
         guard !(200..<300).contains(response.status) else { return }
         let message = errorMessage(in: response.body)
         switch response.status {

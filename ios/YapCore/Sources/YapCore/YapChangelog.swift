@@ -210,6 +210,39 @@ public enum YapChangelog {
     public static let entries: [YapChangelogEntry] = [
         YapChangelogEntry(
             version: "0.1.87",
+            build: 11,
+            date: "2026-12-21",
+            headline: "Hardware decks across Camera, Ambient and Meetings, video capture with a rotary lens dial, meeting audio kept by default for platter playback, and a faster, swipeable Yap Keyboard.",
+            highlights: [
+                YapChangelogHighlight(
+                    "Hardware Decks in Three Styles",
+                    "Camera, Ambient, Live Meeting and Playback now share a tactile hardware deck. Monolith Disc is the default, and Settings → Appearance switches live between Monolith Disc, TE Composer and Alabaster.",
+                    category: .design
+                ),
+                YapChangelogHighlight(
+                    "Meeting Audio Kept by Default",
+                    "New meetings now keep their audio on this iPhone by default so the playback platter scrubs straight through the recording. You can turn Keep Meeting Audio off at any time in Settings → Ambient & Meetings; older meetings scrub their transcript as before, and Privacy Lock stops and hides playback immediately.",
+                    category: .meetings
+                ),
+                YapChangelogHighlight(
+                    "Camera Video, Rotary Lens Dial and Undo",
+                    "Switch between Photo and Video in the camera deck, dial lenses smoothly across 0.5× to 5×, and tap Undo right after a snap to remove it from this iPhone and paired Macs. Photos taken during a meeting stay attached to both the meeting and Ambient.",
+                    category: .capture
+                ),
+                YapChangelogHighlight(
+                    "Yap Keyboard: Slide to Type, Glass and Themes",
+                    "Native Keyboard adds swipe typing, spacebar cursor trackpad and slide-to-delete gestures, native iOS glass styling, 14 Light and Dark themes, and faster key latency.",
+                    category: .keyboard
+                ),
+                YapChangelogHighlight(
+                    "Smoother Resume, Dynamic Island and Paired Devices",
+                    "Switching back to Yap no longer stalls on queued speech work. The Dynamic Island stays compact with icon-only controls, connected devices can pick their own icons, and your Mac can view this iPhone’s resource telemetry.",
+                    category: .app
+                )
+            ]
+        ),
+        YapChangelogEntry(
+            version: "0.1.87",
             build: 10,
             date: "2026-12-21",
             headline: "Yap Keyboard at full width again, speakers told apart in meetings recorded on iPhone, a cover for every meeting, and fixes in the Dynamic Island and the Today’s Vibe widget.",

@@ -187,10 +187,14 @@ final class DictationAudioStoreTests: XCTestCase {
     func testClipsStillWaitingAreDroppedAndLaterOnesAreKept() throws {
         // Three clips asked for while history was on, held in the queue behind one that is
         // already saved and is not letting go yet.
+        let saved = DispatchSemaphore(value: 0)
         let release = DispatchSemaphore(value: 0)
         DictationAudioStore.save(.samples16k(speech(seconds: 0.3)), named: "earlier.wav", historyURL: historyURL) { _ in
+            saved.signal()
             release.wait()
         }
+        // On a busy Mac the queue may not have started yet, and the change below would drop it.
+        XCTAssertEqual(saved.wait(timeout: .now() + 60), .success)
         for i in 1...3 { _ = record("Waiting \(i).", audio: .samples16k(speech(seconds: 0.5))) }
         DictationAudioStore.retentionChanged(from: true, to: false)
         release.signal()
@@ -359,6 +363,56 @@ final class DictationAudioStoreTests: XCTestCase {
         wait(for: [finished], timeout: 60)
         XCTAssertEqual(result.stops, 0, "A clip with writes missing must not pass for a good one")
         XCTAssertEqual(try Data(contentsOf: decoy), Data("untouched".utf8))
+    }
+
+    func testEncoderCallbacksRefuseOffsetsNoFileCanHave() throws {
+        let fd = try openNew("offsets.m4a")
+        defer { close(fd) }
+        XCTAssertEqual(write(fd, "untouched", 9), 9)
+        var bytes = [UInt8](repeating: 0x41, count: 16)
+
+        // Before the start, and ranges whose end is past the largest offset there is.
+        for position in [-1, Int64.min, Int64.max, Int64.max - 15] {
+            for (what, isWrite) in [("read", false), ("write", true)] {
+                var io = FileDescriptorAACEncoder.IO(fd: fd)
+                var actual: UInt32 = 99
+                let status = isWrite
+                    ? FileDescriptorAACEncoder.writeProc(&io, position, 16, &bytes, &actual)
+                    : FileDescriptorAACEncoder.readProc(&io, position, 16, &bytes, &actual)
+                XCTAssertEqual(status, kAudioFilePositionError, "\(what) at \(position)")
+                XCTAssertEqual(actual, 0)
+                XCTAssertTrue(io.failed, "Remembered, in case CoreAudio does not pass it on")
+            }
+        }
+        for size in [-1, Int64.min] {
+            var io = FileDescriptorAACEncoder.IO(fd: fd)
+            XCTAssertEqual(FileDescriptorAACEncoder.setSizeProc(&io, size), kAudioFilePositionError, "size \(size)")
+            XCTAssertTrue(io.failed)
+        }
+        XCTAssertEqual(try Data(contentsOf: clips.appendingPathComponent("offsets.m4a")), Data("untouched".utf8))
+
+        // Ordinary offsets still work, a read that runs into the end of the file included.
+        var io = FileDescriptorAACEncoder.IO(fd: fd)
+        var actual: UInt32 = 0
+        XCTAssertEqual(FileDescriptorAACEncoder.writeProc(&io, 9, 16, &bytes, &actual), noErr)
+        XCTAssertEqual(actual, 16)
+        XCTAssertEqual(FileDescriptorAACEncoder.readProc(&io, 20, 16, &bytes, &actual), noErr)
+        XCTAssertEqual(actual, 5)
+        XCTAssertEqual(FileDescriptorAACEncoder.setSizeProc(&io, 0), noErr)
+        XCTAssertFalse(io.failed)
+    }
+
+    func testClipWhoseModeWasChangedIsNotPublished() throws {
+        for changed: mode_t in [0o644, 0o640, 0o700, 0o400, 0o600] {
+            let saved = DictationAudioStore.write(speech(seconds: 0.2), named: "clip.m4a", in: clips, encodeAAC: { _, file in
+                XCTAssertEqual(write(file, "a clip", 6), 6)
+                return fchmod(file, changed) == 0
+            })
+            let what = String(changed, radix: 8)
+            XCTAssertEqual(saved, changed == 0o600 ? "clip.m4a" : nil, what)
+            XCTAssertEqual(clipFiles(), changed == 0o600 ? ["clip.m4a"] : [], what)
+        }
+        XCTAssertEqual(openFiles(), [])
     }
 
     func testFailedEncodeLeavesNothingAndFallsBackToWAV() throws {

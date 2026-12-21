@@ -17,17 +17,17 @@ enum FileDescriptorAACEncoder {
     ) -> Bool {
         var info = stat()
         guard !samples16k.isEmpty, fcntl(fd, F_GETFL) & O_ACCMODE == O_RDWR,
-              fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_size == 0
+              retrying({ fstat(fd, &info) }) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_size == 0
         else { return false }
         // CoreAudio is handed a pointer to `io`. Everything that could use it is closed before
         // `write` returns, on every path, so the pointer never outlives this scope.
         var io = IO(fd: fd)
         let encoded = withUnsafeMutablePointer(to: &io) { write(samples16k, through: $0, bitRate: bitRate) }
-        return encoded && !io.failed && fstat(fd, &info) == 0 && info.st_size > 256
+        return encoded && !io.failed && retrying({ fstat(fd, &info) }) == 0 && info.st_size > 256
     }
 
     /// What the callbacks work on. `failed` remembers an error CoreAudio might not pass on.
-    private struct IO {
+    struct IO {
         let fd: Int32
         var failed = false
     }
@@ -113,8 +113,26 @@ enum FileDescriptorAACEncoder {
 
     // MARK: - Callbacks
 
-    private static let readProc: AudioFile_ReadProc = { context, position, count, buffer, actual in
+    /// Whether `count` bytes from `position` all lie at offsets a file can have. Once this holds,
+    /// adding anything up to `count` to `position` cannot overflow.
+    private static func isValid(position: Int64, count: UInt32) -> Bool {
+        position >= 0 && !position.addingReportingOverflow(Int64(count)).overflow
+    }
+
+    /// Makes a system call again for as long as a signal interrupts it.
+    private static func retrying(_ call: () -> Int32) -> Int32 {
+        var result = call()
+        while result == -1, errno == EINTR { result = call() }
+        return result
+    }
+
+    static let readProc: AudioFile_ReadProc = { context, position, count, buffer, actual in
         let io = context.assumingMemoryBound(to: IO.self)
+        guard isValid(position: position, count: count) else {
+            io.pointee.failed = true
+            actual.pointee = 0
+            return kAudioFilePositionError
+        }
         var done = 0
         while done < Int(count) {
             let n = pread(io.pointee.fd, buffer + done, Int(count) - done, position + Int64(done))
@@ -131,8 +149,13 @@ enum FileDescriptorAACEncoder {
         return noErr
     }
 
-    private static let writeProc: AudioFile_WriteProc = { context, position, count, buffer, actual in
+    static let writeProc: AudioFile_WriteProc = { context, position, count, buffer, actual in
         let io = context.assumingMemoryBound(to: IO.self)
+        guard isValid(position: position, count: count) else {
+            io.pointee.failed = true
+            actual.pointee = 0
+            return kAudioFilePositionError
+        }
         var done = 0
         while done < Int(count) {
             let n = pwrite(io.pointee.fd, buffer + done, Int(count) - done, position + Int64(done))
@@ -151,16 +174,20 @@ enum FileDescriptorAACEncoder {
     private static let getSizeProc: AudioFile_GetSizeProc = { context in
         let io = context.assumingMemoryBound(to: IO.self)
         var info = stat()
-        guard fstat(io.pointee.fd, &info) == 0 else {
+        guard retrying({ fstat(io.pointee.fd, &info) }) == 0 else {
             io.pointee.failed = true
             return 0
         }
         return info.st_size
     }
 
-    private static let setSizeProc: AudioFile_SetSizeProc = { context, size in
+    static let setSizeProc: AudioFile_SetSizeProc = { context, size in
         let io = context.assumingMemoryBound(to: IO.self)
-        guard ftruncate(io.pointee.fd, size) == 0 else {
+        guard size >= 0 else {
+            io.pointee.failed = true
+            return kAudioFilePositionError
+        }
+        guard retrying({ ftruncate(io.pointee.fd, size) }) == 0 else {
             io.pointee.failed = true
             return kAudioFileUnspecifiedError
         }

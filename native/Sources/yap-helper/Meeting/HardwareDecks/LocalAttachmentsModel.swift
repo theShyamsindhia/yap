@@ -149,7 +149,7 @@ final class LocalAttachmentsModel: ObservableObject {
                 } catch {
                     failure = failure ?? .writeFailed
                 }
-                if temporary { unlink(url.path) }
+                if temporary { QuickCaptureScratch.remove(url) }
             }
             let done = attached, failed = failure
             await MainActor.run { [weak self] in
@@ -342,7 +342,7 @@ enum AttachmentDrop {
         guard let stamp = PhoneSyncFileStamp.of(url), stamp.size > 0 else { return nil }
         let ext = AmbientLocalAttachmentStore.sanitizedExtension(
             type.preferredFilenameExtension ?? url.pathExtension)
-        let copy = QuickCaptureScratch.url(extension: ext)
+        guard let copy = QuickCaptureScratch.url(extension: ext) else { return nil }
         if stamp.size > Int64(limit) {
             guard FileManager.default.createFile(atPath: copy.path, contents: nil),
                   truncate(copy.path, off_t(limit) + 1) == 0

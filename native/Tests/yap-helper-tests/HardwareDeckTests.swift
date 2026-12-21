@@ -221,7 +221,7 @@ final class AmbientLocalAttachmentStoreTests: XCTestCase {
         XCTAssertEqual(kept.bytes, 8)
         XCTAssertEqual(kept.meetingId, "m-1")
         XCTAssertEqual(kept.timestampSeconds, 62.5)
-        XCTAssertEqual(onDisk(), ["\(kept.id).json", "\(kept.id).pdf"].sorted())
+        XCTAssertEqual(onDisk(), ["\(kept.id).meta.json", "\(kept.id).pdf"].sorted())
         XCTAssertNotNil(UUID(uuidString: kept.id))
         XCTAssertEqual(try Data(contentsOf: kept.fileURL), Data("%PDF-1.4".utf8))
         XCTAssertEqual(load().visible, [kept])
@@ -230,6 +230,53 @@ final class AmbientLocalAttachmentStoreTests: XCTestCase {
         XCTAssertEqual(mode, 0o600)
         let folderMode = try FileManager.default.attributesOfItem(atPath: root.path)[.posixPermissions] as? Int
         XCTAssertEqual(folderMode, 0o700)
+    }
+
+    func testADroppedJSONFileAndItsSidecarAreKeptApart() throws {
+        // It even looks like a sidecar, and is named like one.
+        let payload = #"{"id":"not-a-sidecar","source":"droppedFile","version":1}"#
+        for name in ["settings.json", "\(UUID().uuidString).meta.json"] {
+            let kept = try AmbientLocalAttachmentStore.ingest(
+                fileAt: try file(name, payload), as: .droppedFile, target: .meeting(id: "m-1", timestampSeconds: 4),
+                capturedAt: now, root: root)
+            let sidecar = try XCTUnwrap(AmbientLocalAttachmentStore.sidecarURL(id: kept.id, root: root))
+            XCTAssertEqual(kept.fileURL.lastPathComponent, "\(kept.id).json")
+            XCTAssertEqual(sidecar.lastPathComponent, "\(kept.id).meta.json")
+            XCTAssertEqual(onDisk(), ["\(kept.id).json", "\(kept.id).meta.json"].sorted())
+            XCTAssertEqual(try Data(contentsOf: kept.fileURL), Data(payload.utf8))
+            let record = try JSONDecoder().decode(
+                AmbientLocalAttachmentRecord.self, from: try Data(contentsOf: sidecar))
+            XCTAssertEqual(record.id, kept.id)
+            XCTAssertEqual(record.name, name)
+            XCTAssertEqual(record.bytes, payload.utf8.count)
+            XCTAssertEqual(load().visible, [kept])
+
+            // Moving it rewrites the sidecar alone, and a sweep takes neither.
+            XCTAssertEqual(AmbientLocalAttachmentStore.moveMeetings(offsets: ["m-1": 10], to: "m-2", root: root), 1)
+            XCTAssertEqual(AmbientLocalAttachmentStore.sweep(root: root, now: Date().addingTimeInterval(7200)), 0)
+            XCTAssertEqual(try Data(contentsOf: kept.fileURL), Data(payload.utf8))
+            XCTAssertEqual(load().visible.map(\.timestampSeconds), [14])
+
+            XCTAssertTrue(AmbientLocalAttachmentStore.remove(id: kept.id, root: root))
+            XCTAssertEqual(onDisk(), [])
+        }
+    }
+
+    private func mode(_ url: URL) throws -> Int? {
+        try FileManager.default.attributesOfItem(atPath: url.path)[.posixPermissions] as? Int
+    }
+
+    func testAFolderOthersCouldReadIsTightened() throws {
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        XCTAssertEqual(chmod(root.path, 0o755), 0)
+        XCTAssertEqual(try mode(root), 0o755)
+        _ = try AmbientLocalAttachmentStore.ingest(
+            fileAt: try file("a.txt"), as: .droppedFile, target: ambient, root: root)
+        XCTAssertEqual(try mode(root), 0o700)
+
+        XCTAssertEqual(chmod(root.path, 0o755), 0)
+        AmbientLocalAttachmentStore.sweep(root: root)
+        XCTAssertEqual(try mode(root), 0o700, "Put right at launch, before anything is attached")
     }
 
     func testLinksAndFoldersAreRefused() throws {
@@ -247,12 +294,15 @@ final class AmbientLocalAttachmentStoreTests: XCTestCase {
     func testALinkInPlaceOfTheFolderIsRefused() throws {
         let elsewhere = folder.appendingPathComponent("elsewhere", isDirectory: true)
         try FileManager.default.createDirectory(at: elsewhere, withIntermediateDirectories: true)
+        XCTAssertEqual(chmod(elsewhere.path, 0o755), 0)
         try FileManager.default.createSymbolicLink(at: root, withDestinationURL: elsewhere)
         let source = try file("a.txt")
         XCTAssertEqual(
             thrown { try AmbientLocalAttachmentStore.ingest(fileAt: source, as: .droppedFile, target: ambient, root: root) },
             .storeUnavailable)
+        XCTAssertThrowsError(try AmbientLocalAttachmentStore.prepareRoot(root))
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: elsewhere.path), [])
+        XCTAssertEqual(try mode(elsewhere), 0o755, "What the link points at is not touched")
     }
 
     func testAStoredFileSwappedForALinkIsNeverShown() throws {
@@ -290,7 +340,7 @@ final class AmbientLocalAttachmentStoreTests: XCTestCase {
     func testASidecarThatPointsElsewhereIsIgnored() throws {
         let kept = try AmbientLocalAttachmentStore.ingest(
             fileAt: try file("a.txt"), as: .droppedFile, target: ambient, root: root)
-        let sidecar = root.appendingPathComponent("\(kept.id).json")
+        let sidecar = root.appendingPathComponent("\(kept.id).meta.json")
         let text = try String(contentsOf: sidecar, encoding: .utf8)
         try text.replacingOccurrences(of: #""fileExtension":"txt""#, with: #""fileExtension":"txt/../../secret""#)
             .write(to: sidecar, atomically: true, encoding: .utf8)
@@ -392,7 +442,7 @@ final class AmbientLocalAttachmentStoreTests: XCTestCase {
             fileAt: try file("b.txt"), as: .droppedFile, target: ambient, root: root)
         XCTAssertTrue(AmbientLocalAttachmentStore.remove(id: first.id, root: root))
         XCTAssertFalse(AmbientLocalAttachmentStore.remove(id: first.id, root: root))
-        XCTAssertEqual(onDisk(), ["\(second.id).json", "\(second.id).txt"].sorted())
+        XCTAssertEqual(onDisk(), ["\(second.id).meta.json", "\(second.id).txt"].sorted())
     }
 
     func testForgetTakesWhatItCoversAndLeavesMeetingsAlone() throws {
@@ -446,7 +496,7 @@ final class AmbientLocalAttachmentStoreTests: XCTestCase {
         }
         XCTAssertEqual(AmbientLocalAttachmentStore.sweep(root: root), 0, "Something being written now is left alone")
         XCTAssertEqual(AmbientLocalAttachmentStore.sweep(root: root, now: Date().addingTimeInterval(7200)), 2)
-        XCTAssertEqual(onDisk(), ["\(kept.id).json", "\(kept.id).txt", "notes.txt"].sorted())
+        XCTAssertEqual(onDisk(), ["\(kept.id).meta.json", "\(kept.id).txt", "notes.txt"].sorted())
     }
 
     // MARK: Drops and captures
@@ -488,6 +538,109 @@ final class AmbientLocalAttachmentStoreTests: XCTestCase {
         try Data("png".utf8).write(to: output)
         XCTAssertEqual(ScreenRegionGrabber.outcome(exitStatus: 0, output: output), .captured(output))
         XCTAssertEqual(ScreenRegionGrabber.arguments(output: output), ["-i", "-x", "-t", "png", output.path])
+    }
+
+    // MARK: Quick Capture's temporary folder
+
+    func testTheScratchFolderIsThisUsersOwnAndPrivate() throws {
+        XCTAssertFalse(QuickCaptureScratch.directory.resolvingSymlinksInPath().path.hasPrefix("/tmp/"))
+        XCTAssertFalse(QuickCaptureScratch.directory.path.hasPrefix("/private/tmp/"))
+        let parent = QuickCaptureScratch.directory.deletingLastPathComponent()
+        XCTAssertEqual(try mode(parent), 0o700)
+
+        let scratch = folder.appendingPathComponent("scratch", isDirectory: true)
+        try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true)
+        XCTAssertEqual(chmod(scratch.path, 0o777), 0)
+        let output = try XCTUnwrap(QuickCaptureScratch.url(extension: "png", in: scratch))
+        XCTAssertEqual(try mode(scratch), 0o700)
+        XCTAssertTrue(QuickCaptureScratch.holds(output, in: scratch))
+    }
+
+    func testALinkInPlaceOfTheScratchFolderIsRefused() throws {
+        let target = folder.appendingPathComponent("target", isDirectory: true)
+        try FileManager.default.createDirectory(at: target, withIntermediateDirectories: true)
+        XCTAssertEqual(chmod(target.path, 0o755), 0)
+        let precious = target.appendingPathComponent("precious.mov")
+        try Data("keep".utf8).write(to: precious)
+        let scratch = folder.appendingPathComponent("scratch", isDirectory: true)
+        try FileManager.default.createSymbolicLink(at: scratch, withDestinationURL: target)
+
+        XCTAssertNil(QuickCaptureScratch.url(extension: "mov", in: scratch))
+        XCTAssertEqual(QuickCaptureScratch.sweep(in: scratch), 0)
+        QuickCaptureScratch.remove(scratch.appendingPathComponent("precious.mov"), in: scratch)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: target.path), ["precious.mov"])
+        XCTAssertEqual(try Data(contentsOf: precious), Data("keep".utf8))
+        XCTAssertEqual(try mode(target), 0o755)
+
+        // A dangling link is not a way to have a folder made somewhere else, either.
+        let missing = folder.appendingPathComponent("missing", isDirectory: true)
+        try FileManager.default.removeItem(at: scratch)
+        try FileManager.default.createSymbolicLink(at: scratch, withDestinationURL: missing)
+        XCTAssertNil(QuickCaptureScratch.url(extension: "mov", in: scratch))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: missing.path))
+    }
+
+    func testTheScratchSweepTakesOnlyRegularFiles() throws {
+        let scratch = folder.appendingPathComponent("scratch", isDirectory: true)
+        let output = try XCTUnwrap(QuickCaptureScratch.url(extension: "png", in: scratch))
+        try Data("png".utf8).write(to: output)
+        let secret = try file("secret.txt")
+        let link = scratch.appendingPathComponent("link.png")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: secret)
+        try FileManager.default.createDirectory(
+            at: scratch.appendingPathComponent("inner"), withIntermediateDirectories: true)
+        XCTAssertEqual(QuickCaptureScratch.sweep(in: scratch), 1)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: scratch.path).sorted(), ["inner", "link.png"])
+        XCTAssertEqual(try Data(contentsOf: secret), Data("hello".utf8))
+    }
+
+    // MARK: The camera
+
+    /// A camera whose permission prompt is answered by the test, on a Mac with no camera.
+    private final class PendingPermission {
+        var answers: [(Bool) -> Void] = []
+        /// How often the hardware was looked for: only opening the camera does that.
+        var opened = 0
+
+        func makeCamera() -> QuickCaptureCamera {
+            QuickCaptureCamera(system: QuickCaptureCameraSystem(
+                isSupported: { true }, authorization: { .notDetermined },
+                requestAccess: { self.answers.append($0) },
+                discover: {
+                    self.opened += 1
+                    return []
+                }))
+        }
+    }
+
+    @MainActor
+    private func settle() async throws { try await Task.sleep(nanoseconds: 200_000_000) }
+
+    @MainActor
+    func testPermissionGrantedAfterQuickCaptureClosedDoesNotStartTheCamera() async throws {
+        let prompt = PendingPermission()
+        let camera = prompt.makeCamera()
+        let controller = QuickCaptureController(camera: camera)
+        camera.start()
+        XCTAssertEqual(camera.availability, .needsPermission)
+        controller.hide()
+        XCTAssertEqual(prompt.answers.count, 1)
+        prompt.answers[0](true)
+        try await settle()
+        XCTAssertEqual(prompt.opened, 0)
+        XCTAssertEqual(camera.availability, .idle)
+        XCTAssertFalse(camera.session.isRunning)
+
+        // Opened again: the first prompt's answer is stale, and only the second one counts.
+        camera.start()
+        prompt.answers[0](true)
+        try await settle()
+        XCTAssertEqual(prompt.opened, 0)
+        prompt.answers[1](true)
+        for _ in 0..<500 where camera.availability != .noCamera { try await Task.sleep(nanoseconds: 10_000_000) }
+        XCTAssertEqual(prompt.opened, 1, "While the panel is open, permission does open the camera")
+        XCTAssertEqual(camera.availability, .noCamera)
+        camera.stop()
     }
 
     func testTheMacsOwnCameraIsPreferredUntilAnotherIsChosen() {

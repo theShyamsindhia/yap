@@ -57,6 +57,99 @@ struct AmbientTimelineMoment: Identifiable, Equatable, Sendable {
     var durationSeconds: Double { max(0, end.timeIntervalSince(start)) }
 }
 
+/// A photo, whiteboard or slide a paired iPhone took for Ambient and sent to this Mac
+/// (`POST /v1/media`, kept in `SyncedMedia`). Read from its sidecar, never changed here.
+struct AmbientSyncedPhoto: Identifiable, Equatable, Sendable {
+    /// Uppercase UUID: what its files are named.
+    let id: String
+    /// The photo every edited version of it shares.
+    let momentId: String?
+    let capturedAt: Date
+    let receivedAt: Date
+    let kind: PhoneSyncMediaKind
+    let dateKey: String
+    let caption: String?
+    /// What the iPhone read in the picture.
+    let ocrText: String?
+    let attachedTo: String
+    /// The Ambient moment it was kept with, when there was one to name.
+    let sessionId: String?
+    let imageURL: URL
+    let bytes: Int
+
+    var kindLabel: String {
+        switch kind {
+        case .whiteboard: return "Whiteboard"
+        case .slide: return "Slide"
+        case .ambientPhoto, .dayCover: return "Photo"
+        }
+    }
+
+    var kindSymbol: String {
+        switch kind {
+        case .whiteboard: return "rectangle.and.pencil.and.ellipsis"
+        case .slide: return "rectangle.on.rectangle"
+        case .ambientPhoto, .dayCover: return "camera"
+        }
+    }
+
+    /// The caption, else the first line the iPhone read in the picture, else nothing.
+    var displaySummary: String {
+        if let caption = caption?.trimmingCharacters(in: .whitespacesAndNewlines), !caption.isEmpty {
+            return caption.split(whereSeparator: \.isNewline).joined(separator: " ")
+        }
+        return ocrLines.first ?? ""
+    }
+
+    /// The lines read in the picture that are not blank, each trimmed.
+    var ocrLines: [String] {
+        (ocrText ?? "").split(whereSeparator: \.isNewline)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+    }
+
+    /// Up to `lines` lines of what was read, for a compact card.
+    func ocrExcerpt(lines: Int = 3) -> String {
+        ocrLines.prefix(max(0, lines)).joined(separator: "\n")
+    }
+
+    /// Whether the caption, what was read in the picture or the kind holds `lowercasedQuery`.
+    func matches(_ lowercasedQuery: String) -> Bool {
+        guard !lowercasedQuery.isEmpty else { return false }
+        return (caption?.lowercased().contains(lowercasedQuery) ?? false)
+            || (ocrText?.lowercased().contains(lowercasedQuery) ?? false)
+            || kindLabel.lowercased().contains(lowercasedQuery)
+    }
+
+    /// `[Photo 2:00 PM] caption — what was read`, for a copied transcript.
+    func copyLine(timeFormatter: DateFormatter = AmbientSyncedPhoto.copyTimeFormatter) -> String {
+        var parts: [String] = []
+        if let caption = caption?.trimmingCharacters(in: .whitespacesAndNewlines), !caption.isEmpty {
+            parts.append(caption.split(whereSeparator: \.isNewline).joined(separator: " "))
+        }
+        let read = ocrLines.joined(separator: " ")
+        if !read.isEmpty { parts.append(read) }
+        let head = "[\(kindLabel) \(timeFormatter.string(from: capturedAt))]"
+        return parts.isEmpty ? head : head + " " + parts.joined(separator: " — ")
+    }
+
+    static let copyTimeFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "h:mm a"
+        return formatter
+    }()
+}
+
+/// Which moment each synced photo is shown in, and which stand on the rail by themselves.
+struct AmbientPhotoIndex: Equatable, Sendable {
+    /// Oldest first, by the moment that holds them.
+    var byMoment: [String: [AmbientSyncedPhoto]] = [:]
+    /// Taken in silence, or before an episode's first slice was committed. Newest first.
+    var standalone: [AmbientSyncedPhoto] = []
+
+    var isEmpty: Bool { byMoment.isEmpty && standalone.isEmpty }
+}
+
 /// A collapsed stretch of silence between two timeline items.
 struct AmbientQuietGap: Identifiable, Equatable, Sendable {
     let start: Date
@@ -73,6 +166,9 @@ enum AmbientTimelineItem: Identifiable, Equatable, Sendable {
     /// A formal (non-ambient) meeting recorded that day. A one-line marker only: its transcript
     /// stays in MEETINGS, and its span never counts as "quiet".
     case meeting(MeetingSessionRecord)
+    /// A photo from a paired iPhone that no moment holds: taken in silence, or before the
+    /// episode it belongs to had committed its first slice.
+    case photo(AmbientSyncedPhoto)
 
     var id: String {
         switch self {
@@ -80,6 +176,7 @@ enum AmbientTimelineItem: Identifiable, Equatable, Sendable {
         case .cue(let c): return "c-\(c.id)"
         case .quiet(let q): return q.id
         case .meeting(let r): return "mtg-\(r.id)"
+        case .photo(let p): return "p-\(p.id)"
         }
     }
 
@@ -99,6 +196,7 @@ enum AmbientTimelineItem: Identifiable, Equatable, Sendable {
         case .cue(let c): return c.at
         case .quiet(let q): return q.start
         case .meeting(let r): return AmbientTimelineStore.meetingSpan(of: r).lowerBound
+        case .photo(let p): return p.capturedAt
         }
     }
 
@@ -108,6 +206,7 @@ enum AmbientTimelineItem: Identifiable, Equatable, Sendable {
         case .cue(let c): return c.at
         case .quiet(let q): return q.end
         case .meeting(let r): return AmbientTimelineStore.meetingSpan(of: r).upperBound
+        case .photo(let p): return p.capturedAt
         }
     }
 }
@@ -120,6 +219,9 @@ struct AmbientDayStats: Equatable, Sendable {
     var openLoops: Int = 0
     /// Formal meetings recorded that day (shown as markers, not counted as speech).
     var meetings: Int = 0
+    /// Photos from a paired iPhone that day: those on the rail and those inside its moments,
+    /// each counted once.
+    var photos: Int = 0
 }
 
 enum AmbientTimelineStore {
@@ -306,15 +408,17 @@ enum AmbientTimelineStore {
             }
     }
 
-    /// Start-of-day dates that have at least one moment or cue, newest first.
+    /// Start-of-day dates that have at least one moment, cue or photo, newest first.
     static func activeDays(
         moments: [AmbientTimelineMoment],
         cues: [AmbientTimelineCue],
+        photos: [AmbientSyncedPhoto] = [],
         calendar: Calendar = .current
     ) -> [Date] {
         var days = Set<Date>()
         for m in moments { days.insert(calendar.startOfDay(for: m.start)) }
         for c in cues { days.insert(calendar.startOfDay(for: c.at)) }
+        for p in photos { days.insert(calendar.startOfDay(for: p.capturedAt)) }
         return days.sorted(by: >)
     }
 
@@ -363,17 +467,24 @@ enum AmbientTimelineStore {
         return gaps
     }
 
-    /// The day's unified stream (newest first): moments, cues, and collapsed quiet stretches.
+    /// The day's unified stream (newest first): moments, cues, photos no moment holds, and
+    /// collapsed quiet stretches. A photo that belongs to a moment is shown inside that moment
+    /// (`photos(inside:from:allMoments:)`), never a second time here. `moments` is every moment,
+    /// not only this day's: a photo taken just after midnight can belong to last night's.
     static func dayItems(
         for day: Date,
         moments: [AmbientTimelineMoment],
         cues: [AmbientTimelineCue],
         meetings: [MeetingSessionRecord] = [],
+        photos: [AmbientSyncedPhoto] = [],
         calendar: Calendar = .current,
         quietThreshold: TimeInterval = quietGapThreshold
     ) -> [AmbientTimelineItem] {
         let dayStart = calendar.startOfDay(for: day)
         var base: [AmbientTimelineItem] = []
+        for p in standalonePhotos(on: dayStart, from: photos, moments: moments, calendar: calendar) {
+            base.append(.photo(p))
+        }
         for m in moments where calendar.isDate(m.start, inSameDayAs: dayStart) {
             base.append(.moment(m))
         }
@@ -390,11 +501,18 @@ enum AmbientTimelineStore {
         }
     }
 
-    static func stats(for items: [AmbientTimelineItem]) -> AmbientDayStats {
+    /// The day's totals. `photosByMoment` (see `photoIndex`) adds the photos shown inside the
+    /// day's moments to the ones standing on its rail.
+    static func stats(
+        for items: [AmbientTimelineItem], photosByMoment: [String: [AmbientSyncedPhoto]] = [:]
+    ) -> AmbientDayStats {
         var s = AmbientDayStats()
         for item in items {
             switch item {
+            case .photo:
+                s.photos += 1
             case .moment(let m):
+                s.photos += photosByMoment[m.id]?.count ?? 0
                 s.moments += 1
                 s.speechSeconds += m.durationSeconds
                 s.openLoops += m.openLoops.count
@@ -432,18 +550,28 @@ enum AmbientTimelineStore {
         return doc
     }
 
-    /// Permanently unlinks one ambient moment and scrubs its open loops + cues heard during it.
+    /// Permanently unlinks one ambient moment and scrubs its open loops, the cues heard during
+    /// it, and the photos a paired iPhone sent for it (with any day cover made from one).
     static func forgetMoment(
         id: String,
         span: ClosedRange<Date>?,
         root: URL = MeetingStore.rootDirectory,
         loopsURL: URL = AmbientOpenLoopStore.defaultURL,
-        cuesURL: URL = cuesURL
-    ) -> (loops: [AmbientOpenLoop], cues: [AmbientTimelineCue]) {
+        cuesURL: URL = cuesURL,
+        mediaRoot: URL = PhoneSyncMedia.rootDirectory,
+        homeCovers: URL = PhoneSyncVibes.coversDirectory("home")
+    ) -> (loops: [AmbientOpenLoop], cues: [AmbientTimelineCue], media: (removedCount: Int, withdrewDayCover: Bool)) {
         MeetingRetentionManager.permanentlyDeleteSession(id: id, root: root)
         let loops = AmbientOpenLoopStore.prune(sessionIds: [id], in: loopsURL)
         let cues = pruneCues(sessionIds: [id], within: span, in: cuesURL)
-        return (loops, cues)
+        var environment = PhoneSyncMediaEnvironment()
+        environment.root = mediaRoot
+        environment.meetingsRoot = root
+        environment.homeCovers = homeCovers
+        // A photo with no session, taken within the slack of the moment, was shown inside it.
+        let media = PhoneSyncMediaFiles.prune(
+            sessionIds: [id], within: span.map(photoSpan(around:)), environment: environment)
+        return (loops, cues, media)
     }
 }
 
@@ -481,17 +609,31 @@ enum AmbientOfflineForget {
         root: URL = MeetingStore.rootDirectory,
         loopsURL: URL = AmbientOpenLoopStore.defaultURL,
         cuesURL: URL = AmbientTimelineStore.cuesURL,
-        agentContextURL: URL = AmbientAgentContextBridge.recentMarkdownURL
+        agentContextURL: URL = AmbientAgentContextBridge.recentMarkdownURL,
+        mediaRoot: URL = PhoneSyncMedia.rootDirectory,
+        homeCovers: URL = PhoneSyncVibes.coversDirectory("home")
     ) -> Int {
         AmbientAgentContextBridge.clear(at: agentContextURL)
         let records = MeetingStore.listSessions(root: root, activeSessionId: "")
         let target = targetIds(window: window, records: records, now: now)
+        let spans = records.filter { target.ids.contains($0.id) }.map(AmbientTimelineStore.span(of:))
         for id in target.ids {
             MeetingRetentionManager.permanentlyDeleteSession(id: id, root: root)
         }
         AmbientOpenLoopStore.prune(sessionIds: target.ids, since: target.cutoff, in: loopsURL)
         AmbientTimelineStore.pruneCues(
             sessionIds: target.ids, since: target.cutoff ?? target.episodeStart, in: cuesURL)
+        // Photos a paired iPhone sent for those episodes, or in that time, with their day covers.
+        var environment = PhoneSyncMediaEnvironment()
+        environment.root = mediaRoot
+        environment.meetingsRoot = root
+        environment.homeCovers = homeCovers
+        let since = target.cutoff
+            ?? target.episodeStart?.addingTimeInterval(-AmbientTimelineStore.photoSlackSeconds)
+        PhoneSyncMediaFiles.prune(sessionIds: target.ids, since: since, environment: environment)
+        for span in spans {
+            PhoneSyncMediaFiles.prune(within: AmbientTimelineStore.photoSpan(around: span), environment: environment)
+        }
         return target.ids.count
     }
 }
@@ -704,6 +846,8 @@ enum AmbientTranscriptLine: Identifiable, Equatable {
     case peerMuted(MeetingSegment)
     case sound(MeetingSoundRun)
     case cue(AmbientTimelineCue, time: Double)
+    /// A photo a paired iPhone took during the moment, at the transcript time it was taken.
+    case photo(AmbientSyncedPhoto, time: Double)
 
     var id: String {
         switch self {
@@ -711,6 +855,7 @@ enum AmbientTranscriptLine: Identifiable, Equatable {
         case .peerMuted(let seg): return "m-\(seg.id)"
         case .sound(let run): return "s-\(run.id)"
         case .cue(let cue, _): return "c-\(cue.id)"
+        case .photo(let photo, _): return "p-\(photo.id)"
         }
     }
 
@@ -721,6 +866,7 @@ enum AmbientTranscriptLine: Identifiable, Equatable {
         case .peerMuted(let seg): return seg.start
         case .sound(let run): return run.start
         case .cue(_, let time): return time
+        case .photo(_, let time): return time
         }
     }
 
@@ -728,16 +874,30 @@ enum AmbientTranscriptLine: Identifiable, Equatable {
         if case .turn = self { return true }
         return false
     }
+
+    var isPhoto: Bool {
+        if case .photo = self { return true }
+        return false
+    }
 }
 
 extension AmbientTimelineStore {
-    /// Turns, peer-muted margin notes, sound runs and in-span room cues of one moment merged into reading order.
+    /// Where a photo sits on a moment's transcript clock: as long after the moment began as it
+    /// was taken. A photo taken just before it began sits at the very start.
+    static func photoTime(for photo: AmbientSyncedPhoto, sessionStart: Date, clock: AmbientMomentClock) -> Double {
+        clock.base + max(0, photo.capturedAt.timeIntervalSince(sessionStart))
+    }
+
+    /// Turns, peer-muted margin notes, sound runs, in-span room cues and synced photos of one
+    /// moment merged into reading order. A photo taken after the last committed turn of a
+    /// conversation that is still going comes last.
     static func transcriptLines(
         doc: MeetingTranscriptDocument,
         runs: [MeetingSoundRun],
         cues: [AmbientTimelineCue],
         sessionStart: Date,
-        clock: AmbientMomentClock
+        clock: AmbientMomentClock,
+        photos: [AmbientSyncedPhoto] = []
     ) -> [AmbientTranscriptLine] {
         var lines: [AmbientTranscriptLine] = doc.segments.compactMap { seg in
             if seg.isPeerMuted {
@@ -751,12 +911,229 @@ extension AmbientTimelineStore {
             let time = cue.timestampSeconds ?? (clock.base + max(0, cue.at.timeIntervalSince(sessionStart)))
             return .cue(cue, time: time)
         }
+        lines += photos.sorted { ($0.capturedAt, $0.id) < ($1.capturedAt, $1.id) }.map { photo in
+            .photo(photo, time: photoTime(for: photo, sessionStart: sessionStart, clock: clock))
+        }
         // Stable: at equal times a note reads before the turn it was heard under.
         return lines.enumerated().sorted { a, b in
             if a.element.time != b.element.time { return a.element.time < b.element.time }
             if a.element.isTurn != b.element.isTurn { return !a.element.isTurn }
             return a.offset < b.offset
         }.map(\.element)
+    }
+}
+
+// MARK: - Photos from a paired iPhone (`SyncedMedia`)
+
+extension AmbientTimelineStore {
+    /// How far outside a moment a photo with no session may be taken and still belong to it.
+    /// The same slack `PhoneSyncMediaTarget.resolve` allows when it files a photo.
+    static let photoSlackSeconds: TimeInterval = 60
+
+    /// `span` widened by the slack on both sides.
+    static func photoSpan(around span: ClosedRange<Date>) -> ClosedRange<Date> {
+        span.lowerBound.addingTimeInterval(-photoSlackSeconds)...span.upperBound.addingTimeInterval(photoSlackSeconds)
+    }
+
+    /// The photos, whiteboards and slides a paired iPhone took for Ambient, newest first.
+    ///
+    /// Read-only, and as careful as the endpoint that wrote them: only sidecars named for a
+    /// canonical UUID in a folder named for a real day (`PhoneSyncMediaFiles`), read without
+    /// following a link, and only when the picture beside them is a regular file. Of an edited
+    /// photo only the newest version is returned, chosen before anything is left out, so a
+    /// version the vault withholds never brings an earlier caption back.
+    ///
+    /// The Ambient Vault decides first. While it is locked nothing is returned, except the
+    /// photos kept with the one session the user has unlocked with Touch ID right now. With the
+    /// vault off, a photo kept with a session that has been sealed is returned only when that
+    /// session is the unlocked one, and one whose session cannot be looked up is never returned.
+    ///
+    /// `span` limits the day folders read to those that could hold a photo taken in it.
+    static func loadSyncedPhotos(
+        root: URL = PhoneSyncMedia.rootDirectory,
+        meetingsRoot: URL = MeetingStore.rootDirectory,
+        ambientVaultLocked: Bool,
+        unlockedSessionId: String? = nil,
+        within span: ClosedRange<Date>? = nil,
+        isSessionEncrypted: (URL) -> Bool = { AmbientVault.isSessionEncrypted(in: $0) },
+        calendar: Calendar = .current
+    ) -> [AmbientSyncedPhoto] {
+        if ambientVaultLocked, unlockedSessionId == nil { return [] }
+        let margin: TimeInterval = 36 * 3600
+        let earliest = span.map { PhoneSyncVibes.dayKey(for: $0.lowerBound.addingTimeInterval(-margin), calendar: calendar) }
+        let latest = span.map { PhoneSyncVibes.dayKey(for: $0.upperBound.addingTimeInterval(margin), calendar: calendar) }
+
+        var found: [PhoneSyncMediaRevisions.Found] = []
+        var folders: [String: URL] = [:]
+        for day in PhoneSyncMediaFiles.dayFolders(in: root) {
+            if let earliest, let latest, day < earliest || day > latest { continue }
+            let directory = root.appendingPathComponent(day, isDirectory: true)
+            for name in (try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? []
+            where name.hasSuffix(".json") && !name.hasPrefix(".") {
+                guard let record = PhoneSyncMediaFiles.record(inSidecar: name, of: directory) else { continue }
+                let written = PhoneSyncFileStamp.of(directory.appendingPathComponent(name))?.modified ?? 0
+                found.append(.init(record: record, written: written))
+                folders[record.id] = directory
+            }
+        }
+
+        var sealed: [String: Bool] = [:]
+        var photos: [AmbientSyncedPhoto] = []
+        var seen = Set<String>()
+        for record in PhoneSyncMediaRevisions.newest(found) {
+            // One photo filed under two days is still one photo.
+            guard seen.insert(record.id).inserted else { continue }
+            guard PhoneSyncMediaFiles.isAmbientCapture(record), let kind = PhoneSyncMediaKind(rawValue: record.kind),
+                  let taken = QuickRecapCollector.parseISO8601(record.capturedAt), let directory = folders[record.id]
+            else { continue }
+            if let span, !span.contains(taken) { continue }
+            // A locked vault gives up only what was kept with the session just unlocked.
+            if ambientVaultLocked, record.sessionId == nil || record.sessionId != unlockedSessionId { continue }
+            if let session = record.sessionId {
+                guard let safe = PhoneSyncMedia.sessionComponent(session) else { continue }
+                let isSealed = sealed[safe] ?? isSessionEncrypted(meetingsRoot.appendingPathComponent(safe, isDirectory: true))
+                sealed[safe] = isSealed
+                if isSealed, session != unlockedSessionId { continue }
+            }
+            let imageURL = directory.appendingPathComponent(record.fileName, isDirectory: false)
+            // A regular file of this Mac's own: a link is not one, whatever it points at.
+            guard PhoneSyncFileStamp.of(imageURL) != nil else { continue }
+            photos.append(AmbientSyncedPhoto(
+                id: record.id, momentId: record.momentId, capturedAt: taken,
+                receivedAt: QuickRecapCollector.parseISO8601(record.receivedAt) ?? taken, kind: kind,
+                dateKey: record.dateKey, caption: record.caption, ocrText: record.ocrText,
+                attachedTo: record.attachedTo, sessionId: record.sessionId, imageURL: imageURL, bytes: record.bytes))
+        }
+        return photos.sorted {
+            $0.capturedAt != $1.capturedAt ? $0.capturedAt > $1.capturedAt : $0.id < $1.id
+        }
+    }
+
+    /// The moment a photo is shown in, or nil when it stands on the rail by itself.
+    ///
+    /// A photo kept with a session belongs to that moment and no other. A photo with no session
+    /// belongs to the one moment that best holds the time it was taken, within the slack: a
+    /// moment it was taken during before one it was only near, then the nearest, then the one
+    /// that began last, then by identifier. So no photo is ever shown in two moments.
+    static func owner(of photo: AmbientSyncedPhoto, in moments: [AmbientTimelineMoment]) -> AmbientTimelineMoment? {
+        if let session = photo.sessionId { return moments.first { $0.id == session } }
+        let taken = photo.capturedAt
+        var best: (moment: AmbientTimelineMoment, distance: TimeInterval)?
+        for moment in moments {
+            let distance = taken < moment.start
+                ? moment.start.timeIntervalSince(taken)
+                : (taken > moment.end ? taken.timeIntervalSince(moment.end) : 0)
+            guard distance <= photoSlackSeconds else { continue }
+            guard let current = best else {
+                best = (moment, distance)
+                continue
+            }
+            let better: Bool
+            if distance != current.distance {
+                better = distance < current.distance
+            } else if moment.start != current.moment.start {
+                better = moment.start > current.moment.start
+            } else {
+                better = moment.id < current.moment.id
+            }
+            if better { best = (moment, distance) }
+        }
+        return best?.moment
+    }
+
+    /// The photos shown inside `moment`, oldest first (see `owner(of:in:)`).
+    static func photos(
+        inside moment: AmbientTimelineMoment,
+        from photos: [AmbientSyncedPhoto],
+        allMoments: [AmbientTimelineMoment]
+    ) -> [AmbientSyncedPhoto] {
+        photos.filter { photo in
+            if let session = photo.sessionId { return session == moment.id }
+            // Cheap first: most moments are nowhere near the photo.
+            guard photoSpan(around: moment.start...moment.end).contains(photo.capturedAt) else { return false }
+            return owner(of: photo, in: allMoments)?.id == moment.id
+        }
+        .sorted { $0.capturedAt != $1.capturedAt ? $0.capturedAt < $1.capturedAt : $0.id < $1.id }
+    }
+
+    /// Every photo placed once: inside the moment that holds it, or standing by itself.
+    static func photoIndex(photos: [AmbientSyncedPhoto], moments: [AmbientTimelineMoment]) -> AmbientPhotoIndex {
+        guard !photos.isEmpty else { return AmbientPhotoIndex() }
+        let known = Set(moments.map(\.id))
+        var index = AmbientPhotoIndex()
+        for photo in photos {
+            let holder: String?
+            if let session = photo.sessionId {
+                holder = known.contains(session) ? session : nil
+            } else {
+                holder = owner(of: photo, in: moments)?.id
+            }
+            if let holder {
+                index.byMoment[holder, default: []].append(photo)
+            } else {
+                index.standalone.append(photo)
+            }
+        }
+        for key in index.byMoment.keys {
+            index.byMoment[key]?.sort { $0.capturedAt != $1.capturedAt ? $0.capturedAt < $1.capturedAt : $0.id < $1.id }
+        }
+        index.standalone.sort { $0.capturedAt != $1.capturedAt ? $0.capturedAt > $1.capturedAt : $0.id < $1.id }
+        return index
+    }
+
+    /// The photos taken on `day` that no moment holds, newest first: taken in silence, or before
+    /// the episode they belong to had committed its first slice.
+    static func standalonePhotos(
+        on day: Date,
+        from photos: [AmbientSyncedPhoto],
+        moments: [AmbientTimelineMoment],
+        calendar: Calendar = .current
+    ) -> [AmbientSyncedPhoto] {
+        let dayStart = calendar.startOfDay(for: day)
+        let today = photos.filter { calendar.isDate($0.capturedAt, inSameDayAs: dayStart) }
+        return photoIndex(photos: today, moments: moments).standalone
+    }
+
+    /// A moment as copied text: each turn as `Speaker: words`, in the order the document holds
+    /// them, with each photo set as `[Photo 2:00 PM] …` before the first turn that began after
+    /// it was taken. With no photos it is exactly the turns.
+    static func transcriptCopy(
+        doc: MeetingTranscriptDocument,
+        segments: [MeetingSegment],
+        photos: [AmbientSyncedPhoto],
+        sessionStart: Date,
+        clock: AmbientMomentClock
+    ) -> String {
+        var pending = photos
+            .map { (time: photoTime(for: $0, sessionStart: sessionStart, clock: clock), photo: $0) }
+            .sorted { $0.time != $1.time ? $0.time < $1.time : $0.photo.id < $1.photo.id }[...]
+        var out: [String] = []
+        for seg in segments {
+            while let next = pending.first, next.time < seg.start {
+                out.append(next.photo.copyLine())
+                pending = pending.dropFirst()
+            }
+            out.append("\(doc.resolvedLabel(for: seg.speakerId)): \(seg.text)")
+        }
+        out.append(contentsOf: pending.map { $0.photo.copyLine() })
+        return out.joined(separator: "\n")
+    }
+
+    /// `photos` without those that belong to a sealed moment that is not the one unlocked right
+    /// now. A locked moment shows nothing of itself: not on the rail, not in a strip of
+    /// thumbnails, not in search and not in the day's count.
+    static func visiblePhotos(
+        _ photos: [AmbientSyncedPhoto], moments: [AmbientTimelineMoment], unlockedSessionId: String?
+    ) -> [AmbientSyncedPhoto] {
+        let locked = moments.filter { $0.record.isEncrypted && $0.id != unlockedSessionId }
+        guard !photos.isEmpty, !locked.isEmpty else { return photos }
+        let lockedIds = Set(locked.map(\.id))
+        return photos.filter { photo in
+            if let session = photo.sessionId { return !lockedIds.contains(session) }
+            guard locked.contains(where: { photoSpan(around: $0.start...$0.end).contains(photo.capturedAt) })
+            else { return true }
+            return owner(of: photo, in: moments).map { !lockedIds.contains($0.id) } ?? true
+        }
     }
 }
 

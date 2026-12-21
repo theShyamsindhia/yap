@@ -337,7 +337,8 @@ public final class YapKeyboardTypingSession: ObservableObject {
     /// word, and nothing was typed.
     @discardableResult
     func glide(points: [CGPoint], snapshot: YapKeyLayoutSnapshot, now: TimeInterval) -> Bool {
-        guard allowsGlide, let geometry = YapGlideKeyboardGeometry(snapshot: snapshot) else { return false }
+        guard allowsGlide, isDeckActive, let geometry = YapGlideKeyboardGeometry(snapshot: snapshot)
+        else { return false }
         let candidates = decoder().decode(
             path: points, geometry: geometry, previousWord: coordinator.previousWordHint
         )
@@ -352,9 +353,15 @@ public final class YapKeyboardTypingSession: ObservableObject {
     func warmGlide() {
         guard allowsGlide, isDeckActive else { return }
         let epoch = YapGlideLexicon.cacheEpoch
-        DispatchQueue.global(qos: .userInitiated).async {
+        scheduleGlideWarmUp {
             YapGlideLexicon.warmEnglish(ifNotPurgedSince: epoch)
         }
+    }
+
+    /// Where a warm-up is sent to be carried out: off the main thread. The tests put
+    /// their own here, to hold one back until after whatever overtakes it.
+    var scheduleGlideWarmUp: (@escaping @Sendable () -> Void) -> Void = { warmUp in
+        DispatchQueue.global(qos: .userInitiated).async(execute: warmUp)
     }
 
     /// A finger has started to glide. With no decoder in hand (the first glide, or the
@@ -376,10 +383,15 @@ public final class YapKeyboardTypingSession: ObservableObject {
     /// The word list is only kept where a word can be glided. In a secure or restricted
     /// field, with Slide to Type off, or on the voice-only keyboard, it is let go, and it
     /// is read again when that changes back.
+    ///
+    /// It is let go there whether or not there is anything in hand. A warm-up asked for a
+    /// moment ago may not have run yet, with nothing to show for it so far, and it is the
+    /// purge that stops it: one skipped because there was nothing to free would leave
+    /// that warm-up to read the list in a password field.
     private func syncGlideMemory() {
         if allowsGlide, isDeckActive {
             if glideDecoder == nil, !YapGlideLexicon.isEnglishCached { warmGlide() }
-        } else if glideDecoder != nil || YapGlideLexicon.isEnglishCached {
+        } else {
             releaseGlide()
         }
     }

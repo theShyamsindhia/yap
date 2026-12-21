@@ -493,6 +493,70 @@ final class YapKeyboardHostedLayoutTests: XCTestCase {
         XCTAssertEqual(session.coordinator.shadowEngine.shadow.tail, "")
     }
 
+    /// A warm-up is asked for and, before it has run, the keyboard stops being somewhere
+    /// a word can be glided. Nothing is in memory yet, so there is nothing to free, but
+    /// the warm-up must still be stopped: carried out late, it would read the word list
+    /// in a password field, with Slide to Type off, or on the voice-only keyboard.
+    func testAWarmUpStillWaitingWhenGlidingStopsNeverReadsTheWordList() throws {
+        YapGlideLexicon.purgeCache()
+        var settings = YapKeyboardRuntimeSettings.default
+        settings.defaultToABC = true
+        let session = YapKeyboardTypingSession(bridge: YapInMemoryTextBridge(text: ""), settings: settings)
+        let prose = YapKeyboardFieldContext()
+        let password = YapKeyboardFieldContext(traits: YapTextFieldTraits(isSecureTextEntry: true))
+        // Warm-ups wait here until the test carries them out, as one does on a busy queue.
+        var waiting: [@Sendable () -> Void] = []
+        session.scheduleGlideWarmUp = { waiting.append($0) }
+        func carryOutWhatWaits() {
+            let late = waiting
+            waiting = []
+            late.forEach { $0() }
+        }
+        session.begin(field: prose)
+        carryOutWhatWaits()
+        YapGlideLexicon.purgeCache()
+
+        let stops: [(what: String, stop: () -> Void, resume: () -> Void)] = [
+            ("a password field", { session.hostDidChange(field: password) }, { session.hostDidChange(field: prose) }),
+            ("Slide to Type off", { session.settings.glideTyping = false }, { session.settings.glideTyping = true }),
+            ("voice-only", { session.isDeckActive = false }, { session.isDeckActive = true }),
+        ]
+        for (what, stop, resume) in stops {
+            session.warmGlide()
+            XCTAssertEqual(waiting.count, 1, what)
+            XCTAssertFalse(YapGlideLexicon.isEnglishCached, what)
+            XCTAssertFalse(session.holdsGlideDecoder, what)
+
+            stop()
+            XCTAssertEqual(waiting.count, 1, "nothing new is asked for: \(what)")
+            carryOutWhatWaits()
+            XCTAssertFalse(YapGlideLexicon.isEnglishCached, "read after gliding stopped: \(what)")
+            // And asking again there does nothing.
+            session.warmGlide()
+            session.glideBegan()
+            XCTAssertTrue(waiting.isEmpty, what)
+
+            // Gliding is possible again: the list is asked for afresh, and this time read.
+            resume()
+            XCTAssertFalse(waiting.isEmpty, "after \(what)")
+            carryOutWhatWaits()
+            XCTAssertTrue(YapGlideLexicon.isEnglishCached, "after \(what)")
+            YapGlideLexicon.purgeCache()
+        }
+
+        // The same with the real queue: asked for and overtaken in the same turn.
+        let real = YapKeyboardTypingSession(bridge: YapInMemoryTextBridge(text: ""), settings: settings)
+        real.begin(field: prose)
+        for _ in 0..<50 {
+            real.hostDidChange(field: prose)
+            real.warmGlide()
+            real.hostDidChange(field: password)
+            RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+            XCTAssertFalse(YapGlideLexicon.isEnglishCached)
+        }
+        real.end()
+    }
+
     // MARK: - Voice-Only
 
     func testTheVoiceKeyboardFillsTheHostFromNoWidthAtAll() throws {

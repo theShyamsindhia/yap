@@ -345,6 +345,10 @@ public enum YapKeycapTypography {
 /// At most a handful of entries, each a few kilobytes.
 @MainActor
 final class YapKeycapSymbolCache {
+    /// Upper bound on cached alpha masks so changing display scale, bold-text or voice
+    /// phases across a long session never grows extension memory unboundedly.
+    private static let maxEntries = 32
+
     private struct Key: Hashable {
         var name: String
         var pointSize: CGFloat
@@ -353,6 +357,7 @@ final class YapKeycapSymbolCache {
     }
 
     private var images: [Key: CGImage] = [:]
+    private var order: [Key] = []
 
     func mask(named name: String, pointSize: CGFloat, weight: UIFont.Weight, scale: CGFloat) -> CGImage? {
         let key = Key(name: name, pointSize: pointSize, weight: weight, scale: scale)
@@ -362,16 +367,24 @@ final class YapKeycapSymbolCache {
         let format = UIGraphicsImageRendererFormat()
         format.scale = max(scale, 1)
         format.opaque = false
+        // Standard 8-bit range avoids 16-bit extended-range backing stores on wide-gamut displays.
+        format.preferredRange = .standard
         let rendered = UIGraphicsImageRenderer(size: symbol.size, format: format).image { _ in
             symbol.withTintColor(.black, renderingMode: .alwaysOriginal).draw(at: .zero)
         }
         guard let image = rendered.cgImage else { return nil }
+        if images.count >= Self.maxEntries, !order.isEmpty {
+            let evicted = order.removeFirst()
+            images.removeValue(forKey: evicted)
+        }
         images[key] = image
+        order.append(key)
         return image
     }
 
     func purge() {
         images.removeAll()
+        order.removeAll()
     }
 
     private static func symbolWeight(_ weight: UIFont.Weight) -> UIImage.SymbolWeight {

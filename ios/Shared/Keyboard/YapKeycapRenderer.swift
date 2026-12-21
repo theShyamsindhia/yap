@@ -40,6 +40,40 @@ final class YapKeycapRenderer {
     /// Labels and icons.
     let glyphContainer = YapStaticLayer()
 
+    private struct TextCache: Equatable {
+        var string: String = ""
+        var pointSize: CGFloat = -1
+        var weight: UIFont.Weight = .regular
+        var color: UIColor = .clear
+        var opacity: Float = -1
+        var scale: CGFloat = -1
+        var frame: CGRect = .null
+        var kern: CGFloat = -1
+        var isVisible = false
+    }
+
+    private struct IconCache: Equatable {
+        var name: String = ""
+        var pointSize: CGFloat = -1
+        var weight: UIFont.Weight = .regular
+        var scale: CGFloat = -1
+        var color: UIColor = .clear
+        var opacity: Float = -1
+        var frame: CGRect = .null
+        var isVisible = false
+    }
+
+    private struct FontKey: Hashable {
+        var pointSize: CGFloat
+        var weight: UIFont.Weight
+    }
+
+    private struct CachedFont {
+        let uiFont: UIFont
+        let ctFont: CTFont
+        let lineHeight: CGFloat
+    }
+
     private final class Slot {
         let cap = YapStaticLayer()
         let text = YapStaticTextLayer()
@@ -53,6 +87,22 @@ final class YapKeycapRenderer {
         var pressedFill: UIColor = .clear
         var isPressed = false
 
+        // Dirty-checked CoreAnimation state so unchanged properties never trigger
+        // unnecessary CALayer / CATextLayer re-rasterization on ProMotion frames.
+        var capFrame: CGRect = .null
+        var capCornerRadius: CGFloat = -1
+        var capAppliedColor: UIColor?
+        var capStrokeColor: UIColor?
+        var capHasStroke = false
+        var capShadowOpacity: Float = -1
+        var capShadowSize: CGSize = .zero
+        var capShadowRadius: CGFloat = -1
+        var badgeVisible = false
+        var badgeFrame: CGRect = .null
+        var textCache = TextCache()
+        var secondaryCache = TextCache()
+        var iconCache = IconCache()
+
         init() {
             cap.cornerCurve = .continuous
             for layer in [text, secondary] {
@@ -63,21 +113,30 @@ final class YapKeycapRenderer {
             icon.mask = iconMask
             iconMask.contentsGravity = .resizeAspect
             badge.isHidden = true
+            badge.backgroundColor = YapKeyboardVoiceAccent.fill.cgColor
         }
 
         func setHidden(_ hidden: Bool) {
-            cap.isHidden = hidden
-            text.isHidden = hidden
-            secondary.isHidden = hidden
-            icon.isHidden = hidden
-            if hidden { badge.isHidden = true }
+            if cap.isHidden != hidden { cap.isHidden = hidden }
+            if hidden {
+                if !text.isHidden { text.isHidden = true }
+                textCache.isVisible = false
+                if !secondary.isHidden { secondary.isHidden = true }
+                secondaryCache.isVisible = false
+                if !icon.isHidden { icon.isHidden = true }
+                iconCache.isVisible = false
+                if !badge.isHidden { badge.isHidden = true }
+                badgeVisible = false
+            }
         }
     }
 
     private var slots: [Slot] = []
     private var indexByKey: [YapKeyID: Int] = [:]
     private let symbols = YapKeycapSymbolCache()
+    private var fontCache: [FontKey: CachedFont] = [:]
     private var labelsDimmed = false
+    private var containerBounds: CGRect = .null
 
     init() {
         capsContainer.masksToBounds = false
@@ -89,28 +148,63 @@ final class YapKeycapRenderer {
     /// Lays out and styles every key of `snapshot`.
     func render(_ snapshot: YapKeyLayoutSnapshot, state: YapKeycapRenderState) {
         let bounds = CGRect(origin: .zero, size: snapshot.size)
-        capsContainer.frame = bounds
-        glyphContainer.frame = bounds
+        if containerBounds != bounds {
+            containerBounds = bounds
+            capsContainer.frame = bounds
+            glyphContainer.frame = bounds
+        }
         indexByKey.removeAll(keepingCapacity: true)
 
-        let keys = snapshot.keys.filter { $0.role != .blank }
-        while slots.count < keys.count {
-            let slot = Slot()
-            capsContainer.addSublayer(slot.cap)
-            glyphContainer.addSublayer(slot.text)
-            glyphContainer.addSublayer(slot.secondary)
-            glyphContainer.addSublayer(slot.icon)
-            glyphContainer.addSublayer(slot.badge)
-            slots.append(slot)
+        var count = 0
+        for key in snapshot.keys where key.role != .blank {
+            if count == slots.count {
+                let slot = Slot()
+                capsContainer.addSublayer(slot.cap)
+                glyphContainer.addSublayer(slot.text)
+                glyphContainer.addSublayer(slot.secondary)
+                glyphContainer.addSublayer(slot.icon)
+                glyphContainer.addSublayer(slot.badge)
+                slots.append(slot)
+            }
+            indexByKey[key.id] = count
+            configure(slots[count], key: key, snapshot: snapshot, state: state)
+            count += 1
         }
-        for (index, key) in keys.enumerated() {
-            indexByKey[key.id] = index
-            configure(slots[index], key: key, snapshot: snapshot, state: state)
+        if count < slots.count {
+            for idx in count..<slots.count {
+                slots[idx].keyID = nil
+                slots[idx].setHidden(true)
+            }
         }
-        for slot in slots[keys.count...] {
-            slot.keyID = nil
-            slot.setHidden(true)
+    }
+
+    /// Fast partial update when only Shift state / letter case changed (e.g. one-shot Shift
+    /// release after typing the first capital letter). Updates only Shift and letter labels
+    /// without reconfiguring unrelated function keys, frames, shadows or badges.
+    func updateShiftAndCase(_ snapshot: YapKeyLayoutSnapshot, state: YapKeycapRenderState) {
+        if let shiftIndex = indexByKey[.shift], let shiftKey = snapshot.key(.shift) {
+            configure(slots[shiftIndex], key: shiftKey, snapshot: snapshot, state: state)
         }
+        let palette = state.palette
+        let isLandscape = snapshot.isLandscape
+        for keyIndex in snapshot.letterKeyIndices {
+            let key = snapshot.keys[keyIndex]
+            guard let slotIndex = indexByKey[key.id] else { continue }
+            let slot = slots[slotIndex]
+            let label = key.label(shifted: state.isUppercase)
+            let style = YapKeycapTypography.style(for: key, label: label, isLandscape: isLandscape)
+            place(
+                label, in: slot.text, cache: &slot.textCache,
+                style: style, frame: key.visualFrame, color: palette.label, opacity: 1, state: state
+            )
+        }
+    }
+
+    /// Fast partial update for a single key (e.g. Mic on `voicePhase` change or Return on
+    /// `isReturnEnabled` change). Touches one slot instead of the whole deck.
+    func updateKey(_ keyID: YapKeyID, in snapshot: YapKeyLayoutSnapshot, state: YapKeycapRenderState) {
+        guard let slotIndex = indexByKey[keyID], let key = snapshot.key(keyID) else { return }
+        configure(slots[slotIndex], key: key, snapshot: snapshot, state: state)
     }
 
     /// Shows `keyID` pressed or released. Touches one layer's fill and nothing else.
@@ -119,7 +213,9 @@ final class YapKeycapRenderer {
         let slot = slots[index]
         guard slot.isPressed != pressed else { return }
         slot.isPressed = pressed
-        slot.cap.backgroundColor = (pressed ? slot.pressedFill : slot.fill).cgColor
+        let color = pressed ? slot.pressedFill : slot.fill
+        slot.capAppliedColor = color
+        slot.cap.backgroundColor = color.cgColor
     }
 
     /// Fades every label and icon out for the trackpad, or back in.
@@ -139,9 +235,23 @@ final class YapKeycapRenderer {
         glyphContainer.add(fade, forKey: "yap.labels")
     }
 
-    /// Drops the symbol masks. They are redrawn the next time the deck is.
+    /// Drops the symbol masks and cached fonts. They are redrawn the next time the deck is.
     func purge() {
         symbols.purge()
+        fontCache.removeAll()
+        for slot in slots {
+            slot.iconCache = IconCache()
+            slot.iconMask.contents = nil
+        }
+    }
+
+    private func cachedFont(pointSize: CGFloat, weight: UIFont.Weight) -> CachedFont {
+        let key = FontKey(pointSize: pointSize, weight: weight)
+        if let existing = fontCache[key] { return existing }
+        let uiFont = UIFont.systemFont(ofSize: pointSize, weight: weight)
+        let entry = CachedFont(uiFont: uiFont, ctFont: uiFont as CTFont, lineHeight: ceil(uiFont.lineHeight))
+        fontCache[key] = entry
+        return entry
     }
 
     // MARK: One key
@@ -155,7 +265,7 @@ final class YapKeycapRenderer {
         let palette = state.palette
         let frame = key.visualFrame
         slot.keyID = key.id
-        slot.cap.isHidden = false
+        if slot.cap.isHidden { slot.cap.isHidden = false }
 
         // Fill.
         let isShiftOn = key.role == .shift && (state.isShiftHeld || state.shiftState.isUppercase)
@@ -191,24 +301,57 @@ final class YapKeycapRenderer {
         // a whole number, and drawn as measured its sides would be soft and the gap beside
         // it would look wider than it is. Snapped, keys are 98 or 99 px with 20 px between.
         let cap = slot.cap
-        cap.frame = frame.pixelAligned(toScale: state.displayScale)
-        cap.cornerRadius = min(palette.cornerRadius, frame.height / 2, frame.width / 2)
-        cap.backgroundColor = (slot.isPressed ? slot.pressedFill : slot.fill).cgColor
+        let alignedFrame = frame.pixelAligned(toScale: state.displayScale)
+        if slot.capFrame != alignedFrame {
+            slot.capFrame = alignedFrame
+            cap.frame = alignedFrame
+        }
+        let radius = min(palette.cornerRadius, frame.height / 2, frame.width / 2)
+        if slot.capCornerRadius != radius {
+            slot.capCornerRadius = radius
+            cap.cornerRadius = radius
+        }
+        let targetColor = slot.isPressed ? slot.pressedFill : slot.fill
+        if slot.capAppliedColor !== targetColor && slot.capAppliedColor != targetColor {
+            slot.capAppliedColor = targetColor
+            cap.backgroundColor = targetColor.cgColor
+        }
         if let stroke = palette.keyStroke {
-            cap.borderWidth = 1
-            cap.borderColor = stroke.cgColor
-        } else {
+            if !slot.capHasStroke {
+                slot.capHasStroke = true
+                cap.borderWidth = 1
+            }
+            if slot.capStrokeColor !== stroke && slot.capStrokeColor != stroke {
+                slot.capStrokeColor = stroke
+                cap.borderColor = stroke.cgColor
+            }
+        } else if slot.capHasStroke {
+            slot.capHasStroke = false
+            slot.capStrokeColor = nil
             cap.borderWidth = 0
         }
         if palette.keyShadowOpacity > 0 {
-            cap.shadowColor = UIColor.black.cgColor
-            cap.shadowOpacity = palette.keyShadowOpacity
-            cap.shadowRadius = 0
-            cap.shadowOffset = CGSize(width: 0, height: 1)
-            cap.shadowPath = CGPath(
-                roundedRect: cap.bounds, cornerWidth: cap.cornerRadius, cornerHeight: cap.cornerRadius, transform: nil
-            )
-        } else {
+            if slot.capShadowOpacity != palette.keyShadowOpacity {
+                if slot.capShadowOpacity <= 0 {
+                    cap.shadowColor = UIColor.black.cgColor
+                    cap.shadowRadius = 0
+                    cap.shadowOffset = CGSize(width: 0, height: 1)
+                }
+                slot.capShadowOpacity = palette.keyShadowOpacity
+                cap.shadowOpacity = palette.keyShadowOpacity
+            }
+            if slot.capShadowSize != alignedFrame.size || slot.capShadowRadius != radius {
+                slot.capShadowSize = alignedFrame.size
+                slot.capShadowRadius = radius
+                cap.shadowPath = CGPath(
+                    roundedRect: CGRect(origin: .zero, size: alignedFrame.size),
+                    cornerWidth: radius, cornerHeight: radius, transform: nil
+                )
+            }
+        } else if slot.capShadowOpacity != 0 {
+            slot.capShadowOpacity = 0
+            slot.capShadowSize = .zero
+            slot.capShadowRadius = -1
             cap.shadowOpacity = 0
             cap.shadowPath = nil
         }
@@ -216,15 +359,22 @@ final class YapKeycapRenderer {
         // The Mic key's corner dot: a tap opens Yap, or Settings, before anything is heard.
         if let mic, mic.showsAttentionDot {
             let side: CGFloat = 6
-            slot.badge.isHidden = false
-            slot.badge.backgroundColor = YapKeyboardVoiceAccent.fill.cgColor
-            slot.badge.cornerRadius = side / 2
-            slot.badge.frame = CGRect(
-                x: (cap.frame.maxX - side - 5).rounded(toScale: state.displayScale),
-                y: (cap.frame.minY + 5).rounded(toScale: state.displayScale),
+            let badgeFrame = CGRect(
+                x: (alignedFrame.maxX - side - 5).rounded(toScale: state.displayScale),
+                y: (alignedFrame.minY + 5).rounded(toScale: state.displayScale),
                 width: side, height: side
             )
-        } else {
+            if !slot.badgeVisible {
+                slot.badgeVisible = true
+                slot.badge.isHidden = false
+                slot.badge.cornerRadius = side / 2
+            }
+            if slot.badgeFrame != badgeFrame {
+                slot.badgeFrame = badgeFrame
+                slot.badge.frame = badgeFrame
+            }
+        } else if slot.badgeVisible {
+            slot.badgeVisible = false
             slot.badge.isHidden = true
         }
 
@@ -237,15 +387,24 @@ final class YapKeycapRenderer {
             returnKeyType: snapshot.returnKey.type, voicePhase: state.voicePhase
         )
         if let symbol {
-            slot.text.isHidden = true
-            slot.secondary.isHidden = true
+            if slot.textCache.isVisible {
+                slot.text.isHidden = true
+                slot.textCache.isVisible = false
+            }
+            if slot.secondaryCache.isVisible {
+                slot.secondary.isHidden = true
+                slot.secondaryCache.isVisible = false
+            }
             showIcon(
                 symbol, in: slot, key: key, color: glyphColor, opacity: opacity,
                 state: state, isLandscape: snapshot.isLandscape
             )
             return
         }
-        slot.icon.isHidden = true
+        if slot.iconCache.isVisible {
+            slot.icon.isHidden = true
+            slot.iconCache.isVisible = false
+        }
 
         // The space bar carries no label on the flat iOS 26 keyboard.
         let label: String
@@ -256,7 +415,7 @@ final class YapKeycapRenderer {
         }
         let style = YapKeycapTypography.style(for: key, label: label, isLandscape: snapshot.isLandscape)
         let color = key.role == .space ? palette.secondaryLabel : glyphColor
-        place(label, in: slot.text, style: style, frame: frame, color: color, opacity: opacity, state: state)
+        place(label, in: slot.text, cache: &slot.textCache, style: style, frame: frame, color: color, opacity: opacity, state: state)
 
         if let secondary = key.secondaryLabel, !secondary.isEmpty {
             var letters = YapKeycapTypography.keypadLetters
@@ -265,17 +424,19 @@ final class YapKeycapRenderer {
                 letters.baselineOffset *= YapKeycapTypography.landscapeScale
             }
             place(
-                secondary, in: slot.secondary, style: letters, frame: frame,
+                secondary, in: slot.secondary, cache: &slot.secondaryCache, style: letters, frame: frame,
                 color: palette.label, opacity: opacity, state: state, weight: .semibold, kern: 1.6
             )
-        } else {
+        } else if slot.secondaryCache.isVisible {
             slot.secondary.isHidden = true
+            slot.secondaryCache.isVisible = false
         }
     }
 
     private func place(
         _ string: String,
         in layer: YapStaticTextLayer,
+        cache: inout TextCache,
         style: YapKeycapLabelStyle,
         frame: CGRect,
         color: UIColor,
@@ -285,32 +446,55 @@ final class YapKeycapRenderer {
         kern: CGFloat = 0
     ) {
         guard !string.isEmpty else {
-            layer.isHidden = true
+            if cache.isVisible {
+                layer.isHidden = true
+                cache.isVisible = false
+            }
             return
         }
-        let font = UIFont.systemFont(ofSize: style.pointSize, weight: weight ?? state.palette.fontWeight)
-        let lineHeight = ceil(font.lineHeight)
-        layer.isHidden = false
-        layer.contentsScale = state.displayScale
+        let resolvedWeight = weight ?? state.palette.fontWeight
+        let cached = cachedFont(pointSize: style.pointSize, weight: resolvedWeight)
+        let targetFrame = CGRect(
+            x: frame.minX,
+            y: (frame.midY - cached.lineHeight / 2 + style.baselineOffset).rounded(toScale: state.displayScale),
+            width: frame.width,
+            height: cached.lineHeight
+        )
+        let next = TextCache(
+            string: string,
+            pointSize: style.pointSize,
+            weight: resolvedWeight,
+            color: color,
+            opacity: opacity,
+            scale: state.displayScale,
+            frame: targetFrame,
+            kern: kern,
+            isVisible: true
+        )
+        if cache == next { return }
+
+        if !cache.isVisible { layer.isHidden = false }
+        if cache.scale != next.scale { layer.contentsScale = next.scale }
         if kern == 0 {
-            layer.font = font as CTFont
-            layer.fontSize = style.pointSize
-            layer.foregroundColor = color.cgColor
-            if (layer.string as? String) != string {
+            if cache.pointSize != next.pointSize || cache.weight != next.weight || cache.kern != 0 {
+                layer.font = cached.ctFont
+                layer.fontSize = style.pointSize
+            }
+            if cache.color != next.color || cache.kern != 0 {
+                layer.foregroundColor = color.cgColor
+            }
+            if cache.string != string || cache.kern != 0 {
                 layer.string = string
             }
-        } else {
+        } else if cache.string != string || cache.pointSize != next.pointSize || cache.weight != next.weight
+                    || cache.color != next.color || cache.kern != kern {
             layer.string = NSAttributedString(string: string, attributes: [
-                .font: font, .foregroundColor: color, .kern: kern
+                .font: cached.uiFont, .foregroundColor: color, .kern: kern
             ])
         }
-        layer.opacity = opacity
-        layer.frame = CGRect(
-            x: frame.minX,
-            y: (frame.midY - lineHeight / 2 + style.baselineOffset).rounded(toScale: state.displayScale),
-            width: frame.width,
-            height: lineHeight
-        )
+        if cache.opacity != opacity { layer.opacity = opacity }
+        if cache.frame != targetFrame { layer.frame = targetFrame }
+        cache = next
     }
 
     private func showIcon(
@@ -324,27 +508,64 @@ final class YapKeycapRenderer {
     ) {
         var pointSize = YapKeycapTypography.symbolPointSize(for: key.role)
         if isLandscape { pointSize *= YapKeycapTypography.landscapeScale }
-        guard let mask = symbols.mask(
-            named: name, pointSize: pointSize, weight: state.palette.fontWeight, scale: state.displayScale
-        ) else {
-            slot.icon.isHidden = true
-            return
-        }
         let scale = max(state.displayScale, 1)
-        let size = CGSize(width: CGFloat(mask.width) / scale, height: CGFloat(mask.height) / scale)
+        let weight = state.palette.fontWeight
+
+        let maskChanged = !slot.iconCache.isVisible
+            || slot.iconCache.name != name
+            || slot.iconCache.pointSize != pointSize
+            || slot.iconCache.weight != weight
+            || slot.iconCache.scale != scale
+
         let frame = key.visualFrame
-        slot.icon.isHidden = false
-        slot.icon.opacity = opacity
-        slot.icon.backgroundColor = color.cgColor
-        slot.icon.frame = CGRect(
-            x: (frame.midX - size.width / 2).rounded(toScale: scale),
-            y: (frame.midY - size.height / 2).rounded(toScale: scale),
-            width: size.width,
-            height: size.height
+        let targetFrame: CGRect
+        if maskChanged {
+            guard let mask = symbols.mask(named: name, pointSize: pointSize, weight: weight, scale: scale) else {
+                if slot.iconCache.isVisible {
+                    slot.icon.isHidden = true
+                    slot.iconCache.isVisible = false
+                }
+                return
+            }
+            let size = CGSize(width: CGFloat(mask.width) / scale, height: CGFloat(mask.height) / scale)
+            targetFrame = CGRect(
+                x: (frame.midX - size.width / 2).rounded(toScale: scale),
+                y: (frame.midY - size.height / 2).rounded(toScale: scale),
+                width: size.width,
+                height: size.height
+            )
+            slot.iconMask.contents = mask
+            slot.iconMask.contentsScale = scale
+        } else {
+            let size = slot.iconCache.frame.size
+            targetFrame = CGRect(
+                x: (frame.midX - size.width / 2).rounded(toScale: scale),
+                y: (frame.midY - size.height / 2).rounded(toScale: scale),
+                width: size.width,
+                height: size.height
+            )
+        }
+
+        let next = IconCache(
+            name: name,
+            pointSize: pointSize,
+            weight: weight,
+            scale: scale,
+            color: color,
+            opacity: opacity,
+            frame: targetFrame,
+            isVisible: true
         )
-        slot.iconMask.frame = slot.icon.bounds
-        slot.iconMask.contents = mask
-        slot.iconMask.contentsScale = scale
+        if slot.iconCache == next { return }
+
+        if !slot.iconCache.isVisible { slot.icon.isHidden = false }
+        if slot.iconCache.opacity != opacity { slot.icon.opacity = opacity }
+        if slot.iconCache.color != color { slot.icon.backgroundColor = color.cgColor }
+        if slot.iconCache.frame != targetFrame {
+            slot.icon.frame = targetFrame
+            slot.iconMask.frame = CGRect(origin: .zero, size: targetFrame.size)
+        }
+        slot.iconCache = next
     }
 }
 

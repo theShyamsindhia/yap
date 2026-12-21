@@ -163,12 +163,12 @@ enum DictationAudioStore {
             info(name).map { $0.st_mode & S_IFMT == S_IFREG } ?? false
         }
 
-        /// Whether `name` is still the file open as `file`, and one only its owner can read.
+        /// Whether `name` is still the file open as `file`, with exactly the mode it was made with.
         func isPrivateFile(_ name: String, openAs file: Int32) -> Bool {
             var opened = stat()
             guard let named = info(name), fstat(file, &opened) == 0 else { return false }
             return named.st_dev == opened.st_dev && named.st_ino == opened.st_ino
-                && opened.st_mode & S_IFMT == S_IFREG && opened.st_mode & 0o077 == 0
+                && opened.st_mode & S_IFMT == S_IFREG && opened.st_mode & 0o777 == 0o600
         }
 
         func names() -> [String] {

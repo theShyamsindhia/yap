@@ -828,6 +828,10 @@ struct HistoryEntry: Codable, Identifiable, Equatable {
     let speculateUncoveredMs: Double?
     /// Age of the recorder's newest buffer at key-up.
     let captureLagMs: Double?
+    /// Name of this dictation's clip in `DictationAudioStore` (a file name, never a path). The
+    /// clip is deleted after a day, so the name can outlive it. Absent when history was written
+    /// by an older Yap or the dictation came from a paired device.
+    let audioFile: String?
 
     init(
         at: String, text: String, raw: String?, audioSeconds: Double?, transcribeMs: Double?, delivery: String,
@@ -839,7 +843,7 @@ struct HistoryEntry: Codable, Identifiable, Equatable {
         speaker: String? = nil, isYou: Bool? = nil,
         syncId: String? = nil, syncDevice: String? = nil, syncSource: String? = nil,
         rawBeforePolish: String? = nil, speculateAsrMs: Double? = nil, speculateUncoveredMs: Double? = nil,
-        captureLagMs: Double? = nil
+        captureLagMs: Double? = nil, audioFile: String? = nil
     ) {
         self.at = at
         self.text = text
@@ -871,6 +875,7 @@ struct HistoryEntry: Codable, Identifiable, Equatable {
         self.speculateAsrMs = speculateAsrMs
         self.speculateUncoveredMs = speculateUncoveredMs
         self.captureLagMs = captureLagMs
+        self.audioFile = audioFile
     }
 
     /// True unless Voice ID explicitly flagged this dictation as spoken by someone else.
@@ -953,31 +958,63 @@ enum History {
         return lines.suffix(limit).map(String.init)
     }
 
+    /// Deletes the history and every dictation clip it linked to.
     static func clear(at url: URL = Paths.history) {
         ioQueue.sync {
             try? FileManager.default.removeItem(at: url)
         }
+        // Outside `ioQueue`: a clip that is still being written may be waiting to update its line.
+        DictationAudioStore.removeAll(historyURL: url)
     }
 
-    /// Deletes a single matching dictation entry from `history.jsonl` cleanly.
+    /// Deletes a single matching dictation entry from `history.jsonl`, and its audio clip.
     static func delete(_ entry: HistoryEntry, at url: URL = Paths.history) {
-        ioQueue.sync {
-            guard let text = try? String(contentsOf: url, encoding: .utf8) else { return }
+        let clip: String? = ioQueue.sync {
+            guard let text = try? String(contentsOf: url, encoding: .utf8) else { return nil }
             let decoder = JSONDecoder()
-            var removed = false
+            var removed: HistoryEntry?
             let kept = text.split(separator: "\n", omittingEmptySubsequences: true).filter { line in
-                if removed { return true }
+                if removed != nil { return true }
                 if let decoded = try? decoder.decode(HistoryEntry.self, from: Data(line.utf8)),
                    decoded.at == entry.at && decoded.text == entry.text
                 {
-                    removed = true
+                    removed = decoded
                     return false
                 }
                 return true
             }
-            guard removed else { return }
+            guard let removed else { return nil }
             let out = kept.isEmpty ? "" : kept.joined(separator: "\n") + "\n"
-            try? Data(out.utf8).write(to: url, options: .atomic)
+            guard (try? Data(out.utf8).write(to: url, options: .atomic)) != nil else { return nil }
+            // The clip named on disk, not the one in the caller's copy of the entry.
+            return removed.audioFile
+        }
+        DictationAudioStore.remove(file: clip, historyURL: url)
+    }
+
+    /// Points a dictation's history line at the clip that was actually saved: another name when
+    /// AAC fell back to WAV, or none when the clip could not be written.
+    static func setAudioFile(_ file: String?, at timestamp: String, text: String, in url: URL = Paths.history) {
+        ioQueue.sync {
+            guard let contents = try? String(contentsOf: url, encoding: .utf8) else { return }
+            var lines = contents.split(separator: "\n", omittingEmptySubsequences: true).map(String.init)
+            for i in stride(from: lines.count - 1, through: 0, by: -1) {
+                guard var obj = (try? JSONSerialization.jsonObject(with: Data(lines[i].utf8))) as? [String: Any],
+                      obj["at"] as? String == timestamp,
+                      obj["text"] as? String == text
+                else { continue }
+                if let file, DictationAudioStore.isSafeFilename(file) {
+                    obj["audioFile"] = file
+                } else {
+                    obj.removeValue(forKey: "audioFile")
+                }
+                guard let data = try? JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys]),
+                      let serialized = String(data: data, encoding: .utf8)
+                else { return }
+                lines[i] = serialized
+                try? Data((lines.joined(separator: "\n") + "\n").utf8).write(to: url, options: .atomic)
+                return
+            }
         }
     }
 
@@ -1089,12 +1126,39 @@ enum History {
         }
     }
 
+    /// Writes a dictation's history line and saves its audio beside it, linked by `audioFile`,
+    /// then returns the line's timestamp. The clip is encoded in the background, after this
+    /// returns. With `keepsHistory` off nothing is written: there is no line, `audio` is never
+    /// asked for, and no audio is kept.
+    @discardableResult
+    static func record(
+        keepsHistory: Bool,
+        text: String, raw: String?, audioSeconds: Double, transcribeMs: Double, delivery: String,
+        telemetry: HistoryTelemetry? = nil, rawBeforePolish: String? = nil,
+        audio: (() -> DictationAudioStore.Audio?)? = nil, to url: URL = Paths.history
+    ) -> String? {
+        guard keepsHistory else { return nil }
+        let clip = audio?().flatMap { $0.isEmpty ? nil : $0 }
+        let clipName = clip == nil ? nil : DictationAudioStore.newFilename()
+        let at = append(
+            text: text, raw: raw, audioSeconds: audioSeconds, transcribeMs: transcribeMs, delivery: delivery,
+            telemetry: telemetry, rawBeforePolish: rawBeforePolish, audioFile: clipName, to: url)
+        if let clip, let clipName {
+            DictationAudioStore.save(clip, named: clipName, historyURL: url) { saved in
+                if saved != clipName { setAudioFile(saved, at: at, text: text, in: url) }
+            }
+        }
+        return at
+    }
+
     /// `raw` is the model's output, recorded only when formatting changed it. `rawBeforePolish` is the
     /// formatted text local AI polish rewrote, recorded only when it is given and differs from `text`.
+    /// `audioFile` names the dictation's clip in `DictationAudioStore`; an unsafe name is dropped.
     @discardableResult
     static func append(
         text: String, raw: String?, audioSeconds: Double, transcribeMs: Double, delivery: String,
-        telemetry: HistoryTelemetry? = nil, rawBeforePolish: String? = nil, to url: URL = Paths.history
+        telemetry: HistoryTelemetry? = nil, rawBeforePolish: String? = nil, audioFile: String? = nil,
+        to url: URL = Paths.history
     ) -> String {
         timestampLock.lock()
         let at = timestampFormatter.string(from: Date())
@@ -1111,6 +1175,7 @@ enum History {
         if let rawBeforePolish, !rawBeforePolish.isEmpty, rawBeforePolish != text {
             entry["rawBeforePolish"] = rawBeforePolish
         }
+        if let audioFile, DictationAudioStore.isSafeFilename(audioFile) { entry["audioFile"] = audioFile }
         if let t = telemetry {
             if let v = t.model { entry["model"] = v }
             if let v = t.path { entry["path"] = v }

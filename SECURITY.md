@@ -4,7 +4,7 @@
 
 Yap needs two macOS permissions:
 
-- **Microphone.** Audio is captured only while you hold the hotkey or during a hands-free take. It is transcribed in memory and never written to disk.
+- **Microphone.** Audio is captured only while you hold the hotkey or during a hands-free take. It is transcribed in memory. While `history` is on, the audio of each dictation is also kept on this Mac for 24 hours so a take that came out wrong can be heard again, then deleted. With `history` off, or while Ambient is on Privacy Mute, no dictation audio is written to disk.
 - **Accessibility.** Used for four things:
   - Watching for the hotkey with an event tap. Yap only reacts to its hotkey, Space while the hotkey is held, and Esc while recording, and does not record other keys.
   - Asking which element has focus, to decide between pasting and copying.
@@ -19,6 +19,7 @@ For Electron apps (Slack, VS Code, Discord…), Yap asks the app to build its ac
 | --- | --- |
 | `~/.config/yap/config.json` | Your settings (permissions `0600`) |
 | `~/Library/Application Support/yap/history.jsonl` | Transcripts, unless `history` is off (permissions `0600`) |
+| `~/Library/Application Support/yap/dictation-audio/` | The audio of each dictation in the history, unless `history` is off. A clip is deleted after 24 hours, when its history entry is deleted, or when the history is cleared; the oldest go early if the folder passes 250 MB (folder `0700`, files `0600`) |
 | `~/Library/Application Support/yap/learned.json` | Candidate spelling corrections from edit learning, unless `learnFromEdits` is off (permissions `0600`) |
 | `~/Library/Logs/yap/yap.log` | Timings and events, without transcript text unless `debug` is enabled (rotated at 5 MB, permissions `0600`) |
 | `~/Library/Application Support/FluidAudio/Models/` | Downloaded speech models, including the small model used for screen context |

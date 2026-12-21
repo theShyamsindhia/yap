@@ -5124,7 +5124,7 @@ private struct HistoryView: View {
             Button("Cancel", role: .cancel) {}
             Button("Clear History", role: .destructive) { store.clearHistory() }
         } message: {
-            Text("Every saved dictation is deleted from this Mac. This can’t be undone.")
+            Text("Every saved dictation and its recording is deleted from this Mac. This can’t be undone.")
         }
     }
 
@@ -5543,6 +5543,12 @@ private struct HistoryRow: View {
             if let raw = item.entry.raw, raw != item.entry.text {
                 Button("Copy What Was Heard") { copy(raw) }
             }
+            if hasRecentAudio {
+                // The clip may have expired since the row was drawn; say so rather than do nothing.
+                Button("Play Recording") {
+                    if !DictationAudioPlayer.play(file: item.entry.audioFile) { NSSound.beep() }
+                }
+            }
             Divider()
             Button("Delete", role: .destructive) { onDelete() }
         }
@@ -5552,6 +5558,13 @@ private struct HistoryRow: View {
         onCopy(text)
         copied = true
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { copied = false }
+    }
+
+    /// Whether this dictation's clip should still be on disk, judged by age so that drawing a
+    /// row never touches the file system.
+    private var hasRecentAudio: Bool {
+        guard item.entry.audioFile != nil, let date = item.entry.date else { return false }
+        return Date().timeIntervalSince(date) < DictationAudioStore.retentionSeconds
     }
 }
 
@@ -6757,7 +6770,7 @@ private struct SettingsView: View {
             Toggle("Play sounds", isOn: binding(\.sounds))
             Toggle(isOn: binding(\.history)) {
                 Text("Keep a history")
-                Text("Saved on this Mac only.")
+                Text("Saved on this Mac only. The recording of each dictation is kept for a day.")
             }
         }
     }

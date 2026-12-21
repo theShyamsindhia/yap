@@ -244,6 +244,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         Speaker.configureLylaLogging(environment: ProcessInfo.processInfo.environment, enabled: config.lylaEnabled)
         Log.info("Yap starting (pid \(state.pid))")
         ResourceUsageMonitor.shared.start()
+        DictationAudioStore.startRetention()
         installMainMenu()
         installSignalHandlers()
         // Writing to a hook that already exited must never take the daemon down.
@@ -3054,6 +3055,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                         let started: Date
                         let asrMs: Double
                         var moodAudioSamples: [Float]? = nil
+                        var clipAudio = DictationAudioStore.Audio.segments(rawSegments)
                         if let reusable {
                             started = Date()
                             transcript = reusable
@@ -3082,6 +3084,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                             if MeetingEmotionAnalyzer.isModelCached && audioSeconds >= 0.8 {
                                 moodAudioSamples = samples
                             }
+                            clipAudio = .samples16k(samples)
                             try await loadTask?.value
                             started = Date()
                             transcript = try await fallbackTranscriber.transcribe(samples, plan: screen?.plan, names: self.dictationNames)
@@ -3249,6 +3252,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                             screen: screen, audioForMood: moodAudioSamples,
                             rawSegmentsForMood: moodAudioSamples == nil && audioSeconds >= 0.8 &&
                                 MeetingEmotionAnalyzer.isModelCached ? rawSegments : nil,
+                            clipAudio: { [clipAudio] in clipAudio },
                             preDelivered: preDeliveredLive)
                     } catch is CancellationError {
                         self.liveTyper.cancel()
@@ -3346,7 +3350,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             spec.text, raw: spec.raw, audioSeconds: audioSeconds, transcribeMs: 0,
             keyUpAt: keyUpAt, targetFocus: targetFocus, telemetry: telemetry, trace: spec.trace,
             screen: capturedScreen,
-            lazyRawSegmentsForMood: shouldTagMood ? { [weak self] in self?.recorder.snapshotRaw().segments } : nil)
+            lazyRawSegmentsForMood: shouldTagMood ? { [weak self] in self?.recorder.snapshotRaw().segments } : nil,
+            // Read before `discard()` below; the snapshot shares the recorder's buffers, no copy.
+            clipAudio: { [weak self] in (self?.recorder.snapshotRaw().segments).map { .segments($0) } })
 
         // Log, tear down capture, and retire the live stream strictly AFTER Cmd+V has been posted!
         let readyMs = Self.milliseconds(since: keyUpAt)
@@ -3445,6 +3451,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         screen: ScreenVocabulary? = nil, audioForMood: [Float]? = nil,
         rawSegmentsForMood: [(samples: [Float], sampleRate: Double)]? = nil,
         lazyRawSegmentsForMood: (() -> [(samples: [Float], sampleRate: Double)]?)? = nil,
+        clipAudio: (() -> DictationAudioStore.Audio?)? = nil,
         preDelivered: PreDeliveredLive? = nil
     ) {
         // Return commits whatever was on screen. Never target a fresh composer, even
@@ -3553,17 +3560,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                 format: "%d chars from %.1f s of audio in %d ms (%.1f ms from key-up, insert %.1f ms, %@) → %@%@",
                 text.count, audioSeconds, transcribeMs, keyUpTotalMs, insertMs,
                 telemetry.path ?? "unknown", delivery.rawValue, sent ? ", sent" : ""))
-        var historyTimestamp: String? = nil
-        if config.history {
-            var enriched = telemetry
-            enriched.keyUpMs = keyUpTotalMs
-            enriched.insertMs = insertMs
-            enriched.appBundleID = sendBundleID
-            enriched.sent = sent
-            historyTimestamp = History.append(
-                text: text, raw: raw, audioSeconds: audioSeconds, transcribeMs: Double(transcribeMs),
-                delivery: delivery.rawValue, telemetry: enriched, rawBeforePolish: trace.polishedFrom)
-        }
+        var enriched = telemetry
+        enriched.keyUpMs = keyUpTotalMs
+        enriched.insertMs = insertMs
+        enriched.appBundleID = sendBundleID
+        enriched.sent = sent
+        // The text is already pasted; the clip is only named here and encoded in the background.
+        // Under Ambient's Privacy Mute the user has asked for no audio to be kept, so none is.
+        let historyTimestamp = History.record(
+            keepsHistory: config.history,
+            text: text, raw: raw, audioSeconds: audioSeconds, transcribeMs: Double(transcribeMs),
+            delivery: delivery.rawValue, telemetry: enriched, rawBeforePolish: trace.polishedFrom,
+            audio: DictationAudioStore.keepsClips(privacyMuted: ambientController.snapshot.isPrivacyMuted)
+                ? clipAudio : nil)
         // Tag dictation mood & optional Voice ID speaker verification asynchronously off the hot path.
         // `dictation.analyzed` fires from the same detached task, after the tags land.
         let analyzedHook = hookEngine.wantsEvent(.dictationAnalyzed, historyEnabled: config.history)

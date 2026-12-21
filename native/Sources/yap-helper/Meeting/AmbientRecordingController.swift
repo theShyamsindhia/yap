@@ -512,7 +512,7 @@ final class AmbientRecordingController: @unchecked Sendable {
     /// Photos from a paired iPhone changed on disk: a first slice's photos were given their
     /// session, or Forget removed some. Main thread.
     var onMediaUpdated: (() -> Void)?
-    /// Forget withdrew a photo that was the cover a day showed. Main thread.
+    /// Forget withdrew a cover made from a photo: the one a day showed, or another version. Main thread.
     var onDayCoverWithdrawn: (() -> Void)?
 
     private let snapshotLock = NSLock()

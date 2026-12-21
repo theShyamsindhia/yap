@@ -491,6 +491,32 @@ final class AppStore: ObservableObject {
         refreshCachedHomeCover()
     }
 
+    /// A day's covers changed on disk: a photo became one, or one was taken out (its photo was
+    /// taken back, forgotten, replaced, pruned, or went with its meeting). Not only the day's
+    /// own cover: while the vault withholds that one the cover on screen is an older version,
+    /// and any version can be picked. A cover that is gone leaves this instant, and a version
+    /// that is gone leaves the ones that can be picked, before anything is read from disk and
+    /// before a read already under way can bring it back. Then the day's cover is read again:
+    /// another one, or none. History's follow.
+    func homeDayCoversChanged() {
+        homeCoverTask?.cancel()
+        if previewHomeCoverURL == nil, let shown = homeCoverBackdrop?.imagePath {
+            switch HomeDayCoverEvolution.remaining(
+                shownPath: shown, manifest: homeCoverManifest,
+                directory: homeCoverRoots?.covers ?? LocalImageGenerator.homeCoversDirectory)
+            {
+            case .nothing:
+                homeCoverManifest = nil
+                homeCoverImage = nil
+                homeCoverBackdrop = nil
+            case .cover(let manifest):
+                if manifest != homeCoverManifest { homeCoverManifest = manifest }
+            }
+        }
+        homeCoverRevision &+= 1
+        refreshCachedHomeCover()
+    }
+
     /// Ambient moments are about to be sealed: `ids`, or every unsealed one when nil. A cover
     /// that is a photo from one of them leaves this instant, and is not read again while the
     /// seal is being written. `ambientMomentsDidSeal` follows, whether sealing worked or not.
@@ -5591,9 +5617,26 @@ private struct HistoryDaySectionHeader: View {
         .padding(.bottom, 4)
         .background(Surface.windowTint(scheme))
         .onChange(of: store.homeCoverRevision) { _, _ in
-            // The Ambient Vault was locked, or a moment sealed: a day whose cover (or one of its
-            // versions) is now withheld stops showing it this instant, before it is read again.
-            guard store.homeCoverVault().withholdsAny(in: sleeve?.manifest) else { return }
+            // The Ambient Vault was locked, a moment sealed, or a cover withdrawn: a day whose
+            // cover (or one of its versions) is now withheld or gone stops showing it this
+            // instant, before it is read again.
+            guard let shown = sleeve else { return }
+            var left = HomeDayCoverEvolution.Remaining.cover(shown.manifest)
+            if day.dayKey.flatMap({ store.previewHistoryDayCovers[$0] }) == nil {
+                left = HomeDayCoverEvolution.remaining(
+                    shownPath: shown.url.path, manifest: shown.manifest,
+                    directory: store.homeCoverRoots?.covers ?? LocalImageGenerator.homeCoversDirectory)
+            }
+            if case .cover(let manifest) = left, !store.homeCoverVault().withholdsAny(in: manifest) {
+                // The cover stays. A version of it that is gone can no longer be picked or looked at.
+                guard manifest != shown.manifest else { return }
+                if let selectedVersion, manifest?.versions.contains(where: { $0.version == selectedVersion }) != true {
+                    self.selectedVersion = nil
+                    versionImage = nil
+                }
+                sleeve = DaySleeve(url: shown.url, asset: shown.asset, manifest: manifest)
+                return
+            }
             showCoverPopover = false
             selectedVersion = nil
             versionImage = nil

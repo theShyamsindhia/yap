@@ -14,8 +14,9 @@ import Foundation
 //   (`YapStoredValue`), because taking it over rebuilds everything that is made from it;
 // - a burst of "the store changed" notices is one reload (`YapBurstCoalescer`);
 // - a microphone that was started off the main thread is only called running when nothing
-//   stopped it or took it away while it was starting (`YapEngineStartLedger`);
-// - a loop that waits by polling does not turn into a spin when its task is cancelled
+//   stopped it or took it away while it was starting (`YapEngineStartLedger`), and what
+//   is asked of it is done in the order it was asked in (`YapEngineLane`);
+// - a loop that waits by polling ends when its task is cancelled, instead of spinning
 //   (`YapPolling`).
 
 // MARK: - Taking Over What Is Stored
@@ -127,7 +128,8 @@ public struct YapEngineStartLedger: Equatable, Sendable {
         stops &+= 1
     }
 
-    /// iOS took the microphone away.
+    /// iOS took the microphone away: taking down what is left of the engine has been
+    /// queued, behind every start asked for before now.
     public mutating func engineLost() {
         losses &+= 1
     }
@@ -141,31 +143,103 @@ public struct YapEngineStartLedger: Equatable, Sendable {
     }
 }
 
+// MARK: - The Order Things Are Asked Of The Engine In
+
+/// One serial queue for the audio engine, where everything is done in the order it was
+/// asked for.
+///
+/// `YapEngineStartLedger` says a start is worth nothing when the engine was let go of or
+/// taken away while it was starting. That is only true to the engine when the teardown
+/// really is behind the start on the queue. So `start` and `enqueue` put their work on the
+/// queue before they return, in the caller's own turn: a start asked for on the main
+/// actor, and a teardown asked for there a moment later, run in that order, whether the
+/// start has begun by then or is still waiting for the queue. (An `async` method would
+/// first leave the caller's actor, and could reach the queue after the teardown: the
+/// engine would then come up behind it and stay up, with nobody knowing.)
+///
+/// The starts are numbered in the order they were made. `enqueue(unlessStartedAfter:)`
+/// is for cleaning up after one of them: it does nothing when a later start has been made
+/// by the time its turn comes, so it never takes down an engine somebody else brought up.
+public final class YapEngineLane: @unchecked Sendable {
+    /// How a start ended, and which one it was on the queue.
+    public struct Start<Outcome> {
+        public let order: UInt64
+        public let outcome: Outcome
+    }
+
+    private let queue: DispatchQueue
+    // Only ever touched on `queue`.
+    private var startsMade: UInt64 = 0
+
+    public init(label: String, qos: DispatchQoS = .userInitiated) {
+        queue = DispatchQueue(label: label, qos: qos)
+    }
+
+    /// Queues a start. It is on the queue when this returns; `answer` is called there
+    /// once the start has been made.
+    public func start<Outcome>(
+        _ work: @escaping () -> Outcome,
+        answer: @escaping (Start<Outcome>) -> Void
+    ) {
+        queue.async {
+            let outcome = work()
+            self.startsMade += 1
+            answer(Start(order: self.startsMade, outcome: outcome))
+        }
+    }
+
+    /// Queues anything else: a teardown, a note about the engine. On the queue when this
+    /// returns.
+    public func enqueue(_ work: @escaping () -> Void) {
+        queue.async(execute: work)
+    }
+
+    /// Queues `work` for the start numbered `order`. Skipped when a later start has been
+    /// made by the time its turn comes.
+    public func enqueue(unlessStartedAfter order: UInt64, _ work: @escaping () -> Void) {
+        queue.async {
+            guard self.startsMade == order else { return }
+            work()
+        }
+    }
+
+    /// Asks the queue something, behind everything that is on it by then.
+    public func value<Value>(_ work: @escaping () -> Value) async -> Value {
+        await withCheckedContinuation { continuation in
+            queue.async {
+                continuation.resume(returning: work())
+            }
+        }
+    }
+}
+
 // MARK: - Waiting By Polling
 
 public enum YapPolling {
-    /// Waits `seconds`, whatever happens to the task that is waiting.
+    /// Waits `seconds`. `true` when they have passed; `false`, at once, when the task that
+    /// is waiting has been cancelled, before the wait or during it.
     ///
-    /// `try? await Task.sleep(…)` returns at once in a task that has been cancelled. A
-    /// loop that polls with it (`while !done, now < deadline { try? await Task.sleep(…) }`)
-    /// then stops waiting and starts spinning: tens of thousands of turns a second, on the
-    /// main actor when that is where the loop is, until its deadline. Everything else
-    /// that wants the main actor in that time, the delivery the loop is waiting for
-    /// included, has to get in between two turns of it. iOS can cancel an App Intent's
-    /// task while the intent is still running.
+    /// `try? await Task.sleep(…)` returns at once in a task that has been cancelled, and
+    /// says nothing about it. A loop that polls with it
+    /// (`while !done, now < deadline { try? await Task.sleep(…) }`) then stops waiting and
+    /// starts spinning: tens of thousands of turns a second, on the main actor when that
+    /// is where the loop is, until its deadline, or for ever when it has none. Everything
+    /// else that wants the main actor in that time has to get in between two turns of it.
+    /// iOS can cancel an App Intent's task while the intent is still running.
     ///
-    /// A loop that has to keep its promise after cancellation (a dictation that is being
-    /// delivered) waits with this instead. One that may simply end checks
-    /// `Task.isCancelled` in its condition.
-    public static func pause(_ seconds: TimeInterval) async {
-        let nanoseconds = UInt64(max(0, seconds) * 1_000_000_000)
+    /// The answer is not to be dropped: a loop that polls with this ends when it is
+    /// `false`. Nobody is waiting for a cancelled task's answer any more.
+    ///
+    ///     while !done, Date() < deadline {
+    ///         guard await YapPolling.pause(0.05) else { break }
+    ///     }
+    public static func pause(_ seconds: TimeInterval) async -> Bool {
+        guard !Task.isCancelled else { return false }
         do {
-            try await Task.sleep(nanoseconds: nanoseconds)
+            try await Task.sleep(nanoseconds: UInt64(max(0, seconds) * 1_000_000_000))
+            return true
         } catch {
-            // Cancelled. A task of its own is not, and waiting for it is not cut short.
-            await Task.detached {
-                try? await Task.sleep(nanoseconds: nanoseconds)
-            }.value
+            return false
         }
     }
 }

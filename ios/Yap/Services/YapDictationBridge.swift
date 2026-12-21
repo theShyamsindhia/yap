@@ -1659,8 +1659,9 @@ final class YapAppModel: ObservableObject {
         // and up to three attempts at starting the engine.
         let deadline = Date().addingTimeInterval(3.5)
         while !islandCaptureStarted, islandDictation == .listening(startedAt: began), Date() < deadline {
-            // Keeps its pace in a cancelled intent, instead of spinning on the main actor.
-            await YapPolling.pause(0.04)
+            // Over at once in a cancelled intent, instead of spinning on the main actor.
+            // The dictation carries on; it is only the intent nobody waits for.
+            guard await YapPolling.pause(0.04) else { break }
         }
         // Only a microphone that would not start counts as a failure. A dictation that
         // was finished or cancelled again while it was coming up is not one.
@@ -1722,15 +1723,43 @@ final class YapAppModel: ObservableObject {
     /// Live Activity would otherwise stay on "Transcribing…" with nothing left to press.
     func awaitIslandDelivery() async {
         let startedAt = Date()
-        let timedOut = await YapIslandDeliveryWait.run { self.isIslandDeliveryPending }
-        if timedOut {
+        let outcome = await YapIslandDeliveryWait.run { self.isIslandDeliveryPending }
+        switch outcome {
+        case .delivered:
+            break
+        case .timedOut:
             abandonStalledIslandDelivery()
+        case .cancelled:
+            // iOS gave up on the intent. The dictation is still being delivered, and it
+            // still must not be left on "Transcribing…" for ever.
+            watchIslandDeliveryToItsEnd(since: startedAt)
         }
-        await liveActivity.settle()
+        if outcome != .cancelled {
+            await liveActivity.settle()
+        }
         yapLog(.island, "dictation.delivery_awaited", [
             "ms": Int(Date().timeIntervalSince(startedAt) * 1000),
-            "timed_out": timedOut
+            "timed_out": outcome == .timedOut,
+            "cancelled": outcome == .cancelled
         ])
+    }
+
+    /// The intent that was waiting for a delivery was cancelled, and has returned. What is
+    /// left of `finishSafetyCap` is waited out here, in a task of its own that nobody can
+    /// cancel, and a delivery that is still pending then is given up on as it would have
+    /// been. Yap is kept awake for it by the background time a finishing dictation holds
+    /// (`islandDictationIsFinishing`).
+    private func watchIslandDeliveryToItsEnd(since startedAt: Date) {
+        guard let dictation = islandDictation?.startedAt else { return }
+        let left = YapIslandDictationTiming.finishSafetyCap - Date().timeIntervalSince(startedAt)
+        Task { @MainActor [weak self] in
+            // The same dictation, and not one started since: that one has its own wait.
+            let outcome = await YapIslandDeliveryWait.run(cap: left) {
+                self?.islandDictation?.startedAt == dictation && self?.isIslandDeliveryPending == true
+            }
+            guard outcome == .timedOut, let self, self.islandDictation?.startedAt == dictation else { return }
+            self.abandonStalledIslandDelivery()
+        }
     }
 
     /// The time an App Intent has is up and the Dynamic Island dictation is still being
@@ -1903,8 +1932,9 @@ final class YapAppModel: ObservableObject {
         let deadline = startedAt.addingTimeInterval(YapKeyboardDirectInsert.ackTimeout)
         var ack = store.loadKeyboardDeliveryAck()
         while !YapKeyboardDirectInsert.isHandled(ack, for: item.id), ack?.id != item.id, Date() < deadline {
-            // Keeps its pace in a cancelled task: this reads a file every time round.
-            await YapPolling.pause(0.03)
+            // Over at once in a cancelled task, like a keyboard that did not answer in
+            // time: the text is withdrawn below and delivered the usual way.
+            guard await YapPolling.pause(0.03) else { break }
             ack = store.loadKeyboardDeliveryAck()
         }
         var handled = YapKeyboardDirectInsert.isHandled(ack, for: item.id)

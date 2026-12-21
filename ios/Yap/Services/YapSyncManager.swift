@@ -774,9 +774,9 @@ final class YapSyncManager: ObservableObject {
         if isFetchingVibes {
             guard reason == .userRefresh else { return }
             while isFetchingVibes {
-                // Keeps its pace if the refresh that asked is cancelled: the request it
-                // waits for ends on the main actor, which a spin here would keep busy.
-                await YapPolling.pause(0.12)
+                // The refresh that asked was cancelled: nobody waits for it any more,
+                // and the request that is under way finishes without it.
+                guard await YapPolling.pause(0.12) else { return }
             }
         }
         isFetchingVibes = true

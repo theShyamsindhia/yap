@@ -12,6 +12,9 @@ import Foundation
 // are never further down than `contentBottom` says, whatever the words are and whatever
 // script they are written in. And because it is plain arithmetic, the tests go through
 // every state there is and show that the buttons always end above the cut.
+//
+// A dictation's result has no buttons and is counted the same way: each of its parts is
+// given a number of lines that fit (`resultLines`), and nothing of it is cut off.
 
 /// The expanded Dynamic Island's bottom region: what it has, and how it is spent.
 public enum YapExpandedIslandLayout {
@@ -66,8 +69,16 @@ public enum YapExpandedIslandLayout {
     /// Between "Catch-Up · 5m" and the bullets it stands over.
     public static let remoteCatchUpLabelSpacing: Double = 3
 
-    /// The most a dictation's result may take. It has no buttons under it.
-    public static let resultMaximumHeight: Double = 86
+    /// The most a dictation's result may take. It has no buttons under it, and ends 13
+    /// points or more above the cut.
+    public static let resultMaximumHeight: Double = 84
+    /// Between the parts of a result: its title, what was said, the small print.
+    public static let resultSpacing: Double = 6
+    /// Under a result. More than under the buttons: the region is cut along the island's
+    /// round lower corners, which a capsule's round end stays clear of and the first
+    /// letters of a last line of text do not. 12 points in from the cut's side, the
+    /// corner is 9 points up.
+    public static let resultBottomInset: Double = 10
 
     // MARK: Quick Catch-Up
 
@@ -92,11 +103,34 @@ public enum YapExpandedIslandLayout {
         return Double(count) * bulletRowHeight + Double(count - 1) * bulletSpacing
     }
 
+    // MARK: A Dictation's Result
+
+    /// The lines each part of a dictation's result gets in the island.
+    ///
+    /// A title of two lines over two lines of text and two of small print is 119 points
+    /// tall, which the island does not have. So the small print is one line; what was
+    /// said is two under a title of one line, and one under a title of two. A result
+    /// with nothing said (a saved meeting, a failure) has two lines of small print.
+    public static func resultLines(for content: YapLiveActivityContent) -> YapDictationResultLines {
+        YapDictationResultLayout.lines(
+            for: content,
+            room: resultMaximumHeight - YapDictationResultLayout.symbolAllowance(for: content),
+            spacing: resultSpacing,
+            textSize: .regular
+        )
+    }
+
+    /// How tall the result is at most, with those lines. Never over `resultMaximumHeight`.
+    public static func resultHeight(for content: YapLiveActivityContent) -> Double {
+        YapDictationResultLayout.height(of: resultLines(for: content), spacing: resultSpacing, textSize: .regular)
+            + YapDictationResultLayout.symbolAllowance(for: content)
+    }
+
     // MARK: Heights
 
     /// The most that what stands over the buttons may take: the bullets, the waveform, the
     /// latest line. For a paired computer's, its first row is part of it. `nil` for a
-    /// dictation's result, which has no buttons and is held to `resultMaximumHeight`.
+    /// dictation's result, which has no buttons: see `resultHeight`.
     public static func maximumBodyHeight(for content: YapLiveActivityContent, owner: YapLiveActivityOwner) -> Double? {
         if owner == .pairedComputer {
             if content.showsCatchUpBullets {
@@ -128,41 +162,23 @@ public enum YapExpandedIslandLayout {
     /// result, which has none, how far its text may reach.
     public static func contentBottom(for content: YapLiveActivityContent, owner: YapLiveActivityOwner) -> Double {
         guard let body = maximumBodyHeight(for: content, owner: owner) else {
-            return topInset + resultMaximumHeight
+            return topInset + resultHeight(for: content)
         }
         return topInset + body + spacing + buttonHeight
     }
 
+    /// What is kept under the content: `bottomInset` under the buttons, more under a result.
+    public static func bottomInset(for content: YapLiveActivityContent, owner: YapLiveActivityOwner) -> Double {
+        maximumBodyHeight(for: content, owner: owner) == nil ? resultBottomInset : bottomInset
+    }
+
     /// The most the region asks the system for.
     public static func regionHeight(for content: YapLiveActivityContent, owner: YapLiveActivityOwner) -> Double {
-        contentBottom(for: content, owner: owner) + bottomInset
+        contentBottom(for: content, owner: owner) + bottomInset(for: content, owner: owner)
     }
 
     /// The room left between the buttons and where the system cuts the region off, at least.
     public static func clearance(for content: YapLiveActivityContent, owner: YapLiveActivityOwner) -> Double {
         bottomRegionHeight - contentBottom(for: content, owner: owner)
-    }
-}
-
-/// Quick Catch-Up on the Lock Screen, where a bullet may take two lines when there is room.
-public enum YapLockScreenCatchUpLayout {
-    /// One line of a bullet's text, and the gap between two bullets.
-    public static let lineHeight: Double = 15.67
-    public static let bulletSpacing: Double = 3
-
-    /// How many lines each of `bulletCount` bullets may take in `maximumHeight` points:
-    /// two when they all fit that way, one otherwise. Counted from how many there are,
-    /// not found out by laying the taller ones out first and seeing whether they fit.
-    public static func linesPerBullet(bulletCount: Int, maximumHeight: Double) -> Int {
-        guard bulletCount > 0 else { return 1 }
-        let gaps = Double(bulletCount - 1) * bulletSpacing
-        let each = (maximumHeight - gaps) / Double(bulletCount)
-        return max(1, min(2, Int(each / lineHeight)))
-    }
-
-    /// How many of `bulletCount` bullets fit in `maximumHeight` at a line each.
-    public static func shownBulletCount(bulletCount: Int, maximumHeight: Double) -> Int {
-        let fits = Int((maximumHeight + bulletSpacing) / (lineHeight + bulletSpacing))
-        return max(1, min(bulletCount, fits))
     }
 }

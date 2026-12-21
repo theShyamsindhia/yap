@@ -76,15 +76,13 @@ final class YapCameraLensAndSyncTests: XCTestCase {
         }
 
         var calls: [Call] {
-            lock.lock()
-            defer { lock.unlock() }
-            return recorded
+            lock.withLock { recorded }
         }
 
         func send(_ request: YapHTTPRequest, to endpoint: YapSyncEndpoint, timeout: TimeInterval) async throws -> YapHTTPResponse {
-            lock.lock()
-            recorded.append(Call(request: request, endpoint: endpoint, timeout: timeout))
-            lock.unlock()
+            lock.withLock {
+                recorded.append(Call(request: request, endpoint: endpoint, timeout: timeout))
+            }
             return try script(endpoint)
         }
     }
@@ -598,24 +596,37 @@ final class YapCameraLensAndSyncTests: XCTestCase {
         XCTAssertTrue(undo.contains("YapHaptics.medium()"))
         XCTAssertTrue(undo.contains("show(.undone, for: YapCaptureUndo.undoneDuration)"))
 
-        // The pill at the top is for the Mac's session as well as this iPhone's meeting.
+        // The pill at the top is for the Mac's session as well as this iPhone's meeting,
+        // and takes the Mac from where the line under "Saved" takes it: the camera never
+        // reads the Mac's session itself.
         let recording = block(in: camera, from: "private var recordingPill: some View {")
         XCTAssertTrue(recording.contains("model.activeMeeting"))
-        XCTAssertTrue(recording.contains("model.remoteMacSession?.status.mode"))
+        XCTAssertTrue(recording.contains("let context = recordingContext"))
+        XCTAssertTrue(recording.contains("let macMode = context.remoteMacMode"))
+        let context = block(in: camera, from: "private var recordingContext: YapCaptureDestination {")
+        XCTAssertTrue(context.contains("visual.captureDestination"))
+        XCTAssertFalse(camera.contains("remoteMacSession"))
     }
 
     func testUndoDeletesHereCallsOffTheCopyToPhotosAndTakesThePhotoBackFromTheMac() throws {
         let service = code(try source("Yap/Services/YapVisualCaptureService.swift"))
 
-        // A whiteboard while a meeting is recorded here or on the Mac.
-        let kind = block(in: service, from: "var defaultKind: YapVisualMomentKind {")
-        XCTAssertTrue(kind.contains("app?.activeMeeting != nil || app?.remoteMacSession?.status.mode == .meeting"))
-
-        // The Mac is named as a place a photo goes only when the photo will go there.
+        // A whiteboard while a meeting is recorded here or on the Mac, and the Mac is named
+        // as a place a photo goes, only when the photo will go there. One predicate
+        // decides for both, and it is the only thing that reads the Mac's session.
+        let effective = block(in: service, from: "var effectiveRemoteSession: YapRemoteMacSession? {")
+        XCTAssertTrue(effective.contains("YapCaptureDestination.effectiveRemoteSession("))
+        XCTAssertTrue(effective.contains("app.remoteMacSession,"))
+        XCTAssertTrue(effective.contains("primaryMacID: app.sync.state.primaryMac?.id"))
+        XCTAssertTrue(effective.contains("privacyLockEnabled: app.settings.privacyLockEnabled"))
+        XCTAssertTrue(effective.contains("mediaSyncEnabled: app.settings.syncVisualMediaToMac"))
+        XCTAssertEqual(service.components(separatedBy: "remoteMacSession").count - 1, 1)
         let destination = block(in: service, from: "var captureDestination: YapCaptureDestination {")
-        XCTAssertTrue(destination.contains("!app.settings.privacyLockEnabled, app.settings.syncVisualMediaToMac"))
-        XCTAssertTrue(destination.contains("remote.macID == app.sync.state.primaryMac?.id"))
-        XCTAssertTrue(destination.contains("destination.remoteMacMode = nil"))
+        XCTAssertTrue(destination.contains("remoteSession: effectiveRemoteSession"))
+        let kind = block(in: service, from: "var defaultKind: YapVisualMomentKind {")
+        XCTAssertTrue(kind.contains("captureDestination.isMeetingUnderWay ? .whiteboard : .ambientPhoto"))
+        let label = block(in: service, from: "func captureDestinationLabel(for kind: YapVisualMomentKind) -> String? {")
+        XCTAssertTrue(label.contains("captureDestination.label(for: kind)"))
 
         let undo = block(in: service, from: "func undoCapture(_ moment: YapVisualMoment) {")
         XCTAssertTrue(undo.contains("photoSaves.finish(ticket)"))
@@ -639,22 +650,414 @@ final class YapCameraLensAndSyncTests: XCTestCase {
 
         let sync = code(try source("Yap/Services/YapVisualMediaSync.swift"))
         let remote = block(in: sync, from: "func deleteRemote(moment: YapVisualMoment) {")
-        XCTAssertTrue(remote.contains("YapVisualMediaRemoval.isAllowed("))
-        XCTAssertTrue(remote.contains("privacyLockEnabled: isPrivacyLockEnabled()"))
-        XCTAssertTrue(remote.contains("mediaSyncEnabled: isMediaSyncEnabled()"))
-        XCTAssertTrue(remote.contains("YapVisualMediaRemoval.macMayHave(moment, wasSent: sentMomentIDs.contains(moment.id))"))
-        // On its way right now: taken back when that upload is over, not before it.
-        XCTAssertTrue(remote.contains("removedWhileInFlight[moment.id] = moment"))
+        XCTAssertTrue(remote.contains("YapVisualMediaRemoval.macMayHave(moment, wasSent: !macs.isEmpty)"))
+        // Written down whatever the lock and the switch say, and on its way or not:
+        // neither is asked before the deletion is on disk, and nothing returns early on
+        // them.
+        XCTAssertFalse(remote.contains("isAllowed"))
+        let written = try XCTUnwrap(remote.range(of: "store.updatePendingMediaRemovals"))
+        XCTAssertTrue(remote.contains("queue.record(moment, macID: mac)"))
+        for policy in ["isPrivacyLockEnabled()", "isMediaSyncEnabled()"] {
+            let asked = try XCTUnwrap(remote.range(of: policy))
+            XCTAssertLessThan(written.lowerBound, asked.lowerBound)
+        }
+        XCTAssertTrue(remote.contains("takeBackPending()"))
+
+        // The upload of a photo deleted on its way: the version that went joins what
+        // waits, before the pass looks at the pairing, the lock or what the Mac said.
         let pass = block(in: sync, from: "private func uploadPending() async {")
         let uploaded = try XCTUnwrap(pass.range(of: "inFlightUploadMomentID = nil"))
-        let afterwards = try XCTUnwrap(pass.range(of: "removedWhileInFlight.removeValue(forKey: moment.id)"))
+        let afterwards = try XCTUnwrap(pass.range(of: "$0.uploadEnded(for: moment, macID: mac.macID)"))
+        let stale = try XCTUnwrap(pass.range(of: "guard planner.isCurrent(pairing) else {"))
         XCTAssertLessThan(uploaded.lowerBound, afterwards.lowerBound)
-        // To the Primary Sync Mac under its own token, as a photo is sent.
-        let send = block(in: sync, from: "private func sendDelete(of moment: YapVisualMoment, ids: [UUID], startedUnder pairing: Int) async {")
-        XCTAssertTrue(send.contains("primaryMacAccess("))
-        XCTAssertTrue(send.contains("planner.isCurrent(pairing)"))
-        XCTAssertTrue(send.contains("client.deleteOutcome(id: id, candidates: mac.candidates, token: mac.token)"))
+        XCTAssertLessThan(afterwards.lowerBound, stale.lowerBound)
+
+        // To the Primary Sync Mac under its own token, as a photo is sent. The lock, the
+        // switch and the upload under way are read again for every request, and an id
+        // leaves the queue only inside `takeBackNext`, on the Mac's answer.
+        let drain = block(in: sync, from: "private func takeBackWhatIsWaiting() async {")
+        XCTAssertTrue(drain.contains("primaryMacAccess("))
+        XCTAssertTrue(drain.contains("planner.isCurrent(pairing)"))
+        let loop = block(in: drain, from: "while !Task.isCancelled, planner.isCurrent(pairing) {")
+        XCTAssertTrue(loop.contains("client.takeBackNext("))
+        XCTAssertTrue(loop.contains("privacyLockEnabled: isPrivacyLockEnabled()"))
+        XCTAssertTrue(loop.contains("mediaSyncEnabled: isMediaSyncEnabled()"))
+        XCTAssertTrue(loop.contains("inFlightMomentID: inFlightUploadMomentID"))
+        XCTAssertFalse(sync.contains("queue.settle("))
+        XCTAssertFalse(sync.contains("removedWhileInFlight"))
         XCTAssertFalse(sync.contains("tokens.loadToken"))
+
+        // Everything that lets a photo go lets a deleted one be taken back: a sync that
+        // went through, the lock coming off, the switch going back on, Yap starting.
+        let soon = block(in: sync, from: "func uploadPendingSoon(after delay: TimeInterval = 4, reason: Reason) {")
+        let drained = try XCTUnwrap(soon.range(of: "takeBackPending()"))
+        let admitted = try XCTUnwrap(soon.range(of: "planner.admit("))
+        XCTAssertLessThan(drained.lowerBound, admitted.lowerBound)
+        let attach = block(in: service, from: "func attach(to app: YapAppModel) {")
+        XCTAssertTrue(attach.contains(".map(\\.syncVisualMediaToMac)"))
+        XCTAssertEqual(attach.components(separatedBy: "mediaSync.takeBackPending()").count - 1, 2)
+        // Privacy Lock calls a removal back like an upload, and loses none of them.
+        let paused = block(in: sync, from: "func pauseForPrivacyLock() {")
+        XCTAssertTrue(paused.contains("removalPass?.cancel()"))
+        XCTAssertFalse(paused.contains("updatePendingMediaRemovals"))
+    }
+
+    // MARK: - A Mac's Session That Counts
+
+    private func session(
+        _ mode: YapRemoteMacSessionMode, on mac: UUID, named name: String = "Studio", stale: Bool = false
+    ) -> YapRemoteMacSession {
+        YapRemoteMacSession(
+            macID: mac,
+            macName: name,
+            status: YapRemoteMacStatus(macName: name, mode: mode, startedAt: mode.isActive ? 1_000 : nil),
+            isStale: stale
+        )
+    }
+
+    func testTheMacCountsOnlyWhenAPhotoTakenNowReachesWhatItIsRecording() {
+        let primary = UUID()
+        let meeting = session(.meeting, on: primary)
+
+        // Recording, heard from just now, the primary, unlocked, photos synced.
+        XCTAssertEqual(
+            YapCaptureDestination.effectiveRemoteSession(
+                meeting, primaryMacID: primary, privacyLockEnabled: false, mediaSyncEnabled: true
+            ),
+            meeting
+        )
+        let ambient = session(.ambient, on: primary)
+        XCTAssertEqual(
+            YapCaptureDestination.effectiveRemoteSession(
+                ambient, primaryMacID: primary, privacyLockEnabled: false, mediaSyncEnabled: true
+            ),
+            ambient
+        )
+
+        // Each of these alone takes the Mac out.
+        func effective(
+            _ session: YapRemoteMacSession?, primary id: UUID? = primary, locked: Bool = false, synced: Bool = true
+        ) -> YapRemoteMacSession? {
+            YapCaptureDestination.effectiveRemoteSession(
+                session, primaryMacID: id, privacyLockEnabled: locked, mediaSyncEnabled: synced
+            )
+        }
+        XCTAssertNil(effective(nil), "no session")
+        XCTAssertNil(effective(session(.idle, on: primary)), "idle")
+        XCTAssertNil(effective(session(.meeting, on: primary, stale: true)), "stale after a failed poll")
+        XCTAssertNil(effective(session(.ambient, on: primary, stale: true)), "stale Ambient")
+        XCTAssertNil(effective(meeting, locked: true), "Privacy Lock")
+        XCTAssertNil(effective(meeting, synced: false), "photo sync off")
+        XCTAssertNil(effective(meeting, primary: UUID()), "a Mac that is not the primary")
+        XCTAssertNil(effective(meeting, primary: nil), "no primary Mac")
+        XCTAssertNil(effective(session(.meeting, on: primary, stale: true), locked: true, synced: false))
+    }
+
+    func testAMacThatDoesNotCountLeavesThePillTheLabelAndTheModeAsIfItWereNotThere() {
+        let primary = UUID()
+        let meeting = session(.meeting, on: primary)
+        struct Case {
+            var name: String
+            var session: YapRemoteMacSession
+            var primary: UUID?
+            var locked = false
+            var synced = true
+        }
+        let dropped: [Case] = [
+            Case(name: "stale", session: session(.meeting, on: primary, stale: true), primary: primary),
+            Case(name: "locked", session: meeting, primary: primary, locked: true),
+            Case(name: "sync off", session: meeting, primary: primary, synced: false),
+            Case(name: "not primary", session: meeting, primary: UUID()),
+        ]
+        for item in dropped {
+            let remote = YapCaptureDestination.effectiveRemoteSession(
+                item.session, primaryMacID: item.primary,
+                privacyLockEnabled: item.locked, mediaSyncEnabled: item.synced
+            )
+            // Nothing recording here: no pill, no line under "Saved", and a moment, not a
+            // whiteboard.
+            let idle = YapCaptureDestination(localMeetingTitle: nil, isLocalAmbient: false, remoteSession: remote)
+            XCTAssertNil(idle.statusTitle, item.name)
+            XCTAssertNil(idle.statusAccessibilityLabel, item.name)
+            XCTAssertNil(idle.label(for: .ambientPhoto), item.name)
+            XCTAssertFalse(idle.isMeetingUnderWay, item.name)
+            XCTAssertNil(idle.remoteMacMode, item.name)
+
+            // Ambient here: what this iPhone does, and nothing about the Mac.
+            let listening = YapCaptureDestination(localMeetingTitle: nil, isLocalAmbient: true, remoteSession: remote)
+            XCTAssertEqual(listening.label(for: .ambientPhoto), "Ambient", item.name)
+            XCTAssertNil(listening.statusTitle, item.name)
+            XCTAssertFalse(listening.isMeetingUnderWay, item.name)
+
+            // A meeting here is still a meeting, by its own title alone.
+            let here = YapCaptureDestination(localMeetingTitle: "Standup", isLocalAmbient: true, remoteSession: remote)
+            XCTAssertEqual(here.statusTitle, "Standup", item.name)
+            XCTAssertEqual(here.statusAccessibilityLabel, "Recording Standup", item.name)
+            XCTAssertEqual(here.label(for: .whiteboard), "Meeting & Ambient", item.name)
+            XCTAssertTrue(here.isMeetingUnderWay, item.name)
+        }
+
+        // The same session when it counts: named everywhere, and the camera opens on
+        // Whiteboard.
+        let remote = YapCaptureDestination.effectiveRemoteSession(
+            meeting, primaryMacID: primary, privacyLockEnabled: false, mediaSyncEnabled: true
+        )
+        let live = YapCaptureDestination(localMeetingTitle: nil, isLocalAmbient: true, remoteSession: remote)
+        XCTAssertEqual(live.statusTitle, "Mac Meeting")
+        XCTAssertEqual(live.statusAccessibilityLabel, "Meeting on Studio")
+        XCTAssertEqual(live.label(for: .whiteboard), "Ambient & Mac Meeting")
+        XCTAssertTrue(live.isMeetingUnderWay)
+    }
+
+    // MARK: - A Deletion Waits Until the Mac Has Said the Photo Is Gone
+
+    private func makeStore() -> (YapSharedStore, () -> Void) {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("YapCameraLensAndSyncTests-\(UUID().uuidString)", isDirectory: true)
+        let suiteName = "com.yap.tests.removal.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        let store = YapSharedStore(
+            customContainerURL: directory,
+            customDefaults: defaults,
+            enableDarwinNotifications: false
+        )
+        return (store, {
+            try? FileManager.default.removeItem(at: directory)
+            defaults.removePersistentDomain(forName: suiteName)
+        })
+    }
+
+    private let studio = YapSyncEndpoint(host: "studio.local", port: 48_391)
+
+    private func access(_ mac: UUID) -> YapPrimaryMacAccess {
+        YapPrimaryMacAccess(macID: mac, token: "tok", candidates: [studio])
+    }
+
+    /// The ids the Mac was asked to drop, in order.
+    private func deleted(_ transport: ScriptedTransport) -> [String] {
+        transport.calls.map { call in
+            XCTAssertEqual(call.request.method, "DELETE")
+            return String(call.request.path.dropFirst("/v1/media/".count))
+        }
+    }
+
+    func testAPhotoUndoneWhileItIsOnItsWayUnderPrivacyLockIsTakenBackOnceTheLockIsOff() async {
+        let (store, cleanup) = makeStore()
+        defer { cleanup() }
+        let mac = UUID()
+        let transport = ScriptedTransport { _ in YapHTTPResponse(status: 204) }
+        let client = YapVisualMediaClient(transport: transport)
+
+        // The upload starts. Privacy Lock comes on while it runs, and then Undo.
+        let sent = YapVisualMoment(kind: .whiteboard)
+        store.updatePendingMediaRemovals { $0.record(sent, macID: mac) }
+        XCTAssertEqual(store.loadPendingMediaRemovals().ids(forMoment: sent.id), [sent.id])
+
+        // Locked and still on its way: nothing is asked, and nothing is forgotten.
+        let early = await client.takeBackNext(
+            from: store, mac: access(mac), privacyLockEnabled: true, mediaSyncEnabled: true,
+            inFlightMomentID: sent.id
+        )
+        XCTAssertNil(early)
+
+        // The upload ends, and the Mac saved it. Still locked.
+        XCTAssertTrue(store.updatePendingMediaRemovals { $0.uploadEnded(for: sent, macID: mac) })
+        let locked = await client.takeBackNext(
+            from: store, mac: access(mac), privacyLockEnabled: true, mediaSyncEnabled: true,
+            inFlightMomentID: nil
+        )
+        XCTAssertNil(locked)
+        XCTAssertTrue(transport.calls.isEmpty)
+        XCTAssertEqual(store.loadPendingMediaRemovals().entries.count, 1)
+
+        // The lock comes off: the Mac is asked, and only its answer clears the photo.
+        let attempt = await client.takeBackNext(
+            from: store, mac: access(mac), privacyLockEnabled: false, mediaSyncEnabled: true,
+            inFlightMomentID: nil
+        )
+        XCTAssertEqual(attempt?.outcome, .removed)
+        XCTAssertEqual(attempt?.id, sent.id)
+        XCTAssertEqual(attempt?.idsLeft, 0)
+        XCTAssertEqual(attempt?.photosLeft, 0)
+        XCTAssertEqual(deleted(transport), [YapSyncID.string(from: sent.id)])
+        XCTAssertEqual(transport.calls.first?.request.headers["Authorization"], "Bearer tok")
+        XCTAssertTrue(store.loadPendingMediaRemovals().isEmpty)
+
+        // Nothing is left to ask for.
+        let done = await client.takeBackNext(
+            from: store, mac: access(mac), privacyLockEnabled: false, mediaSyncEnabled: true,
+            inFlightMomentID: nil
+        )
+        XCTAssertNil(done)
+        XCTAssertEqual(transport.calls.count, 1)
+    }
+
+    func testAPhotoUndoneWithPhotoSyncSwitchedOffMidUploadIsTakenBackWhenItIsBackOn() async {
+        let (store, cleanup) = makeStore()
+        defer { cleanup() }
+        let mac = UUID()
+        let transport = ScriptedTransport { _ in YapHTTPResponse(status: 200) }
+        let client = YapVisualMediaClient(transport: transport)
+
+        // The version on its way was sent under its own id: the photo was captioned once.
+        var sent = YapVisualMoment(kind: .slide)
+        sent.needsUploadAgain()
+        XCTAssertNotEqual(sent.uploadId, sent.id)
+        // Captioned again while that version is out, the switch goes off, then Undo: the
+        // record that is deleted names another version than the one the Mac is saving.
+        var removed = sent
+        removed.needsUploadAgain()
+        store.updatePendingMediaRemovals { $0.record(removed, macID: mac) }
+
+        let off = await client.takeBackNext(
+            from: store, mac: access(mac), privacyLockEnabled: false, mediaSyncEnabled: false,
+            inFlightMomentID: sent.id
+        )
+        XCTAssertNil(off)
+
+        // The upload ends: the version that went is taken back too, with nothing asked of
+        // the switch to write that down.
+        XCTAssertTrue(store.updatePendingMediaRemovals { $0.uploadEnded(for: sent, macID: mac) })
+        XCTAssertEqual(
+            store.loadPendingMediaRemovals().ids(forMoment: sent.id),
+            [removed.uploadId, removed.id, sent.uploadId]
+        )
+        let stillOff = await client.takeBackNext(
+            from: store, mac: access(mac), privacyLockEnabled: false, mediaSyncEnabled: false,
+            inFlightMomentID: nil
+        )
+        XCTAssertNil(stillOff)
+        XCTAssertTrue(transport.calls.isEmpty)
+
+        // Switched back on, after Yap was closed and opened again: the queue is on disk.
+        let reopened = YapSharedStore(customContainerURL: store.containerURL, enableDarwinNotifications: false)
+        var left = 3
+        while let attempt = await client.takeBackNext(
+            from: reopened, mac: access(mac), privacyLockEnabled: false, mediaSyncEnabled: true,
+            inFlightMomentID: nil
+        ) {
+            left -= 1
+            XCTAssertEqual(attempt.outcome, .removed)
+            XCTAssertEqual(attempt.idsLeft, left)
+        }
+        XCTAssertEqual(left, 0)
+        XCTAssertEqual(
+            deleted(transport),
+            [removed.uploadId, removed.id, sent.uploadId].map(YapSyncID.string(from:))
+        )
+        XCTAssertTrue(reopened.loadPendingMediaRemovals().isEmpty)
+        XCTAssertTrue(store.loadPendingMediaRemovals().isEmpty)
+    }
+
+    func testOnlyTheMacSayingAPhotoIsGoneTakesItOffTheListOfWhatWaits() async {
+        let (store, cleanup) = makeStore()
+        defer { cleanup() }
+        let mac = UUID()
+        var synced = YapVisualMoment(kind: .whiteboard)
+        synced.syncedToMacAt = Date()
+        store.updatePendingMediaRemovals { $0.record(synced, macID: mac) }
+
+        func ask(_ transport: ScriptedTransport, cancelled: Bool = false) async -> YapMediaRemovalAttempt? {
+            await YapVisualMediaClient(transport: transport).takeBackNext(
+                from: store, mac: access(mac), privacyLockEnabled: false, mediaSyncEnabled: true,
+                inFlightMomentID: nil, isCancelled: { cancelled }
+            )
+        }
+
+        // Out of reach: kept, and the pass stops.
+        let dead = await ask(ScriptedTransport { _ in throw YapPeerSyncError.timedOut })
+        XCTAssertEqual(dead?.outcome, .unreachable)
+        XCTAssertEqual(dead?.step, .stop)
+        XCTAssertEqual(dead?.idsLeft, 1)
+
+        // Refused, by a Mac that cannot take photos back, a token it no longer takes, or
+        // one that is busy: kept.
+        for status in [405, 401, 403, 500, 503] {
+            let refused = await ask(ScriptedTransport { _ in YapHTTPResponse(status: status) })
+            XCTAssertEqual(refused?.outcome, .refused(status: status))
+            XCTAssertEqual(refused?.step, .stop)
+            XCTAssertEqual(refused?.photosLeft, 1, "\(status)")
+        }
+        XCTAssertEqual(store.loadPendingMediaRemovals().ids(forMoment: synced.id), [synced.id])
+
+        // Called off while it was out (Privacy Lock came on): not counted as a refusal.
+        let calledOff = await ask(ScriptedTransport { _ in YapHTTPResponse(status: 500) }, cancelled: true)
+        XCTAssertEqual(calledOff?.outcome, .unreachable)
+        XCTAssertEqual(calledOff?.photosLeft, 1)
+        // An answer that says it is gone is true, called off or not.
+        let gone = await ask(ScriptedTransport { _ in YapHTTPResponse(status: 404) }, cancelled: true)
+        XCTAssertEqual(gone?.outcome, .notFound)
+        XCTAssertEqual(gone?.step, .carryOn)
+        XCTAssertEqual(gone?.photosLeft, 0)
+        XCTAssertTrue(store.loadPendingMediaRemovals().isEmpty)
+    }
+
+    func testWhatWaitsIsKeptByMacOldestFirstAndNeverAskedOfAnotherMac() {
+        let studioMac = UUID()
+        let laptop = UUID()
+        var queue = YapVisualMediaRemovalQueue()
+        let first = YapVisualMoment(kind: .whiteboard)
+        let second = YapVisualMoment(kind: .ambientPhoto)
+        let elsewhere = YapVisualMoment(kind: .slide)
+        queue.record(first, macID: studioMac)
+        queue.record(elsewhere, macID: laptop)
+        queue.record(second, macID: studioMac)
+        // Said twice, kept once.
+        queue.record(first, macID: studioMac)
+        XCTAssertEqual(queue.entries.count, 3)
+        XCTAssertEqual(
+            queue.entries.map(\.kind),
+            [YapVisualMomentKind.whiteboard, .slide, .ambientPhoto].map(\.rawValue)
+        )
+
+        func next(primary: UUID?, locked: Bool = false, synced: Bool = true, inFlight: UUID? = nil) -> UUID? {
+            queue.next(
+                primaryMacID: primary, privacyLockEnabled: locked, mediaSyncEnabled: synced,
+                inFlightMomentID: inFlight
+            )?.momentID
+        }
+        XCTAssertEqual(next(primary: studioMac), first.id)
+        XCTAssertEqual(next(primary: laptop), elsewhere.id)
+        XCTAssertNil(next(primary: UUID()))
+        XCTAssertNil(next(primary: nil))
+        XCTAssertNil(next(primary: studioMac, locked: true))
+        XCTAssertNil(next(primary: studioMac, synced: false))
+        // The one still on its way is passed over, not waited for.
+        XCTAssertEqual(next(primary: studioMac, inFlight: first.id), second.id)
+        XCTAssertNil(next(primary: laptop, inFlight: elsewhere.id))
+
+        // An upload that ends for a photo that is not waiting changes nothing.
+        XCTAssertFalse(queue.uploadEnded(for: YapVisualMoment(kind: .slide), macID: studioMac))
+        XCTAssertFalse(queue.uploadEnded(for: first, macID: laptop))
+        XCTAssertEqual(queue.entries.count, 3)
+
+        // A Mac that refuses one photo does not keep the next from being asked for.
+        XCTAssertEqual(queue.settle(.refused(status: 405), id: first.id, momentID: first.id, macID: studioMac), .stop)
+        XCTAssertEqual(next(primary: studioMac), second.id)
+        XCTAssertEqual(queue.ids(forMoment: first.id), [first.id])
+        // Out of reach leaves the order as it is.
+        XCTAssertEqual(queue.settle(.unreachable, id: second.id, momentID: second.id, macID: studioMac), .stop)
+        XCTAssertEqual(next(primary: studioMac), second.id)
+        XCTAssertEqual(queue.settle(.removed, id: second.id, momentID: second.id, macID: studioMac), .carryOn)
+        XCTAssertEqual(next(primary: studioMac), first.id)
+
+        // The laptop is unpaired: it cannot answer, and what waited for it goes.
+        XCTAssertEqual(queue.prune(pairedMacIDs: [studioMac]), 1)
+        XCTAssertEqual(queue.entries.map(\.momentID), [first.id])
+        XCTAssertEqual(queue.prune(pairedMacIDs: [studioMac]), 0)
+
+        // Longer after each refusal in a row, and never past an hour.
+        XCTAssertEqual(YapVisualMediaRemovalQueue.refusalDelay(after: 1), 60)
+        XCTAssertEqual(YapVisualMediaRemovalQueue.refusalDelay(after: 2), 300)
+        XCTAssertEqual(YapVisualMediaRemovalQueue.refusalDelay(after: 99), 3600)
+
+        // No more than fit: the one waiting longest goes.
+        var full = YapVisualMediaRemovalQueue()
+        let all = (0...YapVisualMediaRemovalQueue.limit).map { _ in YapVisualMoment(kind: .ambientPhoto) }
+        all.forEach { full.record($0, macID: studioMac) }
+        XCTAssertEqual(full.entries.count, YapVisualMediaRemovalQueue.limit)
+        XCTAssertEqual(full.entries.first?.momentID, all[1].id)
+        XCTAssertEqual(full.entries.last?.momentID, all.last?.id)
     }
 
     func testAPhotoSnappedInAMeetingShowsOnItsLivePage() throws {

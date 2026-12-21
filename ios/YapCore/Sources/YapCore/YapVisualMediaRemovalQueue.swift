@@ -1,0 +1,238 @@
+import Foundation
+
+// MARK: - Photos Still To Be Taken Back From a Mac
+
+/// A photo deleted on this iPhone whose copy on a Mac is still to be taken back.
+///
+/// Ids only: the moment's, the Mac's, and the ids the Mac may keep the photo under. Never
+/// a caption, the text in the photo, or a file name.
+public struct YapPendingMediaRemoval: Codable, Equatable, Identifiable, Sendable {
+    /// `YapVisualMoment.id` of the photo that was deleted.
+    public var momentID: UUID
+    /// `YapPairedMac.id` of the Mac the photo went to, or was on its way to.
+    public var macID: UUID
+    /// The ids still to be asked for (`DELETE /v1/media/<id>`), in the order they are
+    /// asked: one leaves only when the Mac has said it is gone.
+    public var ids: [UUID]
+    /// `YapVisualMomentKind.rawValue`, for the diagnostic log.
+    public var kind: String
+    public var requestedAt: Date
+
+    public init(momentID: UUID, macID: UUID, ids: [UUID], kind: String, requestedAt: Date) {
+        self.momentID = momentID
+        self.macID = macID
+        self.ids = ids
+        self.kind = kind
+        self.requestedAt = requestedAt
+    }
+
+    /// One per photo and Mac.
+    public var id: String {
+        "\(momentID.uuidString)@\(macID.uuidString)"
+    }
+}
+
+/// The photos deleted here that a Mac may still have, kept until that Mac has said each is
+/// gone.
+///
+/// A deletion is written down the moment it happens, whatever Privacy Lock and "Sync Visual
+/// Captures to Paired Mac" say right then, and also while the photo is still on its way to
+/// the Mac. Whether the Mac may be *asked* is decided afterwards, each time something is
+/// about to be sent (`next`): not under Privacy Lock, not with photo sync off, not while
+/// the photo's upload is still running (asked before it ends, the Mac would save the photo
+/// after having removed it), and only of the Mac that is the Primary Sync Mac now. What may
+/// not go waits, on disk, for the lock to come off or the switch to go back on.
+///
+/// An id leaves the queue for one reason: the Mac answered `2xx` or `404` for it
+/// (`settle`). A Mac out of reach, one that refuses (`405`, a token it no longer takes) and
+/// a request that never went all leave it where it is.
+///
+/// Two things end a wait without an answer, because no answer can come: the Mac is no
+/// longer paired (`prune`), and the queue is full (`limit`), when the oldest goes.
+public struct YapVisualMediaRemovalQueue: Equatable, Sendable {
+    /// The most photos kept waiting. Past it the one waiting longest is dropped.
+    public static let limit = 500
+
+    public private(set) var entries: [YapPendingMediaRemoval]
+
+    public init(entries: [YapPendingMediaRemoval] = []) {
+        // What was read from disk: nothing without an id to ask for, and no more than fit.
+        self.entries = Array(entries.filter { !$0.ids.isEmpty }.suffix(Self.limit))
+    }
+
+    public var isEmpty: Bool {
+        entries.isEmpty
+    }
+
+    /// Every id still waiting for `momentID`, on whichever Mac.
+    public func ids(forMoment momentID: UUID) -> [UUID] {
+        entries.filter { $0.momentID == momentID }.flatMap(\.ids)
+    }
+
+    // MARK: Writing a Deletion Down
+
+    /// `moment` was undone or deleted, and `macID` may have it: its ids are kept until
+    /// that Mac says they are gone. Unconditional, so nothing here asks about Privacy Lock
+    /// or photo sync. Said twice, the ids are kept once.
+    public mutating func record(_ moment: YapVisualMoment, macID: UUID, now: Date = Date()) {
+        add(YapVisualMediaRemoval.ids(for: moment), momentID: moment.id, macID: macID, kind: moment.kind, now: now)
+    }
+
+    /// An upload of `sent` to `macID` has ended, however it ended. When the photo was
+    /// deleted while it was on its way, the ids of the version that went join the ones
+    /// written down at the deletion: the photo may have been changed in between, and the
+    /// Mac may have saved it just now.
+    ///
+    /// Returns whether the photo is one that is waiting to be taken back.
+    @discardableResult
+    public mutating func uploadEnded(for sent: YapVisualMoment, macID: UUID, now: Date = Date()) -> Bool {
+        guard entries.contains(where: { $0.momentID == sent.id && $0.macID == macID }) else { return false }
+        add(YapVisualMediaRemoval.ids(for: sent), momentID: sent.id, macID: macID, kind: sent.kind, now: now)
+        return true
+    }
+
+    private mutating func add(_ ids: [UUID], momentID: UUID, macID: UUID, kind: YapVisualMomentKind, now: Date) {
+        if let index = entries.firstIndex(where: { $0.momentID == momentID && $0.macID == macID }) {
+            for id in ids where !entries[index].ids.contains(id) {
+                entries[index].ids.append(id)
+            }
+            return
+        }
+        guard !ids.isEmpty else { return }
+        entries.append(YapPendingMediaRemoval(
+            momentID: momentID, macID: macID, ids: ids, kind: kind.rawValue, requestedAt: now
+        ))
+        if entries.count > Self.limit {
+            entries.removeFirst(entries.count - Self.limit)
+        }
+    }
+
+    // MARK: Asking the Mac
+
+    /// The photo to ask the Mac about now, the one waiting longest first. `nil` when
+    /// nothing may be asked: Privacy Lock is on, photo sync is off, there is no Primary
+    /// Sync Mac, or all that waits is for another Mac or still on its way.
+    ///
+    /// - Parameter inFlightMomentID: the photo being uploaded right now.
+    public func next(
+        primaryMacID: UUID?,
+        privacyLockEnabled: Bool,
+        mediaSyncEnabled: Bool,
+        inFlightMomentID: UUID?
+    ) -> YapPendingMediaRemoval? {
+        guard YapVisualMediaRemoval.isAllowed(
+            privacyLockEnabled: privacyLockEnabled, mediaSyncEnabled: mediaSyncEnabled
+        ), let primaryMacID else { return nil }
+        return entries.first { $0.macID == primaryMacID && $0.momentID != inFlightMomentID }
+    }
+
+    /// Whether to go on to the next id after an answer.
+    public enum Step: Equatable, Sendable {
+        case carryOn
+        /// The Mac is out of reach or refuses: asking for the next gets the same.
+        case stop
+    }
+
+    /// Takes in what the Mac answered for `id` of one waiting photo.
+    ///
+    /// Gone (`2xx`, `404`): the id leaves, and the photo with its last id. Anything else
+    /// keeps it. A photo the Mac refused goes to the back, so one it will never let go of
+    /// does not hold up the others.
+    @discardableResult
+    public mutating func settle(
+        _ outcome: YapMediaDeleteOutcome, id: UUID, momentID: UUID, macID: UUID
+    ) -> Step {
+        guard let index = entries.firstIndex(where: { $0.momentID == momentID && $0.macID == macID }) else {
+            return outcome.isGone ? .carryOn : .stop
+        }
+        switch outcome {
+        case .removed, .notFound:
+            entries[index].ids.removeAll { $0 == id }
+            if entries[index].ids.isEmpty {
+                entries.remove(at: index)
+            }
+            return .carryOn
+        case .refused:
+            entries.append(entries.remove(at: index))
+            return .stop
+        case .unreachable:
+            return .stop
+        }
+    }
+
+    /// How long a Mac that refused is left alone before it is asked again, longer each
+    /// time in a row: one minute, five, thirty, then an hour. Out of reach is not a
+    /// refusal and waits for nothing but the next sync that goes through.
+    public static func refusalDelay(after refusals: Int) -> TimeInterval {
+        let delays: [TimeInterval] = [60, 300, 1800, 3600]
+        return delays[min(max(refusals, 1), delays.count) - 1]
+    }
+
+    /// Drops what waits for a Mac that is no longer paired: there is no token to ask it
+    /// with, and it cannot answer. Returns how many photos that was.
+    @discardableResult
+    public mutating func prune(pairedMacIDs: Set<UUID>) -> Int {
+        let before = entries.count
+        entries.removeAll { !pairedMacIDs.contains($0.macID) }
+        return before - entries.count
+    }
+}
+
+/// One request to take a photo back, and what came of it.
+public struct YapMediaRemovalAttempt: Equatable, Sendable {
+    /// The waiting photo, as it was when the Mac was asked.
+    public var removal: YapPendingMediaRemoval
+    /// The id that was asked for.
+    public var id: UUID
+    public var outcome: YapMediaDeleteOutcome
+    public var step: YapVisualMediaRemovalQueue.Step
+    /// Ids of this photo still waiting afterwards. `0`: it is off the Mac, as far as the
+    /// Mac says.
+    public var idsLeft: Int
+    /// Photos still waiting afterwards, this one included when it is.
+    public var photosLeft: Int
+}
+
+public extension YapVisualMediaClient {
+    /// Asks the Primary Sync Mac to drop one id of the photo that has waited longest
+    /// (`DELETE /v1/media/<id>`), and writes down what it said. `nil` when nothing may be
+    /// asked right now (`YapVisualMediaRemovalQueue.next`); nothing is sent then.
+    ///
+    /// The queue is read from the store before the request and again after it, so a photo
+    /// deleted meanwhile is neither lost nor asked for twice.
+    ///
+    /// - Parameter isCancelled: the request was called off while it ran (Privacy Lock came
+    ///   on). An answer that says the photo is gone is taken all the same, since it is
+    ///   true; any other is not counted as the Mac refusing.
+    func takeBackNext(
+        from store: YapSharedStore,
+        mac: YapPrimaryMacAccess,
+        privacyLockEnabled: Bool,
+        mediaSyncEnabled: Bool,
+        inFlightMomentID: UUID?,
+        isCancelled: @Sendable () -> Bool = { Task.isCancelled }
+    ) async -> YapMediaRemovalAttempt? {
+        guard let removal = store.loadPendingMediaRemovals().next(
+            primaryMacID: mac.macID,
+            privacyLockEnabled: privacyLockEnabled,
+            mediaSyncEnabled: mediaSyncEnabled,
+            inFlightMomentID: inFlightMomentID
+        ), let id = removal.ids.first else { return nil }
+        var outcome = await deleteOutcome(id: id, candidates: mac.candidates, token: mac.token)
+        if !outcome.isGone, isCancelled() {
+            outcome = .unreachable
+        }
+        let settled = outcome
+        return store.updatePendingMediaRemovals { queue in
+            let step = queue.settle(settled, id: id, momentID: removal.momentID, macID: removal.macID)
+            return YapMediaRemovalAttempt(
+                removal: removal,
+                id: id,
+                outcome: settled,
+                step: step,
+                idsLeft: queue.entries.first { $0.id == removal.id }?.ids.count ?? 0,
+                photosLeft: queue.entries.count
+            )
+        }
+    }
+}

@@ -647,14 +647,12 @@ struct YapCameraCaptureView: View {
         notice == .undone || savedNotice != nil
     }
 
-    /// What is being recorded, here and on the paired Mac.
+    /// What is being recorded, here and on the Mac a photo goes to. The same value the
+    /// line under "Saved" and the mode the camera opens on are made from, so the pill
+    /// never names a Mac that Privacy Lock, the photo sync switch, another primary Mac or
+    /// a poll that failed has taken out of it.
     private var recordingContext: YapCaptureDestination {
-        YapCaptureDestination(
-            localMeetingTitle: model.activeMeeting?.title,
-            isLocalAmbient: model.isAmbientListening,
-            remoteMacMode: model.remoteMacSession?.status.mode,
-            remoteMacTitle: model.remoteMacSession?.macName
-        )
+        visual.captureDestination
     }
 
     var body: some View {
@@ -813,7 +811,7 @@ struct YapCameraCaptureView: View {
     private var recordingPill: some View {
         let context = recordingContext
         if context.statusTitle != nil {
-            let macMode = model.remoteMacSession?.status.mode
+            let macMode = context.remoteMacMode
             let showsMac = macMode?.isActive == true
             HStack(spacing: 8) {
                 if let meeting = model.activeMeeting {

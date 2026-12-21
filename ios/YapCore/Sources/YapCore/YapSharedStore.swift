@@ -124,6 +124,7 @@ public final class YapSharedStore: @unchecked Sendable {
         case privateCoverDays = "yap.shared.privateCoverDays.v1"
         case photoCoverVersions = "yap.shared.photoCoverVersions.v1"
         case meetingAnnotations = "yap.shared.meetingAnnotations.v1"
+        case pendingMediaRemovals = "yap.shared.pendingMediaRemovals.v1"
     }
 
     public let appGroupID: String
@@ -863,6 +864,32 @@ public final class YapSharedStore: @unchecked Sendable {
     func savePrivateCoverDayRecords(_ days: [YapPrivateCoverDay]) -> Bool {
         guard days != loadPrivateCoverDayRecords() else { return true }
         return save(days, for: .privateCoverDays, mirrorToDefaults: false)
+    }
+
+    /// The photos deleted on this iPhone that a Mac may still have, until that Mac has
+    /// said each is gone (`YapVisualMediaRemovalQueue`). Ids only.
+    public func loadPendingMediaRemovals() -> YapVisualMediaRemovalQueue {
+        YapVisualMediaRemovalQueue(entries: load([YapPendingMediaRemoval].self, for: .pendingMediaRemovals) ?? [])
+    }
+
+    /// Reads the queue, changes it and writes it back as one step, so a deletion written
+    /// down on one thread and an answer taken in on another never undo each other.
+    /// Written only when it changed.
+    @discardableResult
+    public func updatePendingMediaRemovals<Result>(
+        _ change: (inout YapVisualMediaRemovalQueue) -> Result
+    ) -> Result {
+        lock.lock()
+        defer { lock.unlock() }
+        let stored = YapVisualMediaRemovalQueue(
+            entries: loadUnlocked([YapPendingMediaRemoval].self, for: .pendingMediaRemovals) ?? []
+        )
+        var queue = stored
+        let result = change(&queue)
+        if queue != stored {
+            saveUnlocked(queue.entries, for: .pendingMediaRemovals, mirrorToDefaults: false)
+        }
+        return result
     }
 
     /// The versions of a day's cover on the Mac that are a photo from this iPhone, kept

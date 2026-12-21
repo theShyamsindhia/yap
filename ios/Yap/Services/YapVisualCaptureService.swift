@@ -86,6 +86,22 @@ final class YapVisualCaptureService: ObservableObject {
         mediaSync.isMediaSyncEnabled = { [weak app] in
             app?.settings.syncVisualMediaToMac ?? false
         }
+        // Switched back on: the photos deleted while it was off, and that the Mac may still
+        // have, are taken back now.
+        app.$settings
+            .map(\.syncVisualMediaToMac)
+            .removeDuplicates()
+            .dropFirst()
+            .filter { $0 }
+            .sink { [weak self] _ in
+                // `settings` still holds the old value while it is being published.
+                DispatchQueue.main.async {
+                    self?.mediaSync.takeBackPending()
+                }
+            }
+            .store(in: &subscriptions)
+        // And whatever was still to be taken back when Yap last ran.
+        mediaSync.takeBackPending()
         // The gate goes by the lock as the app has it, from here on.
         privacyLockChanged(to: app.settings.privacyLockEnabled)
         app.$settings
@@ -203,13 +219,14 @@ final class YapVisualCaptureService: ObservableObject {
     }
 
     /// What the camera opens on: a whiteboard while a meeting is being recorded, on this
-    /// iPhone or on a paired Mac, and a moment otherwise.
+    /// iPhone or on the Mac photos go to, and a moment otherwise.
     ///
     /// A whiteboard taken during the Mac's meeting is filed with that meeting there, and
     /// the Mac takes it with its Ambient Vault locked too: the vault holds an Ambient
-    /// photo, not what was written down for a meeting.
+    /// photo, not what was written down for a meeting. The Mac's meeting counts only when
+    /// the photo will reach it (`effectiveRemoteSession`).
     var defaultKind: YapVisualMomentKind {
-        (app?.activeMeeting != nil || app?.remoteMacSession?.status.mode == .meeting) ? .whiteboard : .ambientPhoto
+        captureDestination.isMeetingUnderWay ? .whiteboard : .ambientPhoto
     }
 
     var isMeetingActive: Bool {
@@ -218,33 +235,31 @@ final class YapVisualCaptureService: ObservableObject {
 
     // MARK: - Where a Photo Goes
 
-    /// What is being recorded right now, here and on the Mac. The Mac is named whenever it
-    /// has a session to show.
-    private var recordingContext: YapCaptureDestination {
-        guard let app else { return YapCaptureDestination() }
-        let remote = app.remoteMacSession
-        return YapCaptureDestination(
-            localMeetingTitle: app.activeMeeting?.title,
-            isLocalAmbient: app.isAmbientListening,
-            remoteMacMode: remote?.status.mode,
-            remoteMacTitle: remote?.macName
+    /// The Mac's session a photo taken now goes to, or `nil`: the Mac is recording and
+    /// said so just now, it is the Primary Sync Mac, Privacy Lock is off and "Sync Visual
+    /// Captures to Paired Mac" is on (`YapCaptureDestination.effectiveRemoteSession`).
+    ///
+    /// Everything the camera says or decides about the Mac goes by this and nothing else:
+    /// the pill at the top, the line under "Saved", and `defaultKind`.
+    var effectiveRemoteSession: YapRemoteMacSession? {
+        guard let app else { return nil }
+        return YapCaptureDestination.effectiveRemoteSession(
+            app.remoteMacSession,
+            primaryMacID: app.sync.state.primaryMac?.id,
+            privacyLockEnabled: app.settings.privacyLockEnabled,
+            mediaSyncEnabled: app.settings.syncVisualMediaToMac
         )
     }
 
-    /// Where a photo taken now ends up, which is the same as `recordingContext` except
-    /// for the Mac: it is named only when the photo will go there. Photos go to the
-    /// Primary Sync Mac alone, and to no Mac while Privacy Lock is on or "Sync Visual
-    /// Captures to Paired Mac" is off.
+    /// What is being recorded right now and so where a photo taken now ends up: on this
+    /// iPhone, and on the Mac when the photo goes there.
     var captureDestination: YapCaptureDestination {
-        var destination = recordingContext
-        guard let app, let remote = app.remoteMacSession,
-              !app.settings.privacyLockEnabled, app.settings.syncVisualMediaToMac,
-              remote.macID == app.sync.state.primaryMac?.id else {
-            destination.remoteMacMode = nil
-            destination.remoteMacTitle = nil
-            return destination
-        }
-        return destination
+        guard let app else { return YapCaptureDestination() }
+        return YapCaptureDestination(
+            localMeetingTitle: app.activeMeeting?.title,
+            isLocalAmbient: app.isAmbientListening,
+            remoteSession: effectiveRemoteSession
+        )
     }
 
     /// `Meeting & Mac Ambient`, `Ambient & Mac Meeting`, `Meeting`: the line under "Saved"

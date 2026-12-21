@@ -41,6 +41,8 @@ struct MeetingMultitrackTimeline: View {
     var accentOverride: Color? = nil
     /// Optional adaptive hairline border color derived from the meeting's cover art.
     var paletteBorderOverride: Color? = nil
+    /// Play, skip, the clock and the speed. False beside the playback deck, which has them.
+    var showsTransport = true
 
     @Environment(\.colorScheme) private var scheme
 
@@ -316,6 +318,7 @@ struct MeetingMultitrackTimeline: View {
                     .font(.system(size: 10.5))
                     .foregroundStyle(.secondary)
             } else if audioPlayer.isAvailable {
+                if showsTransport {
                 Button {
                     audioPlayer.togglePlayPause()
                 } label: {
@@ -371,6 +374,7 @@ struct MeetingMultitrackTimeline: View {
                 }
                 .buttonStyle(.plain)
                 .help("Playback speed (1×, 1.25×, 1.5×, 2×)")
+                }
 
                 // On-device Core ML LocalVQE neural voice isolation toggle (strips background music/hum/echo).
                 Button {
@@ -476,23 +480,10 @@ struct MeetingMultitrackTimeline: View {
                 }
                 .buttonStyle(.plain)
                 .help("Unmute all speakers")
-            } else if audioPlayer.isAvailable {
-                Text(transportHint(vp: vp))
-                    .font(.system(size: 10))
-                    .foregroundStyle(.tertiary)
-                    .lineLimit(1)
-                    .truncationMode(.head)
-                    .layoutPriority(-1)
             }
         }
         .padding(.horizontal, 9)
         .frame(height: 33)
-    }
-
-    private func transportHint(vp: MeetingTimelineViewport) -> String {
-        if vp.isZoomed { return "Drag overview to pan" }
-        if MeetingTimelineViewport.maxZoom(duration: vp.duration) >= 2.5 { return "⌘-scroll to zoom" }
-        return "Scrub lanes"
     }
 
     private func transportIcon(_ symbol: String, help: String, action: @escaping () -> Void) -> some View {
@@ -985,10 +976,8 @@ struct MeetingMultitrackTimeline: View {
         let matchedProfile = store.speakerProfiles.first {
             $0.name.caseInsensitiveCompare(label) == .orderedSame
         }
-        let channelTag: String = {
-            if doc.captureMode == .singleMic { return "ROOM" }
-            return spk.isYou ? "MIC" : "SYS"
-        }()
+        // Which track a voice came in on. With one microphone for the room there is nothing to say.
+        let channelTag: String? = doc.captureMode == .singleMic ? nil : (spk.isYou ? "Mic" : "System")
         let shareText = "\(Int((entry.share * 100).rounded()))%"
         let tooltip = "\(label) · \(MeetingFormatting.clock(entry.speakingSeconds)) speaking (\(shareText)) · \(entry.turnCount) \(entry.turnCount == 1 ? "turn" : "turns")"
 
@@ -1057,10 +1046,12 @@ struct MeetingMultitrackTimeline: View {
             .layoutPriority(1)
             .help(isUnnamed ? "Unnamed speaker — click to assign a name\n\(tooltip)" : "Click to rename or open speaker profile\n\(tooltip)")
 
-            Text(channelTag)
-                .font(.system(size: 8, weight: .semibold, design: .monospaced))
-                .foregroundStyle(.tertiary)
-                .fixedSize()
+            if let channelTag {
+                Text(channelTag)
+                    .font(.system(size: 9))
+                    .foregroundStyle(.tertiary)
+                    .fixedSize()
+            }
 
             Spacer(minLength: 2)
 
@@ -2385,20 +2376,17 @@ struct MeetingLiveTranscriptRail: View {
                         .font(.system(size: 11.5, weight: .semibold))
                         .foregroundStyle(.secondary)
                     Spacer()
-                    Text("On device")
-                        .font(.system(size: 10.5))
-                        .foregroundStyle(.tertiary)
                 }
 
                 LiveSegmentedMeterRow(
-                    label: "MIC",
+                    label: "Mic",
                     tint: Palette.accent,
                     paused: store.isMeetingPaused,
                     levelProvider: store.meetingMicLevelProvider
                 )
                 if store.meetingActiveCaptureMode == .dualChannel {
                     LiveSegmentedMeterRow(
-                        label: "SYS",
+                        label: "System",
                         tint: Color(red: 0.28, green: 0.58, blue: 0.96),
                         paused: store.isMeetingPaused,
                         levelProvider: store.meetingSystemLevelProvider
@@ -2418,8 +2406,8 @@ struct MeetingLiveTranscriptRail: View {
                         if store.meetingLiveSegments.isEmpty {
                             Text(
                                 store.isMeetingPaused
-                                    ? "Recording paused — resume whenever you’re ready."
-                                    : "Listening quietly… Live preview lines appear every few seconds while raw audio streams safely to disk."
+                                    ? "Paused"
+                                    : "Listening…"
                             )
                             .font(.system(size: 11.5))
                             .foregroundStyle(.secondary)
@@ -2427,7 +2415,11 @@ struct MeetingLiveTranscriptRail: View {
                         }
                         ForEach(store.meetingLiveSegments) { seg in
                             let isYou = seg.speakerId == "YOU"
-                            let color: Color = isYou ? Palette.accent : Color(red: 0.28, green: 0.58, blue: 0.96)
+                            // The colour this person has everywhere else, the deck beside this included.
+                            let color = MeetingSpeakerPalette.textColor(
+                                MeetingSpeakerPalette.color(
+                                    forLabel: seg.speakerLabel, fallbackIndex: 1, isYou: isYou, profiles: store.speakerProfiles),
+                                isYou: isYou, scheme: scheme)
                             VStack(alignment: .leading, spacing: 2) {
                                 HStack(spacing: 5) {
                                     Text(seg.speakerLabel)
@@ -2458,25 +2450,23 @@ struct MeetingLiveTranscriptRail: View {
                 }
             }
 
-            Rectangle()
-                .fill(Surface.faintHairline(scheme))
-                .frame(height: 0.5)
+            if store.isMeetingPaused {
+                Rectangle()
+                    .fill(Surface.faintHairline(scheme))
+                    .frame(height: 0.5)
 
-            HStack(spacing: 6) {
-                Circle()
-                    .fill(store.isMeetingPaused ? Color.orange : Color.green)
-                    .frame(width: 6, height: 6)
-                Text(
-                    store.isMeetingPaused
-                        ? (store.collabRoom.pausedByName.map { "Paused by \($0)" } ?? "Paused — audio muted cleanly")
-                        : "Full diarization runs on Stop"
-                )
-                    .font(.system(size: 10))
-                    .foregroundStyle(store.isMeetingPaused ? Color.orange : Color.secondary)
-                    .lineLimit(1)
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(Color.orange)
+                        .frame(width: 6, height: 6)
+                    Text(store.collabRoom.pausedByName.map { "Paused by \($0)" } ?? "Paused")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(Color.orange)
+                        .lineLimit(1)
+                }
+                .padding(.horizontal, 12)
+                .frame(height: 28)
             }
-            .padding(.horizontal, 12)
-            .frame(height: 28)
         }
         .background(shape.fill(Surface.card(scheme)))
         .clipShape(shape)
@@ -2496,9 +2486,9 @@ private struct LiveSegmentedMeterRow: View {
     var body: some View {
         HStack(spacing: 7) {
             Text(label)
-                .font(.system(size: 9, weight: .semibold, design: .monospaced))
-                .foregroundStyle(.tertiary)
-                .frame(width: 22, alignment: .leading)
+                .font(.system(size: 10))
+                .foregroundStyle(.secondary)
+                .frame(width: 38, alignment: .leading)
 
             if paused {
                 idleBars

@@ -133,7 +133,7 @@ struct MeetingSyncedPhotosBar: View {
                 // One under the other: `Whiteboard` and a time do not fit side by side.
                 AmbientPhotoKindBadge(photo: photo, size: 9.5)
                 Text(AmbientFormat.time.string(from: photo.capturedAt))
-                    .font(.system(size: 9.5, design: .monospaced))
+                    .font(.system(size: 9.5).monospacedDigit())
                     .foregroundStyle(.tertiary)
                     .lineLimit(1)
             }

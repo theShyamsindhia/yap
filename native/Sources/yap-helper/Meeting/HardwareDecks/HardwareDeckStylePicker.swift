@@ -35,45 +35,28 @@ private struct HardwareDeckStyleCard: View {
             VStack(alignment: .leading, spacing: 8) {
                 HardwareDeckMiniature(style: style)
                     .frame(height: 104)
-                VStack(alignment: .leading, spacing: 2) {
-                    HStack(spacing: 5) {
-                        Text(style.title)
-                            .font(.system(size: 12, weight: .semibold))
-                            .foregroundStyle(.primary)
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.85)
-                        if style == .default {
-                            Text("Default")
-                                .font(.system(size: 9.5, weight: .medium))
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                                .fixedSize()
-                        }
-                        Spacer(minLength: 0)
-                        Image(systemName: "checkmark.circle.fill")
-                            .font(.system(size: 12))
-                            .foregroundStyle(Palette.accent)
-                            .opacity(selected ? 1 : 0)
-                    }
-                    Text(style.subtitle)
-                        .font(.system(size: 10.5))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(3, reservesSpace: true)
-                        .fixedSize(horizontal: false, vertical: true)
+                HStack(spacing: 5) {
+                    Text(style.title)
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
+                    Spacer(minLength: 0)
+                    Image(systemName: "checkmark")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(Palette.accent)
+                        .opacity(selected ? 1 : 0)
                 }
+                .padding(.horizontal, 2)
             }
             .padding(10)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(
-                shape.fill(
-                    selected
-                        ? Palette.accent.opacity(scheme == .dark ? 0.11 : 0.07)
-                        : Surface.card(scheme).opacity(hovering ? 1 : 0.86)
-                )
+                shape.fill(Surface.card(scheme).opacity(hovering || selected ? 1 : 0.86))
             )
             .overlay(
                 shape.strokeBorder(
-                    selected ? Palette.accent.opacity(0.75) : Surface.hairline(scheme),
+                    selected ? Palette.accent.opacity(0.8) : Surface.hairline(scheme),
                     lineWidth: selected ? 1.25 : 0.5)
             )
             .contentShape(shape)
@@ -81,7 +64,7 @@ private struct HardwareDeckStyleCard: View {
         .buttonStyle(.plain)
         .onHover { hovering = $0 }
         .accessibilityLabel("\(style.title)\(style == .default ? ", default" : "")")
-        .accessibilityHint(style.subtitle)
+        .accessibilityHint(style.spokenDescription)
         .accessibilityAddTraits(selected ? [.isSelected, .isButton] : .isButton)
     }
 }
@@ -157,25 +140,22 @@ struct HardwareDeckMiniature: View {
         }
     }
 
-    /// A black glass screen with a clock and a waveform, a grille, and two rows of square keys.
+    /// A black glass screen with a clock, a lamp and a waveform, a grille, and two rows of square keys.
     private static func composer(_ ctx: GraphicsContext, _ size: CGSize, _ deck: DeckTheme) {
         let screen = CGRect(x: 7, y: 7, width: size.width - 14, height: size.height * 0.42)
         ctx.fill(Path(roundedRect: screen.insetBy(dx: -1, dy: -1), cornerRadius: 5), with: .color(.black))
         ctx.fill(Path(roundedRect: screen, cornerRadius: 4), with: .color(DeckLamp.oled))
-        disc(ctx, CGPoint(x: screen.minX + 6, y: screen.minY + 6.5), 1.3, .color(DeckLamp.orange))
-        ctx.fill(
-            Path(roundedRect: CGRect(x: screen.minX + 10, y: screen.minY + 5.5, width: 22, height: 2), cornerRadius: 1),
-            with: .color(DeckLamp.orange))
-        ctx.fill(
-            Path(roundedRect: CGRect(x: screen.minX + 5, y: screen.minY + 12, width: 26, height: 7), cornerRadius: 1.2),
-            with: .color(DeckLamp.screenInk))
+        ctx.draw(
+            Text("42:18").font(.system(size: 11, weight: .light, design: .monospaced)).foregroundStyle(DeckLamp.screenInk),
+            at: CGPoint(x: screen.minX + 6, y: screen.minY + 11), anchor: .leading)
+        disc(ctx, CGPoint(x: screen.maxX - 9, y: screen.minY + 11), 1.5, .color(DeckLamp.orange))
         let bars = Int((screen.width - 10) / 3)
         for i in 0..<bars {
             let level = 0.2 + 0.8 * abs(sin(Double(i) * 0.7) * cos(Double(i) * 0.23))
             let h = max(1.5, CGFloat(level) * 9)
             ctx.fill(
                 Path(roundedRect: CGRect(x: screen.minX + 5 + CGFloat(i) * 3, y: screen.maxY - 9 - h / 2, width: 1.4, height: h), cornerRadius: 0.7),
-                with: .color(i >= bars - 3 ? DeckLamp.orange : DeckLamp.screenInk.opacity(0.3 + 0.7 * Double(i) / Double(bars))))
+                with: .color(i >= bars - 1 ? DeckLamp.orange : DeckLamp.screenInk.opacity(0.3 + 0.7 * Double(i) / Double(bars))))
         }
         let grilleTop = screen.maxY + 5
         let hole = deck.dark ? Color.black.opacity(0.66) : Color.black.opacity(0.26)
@@ -192,19 +172,10 @@ struct HardwareDeckMiniature: View {
             for c in 0..<3 {
                 let rect = CGRect(
                     x: 7 + CGFloat(c) * (keyW + gap), y: keysTop + CGFloat(r) * (keyH + gap), width: keyW, height: keyH)
-                if r == 1, c == 2 {
-                    let centre = CGPoint(x: rect.midX, y: rect.midY)
-                    disc(ctx, centre, min(keyW, keyH) / 2, .color(deck.well))
-                    disc(ctx, centre, min(keyW, keyH) / 2 - 1.5, .color(Color(deckHex: 0xEFECE4)))
-                    DeckDial(ctx: ctx, centre: centre).tick(
-                        38, from: min(keyW, keyH) / 2 - 5, to: min(keyW, keyH) / 2 - 2.5, Color(deckHex: 0x1C1C1C), width: 1)
-                    continue
-                }
                 ctx.fill(Path(roundedRect: rect, cornerRadius: 2.6), with: .color(deck.well))
-                let top: Color = r == 0 && c == 0 ? Color(red: 1, green: 0.42, blue: 0.19)
-                    : (r == 0 && c == 2 ? Color(deckHex: 0xF3F0E8) : deck.keyTop)
-                let bottom: Color = r == 0 && c == 0 ? Color(red: 0.93, green: 0.3, blue: 0.08)
-                    : (r == 0 && c == 2 ? Color(deckHex: 0xDEDAD0) : deck.keyBottom)
+                let accent = r == 0 && c == 0
+                let top = accent ? Color(red: 1, green: 0.42, blue: 0.19) : deck.keyTop
+                let bottom = accent ? Color(red: 0.93, green: 0.3, blue: 0.08) : deck.keyBottom
                 ctx.fill(
                     Path(roundedRect: rect.insetBy(dx: 1.2, dy: 1.2), cornerRadius: 1.8),
                     with: .linearGradient(
@@ -240,9 +211,12 @@ struct HardwareDeckMiniature: View {
             Path(roundedRect: housing, cornerRadius: 9.5),
             with: .color(deck.dark ? Color(deckHex: 0x1A1B1D) : Color(deckHex: 0xDADBD9)))
         ctx.fill(Path(roundedRect: pill, cornerRadius: 6.5), with: .color(.black))
-        for i in 0..<Int((pill.width - 10) / 2.4) where i % 5 != 4 {
-            for row in 0..<3 where (i + row) % 3 != 0 {
-                disc(ctx, CGPoint(x: pill.minX + 6 + CGFloat(i) * 2.4, y: pill.minY + 4.2 + CGFloat(row) * 2.3), 0.7, .color(.white))
+        let columns = DeckDotMatrix.columns(for: "42:18")
+        let pitch: CGFloat = 1.1
+        let origin = CGPoint(x: pill.midX - CGFloat(columns.count) * pitch / 2, y: pill.midY - 3.5 * pitch)
+        for (x, column) in columns.enumerated() {
+            for y in 0..<7 where column[y] {
+                disc(ctx, CGPoint(x: origin.x + (CGFloat(x) + 0.5) * pitch, y: origin.y + (CGFloat(y) + 0.5) * pitch), 0.45, .color(.white))
             }
         }
         let jog = CGPoint(x: housing.maxX - 9.5, y: housing.midY)

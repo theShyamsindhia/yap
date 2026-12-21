@@ -25,11 +25,12 @@ enum HardwareDeckStyle: String, Codable, CaseIterable, Identifiable, Sendable {
         }
     }
 
-    var subtitle: String {
+    /// What VoiceOver says the style looks like, in place of the picture of it.
+    var spokenDescription: String {
         switch self {
-        case .monolith: return "A black hour platter, a white hub, two lamp rings and round keys."
-        case .teComposer: return "A black glass screen, a speaker grille and square backlit keys."
-        case .alabaster: return "A matte platter lit from its rim, a dot-matrix pill and a jog dial."
+        case .monolith: return "A black hour platter, a white hub, two lamp rings and round keys"
+        case .teComposer: return "A black glass screen, a speaker grille and square keys"
+        case .alabaster: return "A matte platter lit from its rim, a dot-matrix pill and a jog dial"
         }
     }
 
@@ -74,7 +75,7 @@ struct DeckTheme: Equatable {
     let keyTop: Color
     let keyBottom: Color
     let keyInk: Color
-    /// Silk-screened legends on the chassis.
+    /// Legends printed on the chassis.
     let engrave: Color
 
     var chassis: LinearGradient {
@@ -102,7 +103,7 @@ struct DeckTheme: Equatable {
         ink: Color(deckHex: 0xEDEDEA), ink2: Color(deckHex: 0xEDEDEA).opacity(0.62),
         ink3: Color(deckHex: 0xEDEDEA).opacity(0.38),
         well: Color(deckHex: 0x0C0C0D), keyTop: Color(deckHex: 0x29292A), keyBottom: Color(deckHex: 0x1F1F20),
-        keyInk: Color(deckHex: 0xD8D8D5), engrave: Color(deckHex: 0x8E8E8C))
+        keyInk: Color(deckHex: 0xD8D8D5), engrave: Color(deckHex: 0x9A9A98))
 
     /// The same black disc set into bead-blasted silver.
     static let monolithLight = DeckTheme(
@@ -114,7 +115,7 @@ struct DeckTheme: Equatable {
         ink: Color(deckHex: 0x141414), ink2: Color(deckHex: 0x141414).opacity(0.62),
         ink3: Color(deckHex: 0x141414).opacity(0.4),
         well: Color(deckHex: 0xC3C4C2), keyTop: Color.white, keyBottom: Color(deckHex: 0xECECEA),
-        keyInk: Color(deckHex: 0x1C1C1C), engrave: Color(deckHex: 0x6E6F71))
+        keyInk: Color(deckHex: 0x1C1C1C), engrave: Color(deckHex: 0x606163))
 
     /// Dark slate sampler.
     static let teDark = DeckTheme(
@@ -138,7 +139,7 @@ struct DeckTheme: Equatable {
         ink: Color(deckHex: 0x141414), ink2: Color(deckHex: 0x141414).opacity(0.62),
         ink3: Color(deckHex: 0x141414).opacity(0.4),
         well: Color(deckHex: 0xB9BAB8), keyTop: Color(deckHex: 0xF7F7F5), keyBottom: Color(deckHex: 0xE5E5E3),
-        keyInk: Color(deckHex: 0x1C1C1C), engrave: Color(deckHex: 0x6B6C6E))
+        keyInk: Color(deckHex: 0x1C1C1C), engrave: Color(deckHex: 0x5A5B5D))
 
     /// Matte white with frosted panels.
     static let alabasterLight = DeckTheme(
@@ -150,7 +151,7 @@ struct DeckTheme: Equatable {
         ink: Color(deckHex: 0x141414), ink2: Color(deckHex: 0x141414).opacity(0.6),
         ink3: Color(deckHex: 0x141414).opacity(0.38),
         well: Color(deckHex: 0xC6C7C5), keyTop: Color.white, keyBottom: Color(deckHex: 0xEFEFED),
-        keyInk: Color(deckHex: 0x1C1C1C), engrave: Color(deckHex: 0x7C7D7B))
+        keyInk: Color(deckHex: 0x1C1C1C), engrave: Color(deckHex: 0x626361))
 
     /// The same matte stone after dark: smoked graphite, with the rim still lit.
     static let alabasterDark = DeckTheme(

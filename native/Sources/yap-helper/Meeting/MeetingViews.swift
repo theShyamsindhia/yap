@@ -59,9 +59,6 @@ struct MeetingSideNotesPane: View {
                     Text("Notes")
                         .font(.system(size: 12, weight: .semibold))
                     Spacer()
-                    Text("Auto-saved")
-                        .font(.system(size: 10))
-                        .foregroundStyle(.tertiary)
                     if let onCollapse {
                         Button(action: onCollapse) {
                             Image(systemName: "sidebar.right")
@@ -96,9 +93,6 @@ struct MeetingSideNotesPane: View {
                             .font(.system(size: 9.5, weight: .semibold).monospacedDigit())
                             .foregroundStyle(.tertiary)
                         Spacer()
-                        Text("Click a time to play")
-                            .font(.system(size: 9.5))
-                            .foregroundStyle(.tertiary)
                     }
                     .foregroundStyle(.secondary)
                     .padding(.horizontal, 12)
@@ -130,11 +124,7 @@ struct MeetingSideNotesPane: View {
                     .padding(.vertical, 8)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 if notesBinding.wrappedValue.isEmpty {
-                    Text(
-                        isLive
-                            ? "Jot bullets, decisions, or hold \(store.hotkeyDisplay) to dictate notes while on the call…"
-                            : "Add notes, decisions, or action items for this meeting…"
-                    )
+                    Text(isLive ? "Hold \(store.hotkeyDisplay) to dictate" : "Add notes")
                     .font(.system(size: 12))
                     .foregroundStyle(.tertiary)
                     .padding(.horizontal, 13)
@@ -1876,7 +1866,7 @@ struct HomeNotetakerView: View {
             HStack(spacing: 0) {
                 LiveMeetingDeckColumn(
                     store: store, attachments: store.attachments, layout: layout, style: style,
-                    topInset: chromeHeight, dropTargeted: liveDropTargeted,
+                    topInset: chromeHeight,
                     onStop: { stopLiveMeeting() },
                     onOpenPhoto: { deckLightboxPhoto = $0 },
                     onExpand: {
@@ -1930,7 +1920,11 @@ struct HomeNotetakerView: View {
                 .buttonStyle(QuietButtonStyle())
                 .help("Browse saved meetings while recording continues")
 
+                // The deck keeps the clock. Here it stands only without one, or to say who paused.
                 let badgeTint: Color = store.isMeetingPaused ? .orange : .red
+                let pausedByName = store.isMeetingPaused && store.collabRoom.isInLiveRoom
+                    && store.collabRoom.pausedByName?.isEmpty == false
+                if !deckIsFull || pausedByName {
                 HStack(spacing: 5) {
                     Circle()
                         .fill(badgeTint)
@@ -1955,6 +1949,7 @@ struct HomeNotetakerView: View {
                 .padding(.horizontal, 7)
                 .padding(.vertical, 3.5)
                 .background(badgeTint.opacity(scheme == .dark ? 0.22 : 0.12), in: Capsule())
+                }
 
                 Spacer(minLength: 4)
 
@@ -2062,8 +2057,8 @@ struct HomeNotetakerView: View {
                         titleFieldFocused = true
                     } label: {
                         HStack(spacing: 6) {
-                            Text(store.meetingActiveTitle.isEmpty ? "Recording Meeting" : store.meetingActiveTitle)
-                                .font(.system(size: 16, weight: .bold))
+                            Text(store.meetingActiveTitle.isEmpty ? "Meeting" : store.meetingActiveTitle)
+                                .font(.system(size: 16, weight: .semibold))
                                 .foregroundStyle(.primary)
                                 .lineLimit(1)
                             Image(systemName: "pencil")
@@ -2076,18 +2071,12 @@ struct HomeNotetakerView: View {
                     .help("Click to rename meeting")
                 }
 
-                HStack(spacing: 5) {
+                Group {
                     if store.collabRoom.isInLiveRoom {
-                        Text(collabSubtitle)
+                        Text("\(collabSubtitle) · Notes stay on this Mac")
                     } else {
-                        Text(
-                            store.meetingActiveCaptureMode == .dualChannel
-                                ? (store.config.meetingCaptureAuto ? "Auto · Mic + System" : "Online Call · Mic + System")
-                                : "Room Mic"
-                        )
+                        Text(store.meetingActiveCaptureMode == .dualChannel ? "Mic + system audio" : "Room mic")
                     }
-                    Text("·")
-                    Text(store.collabRoom.isInLiveRoom ? "Your notes stay on this Mac" : "Auto-saved to notes.md")
                 }
                 .font(.system(size: 10.5))
                 .foregroundStyle(.secondary)
@@ -2149,7 +2138,7 @@ struct HomeNotetakerView: View {
                                 }
                             }
                         ),
-                        placeholder: "Jot bullets, decisions, or hold \(store.hotkeyDisplay) to dictate notes while on the call…"
+                        placeholder: "Add notes"
                     )
                     Rectangle().fill(Surface.faintHairline(scheme)).frame(height: 0.5)
                     HStack(spacing: 7) {
@@ -2170,14 +2159,17 @@ struct HomeNotetakerView: View {
                         .buttonStyle(ChipButtonStyle(selected: false))
                         .help("Start a new line stamped with the meeting clock")
                         .accessibilityLabel("Insert timestamp")
-                        Button {
-                            store.onAddMeetingMoment?(false)
-                        } label: {
-                            Label("Bookmark", systemImage: "bookmark")
-                                .font(.system(size: 10, weight: .medium))
+                        // With the deck drawn in full, this is its Mark key.
+                        if !deckIsFull {
+                            Button {
+                                store.onAddMeetingMoment?(false)
+                            } label: {
+                                Label("Bookmark", systemImage: "bookmark")
+                                    .font(.system(size: 10, weight: .medium))
+                            }
+                            .buttonStyle(ChipButtonStyle(selected: false))
+                            .help("Bookmark this moment; Yap drafts a one-line note from what was said")
                         }
-                        .buttonStyle(ChipButtonStyle(selected: false))
-                        .help("Bookmark this moment; Yap drafts a one-line note from what was said")
                         Spacer(minLength: 8)
                         HStack(spacing: 5) {
                             Text(store.hotkeyDisplay)
@@ -2192,7 +2184,7 @@ struct HomeNotetakerView: View {
                                     RoundedRectangle(cornerRadius: 4, style: .continuous)
                                         .strokeBorder(Surface.hairline(scheme), lineWidth: 0.5)
                                 )
-                            Text("Dictate a note")
+                            Text("Dictate")
                                 .font(.system(size: 10.5))
                                 .foregroundStyle(.secondary)
                         }
@@ -2207,8 +2199,8 @@ struct HomeNotetakerView: View {
                             if store.meetingLiveSegments.isEmpty {
                                 Text(
                                     store.isMeetingPaused
-                                        ? "Recording paused — click Resume when you’re ready to continue."
-                                        : "Listening… Live preview updates every few seconds while raw audio streams safely to disk."
+                                        ? "Paused"
+                                        : "Listening…"
                                 )
                                     .font(.system(size: 12))
                                     .foregroundStyle(.secondary)
@@ -2584,7 +2576,7 @@ struct HomeNotetakerView: View {
                                         .frame(width: 1, height: 11)
                                 }
                                 Text(moodReadout)
-                                    .font(.system(size: 10.5, design: .monospaced))
+                                    .font(.system(size: 11.5))
                                     .foregroundStyle(coverAccent)
                                     .lineLimit(1)
                             }
@@ -2696,7 +2688,8 @@ struct HomeNotetakerView: View {
                     },
                     coverPalette: effectivePaletteForDeck,
                     accentOverride: effectivePaletteForDeck?.accentColor(for: scheme),
-                    paletteBorderOverride: effectivePaletteForDeck?.hairlineColor(for: scheme)
+                    paletteBorderOverride: effectivePaletteForDeck?.hairlineColor(for: scheme),
+                    showsTransport: deckLayout == .rail
                 )
                 .padding(.horizontal, 13)
                 .padding(.bottom, 8)
@@ -2977,7 +2970,7 @@ struct HomeNotetakerView: View {
                             store.onSaveMeetingNotes?(doc.id, next)
                         }
                     ),
-                    placeholder: "Add notes, decisions, or action items for this meeting…"
+                    placeholder: "Add notes"
                 )
             }
         }

@@ -2,14 +2,14 @@ import SwiftUI
 
 // MARK: - Hardware deck parts (keys, lamps, grille, screen, dot matrix, dial drawing)
 
-/// A silk-screened legend: small capitals in the monospaced face, letter-spaced.
+/// A legend printed on a deck: a short word in the system face, digits in fixed widths.
 struct DeckLegend: View {
     let text: String
-    var size: CGFloat = 8.5
+    var size: CGFloat = 10.5
     var color: Color
     var weight: Font.Weight = .medium
 
-    init(_ text: String, size: CGFloat = 8.5, color: Color, weight: Font.Weight = .medium) {
+    init(_ text: String, size: CGFloat = 10.5, color: Color, weight: Font.Weight = .medium) {
         self.text = text
         self.size = size
         self.color = color
@@ -17,9 +17,8 @@ struct DeckLegend: View {
     }
 
     var body: some View {
-        Text(text.uppercased())
-            .font(.deckMono(size, weight))
-            .tracking(size * 0.09)
+        Text(text)
+            .font(.deckUI(size, weight).monospacedDigit())
             .foregroundStyle(color)
             .lineLimit(1)
             .fixedSize()
@@ -48,6 +47,7 @@ struct DeckSeam: View {
     }
 }
 
+/// A lamp. It is lit only by something that is happening now: recording, muted, paused.
 struct DeckLED: View {
     let deck: DeckTheme
     var color: Color = DeckLamp.orange
@@ -64,8 +64,7 @@ struct DeckLED: View {
                     .frame(width: size * 0.34, height: size * 0.34)
                     .offset(x: -size * 0.13, y: -size * 0.13)
             )
-            .shadow(color: on ? color.opacity(0.95) : .clear, radius: size * 0.6)
-            .shadow(color: on ? color.opacity(0.5) : .clear, radius: size * 1.5)
+            .shadow(color: on ? color.opacity(0.7) : .clear, radius: size * 0.6)
             .accessibilityHidden(true)
     }
 }
@@ -95,156 +94,149 @@ struct DeckGrille: View {
     }
 }
 
-enum DeckPadTone: Equatable { case plain, ivory, orange, grey, ink }
-
-/// A square key in its pocket, with an optional lamp above and a legend below. It is a real
-/// button: it travels when pressed, and dims when there is nothing for it to do.
-struct DeckPad: View {
-    let deck: DeckTheme
+/// One key of a deck, however the deck in use draws it: what is printed on it, what VoiceOver
+/// says for it, and what it does. The printed word is short; the spoken one says the whole thing.
+struct DeckKey {
     let label: String
-    var symbol: String? = nil
-    var tone: DeckPadTone = .plain
-    var led: Color? = nil
-    var ledOn = false
-    var sub: String? = nil
-    var height: CGFloat = 62
-    var help: String = ""
+    let spoken: String
+    let symbol: String
+    /// A value shown on the key in place of its symbol, such as the playback speed.
+    var face: String? = nil
+    let help: String
+    /// Backlit: what this key switches is happening right now.
+    var lit = false
     var enabled = true
+    /// How many times it was used, shown quietly on a square key. Zero shows nothing.
+    var count = 0
     let action: () -> Void
+}
+
+private struct DeckKeyGlyph: View {
+    let key: DeckKey
+    let size: CGFloat
+    let ink: Color
 
     var body: some View {
-        VStack(spacing: 5) {
-            if let led {
-                DeckLED(deck: deck, color: led, on: ledOn && enabled).frame(height: 8)
-            }
-            Button(action: action) { EmptyView() }
-                .buttonStyle(DeckPadButtonStyle(deck: deck, label: label, symbol: symbol, tone: tone, height: height))
-                .disabled(!enabled)
-                .help(help)
-                .accessibilityLabel(label.replacingOccurrences(of: "\n", with: " ").capitalized)
-            if let sub {
-                DeckLegend(sub, size: 7.5, color: deck.engrave)
+        Group {
+            if let face = key.face {
+                Text(face).font(.deckUI(size * 0.94, .semibold).monospacedDigit()).fixedSize()
+            } else {
+                Image(systemName: key.symbol).font(.system(size: size, weight: .medium))
             }
         }
+        .foregroundStyle(key.lit ? DeckLamp.orange : ink)
+        .shadow(color: key.lit ? DeckLamp.orange.opacity(0.55) : .clear, radius: 4)
     }
 }
 
-struct DeckPadButtonStyle: ButtonStyle {
+private extension View {
+    func deckKeyBehaviour(_ key: DeckKey) -> some View {
+        disabled(!key.enabled).help(key.help).accessibilityLabel(key.spoken)
+    }
+}
+
+/// A square key in its pocket. It is a real button: it travels when pressed, and dims when there
+/// is nothing for it to do. One key of a deck may be the orange one.
+struct DeckPad: View {
     let deck: DeckTheme
-    let label: String
-    var symbol: String? = nil
-    var tone: DeckPadTone = .plain
-    var height: CGFloat = 62
+    let key: DeckKey
+    var accent = false
+    var height: CGFloat = 64
+
+    var body: some View {
+        Button(action: key.action) { EmptyView() }
+            .buttonStyle(DeckPadButtonStyle(deck: deck, key: key, accent: accent, height: height))
+            .deckKeyBehaviour(key)
+    }
+}
+
+private struct DeckPadButtonStyle: ButtonStyle {
+    let deck: DeckTheme
+    let key: DeckKey
+    let accent: Bool
+    let height: CGFloat
 
     @Environment(\.isEnabled) private var isEnabled
 
-    private var top: Color {
-        switch tone {
-        case .plain: return deck.keyTop
-        case .ivory: return Color(deckHex: 0xF3F0E8)
-        case .orange: return Color(red: 1, green: 0.42, blue: 0.19)
-        case .grey: return Color(deckHex: 0x8B8E91)
-        case .ink: return Color(deckHex: 0x303030)
-        }
-    }
-
-    private var bottom: Color {
-        switch tone {
-        case .plain: return deck.keyBottom
-        case .ivory: return Color(deckHex: 0xDEDAD0)
-        case .orange: return Color(red: 0.93, green: 0.3, blue: 0.08)
-        case .grey: return Color(deckHex: 0x74777A)
-        case .ink: return Color(deckHex: 0x1C1C1C)
-        }
-    }
-
-    private var ink: Color {
-        switch tone {
-        case .plain: return deck.keyInk
-        case .ivory: return Color(deckHex: 0x1C1C1C)
-        case .orange, .grey, .ink: return .white
-        }
-    }
-
     func makeBody(configuration: Configuration) -> some View {
         let pressed = configuration.isPressed
-        return ZStack(alignment: .topLeading) {
-            RoundedRectangle(cornerRadius: 7, style: .continuous)
+        let top = accent ? Color(red: 1, green: 0.42, blue: 0.19) : deck.keyTop
+        let bottom = accent ? Color(red: 0.93, green: 0.3, blue: 0.08) : deck.keyBottom
+        let ink = accent ? Color.white : deck.keyInk
+        return ZStack {
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
                 .fill(deck.well)
-            RoundedRectangle(cornerRadius: 5, style: .continuous)
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
                 .fill(LinearGradient(colors: pressed ? [bottom, top] : [top, bottom], startPoint: .top, endPoint: .bottom))
                 .overlay(
-                    RoundedRectangle(cornerRadius: 5, style: .continuous)
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
                         .strokeBorder(
                             LinearGradient(
-                                colors: [Color.white.opacity(deck.dark ? 0.2 : 0.9), Color.white.opacity(0)],
+                                colors: [Color.white.opacity(accent ? 0.35 : (deck.dark ? 0.16 : 0.9)), Color.white.opacity(0)],
                                 startPoint: .top, endPoint: .center),
                             lineWidth: 1)
                         .opacity(pressed ? 0.4 : 1)
                 )
-                .shadow(color: .black.opacity(deck.dark ? 0.6 : 0.2), radius: pressed ? 0.4 : 1.2, y: pressed ? 0.4 : 1.6)
-                .padding(3)
+                .shadow(color: .black.opacity(deck.dark ? 0.5 : 0.16), radius: pressed ? 0.4 : 1.2, y: pressed ? 0.4 : 1.4)
+                .padding(2.5)
                 .offset(y: pressed ? 0.8 : 0)
             VStack(alignment: .leading, spacing: 0) {
-                VStack(alignment: .leading, spacing: 2) {
-                    ForEach(Array(label.components(separatedBy: "\n").enumerated()), id: \.offset) { _, line in
-                        DeckLegend(line, size: 8.5, color: ink, weight: .semibold)
-                    }
-                }
+                DeckLegend(key.label, size: 11, color: ink, weight: .semibold)
                 Spacer(minLength: 0)
-                if let symbol {
-                    HStack {
-                        Spacer(minLength: 0)
-                        Image(systemName: symbol)
-                            .font(.system(size: 13, weight: .medium))
-                            .foregroundStyle(ink.opacity(0.82))
-                    }
+                HStack(alignment: .lastTextBaseline, spacing: 0) {
+                    if key.count > 0 { DeckLegend("\(key.count)", size: 11, color: ink.opacity(0.6)) }
+                    Spacer(minLength: 0)
+                    DeckKeyGlyph(key: key, size: 13.5, ink: ink.opacity(0.85))
                 }
             }
-            .padding(.horizontal, 10)
-            .padding(.top, 10)
-            .padding(.bottom, 9)
+            .padding(10)
             .offset(y: pressed ? 0.8 : 0)
         }
         .frame(maxWidth: .infinity)
         .frame(height: height)
         .opacity(isEnabled ? 1 : 0.45)
-        .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+        .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
         .animation(.easeOut(duration: 0.08), value: pressed)
     }
 }
 
-/// A round matte key in a recessed pocket, legend beneath.
+/// A round matte key in a recessed pocket, its legend beneath.
 struct DeckRoundKey: View {
     let deck: DeckTheme
-    let label: String
-    let symbol: String
-    var led: Color? = nil
-    var ledOn = false
+    let key: DeckKey
     var size: CGFloat = 50
-    var help: String = ""
-    var enabled = true
-    let action: () -> Void
 
     var body: some View {
-        VStack(spacing: 8) {
-            Button(action: action) { EmptyView() }
-                .buttonStyle(DeckRoundKeyButtonStyle(deck: deck, symbol: symbol, size: size))
-                .disabled(!enabled)
-                .help(help)
-                .accessibilityLabel(label.capitalized)
-            HStack(spacing: 5) {
-                if let led { DeckLED(deck: deck, color: led, on: ledOn && enabled, size: 4) }
-                DeckLegend(label, size: 8.5, color: deck.engrave, weight: .semibold)
+        VStack(spacing: 7) {
+            Button(action: key.action) { EmptyView() }
+                .buttonStyle(DeckRoundKeyButtonStyle(deck: deck, key: key, size: size))
+                .deckKeyBehaviour(key)
+            DeckLegend(key.label, color: deck.engrave)
+                .opacity(key.enabled ? 1 : 0.5)
+                .accessibilityHidden(true)
+        }
+    }
+}
+
+/// Round keys in equal columns, so rows line up whatever their legends say.
+struct DeckRoundKeyRow: View {
+    let deck: DeckTheme
+    let keys: [DeckKey]
+    var size: CGFloat = 50
+
+    var body: some View {
+        HStack(spacing: 0) {
+            ForEach(Array(keys.enumerated()), id: \.offset) { _, key in
+                DeckRoundKey(deck: deck, key: key, size: size).frame(maxWidth: .infinity)
             }
         }
     }
 }
 
-struct DeckRoundKeyButtonStyle: ButtonStyle {
+private struct DeckRoundKeyButtonStyle: ButtonStyle {
     let deck: DeckTheme
-    let symbol: String
-    var size: CGFloat = 50
+    let key: DeckKey
+    let size: CGFloat
 
     @Environment(\.isEnabled) private var isEnabled
 
@@ -253,13 +245,12 @@ struct DeckRoundKeyButtonStyle: ButtonStyle {
         return ZStack {
             Circle()
                 .fill(deck.well)
-                .frame(width: size + 10, height: size + 10)
                 .overlay(
                     Circle().strokeBorder(
                         LinearGradient(
-                            colors: [Color.black.opacity(deck.dark ? 0.7 : 0.22), Color.white.opacity(deck.dark ? 0.1 : 0.8)],
+                            colors: [Color.black.opacity(deck.dark ? 0.6 : 0.16), Color.white.opacity(deck.dark ? 0.08 : 0.8)],
                             startPoint: .top, endPoint: .bottom),
-                        lineWidth: 1)
+                        lineWidth: 0.75)
                 )
             Circle()
                 .fill(
@@ -267,72 +258,84 @@ struct DeckRoundKeyButtonStyle: ButtonStyle {
                         colors: pressed ? [deck.keyBottom, deck.keyTop] : [deck.keyTop, deck.keyBottom],
                         startPoint: .top, endPoint: .bottom)
                 )
-                .frame(width: size, height: size)
                 .overlay(
                     Circle().strokeBorder(
                         LinearGradient(
-                            colors: [Color.white.opacity(deck.dark ? 0.16 : 0.9), Color.white.opacity(0)],
+                            colors: [Color.white.opacity(deck.dark ? 0.14 : 0.9), Color.white.opacity(0)],
                             startPoint: .top, endPoint: .center),
                         lineWidth: 1)
                     .opacity(pressed ? 0.4 : 1)
                 )
-                .shadow(color: .black.opacity(deck.dark ? 0.6 : 0.2), radius: pressed ? 0.6 : 2, y: pressed ? 0.5 : 2)
+                .shadow(color: .black.opacity(deck.dark ? 0.5 : 0.16), radius: pressed ? 0.6 : 1.8, y: pressed ? 0.5 : 1.8)
+                .padding(3.5)
                 .offset(y: pressed ? 0.8 : 0)
-            Image(systemName: symbol)
-                .font(.system(size: size * 0.3, weight: .medium))
-                .foregroundStyle(deck.keyInk)
+            DeckKeyGlyph(key: key, size: size * 0.31, ink: deck.keyInk)
                 .offset(y: pressed ? 0.8 : 0)
         }
-        .frame(width: size + 10, height: size + 10)
+        .frame(width: size + 7, height: size + 7)
         .opacity(isEnabled ? 1 : 0.45)
         .contentShape(Circle())
         .animation(.easeOut(duration: 0.08), value: pressed)
     }
 }
 
-/// A rotary knob: skirt, cap and one index line. It shows a level; it is not turned by hand.
-struct DeckKnob: View {
+/// A small key for a deck folded to a rail: round on the disc decks, square on the sampler.
+struct DeckRailKey: View {
     let deck: DeckTheme
-    var tone: DeckPadTone = .plain
-    var size: CGFloat = 50
-    /// Where the index points, in degrees clockwise from twelve o'clock.
-    var angle: Double = -40
-
-    private var colors: [Color] {
-        switch tone {
-        case .orange: return [Color(red: 1, green: 0.45, blue: 0.22), Color(red: 0.9, green: 0.28, blue: 0.07)]
-        case .ivory: return [Color(deckHex: 0xF7F5EF), Color(deckHex: 0xD9D5CB)]
-        default: return deck.dark ? [Color(deckHex: 0x3D4145), Color(deckHex: 0x222528)] : [Color.white, Color(deckHex: 0xE2E2E0)]
-        }
-    }
-
-    private var index: Color {
-        switch tone {
-        case .orange: return .white
-        case .ivory: return Color(deckHex: 0x1C1C1C)
-        default: return deck.dark ? Color(deckHex: 0xECEAE4) : Color(deckHex: 0x1C1C1C)
-        }
-    }
+    let key: DeckKey
 
     var body: some View {
-        ZStack {
-            Circle().fill(deck.well).frame(width: size + 8, height: size + 8)
-            Circle()
-                .fill(LinearGradient(colors: colors, startPoint: .top, endPoint: .bottom))
-                .frame(width: size, height: size)
-                .shadow(color: .black.opacity(deck.dark ? 0.6 : 0.25), radius: 3, y: 3)
-            Circle()
-                .fill(LinearGradient(colors: [colors[0], colors[1]], startPoint: .bottom, endPoint: .top))
-                .frame(width: size * 0.6, height: size * 0.6)
-                .overlay(Circle().strokeBorder(Color.white.opacity(deck.dark ? 0.1 : 0.7), lineWidth: 0.5))
-            Capsule()
-                .fill(index)
-                .frame(width: 2, height: size * 0.17)
-                .offset(y: -size * 0.385)
-                .rotationEffect(.degrees(angle))
+        Button(action: key.action) { EmptyView() }
+            .buttonStyle(DeckRailKeyButtonStyle(deck: deck, key: key))
+            .deckKeyBehaviour(key)
+    }
+}
+
+private struct DeckRailKeyButtonStyle: ButtonStyle {
+    let deck: DeckTheme
+    let key: DeckKey
+
+    @Environment(\.isEnabled) private var isEnabled
+
+    func makeBody(configuration: Configuration) -> some View {
+        let pressed = configuration.isPressed
+        let radius: CGFloat = deck.style == .teComposer ? 6 : 17
+        return ZStack {
+            RoundedRectangle(cornerRadius: radius + 2, style: .continuous).fill(deck.well)
+            RoundedRectangle(cornerRadius: radius, style: .continuous)
+                .fill(
+                    LinearGradient(
+                        colors: pressed ? [deck.keyBottom, deck.keyTop] : [deck.keyTop, deck.keyBottom],
+                        startPoint: .top, endPoint: .bottom))
+                .shadow(color: .black.opacity(deck.dark ? 0.5 : 0.16), radius: pressed ? 0.4 : 1.2, y: pressed ? 0.3 : 1.2)
+                .padding(2.5)
+                .offset(y: pressed ? 0.6 : 0)
+            DeckKeyGlyph(key: key, size: 11.5, ink: deck.keyInk)
+                .offset(y: pressed ? 0.6 : 0)
         }
-        .frame(width: size + 8, height: size + 8)
-        .accessibilityHidden(true)
+        .frame(width: 36, height: 36)
+        .opacity(isEnabled ? 1 : 0.45)
+        .contentShape(Rectangle())
+        .animation(.easeOut(duration: 0.08), value: pressed)
+    }
+}
+
+/// Opens a folded deck again.
+struct DeckExpandButton: View {
+    let deck: DeckTheme
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: "sidebar.left")
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(deck.engrave)
+                .frame(width: 30, height: 20)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(DeckGlyphButtonStyle())
+        .help("Open the \(deck.style.title) deck")
+        .accessibilityLabel("Open deck")
     }
 }
 
@@ -505,105 +508,6 @@ struct DeckDotMatrix: View {
     ]
 }
 
-/// Lettering set around a circle, centred on `centre` degrees clockwise from twelve o'clock.
-struct DeckArcText: View {
-    let text: String
-    let radius: CGFloat
-    var centre: Double = 0
-    var step: Double = 3.2
-    var size: CGFloat = 7
-    var color: Color
-
-    var body: some View {
-        let chars = Array(text.uppercased())
-        let start = centre - step * Double(chars.count - 1) / 2
-        ZStack {
-            ForEach(0..<chars.count, id: \.self) { i in
-                Text(String(chars[i]))
-                    .font(.deckMono(size, .medium))
-                    .foregroundStyle(color)
-                    .fixedSize()
-                    .offset(y: -radius)
-                    .rotationEffect(.degrees(start + step * Double(i)))
-            }
-        }
-        .frame(width: radius * 2, height: radius * 2)
-        .accessibilityHidden(true)
-    }
-}
-
-struct DeckStatusPill: View {
-    let deck: DeckTheme
-    let text: String
-    var color: Color = DeckLamp.green
-    var lit = true
-
-    var body: some View {
-        HStack(spacing: 4.5) {
-            Circle()
-                .fill(lit ? color : deck.ink3)
-                .frame(width: 4.5, height: 4.5)
-                .shadow(color: lit ? color.opacity(0.8) : .clear, radius: 2)
-            DeckLegend(text, size: 7.5, color: deck.ink2, weight: .semibold)
-        }
-        .padding(.horizontal, 6.5)
-        .padding(.vertical, 3.5)
-        .background(Capsule().fill(deck.ink.opacity(deck.dark ? 0.08 : 0.06)))
-        .overlay(Capsule().strokeBorder(deck.ink.opacity(0.08), lineWidth: 0.5))
-        .fixedSize()
-    }
-}
-
-/// Four solid corner marks, as on a viewfinder or a card pocket.
-struct DeckCornerMarks: View {
-    var color: Color
-    var length: CGFloat = 12
-    var width: CGFloat = 1.5
-    var radius: CGFloat = 10
-
-    var body: some View {
-        GeometryReader { geo in
-            let w = geo.size.width
-            let h = geo.size.height
-            Path { p in
-                for (cx, cy, sx, sy) in [(0.0, 0.0, 1.0, 1.0), (w, 0.0, -1.0, 1.0), (0.0, h, 1.0, -1.0), (w, h, -1.0, -1.0)] {
-                    p.move(to: CGPoint(x: cx, y: cy + sy * (radius + length)))
-                    p.addLine(to: CGPoint(x: cx, y: cy + sy * radius))
-                    p.addQuadCurve(to: CGPoint(x: cx + sx * radius, y: cy), control: CGPoint(x: cx, y: cy))
-                    p.addLine(to: CGPoint(x: cx + sx * (radius + length), y: cy))
-                }
-            }
-            .stroke(color, style: StrokeStyle(lineWidth: width, lineCap: .round))
-        }
-        .allowsHitTesting(false)
-        .accessibilityHidden(true)
-    }
-}
-
-/// A slotted screw head.
-struct DeckScrew: View {
-    let deck: DeckTheme
-    var size: CGFloat = 13
-
-    var body: some View {
-        Circle()
-            .fill(
-                LinearGradient(
-                    colors: deck.dark ? [Color(deckHex: 0x8D9195), Color(deckHex: 0x5C6064)] : [Color.white, Color(deckHex: 0xCFD0CE)],
-                    startPoint: .top, endPoint: .bottom)
-            )
-            .frame(width: size, height: size)
-            .overlay(Circle().strokeBorder(Color.black.opacity(0.35), lineWidth: 0.5))
-            .overlay(
-                Image(systemName: "asterisk")
-                    .font(.system(size: size * 0.55, weight: .heavy))
-                    .foregroundStyle(Color.black.opacity(deck.dark ? 0.55 : 0.35))
-            )
-            .shadow(color: .black.opacity(0.4), radius: 0.5, y: 0.5)
-            .accessibilityHidden(true)
-    }
-}
-
 /// Ticks, arcs and dot rings drawn about a centre. Angles are clockwise from twelve o'clock.
 struct DeckDial {
     let ctx: GraphicsContext
@@ -633,15 +537,15 @@ struct DeckDial {
     }
 }
 
-/// The capsule housing: a black dot-matrix pill beside a jog dial. The pill is black glass in
-/// both appearances; the housing and the dial follow the chassis.
-struct DeckPillAndDial: View {
+/// The capsule housing: a black dot-matrix pill, with a jog dial beside it where a deck has one.
+/// The pill is black glass in both appearances; the housing and the dial follow the chassis.
+struct DeckPill: View {
     let deck: DeckTheme
     let text: String
     var pillWidth: CGFloat = 226
-    var pitch: CGFloat = 2.5
+    var pitch: CGFloat = 3
     /// What the four sides of the jog dial do, and what its hub does.
-    var dial: DeckJogDial.Actions
+    var dial: DeckJogDial.Actions? = nil
 
     var body: some View {
         HStack(spacing: 12) {
@@ -649,15 +553,14 @@ struct DeckPillAndDial: View {
                 Capsule().fill(Color.black)
                 Capsule()
                     .strokeBorder(
-                        LinearGradient(colors: [Color.white.opacity(0.22), Color.white.opacity(0.04)], startPoint: .top, endPoint: .bottom),
+                        LinearGradient(colors: [Color.white.opacity(0.18), Color.white.opacity(0.04)], startPoint: .top, endPoint: .bottom),
                         lineWidth: 1)
                 DeckDotMatrix(text: text, pitch: pitch)
-                    .shadow(color: Color.white.opacity(0.35), radius: 1.5)
             }
             .frame(width: pillWidth, height: 58)
-            DeckJogDial(deck: deck, size: 66, actions: dial)
+            if let dial { DeckJogDial(deck: deck, size: 66, actions: dial) }
         }
-        .padding(9)
+        .padding(dial == nil ? 6 : 9)
         .background(
             Capsule()
                 .fill(
@@ -672,7 +575,7 @@ struct DeckPillAndDial: View {
                 LinearGradient(
                     colors: deck.dark
                         ? [Color.black.opacity(0.7), Color.white.opacity(0.1)]
-                        : [Color.black.opacity(0.16), Color.white],
+                        : [Color.black.opacity(0.14), Color.white],
                     startPoint: .top, endPoint: .bottom),
                 lineWidth: 1)
         )
@@ -701,7 +604,7 @@ struct DeckJogDial: View {
     let actions: Actions
 
     var body: some View {
-        let glyph = deck.dark ? Color.white.opacity(0.6) : Color.black.opacity(0.42)
+        let glyph = deck.dark ? Color.white.opacity(0.66) : Color.black.opacity(0.55)
         ZStack {
             Circle()
                 .fill(
@@ -713,7 +616,7 @@ struct DeckJogDial: View {
             ForEach(Array([actions.left, actions.up, actions.right, actions.down].enumerated()), id: \.offset) { i, side in
                 Button(action: side.action) {
                     Image(systemName: side.symbol)
-                        .font(.system(size: size * 0.1, weight: .bold))
+                        .font(.system(size: size * 0.115, weight: .semibold))
                         .foregroundStyle(glyph)
                         .frame(width: size * 0.3, height: size * 0.3)
                         .contentShape(Rectangle())
@@ -736,7 +639,7 @@ struct DeckJogDial: View {
                     .overlay(Circle().strokeBorder(deck.dark ? Color.white.opacity(0.12) : Color.black.opacity(0.1), lineWidth: 0.75))
                     .overlay(
                         Image(systemName: actions.hub.symbol)
-                            .font(.system(size: size * 0.13, weight: .bold))
+                            .font(.system(size: size * 0.16, weight: .medium))
                             .foregroundStyle(glyph)
                     )
                     .contentShape(Circle())
@@ -762,41 +665,45 @@ struct DeckGlyphButtonStyle: ButtonStyle {
     }
 }
 
-/// A row of meter lamps for one source.
-struct DeckMeterRow: View {
+/// A row of meter lamps: how loud something is right now.
+struct DeckMeter: View {
     let deck: DeckTheme
-    let name: String
-    let symbol: String
     /// `0...1`.
     let level: Float
     var segments = 14
-    /// Greyed, with no lamps lit: the source is not there.
-    var present = true
-    /// The top three lamps are red, as on a level that is too hot. A meter of something that
-    /// cannot be too loud (how lately an iPhone synced) leaves them plain.
-    var showsPeak = true
 
     var body: some View {
-        let lit = present ? DeckLevelMath.litSegments(level, of: segments) : 0
-        HStack(spacing: 8) {
-            Image(systemName: symbol)
-                .font(.system(size: 10.5, weight: .medium))
-                .foregroundStyle(deck.ink2)
-                .frame(width: 16)
-            DeckLegend(name, size: 8.5, color: deck.ink2, weight: .semibold)
-            Spacer(minLength: 6)
-            HStack(spacing: 2.5) {
-                ForEach(0..<segments, id: \.self) { i in
-                    RoundedRectangle(cornerRadius: 1)
-                        .fill(i < lit ? (showsPeak && i >= segments - 3 ? DeckLamp.red : deck.ink) : deck.ink.opacity(0.1))
-                        .frame(width: 5, height: 9)
-                }
+        let lit = DeckLevelMath.litSegments(level, of: segments)
+        HStack(spacing: 2.5) {
+            ForEach(0..<segments, id: \.self) { i in
+                RoundedRectangle(cornerRadius: 1)
+                    .fill(i < lit ? (i >= segments - 3 ? DeckLamp.red : deck.ink) : deck.ink.opacity(0.12))
+                    .frame(width: 5, height: 9)
             }
         }
-        .opacity(present ? 1 : 0.5)
+        .accessibilityHidden(true)
+    }
+}
+
+/// Something a deck listens to: its glyph, its name, and how it is doing at the trailing edge.
+struct DeckSourceRow<Trailing: View>: View {
+    let deck: DeckTheme
+    let name: String
+    let symbol: String
+    @ViewBuilder var trailing: Trailing
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Image(systemName: symbol)
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(deck.engrave)
+                .frame(width: 16)
+            DeckLegend(name, size: 11.5, color: deck.ink2)
+            Spacer(minLength: 6)
+            trailing
+        }
+        .frame(height: 16)
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel("\(name) level")
-        .accessibilityValue(present ? "\(Int(level * 100)) percent" : "Not connected")
     }
 }
 

@@ -62,7 +62,56 @@ public enum YapKeyLayoutEngine {
 
     // MARK: Layout
 
+    private final class LayoutCache: @unchecked Sendable {
+        static let shared = LayoutCache()
+        private static let maxEntries = 16
+
+        private let lock = NSLock()
+        private var entries: [YapKeyLayoutRequest: YapKeyLayoutSnapshot] = [:]
+        private var order: [YapKeyLayoutRequest] = []
+
+        func get(_ request: YapKeyLayoutRequest) -> YapKeyLayoutSnapshot? {
+            lock.lock()
+            defer { lock.unlock() }
+            return entries[request]
+        }
+
+        func store(_ snapshot: YapKeyLayoutSnapshot, for request: YapKeyLayoutRequest) {
+            lock.lock()
+            defer { lock.unlock() }
+            if entries[request] == nil {
+                order.append(request)
+                if order.count > Self.maxEntries {
+                    let evicted = order.removeFirst()
+                    entries[evicted] = nil
+                }
+            }
+            entries[request] = snapshot
+        }
+
+        func purge() {
+            lock.lock()
+            entries.removeAll(keepingCapacity: false)
+            order.removeAll(keepingCapacity: false)
+            lock.unlock()
+        }
+    }
+
+    /// Drops cached layout snapshots (e.g. on memory warning).
+    public static func purgeLayoutCache() {
+        LayoutCache.shared.purge()
+    }
+
     public static func layout(_ request: YapKeyLayoutRequest) -> YapKeyLayoutSnapshot {
+        if let cached = LayoutCache.shared.get(request) {
+            return cached
+        }
+        let built = computeLayout(request)
+        LayoutCache.shared.store(built, for: request)
+        return built
+    }
+
+    private static func computeLayout(_ request: YapKeyLayoutRequest) -> YapKeyLayoutSnapshot {
         let width = max(request.availableWidth, 0)
         let layer = request.keyboardType.resolvedLayer(request.layer)
         var metrics = YapKeyboardMetrics.resolve(availableWidth: width, isCompactLandscape: request.isCompactLandscape)

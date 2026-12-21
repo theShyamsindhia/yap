@@ -234,26 +234,36 @@ public enum YapKeyboardEditDistance {
     /// Only the checker's first guesses are considered, weighted by rank.
     public static let rankFactors = [1.0, 0.85, 0.72]
 
-    private static let keyCenters: [Character: (x: Double, y: Double)] = {
-        var centers: [Character: (x: Double, y: Double)] = [:]
+    private static let keyCenters: [(x: Double, y: Double)] = {
+        var centers = Array(repeating: (x: Double.nan, y: Double.nan), count: 26)
         // Each row is centred under the ten keys of the top row.
         let rows: [(keys: String, offset: Double)] = [
             ("qwertyuiop", 0.5), ("asdfghjkl", 1.0), ("zxcvbnm", 2.0)
         ]
         for (row, entry) in rows.enumerated() {
-            for (column, key) in entry.keys.enumerated() {
-                centers[key] = (Double(column) + entry.offset, Double(row))
+            for (column, ascii) in entry.keys.utf8.enumerated() {
+                centers[Int(ascii) - 97] = (Double(column) + entry.offset, Double(row))
             }
         }
         return centers
     }()
 
+    @inline(__always)
+    private static func asciiLetterIndex(_ character: Character) -> Int? {
+        guard let ascii = character.asciiValue else { return nil }
+        if ascii >= 97 && ascii <= 122 { return Int(ascii) - 97 }
+        if ascii >= 65 && ascii <= 90 { return Int(ascii) - 65 }
+        return nil
+    }
+
     /// Whether two letters sit on neighbouring keys.
     public static func areAdjacent(_ first: Character, _ second: Character) -> Bool {
         guard first != second,
-              let a = keyCenters[Character(first.lowercased())],
-              let b = keyCenters[Character(second.lowercased())]
+              let ai = asciiLetterIndex(first),
+              let bi = asciiLetterIndex(second)
         else { return false }
+        let a = keyCenters[ai]
+        let b = keyCenters[bi]
         let dx = a.x - b.x
         let dy = a.y - b.y
         return dx * dx + dy * dy <= 1.45 * 1.45
@@ -262,22 +272,34 @@ public enum YapKeyboardEditDistance {
     /// The cost of turning what was typed into `candidate`. Case and apostrophe style are
     /// ignored.
     public static func cost(typed: String, candidate: String) -> Double {
-        let a = Array(normalized(typed))
-        let b = Array(normalized(candidate))
-        if a == b { return 0 }
-
-        func insertion(_ character: Character) -> Double {
-            character == "'" ? apostropheInsertionCost : insertionOrDeletionCost
+        let normA = normalized(typed)
+        let normB = normalized(candidate)
+        if normA == normB { return 0 }
+        let a = Array(normA)
+        let b = Array(normB)
+        let n = a.count
+        let m = b.count
+        if n == 0 {
+            var total = 0.0
+            for ch in b { total += (ch == "'" ? apostropheInsertionCost : insertionOrDeletionCost) }
+            return total
+        }
+        if m == 0 {
+            return Double(n) * insertionOrDeletionCost
         }
 
-        var table = Array(repeating: Array(repeating: 0.0, count: b.count + 1), count: a.count + 1)
-        for i in 0...a.count { table[i][0] = Double(i) * insertionOrDeletionCost }
-        for j in stride(from: 1, through: b.count, by: 1) {
-            table[0][j] = table[0][j - 1] + insertion(b[j - 1])
+        // Single flat DP buffer instead of n+1 separate heap arrays.
+        let strideLen = m + 1
+        var table = Array(repeating: 0.0, count: (n + 1) * strideLen)
+        for i in 1...n { table[i * strideLen] = Double(i) * insertionOrDeletionCost }
+        for j in 1...m {
+            table[j] = table[j - 1] + (b[j - 1] == "'" ? apostropheInsertionCost : insertionOrDeletionCost)
         }
-        for i in stride(from: 1, through: a.count, by: 1) {
-            for j in stride(from: 1, through: b.count, by: 1) {
-                let typedCharacter = a[i - 1]
+        for i in 1...n {
+            let row = i * strideLen
+            let prevRow = (i - 1) * strideLen
+            let typedCharacter = a[i - 1]
+            for j in 1...m {
                 let wanted = b[j - 1]
                 let substitution: Double
                 if typedCharacter == wanted {
@@ -287,18 +309,20 @@ public enum YapKeyboardEditDistance {
                 } else {
                     substitution = distantSubstitutionCost
                 }
+                let insertCost = wanted == "'" ? apostropheInsertionCost : insertionOrDeletionCost
                 var best = min(
-                    table[i - 1][j] + insertionOrDeletionCost,
-                    table[i][j - 1] + insertion(wanted),
-                    table[i - 1][j - 1] + substitution
+                    table[prevRow + j] + insertionOrDeletionCost,
+                    table[row + j - 1] + insertCost,
+                    table[prevRow + j - 1] + substitution
                 )
                 if i > 1, j > 1, typedCharacter == b[j - 2], a[i - 2] == wanted, typedCharacter != wanted {
-                    best = min(best, table[i - 2][j - 2] + transpositionCost)
+                    let prevPrevRow = (i - 2) * strideLen
+                    best = min(best, table[prevPrevRow + j - 2] + transpositionCost)
                 }
-                table[i][j] = best
+                table[row + j] = best
             }
         }
-        return table[a.count][b.count]
+        return table[n * strideLen + m]
     }
 
     /// The most edit cost a word of this length may carry and still be corrected automatically.
@@ -324,7 +348,26 @@ public enum YapKeyboardEditDistance {
     }
 
     static func normalized(_ word: String) -> String {
-        word.lowercased().replacingOccurrences(of: "’", with: "'")
+        // Fast path: pure lowercase ASCII without curly apostrophes needs zero allocation.
+        var isAlreadyNormalizedASCII = true
+        var isAllASCII = true
+        for byte in word.utf8 {
+            if byte >= 0x80 {
+                isAllASCII = false
+                isAlreadyNormalizedASCII = false
+                break
+            }
+            if byte >= 65 && byte <= 90 {
+                isAlreadyNormalizedASCII = false
+            }
+        }
+        if isAlreadyNormalizedASCII { return word }
+        if isAllASCII {
+            return String(decoding: word.utf8.map { ($0 >= 65 && $0 <= 90) ? ($0 &+ 32) : $0 }, as: UTF8.self)
+        }
+        let lowered = word.lowercased()
+        guard lowered.contains("’") else { return lowered }
+        return lowered.replacingOccurrences(of: "’", with: "'")
     }
 }
 
@@ -337,21 +380,64 @@ public enum YapKeyboardEditDistance {
 /// applies it after checking the shadow buffer. It holds no large lexicon, no embedding and
 /// no model. Its sources are the injected spell checker, the supplementary lexicon, Yap's
 /// learned corrections (read-only), and two small static tables.
+/// Immutable reference-counted container for supplementary lexicon and learned
+/// correction tables so dispatching `YapKeyboardCorrectorEngine` to the QuickType queue
+/// is a single O(1) ARC retain with zero dictionary copies.
+private final class YapCorrectorLexiconBox: @unchecked Sendable {
+    static let empty = YapCorrectorLexiconBox(
+        textReplacements: [:], lexiconTerms: [:], learnedTerms: [:], learnedRewrites: [:]
+    )
+
+    let textReplacements: [String: String]
+    let lexiconTerms: [String: String]
+    let learnedTerms: [String: String]
+    let learnedRewrites: [String: String]
+
+    init(
+        textReplacements: [String: String],
+        lexiconTerms: [String: String],
+        learnedTerms: [String: String],
+        learnedRewrites: [String: String]
+    ) {
+        self.textReplacements = textReplacements
+        self.lexiconTerms = lexiconTerms
+        self.learnedTerms = learnedTerms
+        self.learnedRewrites = learnedRewrites
+    }
+}
+
+/// Immutable reference-counted container for per-session suppressions and recently
+/// accepted words, keeping `YapKeyboardCorrectorEngine` dispatch O(1) across queues.
+private final class YapCorrectorSessionBox: @unchecked Sendable {
+    static let empty = YapCorrectorSessionBox(sessionSuppressed: [], recentlyAccepted: [])
+
+    let sessionSuppressed: Set<String>
+    let recentlyAccepted: [String]
+
+    init(sessionSuppressed: Set<String>, recentlyAccepted: [String]) {
+        self.sessionSuppressed = sessionSuppressed
+        self.recentlyAccepted = recentlyAccepted
+    }
+}
+
 public struct YapKeyboardCorrectorEngine {
     public var spellChecker: any YapSpellChecking
     public var language: String
 
+    private var lexiconBox: YapCorrectorLexiconBox = .empty
+    private var sessionBox: YapCorrectorSessionBox = .empty
+
     /// Lowercased shortcut to expansion ("omw" to "On my way!").
-    private var textReplacements: [String: String] = [:]
+    private var textReplacements: [String: String] { lexiconBox.textReplacements }
     /// Lowercased name to the name as the user's contacts write it.
-    private var lexiconTerms: [String: String] = [:]
+    private var lexiconTerms: [String: String] { lexiconBox.lexiconTerms }
     /// Lowercased intended term to the term as Yap learned it.
-    private var learnedTerms: [String: String] = [:]
+    private var learnedTerms: [String: String] { lexiconBox.learnedTerms }
     /// Lowercased heard word to the term it stands for, offered but never forced.
-    private var learnedRewrites: [String: String] = [:]
+    private var learnedRewrites: [String: String] { lexiconBox.learnedRewrites }
     /// Words the user restored after a correction. Never corrected again this session.
-    public private(set) var sessionSuppressed: Set<String> = []
-    private var recentlyAccepted: [String] = []
+    public var sessionSuppressed: Set<String> { sessionBox.sessionSuppressed }
+    private var recentlyAccepted: [String] { sessionBox.recentlyAccepted }
 
     public init(
         spellChecker: any YapSpellChecking,
@@ -361,16 +447,22 @@ public struct YapKeyboardCorrectorEngine {
     ) {
         self.spellChecker = spellChecker
         self.language = language
-        updateSupplementaryLexicon(lexicon)
-        updateLearnedCorrections(learnedCorrections)
+        if !lexicon.isEmpty {
+            updateSupplementaryLexicon(lexicon)
+        }
+        if !learnedCorrections.isEmpty {
+            updateLearnedCorrections(learnedCorrections)
+        }
     }
 
     // MARK: Sources
 
     /// Replaces the supplementary lexicon: contact names and text replacements.
     public mutating func updateSupplementaryLexicon(_ entries: [YapSupplementaryLexiconEntry]) {
-        textReplacements = [:]
-        lexiconTerms = [:]
+        var newReplacements: [String: String] = [:]
+        var newLexiconTerms: [String: String] = [:]
+        newReplacements.reserveCapacity(entries.count / 4)
+        newLexiconTerms.reserveCapacity(entries.count)
         for entry in entries {
             let input = entry.userInput.trimmingCharacters(in: .whitespacesAndNewlines)
             let output = entry.documentText.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -378,33 +470,45 @@ public struct YapKeyboardCorrectorEngine {
             if Self.normalized(input) == Self.normalized(output) {
                 // A name: every word of it is vocabulary, with its own capitals.
                 for word in Self.words(in: output) {
-                    lexiconTerms[Self.normalized(word)] = word
+                    newLexiconTerms[Self.normalized(word)] = word
                 }
             } else if !input.contains(where: \.isWhitespace) {
-                textReplacements[Self.normalized(input)] = output
+                newReplacements[Self.normalized(input)] = output
             }
         }
+        lexiconBox = YapCorrectorLexiconBox(
+            textReplacements: newReplacements,
+            lexiconTerms: newLexiconTerms,
+            learnedTerms: lexiconBox.learnedTerms,
+            learnedRewrites: lexiconBox.learnedRewrites
+        )
     }
 
     /// Replaces Yap's learned corrections. They are only read: the terms the user means are
     /// protected from correction and keep their capitals. Nothing is learned or stored here.
     public mutating func updateLearnedCorrections(_ corrections: [YapLearnedCorrection]) {
-        learnedTerms = [:]
-        learnedRewrites = [:]
+        var newLearnedTerms: [String: String] = [:]
+        var newLearnedRewrites: [String: String] = [:]
         for correction in corrections where correction.isUsable {
             let intended = correction.intended.trimmingCharacters(in: .whitespacesAndNewlines)
             let heard = correction.heard.trimmingCharacters(in: .whitespacesAndNewlines)
             let intendedWords = Self.words(in: intended)
             for word in intendedWords {
-                learnedTerms[Self.normalized(word)] = word
+                newLearnedTerms[Self.normalized(word)] = word
             }
             let isSingleWordPair = intendedWords.count == 1 && Self.words(in: heard).count == 1
             if isSingleWordPair, !correction.isContextual,
                correction.confidence >= correction.applyConfidence,
                Self.normalized(heard) != Self.normalized(intended) {
-                learnedRewrites[Self.normalized(heard)] = intendedWords[0]
+                newLearnedRewrites[Self.normalized(heard)] = intendedWords[0]
             }
         }
+        lexiconBox = YapCorrectorLexiconBox(
+            textReplacements: lexiconBox.textReplacements,
+            lexiconTerms: lexiconBox.lexiconTerms,
+            learnedTerms: newLearnedTerms,
+            learnedRewrites: newLearnedRewrites
+        )
     }
 
     // MARK: Session
@@ -412,30 +516,39 @@ public struct YapKeyboardCorrectorEngine {
     /// The user restored this word. It is not corrected again until the session resets.
     public mutating func suppress(_ word: String) {
         let key = Self.normalized(word)
-        guard !key.isEmpty else { return }
-        sessionSuppressed.insert(key)
+        guard !key.isEmpty, !sessionBox.sessionSuppressed.contains(key) else { return }
+        var next = sessionBox.sessionSuppressed
+        next.insert(key)
+        sessionBox = YapCorrectorSessionBox(
+            sessionSuppressed: next,
+            recentlyAccepted: sessionBox.recentlyAccepted
+        )
     }
 
     public func isSuppressed(_ word: String) -> Bool {
-        sessionSuppressed.contains(Self.normalized(word))
+        sessionBox.sessionSuppressed.contains(Self.normalized(word))
     }
 
     /// The user accepted this candidate. It is kept in RAM and ranks first among completions.
     public mutating func noteAccepted(_ word: String) {
         let key = Self.normalized(word)
         guard !key.isEmpty else { return }
-        recentlyAccepted.removeAll { $0 == key }
-        recentlyAccepted.append(key)
-        if recentlyAccepted.count > 32 {
-            recentlyAccepted.removeFirst(recentlyAccepted.count - 32)
+        var next = sessionBox.recentlyAccepted
+        next.removeAll { $0 == key }
+        next.append(key)
+        if next.count > 32 {
+            next.removeFirst(next.count - 32)
         }
+        sessionBox = YapCorrectorSessionBox(
+            sessionSuppressed: sessionBox.sessionSuppressed,
+            recentlyAccepted: next
+        )
     }
 
     /// Forgets the suppressed and recently accepted words. Called when the keyboard
     /// disappears and when the document changes.
     public mutating func resetSession() {
-        sessionSuppressed = []
-        recentlyAccepted = []
+        sessionBox = .empty
     }
 
     /// Whether a word is one the keyboard should leave alone: in the dictionary, a contact
@@ -732,11 +845,22 @@ public struct YapKeyboardCorrectorEngine {
     }
 
     static func casePattern(of word: String) -> CasePattern {
-        let letters = word.filter(\.isLetter)
-        guard let first = letters.first else { return .lower }
-        if letters.allSatisfy(\.isLowercase) { return .lower }
-        if letters.count > 1, letters.allSatisfy(\.isUppercase) { return .upper }
-        if first.isUppercase, letters.dropFirst().allSatisfy(\.isLowercase) { return .title }
+        var letterCount = 0
+        var upperCount = 0
+        var firstWasUpper = false
+        for character in word where character.isLetter {
+            if letterCount == 0 {
+                firstWasUpper = character.isUppercase
+            }
+            letterCount += 1
+            if character.isUppercase {
+                upperCount += 1
+            }
+        }
+        guard letterCount > 0 else { return .lower }
+        if upperCount == 0 { return .lower }
+        if letterCount > 1 && upperCount == letterCount { return .upper }
+        if firstWasUpper && upperCount == 1 { return .title }
         return .mixed
     }
 
@@ -753,9 +877,13 @@ public struct YapKeyboardCorrectorEngine {
     }
 
     static func apostrophe(_ word: String, curly: Bool) -> String {
-        curly
-            ? word.replacingOccurrences(of: "'", with: "’")
-            : word.replacingOccurrences(of: "’", with: "'")
+        if curly {
+            guard word.contains("'") else { return word }
+            return word.replacingOccurrences(of: "'", with: "’")
+        } else {
+            guard word.contains("’") else { return word }
+            return word.replacingOccurrences(of: "’", with: "'")
+        }
     }
 
     static func normalized(_ word: String) -> String {
@@ -773,9 +901,25 @@ public struct YapKeyboardCorrectorEngine {
     /// Whether the last word before the token is written in capitals: the user is shouting,
     /// so capitals here are not an acronym.
     static func endsWithAllCapsWord(_ prefix: String) -> Bool {
-        guard let word = prefix.split(whereSeparator: \.isWhitespace).last else { return false }
-        let letters = word.filter(\.isLetter)
-        return letters.count >= 2 && letters.allSatisfy(\.isUppercase)
+        var end = prefix.endIndex
+        while end > prefix.startIndex {
+            let prev = prefix.index(before: end)
+            if !prefix[prev].isWhitespace { break }
+            end = prev
+        }
+        guard end > prefix.startIndex else { return false }
+        var start = end
+        while start > prefix.startIndex {
+            let prev = prefix.index(before: start)
+            if prefix[prev].isWhitespace { break }
+            start = prev
+        }
+        var letterCount = 0
+        for character in prefix[start..<end] where character.isLetter {
+            guard character.isUppercase else { return false }
+            letterCount += 1
+        }
+        return letterCount >= 2
     }
 
     // MARK: Contractions

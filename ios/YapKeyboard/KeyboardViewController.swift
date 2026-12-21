@@ -39,6 +39,8 @@ final class KeyboardExtensionViewModel: ObservableObject {
     var currentAnchor: (() -> YapDocumentAnchor)?
     /// The text in front of the cursor, as the app hands it to the keyboard.
     var contextBeforeInput: (() -> String?)?
+    /// Reads only the focused document identifier without touching text context or traits.
+    var currentDocumentID: (() -> String?)?
     /// The keyboard preferences are not what they were: the typing session takes them.
     /// Handed the ones that were in effect before.
     var onKeyboardPreferencesChanged: ((_ previous: YapKeyboardPreferences) -> Void)?
@@ -50,6 +52,13 @@ final class KeyboardExtensionViewModel: ObservableObject {
     /// The diagnostic log that goes with `store`. `nil` for Yap's shared one, which is
     /// not made until there is a line to write to it.
     private let diagnostics: YapDiagnosticLog?
+    /// Serial utility queue for non-critical App Group disk I/O (setup status, presence
+    /// heartbeats, periodic preference checks, diagnostic logs) so cold-start presentation
+    /// and 120Hz typing never stall the main thread on filesystem calls.
+    private let ioQueue = DispatchQueue(label: "app.yap.keyboard.io", qos: .utility)
+    private var preferencesReloadInFlight = false
+    private var settingsReloadInFlight = false
+    private var warmthCheckInFlight = false
     private var activeRequest: YapKeyboardPendingRequest?
     private var lastHandledFinalId: UUID?
     private var undo = YapKeyboardUndoStack()
@@ -105,6 +114,11 @@ final class KeyboardExtensionViewModel: ObservableObject {
     }
 
     deinit {
+        warmthTimer?.invalidate()
+        presenceTimer?.invalidate()
+        undoCheck?.cancel()
+        watchdog?.cancel()
+        noteTask?.cancel()
         for (token, name) in observerTokens {
             YapDarwinNotifier.shared.removeObserver(token, for: name)
         }
@@ -124,18 +138,29 @@ final class KeyboardExtensionViewModel: ObservableObject {
         // through. After that the keyboard has been away and they are read again.
         reloadSettings(minimumInterval: Self.launchFreshness)
         reloadKeyboardPreferences(minimumInterval: Self.launchFreshness)
-        if let wokeAt = lastWakeRequestedAt {
-            // Back from waking Yap: say how the trip went.
+        let fullAccess = hasFullAccess
+        let wokeAt = lastWakeRequestedAt
+        if wokeAt != nil {
             lastWakeRequestedAt = nil
-            log("wake.returned", [
-                "warm": store.isBridgeWarm(),
-                "seconds": Int(Date().timeIntervalSince(wokeAt))
-            ])
         }
-        // Tells Yap that the keyboard is set up. Only reaches it with Full Access.
-        store.saveKeyboardSetupStatus(YapKeyboardSetupStatus(hasFullAccess: hasFullAccess))
-        log("appear", ["full_access": hasFullAccess, "warm": store.isBridgeWarm()])
-        if activeRequest == nil,
+        // Defer non-essential App Group writes and diagnostic logs off the first frame.
+        let store = self.store
+        let diagnostics = self.diagnostics
+        ioQueue.async {
+            if fullAccess {
+                store.saveKeyboardSetupStatus(YapKeyboardSetupStatus(hasFullAccess: fullAccess))
+                let warm = store.isBridgeWarm()
+                let logger = diagnostics ?? .shared
+                if let wokeAt {
+                    logger.log(.keyboard, "wake.returned", [
+                        "warm": warm,
+                        "seconds": Int(Date().timeIntervalSince(wokeAt))
+                    ])
+                }
+                logger.log(.keyboard, "appear", ["full_access": fullAccess, "warm": warm])
+            }
+        }
+        if activeRequest == nil, fullAccess,
            let saved = store.loadPendingKeyboardRequest(),
            Date().timeIntervalSince1970 - saved.startedAt < Self.requestLifetime {
             // The keyboard process was recreated while Yap was in front: pick the session back up.
@@ -143,11 +168,13 @@ final class KeyboardExtensionViewModel: ObservableObject {
         }
         refreshSession()
         warmthTimer?.invalidate()
-        warmthTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
+        let timer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
-                self?.refreshIdlePhase()
+                self?.refreshIdlePhaseAsync()
             }
         }
+        timer.tolerance = 0.5
+        warmthTimer = timer
     }
 
     /// The keyboard is fully on screen and its text field is known: a dictation that
@@ -170,15 +197,21 @@ final class KeyboardExtensionViewModel: ObservableObject {
         // The next field starts clean: nothing to undo there, and no result to act on.
         undoCheck?.cancel()
         undo.removeAll()
-        canUndo = false
-        offersUndoFirst = false
-        showsResultActions = false
+        if canUndo { canUndo = false }
+        if offersUndoFirst { offersUndoFirst = false }
+        if showsResultActions { showsResultActions = false }
         // The transcript is the largest thing the keyboard holds. It goes with the keyboard
         // and is read again if Catch-Up is opened next time.
         wantsTurns = false
         turnsRequest += 1
         if !turns.isEmpty { turns = [] }
-        log("disappear", ["busy": phase.isBusy])
+        let busy = phase.isBusy
+        let fullAccess = hasFullAccess
+        let diagnostics = self.diagnostics
+        ioQueue.async {
+            guard fullAccess else { return }
+            (diagnostics ?? .shared).log(.keyboard, "disappear", ["busy": busy])
+        }
     }
 
     // MARK: - Settings And Turns From The Shared Store
@@ -188,6 +221,22 @@ final class KeyboardExtensionViewModel: ObservableObject {
         let now = Date()
         guard now.timeIntervalSince(settingsLoadedAt) >= minimumInterval else { return }
         settingsLoadedAt = now
+        if minimumInterval > 0 {
+            guard !settingsReloadInFlight else { return }
+            settingsReloadInFlight = true
+            let store = self.store
+            ioQueue.async { [weak self] in
+                let loaded = store.loadSettings()
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        guard let self else { return }
+                        self.settingsReloadInFlight = false
+                        if loaded != self.settings { self.settings = loaded }
+                    }
+                }
+            }
+            return
+        }
         let loaded = store.loadSettings()
         if loaded != settings { settings = loaded }
     }
@@ -245,7 +294,7 @@ final class KeyboardExtensionViewModel: ObservableObject {
         guard hasFullAccess else { return }
         stampPresence()
         presenceTimer?.invalidate()
-        presenceTimer = Timer.scheduledTimer(
+        let timer = Timer.scheduledTimer(
             withTimeInterval: YapActiveKeyboardPresence.heartbeatInterval,
             repeats: true
         ) { [weak self] _ in
@@ -253,13 +302,19 @@ final class KeyboardExtensionViewModel: ObservableObject {
                 self?.stampPresence()
             }
         }
+        timer.tolerance = 0.5
+        presenceTimer = timer
     }
 
     private func stampPresence() {
         guard hasFullAccess, isVisible, isOnScreen else { return }
         let anchor = currentAnchor?()
         presenceDocumentID = anchor?.documentID
-        store.saveActiveKeyboardPresence(YapActiveKeyboardPresence(isVisible: true, anchor: anchor))
+        let presence = YapActiveKeyboardPresence(isVisible: true, anchor: anchor)
+        let store = self.store
+        ioQueue.async {
+            store.saveActiveKeyboardPresence(presence)
+        }
     }
 
     private func endPresence() {
@@ -267,7 +322,10 @@ final class KeyboardExtensionViewModel: ObservableObject {
         presenceTimer = nil
         presenceDocumentID = nil
         guard hasFullAccess else { return }
-        store.saveActiveKeyboardPresence(YapActiveKeyboardPresence(isVisible: false))
+        let store = self.store
+        ioQueue.async {
+            store.saveActiveKeyboardPresence(YapActiveKeyboardPresence(isVisible: false))
+        }
     }
 
     /// Yap has an Action Button dictation for the keyboard on screen. It is typed at the
@@ -317,6 +375,27 @@ final class KeyboardExtensionViewModel: ObservableObject {
         let now = Date()
         guard now.timeIntervalSince(keyboardPreferencesLoadedAt) >= minimumInterval else { return }
         keyboardPreferencesLoadedAt = now
+        if minimumInterval > 0 {
+            // Periodic check from `textDidChange` / `keyboardWillAppear`: keep disk I/O off the main thread.
+            guard !preferencesReloadInFlight else { return }
+            preferencesReloadInFlight = true
+            let store = self.store
+            ioQueue.async { [weak self] in
+                let loaded = store.loadKeyboardPreferences()
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        guard let self else { return }
+                        self.preferencesReloadInFlight = false
+                        guard loaded != self.keyboardPreferences else { return }
+                        let previous = self.keyboardPreferences
+                        self.keyboardPreferences = loaded
+                        self.log("preferences_changed", ["generation": loaded.dictionaryResetGeneration])
+                        self.onKeyboardPreferencesChanged?(previous)
+                    }
+                }
+            }
+            return
+        }
         let loaded = store.loadKeyboardPreferences()
         guard loaded != keyboardPreferences else { return }
         let previous = keyboardPreferences
@@ -641,6 +720,31 @@ final class KeyboardExtensionViewModel: ObservableObject {
         }
     }
 
+    /// Background-queue variant for the 2-second warmth timer so periodic bridge-status
+    /// file reads never touch the main thread during active typing.
+    private func refreshIdlePhaseAsync() {
+        guard isVisible, activeRequest == nil else { return }
+        if !hasFullAccess {
+            if phase != .needsFullAccess { phase = .needsFullAccess }
+            return
+        }
+        guard !warmthCheckInFlight else { return }
+        warmthCheckInFlight = true
+        let store = self.store
+        ioQueue.async { [weak self] in
+            let warm = store.isBridgeWarm()
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    self.warmthCheckInFlight = false
+                    guard self.isVisible, self.activeRequest == nil, self.hasFullAccess else { return }
+                    let next: YapKeyboardVoicePhase = warm ? .ready : .needsWake
+                    if self.phase != next { self.phase = next }
+                }
+            }
+        }
+    }
+
     /// Puts a finished dictation where it belongs. It is only inserted by itself when the
     /// cursor is certainly where the dictation was asked for; otherwise the bar shows
     /// "Dictation ready" with Insert and Discard. A reply must never land in another chat.
@@ -739,13 +843,18 @@ final class KeyboardExtensionViewModel: ObservableObject {
     // MARK: - Undo
 
     /// The keyboard inserted `text` at the cursor.
-    func recordInsertion(_ text: String) {
+    func recordInsertion(_ text: String, checkUndo: Bool = true) {
         undo.record(text)
-        canUndo = undo.canUndo
+        let nextCanUndo = undo.canUndo
+        if canUndo != nextCanUndo {
+            canUndo = nextCanUndo
+        }
         ownEditHappened()
         // Check that the app took the text as it was given (a field with a length limit,
         // or one that rewrites what is typed, may not have).
-        scheduleUndoCheck()
+        if checkUndo {
+            scheduleUndoCheck()
+        }
     }
 
     /// The keyboard changed the text itself (a key, Delete, Undo).
@@ -757,7 +866,10 @@ final class KeyboardExtensionViewModel: ObservableObject {
     /// in front of the cursor is no longer exactly what the keyboard put there.
     func popUndo() -> Int? {
         let count = undo.popForUndo(contextBeforeInput: contextBeforeInput?())
-        canUndo = undo.canUndo
+        let nextCanUndo = undo.canUndo
+        if canUndo != nextCanUndo {
+            canUndo = nextCanUndo
+        }
         if offersUndoFirst {
             // Used, or no longer possible: either way the bar goes back to normal.
             offersUndoFirst = false
@@ -773,9 +885,13 @@ final class KeyboardExtensionViewModel: ObservableObject {
     func documentChanged() {
         scheduleUndoCheck()
         // A different field: say so at once, so an Action Button dictation is not aimed
-        // at the one the cursor just left.
-        if isOnScreen, presenceTimer != nil, currentAnchor?().documentID != presenceDocumentID {
-            stampPresence()
+        // at the one the cursor just left. Read only the document ID (1 XPC read instead
+        // of 5 via `currentAnchor`) and only stamp full anchor when it actually changed.
+        if isOnScreen, presenceTimer != nil {
+            let docID = currentDocumentID?() ?? currentAnchor?().documentID
+            if docID != presenceDocumentID {
+                stampPresence()
+            }
         }
     }
 
@@ -973,6 +1089,12 @@ final class KeyboardViewController: UIInputViewController {
         super.init(nibName: nil, bundle: nil)
     }
 
+    deinit {
+        autoListenWork?.cancel()
+        phaseSink?.cancel()
+        deckSink?.cancel()
+    }
+
     /// Makes the root the way UIKit expects of an input view controller.
     ///
     /// `super.loadView()` runs first. It is what makes the controller's `view` and
@@ -1044,6 +1166,10 @@ final class KeyboardViewController: UIInputViewController {
         }
         viewModel.contextBeforeInput = { [weak self] in
             self?.textDocumentProxy.documentContextBeforeInput
+        }
+        viewModel.currentDocumentID = { [weak self] in
+            guard let self else { return nil }
+            return YapSafeDocumentIdentifier.readString(from: self.textDocumentProxy)
         }
         viewModel.openHostApp = { [weak self] url, completion in
             guard let self else {
@@ -1180,7 +1306,10 @@ final class KeyboardViewController: UIInputViewController {
 
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
-        viewModel.hasFullAccess = hasFullAccess
+        let fullAccess = hasFullAccess
+        if viewModel.hasFullAccess != fullAccess {
+            viewModel.hasFullAccess = fullAccess
+        }
         viewModel.needsInputModeSwitchKey = needsInputModeSwitchKey
         updateHeight(animated: false)
         viewModel.keyboardWillAppear()
@@ -1194,6 +1323,9 @@ final class KeyboardViewController: UIInputViewController {
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
         viewModel.keyboardDidAppear()
+        // Pre-warm UITextChecker on the background QuickType queue after the first frame
+        // is visible so the first Space press never stalls on spell-checker initialization.
+        typing?.prewarmSpellChecker()
         // Wait a beat before auto-listening: someone tapping Globe to get past Yap to
         // another keyboard is gone again before this fires.
         autoListenWork?.cancel()
@@ -1224,7 +1356,10 @@ final class KeyboardViewController: UIInputViewController {
 
     override func textDidChange(_ textInput: UITextInput?) {
         super.textDidChange(textInput)
-        viewModel.needsInputModeSwitchKey = needsInputModeSwitchKey
+        let needsSwitch = needsInputModeSwitchKey
+        if viewModel.needsInputModeSwitchKey != needsSwitch {
+            viewModel.needsInputModeSwitchKey = needsSwitch
+        }
         viewModel.documentChanged()
         // A change made in Yap while its notification could not be delivered (the keyboard
         // was suspended) is picked up here. At most once a second: this runs for every key.
@@ -1362,7 +1497,9 @@ final class KeyboardViewController: UIInputViewController {
     /// A key on the letter deck typed `text`, by way of the typing engine.
     fileprivate func typeFromKeys(_ text: String) {
         textDocumentProxy.insertText(text)
-        viewModel.recordInsertion(text)
+        // Skip spawning a per-keystroke undo validation Task on the letter deck where
+        // the dictation Undo button is hidden; undo validation still runs on voice/dictation inserts.
+        viewModel.recordInsertion(text, checkUndo: !isQwerty)
     }
 
     /// The typing engine deleted one character: Delete, or part of a correction.

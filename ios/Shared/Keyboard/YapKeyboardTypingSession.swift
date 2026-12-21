@@ -118,6 +118,7 @@ public final class YapKeyboardTypingSession: ObservableObject {
     public let bridge: any YapTextInputBridge
     public let coordinator: YapTypingSessionCoordinator
     private let checker: YapUITextCheckerAdapter
+    private let language: String
 
     /// The Mic key on the letter deck was tapped. The letters stay where they are.
     public var onMicTap: (() -> Void)?
@@ -164,6 +165,7 @@ public final class YapKeyboardTypingSession: ObservableObject {
         checker.isEnabled = settings.defaultToABC
         self.bridge = bridge
         self.checker = checker
+        self.language = language
         self.settings = settings
         self.field = field
         self.isDeckActive = settings.defaultToABC
@@ -206,7 +208,7 @@ public final class YapKeyboardTypingSession: ObservableObject {
             isSecure: traits.isSecureTextEntry,
             isStrictASCII: traits.keyboardKind.isStrictASCII,
             autocorrectionEnabled: traits.autocorrectionEnabled,
-            previousCharacter: coordinator.effectiveContext.text.last,
+            previousCharacter: coordinator.lastKnownCharacterBeforeCursor,
             wordState: wordState
         )
     }
@@ -377,6 +379,20 @@ public final class YapKeyboardTypingSession: ObservableObject {
     public func handleMemoryWarning() {
         end()
         checker.releaseChecker()
+    }
+
+    /// Initializes the system spell checker on the background QuickType serial queue so
+    /// the first Space or punctuation press never stalls the main thread on cold init.
+    /// Does nothing when the voice-only keyboard is active.
+    public func prewarmSpellChecker() {
+        guard isDeckActive, settings.checkSpelling || settings.autoCorrection || settings.predictiveBar else {
+            return
+        }
+        let checker = self.checker
+        let language = self.language
+        quickTypeQueue.async {
+            checker.prewarm(language: language)
+        }
     }
 
     /// The user's keyboard preferences, as they are now. Called when the keyboard appears,

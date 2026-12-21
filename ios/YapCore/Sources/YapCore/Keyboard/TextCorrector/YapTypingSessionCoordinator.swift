@@ -96,10 +96,38 @@ public final class YapTypingSessionCoordinator {
     private var deferredBackspace: DeferredBackspace?
     private var quickTypeGeneration: UInt64 = 0
 
+    /// Per-action lazy cache of `UITextDocumentProxy` reads so one keystroke never issues
+    /// duplicate synchronous Mach IPC round-trips to the host app. Cleared on bridge mutation
+    /// and on exit from every coordinator entry point.
+    private struct ProxySnapshot {
+        var hasDocumentID = false
+        var documentID: String?
+        var hasBefore = false
+        var before: String?
+        var hasAfter = false
+        var after: String?
+        var hasHasText = false
+        var hasTextValue = false
+        var hasSelectedText = false
+        var selectedText: String?
+    }
+
+    /// Post-edit projected context valid while `editGeneration` has not advanced and the
+    /// shadow buffer is enabled. Eliminates redundant host XPC reads for `autoCapWouldApply`,
+    /// `quickTypeRequest`, and `lastKnownCharacterBeforeCursor` immediately after a local edit.
+    private struct ProjectedContext {
+        var generation: UInt64
+        var text: String
+        var startsAtFieldStart: Bool
+    }
+
+    private var activeSnapshot: ProxySnapshot?
+    private var projectedContext: ProjectedContext?
+
     /// Text is selected. An insert replaces it and a delete removes it, so nothing may
     /// delete "the characters before the cursor" on the strength of the shadow buffer.
     private var hasSelection: Bool {
-        !(bridge.selectedText ?? "").isEmpty
+        !(snapSelectedText() ?? "").isEmpty
     }
     private var reconcilesSinceLocalEdit = 0
     private var trackpadBefore: String?
@@ -126,8 +154,10 @@ public final class YapTypingSessionCoordinator {
             lexicon: lexicon,
             learnedCorrections: learnedCorrections
         )
-        beginSession(now: now, resetCorrector: true)
-        refresh()
+        withProxySnapshot {
+            beginSession(now: now, resetCorrector: true)
+            refresh()
+        }
     }
 
     // MARK: - State the surface reads
@@ -138,10 +168,9 @@ public final class YapTypingSessionCoordinator {
     /// Return is disabled only when the field asked for that and neither the host nor the
     /// shadow buffer knows of any text.
     public var isReturnEnabled: Bool {
-        traits.isReturnEnabled(
-            hostHasText: bridge.hasText,
-            shadowHasText: !shadowEngine.shadow.tail.isEmpty
-        )
+        guard traits.enablesReturnKeyAutomatically else { return true }
+        if shadowEngine.isEnabled && !shadowEngine.shadow.tail.isEmpty { return true }
+        return snapHasTextRaw()
     }
 
     /// The text before the cursor that decisions are made from.
@@ -149,11 +178,23 @@ public final class YapTypingSessionCoordinator {
         context()
     }
 
+    /// The character immediately before the cursor from the coordinator's local state,
+    /// without reading the host text proxy. `nil` in restricted fields or when unknown.
+    public var lastKnownCharacterBeforeCursor: Character? {
+        guard shadowEngine.isEnabled else { return nil }
+        if let projected = projectedContext, projected.generation == editGeneration {
+            return projected.text.last
+        }
+        return shadowEngine.shadow.tail.last
+    }
+
     /// Recomputes the QuickType bar. In deferred mode, call this off the touch path.
     @discardableResult
     public func refreshQuickType() -> YapQuickTypeBarState {
-        quickType = computeQuickType()
-        return quickType
+        withProxySnapshot {
+            quickType = computeQuickType()
+            return quickType
+        }
     }
 
     /// Counts every change to the text, the cursor or the field. A bar computed for an older
@@ -166,7 +207,8 @@ public final class YapTypingSessionCoordinator {
     /// `publishQuickType(_:forGeneration:)`. `nil` where predictions are not allowed.
     public var quickTypeRequest: YapCorrectorContext? {
         guard policy.allowsPredictions, shadowEngine.isEnabled else { return nil }
-        return correctorContext(context())
+        let current = effectiveContextForDecision()
+        return correctorContext(text: current.text, startsAtFieldStart: current.startsAtFieldStart)
     }
 
     /// Stores a bar computed elsewhere, unless the text, the cursor or the field has changed
@@ -203,206 +245,235 @@ public final class YapTypingSessionCoordinator {
     /// - Parameter isShiftChord: The key was reached by sliding off Shift.
     @discardableResult
     public func handleCharacter(_ input: String, now: TimeInterval, isShiftChord: Bool = false) -> YapTypingResult {
-        prepare(now: now)
-        guard !input.isEmpty else { return finish([.ignored]) }
-        backspace.end()
+        withProxySnapshot {
+            prepare(now: now)
+            guard !input.isEmpty else { return finish([.ignored]) }
+            backspace.end()
 
-        var text = input
-        if input.count == 1, let only = input.first, only.isLetter,
-           isShiftChord || shift.isUppercaseActive {
-            text = input.uppercased()
-        }
+            var text = input
+            if input.count == 1, let only = input.first, only.isLetter,
+               isShiftChord || shift.isUppercaseActive {
+                text = input.uppercased()
+            }
 
-        guard text.count == 1, let character = text.first, shadowEngine.isEnabled else {
-            // A restricted field, or a key that types several characters (".com"): as typed.
-            insert(text, now: now)
+            guard text.count == 1, let character = text.first, shadowEngine.isEnabled else {
+                // A restricted field, or a key that types several characters (".com"): as typed.
+                insert(text, now: now)
+                shadowEngine.invalidateTransientRecords()
+                punctuation.noteUnrelatedAction()
+                shift.consumeForInsertedCharacter(
+                    isLetter: text.contains(where: \.isLetter), isChord: isShiftChord
+                )
+                return finish(
+                    [.inserted],
+                    returnsToLettersLayer: YapSmartPunctuationEngine.returnsToLettersLayer(after: text)
+                )
+            }
+
+            var events: [YapTypingResult.Event] = [.inserted]
+            var current = context()
+            var applied: YapCorrectionDecision?
+            let isTrigger = Self.correctionTriggers.contains(character)
+            // Selection is only checked lazily when an operation could delete text before
+            // the cursor (correction trigger, auto-space eating, or double-hyphen dash).
+            // Ordinary letters skip `selectedText` IPC completely.
+            var cachedSelection: Bool?
+            func replacesSelection() -> Bool {
+                if let cachedSelection { return cachedSelection }
+                let value = hasSelection
+                cachedSelection = value
+                return value
+            }
+
+            // A sentence mark finishes the word before it, exactly as Space does.
+            if isTrigger, !replacesSelection(),
+               let decision = verifiedCorrection(in: current) {
+                replace(deleting: decision.original.count, inserting: decision.replacement, now: now)
+                applied = decision
+                events.append(decision.source == .textReplacement ? .textReplacementExpanded : .autocorrected)
+                current = Self.applyingReplace(to: current, deleting: decision.original.count, inserting: decision.replacement)
+            }
+
+            let autoSpace = shadowEngine.autoSpace
+            let canEatAutoSpace = autoSpace.active
+                && shadowEngine.isCurrent(documentID: autoSpace.documentID, cursorToken: autoSpace.cursorToken)
+                && YapSmartPunctuationEngine.eatsAutoSpace(character, typedByHand: autoSpace.typedByHand)
+                && !replacesSelection()
+                && verify(autoSpace.expectedTail).allowsDestructiveEdit
+            let canReplaceHyphen = character == "-" && current.text.last == "-"
+                && !replacesSelection()
+                && verify("-").allowsDestructiveEdit
+            let edit = punctuation.edit(
+                forCharacter: character,
+                contextBefore: current.text,
+                canEatAutoSpace: canEatAutoSpace,
+                canReplacePreviousHyphen: canReplaceHyphen,
+                traits: traits,
+                policy: policy
+            )
+            if edit.deleteBefore > 0 {
+                replace(deleting: edit.deleteBefore, inserting: edit.insert, now: now)
+                storeProjectedContext(from: current, deleting: edit.deleteBefore, inserting: edit.insert)
+            } else {
+                insert(edit.insert, now: now)
+                storeProjectedContext(from: current, deleting: 0, inserting: edit.insert)
+            }
+
             shadowEngine.invalidateTransientRecords()
-            punctuation.noteUnrelatedAction()
-            shift.consumeForInsertedCharacter(
-                isLetter: text.contains(where: \.isLetter), isChord: isShiftChord
-            )
-            return finish(
-                [.inserted],
-                returnsToLettersLayer: YapSmartPunctuationEngine.returnsToLettersLayer(after: text)
-            )
-        }
+            if edit.ateAutoSpace { events.append(.autoSpaceEaten) }
+            switch edit.transform {
+            case .none:
+                break
+            case .curlyQuote:
+                events.append(.curlyQuote)
+            case .smartDash:
+                events.append(.smartDash)
+                shadowEngine.smartDashUndo = SmartDashUndo(
+                    expectedTail: edit.insert,
+                    documentID: shadowEngine.shadow.documentID,
+                    cursorToken: shadowEngine.shadow.cursorToken,
+                    timestamp: now
+                )
+            }
+            if let applied {
+                shadowEngine.lastAutoReplacement = LastAutoReplacement(
+                    original: applied.original,
+                    replacement: applied.replacement,
+                    triggerSuffix: edit.insert,
+                    kind: applied.replacementKind,
+                    documentID: shadowEngine.shadow.documentID,
+                    cursorToken: shadowEngine.shadow.cursorToken,
+                    timestamp: now
+                )
+            }
 
-        var events: [YapTypingResult.Event] = [.inserted]
-        var current = context()
-        var applied: YapCorrectionDecision?
-        // Typing over a selection replaces it. Nothing before it is touched.
-        let replacesSelection = hasSelection
-
-        // A sentence mark finishes the word before it, exactly as Space does.
-        if !replacesSelection, Self.correctionTriggers.contains(character),
-           let decision = verifiedCorrection(in: current) {
-            replace(deleting: decision.original.count, inserting: decision.replacement, now: now)
-            applied = decision
-            events.append(decision.source == .textReplacement ? .textReplacementExpanded : .autocorrected)
-            current = context()
+            if isTrigger || character.isWhitespace {
+                shift.handleSeparator()
+            }
+            shift.consumeForInsertedCharacter(isLetter: character.isLetter, isChord: isShiftChord)
+            return finish(events, returnsToLettersLayer: edit.returnsToLettersLayer)
         }
-
-        let autoSpace = shadowEngine.autoSpace
-        let canEatAutoSpace = !replacesSelection && autoSpace.active
-            && shadowEngine.isCurrent(documentID: autoSpace.documentID, cursorToken: autoSpace.cursorToken)
-            && YapSmartPunctuationEngine.eatsAutoSpace(character, typedByHand: autoSpace.typedByHand)
-            && verify(autoSpace.expectedTail).allowsDestructiveEdit
-        let canReplaceHyphen = !replacesSelection && character == "-" && current.text.last == "-"
-            && verify("-").allowsDestructiveEdit
-        let edit = punctuation.edit(
-            forCharacter: character,
-            contextBefore: current.text,
-            canEatAutoSpace: canEatAutoSpace,
-            canReplacePreviousHyphen: canReplaceHyphen,
-            traits: traits,
-            policy: policy
-        )
-        if edit.deleteBefore > 0 {
-            replace(deleting: edit.deleteBefore, inserting: edit.insert, now: now)
-        } else {
-            insert(edit.insert, now: now)
-        }
-
-        shadowEngine.invalidateTransientRecords()
-        if edit.ateAutoSpace { events.append(.autoSpaceEaten) }
-        switch edit.transform {
-        case .none:
-            break
-        case .curlyQuote:
-            events.append(.curlyQuote)
-        case .smartDash:
-            events.append(.smartDash)
-            shadowEngine.smartDashUndo = SmartDashUndo(
-                expectedTail: edit.insert,
-                documentID: shadowEngine.shadow.documentID,
-                cursorToken: shadowEngine.shadow.cursorToken,
-                timestamp: now
-            )
-        }
-        if let applied {
-            shadowEngine.lastAutoReplacement = LastAutoReplacement(
-                original: applied.original,
-                replacement: applied.replacement,
-                triggerSuffix: edit.insert,
-                kind: applied.replacementKind,
-                documentID: shadowEngine.shadow.documentID,
-                cursorToken: shadowEngine.shadow.cursorToken,
-                timestamp: now
-            )
-        }
-
-        if Self.correctionTriggers.contains(character) || character.isWhitespace {
-            shift.handleSeparator()
-        }
-        shift.consumeForInsertedCharacter(isLetter: character.isLetter, isChord: isShiftChord)
-        return finish(events, returnsToLettersLayer: edit.returnsToLettersLayer)
     }
 
     /// Space was typed by hand. Finishes the word, or turns two spaces into a full stop.
     @discardableResult
     public func handleSpace(now: TimeInterval) -> YapTypingResult {
-        prepare(now: now)
-        backspace.end()
+        withProxySnapshot {
+            prepare(now: now)
+            backspace.end()
 
-        guard shadowEngine.isEnabled else {
-            insert(" ", now: now)
-            shift.handleSeparator()
-            return finish([.inserted], returnsToLettersLayer: true)
-        }
+            guard shadowEngine.isEnabled else {
+                insert(" ", now: now)
+                shift.handleSeparator()
+                return finish([.inserted], returnsToLettersLayer: true)
+            }
 
-        let current = context()
-        var events: [YapTypingResult.Event]
-        let replacesSelection = hasSelection
-        var firstSpaceVerified = false
-        if !replacesSelection, let first = punctuation.firstManualSpace {
-            firstSpaceVerified = shadowEngine.isCurrent(documentID: first.documentID, cursorToken: first.cursorToken)
-                && verify(first.expectedTail).allowsDestructiveEdit
-        }
-        let spaceEdit = isDoubleSpacePeriodEnabled
-            ? punctuation.edit(
-                forManualSpaceAt: now,
-                contextBefore: current.text,
-                firstSpaceVerified: firstSpaceVerified,
-                traits: traits,
-                policy: policy
-            )
-            : .space
+            let current = context()
+            var events: [YapTypingResult.Event]
+            let replacesSelection = hasSelection
+            var firstSpaceVerified = false
+            if !replacesSelection, let first = punctuation.firstManualSpace {
+                firstSpaceVerified = shadowEngine.isCurrent(documentID: first.documentID, cursorToken: first.cursorToken)
+                    && verify(first.expectedTail).allowsDestructiveEdit
+            }
+            let spaceEdit = isDoubleSpacePeriodEnabled
+                ? punctuation.edit(
+                    forManualSpaceAt: now,
+                    contextBefore: current.text,
+                    firstSpaceVerified: firstSpaceVerified,
+                    traits: traits,
+                    policy: policy
+                )
+                : .space
 
-        switch spaceEdit {
-        case .period(let deleteBefore, let inserted):
-            replace(deleting: deleteBefore, inserting: inserted, now: now)
-            shadowEngine.invalidateTransientRecords()
-            shadowEngine.autoPeriodUndo = AutoPeriodUndo(
-                expectedTail: inserted,
-                deleteCount: inserted.count,
-                documentID: shadowEngine.shadow.documentID,
-                cursorToken: shadowEngine.shadow.cursorToken,
-                timestamp: now
-            )
-            punctuation.noteUnrelatedAction()
-            events = [.doubleSpacePeriod]
-
-        case .space:
-            if !replacesSelection, let decision = verifiedCorrection(in: current) {
-                replace(deleting: decision.original.count, inserting: decision.replacement + " ", now: now)
+            switch spaceEdit {
+            case .period(let deleteBefore, let inserted):
+                replace(deleting: deleteBefore, inserting: inserted, now: now)
+                storeProjectedContext(from: current, deleting: deleteBefore, inserting: inserted)
                 shadowEngine.invalidateTransientRecords()
-                shadowEngine.lastAutoReplacement = LastAutoReplacement(
-                    original: decision.original,
-                    replacement: decision.replacement,
-                    triggerSuffix: " ",
-                    kind: decision.replacementKind,
+                shadowEngine.autoPeriodUndo = AutoPeriodUndo(
+                    expectedTail: inserted,
+                    deleteCount: inserted.count,
                     documentID: shadowEngine.shadow.documentID,
                     cursorToken: shadowEngine.shadow.cursorToken,
                     timestamp: now
                 )
-                // The space went in with the replacement, so the next punctuation mark takes
-                // it away again. It was still typed by hand: a second Space makes a full stop.
-                markAutoSpace(after: decision.replacement, typedByHand: true)
-                noteManualSpace(after: decision.replacement, now: now)
-                events = [.inserted, decision.source == .textReplacement ? .textReplacementExpanded : .autocorrected]
-            } else {
-                insert(" ", now: now)
-                shadowEngine.invalidateTransientRecords()
-                noteManualSpace(after: current.text, now: now)
-                events = [.inserted]
-            }
-        }
+                punctuation.noteUnrelatedAction()
+                events = [.doubleSpacePeriod]
 
-        shift.handleSeparator()
-        return finish(events, returnsToLettersLayer: true)
+            case .space:
+                if !replacesSelection, let decision = verifiedCorrection(in: current) {
+                    replace(deleting: decision.original.count, inserting: decision.replacement + " ", now: now)
+                    storeProjectedContext(from: current, deleting: decision.original.count, inserting: decision.replacement + " ")
+                    shadowEngine.invalidateTransientRecords()
+                    shadowEngine.lastAutoReplacement = LastAutoReplacement(
+                        original: decision.original,
+                        replacement: decision.replacement,
+                        triggerSuffix: " ",
+                        kind: decision.replacementKind,
+                        documentID: shadowEngine.shadow.documentID,
+                        cursorToken: shadowEngine.shadow.cursorToken,
+                        timestamp: now
+                    )
+                    // The space went in with the replacement, so the next punctuation mark takes
+                    // it away again. It was still typed by hand: a second Space makes a full stop.
+                    markAutoSpace(after: decision.replacement, typedByHand: true)
+                    noteManualSpace(after: decision.replacement, now: now)
+                    events = [.inserted, decision.source == .textReplacement ? .textReplacementExpanded : .autocorrected]
+                } else {
+                    insert(" ", now: now)
+                    storeProjectedContext(from: current, deleting: 0, inserting: " ")
+                    shadowEngine.invalidateTransientRecords()
+                    noteManualSpace(after: current.text, now: now)
+                    events = [.inserted]
+                }
+            }
+
+            shift.handleSeparator()
+            return finish(events, returnsToLettersLayer: true)
+        }
     }
 
     /// Return was pressed. Does nothing while Return is disabled.
     @discardableResult
     public func handleReturn(now: TimeInterval) -> YapTypingResult {
-        prepare(now: now)
-        guard isReturnEnabled else { return finish([.ignored]) }
-        backspace.end()
+        withProxySnapshot {
+            prepare(now: now)
+            guard isReturnEnabled else { return finish([.ignored]) }
+            backspace.end()
 
-        var events: [YapTypingResult.Event] = [.inserted]
-        var applied: YapCorrectionDecision?
-        if shadowEngine.isEnabled, !hasSelection, let decision = verifiedCorrection(in: context()) {
-            replace(deleting: decision.original.count, inserting: decision.replacement + "\n", now: now)
-            applied = decision
-            events.append(decision.source == .textReplacement ? .textReplacementExpanded : .autocorrected)
-        } else {
-            insert("\n", now: now)
+            var events: [YapTypingResult.Event] = [.inserted]
+            var applied: YapCorrectionDecision?
+            if shadowEngine.isEnabled {
+                let current = context()
+                if !hasSelection, let decision = verifiedCorrection(in: current) {
+                    replace(deleting: decision.original.count, inserting: decision.replacement + "\n", now: now)
+                    storeProjectedContext(from: current, deleting: decision.original.count, inserting: decision.replacement + "\n")
+                    applied = decision
+                    events.append(decision.source == .textReplacement ? .textReplacementExpanded : .autocorrected)
+                } else {
+                    insert("\n", now: now)
+                    storeProjectedContext(from: current, deleting: 0, inserting: "\n")
+                }
+            } else {
+                insert("\n", now: now)
+            }
+            shadowEngine.invalidateTransientRecords()
+            if let applied {
+                shadowEngine.lastAutoReplacement = LastAutoReplacement(
+                    original: applied.original,
+                    replacement: applied.replacement,
+                    triggerSuffix: "\n",
+                    kind: applied.replacementKind,
+                    documentID: shadowEngine.shadow.documentID,
+                    cursorToken: shadowEngine.shadow.cursorToken,
+                    timestamp: now
+                )
+            }
+            punctuation.noteUnrelatedAction()
+            shift.handleSeparator()
+            return finish(events, returnsToLettersLayer: true)
         }
-        shadowEngine.invalidateTransientRecords()
-        if let applied {
-            shadowEngine.lastAutoReplacement = LastAutoReplacement(
-                original: applied.original,
-                replacement: applied.replacement,
-                triggerSuffix: "\n",
-                kind: applied.replacementKind,
-                documentID: shadowEngine.shadow.documentID,
-                cursorToken: shadowEngine.shadow.cursorToken,
-                timestamp: now
-            )
-        }
-        punctuation.noteUnrelatedAction()
-        shift.handleSeparator()
-        return finish(events, returnsToLettersLayer: true)
     }
 
     // MARK: - Backspace
@@ -411,77 +482,94 @@ public final class YapTypingSessionCoordinator {
     /// action is taken back first; otherwise one grapheme cluster is deleted.
     @discardableResult
     public func handleBackspaceDown(now: TimeInterval) -> YapTypingResult {
-        prepare(now: now)
-        punctuation.noteUnrelatedAction()
+        withProxySnapshot {
+            prepare(now: now)
+            punctuation.noteUnrelatedAction()
 
-        var events: [YapTypingResult.Event]
-        if !hasSelection, let undo = pendingUndo() {
-            let verification = verify(undo.expectedTail)
-            if verification.allowsDestructiveEdit {
-                events = [perform(undo, now: now)]
-            } else if verification == .mismatch {
-                events = [plainDelete(now: now)]
+            var events: [YapTypingResult.Event]
+            let preContext: YapEffectiveContext? = shadowEngine.isEnabled ? context() : nil
+            if let undo = pendingUndo(), !hasSelection {
+                let verification = verify(undo.expectedTail)
+                if verification.allowsDestructiveEdit {
+                    events = [perform(undo, now: now)]
+                } else if verification == .mismatch {
+                    events = [plainDelete(now: now, preContext: preContext)]
+                } else {
+                    // The host does not show the replacement. Wait for it rather than guess: if it
+                    // never does, this Backspace becomes one plain delete, never the undo.
+                    deferredBackspace = DeferredBackspace(
+                        attempts: 0,
+                        documentID: shadowEngine.shadow.documentID,
+                        cursorToken: shadowEngine.shadow.cursorToken
+                    )
+                    events = [.deferredBackspace]
+                }
             } else {
-                // The host does not show the replacement. Wait for it rather than guess: if it
-                // never does, this Backspace becomes one plain delete, never the undo.
-                deferredBackspace = DeferredBackspace(
-                    attempts: 0,
-                    documentID: shadowEngine.shadow.documentID,
-                    cursorToken: shadowEngine.shadow.cursorToken
-                )
-                events = [.deferredBackspace]
+                events = [plainDelete(now: now, preContext: preContext)]
             }
-        } else {
-            events = [plainDelete(now: now)]
-        }
 
-        let delay = backspace.begin()
-        return finish(
-            events,
-            nextBackspaceDelay: delay,
-            needsReconcileRetry: deferredBackspace != nil
-        )
+            let delay = backspace.begin()
+            return finish(
+                events,
+                nextBackspaceDelay: delay,
+                needsReconcileRetry: deferredBackspace != nil
+            )
+        }
     }
 
     /// The repeat timer fired while Backspace is still down.
     @discardableResult
     public func handleBackspaceRepeat(now: TimeInterval) -> YapTypingResult {
-        prepare(now: now)
-        guard backspace.isActive else { return finish([.ignored]) }
+        withProxySnapshot {
+            prepare(now: now)
+            guard backspace.isActive else { return finish([.ignored]) }
 
-        let step = backspace.repeatTick(
-            observedContext: bridge.documentContextBeforeInput,
-            hasText: bridge.hasText,
-            effectiveContext: context().text,
-            shadowHasContent: shadowEngine.isEnabled && !shadowEngine.shadow.tail.isEmpty
-        )
-        guard step.graphemesToDelete > 0 else {
-            return finish([.backspaceStopped], backspaceStep: step)
-        }
-
-        if hasSelection {
-            bridge.deleteBackward()
-        } else {
-            for _ in 0..<step.graphemesToDelete {
-                bridge.deleteBackward()
+            let before = snapBefore()
+            let hasText = snapHasText(given: before)
+            let preContext = context()
+            let step = backspace.repeatTick(
+                observedContext: before,
+                hasText: hasText,
+                effectiveContext: preContext.text,
+                shadowHasContent: shadowEngine.isEnabled && !shadowEngine.shadow.tail.isEmpty
+            )
+            guard step.graphemesToDelete > 0 else {
+                return finish([.backspaceStopped], backspaceStep: step)
             }
-            shadowEngine.recordDelete(graphemes: step.graphemesToDelete, now: now)
-            noteLocalEdit()
+
+            let hadSelection = hasSelection
+            if hadSelection {
+                bridge.deleteBackward()
+                invalidateProxySnapshot()
+                projectedContext = nil
+            } else {
+                for _ in 0..<step.graphemesToDelete {
+                    bridge.deleteBackward()
+                }
+                invalidateProxySnapshot()
+                shadowEngine.recordDelete(graphemes: step.graphemesToDelete, now: now)
+                noteLocalEdit()
+                if shadowEngine.isEnabled, preContext.text.count > step.graphemesToDelete || preContext.startsAtFieldStart {
+                    storeProjectedContext(from: preContext, deleting: step.graphemesToDelete, inserting: "")
+                }
+            }
+            shadowEngine.invalidateTransientRecords()
+            punctuation.noteUnrelatedAction()
+            return finish(
+                [.deleted(graphemes: step.graphemesToDelete)],
+                nextBackspaceDelay: step.nextDelay,
+                backspaceStep: step
+            )
         }
-        shadowEngine.invalidateTransientRecords()
-        punctuation.noteUnrelatedAction()
-        return finish(
-            [.deleted(graphemes: step.graphemesToDelete)],
-            nextBackspaceDelay: step.nextDelay,
-            backspaceStep: step
-        )
     }
 
     /// Backspace was released or its touch was cancelled.
     @discardableResult
     public func handleBackspaceUp(now: TimeInterval) -> YapTypingResult {
-        backspace.end()
-        return finish([])
+        withProxySnapshot {
+            backspace.end()
+            return finish([])
+        }
     }
 
     // MARK: - Suggestions
@@ -499,63 +587,72 @@ public final class YapTypingSessionCoordinator {
     /// by a space of Yap's own, which the next punctuation mark takes away again.
     @discardableResult
     public func handleSuggestionTap(_ candidate: YapQuickTypeCandidate, now: TimeInterval) -> YapTypingResult {
-        prepare(now: now)
-        backspace.end()
-        guard policy.allowsPredictions, shadowEngine.isEnabled else { return finish([.ignored]) }
+        withProxySnapshot {
+            prepare(now: now)
+            backspace.end()
+            guard policy.allowsPredictions, shadowEngine.isEnabled else { return finish([.ignored]) }
 
-        // With text selected there is no word under the cursor to replace.
-        let token = hasSelection ? nil : YapKeyboardCorrectorEngine.trailingToken(in: context().text)
-        var events: [YapTypingResult.Event] = [.suggestionAccepted]
+            // With text selected there is no word under the cursor to replace.
+            let current = context()
+            let replacesSelection = hasSelection
+            let token = replacesSelection ? nil : YapKeyboardCorrectorEngine.trailingToken(in: current.text)
+            var events: [YapTypingResult.Event] = [.suggestionAccepted]
 
-        switch candidate.kind {
-        case .undo:
-            guard !hasSelection, let replacement = shadowEngine.lastAutoReplacement,
-                  shadowEngine.isCurrent(documentID: replacement.documentID, cursorToken: replacement.cursorToken),
-                  verify(replacement.expectedTail).allowsDestructiveEdit
-            else { return finish([.ignored]) }
-            replace(
-                deleting: replacement.expectedTail.count,
-                inserting: replacement.original + replacement.triggerSuffix,
-                now: now
-            )
-            shadowEngine.invalidateTransientRecords()
-            corrector.suppress(replacement.original)
-            events = [.undidReplacement]
+            switch candidate.kind {
+            case .undo:
+                guard !replacesSelection, let replacement = shadowEngine.lastAutoReplacement,
+                      shadowEngine.isCurrent(documentID: replacement.documentID, cursorToken: replacement.cursorToken),
+                      verify(replacement.expectedTail).allowsDestructiveEdit
+                else { return finish([.ignored]) }
+                let restored = replacement.original + replacement.triggerSuffix
+                replace(
+                    deleting: replacement.expectedTail.count,
+                    inserting: restored,
+                    now: now
+                )
+                storeProjectedContext(from: current, deleting: replacement.expectedTail.count, inserting: restored)
+                shadowEngine.invalidateTransientRecords()
+                corrector.suppress(replacement.original)
+                events = [.undidReplacement]
 
-        case .verbatim:
-            guard let token else { return finish([.ignored]) }
-            corrector.suppress(token.text)
-            insert(" ", now: now)
-            shadowEngine.invalidateTransientRecords()
-            markAutoSpace(after: token.text)
+            case .verbatim:
+                guard let token else { return finish([.ignored]) }
+                corrector.suppress(token.text)
+                insert(" ", now: now)
+                storeProjectedContext(from: current, deleting: 0, inserting: " ")
+                shadowEngine.invalidateTransientRecords()
+                markAutoSpace(after: token.text)
 
-        case .nextWord where token == nil:
-            insert(candidate.text + " ", now: now)
-            shadowEngine.invalidateTransientRecords()
-            corrector.noteAccepted(candidate.text)
-            markAutoSpace(after: candidate.text)
+            case .nextWord where token == nil:
+                insert(candidate.text + " ", now: now)
+                storeProjectedContext(from: current, deleting: 0, inserting: candidate.text + " ")
+                shadowEngine.invalidateTransientRecords()
+                corrector.noteAccepted(candidate.text)
+                markAutoSpace(after: candidate.text)
 
-        case .nextWord, .correction, .completion, .contraction, .textReplacement, .learnedTerm:
-            guard let token, verify(token.text).allowsDestructiveEdit else { return finish([.ignored]) }
-            replace(deleting: token.text.count, inserting: candidate.text + " ", now: now)
-            shadowEngine.invalidateTransientRecords()
-            shadowEngine.lastAutoReplacement = LastAutoReplacement(
-                original: token.text,
-                replacement: candidate.text,
-                triggerSuffix: " ",
-                kind: candidate.kind == .textReplacement ? .textReplacement : .suggestion,
-                documentID: shadowEngine.shadow.documentID,
-                cursorToken: shadowEngine.shadow.cursorToken,
-                timestamp: now
-            )
-            corrector.noteAccepted(candidate.text)
-            markAutoSpace(after: candidate.text)
+            case .nextWord, .correction, .completion, .contraction, .textReplacement, .learnedTerm:
+                guard let token, verify(token.text).allowsDestructiveEdit else { return finish([.ignored]) }
+                replace(deleting: token.text.count, inserting: candidate.text + " ", now: now)
+                storeProjectedContext(from: current, deleting: token.text.count, inserting: candidate.text + " ")
+                shadowEngine.invalidateTransientRecords()
+                shadowEngine.lastAutoReplacement = LastAutoReplacement(
+                    original: token.text,
+                    replacement: candidate.text,
+                    triggerSuffix: " ",
+                    kind: candidate.kind == .textReplacement ? .textReplacement : .suggestion,
+                    documentID: shadowEngine.shadow.documentID,
+                    cursorToken: shadowEngine.shadow.cursorToken,
+                    timestamp: now
+                )
+                corrector.noteAccepted(candidate.text)
+                markAutoSpace(after: candidate.text)
+            }
+
+            punctuation.noteUnrelatedAction()
+            shift.handleSeparator()
+            shift.consumeForInsertedCharacter(isLetter: true)
+            return finish(events)
         }
-
-        punctuation.noteUnrelatedAction()
-        shift.handleSeparator()
-        shift.consumeForInsertedCharacter(isLetter: true)
-        return finish(events)
     }
 
     // MARK: - Shift
@@ -563,22 +660,30 @@ public final class YapTypingSessionCoordinator {
     /// Shift was tapped.
     @discardableResult
     public func handleShiftTap(now: TimeInterval) -> YapTypingResult {
-        shift.handleShiftTap(now: now, autoCapWouldApply: autoCapWouldApply())
-        return finish([.shiftChanged], reevaluatesAutoCap: false)
+        withProxySnapshot {
+            let needsAutoCapCheck = shift.state == .manualOnce || shift.state == .capsLock
+            shift.handleShiftTap(now: now, autoCapWouldApply: needsAutoCapCheck ? autoCapWouldApply() : false)
+            return finish([.shiftChanged], reevaluatesAutoCap: false)
+        }
     }
 
     /// A finger came down on Shift. Letters typed while it stays down are capitals.
     @discardableResult
     public func handleShiftHoldBegan(now: TimeInterval) -> YapTypingResult {
-        shift.beginHold()
-        return finish([.shiftChanged], reevaluatesAutoCap: false)
+        withProxySnapshot {
+            shift.beginHold()
+            return finish([.shiftChanged], reevaluatesAutoCap: false)
+        }
     }
 
     /// The finger left Shift. With nothing typed meanwhile, this is a tap.
     @discardableResult
     public func handleShiftHoldEnded(now: TimeInterval) -> YapTypingResult {
-        shift.endHold(now: now, autoCapWouldApply: autoCapWouldApply())
-        return finish([.shiftChanged], reevaluatesAutoCap: false)
+        withProxySnapshot {
+            let needsAutoCapCheck = shift.state == .manualOnce || shift.state == .capsLock
+            shift.endHold(now: now, autoCapWouldApply: needsAutoCapCheck ? autoCapWouldApply() : false)
+            return finish([.shiftChanged], reevaluatesAutoCap: false)
+        }
     }
 
     /// The Shift touch was cancelled: the system took it away, or the finger slid off the
@@ -586,8 +691,10 @@ public final class YapTypingSessionCoordinator {
     /// as it would have been before the finger came down.
     @discardableResult
     public func handleShiftHoldCancelled(now: TimeInterval) -> YapTypingResult {
-        shift.cancelHold()
-        return finish([.shiftChanged])
+        withProxySnapshot {
+            shift.cancelHold()
+            return finish([.shiftChanged])
+        }
     }
 
     // MARK: - Trackpad
@@ -595,59 +702,68 @@ public final class YapTypingSessionCoordinator {
     /// The held Space became the trackpad. No space is inserted, now or when it ends.
     @discardableResult
     public func handleTrackpadBegan(now: TimeInterval) -> YapTypingResult {
-        prepare(now: now)
-        backspace.end()
-        trackpad.activate(now: now)
-        readTrackpadContextBefore()
-        trackpadAfter = bridge.documentContextAfterInput
-        return finish([], reevaluatesAutoCap: false, refreshesQuickType: false)
+        withProxySnapshot {
+            prepare(now: now)
+            backspace.end()
+            trackpad.activate(now: now)
+            readTrackpadContextBefore()
+            trackpadAfter = bridge.documentContextAfterInput
+            return finish([], reevaluatesAutoCap: false, refreshesQuickType: false)
+        }
     }
 
     /// The trackpad finger moved `deltaX` points since the last call.
     @discardableResult
     public func handleTrackpadDelta(deltaX: Double, now: TimeInterval) -> YapTypingResult {
-        guard trackpad.phase == .active else { return finish([.ignored], reevaluatesAutoCap: false, refreshesQuickType: false) }
+        withProxySnapshot {
+            guard trackpad.phase == .active else { return finish([.ignored], reevaluatesAutoCap: false, refreshesQuickType: false) }
 
-        // The view of the text taken when the trackpad began is walked locally, so a host
-        // that reports late cannot skew the offsets. It is read again only at its edges, and
-        // while a side is not known at all. A side that stays unknown moves nothing.
-        if deltaX < 0, trackpadBefore?.isEmpty ?? true {
-            readTrackpadContextBefore()
-        }
-        if deltaX > 0, trackpadAfter?.isEmpty ?? true {
-            trackpadAfter = bridge.documentContextAfterInput
-        }
+            // The view of the text taken when the trackpad began is walked locally, so a host
+            // that reports late cannot skew the offsets. It is read again only at its edges, and
+            // while a side is not known at all. A side that stays unknown moves nothing.
+            if deltaX < 0, trackpadBefore?.isEmpty ?? true {
+                readTrackpadContextBefore()
+            }
+            if deltaX > 0, trackpadAfter?.isEmpty ?? true {
+                trackpadAfter = bridge.documentContextAfterInput
+            }
 
-        let step = trackpad.accumulate(
-            deltaX: deltaX,
-            now: now,
-            contextBefore: trackpadBefore,
-            contextAfter: trackpadAfter,
-            contextBeforeIsWindow: trackpadBeforeIsWindow
-        )
-        guard step.utf16Offset != 0 else {
-            return finish([], trackpadStep: step, reevaluatesAutoCap: false, refreshesQuickType: false)
-        }
+            let step = trackpad.accumulate(
+                deltaX: deltaX,
+                now: now,
+                contextBefore: trackpadBefore,
+                contextAfter: trackpadAfter,
+                contextBeforeIsWindow: trackpadBeforeIsWindow
+            )
+            guard step.utf16Offset != 0 else {
+                return finish([], trackpadStep: step, reevaluatesAutoCap: false, refreshesQuickType: false)
+            }
 
-        bridge.adjustTextPosition(byCharacterOffset: step.utf16Offset)
-        shadowEngine.recordCursorMove()
-        editGeneration &+= 1
-        shift.handleCursorMove()
-        punctuation.reset()
-        deferredBackspace = nil
-        advanceTrackpadView(by: step.graphemeSteps)
-        return finish([.cursorMoved], trackpadStep: step, reevaluatesAutoCap: false, refreshesQuickType: false)
+            bridge.adjustTextPosition(byCharacterOffset: step.utf16Offset)
+            invalidateProxySnapshot()
+            projectedContext = nil
+            shadowEngine.recordCursorMove()
+            editGeneration &+= 1
+            shift.handleCursorMove()
+            punctuation.reset()
+            deferredBackspace = nil
+            advanceTrackpadView(by: step.graphemeSteps)
+            return finish([.cursorMoved], trackpadStep: step, reevaluatesAutoCap: false, refreshesQuickType: false)
+        }
     }
 
     /// The trackpad touch ended or was cancelled.
     @discardableResult
     public func handleTrackpadEnded(now: TimeInterval) -> YapTypingResult {
-        trackpad.end()
-        trackpadBefore = nil
-        trackpadBeforeIsWindow = false
-        trackpadAfter = nil
-        let outcome = reconcile(now: now)
-        return finish([], reconcile: outcome)
+        withProxySnapshot {
+            trackpad.end()
+            trackpadBefore = nil
+            trackpadBeforeIsWindow = false
+            trackpadAfter = nil
+            projectedContext = nil
+            let outcome = reconcile(now: now)
+            return finish([], reconcile: outcome)
+        }
     }
 
     // MARK: - Host and lifecycle
@@ -656,25 +772,28 @@ public final class YapTypingSessionCoordinator {
     /// run loop. Compares the host with the shadow buffer and settles a waiting Backspace.
     @discardableResult
     public func handleHostCallback(now: TimeInterval) -> YapTypingResult {
-        if bridge.documentIdentifier != shadowEngine.shadow.documentID {
-            beginSession(now: now, resetCorrector: true)
-            return finish([.wiped], reconcile: .rebuiltFromHost)
-        }
-        // Before the journal is reconciled: a rebuild makes the shadow agree with whatever
-        // the host shows, and a cursor that moved would no longer be told apart.
-        cancelDeferredBackspaceIfTheCursorChanged()
-        let outcome = reconcile(now: now)
-        reconcilesSinceLocalEdit += 1
+        withProxySnapshot {
+            projectedContext = nil
+            if snapDocumentID() != shadowEngine.shadow.documentID {
+                beginSession(now: now, resetCorrector: true)
+                return finish([.wiped], reconcile: .rebuiltFromHost)
+            }
+            // Before the journal is reconciled: a rebuild makes the shadow agree with whatever
+            // the host shows, and a cursor that moved would no longer be told apart.
+            cancelDeferredBackspaceIfTheCursorChanged()
+            let outcome = reconcile(now: now)
+            reconcilesSinceLocalEdit += 1
 
-        var events: [YapTypingResult.Event] = []
-        if let settled = settleDeferredBackspace(now: now) {
-            events.append(settled)
+            var events: [YapTypingResult.Event] = []
+            if let settled = settleDeferredBackspace(now: now) {
+                events.append(settled)
+            }
+            var needsRetry = deferredBackspace != nil
+            if case .lagging = outcome, reconcilesSinceLocalEdit <= YapTextShadowEngine.maxMismatchRetries {
+                needsRetry = true
+            }
+            return finish(events, reconcile: outcome, needsReconcileRetry: needsRetry)
         }
-        var needsRetry = deferredBackspace != nil
-        if case .lagging = outcome, reconcilesSinceLocalEdit <= YapTextShadowEngine.maxMismatchRetries {
-            needsRetry = true
-        }
-        return finish(events, reconcile: outcome, needsReconcileRetry: needsRetry)
     }
 
     /// Nothing was typed for `YapTextShadowEngine.idleReconcileInterval`.
@@ -686,13 +805,16 @@ public final class YapTypingSessionCoordinator {
     /// The cursor was moved by something other than the trackpad.
     @discardableResult
     public func handleCursorMoved(now: TimeInterval) -> YapTypingResult {
-        shadowEngine.recordCursorMove()
-        editGeneration &+= 1
-        shift.handleCursorMove()
-        punctuation.reset()
-        deferredBackspace = nil
-        let outcome = reconcile(now: now)
-        return finish([.cursorMoved], reconcile: outcome)
+        withProxySnapshot {
+            projectedContext = nil
+            shadowEngine.recordCursorMove()
+            editGeneration &+= 1
+            shift.handleCursorMove()
+            punctuation.reset()
+            deferredBackspace = nil
+            let outcome = reconcile(now: now)
+            return finish([.cursorMoved], reconcile: outcome)
+        }
     }
 
     /// The field's traits changed without the document changing.
@@ -701,33 +823,39 @@ public final class YapTypingSessionCoordinator {
     /// one still on its way from the serial queue is refused when it arrives.
     @discardableResult
     public func handleTraitsChanged(_ traits: YapTextFieldTraits, now: TimeInterval) -> YapTypingResult {
-        guard traits != self.traits else { return finish([]) }
-        let wasShadowed = policy.allowsShadowBuffer
-        self.traits = traits
-        policy = traits.policy
-        editGeneration &+= 1
-        quickType = policy.allowsPredictions && policy.allowsShadowBuffer ? .empty : .suppressed
-        if wasShadowed != policy.allowsShadowBuffer {
-            // The field became secure or restricted, or stopped being so: start clean.
-            beginSession(now: now, resetCorrector: false)
-            return finish([.wiped])
+        withProxySnapshot {
+            guard traits != self.traits else { return finish([]) }
+            let wasShadowed = policy.allowsShadowBuffer
+            self.traits = traits
+            policy = traits.policy
+            projectedContext = nil
+            editGeneration &+= 1
+            quickType = policy.allowsPredictions && policy.allowsShadowBuffer ? .empty : .suppressed
+            if wasShadowed != policy.allowsShadowBuffer {
+                // The field became secure or restricted, or stopped being so: start clean.
+                beginSession(now: now, resetCorrector: false)
+                return finish([.wiped])
+            }
+            return finish([])
         }
-        return finish([])
     }
 
     /// The focused field or document changed, or the keyboard appeared.
     @discardableResult
     public func handleDocumentChanged(traits: YapTextFieldTraits, now: TimeInterval) -> YapTypingResult {
-        self.traits = traits
-        policy = traits.policy
-        beginSession(now: now, resetCorrector: true)
-        return finish([.wiped])
+        withProxySnapshot {
+            self.traits = traits
+            policy = traits.policy
+            beginSession(now: now, resetCorrector: true)
+            return finish([.wiped])
+        }
     }
 
     /// The keyboard is going away, or memory is short. Everything typed is forgotten.
     @discardableResult
     public func handleDisappear() -> YapTypingResult {
         shadowEngine.wipe()
+        projectedContext = nil
         editGeneration &+= 1
         corrector.resetSession()
         punctuation.reset()
@@ -744,9 +872,157 @@ public final class YapTypingSessionCoordinator {
 
     // MARK: - Internals
 
+    @inline(__always)
+    private func withProxySnapshot<T>(_ body: () -> T) -> T {
+        let alreadyActive = activeSnapshot != nil
+        if !alreadyActive {
+            activeSnapshot = ProxySnapshot()
+        }
+        defer {
+            if !alreadyActive {
+                activeSnapshot = nil
+            }
+        }
+        return body()
+    }
+
+    @inline(__always)
+    private func invalidateProxySnapshot() {
+        if activeSnapshot != nil {
+            activeSnapshot = ProxySnapshot()
+        }
+    }
+
+    private func snapDocumentID() -> String? {
+        if var snap = activeSnapshot {
+            if !snap.hasDocumentID {
+                snap.documentID = bridge.documentIdentifier
+                snap.hasDocumentID = true
+                activeSnapshot = snap
+            }
+            return snap.documentID
+        }
+        return bridge.documentIdentifier
+    }
+
+    private func snapBefore() -> String? {
+        if var snap = activeSnapshot {
+            if !snap.hasBefore {
+                snap.before = bridge.documentContextBeforeInput
+                snap.hasBefore = true
+                activeSnapshot = snap
+            }
+            return snap.before
+        }
+        return bridge.documentContextBeforeInput
+    }
+
+    private func snapHasTextRaw() -> Bool {
+        if var snap = activeSnapshot {
+            if !snap.hasHasText {
+                snap.hasTextValue = bridge.hasText
+                snap.hasHasText = true
+                activeSnapshot = snap
+            }
+            return snap.hasTextValue
+        }
+        return bridge.hasText
+    }
+
+    /// Avoids a `bridge.hasText` XPC round-trip whenever `proxyBefore` is non-empty:
+    /// `YapTextShadowEngine` never reads `hasText` when `proxyBefore` contains text.
+    @inline(__always)
+    private func snapHasText(given proxyBefore: String?) -> Bool {
+        if let proxyBefore, !proxyBefore.isEmpty { return true }
+        return snapHasTextRaw()
+    }
+
+    /// Avoids a `bridge.documentContextAfterInput` XPC round-trip whenever `proxyBefore`
+    /// is non-empty or the field has no text: `YapTextShadowEngine` only inspects `proxyAfter`
+    /// to distinguish an explicit empty prefix at the start of a non-empty field.
+    @inline(__always)
+    private func snapAfter(given proxyBefore: String?, hasText: Bool) -> String? {
+        guard (proxyBefore ?? "").isEmpty, hasText else { return nil }
+        if var snap = activeSnapshot {
+            if !snap.hasAfter {
+                snap.after = bridge.documentContextAfterInput
+                snap.hasAfter = true
+                activeSnapshot = snap
+            }
+            return snap.after
+        }
+        return bridge.documentContextAfterInput
+    }
+
+    private func snapSelectedText() -> String? {
+        if var snap = activeSnapshot {
+            if !snap.hasSelectedText {
+                snap.selectedText = bridge.selectedText
+                snap.hasSelectedText = true
+                activeSnapshot = snap
+            }
+            return snap.selectedText
+        }
+        return bridge.selectedText
+    }
+
+    private static func applyingReplace(
+        to current: YapEffectiveContext,
+        deleting count: Int,
+        inserting text: String
+    ) -> YapEffectiveContext {
+        var updated = current
+        if count > 0 {
+            updated.text = String(updated.text.dropLast(count))
+        }
+        if !text.isEmpty {
+            updated.text += text
+        }
+        return updated
+    }
+
+    private func storeProjectedContext(from current: YapEffectiveContext, deleting count: Int, inserting text: String) {
+        guard shadowEngine.isEnabled else {
+            projectedContext = nil
+            return
+        }
+        var projectedText = current.text
+        if count > 0 {
+            if projectedText.count <= count && !current.startsAtFieldStart {
+                // Deleted past our known prefix window; fall back to live read on demand.
+                projectedContext = nil
+                return
+            }
+            projectedText = String(projectedText.dropLast(count))
+        }
+        if !text.isEmpty {
+            projectedText += text
+        }
+        let maxStored = 192
+        var startsAtStart = current.startsAtFieldStart
+        if projectedText.count > maxStored {
+            projectedText = String(projectedText.suffix(maxStored))
+            startsAtStart = false
+        }
+        projectedContext = ProjectedContext(
+            generation: editGeneration,
+            text: projectedText,
+            startsAtFieldStart: startsAtStart
+        )
+    }
+
+    private func effectiveContextForDecision() -> (text: String, startsAtFieldStart: Bool) {
+        if shadowEngine.isEnabled, let projected = projectedContext, projected.generation == editGeneration {
+            return (projected.text, projected.startsAtFieldStart)
+        }
+        let current = context()
+        return (current.text, current.startsAtFieldStart)
+    }
+
     private func beginSession(now: TimeInterval, resetCorrector: Bool) {
+        projectedContext = nil
         editGeneration &+= 1
-        shadowEngine.beginDocument(id: bridge.documentIdentifier, enabled: policy.allowsShadowBuffer)
+        shadowEngine.beginDocument(id: snapDocumentID(), enabled: policy.allowsShadowBuffer)
         punctuation.reset()
         backspace.end()
         trackpad = YapTrackpadEngine()
@@ -763,7 +1039,8 @@ public final class YapTypingSessionCoordinator {
     /// Runs before every action: a document that changed starts a new session, a Backspace
     /// still waiting is settled, and the host is compared with the journal.
     private func prepare(now: TimeInterval) {
-        if bridge.documentIdentifier != shadowEngine.shadow.documentID {
+        projectedContext = nil
+        if snapDocumentID() != shadowEngine.shadow.documentID {
             beginSession(now: now, resetCorrector: true)
             return
         }
@@ -773,14 +1050,18 @@ public final class YapTypingSessionCoordinator {
 
     @discardableResult
     private func reconcile(now: TimeInterval) -> YapShadowReconcileOutcome {
+        let before = snapBefore()
+        let hasText = snapHasText(given: before)
+        let after = snapAfter(given: before, hasText: hasText)
         let outcome = shadowEngine.reconcile(
-            proxyBefore: bridge.documentContextBeforeInput,
-            hasText: bridge.hasText,
-            documentID: bridge.documentIdentifier,
-            proxyAfter: bridge.documentContextAfterInput,
+            proxyBefore: before,
+            hasText: hasText,
+            documentID: snapDocumentID(),
+            proxyAfter: after,
             now: now
         )
         if outcome.invalidatedRecords {
+            projectedContext = nil
             editGeneration &+= 1
             shift.handleCursorMove()
             punctuation.reset()
@@ -789,36 +1070,53 @@ public final class YapTypingSessionCoordinator {
     }
 
     private func context() -> YapEffectiveContext {
-        shadowEngine.effectiveContextBefore(
-            proxyBefore: bridge.documentContextBeforeInput,
-            hasText: bridge.hasText,
-            documentID: bridge.documentIdentifier,
-            proxyAfter: bridge.documentContextAfterInput
+        let before = snapBefore()
+        let hasText = snapHasText(given: before)
+        let after = snapAfter(given: before, hasText: hasText)
+        return shadowEngine.effectiveContextBefore(
+            proxyBefore: before,
+            hasText: hasText,
+            documentID: snapDocumentID(),
+            proxyAfter: after
         )
     }
 
     /// Whether `expected` may be deleted from before the cursor right now: the shadow ends
     /// with it and the host itself reports that it does too.
     private func verify(_ expected: String) -> YapTailVerification {
-        shadowEngine.verifyTail(
+        let before = snapBefore()
+        return shadowEngine.verifyTail(
             expected,
-            proxyBefore: bridge.documentContextBeforeInput,
-            hasText: bridge.hasText,
-            documentID: bridge.documentIdentifier,
+            proxyBefore: before,
+            hasText: snapHasText(given: before),
+            documentID: snapDocumentID(),
             cursorToken: shadowEngine.shadow.cursorToken
         )
     }
 
     private func correctorContext(_ current: YapEffectiveContext) -> YapCorrectorContext {
+        correctorContext(text: current.text, startsAtFieldStart: current.startsAtFieldStart)
+    }
+
+    private func correctorContext(text: String, startsAtFieldStart: Bool) -> YapCorrectorContext {
         let limit = 160
         var pendingUndo: LastAutoReplacement?
         if let replacement = shadowEngine.lastAutoReplacement,
            shadowEngine.isCurrent(documentID: replacement.documentID, cursorToken: replacement.cursorToken) {
             pendingUndo = replacement
         }
+        let clipped: String
+        let starts: Bool
+        if text.count <= limit {
+            clipped = text
+            starts = startsAtFieldStart
+        } else {
+            clipped = String(text.suffix(limit))
+            starts = false
+        }
         return YapCorrectorContext(
-            contextBefore: String(current.text.suffix(limit)),
-            startsAtFieldStart: current.startsAtFieldStart && current.text.count <= limit,
+            contextBefore: clipped,
+            startsAtFieldStart: starts,
             isCapsLockActive: shift.state == .capsLock,
             prefersCurlyApostrophe: policy.allowsSmartQuotes,
             traits: traits,
@@ -838,18 +1136,27 @@ public final class YapTypingSessionCoordinator {
     }
 
     private func autoCapWouldApply() -> Bool {
-        let current = context()
-        return YapAutoCapEvaluator.shouldCapitalize(
-            contextBefore: current.text,
-            startsAtFieldStart: current.startsAtFieldStart,
-            traits: traits,
-            policy: policy
-        )
+        guard policy.allowsAutoCap else { return false }
+        switch traits.resolvedAutocapitalization {
+        case .none:
+            return false
+        case .allCharacters:
+            return true
+        case .words, .sentences:
+            let current = effectiveContextForDecision()
+            return YapAutoCapEvaluator.shouldCapitalize(
+                contextBefore: current.text,
+                startsAtFieldStart: current.startsAtFieldStart,
+                traits: traits,
+                policy: policy
+            )
+        }
     }
 
     private func computeQuickType() -> YapQuickTypeBarState {
         guard policy.allowsPredictions, shadowEngine.isEnabled else { return .suppressed }
-        return corrector.barState(in: correctorContext(context()))
+        let current = effectiveContextForDecision()
+        return corrector.barState(in: correctorContext(text: current.text, startsAtFieldStart: current.startsAtFieldStart))
     }
 
     private func refresh() {
@@ -870,7 +1177,7 @@ public final class YapTypingSessionCoordinator {
         reevaluatesAutoCap: Bool = true,
         refreshesQuickType: Bool = true
     ) -> YapTypingResult {
-        if reevaluatesAutoCap {
+        if reevaluatesAutoCap, shift.state == .off || shift.state == .autoOnce {
             shift.applyAutoCapitalization(autoCapWouldApply())
         }
         var bar: YapQuickTypeBarState?
@@ -906,6 +1213,8 @@ public final class YapTypingSessionCoordinator {
 
     private func insert(_ text: String, now: TimeInterval) {
         bridge.insertText(text)
+        invalidateProxySnapshot()
+        projectedContext = nil
         shadowEngine.recordInsert(text, now: now)
         noteLocalEdit()
     }
@@ -917,19 +1226,30 @@ public final class YapTypingSessionCoordinator {
         if !text.isEmpty {
             bridge.insertText(text)
         }
+        invalidateProxySnapshot()
+        projectedContext = nil
         shadowEngine.recordReplace(deleting: count, inserting: text, now: now)
         noteLocalEdit()
     }
 
-    private func plainDelete(now: TimeInterval) -> YapTypingResult.Event {
+    private func plainDelete(now: TimeInterval, preContext: YapEffectiveContext? = nil) -> YapTypingResult.Event {
         let hadSelection = hasSelection
         bridge.deleteBackward()
+        invalidateProxySnapshot()
+        projectedContext = nil
         if !hadSelection {
             // Deleting a selection leaves the text before it as it was.
             shadowEngine.recordDelete(graphemes: 1, now: now)
         }
         shadowEngine.invalidateTransientRecords()
         noteLocalEdit()
+        if let preContext {
+            if hadSelection {
+                storeProjectedContext(from: preContext, deleting: 0, inserting: "")
+            } else {
+                storeProjectedContext(from: preContext, deleting: 1, inserting: "")
+            }
+        }
         return .deleted(graphemes: 1)
     }
 
@@ -1022,13 +1342,15 @@ public final class YapTypingSessionCoordinator {
     @discardableResult
     private func cancelDeferredBackspaceIfTheCursorChanged() -> Bool {
         guard let deferred = deferredBackspace else { return false }
+        let docID = snapDocumentID()
+        let before = snapBefore()
         let isWhereItWasPressed = !hasSelection
-            && bridge.documentIdentifier == deferred.documentID
+            && docID == deferred.documentID
             && shadowEngine.isCurrent(documentID: deferred.documentID, cursorToken: deferred.cursorToken)
             && shadowEngine.hostContextIsExplained(
-                proxyBefore: bridge.documentContextBeforeInput,
-                hasText: bridge.hasText,
-                documentID: bridge.documentIdentifier
+                proxyBefore: before,
+                hasText: snapHasText(given: before),
+                documentID: docID
             )
         guard !isWhereItWasPressed else { return false }
         cancelDeferredBackspace()
@@ -1095,7 +1417,7 @@ public final class YapTypingSessionCoordinator {
             trackpadBefore = current.text
             trackpadBeforeIsWindow = false
         case .truncated:
-            trackpadBefore = bridge.documentContextBeforeInput
+            trackpadBefore = snapBefore()
             trackpadBeforeIsWindow = true
         case .lagging, .contradictory, .unobservable:
             trackpadBefore = nil

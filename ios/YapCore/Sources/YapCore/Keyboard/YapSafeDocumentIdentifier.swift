@@ -15,12 +15,12 @@ import Foundation
 public enum YapSafeDocumentIdentifier {
     /// The selector behind the property.
     public static let selectorName = "documentIdentifier"
+    private static let selector = NSSelectorFromString(selectorName)
 
     /// The proxy's document identifier, or `nil` when it has none yet, is not an object
     /// that has one, or answers with something that is not a UUID.
     public static func read(from proxy: AnyObject?) -> UUID? {
         guard let object = proxy as? NSObject else { return nil }
-        let selector = NSSelectorFromString(selectorName)
         guard object.responds(to: selector) else { return nil }
         // `perform` returns an optional: a nil from Objective-C stays a nil here.
         guard let value = object.perform(selector)?.takeUnretainedValue() else { return nil }

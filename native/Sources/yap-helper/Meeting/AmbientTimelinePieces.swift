@@ -9,6 +9,8 @@ struct AmbientTimelinePreview {
         var sessionId: String
         var duration: Double
         var currentTime: Double
+        /// The recording's loudness, oldest first, for the waveform.
+        var bins: [Float] = []
     }
 
     var docs: [String: MeetingTranscriptDocument] = [:]
@@ -306,7 +308,7 @@ struct AmbientSpeakerToken: View {
     let sessionId: String
     let directory: URL
     let store: AppStore
-    var font: Font = .system(size: 10, design: .monospaced)
+    var font: Font = .system(size: 10).monospacedDigit()
     var color: Color = .secondary
     var interactive = true
     var turn: (id: String, time: String)? = nil
@@ -937,7 +939,7 @@ struct AmbientSpeakerRenamePopover: View {
                         .foregroundStyle(isPlaying || hovering ? Palette.accent : Color.primary.opacity(0.45))
                         .frame(width: 10)
                     Text(sample.timeLabel)
-                        .font(.system(size: 9.5, design: .monospaced))
+                        .font(.system(size: 9.5).monospacedDigit())
                         .foregroundStyle(.tertiary)
                         .fixedSize()
                     Text("“\(sample.text)”")
@@ -948,7 +950,7 @@ struct AmbientSpeakerRenamePopover: View {
                     Spacer(minLength: 0)
                     if sample.isOverlap {
                         Text("overlap")
-                            .font(.system(size: 9, design: .monospaced))
+                            .font(.system(size: 9).monospacedDigit())
                             .foregroundStyle(.quaternary)
                             .fixedSize()
                     }
@@ -1003,7 +1005,7 @@ struct AmbientSpeakerRenamePopover: View {
                         .lineLimit(1)
                     if let detail {
                         Text(detail)
-                            .font(.system(size: 10.5, design: .monospaced))
+                            .font(.system(size: 10.5).monospacedDigit())
                             .foregroundStyle(.tertiary)
                             .lineLimit(1)
                             .fixedSize()
@@ -1052,7 +1054,7 @@ struct AmbientSpeakerRenamePopover: View {
                         .lineLimit(1)
                     Spacer(minLength: 6)
                     Text(entry.isSelfProfile ? "you" : (entry.hasVoiceprint ? "Voice ID" : ""))
-                        .font(.system(size: 9.5, design: .monospaced))
+                        .font(.system(size: 9.5).monospacedDigit())
                         .foregroundStyle(.tertiary)
                 }
                 .frame(height: 20)
@@ -1148,7 +1150,7 @@ struct AmbientDayScrubber: View {
                         .offset(x: x(h), y: Self.baselineY + 2)
                     if major {
                         Text(Self.hourLabel(h))
-                            .font(.system(size: 9, design: .monospaced))
+                            .font(.system(size: 9).monospacedDigit())
                             .foregroundStyle(.tertiary)
                             .fixedSize()
                             .offset(x: min(x(h) - 6, width - 20), y: Self.baselineY + 8)
@@ -1257,7 +1259,7 @@ struct AmbientDayScrubber: View {
                 .frame(width: 1, height: Self.baselineY - 13)
                 .offset(x: min(max(0, nx - 0.5), width - 1), y: 15)
             Text(label)
-                .font(.system(size: 9, weight: .semibold, design: .monospaced))
+                .font(.system(size: 9, weight: .semibold).monospacedDigit())
                 .foregroundStyle(nowPillTextColor)
                 .frame(width: pillWidth, height: 15)
                 .background(Capsule(style: .continuous).fill(accentColor))
@@ -1578,7 +1580,7 @@ struct AmbientFilterToggle: View {
                     .font(.system(size: 11, weight: selected ? .semibold : .medium))
                 if let count {
                     Text("\(count)")
-                        .font(.system(size: 10, design: .monospaced))
+                        .font(.system(size: 10).monospacedDigit())
                         .opacity(0.75)
                 }
             }

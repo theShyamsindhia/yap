@@ -244,13 +244,11 @@ extension AppStore {
         return .ambient(sessionId: ambientSnapshot.activeEpisodeId)
     }
 
-    /// `Meeting · Roadmap sync` or `Ambient · Today 10:52`: what a capture panel says it attaches to.
-    func attachmentTargetLabel(now: Date = Date()) -> String {
-        if isRecordingMeeting, activeMeetingId != nil {
-            let title = meetingActiveTitle.trimmingCharacters(in: .whitespacesAndNewlines)
-            return "Meeting · \(title.isEmpty ? MeetingFormatting.clock(meetingElapsedSeconds) : title)"
-        }
-        return "Ambient · Today \(AmbientFormat.time.string(from: now))"
+    /// What a new attachment goes into: `Ambient`, or the title of the meeting being recorded.
+    var attachmentTargetLabel: String {
+        guard isRecordingMeeting, activeMeetingId != nil else { return "Ambient" }
+        let title = meetingActiveTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        return title.isEmpty ? "Meeting" : title
     }
 
     /// The Ambient Vault as it stands for attachments right now.

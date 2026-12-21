@@ -18,9 +18,15 @@ struct MeetingDeckContent: Equatable {
     /// What the stop key is called here: `Stop`, `Leave` or `End Room`.
     var stopLabel = "Stop"
     var stopHelp = "Stop recording"
-    var hasPhone = false
 
-    var sourceLabel: String { dualChannel ? "Mac mic + call audio" : "Room mic" }
+    var statusLabel: String { isPaused ? "Paused" : "Recording" }
+
+    /// What VoiceOver reads for the clock.
+    var spoken: String {
+        var parts = ["\(DeckClock.elapsed(elapsed)) elapsed", dualChannel ? "Mac microphone and call audio" : "Room microphone"]
+        if speakers > 0 { parts.append("\(speakers) \(speakers == 1 ? "speaker" : "speakers")") }
+        return parts.joined(separator: ", ")
+    }
 }
 
 /// What the live-meeting deck's keys do. Every one reaches the meeting controller or the
@@ -36,30 +42,25 @@ struct MeetingDeckActions {
 }
 
 /// The deck beside a meeting's notes while it is being recorded, in the style chosen in
-/// Settings: the clock, the levels and the last lines heard; Stop, Pause, Mark, Snap Cam, Screen
-/// and Drop File; and the visuals attached so far.
+/// Settings: the clock, the levels and the last line heard; Stop, Pause and Mark; Snap, Region
+/// and Attach; and what was attached so far.
 struct MeetingHardwareDeck<Visuals: View>: View {
     let deck: DeckTheme
     let content: MeetingDeckContent
     let actions: MeetingDeckActions
     @ObservedObject var micFeed: DeckLevelFeed
     @ObservedObject var callFeed: DeckLevelFeed
-    var dropTargeted = false
     @ViewBuilder var visuals: Visuals
 
     private var live: Bool { !content.isPaused }
-    private var statusColor: Color { content.isPaused ? DeckLamp.amber : DeckLamp.orange }
 
     var body: some View {
         VStack(spacing: 0) {
             readout
-            strip.padding(.horizontal, 14).frame(height: 30)
-            divider
+            keys.padding(.horizontal, 14).padding(.vertical, 16)
             DeckSeam(deck: deck)
-            keys.padding(.horizontal, 12).padding(.top, 11).padding(.bottom, 11)
-            DeckSeam(deck: deck)
-            visuals.padding(.horizontal, 12).padding(.top, 12)
-            Spacer(minLength: 8)
+            visuals.padding(.horizontal, 14).padding(.top, 14).padding(.bottom, 16)
+            Spacer(minLength: 0).layoutPriority(-1)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(deck.chassis)
@@ -70,227 +71,128 @@ struct MeetingHardwareDeck<Visuals: View>: View {
     @ViewBuilder private var readout: some View {
         switch deck.style {
         case .monolith:
-            VStack(spacing: 10) {
+            VStack(spacing: 0) {
                 MeetingMonolithPlatter(content: content, micFeed: micFeed, callFeed: callFeed)
-                    .frame(width: 196, height: 196)
+                    .frame(minHeight: 228, maxHeight: 280)
+                    .padding(.vertical, 18)
                 DeckOLED(radius: 9) {
                     lastLine
                         .padding(.horizontal, 12)
                         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
                 }
-                .frame(height: 40)
-                .padding(.horizontal, 12)
+                .frame(height: 42)
+                .padding(.horizontal, 14)
             }
-            .padding(.top, 12)
         case .teComposer, .alabaster:
-            DeckOLED(radius: 12) { screen.padding(14) }
-                .frame(height: 232)
-                .padding(.horizontal, 12)
-                .padding(.top, 12)
+            VStack(spacing: 0) {
+                DeckOLED(radius: 12) { screen.padding(16) }
+                    .frame(minHeight: 190, maxHeight: 270)
+                DeckGrille(deck: deck).frame(minHeight: 34, maxHeight: 130).padding(.top, 14)
+            }
+            .padding(.horizontal, 14)
+            .padding(.top, 14)
         }
     }
 
     private var screen: some View {
         VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 7) {
-                DeckLED(deck: deck, color: statusColor, on: true, size: 5)
-                DeckLegend(content.isPaused ? "Paused · Meeting" : "Rec · Meeting", size: 9, color: statusColor, weight: .semibold)
-                Spacer(minLength: 0)
-                DeckLegend(content.sourceLabel, size: 8, color: Color.white.opacity(0.42))
-            }
-            HStack(alignment: .center, spacing: 12) {
+            HStack(alignment: .firstTextBaseline, spacing: 0) {
                 Text(DeckClock.elapsed(content.elapsed))
-                    .font(.system(size: 30, weight: .light, design: .monospaced))
+                    .font(.system(size: 36, weight: .light, design: .monospaced))
                     .foregroundStyle(DeckLamp.screenInk)
                     .lineLimit(1)
                     .fixedSize()
-                DeckLiveBars(feed: micFeed, live: live).frame(height: 34)
-            }
-            .padding(.top, 9)
-            transcript.padding(.top, 13)
-            Spacer(minLength: 0)
-            HStack(spacing: 10) {
-                Image(systemName: "mic.fill").foregroundStyle(live ? DeckLamp.orange : Color.white.opacity(0.3))
-                Image(systemName: "speaker.wave.2.fill")
-                    .foregroundStyle(live && content.dualChannel ? DeckLamp.orange : Color.white.opacity(0.3))
-                Image(systemName: "iphone").foregroundStyle(content.hasPhone ? DeckLamp.orange : Color.white.opacity(0.3))
-                Spacer(minLength: 0)
-                DeckLegend(speakerLabel, size: 8, color: Color.white.opacity(0.42))
-            }
-            .font(.system(size: 10.5, weight: .medium))
-        }
-    }
-
-    private var speakerLabel: String {
-        guard content.speakers > 0 else { return "On-device" }
-        return "\(content.speakers) \(content.speakers == 1 ? "speaker" : "speakers") · on-device"
-    }
-
-    @ViewBuilder private var transcript: some View {
-        let shown = Array(content.lines.suffix(4))
-        if shown.isEmpty {
-            Text(content.isPaused ? "Recording paused" : "Listening…")
-                .font(.deckUI(11.5))
-                .foregroundStyle(DeckLamp.screenInk.opacity(0.55))
-        } else {
-            VStack(alignment: .leading, spacing: 7) {
-                ForEach(Array(shown.enumerated()), id: \.element.id) { index, line in
-                    let last = index == shown.count - 1
-                    HStack(alignment: .firstTextBaseline, spacing: 8) {
-                        DeckLegend(String(line.name.prefix(5)), size: 8, color: line.color, weight: .semibold)
-                            .frame(width: 34, alignment: .leading)
-                        Text(line.text)
-                            .font(.deckUI(11.5))
-                            .foregroundStyle(DeckLamp.screenInk)
-                            .lineLimit(1)
-                            .truncationMode(last ? .head : .tail)
-                        if last, live {
-                            Rectangle().fill(DeckLamp.orange).frame(width: 5, height: 10.5).offset(x: -4, y: 1.5)
-                        }
-                        Spacer(minLength: 0)
-                    }
-                    .opacity(last ? 1 : 0.4 + 0.2 * Double(index + 4 - shown.count))
+                Spacer(minLength: 8)
+                HStack(spacing: 7) {
+                    DeckLED(deck: .teDark, color: content.lamp, size: 5)
+                    DeckLegend(content.statusLabel, size: 11, color: DeckLamp.screenInk.opacity(0.72))
                 }
             }
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(content.isPaused ? "Meeting paused" : "Recording meeting")
+            .accessibilityValue(content.spoken)
+            DeckLiveBars(feed: micFeed, live: live)
+                .frame(maxHeight: .infinity)
+                .padding(.vertical, 14)
+            lastLine.frame(height: 16)
         }
     }
 
     @ViewBuilder private var lastLine: some View {
         if let line = content.lines.last {
-            HStack(alignment: .firstTextBaseline, spacing: 8) {
-                DeckLegend(String(line.name.prefix(7)), size: 8, color: line.color, weight: .semibold)
-                Text(line.text)
-                    .font(.deckUI(11.5))
-                    .foregroundStyle(DeckLamp.screenInk)
-                    .lineLimit(1)
-                    .truncationMode(.head)
-                if live { Rectangle().fill(DeckLamp.orange).frame(width: 5, height: 10.5).offset(x: -4, y: 1.5) }
-            }
+            DeckScreenLine(line: line, live: live)
         } else {
-            Text(content.isPaused ? "Recording paused" : "Listening…")
-                .font(.deckUI(11.5))
-                .foregroundStyle(DeckLamp.screenInk.opacity(0.55))
-        }
-    }
-
-    // MARK: Strip and divider
-
-    private var strip: some View {
-        HStack(spacing: 7) {
-            switch deck.style {
-            case .teComposer:
-                DeckScrew(deck: deck, size: 11)
-                DeckLED(deck: deck, color: DeckLamp.orange, on: live).padding(.leading, 4)
-                DeckLED(deck: deck, color: DeckLamp.amber, on: content.marks > 0)
-                DeckLED(deck: deck, color: DeckLamp.green, on: dropTargeted || content.files + content.cameraSnaps + content.screenGrabs > 0)
-            case .alabaster, .monolith:
-                Capsule().fill(live ? DeckLamp.red : deck.ink3).frame(width: 15, height: 3.5)
-                    .shadow(color: live ? DeckLamp.red.opacity(0.8) : .clear, radius: 3)
-                DeckLegend(live ? "Rec" : "Paused", size: 8.5, color: deck.engrave, weight: .semibold)
-            }
-            Spacer(minLength: 0)
-            DeckLegend("Yap Meeting Recorder", size: 8.5, color: deck.engrave)
-            if deck.style == .teComposer { DeckScrew(deck: deck, size: 11).padding(.leading, 5) }
-        }
-    }
-
-    @ViewBuilder private var divider: some View {
-        switch deck.style {
-        case .teComposer:
-            DeckGrille(deck: deck).frame(height: 28).padding(.horizontal, 12).padding(.bottom, 10)
-        case .alabaster:
-            DeckGrille(deck: deck, pitch: 8, dot: 2.2).frame(height: 20).padding(.horizontal, 12).padding(.top, 4).padding(.bottom, 14)
-        case .monolith:
-            Color.clear.frame(height: 4)
+            Text(content.isPaused ? "Paused" : "Listening…")
+                .font(.deckUI(12))
+                .foregroundStyle(DeckLamp.screenInk.opacity(0.5))
         }
     }
 
     // MARK: Keys
 
-    private func count(_ n: Int, _ one: String, _ many: String, none: String) -> String {
-        n == 0 ? none : "\(n) \(n == 1 ? one : many)"
+    private static func spoken(_ label: String, _ n: Int, _ one: String, _ many: String) -> String {
+        n == 0 ? label : "\(label), \(n) \(n == 1 ? one : many)"
+    }
+
+    private var transport: [DeckKey] {
+        [
+            DeckKey(
+                label: content.stopLabel, spoken: content.stopLabel, symbol: "stop.fill", help: content.stopHelp,
+                lit: deck.style == .monolith && live, action: actions.stop),
+            DeckKey(
+                label: content.isPaused ? "Resume" : "Pause", spoken: content.isPaused ? "Resume" : "Pause",
+                symbol: content.isPaused ? "play.fill" : "pause.fill",
+                help: content.isPaused ? "Resume recording" : "Pause recording without ending the meeting",
+                lit: content.isPaused, action: actions.togglePause),
+            DeckKey(
+                label: "Mark", spoken: Self.spoken("Mark", content.marks, "mark", "marks"), symbol: "bookmark",
+                help: "Bookmark this moment", count: content.marks, action: actions.mark),
+        ]
+    }
+
+    private var capture: [DeckKey] {
+        [
+            DeckKey(
+                label: "Snap", spoken: Self.spoken("Snap a photo or clip", content.cameraSnaps, "snap", "snaps"),
+                symbol: "camera", help: "Open Quick Capture (⌥⌘C)", action: actions.snap),
+            DeckKey(
+                label: "Region", spoken: Self.spoken("Capture a region of the screen", content.screenGrabs, "grab", "grabs"),
+                symbol: "rectangle.dashed", help: "Capture a region of the screen",
+                action: actions.grabScreen),
+            DeckKey(
+                label: "Attach", spoken: Self.spoken("Attach files", content.files, "file", "files"), symbol: "paperclip",
+                help: "Attach files, or drop them anywhere on the meeting",
+                action: actions.chooseFiles),
+        ]
     }
 
     @ViewBuilder private var keys: some View {
-        let pauseLabel = content.isPaused ? "Resume" : "Pause"
-        let pauseSymbol = content.isPaused ? "play.fill" : "pause.fill"
         if deck.style == .monolith {
             VStack(spacing: 14) {
-                HStack(spacing: 0) {
-                    DeckRoundKey(
-                        deck: deck, label: content.stopLabel, symbol: "stop.fill", led: DeckLamp.orange, ledOn: true,
-                        size: 44, help: content.stopHelp, action: actions.stop)
-                    .frame(maxWidth: .infinity)
-                    DeckRoundKey(
-                        deck: deck, label: pauseLabel, symbol: pauseSymbol, led: DeckLamp.amber, ledOn: content.isPaused,
-                        size: 44, help: content.isPaused ? "Resume recording" : "Pause recording without ending the meeting",
-                        action: actions.togglePause)
-                    .frame(maxWidth: .infinity)
-                    DeckRoundKey(
-                        deck: deck, label: "Mark", symbol: "bookmark", led: DeckLamp.amber, ledOn: content.marks > 0,
-                        size: 44, help: "Bookmark this moment", action: actions.mark)
-                    .frame(maxWidth: .infinity)
-                }
-                HStack(spacing: 0) {
-                    DeckRoundKey(
-                        deck: deck, label: "Snap Cam", symbol: "camera", led: DeckLamp.green, ledOn: content.cameraSnaps > 0,
-                        size: 44, help: "Open Quick Capture: camera photo or clip (⌥⌘C)", action: actions.snap)
-                    .frame(maxWidth: .infinity)
-                    DeckRoundKey(
-                        deck: deck, label: "Screen", symbol: "rectangle.dashed", led: DeckLamp.green,
-                        ledOn: content.screenGrabs > 0, size: 44, help: "Drag over part of the screen to attach it",
-                        action: actions.grabScreen)
-                    .frame(maxWidth: .infinity)
-                    DeckRoundKey(
-                        deck: deck, label: "Drop File", symbol: "tray.and.arrow.down", led: DeckLamp.green,
-                        ledOn: dropTargeted || content.files > 0, size: 44,
-                        help: "Attach files to this meeting. You can also drop them anywhere on it",
-                        action: actions.chooseFiles)
-                    .frame(maxWidth: .infinity)
-                }
+                DeckRoundKeyRow(deck: deck, keys: transport, size: 44)
+                DeckRoundKeyRow(deck: deck, keys: capture, size: 44)
             }
-            // Equal columns, so the two rows line up whatever their legends say.
-            .padding(.horizontal, 4)
-            .padding(.vertical, 4)
         } else {
-            VStack(spacing: 9) {
-                HStack(alignment: .bottom, spacing: 8) {
-                    DeckPad(
-                        deck: deck, label: content.stopLabel, symbol: "stop.fill", tone: .orange, led: DeckLamp.orange,
-                        ledOn: true, sub: "Saves", height: 58, help: content.stopHelp, action: actions.stop)
-                    DeckPad(
-                        deck: deck, label: pauseLabel, symbol: pauseSymbol, led: DeckLamp.amber, ledOn: content.isPaused,
-                        sub: content.isPaused ? "Paused" : "Recording", height: 58,
-                        help: content.isPaused ? "Resume recording" : "Pause recording without ending the meeting",
-                        action: actions.togglePause)
-                    DeckPad(
-                        deck: deck, label: "Mark", symbol: "bookmark", tone: deck.dark ? .ivory : .ink, led: DeckLamp.amber,
-                        ledOn: content.marks > 0, sub: count(content.marks, "mark", "marks", none: "No marks"), height: 58,
-                        help: "Bookmark this moment", action: actions.mark)
-                }
-                HStack(alignment: .bottom, spacing: 8) {
-                    DeckPad(
-                        deck: deck, label: "Snap Cam", symbol: "camera", led: DeckLamp.green, ledOn: content.cameraSnaps > 0,
-                        sub: count(content.cameraSnaps, "snap", "snaps", none: "⌥⌘C"), height: 58,
-                        help: "Open Quick Capture: camera photo or clip (⌥⌘C)", action: actions.snap)
-                    DeckPad(
-                        deck: deck, label: "Screen", symbol: "rectangle.dashed", led: DeckLamp.green,
-                        ledOn: content.screenGrabs > 0, sub: count(content.screenGrabs, "grab", "grabs", none: "Region"),
-                        height: 58, help: "Drag over part of the screen to attach it", action: actions.grabScreen)
-                    DeckPad(
-                        deck: deck, label: "Drop File", symbol: "tray.and.arrow.down", led: DeckLamp.green,
-                        ledOn: dropTargeted || content.files > 0, sub: count(content.files, "file", "files", none: "Any file"),
-                        height: 58, help: "Attach files to this meeting. You can also drop them anywhere on it",
-                        action: actions.chooseFiles)
+            VStack(spacing: 8) {
+                ForEach(Array([transport, capture].enumerated()), id: \.offset) { row, keys in
+                    HStack(spacing: 8) {
+                        ForEach(Array(keys.enumerated()), id: \.offset) { column, key in
+                            DeckPad(deck: deck, key: key, accent: row == 0 && column == 0, height: 64)
+                        }
+                    }
                 }
             }
         }
     }
 }
 
+extension MeetingDeckContent {
+    var lamp: Color { isPaused ? DeckLamp.amber : DeckLamp.red }
+}
+
 /// The Monolith's platter for a meeting: the sweep is the meeting's clock on a sixty-minute
 /// turn, the outer ring is the microphone's level written round and round, and the inner ring
-/// is the call's. The white hub says it is recording, and for how long.
+/// is the call's. The white hub holds the clock, with a lamp for recording or paused.
 struct MeetingMonolithPlatter: View {
     let content: MeetingDeckContent
     @ObservedObject var micFeed: DeckLevelFeed
@@ -334,25 +236,23 @@ struct MeetingMonolithPlatter: View {
                         dial.dot(a, radius: 75 * k, size: 2.4 * k, (m ?? 0) > 0.06 ? Color(deckHex: 0xF2F2EE).opacity(0.45 + 0.55 * Double(m ?? 0)) : Color.white.opacity(0.1))
                         dial.dot(a, radius: 67 * k, size: 2.4 * k, (c ?? 0) > 0.06 ? DeckLamp.amber.opacity(0.45 + 0.55 * Double(c ?? 0)) : Color.white.opacity(0.1))
                     }
-                    dial.arc(radius: 58 * k, from: 0, to: 360, Color.black.opacity(0.75), width: 1)
                 }
                 ForEach(Array(["00", "15", "30", "45"].enumerated()), id: \.offset) { i, label in
                     Text(label)
-                        .font(.deckMono(6.5))
+                        .font(.deckUI(7.4 * k, .medium).monospacedDigit())
                         .foregroundStyle(legend)
-                        .offset(x: [0.0, 51, 0, -51][i] * k, y: [-51.0, 0, 51, 0][i] * k)
+                        .offset(x: [0.0, 55, 0, -55][i] * k, y: [-55.0, 0, 55, 0][i] * k)
                 }
-                Circle().fill(Color.black).frame(width: 88 * k, height: 88 * k)
+                Circle().fill(Color.black).frame(width: 90 * k, height: 90 * k)
                 Circle()
-                    .fill(RadialGradient(colors: [Color.white, Color(deckHex: 0xE6E6E2)], center: .center, startRadius: 6, endRadius: 40 * k))
-                    .frame(width: 74 * k, height: 74 * k)
-                    .shadow(color: Color.white.opacity(live ? 0.34 : 0.14), radius: 10)
-                VStack(spacing: 4) {
-                    DeckLED(deck: .monolithDark, color: content.isPaused ? DeckLamp.amber : DeckLamp.red, on: true, size: 5)
-                    DeckLegend(content.isPaused ? "Paused" : "Rec", size: 8.5, color: Color(deckHex: 0x1C1C1C), weight: .bold)
+                    .fill(LinearGradient(colors: [Color.white, Color(deckHex: 0xE8E8E5)], startPoint: .top, endPoint: .bottom))
+                    .frame(width: 78 * k, height: 78 * k)
+                VStack(spacing: 2) {
+                    DeckLED(deck: .monolithLight, color: content.lamp, size: 5).padding(.bottom, 3)
                     Text(DeckClock.elapsed(content.elapsed))
-                        .font(.deckMono(content.elapsed >= 3600 ? 8 : 9.5, .medium))
-                        .foregroundStyle(Color(deckHex: 0x6C6C6A))
+                        .font(.deckUI((content.elapsed >= 3600 ? 13 : 15.5) * k, .medium).monospacedDigit())
+                        .foregroundStyle(Color(deckHex: 0x1C1C1C))
+                    if content.isPaused { DeckLegend("Paused", size: 10, color: Color(deckHex: 0x646462)) }
                 }
             }
             .frame(width: side, height: side)
@@ -360,7 +260,8 @@ struct MeetingMonolithPlatter: View {
         }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(content.isPaused ? "Meeting paused" : "Recording meeting")
-        .accessibilityValue(DeckClock.elapsed(content.elapsed))
+        .accessibilityValue(content.spoken)
+        .help(content.dualChannel ? "Outer ring: your microphone. Inner ring: call audio." : "Outer ring: the room microphone.")
     }
 }
 
@@ -376,7 +277,6 @@ struct LiveMeetingDeckColumn: View {
     let style: HardwareDeckStyle
     /// Chassis left bare at the top, where the window's traffic lights sit over the column.
     var topInset: CGFloat = 0
-    var dropTargeted = false
     let onStop: () -> Void
     let onOpenPhoto: (AmbientSyncedPhoto) -> Void
     let onExpand: () -> Void
@@ -399,7 +299,6 @@ struct LiveMeetingDeckColumn: View {
         content.cameraSnaps = mine.filter { $0.source == .cameraPhoto || $0.source == .cameraVideo }.count
         content.screenGrabs = mine.filter { $0.source == .screenGrab }.count
         content.files = mine.filter { $0.source == .droppedFile }.count
-        content.hasPhone = !store.meetingPhotos(for: meetingId).isEmpty
         let spoken = store.meetingLiveSegments.filter {
             !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         }
@@ -479,8 +378,7 @@ struct LiveMeetingDeckColumn: View {
             case .full(let scale):
                 DeckScaledColumn(design: style.meetingDesignSize, scale: scale) { _ in
                     MeetingHardwareDeck(
-                        deck: deck, content: content, actions: actions, micFeed: micFeed, callFeed: callFeed,
-                        dropTargeted: dropTargeted
+                        deck: deck, content: content, actions: actions, micFeed: micFeed, callFeed: callFeed
                     ) {
                         DeckAttachedVisualsStrip(
                             deck: deck,
@@ -529,24 +427,14 @@ struct MeetingDeckRail: View {
     let onExpand: () -> Void
 
     var body: some View {
-        VStack(spacing: 9) {
-            Button(action: onExpand) {
-                Image(systemName: "sidebar.left")
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(deck.engrave)
-                    .frame(width: 30, height: 20)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(DeckGlyphButtonStyle())
-            .help("Open the \(deck.style.title) deck")
-            .accessibilityLabel("Open deck")
-            DeckLED(deck: deck, color: content.isPaused ? DeckLamp.amber : DeckLamp.red, on: true, size: 5)
-                .frame(height: 10)
-            DeckSeam(deck: deck).padding(.horizontal, 9)
-            key("bookmark", "Bookmark this moment", lit: content.marks > 0, color: DeckLamp.amber, action: actions.mark)
-            key("camera", "Snap the camera", lit: content.cameraSnaps > 0, action: actions.snap)
-            key("rectangle.dashed", "Grab a region of the screen", lit: content.screenGrabs > 0, action: actions.grabScreen)
-            key("tray.and.arrow.down", "Attach files", lit: content.files > 0, action: actions.chooseFiles)
+        VStack(spacing: 10) {
+            DeckExpandButton(deck: deck, action: onExpand)
+            DeckLED(deck: deck, color: content.lamp, size: 5)
+                .padding(.bottom, 2)
+            key("bookmark", "Bookmark this moment", action: actions.mark)
+            key("camera", "Snap a photo or clip", action: actions.snap)
+            key("rectangle.dashed", "Capture a region of the screen", action: actions.grabScreen)
+            key("paperclip", "Attach files", action: actions.chooseFiles)
             Spacer(minLength: 0)
         }
         .padding(.vertical, 10)
@@ -554,29 +442,8 @@ struct MeetingDeckRail: View {
         .background(deck.chassis)
     }
 
-    private func key(
-        _ symbol: String, _ help: String, lit: Bool, color: Color = DeckLamp.green, action: @escaping () -> Void
-    ) -> some View {
-        VStack(spacing: 3) {
-            Button(action: action) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: deck.style == .teComposer ? 8 : 19, style: .continuous).fill(deck.well)
-                    RoundedRectangle(cornerRadius: deck.style == .teComposer ? 6 : 17, style: .continuous)
-                        .fill(LinearGradient(colors: [deck.keyTop, deck.keyBottom], startPoint: .top, endPoint: .bottom))
-                        .shadow(color: .black.opacity(deck.dark ? 0.55 : 0.18), radius: 1.2, y: 1.2)
-                        .padding(2.5)
-                    Image(systemName: symbol)
-                        .font(.system(size: 11.5, weight: .medium))
-                        .foregroundStyle(deck.keyInk)
-                }
-                .frame(width: 36, height: 36)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(DeckGlyphButtonStyle())
-            .help(help)
-            .accessibilityLabel(help)
-            DeckLED(deck: deck, color: color, on: lit, size: 3.5)
-        }
+    private func key(_ symbol: String, _ name: String, action: @escaping () -> Void) -> some View {
+        DeckRailKey(deck: deck, key: DeckKey(label: name, spoken: name, symbol: symbol, help: name, action: action))
     }
 }
 
@@ -606,7 +473,7 @@ struct MeetingLocalAttachmentsBar: View {
             VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 5) {
                     Image(systemName: "paperclip").font(.system(size: 9.5))
-                    Text("\(mine.count) attached on this Mac")
+                    Text("\(mine.count) \(mine.count == 1 ? "attachment" : "attachments")")
                         .font(.system(size: 10.5, weight: .medium))
                 }
                 .foregroundStyle(.secondary)
@@ -638,7 +505,7 @@ struct MeetingLocalAttachmentsBar: View {
                 }
                 .foregroundStyle(.secondary)
                 Text(seconds.map(MeetingFormatting.clock) ?? AmbientFormat.time.string(from: attachment.capturedAt))
-                    .font(.system(size: 9.5, design: .monospaced))
+                    .font(.system(size: 9.5).monospacedDigit())
                     .foregroundStyle(.tertiary)
                     .lineLimit(1)
             }

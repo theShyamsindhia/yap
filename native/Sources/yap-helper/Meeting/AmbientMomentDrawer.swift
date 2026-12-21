@@ -224,7 +224,7 @@ struct AmbientMomentDrawer: View {
                     }
                     Text(playing ? "Pause" : "Play")
                     Text(positionLabel(clock: clock))
-                        .font(.system(size: 10, design: .monospaced))
+                        .font(.system(size: 10).monospacedDigit())
                         .foregroundStyle(Color.secondary.opacity(0.8))
                 }
             }
@@ -442,7 +442,6 @@ struct AmbientMomentDrawer: View {
 
     private static func cueText(_ cue: AmbientTimelineCue) -> String {
         if cue.isNameCall { return cue.detail.isEmpty ? cue.title : "\(cue.title) · \(cue.detail)" }
-        if let conf = cue.confidence { return "\(cue.title) · \(Int((conf * 100).rounded()))%" }
         return cue.title
     }
 
@@ -731,7 +730,7 @@ struct AmbientPlayTimeButton: View {
     var body: some View {
         Button(action: action) {
             Text(label)
-                .font(.system(size: 9.5, design: .monospaced))
+                .font(.system(size: 9.5).monospacedDigit())
                 .foregroundStyle(color)
                 .contentShape(Rectangle())
         }
@@ -768,7 +767,7 @@ struct AmbientMarginNote: View {
                 HStack(alignment: .firstTextBaseline, spacing: 0) {
                     Color.clear.frame(width: AmbientTurnRow.playWidth, height: 1)
                     Text(timeLabel)
-                        .font(.system(size: 9.5, design: .monospaced))
+                        .font(.system(size: 9.5).monospacedDigit())
                         .frame(width: AmbientTurnRow.timeWidth, alignment: .trailing)
                         .opacity(hasAudio ? 1 : 0.6)
                     Image(systemName: symbol)

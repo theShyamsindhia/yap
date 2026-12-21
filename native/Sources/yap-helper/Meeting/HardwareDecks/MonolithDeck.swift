@@ -2,111 +2,60 @@ import SwiftUI
 
 // MARK: - Monolith Disc (the default): a black disc that keeps the hour
 
-/// The black disc deck beside the Ambient timeline: a recessed platter that keeps the hour, a
-/// white hub that says what Ambient is doing, two lamp rings, four round keys and a screen line.
+/// The black disc deck beside the Ambient timeline: a recessed platter that keeps the hour with
+/// the session clock at its hub, four round keys, and a strip of black glass for the last line.
 struct MonolithAmbientDeck: View {
     let deck: DeckTheme
     let content: AmbientDeckContent
     let actions: AmbientDeckActions
     @ObservedObject var feed: DeckLevelFeed
-    var dropTargeted = false
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack {
-                DeckLegend("Yap Ambient", size: 8.5, color: deck.engrave, weight: .semibold)
-                Spacer()
-                DeckLegend("One turn · 60 minutes", size: 8.5, color: deck.engrave)
-            }
-            .padding(.horizontal, 20)
-            .padding(.top, 16)
-
-            DeckTicking(previewNow: content.previewNow, live: content.isLive, every: 5) { now in
+            DeckTicking(previewNow: content.previewNow, live: content.isLive) { now in
                 MonolithPlatter(deck: deck, content: content, now: now)
             }
-            .frame(width: 348, height: 348)
-            .padding(.top, 12)
+            .frame(width: MonolithPlatter.size, height: MonolithPlatter.size)
+            .padding(.top, 32)
 
-            HStack(spacing: 0) {
-                ringKey("Outer ring · Mac mic", Color(deckHex: 0xF2F2EE), on: content.isLive)
-                Spacer()
-                ringKey(
-                    "Inner ring · \(content.phoneName == nil ? "iPhone" : "iPhone synced")", DeckLamp.amber,
-                    on: content.phoneName != nil)
-            }
-            .padding(.horizontal, 22)
-            .padding(.top, 12)
-            .padding(.bottom, 16)
+            Spacer(minLength: 24)
 
-            DeckSeam(deck: deck)
+            DeckRoundKeyRow(
+                deck: deck,
+                keys: [
+                    content.snapKey(actions), content.attachKey(actions), content.markKey(actions),
+                    content.meetingKey(actions),
+                ])
+            .padding(.horizontal, 20)
 
-            HStack(spacing: 0) {
-                DeckRoundKey(
-                    deck: deck, label: "Snap", symbol: "camera", led: DeckLamp.orange, ledOn: false,
-                    help: "Open Quick Capture: camera, screen region, files (⌥⌘C)", action: actions.snap)
-                Spacer(minLength: 0)
-                DeckRoundKey(
-                    deck: deck, label: "Drop", symbol: "tray.and.arrow.down", led: DeckLamp.green,
-                    ledOn: dropTargeted || content.attachmentsToday > 0,
-                    help: "Attach files to the timeline. You can also drop them on the deck", action: actions.chooseFiles)
-                Spacer(minLength: 0)
-                DeckRoundKey(
-                    deck: deck, label: "Mark", symbol: "bookmark", led: DeckLamp.amber, ledOn: content.marksToday > 0,
-                    help: "Save what was just heard and keep its audio", enabled: content.isLive, action: actions.mark)
-                Spacer(minLength: 0)
-                DeckRoundKey(
-                    deck: deck, label: "Meeting", symbol: "record.circle", led: DeckLamp.orange,
-                    ledOn: content.isRecordingMeeting,
-                    help: content.isRecordingMeeting ? "Open the meeting being recorded" : "Start recording a meeting",
-                    action: actions.meeting)
-            }
-            .padding(.horizontal, 34)
-            .padding(.top, 18)
+            Spacer(minLength: 24)
 
-            Spacer(minLength: 12)
-
-            DeckOLED(radius: 9) {
-                HStack(spacing: 10) {
-                    DeckLiveLine(content: content)
-                        .frame(maxWidth: .infinity, alignment: .leading)
+            DeckOLED(radius: 10) {
+                HStack(spacing: 12) {
+                    Group {
+                        if content.vaultLocked {
+                            DeckVaultLockLine()
+                        } else if let line = content.lines.last {
+                            DeckScreenLine(line: line, live: content.isLive)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
                     DeckLiveBars(feed: feed, live: content.isLive)
-                        .frame(width: 96, height: 20)
+                        .frame(width: 88, height: 20)
                 }
                 .padding(.horizontal, 14)
                 .frame(maxHeight: .infinity)
             }
             .frame(height: 50)
-            .padding(.horizontal, 20)
+            .padding(.horizontal, 24)
 
-            Spacer(minLength: 12)
-
-            DeckSeam(deck: deck)
-            HStack {
-                DeckTicking(previewNow: content.previewNow, live: content.isLive) { now in
-                    DeckLegend(
-                        "Session \(content.listeningSince == nil ? "--:--" : DeckClock.elapsed(content.elapsed(at: now)))",
-                        size: 8, color: deck.engrave)
-                }
-                Spacer()
-                DeckLegend(content.statsLabel, size: 8, color: deck.engrave)
-                Spacer()
-                DeckLegend("On this Mac", size: 8, color: deck.engrave)
-            }
-            .padding(.horizontal, 20)
-            .frame(height: 34)
+            DeckLegend(content.stats ?? " ", color: deck.engrave)
+                .accessibilityHidden(true)
+                .padding(.top, 12)
+                .padding(.bottom, 22)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(deck.chassis)
-    }
-
-    private func ringKey(_ text: String, _ color: Color, on: Bool) -> some View {
-        HStack(spacing: 6) {
-            // On its own black pocket, so an ivory lamp reads on a silver chassis too.
-            DeckLED(deck: .monolithDark, color: color, on: on, size: 4.5)
-                .frame(width: 9, height: 9)
-                .background(Circle().fill(Color.black.opacity(deck.dark ? 0 : 0.85)))
-            DeckLegend(text, size: 8, color: deck.engrave)
-        }
     }
 }
 
@@ -158,13 +107,7 @@ struct MonolithPlatter: View {
                 )
             Canvas { ctx, size in
                 let dial = DeckDial(ctx: ctx, centre: CGPoint(x: size.width / 2, y: size.height / 2))
-                let seam = Color.black.opacity(0.75)
-                for a in [62.0, 298] {
-                    dial.tick(a, from: 66, to: 168, seam, width: 1)
-                    dial.tick(a + 0.35, from: 66, to: 168, Color.white.opacity(0.05), width: 0.5)
-                }
-                dial.tick(180, from: 66, to: 96, seam, width: 1)
-                dial.arc(radius: 96, from: 0, to: 360, seam, width: 1)
+                dial.arc(radius: 92, from: 0, to: 360, Color.black.opacity(0.75), width: 1)
                 for i in 0..<120 {
                     let a = Double(i) * 3
                     let major = i % 10 == 0
@@ -182,7 +125,8 @@ struct MonolithPlatter: View {
                         Double(i) * 360 / Double(Self.outerLamps), radius: 136, size: 2.6,
                         on ? Color(deckHex: 0xF2F2EE) : Color.white.opacity(0.1))
                 }
-                for i in 0..<Self.innerLamps {
+                // No second ring without an iPhone to fill it.
+                for i in 0..<(content.phoneName == nil ? 0 : Self.innerLamps) {
                     let on = i < inner.count && inner[i]
                     dial.dot(
                         Double(i) * 360 / Double(Self.innerLamps), radius: 124, size: 2.6,
@@ -191,46 +135,40 @@ struct MonolithPlatter: View {
             }
             ForEach(Array(["00", "15", "30", "45"].enumerated()), id: \.offset) { i, label in
                 Text(label)
-                    .font(.deckMono(7.5))
+                    .font(.deckUI(9.5, .medium).monospacedDigit())
                     .foregroundStyle(legend)
-                    .offset(x: [0.0, 110, 0, -110][i], y: [-110.0, 0, 110, 0][i])
+                    .offset(x: [0.0, 107, 0, -107][i], y: [-107.0, 0, 107, 0][i])
             }
-            DeckArcText(text: "Always-on · private to this Mac", radius: 80, centre: 0, step: 3.0, size: 6.5, color: legend)
             hub
         }
         .frame(width: Self.size, height: Self.size)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("Ambient \(content.statusLabel)")
-        .accessibilityValue(content.listeningSince == nil ? "" : DeckClock.elapsed(elapsed))
+        .accessibilityValue(content.spoken(at: now))
+        .help(content.phoneName == nil
+            ? "The last hour of speech near this Mac"
+            : "Outer ring: speech near this Mac. Inner ring: your iPhone.")
     }
 
     private var hub: some View {
         ZStack {
-            Circle().fill(Color.black).frame(width: 124, height: 124)
+            Circle().fill(Color.black).frame(width: 128, height: 128)
                 .overlay(
                     Circle().strokeBorder(
-                        LinearGradient(colors: [Color.black, Color.white.opacity(0.16)], startPoint: .top, endPoint: .bottom),
+                        LinearGradient(colors: [Color.black, Color.white.opacity(0.14)], startPoint: .top, endPoint: .bottom),
                         lineWidth: 1)
                 )
             Circle()
-                .fill(RadialGradient(colors: [Color.white, Color(deckHex: 0xE6E6E2)], center: .center, startRadius: 10, endRadius: 54))
-                .frame(width: 104, height: 104)
-                .shadow(color: Color.white.opacity(content.isLive ? 0.34 : 0.14), radius: 14)
-            VStack(spacing: 5) {
-                DeckLED(deck: deck, color: hubLamp, on: content.status != .off, size: 5)
-                DeckLegend(content.statusLabel, size: content.statusLabel.count > 9 ? 8 : 9.5, color: Color(deckHex: 0x1C1C1C), weight: .bold)
-                Text(content.listeningSince == nil ? "--:--" : DeckClock.elapsed(elapsed))
-                    .font(.deckMono(10, .medium))
-                    .foregroundStyle(Color(deckHex: 0x6C6C6A))
+                .fill(LinearGradient(colors: [Color.white, Color(deckHex: 0xE8E8E5)], startPoint: .top, endPoint: .bottom))
+                .frame(width: 112, height: 112)
+            VStack(spacing: 3) {
+                DeckLED(deck: .monolithLight, color: content.lamp, on: content.status != .off, size: 5)
+                    .padding(.bottom, 3)
+                Text(content.clock(at: now))
+                    .font(.deckUI(content.elapsed(at: now) >= 3600 ? 19 : 23, .medium).monospacedDigit())
+                    .foregroundStyle(Color(deckHex: 0x1C1C1C))
+                DeckLegend(content.statusLabel, color: Color(deckHex: 0x646462))
             }
-        }
-    }
-
-    private var hubLamp: Color {
-        switch content.status {
-        case .listening, .capturing, .meeting: return DeckLamp.orange
-        case .muted, .paused: return DeckLamp.amber
-        case .off: return DeckLamp.orange
         }
     }
 }

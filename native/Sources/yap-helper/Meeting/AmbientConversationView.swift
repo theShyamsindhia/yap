@@ -14,7 +14,8 @@ struct AmbientConversationFocus: Equatable {
 /// One ambient moment read on its own, inside the Ambient tab: a calm editorial page instead of
 /// the multitrack meeting view. A long episode with several conversations in it opens scoped to
 /// the one that was clicked, with a pill per conversation (and `All`) to switch in one click.
-/// Playback stays a single slim strip that never runs past the conversation being read.
+/// Playback is the hardware deck beside it, or a single slim strip in a window too small for the
+/// deck, and never runs past the conversation being read.
 struct AmbientConversationView: View {
     let moment: AmbientTimelineMoment
     let doc: MeetingTranscriptDocument?
@@ -294,13 +295,14 @@ struct AmbientConversationView: View {
             ? clock.transcriptTime(forAudio: player.currentTime) : nil
 
         return GeometryReader { geo in
+        let deckLayout: DeckLayout = derived.key.isEmpty
+            ? .rail
+            : DeckLayout.resolve(design: deckStyle.playbackDesignSize, available: geo.size, reserve: 420)
         HStack(spacing: 0) {
         PlaybackDeckColumn(
-            layout: derived.key.isEmpty
-                ? .rail
-                : DeckLayout.resolve(design: deckStyle.playbackDesignSize, available: geo.size, reserve: 420),
+            layout: deckLayout,
             style: deckStyle,
-            content: deckContent(derived: derived, scope: scope),
+            content: deckContent(derived: derived),
             actions: deckActions(derived: derived, playhead: playhead),
             player: player,
             platterTime: { audio in
@@ -324,7 +326,8 @@ struct AmbientConversationView: View {
                         if derived.chapters.count >= 2 {
                             chapterBar(derived: derived)
                         }
-                        if !derived.key.isEmpty {
+                        // The deck is the player. The bar stands in for it in a window too small for one.
+                        if !derived.key.isEmpty, deckLayout == .rail {
                             audioBar(derived: derived, scope: scope, playhead: playhead)
                         }
                         if !derived.key.isEmpty {
@@ -359,7 +362,7 @@ struct AmbientConversationView: View {
             if let previewPlayback, previewPlayback.sessionId == moment.id {
                 player.applyPreviewState(
                     sessionId: moment.id, duration: previewPlayback.duration,
-                    currentTime: previewPlayback.currentTime, micBins: [], sysBins: [])
+                    currentTime: previewPlayback.currentTime, micBins: previewPlayback.bins, sysBins: [])
             }
         }
         .task(id: derivedKey) { await prepare() }
@@ -399,14 +402,9 @@ struct AmbientConversationView: View {
     }
 
     /// What the platter draws: the whole moment, whichever conversation is in view.
-    private func deckContent(derived: Derived, scope: Scope) -> PlaybackDeckContent {
+    private func deckContent(derived: Derived) -> PlaybackDeckContent {
         let noAudio = isThis && triedLoading && !player.isLoading && !player.isAvailable && pendingAudioTime == nil
-        let pins = derived.deckPins.count
         var content = PlaybackDeckContent()
-        content.kicker = moment.record.isPinned ? "Saved conversation" : "Ambient conversation"
-        content.title = displayTitle
-        content.subtitle = subtitle(scope: scope, derived: derived)
-            + (pins == 0 ? "" : " · \(pins) \(pins == 1 ? "pin" : "pins")")
         content.duration = derived.clock.total
         content.arcs = derived.deckArcs
         content.pins = derived.deckPins
@@ -480,11 +478,16 @@ struct AmbientConversationView: View {
             .help("Back to the Ambient timeline (⌘[)")
             .accessibilityLabel("Back to Ambient")
 
-            Text(subtitle(scope: scope, derived: derived))
-                .font(.system(size: 10.5, design: .monospaced))
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-                .truncationMode(.tail)
+            // Whole parts are dropped in a narrow window, never cut to a stub.
+            let details = subtitle(scope: scope, derived: derived)
+            ViewThatFits(in: .horizontal) {
+                Text(details.joined(separator: " · "))
+                Text(details.prefix(2).joined(separator: " · "))
+                Text(details[0])
+                Color.clear.frame(width: 0, height: 0)
+            }
+            .font(.system(size: 11).monospacedDigit())
+            .foregroundStyle(.secondary)
 
             Spacer(minLength: 10)
 
@@ -510,26 +513,22 @@ struct AmbientConversationView: View {
         .lineLimit(1)
     }
 
-    /// `Today, 12:40 PM · 3m 10s · Raj, Bishal`, for the conversation in view.
-    private func subtitle(scope: Scope, derived: Derived) -> String {
+    /// `Today, 12:40 PM · 3m 10s`, for the conversation in view. Who spoke is on the chips below;
+    /// until they are ready, the names stand here.
+    private func subtitle(scope: Scope, derived: Derived) -> [String] {
         let start = scope.chapter?.wallClockStart ?? moment.start
         let length = scope.chapter?.durationSeconds ?? derived.clock.total
         var parts = [
             "\(AmbientFormat.relativeDay(start)), \(AmbientFormat.time.string(from: start))",
             AmbientFormat.preciseDuration(length),
         ]
-        let names: [String]
-        if let chapter = scope.chapter {
-            names = chapter.speakers
-        } else if doc != nil {
-            names = derived.speakerList.map(\.name)
-        } else {
-            names = moment.record.speakerNames
+        if derived.speakerList.isEmpty {
+            let names = moment.record.speakerNames
+            if !names.isEmpty {
+                parts.append(names.prefix(3).joined(separator: ", ") + (names.count > 3 ? " +\(names.count - 3)" : ""))
+            }
         }
-        if !names.isEmpty {
-            parts.append(names.prefix(3).joined(separator: ", ") + (names.count > 3 ? " +\(names.count - 3)" : ""))
-        }
-        return parts.joined(separator: " · ")
+        return parts
     }
 
     // MARK: Title
@@ -661,7 +660,7 @@ struct AmbientConversationView: View {
             }
 
             Text("\(AmbientFormat.clock(shownTime)) / \(AmbientFormat.clock(viewClock.total))")
-                .font(.system(size: 10.5, design: .monospaced))
+                .font(.system(size: 10.5).monospacedDigit())
                 .foregroundStyle(.secondary)
                 .fixedSize()
 
@@ -738,7 +737,7 @@ struct AmbientConversationView: View {
                         unlockedDoc: doc,
                         unlockedSession: unlockedSession)
                     Text(AmbientFormat.duration(seconds))
-                        .font(.system(size: 9.5, design: .monospaced))
+                        .font(.system(size: 9.5).monospacedDigit())
                         .foregroundStyle(.tertiary)
                 }
                 .padding(.horizontal, 9)
@@ -748,7 +747,7 @@ struct AmbientConversationView: View {
             }
             if overflow > 0 {
                 Text("+\(overflow)")
-                    .font(.system(size: 10, design: .monospaced))
+                    .font(.system(size: 10).monospacedDigit())
                     .foregroundStyle(.tertiary)
             }
         }
@@ -759,7 +758,7 @@ struct AmbientConversationView: View {
             Image(systemName: "magnifyingglass")
                 .font(.system(size: 10.5, weight: .medium))
                 .foregroundStyle(.secondary)
-            StablePlaceholderTextField(placeholder: "Search conversation…", text: $query, font: .system(size: 11.5))
+            StablePlaceholderTextField(placeholder: "Search", text: $query, font: .system(size: 11.5))
                 .focused($searchFocused)
                 .onExitCommand { query = ""; searchFocused = false }
             if !query.isEmpty {
@@ -1210,7 +1209,7 @@ private struct AmbientChapterBreak: View {
                 Rectangle().fill(Surface.faintHairline(scheme)).frame(height: 0.5)
                 if let quiet {
                     Text("after \(quiet) quiet")
-                        .font(.system(size: 10, design: .monospaced))
+                        .font(.system(size: 10).monospacedDigit())
                         .foregroundStyle(.tertiary)
                 }
             }

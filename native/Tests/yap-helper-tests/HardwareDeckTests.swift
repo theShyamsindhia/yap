@@ -62,6 +62,42 @@ final class HardwareDeckStyleTests: XCTestCase {
         XCTAssertEqual(HardwareDeckStyle.current(in: defaults), .monolith)
     }
 
+    /// A key says one word on the deck and the whole thing to VoiceOver.
+    func testKeysArePrintedShortAndSpokenInFull() {
+        var content = AmbientDeckContent(status: .capturing)
+        let actions = AmbientDeckActions()
+        content.marksToday = 2
+        let keys = [
+            content.snapKey(actions), content.regionKey(actions), content.attachKey(actions), content.markKey(actions),
+            content.catchUpKey(actions), content.meetingKey(actions), content.muteKey(actions),
+        ]
+        XCTAssertEqual(keys.map(\.label), ["Snap", "Region", "Attach", "Mark", "Catch Up", "Meeting", "Mute"])
+        XCTAssertEqual(
+            keys.map(\.spoken),
+            ["Snap a photo or clip", "Capture a region of the screen", "Attach files", "Mark, 2 today",
+             "Quick Catch-Up", "Start recording a meeting", "Mute Ambient"])
+        XCTAssertTrue(keys.allSatisfy { !$0.lit }, "No lamp is lit for something that is not happening")
+        content.isRecordingMeeting = true
+        XCTAssertTrue(content.meetingKey(actions).lit)
+        content.status = .muted
+        XCTAssertTrue(content.muteKey(actions).lit)
+        XCTAssertFalse(content.markKey(actions).enabled)
+    }
+
+    func testTheReadoutIsQuietWhenThereIsNothingToCountAndSaysNothingWhileLocked() {
+        var content = AmbientDeckContent(status: .capturing)
+        let now = Date(timeIntervalSince1970: 1_766_300_000)
+        XCTAssertNil(content.stats)
+        XCTAssertEqual(content.clock(at: now), "--:--")
+        content.listeningSince = now.addingTimeInterval(-2538)
+        (content.voices, content.words) = (3, 148)
+        XCTAssertEqual(content.stats, "3 voices · 148 words")
+        XCTAssertEqual(content.spoken(at: now), "42:18 elapsed, 3 voices, 148 words")
+        content.vaultLocked = true
+        XCTAssertNil(content.stats)
+        XCTAssertEqual(content.spoken(at: now), "42:18 elapsed, locked in the Ambient Vault")
+    }
+
     func testQuickCaptureShortcutYieldsToOneOfYapsOwn() {
         XCTAssertTrue(QuickCaptureShortcut.isFree(among: ["fn", "option+space"]))
         XCTAssertFalse(QuickCaptureShortcut.isFree(among: ["fn", "command+option+c"]))
@@ -105,6 +141,31 @@ final class RotaryScrubMathTests: XCTestCase {
         XCTAssertEqual(RotaryScrubMath.time(forAngle: 180, duration: 0), 0)
     }
 
+    func testARecordingWithoutARealLengthReadsAsItsStart() {
+        let pins: [RotaryScrubMath.Pin] = [
+            .init(id: "a", time: 0, kind: .mark), .init(id: "b", time: 30, kind: .photo),
+        ]
+        for duration in [Double.infinity, -.infinity, .nan, 0, -1] {
+            for time in [0.0, 30] {
+                XCTAssertEqual(RotaryScrubMath.angle(forTime: time, duration: duration), 0, "\(duration)")
+            }
+            for degrees in [0.0, 180] {
+                XCTAssertEqual(RotaryScrubMath.time(forAngle: degrees, duration: duration), 0, "\(duration)")
+                XCTAssertEqual(
+                    RotaryScrubMath.dragTime(toAngle: degrees, from: 30, duration: duration), 0, "\(duration)")
+            }
+            XCTAssertEqual(RotaryScrubMath.place(pins, duration: duration), [], "\(duration)")
+        }
+    }
+
+    func testALevelThatIsNotANumberReadsAsSilence() {
+        for level in [Float.infinity, -.infinity, .nan, 0] {
+            XCTAssertEqual(DeckLevelMath.decibels(level), -60, "\(level)")
+        }
+        XCTAssertEqual(DeckLevelMath.decibels(1), 0)
+        XCTAssertEqual(DeckLevelMath.decibels(0.1), -20)
+    }
+
     func testADragStopsAtBothEndsInsteadOfJumpingAcrossTwelve() {
         // Clockwise past twelve near the end: held at the end, not sent to the start.
         XCTAssertEqual(RotaryScrubMath.dragTime(toAngle: 8, from: 590, duration: 600), 600, accuracy: 1e-9)
@@ -132,15 +193,78 @@ final class RotaryScrubMathTests: XCTestCase {
             ], duration: 600)
         XCTAssertEqual(placed.map(\.id), ["before", "early", "late", "past"])
         XCTAssertEqual(placed.map(\.degrees), [0, 90, 270, 359.5])
-        XCTAssertEqual(placed.map(\.lane), [0, 0, 0, 0])
+        XCTAssertEqual(placed[1].shown, 90, accuracy: 1e-9)
+        XCTAssertEqual(placed[2].shown, 270, accuracy: 1e-9)
+        // The two at twelve o'clock step apart across it, evenly.
+        XCTAssertEqual(placed[0].shown, 8.25, accuracy: 1e-9)
+        XCTAssertEqual(placed[3].shown, 351.25, accuracy: 1e-9)
         XCTAssertTrue(RotaryScrubMath.place([.init(id: "a", time: 1, kind: .mark)], duration: 0).isEmpty)
     }
 
-    func testCrowdedPinsStepOut() {
+    /// The gaps between neighbours all the way round, across twelve o'clock too.
+    private func gaps(_ placed: [RotaryScrubMath.PlacedPin]) -> [Double] {
+        placed.indices.map { i in
+            RotaryScrubMath.normalized(placed[(i + 1) % placed.count].shown - placed[i].shown)
+        }
+    }
+
+    func testCrowdedPinsSpreadApartAndKeepTheirOrder() {
+        // Three within a minute, one well clear of them.
         let placed = RotaryScrubMath.place(
             [.init(id: "a", time: 100, kind: .mark), .init(id: "b", time: 105, kind: .photo),
-             .init(id: "c", time: 200, kind: .file)], duration: 600)
-        XCTAssertEqual(placed.map(\.lane), [0, 1, 0])
+             .init(id: "c", time: 110, kind: .file), .init(id: "d", time: 400, kind: .file)], duration: 600)
+        XCTAssertEqual(placed.map(\.id), ["a", "b", "c", "d"])
+        XCTAssertEqual(placed.map { $0.degrees.rounded() }, [60, 63, 66, 240], "Each still says its own time")
+        XCTAssertEqual(placed[1].shown, 63, accuracy: 1e-9, "The middle one stays put")
+        XCTAssertEqual(placed[0].shown, 63 - RotaryScrubMath.pinSeparation, accuracy: 1e-9)
+        XCTAssertEqual(placed[2].shown, 63 + RotaryScrubMath.pinSeparation, accuracy: 1e-9)
+        XCTAssertEqual(placed[3].shown, 240, accuracy: 1e-9, "One with room does not move")
+    }
+
+    func testPinsNeverOverlapHoweverManyThereAre() {
+        for count in [2, 7, 21, 22, 60] {
+            for spread in [1.0, 90, 600] {
+                let pins = (0..<count).map { i in
+                    RotaryScrubMath.Pin(id: String(format: "%03d", i), time: spread * Double(i) / Double(count), kind: .mark)
+                }
+                let placed = RotaryScrubMath.place(pins, duration: 600)
+                let separation = RotaryScrubMath.separation(count: count)
+                XCTAssertEqual(placed.map(\.id), pins.map(\.id))
+                XCTAssertGreaterThanOrEqual(gaps(placed).min() ?? 0, separation - 1e-6, "\(count) pins over \(spread) s")
+                XCTAssertEqual(gaps(placed).reduce(0, +), 360, accuracy: 1e-6, "In order, once round")
+                // Drawn at this size, neighbours have air between them.
+                let chord = 2 * PlaybackScrubPlatter.pinRadius * CGFloat(sin(separation / 2 * .pi / 180))
+                XCTAssertLessThan(PlaybackScrubPlatter.pinSize(separation: separation), chord)
+            }
+        }
+    }
+
+    func testAPinsTimeClearsThePinBesideIt() {
+        // Times are printed only where there is room for them: the widest, `1:02:07`, never
+        // reaches a neighbouring pin or its time.
+        let label = CGSize(width: 38, height: 12)
+        let separation = PlaybackScrubPlatter.labelSeparation
+        let half = PlaybackScrubPlatter.pinSize(separation: separation) / 2
+        for degrees in stride(from: 0.0, to: 360, by: 3) {
+            let own = RotaryScrubMath.point(radius: PlaybackScrubPlatter.labelRadius(degrees), degrees: degrees)
+            let box = CGRect(
+                x: own.x - label.width / 2, y: own.y - label.height / 2, width: label.width, height: label.height)
+            for neighbour in [degrees - separation, degrees + separation] {
+                let pin = RotaryScrubMath.point(radius: PlaybackScrubPlatter.pinRadius, degrees: neighbour)
+                let nearest = CGPoint(x: min(box.maxX, max(box.minX, pin.x)), y: min(box.maxY, max(box.minY, pin.y)))
+                XCTAssertGreaterThan(hypot(nearest.x - pin.x, nearest.y - pin.y), half, "at \(degrees)°")
+                let other = RotaryScrubMath.point(
+                    radius: PlaybackScrubPlatter.labelRadius(neighbour), degrees: neighbour)
+                XCTAssertFalse(
+                    box.intersects(CGRect(
+                        x: other.x - label.width / 2, y: other.y - label.height / 2, width: label.width,
+                        height: label.height)), "times at \(degrees)° and \(neighbour)°")
+            }
+        }
+    }
+
+    func testTheSpeedReadsPlainly() {
+        XCTAssertEqual([1, 1.25, 1.5, 2].map(PlaybackHardwareDeck.rateText), ["1×", "1.25×", "1.5×", "2×"])
     }
 
     func testTheHourPlatterTurnsOnceAnHour() {

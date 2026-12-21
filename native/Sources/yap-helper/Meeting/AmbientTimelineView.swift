@@ -694,9 +694,6 @@ struct AmbientTimelineView: View {
         content.catchUpShortcut = store.recapHotkeyDisplay
         content.micSpans = page.todayMoments.map { $0.start...$0.end }
         content.marksToday = page.todayMoments.reduce(0) { $0 + ($1.record.isPinned ? 1 : 0) + $1.record.momentCount }
-        content.attachmentsToday = attachmentsModel.ambient.reduce(0) {
-            $0 + (calendar.isDate($1.capturedAt, inSameDayAs: now) ? 1 : 0)
-        }
         // The paired iPhone: its name, and when it last sent something today.
         let phone = store.phoneSync.snapshot.devices.max { ($0.lastSyncedAt ?? 0) < ($1.lastSyncedAt ?? 0) }
         content.phoneName = preview?.phoneName ?? phone?.deviceName
@@ -908,7 +905,7 @@ struct AmbientTimelineView: View {
                     }
 
                     Text(statsLine(page.day == selectedDay ? page.stats : AmbientDayStats()))
-                        .font(.system(size: 10.5, design: .monospaced))
+                        .font(.system(size: 10.5).monospacedDigit())
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                         .frame(maxWidth: reserve - 8)
@@ -933,7 +930,7 @@ struct AmbientTimelineView: View {
                     }
                     .frame(height: 24)
                     Text(showsSaved ? savedStatsLine : statsLine(page.day == selectedDay ? page.stats : AmbientDayStats()))
-                        .font(.system(size: 10.5, design: .monospaced))
+                        .font(.system(size: 10.5).monospacedDigit())
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                         .frame(maxWidth: reserve - 8)
@@ -1363,8 +1360,7 @@ struct AmbientTimelineView: View {
         case .privacyMuted(let until):
             HStack(spacing: 7) {
                 statusRing
-                statusTitle(until.map { "Muted until \(AmbientFormat.pillTime.string(from: $0))" } ?? "Mic closed")
-                if until == nil { statusDetail("privacy mute") }
+                statusTitle(until.map { "Muted until \(AmbientFormat.pillTime.string(from: $0))" } ?? "Muted")
             }
         case .pausedClamshell:
             HStack(spacing: 7) {
@@ -1387,7 +1383,7 @@ struct AmbientTimelineView: View {
             }
         case .idleListening:
             let route = AmbientFormat.compactRoute(snap.routeReason)
-            let title = pending > 0 ? finalizingTitle(pending) : "Listening quietly"
+            let title = pending > 0 ? finalizingTitle(pending) : "Listening"
             // The mic name is dropped whole, never truncated to a stub, when the slot is narrow.
             ViewThatFits(in: .horizontal) {
                 if !route.isEmpty, route != "Listening quietly" {
@@ -1713,7 +1709,7 @@ struct AmbientTimelineView: View {
     ) -> some View {
         HStack(alignment: alignment, spacing: 0) {
             Text(time)
-                .font(.system(size: 10.5, design: .monospaced))
+                .font(.system(size: 10.5).monospacedDigit())
                 .foregroundStyle(timeColor)
                 .frame(width: Self.timeWidth, alignment: .trailing)
                 .padding(.top, alignment == .top ? 1 : 0)
@@ -1911,7 +1907,7 @@ struct AmbientTimelineView: View {
                             HStack(spacing: 6) {
                                 if m.durationSeconds > 0 {
                                     Text(AmbientFormat.duration(m.durationSeconds))
-                                        .font(.system(size: 10, design: .monospaced))
+                                        .font(.system(size: 10).monospacedDigit())
                                         .foregroundStyle(.secondary)
                                 }
                                 if unlockingId == m.id {
@@ -1931,7 +1927,7 @@ struct AmbientTimelineView: View {
                             HStack(spacing: 5) {
                                 Text(unlockingId == m.id
                                     ? "Waiting for Touch ID…"
-                                    : (unlockErrorId == m.id ? (unlockErrorMessage ?? "Touch ID unlock failed") : "Encrypted with Secure Enclave · Click to unlock with Touch ID"))
+                                    : (unlockErrorId == m.id ? (unlockErrorMessage ?? "Touch ID unlock failed") : "Unlock with Touch ID"))
                                     .font(.system(size: 11))
                                     .foregroundStyle(unlockErrorId == m.id ? Color.red.opacity(0.85) : .secondary)
                                     .lineLimit(1)
@@ -1987,7 +1983,7 @@ struct AmbientTimelineView: View {
                             .lineLimit(1)
                         if m.openLoops.count > 1 {
                             Text("+\(m.openLoops.count - 1)")
-                                .font(.system(size: 10, design: .monospaced))
+                                .font(.system(size: 10).monospacedDigit())
                                 .foregroundStyle(.tertiary)
                         }
                     }
@@ -2063,13 +2059,13 @@ struct AmbientTimelineView: View {
         }
     }
 
-    /// `4m · 3 speakers · Pooja, Speaker 3, You · 2 quotes` plus up to three quiet sound glyphs
+    /// `4m · Pooja, Speaker 3, You · 2 quotes` plus up to three quiet sound glyphs
     /// (`4 speakers · Raj, Bishal +2` past three). Unnamed speakers and unsure `Mayank ?`
     /// guesses are dotted-underlined and open the naming popover.
     private func metaLine(
         _ m: AmbientTimelineMoment, doc: MeetingTranscriptDocument?, quotes: [MeetingMoment], photoCount: Int = 0
     ) -> some View {
-        let font = Font.system(size: 10, design: .monospaced)
+        let font = Font.system(size: 10).monospacedDigit()
         let speakers = doc == nil ? [] : (rowInfo[m.id]?.speakers ?? [])
         let summary = AmbientSpeakerSummary.plan(speakers)
         let shown = summary.shown
@@ -2081,7 +2077,7 @@ struct AmbientTimelineView: View {
             Text(AmbientFormat.duration(m.durationSeconds))
             if !shown.isEmpty {
                 Text(" · ")
-                if let countLabel = summary.countLabel { Text(countLabel + " · ") }
+                if summary.overflow > 0, let countLabel = summary.countLabel { Text(countLabel + " · ") }
                 ForEach(Array(shown.enumerated()), id: \.element.id) { idx, speaker in
                     if idx > 0 { Text(", ") }
                     AmbientSpeakerToken(
@@ -2209,7 +2205,7 @@ struct AmbientTimelineView: View {
                 .foregroundStyle(.secondary)
             if let conf = c.confidence {
                 Text("\(Int((conf * 100).rounded()))%")
-                    .font(.system(size: 10, design: .monospaced))
+                    .font(.system(size: 10).monospacedDigit())
                     .foregroundStyle(.tertiary)
             } else if c.isNameCall {
                 Text(c.detail)
@@ -2365,7 +2361,7 @@ struct AmbientTimelineView: View {
         railRow(time: "", topPadding: 2) {
             EmptyView()
         } content: {
-            Text("· · ·   \(AmbientFormat.duration(q.durationSeconds)) quiet · nothing saved")
+            Text("· · ·   \(AmbientFormat.duration(q.durationSeconds)) quiet")
                 .font(.system(size: 10.5))
                 .foregroundStyle(.tertiary)
                 .padding(.vertical, 1)
@@ -2403,7 +2399,7 @@ struct AmbientTimelineView: View {
                     .truncationMode(.tail)
                 Spacer(minLength: 8)
                 Text(meta.joined(separator: " · "))
-                    .font(.system(size: 10, design: .monospaced))
+                    .font(.system(size: 10).monospacedDigit())
                     .foregroundStyle(.tertiary)
                     .fixedSize()
                 Button("Open →") { store.openMeetingDetail(id: rec.id) }
@@ -2481,7 +2477,7 @@ struct AmbientTimelineView: View {
                     Spacer(minLength: 8)
                     if !speaker.isEmpty {
                         Text(speaker)
-                            .font(.system(size: 10, design: .monospaced))
+                            .font(.system(size: 10).monospacedDigit())
                             .foregroundStyle(.tertiary)
                             .lineLimit(1)
                             .fixedSize()
@@ -2660,7 +2656,7 @@ struct AmbientTimelineView: View {
         var parts: [String] = []
         if moments > 0 { parts.append("\(moments) moment\(moments == 1 ? "" : "s")") }
         if quotes > 0 { parts.append("\(quotes) quote\(quotes == 1 ? "" : "s")") }
-        return parts.isEmpty ? "audio kept on this Mac" : parts.joined(separator: " · ")
+        return parts.joined(separator: " · ")
     }
 
     private func displayTitle(_ rec: MeetingSessionRecord) -> String {

@@ -7064,8 +7064,6 @@ private struct SettingsView: View {
             )
         } header: {
             Text("Hardware Deck")
-        } footer: {
-            Text("How Ambient, a live meeting and saved-conversation playback are drawn. It follows Light and Dark, and changes every open window at once.")
         }
     }
 

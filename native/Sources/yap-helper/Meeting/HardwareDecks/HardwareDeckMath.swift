@@ -27,13 +27,13 @@ enum RotaryScrubMath {
     /// Where `time` stands on a platter `duration` long: `0...360`, clamped at both ends. The
     /// very end reads 360, so a played-through sweep closes the circle.
     static func angle(forTime time: Double, duration: Double) -> Double {
-        guard duration > 0, time.isFinite else { return 0 }
+        guard duration.isFinite, duration > 0, time.isFinite else { return 0 }
         return min(1, max(0, time / duration)) * 360
     }
 
     /// The time a click at `degrees` asks for: `0..<duration`. Twelve o'clock is the start.
     static func time(forAngle degrees: Double, duration: Double) -> Double {
-        guard duration > 0 else { return 0 }
+        guard duration.isFinite, duration > 0 else { return 0 }
         return normalized(degrees) / 360 * duration
     }
 
@@ -41,7 +41,7 @@ enum RotaryScrubMath {
     /// has no gap between its end and its start, so this keeps the drag from jumping across it:
     /// dragged past twelve o'clock clockwise it stays at the end, and anticlockwise at the start.
     static func dragTime(toAngle degrees: Double, from previousTime: Double, duration: Double) -> Double {
-        guard duration > 0 else { return 0 }
+        guard duration.isFinite, duration > 0 else { return 0 }
         let previous = angle(forTime: previousTime, duration: duration)
         var delta = normalized(degrees) - previous.truncatingRemainder(dividingBy: 360)
         if delta > 180 { delta -= 360 }
@@ -67,33 +67,74 @@ enum RotaryScrubMath {
     /// A pin where the platter draws it.
     struct PlacedPin: Equatable, Identifiable, Sendable {
         let pin: Pin
-        /// `0..<360`. A pin at the very end stands just short of twelve o'clock, not on the start.
+        /// Its own time on the rim, `0..<360`. A pin at the very end stands just short of twelve
+        /// o'clock, not on the start.
         let degrees: Double
-        /// Which ring it stands on: 0 is the rim, 1 is one step further out.
-        let lane: Int
+        /// Where the pin itself stands: at `degrees`, or moved round just far enough to clear its
+        /// neighbours. A line leads from one to the other.
+        let shown: Double
 
         var id: String { pin.id }
     }
 
-    /// Stands each pin at its own time round the rim, oldest first. Pins closer together than
-    /// `minimumSeparation` degrees step out to the next lane, alternately, so neighbours do not
-    /// cover each other. A pin outside the recording is held at its nearest end.
+    /// Degrees between neighbouring pins that leave room for a thumbnail and its time.
+    static let pinSeparation: Double = 17
+
+    /// How far apart `count` pins can stand all the way round: `preferred`, or an equal share of
+    /// the turn when there are too many for that.
+    static func separation(count: Int, preferred: Double = pinSeparation) -> Double {
+        count > 1 ? min(preferred, 360 / Double(count)) : preferred
+    }
+
+    /// Stands each pin at its own time round the rim, oldest first, and moves crowded ones apart
+    /// so that no two are closer than `separation(count:)`. A pin outside the recording is held at
+    /// its nearest end.
     static func place(
-        _ pins: [Pin], duration: Double, minimumSeparation: Double = 11, lanes: Int = 2
+        _ pins: [Pin], duration: Double, minimumSeparation: Double = pinSeparation
     ) -> [PlacedPin] {
-        guard duration > 0 else { return [] }
+        guard duration.isFinite, duration > 0 else { return [] }
         let ordered = pins.sorted { $0.time != $1.time ? $0.time < $1.time : $0.id < $1.id }
-        var lastInLane = Array(repeating: -Double.infinity, count: max(1, lanes))
-        var placed: [PlacedPin] = []
-        for pin in ordered {
-            let degrees = min(359.5, angle(forTime: pin.time, duration: duration))
-            // The first lane with room, else the one whose last pin is furthest behind.
-            let lane = lastInLane.firstIndex { degrees - $0 >= minimumSeparation }
-                ?? lastInLane.indices.min { lastInLane[$0] < lastInLane[$1] } ?? 0
-            lastInLane[lane] = degrees
-            placed.append(PlacedPin(pin: pin, degrees: degrees, lane: lane))
+        let anchors = ordered.map { min(359.5, angle(forTime: $0.time, duration: duration)) }
+        let shown = spread(anchors, separation: separation(count: pins.count, preferred: minimumSeparation))
+        return ordered.indices.map { PlacedPin(pin: ordered[$0], degrees: anchors[$0], shown: shown[$0]) }
+    }
+
+    /// `anchors` (ascending, `0..<360`) moved as little as possible, in the same order, so that
+    /// neighbours stand at least `separation` degrees apart, across twelve o'clock too.
+    static func spread(_ anchors: [Double], separation: Double) -> [Double] {
+        let n = anchors.count
+        guard n > 1 else { return anchors }
+        let gap = min(separation, 360 / Double(n))
+        // Unroll the turn at its widest empty stretch, where pins are least likely to meet.
+        var cut = 0
+        var widest = -Double.infinity
+        for i in 0..<n {
+            let room = anchors[i] - (i == 0 ? anchors[n - 1] - 360 : anchors[i - 1])
+            if room > widest { (widest, cut) = (room, i) }
         }
-        return placed
+        // With the wanted gaps taken out, "far enough apart" is just "in order": pool every run
+        // that is out of order at its mean, which is the smallest total move.
+        var runs: [(sum: Double, count: Int)] = []
+        for k in 0..<n {
+            let turned = cut + k >= n ? 360.0 : 0
+            runs.append((anchors[(cut + k) % n] + turned - Double(k) * gap, 1))
+            while runs.count > 1, let last = runs.last {
+                let before = runs[runs.count - 2]
+                guard before.sum / Double(before.count) > last.sum / Double(last.count) else { break }
+                runs.removeLast(2)
+                runs.append((before.sum + last.sum, before.count + last.count))
+            }
+        }
+        var fitted = runs.flatMap { Array(repeating: $0.sum / Double($0.count), count: $0.count) }
+        // The first and last must clear each other over the cut as well.
+        let room = max(0, 360 - Double(n) * gap)
+        if fitted[n - 1] - fitted[0] > room {
+            let middle = (fitted[0] + fitted[n - 1]) / 2
+            fitted = fitted.map { min(middle + room / 2, max(middle - room / 2, $0)) }
+        }
+        var shown = anchors
+        for k in 0..<n { shown[(cut + k) % n] = normalized(fitted[k] + Double(k) * gap) }
+        return shown
     }
 }
 
@@ -185,7 +226,7 @@ struct DeckLevelHistory: Equatable {
 enum DeckLevelMath {
     /// A level in `0...1` as decibels below full scale, floored at −60.
     static func decibels(_ level: Float) -> Int {
-        guard level > 0.001 else { return -60 }
+        guard level.isFinite, level > 0.001 else { return -60 }
         return max(-60, Int((20 * log10(Double(min(1, level)))).rounded()))
     }
 

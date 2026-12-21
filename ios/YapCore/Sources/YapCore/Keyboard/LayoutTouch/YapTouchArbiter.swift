@@ -93,6 +93,8 @@ public struct YapActiveTouch: Equatable, Sendable {
     var insideTarget = true
     var backspaceEnded = false
     var trackpadLastX: CGFloat = 0
+    /// The Mic key has been held long enough to start a dictation, and is still down.
+    var micHoldActive = false
 
     /// The character key this finger is on.
     public var currentKey: YapKeyID? {
@@ -218,6 +220,15 @@ public enum YapTouchEffect: Equatable, Sendable {
     /// Show the input-mode list from the Globe key at `keyFrame`.
     case globeLongPress(touchID: UInt64, keyFrame: CGRect)
     case micTap(touchID: UInt64)
+    /// Mic has been held for `micHoldDelay`: push-to-talk starts, with the keys still up.
+    /// No `micTap` follows from this finger.
+    case micHoldBegan(touchID: UInt64)
+    /// The finger that was holding Mic lifted: stop listening and insert.
+    case micHoldEnded(touchID: UInt64)
+    /// The finger that was holding Mic was taken away (the keyboard left, the field or the
+    /// layout changed). Nothing is typed by the key; the host decides what becomes of what
+    /// was said.
+    case micHoldCancelled(touchID: UInt64)
 }
 
 public extension Sequence where Element == YapTouchEffect {
@@ -249,6 +260,9 @@ public struct YapTouchArbiter: Sendable {
     public static let trackpadSlop: CGFloat = 12
     /// How long Globe is held before the input-mode list opens. Not in the spec; fixed here.
     public static let globeLongPressDelay: TimeInterval = 0.5
+    /// How long Mic is held before push-to-talk starts. The voice-only pad's own threshold,
+    /// so a hold feels the same on either keyboard.
+    public static let micHoldDelay: TimeInterval = YapBridgeTiming.holdThreshold
     /// How long keycap labels take to fade out when the trackpad starts, and back in after.
     public static let trackpadLabelFadeOut: TimeInterval = 0.150
     public static let trackpadLabelFadeIn: TimeInterval = 0.120
@@ -407,8 +421,8 @@ public struct YapTouchArbiter: Sendable {
         return effects
     }
 
-    /// The clock reached `now`: open alternates, start the trackpad, or fire a Globe long
-    /// press that has come due.
+    /// The clock reached `now`: open alternates, start the trackpad, fire a Globe long press
+    /// or start push-to-talk on Mic, whichever has come due.
     public mutating func tick(now: TimeInterval) -> [YapTouchEffect] {
         var effects = fireTimers(now: now)
         effects += settle()
@@ -595,6 +609,8 @@ public struct YapTouchArbiter: Sendable {
             touch.highlightedKey = key.id
             if key.role == .globe {
                 touch.longPressDeadline = event.timestamp + Self.globeLongPressDelay
+            } else if key.role == .mic {
+                touch.longPressDeadline = event.timestamp + Self.micHoldDelay
             }
             effects.append(.feedback(.keyDown(.modifier)))
             effects.append(.highlight(touchID: touchID, key: key.id))
@@ -884,6 +900,10 @@ public struct YapTouchArbiter: Sendable {
             touches.remove(at: index)
 
         case .action(let keyID):
+            if touch.micHoldActive {
+                // Push-to-talk: letting go is what finishes it, wherever the finger is.
+                effects.append(.micHoldEnded(touchID: touch.id))
+            }
             if !touch.committed, touch.insideTarget {
                 switch keyID {
                 case .return:
@@ -1057,6 +1077,12 @@ public struct YapTouchArbiter: Sendable {
                     touches[index].highlightedKey = nil
                     effects.append(.globeLongPress(touchID: touchID, keyFrame: snapshot.key(.globe)?.visualFrame ?? .zero))
                     effects.append(.highlight(touchID: touchID, key: nil))
+                } else if touches[index].role == .action(.mic), touches[index].insideTarget {
+                    // The key stays drawn pressed for as long as it is held: it is what
+                    // the finger is holding down to talk.
+                    touches[index].committed = true
+                    touches[index].micHoldActive = true
+                    effects.append(.micHoldBegan(touchID: touchID))
                 }
             }
         }
@@ -1092,6 +1118,9 @@ public struct YapTouchArbiter: Sendable {
         case .shiftChord:
             latchShiftChord()
             effects.append(.shiftHoldCancelled(touchID: touch.id))
+        case .action(.mic) where touch.micHoldActive:
+            touches[index].micHoldActive = false
+            effects.append(.micHoldCancelled(touchID: touch.id))
         default:
             break
         }

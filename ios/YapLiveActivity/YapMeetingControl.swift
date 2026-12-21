@@ -3,9 +3,9 @@ import SwiftUI
 import WidgetKit
 import YapCore
 
-/// "Yap Meeting": a control for Control Center and the Lock Screen's bottom corners.
+/// "Record Meeting": a control for Control Center and the Lock Screen's bottom corners.
 ///
-/// A toggle like Yap Dictate. Off while idle; lit, as "Recording", while a meeting is
+/// A toggle like Dictate. Off while idle; lit, as "Recording", while a meeting is
 /// being recorded. Turning it on runs `YapSetMeetingIntent` in the Yap app: the meeting's
 /// Live Activity comes up and recording starts in the background. Turning it off stops
 /// the meeting and saves it, and the Live Activity says so.
@@ -19,7 +19,7 @@ struct YapMeetingControl: ControlWidget {
     var body: some ControlWidgetConfiguration {
         StaticControlConfiguration(kind: Self.kind, provider: Provider()) { isRecording in
             ControlWidgetToggle(
-                "Yap Meeting",
+                "Record Meeting",
                 isOn: isRecording,
                 action: YapSetMeetingIntent()
             ) { isOn in
@@ -28,8 +28,8 @@ struct YapMeetingControl: ControlWidget {
             // Red is what recording looks like everywhere else in Yap's Live Activity.
             .tint(.red)
         }
-        .displayName("Yap Meeting")
-        .description("Record a meeting from a Live Activity without opening Yap. Turn it off to stop and save it.")
+        .displayName("Record Meeting")
+        .description("Record a meeting from a Live Activity without opening the app. Turn it off to stop and save it.")
     }
 
     struct Provider: ControlValueProvider {

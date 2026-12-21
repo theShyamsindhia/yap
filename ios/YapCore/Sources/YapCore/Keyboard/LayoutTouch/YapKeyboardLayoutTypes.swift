@@ -454,6 +454,28 @@ public struct YapKeyboardMetrics: Equatable, Sendable {
     /// what the system keyboard leaves on iOS 27. A letter key is then 98 to 99 px wide.
     public static let standardPortraitKeyGap: CGFloat = 20.0 / 3.0
 
+    /// The strip over the keys on a portrait iPhone, and the space under it.
+    ///
+    /// Measured against the system keyboard, on an iPhone 16 Pro on iOS 27 and again in
+    /// the iOS 27.3 Simulator with the real extension. The four rows matched already, key
+    /// for key. With a 42 pt bar, 6 pt under it and 4 pt under the bottom row, Yap's glass
+    /// sheet came up 21 pt further than the system's and covered that much more of the
+    /// app. Now the bar is 30 pt with 1 pt under it and nothing is left under the bottom
+    /// row: 21 pt less, and the sheet's rim is where the system's is (328 pt from the
+    /// bottom of an iPhone 16 Pro's screen for both).
+    ///
+    /// Inside the sheet the two are not quite alike, and cannot be. The system puts about
+    /// 17 pt of its own over a keyboard's view, and its own bottom row sits 4 pt lower
+    /// than a keyboard's view reaches, in the strip that holds Globe and the microphone.
+    /// So Yap's four rows end 4 pt higher than the system's, and the bar over them is
+    /// that much shorter than the room the system has there.
+    public static let portraitAccessoryBarHeight: CGFloat = 30
+    public static let portraitTopReserve: CGFloat = 1
+    /// How far up into the bar a touch still belongs to the top row of keys. The bar is
+    /// drawn almost down to the keys, and a thumb that lands just over a key means the
+    /// key, not the suggestion above it: 5 pt in all with the reserve, where it was 6.
+    public static let portraitTopRowReach: CGFloat = 4
+
     /// The measurements for a deck `availableWidth` wide.
     public static func resolve(availableWidth: CGFloat, isCompactLandscape: Bool) -> YapKeyboardMetrics {
         if isCompactLandscape {
@@ -462,22 +484,30 @@ public struct YapKeyboardMetrics: Equatable, Sendable {
                 rowGap: 7, keyGap: 6, sideGutter: 3, widenedGutter: 12, bottomReserve: 3
             )
         }
+        let bar = portraitAccessoryBarHeight
+        let top = portraitTopReserve
         if availableWidth <= 380 {
+            // These widths include iPhones with a Home button, where the bottom row would
+            // otherwise sit on the edge of the screen.
             return YapKeyboardMetrics(
-                widthClass: .compactPortrait, accessoryBarHeight: 38, topReserve: 4, keyHeight: 42,
+                widthClass: .compactPortrait, accessoryBarHeight: bar, topReserve: top, keyHeight: 42,
                 rowGap: 11, keyGap: 6, sideGutter: 3, widenedGutter: 12, bottomReserve: 3
             )
         }
+        // From here up every iPhone has the system's own strip under the keyboard, with
+        // Globe and the microphone in it. The system keyboard's bottom row reaches a little
+        // into that strip; a keyboard's own view ends where it starts, so the bottom row
+        // goes right to the view's edge and nothing is left under it.
         if availableWidth < 428 {
             return YapKeyboardMetrics(
-                widthClass: .standardPortrait, accessoryBarHeight: 42, topReserve: 6, keyHeight: 43,
+                widthClass: .standardPortrait, accessoryBarHeight: bar, topReserve: top, keyHeight: 43,
                 rowGap: 11, keyGap: standardPortraitKeyGap, sideGutter: availableWidth < 400 ? 3.5 : 4,
-                widenedGutter: 14, bottomReserve: 4
+                widenedGutter: 14, bottomReserve: 0
             )
         }
         return YapKeyboardMetrics(
-            widthClass: .largePortrait, accessoryBarHeight: 42, topReserve: 6, keyHeight: 45,
-            rowGap: 12, keyGap: 7, sideGutter: 4, widenedGutter: 14, bottomReserve: 4
+            widthClass: .largePortrait, accessoryBarHeight: bar, topReserve: top, keyHeight: 45,
+            rowGap: 12, keyGap: 7, sideGutter: 4, widenedGutter: 14, bottomReserve: 0
         )
     }
 
@@ -510,7 +540,7 @@ public struct YapKeyboardMetrics: Equatable, Sendable {
 
 /// What the layout engine is asked for. Everything comes from the keyboard view's own
 /// bounds and the field's traits, never from the screen.
-public struct YapKeyLayoutRequest: Equatable, Sendable {
+public struct YapKeyLayoutRequest: Equatable, Hashable, Sendable {
     /// `view.bounds.width`.
     public var availableWidth: CGFloat
     /// `view.bounds.height`, or nil to lay out at the natural height.
@@ -591,6 +621,8 @@ public struct YapKeyLayoutSnapshot: Equatable, Sendable {
     /// The host gave under 100 pt: only the accessory bar is shown and there are no keys.
     public let isCollapsed: Bool
     private let indexByID: [YapKeyID: Int]
+    /// Indices into `keys` for all letter keys, precomputed once per layout snapshot.
+    public let letterKeyIndices: [Int]
 
     public init(
         request: YapKeyLayoutRequest,
@@ -612,19 +644,31 @@ public struct YapKeyLayoutSnapshot: Equatable, Sendable {
         self.keys = keys
         self.returnKey = returnKey
         self.isCollapsed = isCollapsed
-        var index: [YapKeyID: Int] = [:]
+        var index: [YapKeyID: Int] = Dictionary(minimumCapacity: keys.count)
         var rows: [[YapKeyID]] = []
+        var letterIndices: [Int] = []
+        letterIndices.reserveCapacity(26)
         for (offset, key) in keys.enumerated() {
             index[key.id] = offset
             while rows.count <= key.row { rows.append([]) }
             rows[key.row].append(key.id)
+            if key.isLetter {
+                letterIndices.append(offset)
+            }
         }
         self.indexByID = index
         self.rows = rows
+        self.letterKeyIndices = letterIndices
     }
 
     public var keyboardType: YapKeyboardType { request.keyboardType }
     public var deckTop: CGFloat { deckFrame.minY }
+    /// Where the keys' touch plane starts: the deck's top, and in portrait the last few
+    /// points of the bar over it as well, which belong to the top row of keys.
+    public var touchTop: CGFloat {
+        guard !isCollapsed else { return deckFrame.minY }
+        return deckFrame.minY - (isLandscape ? 0 : YapKeyboardMetrics.portraitTopRowReach)
+    }
     public var deckBottom: CGFloat { deckFrame.maxY }
     public var isLandscape: Bool { metrics.widthClass == .compactLandscape }
 
@@ -676,9 +720,15 @@ public struct YapKeyLayoutSnapshot: Equatable, Sendable {
 
     /// How far `point` is from `rect`; zero inside it.
     public static func distance(from point: CGPoint, to rect: CGRect) -> CGFloat {
+        distanceSquared(from: point, to: rect).squareRoot()
+    }
+
+    /// Squared distance from `point` to `rect`; zero inside it.
+    @inline(__always)
+    public static func distanceSquared(from point: CGPoint, to rect: CGRect) -> CGFloat {
         let dx = max(rect.minX - point.x, 0, point.x - rect.maxX)
         let dy = max(rect.minY - point.y, 0, point.y - rect.maxY)
-        return (dx * dx + dy * dy).squareRoot()
+        return dx * dx + dy * dy
     }
 }
 

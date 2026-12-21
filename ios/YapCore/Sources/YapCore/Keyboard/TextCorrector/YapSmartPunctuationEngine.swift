@@ -113,10 +113,9 @@ public struct YapSmartPunctuationEngine: Equatable, Sendable {
 
         var insert = String(character)
         var transform = YapPunctuationEdit.Transform.none
-        let codeLike = Self.isCodeLike(contextBefore: String(context), traits: traits)
 
         if character == "\"" || character == "'" {
-            if policy.allowsSmartQuotes, !codeLike,
+            if policy.allowsSmartQuotes, !Self.isCodeLike(contextBefore: context, traits: traits),
                let curly = Self.curlyQuote(for: character, contextBefore: context) {
                 insert = String(curly)
                 transform = .curlyQuote
@@ -125,8 +124,9 @@ public struct YapSmartPunctuationEngine: Equatable, Sendable {
         } else if character == "-" {
             if suppressesNextDashConversion {
                 suppressesNextDashConversion = false
-            } else if policy.allowsSmartDashes, !codeLike, canReplacePreviousHyphen,
-                      !ateAutoSpace, context.last == "-" {
+            } else if policy.allowsSmartDashes, canReplacePreviousHyphen,
+                      !ateAutoSpace, context.last == "-",
+                      !Self.isCodeLike(contextBefore: context, traits: traits) {
                 deleteBefore += 1
                 insert = "—"
                 transform = .smartDash
@@ -140,7 +140,7 @@ public struct YapSmartPunctuationEngine: Equatable, Sendable {
             insert: insert,
             transform: transform,
             ateAutoSpace: ateAutoSpace,
-            returnsToLettersLayer: Self.returnsToLettersLayer(after: String(character))
+            returnsToLettersLayer: Self.returnsToLettersLayer(after: character)
         )
     }
 
@@ -168,22 +168,41 @@ public struct YapSmartPunctuationEngine: Equatable, Sendable {
     /// letters. So do Space and Return. Any other digit or symbol leaves the layer alone.
     public static func returnsToLettersLayer(after typed: String) -> Bool {
         guard typed.count == 1, let character = typed.first else { return false }
-        return YapTextClass.isApostrophe(character) || character == "‘" || character == " "
+        return returnsToLettersLayer(after: character)
+    }
+
+    @inline(__always)
+    static func returnsToLettersLayer(after character: Character) -> Bool {
+        YapTextClass.isApostrophe(character) || character == "‘" || character == " "
             || character.isNewline
     }
 
     /// Whether the text before the cursor reads as code, a web address or an identifier,
     /// where typographic punctuation would break what is being typed.
     public static func isCodeLike(contextBefore: String, traits: YapTextFieldTraits) -> Bool {
+        isCodeLike(contextBefore: Substring(contextBefore), traits: traits)
+    }
+
+    static func isCodeLike(contextBefore: Substring, traits: YapTextFieldTraits) -> Bool {
         if traits.isCodeOrIdentifierField { return true }
+        // Last line without allocating an array of lines.
+        let lineStart: Substring.Index
+        if let newline = contextBefore.lastIndex(where: \.isNewline) {
+            lineStart = contextBefore.index(after: newline)
+        } else {
+            lineStart = contextBefore.startIndex
+        }
+        let line = contextBefore[lineStart...]
         // An unclosed backtick on this line: inline code.
-        let line = contextBefore.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).last ?? ""
-        if line.filter({ $0 == "`" }).count % 2 == 1 { return true }
+        var backticks = 0
+        for ch in line where ch == "`" { backticks += 1 }
+        if backticks & 1 == 1 { return true }
         // The token under the cursor is an address or an identifier.
-        var token = Substring(line)
+        var token = line
         if let space = token.lastIndex(where: \.isWhitespace) {
             token = token[token.index(after: space)...]
         }
+        if token.isEmpty { return false }
         if token.contains("://") || token.hasPrefix("www.") { return true }
         if token.contains("_") || token.contains("\\") { return true }
         if token.contains("@"), token.contains(".") { return true }
@@ -241,7 +260,7 @@ public struct YapSmartPunctuationEngine: Equatable, Sendable {
         else { return .space }
 
         var body = contextBefore.dropLast()
-        guard !Self.isCodeLike(contextBefore: String(body), traits: traits) else { return .space }
+        guard !Self.isCodeLike(contextBefore: body, traits: traits) else { return .space }
         // A closing quote or bracket may sit between the word and the space.
         while let last = body.last, YapTextClass.closingDelimiters.contains(last) {
             body.removeLast()
@@ -276,6 +295,14 @@ public struct YapSmartPunctuationEngine: Equatable, Sendable {
     public mutating func noteDashUndo() {
         suppressesNextDashConversion = true
         firstManualSpace = nil
+    }
+
+    /// A plain letter was typed. What `edit(forCharacter:…)` does for one, without looking
+    /// at the text before it: a letter is never changed, and it ends a run of spaces or
+    /// hyphens.
+    public mutating func noteLetter() {
+        firstManualSpace = nil
+        suppressesNextDashConversion = false
     }
 
     /// Something else happened: a Backspace, a suggestion, a cursor move. A pending first

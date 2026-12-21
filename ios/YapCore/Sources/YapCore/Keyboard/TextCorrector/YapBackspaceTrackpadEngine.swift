@@ -260,6 +260,9 @@ public struct YapTrackpadEngine: Equatable, Sendable {
     public static let fastPointsPerCharacter = 3.5
     /// Selection ticks are at least this far apart.
     public static let hapticInterval: TimeInterval = 0.045
+    /// Points of travel per character while the finger slides along Space: one fixed
+    /// pitch at any speed, so the cursor keeps pace with the finger.
+    public static let slidePointsPerCharacter = 8.5
 
     public enum Phase: String, Sendable {
         case idle
@@ -279,6 +282,8 @@ public struct YapTrackpadEngine: Equatable, Sendable {
     private var lastVelocity = 0.0
     private var residual = 0.0
     private var lastHapticAt: TimeInterval?
+    /// A fixed pitch for this activation, instead of one that follows the finger's speed.
+    private var fixedPointsPerCharacter: Double?
 
     public init() {}
 
@@ -323,12 +328,16 @@ public struct YapTrackpadEngine: Equatable, Sendable {
     }
 
     /// Becomes the trackpad now.
-    public mutating func activate(now: TimeInterval) {
+    ///
+    /// - Parameter pointsPerCharacter: A fixed pitch, for a finger sliding along Space.
+    ///   `nil` for the held Space, whose pitch follows the finger's speed.
+    public mutating func activate(now: TimeInterval, pointsPerCharacter: Double? = nil) {
         phase = .active
         lastEventAt = now
         lastVelocity = 0
         residual = 0
         lastHapticAt = nil
+        fixedPointsPerCharacter = pointsPerCharacter.flatMap { $0 > 0 ? $0 : nil }
     }
 
     /// The touch ended or was cancelled. Returns whether it should insert a Space: only a
@@ -377,7 +386,7 @@ public struct YapTrackpadEngine: Equatable, Sendable {
             lastVelocity = abs(deltaX) / elapsed
         }
         lastEventAt = now
-        residual += deltaX / Self.pointsPerCharacter(velocity: lastVelocity)
+        residual += deltaX / (fixedPointsPerCharacter ?? Self.pointsPerCharacter(velocity: lastVelocity))
 
         let whole = Int(residual.rounded(.towardZero))
         guard whole != 0 else { return .none }

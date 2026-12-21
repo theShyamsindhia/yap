@@ -8,7 +8,7 @@ import Foundation
 ///
 ///     session.settings = YapKeyboardRuntimeSettings(preferences: store.loadKeyboardPreferences())
 ///
-/// Each of the 21 settings in `YapKeyboardPreferences` has a field of its own here, 21 in
+/// Each of the 25 settings in `YapKeyboardPreferences` has a field of its own here, 25 in
 /// all, and `init(preferences:)` copies it as it was set: nothing is folded into anything
 /// else. It lives in YapCore, next to the preferences, so that mapping is unit tested; the
 /// keyboard extension and the in-app sandbox both read it from there.
@@ -62,6 +62,11 @@ public struct YapKeyboardRuntimeSettings: Equatable, Sendable {
     public var longPressAlternates: Bool
     /// Hold 123 or Shift, slide to a key and let go: one symbol or capital, then back.
     public var slideChords: Bool
+    /// Slide from letter to letter to type a whole word.
+    public var glideTyping: Bool
+    /// Slide along Space to move the cursor at once, and left from Delete to take out
+    /// whole words.
+    public var gboardGestures: Bool
 
     // MARK: Layout
 
@@ -76,6 +81,13 @@ public struct YapKeyboardRuntimeSettings: Equatable, Sendable {
     public var autoListenOnOpen: Bool
     /// Show Catch-Up and Snippets on the keyboard's bar.
     public var showToolbarExtras: Bool
+
+    // MARK: Theme
+
+    /// What the letter keys look like.
+    public var themeID: YapKeyboardThemeID
+    /// Whether the theme follows the field between Light and Dark or is held to one.
+    public var themeAppearance: YapKeyboardThemeAppearance
 
     public init(
         autoCapitalization: Bool = true,
@@ -95,10 +107,14 @@ public struct YapKeyboardRuntimeSettings: Equatable, Sendable {
         spacebarTrackpad: Bool = true,
         longPressAlternates: Bool = true,
         slideChords: Bool = true,
+        glideTyping: Bool = true,
+        gboardGestures: Bool = true,
         autoReturnToLetters: Bool = true,
         defaultToABC: Bool = false,
         autoListenOnOpen: Bool = true,
-        showToolbarExtras: Bool = true
+        showToolbarExtras: Bool = true,
+        themeID: YapKeyboardThemeID = YapKeyboardThemeID.defaultTheme,
+        themeAppearance: YapKeyboardThemeAppearance = YapKeyboardThemeAppearance.defaultAppearance
     ) {
         self.autoCapitalization = autoCapitalization
         self.autoCorrection = autoCorrection
@@ -117,10 +133,14 @@ public struct YapKeyboardRuntimeSettings: Equatable, Sendable {
         self.spacebarTrackpad = spacebarTrackpad
         self.longPressAlternates = longPressAlternates
         self.slideChords = slideChords
+        self.glideTyping = glideTyping
+        self.gboardGestures = gboardGestures
         self.autoReturnToLetters = autoReturnToLetters
         self.defaultToABC = defaultToABC
         self.autoListenOnOpen = autoListenOnOpen
         self.showToolbarExtras = showToolbarExtras
+        self.themeID = themeID
+        self.themeAppearance = themeAppearance
     }
 
     public static let `default` = YapKeyboardRuntimeSettings()
@@ -133,22 +153,35 @@ public struct YapKeyboardRuntimeSettings: Equatable, Sendable {
     public var effectiveModifierHaptics: Bool { hapticFeedbackEnabled && modifierHaptics }
     /// The trackpad and the alternates are felt.
     public var effectiveTrackpadHaptics: Bool { hapticFeedbackEnabled && trackpadHaptics }
+
+    // MARK: What is drawn
+
+    /// The theme as it is drawn for a field, in its Light or its Dark.
+    ///
+    /// - Parameters:
+    ///   - field: the field's `keyboardAppearance`.
+    ///   - fallbackIsDark: the system's scheme, for a field that says nothing.
+    public func themeVariant(field: YapKeyboardAppearanceMode, fallbackIsDark: Bool) -> YapKeyboardThemeVariant {
+        YapKeyboardTheme.variant(themeID, appearance: themeAppearance, field: field, fallbackIsDark: fallbackIsDark)
+    }
 }
 
 // MARK: - From the User's Preferences
 
 public extension YapKeyboardRuntimeSettings {
     /// What the keyboard does for these preferences: every setting on Settings → Keyboard,
-    /// one for one, 21 settings into 21 fields.
+    /// one for one, 25 settings into 25 fields.
     ///
     ///   Typing & Autocorrect      autoCapitalization, autoCorrection, checkSpelling,
     ///                             predictiveTextBar, enableCapsLock, smartPunctuation,
     ///                             periodShortcut, adaptiveHitboxes
     ///   Touch, Sound & Feedback   keyboardClicks, hapticFeedbackEnabled, hapticKeyPress,
     ///                             hapticModifiers, hapticTrackpad, keyPressCallouts,
-    ///                             spacebarTrackpad, longPressAlternates, slideChords
+    ///                             spacebarTrackpad, longPressAlternates, slideChords,
+    ///                             glideTyping, gboardGestures
     ///   Voice & Layout            defaultDeckMode, autoListenOnKeyboardOpen,
     ///                             showToolbarExtras, autoReturnToLetters
+    ///   Theme                     themeID, themeAppearance
     ///
     /// Each haptic is copied as its own switch stands, whatever the master switch says, so
     /// turning the master switch back on brings back exactly what was chosen. What is felt
@@ -172,10 +205,14 @@ public extension YapKeyboardRuntimeSettings {
             spacebarTrackpad: preferences.spacebarTrackpad,
             longPressAlternates: preferences.longPressAlternates,
             slideChords: preferences.slideChords,
+            glideTyping: preferences.glideTyping,
+            gboardGestures: preferences.gboardGestures,
             autoReturnToLetters: preferences.autoReturnToLetters,
             defaultToABC: preferences.defaultDeckMode == .abc,
             autoListenOnOpen: preferences.autoListenOnKeyboardOpen,
-            showToolbarExtras: preferences.showToolbarExtras
+            showToolbarExtras: preferences.showToolbarExtras,
+            themeID: preferences.themeID,
+            themeAppearance: preferences.themeAppearance
         )
     }
 }

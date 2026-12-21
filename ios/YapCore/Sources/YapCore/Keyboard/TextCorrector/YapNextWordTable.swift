@@ -17,7 +17,7 @@ public enum YapNextWordTable {
     }
 
     static func normalized(_ word: String) -> String {
-        word.lowercased().replacingOccurrences(of: "’", with: "'")
+        YapKeyboardEditDistance.normalized(word)
     }
 
     private static let table: [String: [String]] = {

@@ -8,6 +8,7 @@ import YapCore
 ///   Setup                     whether the keyboard is added and has Full Access
 ///   Keyboard Sandbox          the keyboard itself, full screen, to try out
 ///   Keyboard Mode             Voice-Only, the default, or Native Keyboard (Beta)
+///   Theme                     what the keys look like, in Light and in Dark
 ///   Typing & Autocorrect      what happens to the letters as they are typed
 ///   Touch, Sound & Feedback   clicks, haptics, and the gestures on the keys
 ///   Voice & Layout            the voice bridge and the keyboard's bar
@@ -18,6 +19,7 @@ import YapCore
 struct KeyboardSettingsView: View {
     @EnvironmentObject private var model: YapAppModel
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.colorScheme) private var colorScheme
 
     @State private var isConfirmingDictionaryReset = false
     @State private var isConfirmingSettingsReset = false
@@ -31,6 +33,7 @@ struct KeyboardSettingsView: View {
             setupSection
             sandboxSection
             modeSection
+            themeSection
             typingSection
             feedbackSection
             voiceSection
@@ -180,6 +183,44 @@ struct KeyboardSettingsView: View {
         }
     }
 
+    // MARK: - Theme
+
+    /// The theme the keys wear, with a chip of its colors: the way into the theme picker.
+    private var themeSection: some View {
+        Section {
+            NavigationLink(value: YapSettingsRoute.keyboardThemes) {
+                LabeledContent {
+                    HStack(spacing: 8) {
+                        Text(prefs.themeID.displayName)
+                        KeyboardThemeChip(variant: YapKeyboardTheme.variant(
+                            prefs.themeID,
+                            appearance: prefs.themeAppearance,
+                            fallbackIsDark: colorScheme == .dark
+                        ))
+                    }
+                } label: {
+                    Label {
+                        Text("Theme")
+                            .foregroundStyle(YapTheme.textPrimary)
+                    } icon: {
+                        YapSettingsBadge(systemImage: "paintpalette")
+                    }
+                }
+            }
+            .accessibilityIdentifier("keyboard_theme_row")
+        } footer: {
+            Text("Fourteen looks for the keys, each with a Light and a Dark. \(themeAppearanceNote)")
+        }
+    }
+
+    private var themeAppearanceNote: String {
+        switch prefs.themeAppearance {
+        case .automatic: return "The theme follows Light and Dark with the app you are typing in."
+        case .light: return "The theme stays Light in every app."
+        case .dark: return "The theme stays Dark in every app."
+        }
+    }
+
     // MARK: - Typing & Autocorrect
 
     private var typingSection: some View {
@@ -192,10 +233,11 @@ struct KeyboardSettingsView: View {
             toggle("Smart Punctuation", \.smartPunctuation, id: "smart_punctuation")
             toggle("“.” Shortcut", \.periodShortcut, id: "period_shortcut")
             toggle("Adaptive Hitboxes", \.adaptiveHitboxes, id: "adaptive_hitboxes")
+            toggle("Slide to Type", \.glideTyping, id: "glide_typing")
         } header: {
             Text("Typing & Autocorrect")
         } footer: {
-            Text("Double-tapping the space bar inserts a period followed by a space. Adaptive Hitboxes widens the touch area of the letters most likely to come next.")
+            Text("Double-tapping the space bar inserts a period followed by a space. Adaptive Hitboxes widens the touch area of the letters most likely to come next. Slide to Type lets you slide one finger from letter to letter to enter a word; the bar offers the other words it could have been, and Delete takes the whole word back out.")
         }
     }
 
@@ -212,12 +254,13 @@ struct KeyboardSettingsView: View {
             }
             toggle("Key Press Popup Callouts", \.keyPressCallouts, id: "callouts")
             toggle("Spacebar Cursor Trackpad", \.spacebarTrackpad, id: "trackpad")
+            toggle("Spacebar Slide & Swipe Delete", \.gboardGestures, id: "gboard_gestures")
             toggle("Long-Press Accents & Alternates", \.longPressAlternates, id: "alternates")
             toggle("One-Shot 123 & Shift Chords", \.slideChords, id: "slide_chords")
         } header: {
             Text("Touch, Sound & Feedback")
         } footer: {
-            Text("Touch and hold the space bar to slide the cursor. Hold 123 or Shift and slide onto a key to type a single symbol or capital, then snap back.")
+            Text("Touch and hold the space bar to slide the cursor. With Spacebar Slide & Swipe Delete on, sliding along the space bar moves the cursor straight away, and sliding left from Delete removes whole words: slide back to restore them, or tap Undo afterwards. Hold 123 or Shift and slide onto a key to type a single symbol or capital, then snap back.")
         }
     }
 

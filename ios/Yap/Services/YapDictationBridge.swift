@@ -365,6 +365,10 @@ final class YapAppModel: ObservableObject {
     private var widgetComputerIDs: Set<UUID> = []
     /// Whether the widgets were last told the keyboard voice bridge is warm.
     private var widgetBridgeIsWarm = false
+    /// The microphone is being brought back after Yap came forward (`reviveMicrophoneIfLost`).
+    private var isRevivingMicrophone = false
+    /// Makes one reload of a burst of `storeUpdated` notices.
+    private let storeNotices = YapBurstCoalescer()
 
     init(store: YapSharedStore = .shared) {
         self.store = store
@@ -491,19 +495,7 @@ final class YapAppModel: ObservableObject {
             "ambient": isAmbientListening
         ])
         reloadFromStore()
-        // Bring the microphone engine back if iOS took it while Yap was in the background.
-        let bridgeIsDue = bridgeWarmUntil.map { Date() < $0 } ?? false
-        if !speechService.isEngineHot, bridgeIsDue || speechService.isAmbientCapturing {
-            // A capture that a call interrupted, with no word from iOS that the call is
-            // over: this is where it ends. It is answered as an interruption, so "Resume
-            // After Calls & Interruptions" holds here as it does there.
-            let revived = speechService.isAmbientCaptureInterrupted
-                ? speechService.interruptionEnded(systemAllowsResume: true)
-                : speechService.reviveEngineIfNeeded()
-            if revived {
-                bridgeTick()
-            }
-        }
+        reviveMicrophoneIfLost()
         sync.requestAutoSync(after: 0.4)
         // What the paired Macs are doing right now: their card, and their Live Activity.
         followRemoteMacSessions()
@@ -515,11 +507,48 @@ final class YapAppModel: ObservableObject {
         }
     }
 
+    /// Brings the microphone engine back if iOS took it while Yap was in the background.
+    ///
+    /// Not waited for: activating the audio session and starting the engine can take
+    /// seconds (a Bluetooth route, another app letting go of the microphone), and this is
+    /// called in the moment Yap comes forward. They run off the main thread
+    /// (`YapSpeechService`), and Yap is drawn and takes touches meanwhile.
+    private func reviveMicrophoneIfLost() {
+        // One at a time: the scene can become active twice in a row.
+        guard !isRevivingMicrophone else { return }
+        guard microphoneNeedsReviving else { return }
+        isRevivingMicrophone = true
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.isRevivingMicrophone = false }
+            // Looked at again here: iOS may have said the interruption is over, or the
+            // bridge may have been switched off, since the scene became active.
+            guard self.microphoneNeedsReviving else { return }
+            // A capture that a call interrupted, with no word from iOS that the call is
+            // over: this is where it ends. It is answered as an interruption, so "Resume
+            // After Calls & Interruptions" holds here as it does there.
+            let revived = self.speechService.isAmbientCaptureInterrupted
+                ? await self.speechService.interruptionEnded(systemAllowsResume: true)
+                : await self.speechService.reviveEngineIfNeeded()
+            if revived {
+                self.bridgeTick()
+            }
+        }
+    }
+
+    /// The engine is not running, and the keyboard's bridge or a capture needs it.
+    private var microphoneNeedsReviving: Bool {
+        let bridgeIsDue = bridgeWarmUntil.map { Date() < $0 } ?? false
+        return !speechService.isEngineHot && (bridgeIsDue || speechService.isAmbientCapturing)
+    }
+
     func reloadFromStore() {
         adoptStoredSettings()
         adoptStoredKeyboardPreferences()
         adoptStoredTimeline()
-        learnedCorrections = store.loadActiveLearnedCorrections()
+        YapStoredValue.adopt(store.loadActiveLearnedCorrections(), over: learnedCorrections) {
+            learnedCorrections = $0
+        }
         refreshKeyboardSetup()
         refreshSpeechVocabulary()
         refreshCatchUp()
@@ -528,20 +557,27 @@ final class YapAppModel: ObservableObject {
     /// Takes the turns, the dictations and the marks over from the shared container. The
     /// widgets that show them are drawn again when they are not what Yap already had: a
     /// sync merged in what was dictated on a paired computer.
+    ///
+    /// Each of the three is taken over only when it differs from what Yap has
+    /// (`YapStoredValue`). Assigning it publishes it, and every publication rebuilds
+    /// Vibes, the Meetings library and the Ambient days from every turn, on the main
+    /// thread. This runs each time Yap comes forward and each time anything is saved,
+    /// here or by Yap Keyboard, and what it finds is nearly always what Yap already has:
+    /// with a full timeline that was a quarter of a second of rebuilding for nothing,
+    /// every time, in the moment the first touch arrives.
     private func adoptStoredTimeline() {
-        let stored = (turns: store.loadTurns(), history: store.loadHistory(), bookmarks: store.loadBookmarks())
-        if stored.turns != turns {
+        YapStoredValue.adopt(store.loadTurns(), over: turns) {
             YapWidgetReloader.shared.note(.turnPersisted)
+            turns = $0
         }
-        if stored.history != history {
+        YapStoredValue.adopt(store.loadHistory(), over: history) {
             YapWidgetReloader.shared.note(.dictationsChanged)
+            history = $0
         }
-        if stored.bookmarks != bookmarks {
+        YapStoredValue.adopt(store.loadBookmarks(), over: bookmarks) {
             YapWidgetReloader.shared.note(.bookmarksChanged)
+            bookmarks = $0
         }
-        turns = stored.turns
-        history = stored.history
-        bookmarks = stored.bookmarks
     }
 
     /// Hands Apple's recognizers the words the user taught Yap, as hints.
@@ -1623,7 +1659,8 @@ final class YapAppModel: ObservableObject {
         // and up to three attempts at starting the engine.
         let deadline = Date().addingTimeInterval(3.5)
         while !islandCaptureStarted, islandDictation == .listening(startedAt: began), Date() < deadline {
-            try? await Task.sleep(for: .milliseconds(40))
+            // Keeps its pace in a cancelled intent, instead of spinning on the main actor.
+            await YapPolling.pause(0.04)
         }
         // Only a microphone that would not start counts as a failure. A dictation that
         // was finished or cancelled again while it was coming up is not one.
@@ -1866,7 +1903,8 @@ final class YapAppModel: ObservableObject {
         let deadline = startedAt.addingTimeInterval(YapKeyboardDirectInsert.ackTimeout)
         var ack = store.loadKeyboardDeliveryAck()
         while !YapKeyboardDirectInsert.isHandled(ack, for: item.id), ack?.id != item.id, Date() < deadline {
-            try? await Task.sleep(for: .milliseconds(30))
+            // Keeps its pace in a cancelled task: this reads a file every time round.
+            await YapPolling.pause(0.03)
             ack = store.loadKeyboardDeliveryAck()
         }
         var handled = YapKeyboardDirectInsert.isHandled(ack, for: item.id)
@@ -1964,9 +2002,10 @@ final class YapAppModel: ObservableObject {
     private func holdIslandBackgroundTime() {
         guard islandBackgroundTask == .invalid else { return }
         islandBackgroundTask = UIApplication.shared.beginBackgroundTask(withName: "Yap dictation result") { [weak self] in
-            Task { @MainActor [weak self] in
-                self?.releaseIslandBackgroundTime()
-            }
+            // Ended before the handler returns. iOS suspends Yap the moment it does, and
+            // ends an app whose background task is still open then: a task started from
+            // here would be run too late, or not at all.
+            self?.releaseIslandBackgroundTime()
         }
     }
 
@@ -2012,6 +2051,13 @@ final class YapAppModel: ObservableObject {
         Task { @MainActor in
             let started = await self.speechService.beginKeepingWarm()
             self.isVoiceBridgeStarting = false
+            // Turned off again while the microphone, or its prompt, was coming up. The
+            // microphone is started off the main thread, so there is time for that: it
+            // is not reported as a microphone that could not be had.
+            guard self.bridgeWarmUntil != nil else {
+                self.speechService.stopKeepingWarm()
+                return
+            }
             guard started else {
                 self.bridgeWarmUntil = nil
                 self.bridgeStartedAt = nil
@@ -2020,11 +2066,6 @@ final class YapAppModel: ObservableObject {
                 self.dictationStatusBanner = message
                 self.voiceBridgeMessage = message
                 yapLog(.app, "bridge.start_failed")
-                return
-            }
-            // Turned off again while the microphone prompt was up.
-            guard self.bridgeWarmUntil != nil else {
-                self.speechService.stopKeepingWarm()
                 return
             }
             self.bridgeTicks = 0
@@ -4036,16 +4077,33 @@ final class YapAppModel: ObservableObject {
 
     private func setupDarwinObservers() {
         observe(.commandPosted) { $0.processPendingKeyboardCommand() }
-        observe(.storeUpdated) { model in
-            model.adoptStoredSettings()
-            model.adoptStoredTimeline()
-            // The route button on the Compute & Sync widget saves where voice is processed.
-            model.sync.adoptStoredComputePreference()
-            model.refreshKeyboardSetup()
+        // Every save posts this, Yap's own included: a Darwin notification comes back to
+        // the process that posted it. A sync that merges dictations, turns and vocabulary
+        // posts it three times in a row, and each used to be a reload of its own on the
+        // main thread. A burst is one reload now (`YapBurstCoalescer`), made once the
+        // main actor is free of whatever was saving.
+        let notices = storeNotices
+        let token = YapDarwinNotifier.shared.observe(.storeUpdated) { [weak self] in
+            guard notices.note() else { return }
+            Task { @MainActor [weak self] in
+                // Before the first read: a save from here on gets a reload of its own.
+                notices.begin()
+                self?.adoptStoreUpdate()
+            }
         }
+        observerTokens.append((token, .storeUpdated))
         // Settings → Keyboard was saved, here or by another process: the sandbox follows
         // what the shared store says, exactly as the keyboard extension does.
         observe(.keyboardPreferencesChanged) { $0.adoptStoredKeyboardPreferences() }
+    }
+
+    /// The shared container was written to, by this app or another process.
+    private func adoptStoreUpdate() {
+        adoptStoredSettings()
+        adoptStoredTimeline()
+        // The route button on the Compute & Sync widget saves where voice is processed.
+        sync.adoptStoredComputePreference()
+        refreshKeyboardSetup()
     }
 
     private func processPendingKeyboardCommand() {
@@ -4091,16 +4149,20 @@ final class YapAppModel: ObservableObject {
 }
 
 /// Background time for something that has to finish after the user has moved on: saving
-/// a meeting once its last words are in.
+/// a meeting once its last words are in, a sync or a photo that is on its way to the Mac.
+///
+/// It is handed back when the work is done (`end()`), and by itself when iOS says the time
+/// is up. A background task that is still open then gets the app ended, and the next time
+/// Yap is opened it starts from nothing.
 @MainActor
-private final class YapBackgroundHold {
+final class YapBackgroundHold {
     private var identifier: UIBackgroundTaskIdentifier = .invalid
 
     init(name: String) {
         identifier = UIApplication.shared.beginBackgroundTask(withName: name) { [weak self] in
-            Task { @MainActor [weak self] in
-                self?.end()
-            }
+            // Ended before the handler returns: iOS suspends Yap the moment it does, and
+            // ends an app whose background task is still open then.
+            self?.end()
         }
     }
 

@@ -204,6 +204,10 @@ public enum YapIslandDeliveryWait {
     /// `true` when the time ran out with the delivery still pending: the caller then has
     /// to give up on it (`YapIslandDictation.timedOut`), because iOS may suspend Yap the
     /// moment the intent returns and nothing would ever finish it.
+    ///
+    /// The wait keeps its pace when the intent's task is cancelled (`YapPolling.pause`):
+    /// the delivery is still wanted then, and a poll that stopped waiting would spin on
+    /// the main actor for the whole of `cap`.
     @MainActor
     public static func run(
         cap: TimeInterval = YapIslandDictationTiming.finishSafetyCap,
@@ -213,7 +217,7 @@ public enum YapIslandDeliveryWait {
         let deadline = Date().addingTimeInterval(max(0, cap))
         while isPending() {
             guard Date() < deadline else { return true }
-            try? await Task.sleep(nanoseconds: UInt64(max(0.001, poll) * 1_000_000_000))
+            await YapPolling.pause(max(0.001, poll))
         }
         return false
     }

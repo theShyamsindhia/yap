@@ -528,13 +528,11 @@ final class YapSyncManager: ObservableObject {
             }
         }
 
-        // Keep running if Yap is sent to the background mid-request.
-        let background = UIApplication.shared.beginBackgroundTask(withName: "YapSync")
-        defer {
-            if background != .invalid {
-                UIApplication.shared.endBackgroundTask(background)
-            }
-        }
+        // Keep running if Yap is sent to the background mid-request. Handed back when
+        // iOS says the time is up, too: a Mac that is out of reach is tried at every
+        // address it has, eight seconds each, which can be longer than Yap is given.
+        let background = YapBackgroundHold(name: "YapSync")
+        defer { background.end() }
 
         let builtAt = Date()
         let cursor = store.loadSyncState()
@@ -776,7 +774,9 @@ final class YapSyncManager: ObservableObject {
         if isFetchingVibes {
             guard reason == .userRefresh else { return }
             while isFetchingVibes {
-                try? await Task.sleep(for: .milliseconds(120))
+                // Keeps its pace if the refresh that asked is cancelled: the request it
+                // waits for ends on the main actor, which a spin here would keep busy.
+                await YapPolling.pause(0.12)
             }
         }
         isFetchingVibes = true

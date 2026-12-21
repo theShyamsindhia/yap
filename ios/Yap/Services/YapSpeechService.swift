@@ -518,6 +518,242 @@ enum YapAmbientCaptureFailure: Equatable {
     }
 }
 
+/// Owns the `AVAudioEngine` and everything that is asked of the audio session, on a queue
+/// of its own.
+///
+/// `AVAudioSession.setActive` and `AVAudioEngine.start` block the thread they are called
+/// on until the audio hardware is ready: a moment on the built-in microphone, seconds while
+/// a Bluetooth route comes up or another app lets go of the microphone. They used to be
+/// called on the main thread. Coming back to the foreground with the keyboard's bridge or
+/// Ambient Listening on, and the microphone taken meanwhile, did so in the very turn the
+/// scene became active: for as long as they took, Yap was on screen and answered nothing.
+///
+/// Everything here runs on one serial queue, in the order it was asked for: a stop that
+/// is asked for while a start is under way takes the engine down after it, and a start
+/// asked for after that brings it up again. `YapSpeechService` stays on the main actor,
+/// keeps what the rest of the app reads (`isEngineHot`), and decides what a start is
+/// worth by the time it comes back (`YapEngineStartLedger`).
+private final class YapAudioEngineHost: @unchecked Sendable {
+    enum EngineError: LocalizedError {
+        case noInput
+        case converter
+
+        var errorDescription: String? {
+            switch self {
+            case .noInput: return "No microphone is available right now."
+            case .converter: return "Could not prepare 16 kHz audio capture."
+            }
+        }
+    }
+
+    /// What a failed start left to say: codes and port kinds, nothing private.
+    struct Failure {
+        var error: Error
+        var route: String
+        var isOtherAudioPlaying: Bool
+        /// The error from deactivating the session afterwards, if there was one.
+        var deactivateError: String?
+    }
+
+    enum Outcome {
+        /// The engine is running with the tap in place: started just now, or already.
+        case running
+        /// It could not be started. What the attempt left behind has been taken down.
+        case failed(Failure)
+    }
+
+    /// How a start ended, numbered in the order the starts were made on the queue. Two
+    /// can be under way at once, and the main actor takes the later one's word.
+    struct StartResult {
+        var order: UInt64
+        var outcome: Outcome
+    }
+
+    private let queue = DispatchQueue(label: "com.yap-dictate.ios.audio-engine", qos: .userInitiated)
+    // Only ever touched on `queue`.
+    /// Replaced by a new one every time the engine is started from cold: an engine that
+    /// was stopped, interrupted or suspended does not reliably start again.
+    private var engine = AVAudioEngine()
+    private var engineHasRun = false
+    private var tapInstalled = false
+    private var startsMade: UInt64 = 0
+
+    /// "MicrophoneBuiltIn>Speaker": the kinds of port in use, never a device's name.
+    static var routeDescription: String {
+        let route = AVAudioSession.sharedInstance().currentRoute
+        let inputs = route.inputs.map(\.portType.rawValue).joined(separator: "+")
+        let outputs = route.outputs.map(\.portType.rawValue).joined(separator: "+")
+        return "\(inputs.isEmpty ? "none" : inputs)>\(outputs.isEmpty ? "none" : outputs)"
+    }
+
+    private func onQueue<Value>(_ work: @escaping () -> Value) async -> Value {
+        await withCheckedContinuation { continuation in
+            queue.async {
+                continuation.resume(returning: work())
+            }
+        }
+    }
+
+    // MARK: Asked From The Main Actor
+
+    /// One attempt at getting the engine running with the tap in place. Does nothing when
+    /// it already is.
+    func start(box: YapCaptureBox, ambient: YapAmbientCaptureBox) async -> StartResult {
+        await onQueue {
+            let outcome = self.startOnQueue(box: box, ambient: ambient)
+            self.startsMade += 1
+            return StartResult(order: self.startsMade, outcome: outcome)
+        }
+    }
+
+    /// Takes the engine down and lets go of the audio session. Not waited for.
+    func stop() {
+        queue.async {
+            if self.tapInstalled {
+                self.engine.inputNode.removeTap(onBus: 0)
+                self.tapInstalled = false
+            }
+            if self.engine.isRunning {
+                self.engine.stop()
+                yapLog(.audio, "engine.stopped")
+            }
+            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        }
+    }
+
+    /// Media services were reset: the engine there was is of no use, and its tap is gone.
+    func mediaServicesWereReset() {
+        queue.async {
+            self.tapInstalled = false
+            self.engineHasRun = true
+        }
+    }
+
+    /// Whether a configuration change posted by `source` means the engine in use has
+    /// stopped: it is about that engine (or no engine in particular), and the engine is
+    /// not running. An engine that has been replaced since still posts its own.
+    func hasStopped(after source: ObjectIdentifier?) async -> Bool {
+        await onQueue {
+            guard source == nil || source == ObjectIdentifier(self.engine) else { return false }
+            return !self.engine.isRunning
+        }
+    }
+
+    // MARK: On The Queue
+
+    /// `.default` mode, not `.measurement`: measurement switches off automatic gain, which
+    /// crushed quiet speech, and it rules out high-quality Bluetooth input, which left
+    /// AirPods on the narrowband phone-call microphone.
+    private func configureSession() throws {
+        let session = AVAudioSession.sharedInstance()
+        let options: AVAudioSession.CategoryOptions = [.defaultToSpeaker, .allowBluetoothHFP, .mixWithOthers]
+        var isConfigured = false
+        if #available(iOS 26.0, *) {
+            // AirPods record in full bandwidth where they can; HFP stays as the fallback.
+            do {
+                try session.setCategory(
+                    .playAndRecord,
+                    mode: .default,
+                    options: options.union(.bluetoothHighQualityRecording)
+                )
+                isConfigured = true
+            } catch {
+                yapLog(.audio, "session.hq_bluetooth_refused", ["code": YapDiagnosticLog.code(for: error)])
+            }
+        }
+        if !isConfigured {
+            try session.setCategory(.playAndRecord, mode: .default, options: options)
+        }
+        // Without this iOS mutes haptics for as long as the microphone is open.
+        try? session.setAllowHapticsAndSystemSoundsDuringRecording(true)
+        try session.setActive(true, options: [])
+    }
+
+    private static func makeTap(
+        for box: YapCaptureBox,
+        ambient: YapAmbientCaptureBox
+    ) -> AVAudioNodeTapBlock {
+        { buffer, _ in
+            box.process(buffer)
+            ambient.process(buffer)
+        }
+    }
+
+    /// Throws away the current engine and makes a new one.
+    private func replaceEngine() {
+        if tapInstalled {
+            engine.inputNode.removeTap(onBus: 0)
+            tapInstalled = false
+        }
+        if engine.isRunning {
+            engine.stop()
+        }
+        engine = AVAudioEngine()
+        engineHasRun = false
+    }
+
+    private func startOnQueue(box: YapCaptureBox, ambient: YapAmbientCaptureBox) -> Outcome {
+        // Something else may have started it while this waited its turn.
+        if engine.isRunning, tapInstalled {
+            return .running
+        }
+        let startedAt = Date()
+        do {
+            try configureSession()
+
+            // Never start an engine that has run before: after a teardown, an interruption or
+            // a suspension it can fail, or start and deliver nothing.
+            if engineHasRun || tapInstalled {
+                replaceEngine()
+            }
+
+            let input = engine.inputNode
+            let format = input.outputFormat(forBus: 0)
+            guard format.sampleRate > 0, format.channelCount > 0 else {
+                throw EngineError.noInput
+            }
+            // Mid-capture this swaps the converters and keeps what was captured so far.
+            guard box.configure(inputFormat: format), ambient.configure(inputFormat: format) else {
+                throw EngineError.converter
+            }
+            input.installTap(
+                onBus: 0,
+                bufferSize: 1024,
+                format: format,
+                block: Self.makeTap(for: box, ambient: ambient)
+            )
+            tapInstalled = true
+
+            engine.prepare()
+            engineHasRun = true
+            try engine.start()
+            yapLog(.audio, "engine.started", [
+                "ms": Int(Date().timeIntervalSince(startedAt) * 1000),
+                "rate": Int(format.sampleRate),
+                "channels": Int(format.channelCount),
+                "route": Self.routeDescription
+            ])
+            return .running
+        } catch {
+            // Takes down what the failed start left behind, so the next attempt begins clean.
+            replaceEngine()
+            let session = AVAudioSession.sharedInstance()
+            var deactivateError: String?
+            do {
+                try session.setActive(false, options: .notifyOthersOnDeactivation)
+            } catch let deactivation {
+                deactivateError = YapDiagnosticLog.code(for: deactivation)
+            }
+            return .failed(Failure(
+                error: error,
+                route: Self.routeDescription,
+                isOtherAudioPlaying: session.isOtherAudioPlaying,
+                deactivateError: deactivateError
+            ))
+        }
+    }
+}
+
 /// On-device dictation (FluidAudio Parakeet, or Apple's on-device recognizer), the warm
 /// microphone engine behind the keyboard voice bridge, and the continuous capture behind
 /// Ambient Listening and meeting recordings.
@@ -643,10 +879,13 @@ final class YapSpeechService: NSObject, ObservableObject {
     private let parakeetEngine = ParakeetLocalEngine()
     private let voiceActivity = YapVoiceActivityModel()
     private let synthesizer = AVSpeechSynthesizer()
-    /// Replaced by a new one every time the engine is started from cold: an engine that
-    /// was stopped, interrupted or suspended does not reliably start again.
-    private var audioEngine = AVAudioEngine()
-    private var engineHasRun = false
+    /// The audio engine and the audio session, on a queue of their own: nothing that
+    /// waits on the audio hardware is called on the main thread.
+    private let engineHost = YapAudioEngineHost()
+    /// What happened on the main actor while a start was under way on that queue.
+    private var engineStarts = YapEngineStartLedger()
+    /// The latest start whose answer has been taken (`YapAudioEngineHost.StartResult`).
+    private var lastEngineStart: UInt64 = 0
     private let box = YapCaptureBox()
     private let ambientBox = YapAmbientCaptureBox()
     private var ambientTask: Task<Void, Never>?
@@ -663,7 +902,6 @@ final class YapSpeechService: NSObject, ObservableObject {
     /// The Pause button of a meeting recording. Remembered here so that a capture which
     /// begins later starts out paused.
     private var isAmbientCaptureHeld = false
-    private var tapInstalled = false
     private var vadTask: Task<Void, Never>?
     private var cpuFallbackRelease: Task<Void, Never>?
 
@@ -811,62 +1049,11 @@ final class YapSpeechService: NSObject, ObservableObject {
 
     // MARK: - Audio Session & Warm Engine
 
-    /// `.default` mode, not `.measurement`: measurement switches off automatic gain, which
-    /// crushed quiet speech, and it rules out high-quality Bluetooth input, which left
-    /// AirPods on the narrowband phone-call microphone.
-    private func configureSession() throws {
-        let session = AVAudioSession.sharedInstance()
-        let options: AVAudioSession.CategoryOptions = [.defaultToSpeaker, .allowBluetoothHFP, .mixWithOthers]
-        var isConfigured = false
-        if #available(iOS 26.0, *) {
-            // AirPods record in full bandwidth where they can; HFP stays as the fallback.
-            do {
-                try session.setCategory(
-                    .playAndRecord,
-                    mode: .default,
-                    options: options.union(.bluetoothHighQualityRecording)
-                )
-                isConfigured = true
-            } catch {
-                yapLog(.audio, "session.hq_bluetooth_refused", ["code": YapDiagnosticLog.code(for: error)])
-            }
-        }
-        if !isConfigured {
-            try session.setCategory(.playAndRecord, mode: .default, options: options)
-        }
-        // Without this iOS mutes haptics for as long as the microphone is open.
-        try? session.setAllowHapticsAndSystemSoundsDuringRecording(true)
-        try session.setActive(true, options: [])
-    }
-
-    private nonisolated static func makeTap(
-        for box: YapCaptureBox,
-        ambient: YapAmbientCaptureBox
-    ) -> AVAudioNodeTapBlock {
-        { buffer, _ in
-            box.process(buffer)
-            ambient.process(buffer)
-        }
-    }
-
-    private enum EngineError: LocalizedError {
-        case noInput
-        case converter
-
-        var errorDescription: String? {
-            switch self {
-            case .noInput: return "No microphone is available right now."
-            case .converter: return "Could not prepare 16 kHz audio capture."
-            }
-        }
-    }
+    private typealias EngineError = YapAudioEngineHost.EngineError
 
     /// "MicrophoneBuiltIn>Speaker": the kinds of port in use, never a device's name.
     private static var routeDescription: String {
-        let route = AVAudioSession.sharedInstance().currentRoute
-        let inputs = route.inputs.map(\.portType.rawValue).joined(separator: "+")
-        let outputs = route.outputs.map(\.portType.rawValue).joined(separator: "+")
-        return "\(inputs.isEmpty ? "none" : inputs)>\(outputs.isEmpty ? "none" : outputs)"
+        YapAudioEngineHost.routeDescription
     }
 
     private static var appStateDescription: String {
@@ -882,89 +1069,76 @@ final class YapSpeechService: NSObject, ObservableObject {
         UIApplication.shared.applicationState == .background
     }
 
-    /// Throws away the current engine and makes a new one.
-    private func replaceEngine() {
-        if tapInstalled {
-            audioEngine.inputNode.removeTap(onBus: 0)
-            tapInstalled = false
-        }
-        if audioEngine.isRunning {
-            audioEngine.stop()
-        }
-        audioEngine = AVAudioEngine()
-        engineHasRun = false
+    /// Something needs the engine: the keyboard's bridge, a capture that runs or is
+    /// coming up, or a dictation.
+    private var isEngineWanted: Bool {
+        keepsEngineWarm || isAmbientCapturing || ambientStartup.isStarting || active != nil
+    }
+
+    /// How one attempt at starting the engine ended, as seen from the main actor once it
+    /// is back from the audio queue.
+    private enum EngineAttempt {
+        /// Running, with the tap in place.
+        case running
+        case failed(YapAudioEngineHost.Failure)
+        /// The engine was let go of while it was starting: it has been taken down again.
+        case stopped
+        /// iOS took the microphone while it was starting, or a later start has answered
+        /// before this one: what this one found says nothing about the engine now.
+        case overtaken
     }
 
     /// One attempt at getting the engine running with the tap in place.
-    private func startEngineOnce() throws {
-        let startedAt = Date()
-        try configureSession()
-
-        // Never start an engine that has run before: after a teardown, an interruption or
-        // a suspension it can fail, or start and deliver nothing.
-        if engineHasRun || tapInstalled {
-            replaceEngine()
+    ///
+    /// The work is done on the audio queue (`YapAudioEngineHost`), and the main thread
+    /// is free while it is: the engine can be let go of meanwhile, or the microphone
+    /// taken. Only a start that nothing happened to marks the engine as running.
+    private func startEngineOnce() async -> EngineAttempt {
+        let ticket = engineStarts.begin()
+        let result = await engineHost.start(box: box, ambient: ambientBox)
+        switch engineStarts.verdict(for: ticket) {
+        case .stopped:
+            return .stopped
+        case .lost:
+            yapLog(.audio, "engine.start_overtaken")
+            return .overtaken
+        case .stands:
+            break
         }
-
-        let input = audioEngine.inputNode
-        let format = input.outputFormat(forBus: 0)
-        guard format.sampleRate > 0, format.channelCount > 0 else {
-            throw EngineError.noInput
-        }
-        // Mid-capture this swaps the converters and keeps what was captured so far.
-        guard box.configure(inputFormat: format), ambientBox.configure(inputFormat: format) else {
-            throw EngineError.converter
-        }
-        input.installTap(
-            onBus: 0,
-            bufferSize: 1024,
-            format: format,
-            block: Self.makeTap(for: box, ambient: ambientBox)
-        )
-        tapInstalled = true
-
-        audioEngine.prepare()
-        engineHasRun = true
-        try audioEngine.start()
-        isEngineHot = true
-        yapLog(.audio, "engine.started", [
-            "ms": Int(Date().timeIntervalSince(startedAt) * 1000),
-            "rate": Int(format.sampleRate),
-            "channels": Int(format.channelCount),
-            "route": Self.routeDescription
-        ])
-    }
-
-    /// Takes down what a failed start left behind, so the next attempt begins clean.
-    /// Returns the error from deactivating the session, if there was one.
-    private func tearDownFailedStart() -> String? {
-        replaceEngine()
-        isEngineHot = false
-        do {
-            try AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
-            return nil
-        } catch {
-            return YapDiagnosticLog.code(for: error)
+        // A later start has answered already: what this one found is out of date.
+        guard result.order > lastEngineStart else { return .overtaken }
+        lastEngineStart = result.order
+        switch result.outcome {
+        case .running:
+            isEngineHot = true
+            return .running
+        case .failed(let failure):
+            isEngineHot = false
+            return .failed(failure)
         }
     }
 
     /// What went wrong and in what circumstances: codes and port kinds, nothing private.
-    private func logStartFailure(_ error: Error, attempt: Int, deactivateError: String?) {
-        let nsError = error as NSError
+    private func logStartFailure(_ failure: YapAudioEngineHost.Failure, attempt: Int) {
+        let nsError = failure.error as NSError
         yapLog(.audio, "engine.start_failed", [
             "attempt": attempt,
             "domain": nsError.domain,
             "code": nsError.code,
-            "route": Self.routeDescription,
+            "route": failure.route,
             "app_state": Self.appStateDescription,
-            "other_audio": AVAudioSession.sharedInstance().isOtherAudioPlaying,
-            "deactivate_err": deactivateError
+            "other_audio": failure.isOtherAudioPlaying,
+            "deactivate_err": failure.deactivateError
         ])
     }
 
     /// Gets the engine running, trying up to three times. Between attempts the audio
     /// session is cycled and a new engine is built: the first start after another app let
     /// go of the microphone, or from the background, often fails once and then works.
+    ///
+    /// Each attempt is made on the audio queue and waited for here without holding the
+    /// main thread. Whoever asked may have changed their mind in that time, so what is
+    /// wanted is looked at again after every wait.
     ///
     /// - Parameter stillWanted: asked again after every wait. A start that was called
     ///   off in the meantime stops here instead of starting an engine nobody wants.
@@ -973,56 +1147,67 @@ final class YapSpeechService: NSObject, ObservableObject {
             isEngineHot = true
             return
         }
-        if audioEngine.isRunning, tapInstalled {
-            isEngineHot = true
-            return
-        }
 
         var lastError: Error = EngineError.noInput
-        for attempt in 1...YapEngineStartLadder.attempts {
+        var attempt = 1
+        // Starts that something else got in the way of. They are made again without
+        // counting as a failed attempt, but not for ever.
+        var interrupted = 0
+        while attempt <= YapEngineStartLadder.attempts, interrupted <= YapEngineStartLadder.attempts {
             let delay = YapEngineStartLadder.delay(beforeAttempt: attempt)
             if delay > 0 {
                 try? await Task.sleep(for: .milliseconds(Int(delay * 1000)))
                 if let stillWanted, !stillWanted() {
                     throw CancellationError()
                 }
-                // Something else may have started it while this waited.
-                if audioEngine.isRunning, tapInstalled {
-                    isEngineHot = true
-                    return
-                }
             }
-            do {
-                try startEngineOnce()
+            // Does nothing when the engine is running already: something else may have
+            // started it while this waited.
+            let outcome = await startEngineOnce()
+            // The main thread was free while that ran.
+            if let stillWanted, !stillWanted() {
+                throw CancellationError()
+            }
+            switch outcome {
+            case .running:
                 if attempt > 1 {
                     yapLog(.audio, "engine.recovered", ["attempt": attempt])
                 }
                 return
-            } catch {
-                lastError = error
-                let deactivateError = tearDownFailedStart()
-                logStartFailure(error, attempt: attempt, deactivateError: deactivateError)
+            case .stopped:
+                // Let go of while it was starting, and taken down again. Whoever stopped
+                // it found nothing that wanted it; if that is still so, this start is
+                // called off. If something has asked for it again since, it is started
+                // once more, for both.
+                guard isEngineWanted else {
+                    throw CancellationError()
+                }
+                interrupted += 1
+            case .overtaken:
+                // iOS took the microphone meanwhile (a call began), or another start
+                // answered first. The next one finds out what is left of the engine.
+                interrupted += 1
+            case .failed(let failure):
+                lastError = failure.error
+                logStartFailure(failure, attempt: attempt)
+                attempt += 1
             }
         }
         yapLog(.audio, "engine.start_gave_up", ["attempts": YapEngineStartLadder.attempts])
         throw lastError
     }
 
+    /// Lets go of the engine. It reads as stopped from here on; the engine itself is
+    /// taken down on the audio queue, after any start that is still under way there.
     private func stopEngine() {
         if isRunningOnSimulator {
             isEngineHot = false
             return
         }
-        if tapInstalled {
-            audioEngine.inputNode.removeTap(onBus: 0)
-            tapInstalled = false
-        }
-        if audioEngine.isRunning {
-            audioEngine.stop()
-            yapLog(.audio, "engine.stopped")
-        }
+        // A start that is under way finds out that it was stopped.
+        engineStarts.engineStopped()
         isEngineHot = false
-        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        engineHost.stop()
     }
 
     private func releaseEngineIfIdle() {
@@ -1050,19 +1235,22 @@ final class YapSpeechService: NSObject, ObservableObject {
     }
 
     /// Tries to bring a lost engine back, for example when Yap returns to the foreground.
-    /// One attempt, made at once: the callers cannot wait.
+    /// One attempt. It is made on the audio queue and never holds the main thread: Yap
+    /// coming forward is drawn and takes touches while the microphone comes up.
     @discardableResult
-    func reviveEngineIfNeeded() -> Bool {
+    func reviveEngineIfNeeded() async -> Bool {
         guard keepsEngineWarm || isAmbientCapturing else { return false }
-        if isRunningOnSimulator || (audioEngine.isRunning && tapInstalled) {
+        if isRunningOnSimulator {
             isEngineHot = true
             return true
         }
-        do {
-            try startEngineOnce()
+        switch await startEngineOnce() {
+        case .running:
             return true
-        } catch {
-            logStartFailure(error, attempt: 1, deactivateError: tearDownFailedStart())
+        case .failed(let failure):
+            logStartFailure(failure, attempt: 1)
+            return false
+        case .stopped, .overtaken:
             return false
         }
     }
@@ -1077,8 +1265,9 @@ final class YapSpeechService: NSObject, ObservableObject {
     /// the engine is only brought back for what is left: a meeting being recorded, or the
     /// keyboard's bridge. Returns whether the engine is running again.
     @discardableResult
-    func interruptionEnded(systemAllowsResume: Bool) -> Bool {
-        answerInterruption(systemAllowsResume: systemAllowsResume) ? reviveEngineIfNeeded() : false
+    func interruptionEnded(systemAllowsResume: Bool) async -> Bool {
+        guard answerInterruption(systemAllowsResume: systemAllowsResume) else { return false }
+        return await reviveEngineIfNeeded()
     }
 
     /// An interruption began while Ambient Listening or a meeting was being captured.
@@ -1176,7 +1365,7 @@ final class YapSpeechService: NSObject, ObservableObject {
             case .ended:
                 let options = AVAudioSession.InterruptionOptions(rawValue: rawOptions)
                 let wasCapturing = self.isAmbientCapturing
-                let revived = self.interruptionEnded(systemAllowsResume: options.contains(.shouldResume))
+                let revived = await self.interruptionEnded(systemAllowsResume: options.contains(.shouldResume))
                 yapLog(.audio, "interruption.ended", [
                     "should_resume": options.contains(.shouldResume),
                     "revived": revived,
@@ -1193,9 +1382,11 @@ final class YapSpeechService: NSObject, ObservableObject {
         let source = (notification.object as? AVAudioEngine).map(ObjectIdentifier.init)
         Task { @MainActor in
             // The route changed (AirPods, CarPlay…): the engine stopped and its format may differ.
-            guard source == nil || source == ObjectIdentifier(self.audioEngine) else { return }
             guard self.keepsEngineWarm || self.isAmbientCapturing || self.active != nil else { return }
-            guard !self.audioEngine.isRunning else { return }
+            // Asked on the audio queue, behind a start that may be under way there: a
+            // route that changed because of that start is no reason for another.
+            guard await self.engineHost.hasStopped(after: source) else { return }
+            guard self.keepsEngineWarm || self.isAmbientCapturing || self.active != nil else { return }
             let dictating = self.active != nil
             yapLog(.audio, "route.changed", ["dictating": dictating, "route": Self.routeDescription])
             // A capture that a call interrupted is not picked up here against "Resume
@@ -1224,8 +1415,7 @@ final class YapSpeechService: NSObject, ObservableObject {
     @objc private nonisolated func handleMediaServicesReset(_ notification: Notification) {
         Task { @MainActor in
             yapLog(.audio, "media_services.reset")
-            self.tapInstalled = false
-            self.engineHasRun = true
+            self.engineHost.mediaServicesWereReset()
             self.engineWasLost()
         }
     }
@@ -1241,6 +1431,8 @@ final class YapSpeechService: NSObject, ObservableObject {
 
     private func engineWasLost() {
         guard !isRunningOnSimulator else { return }
+        // A start that is under way on the audio queue is not taken at its word.
+        engineStarts.engineLost()
         let wasHot = isEngineHot
         // Deliver whatever was captured before the microphone went away.
         if active != nil {

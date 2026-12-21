@@ -143,15 +143,14 @@ final class YapVisualMediaSync {
         }
 
         isUploading = true
-        // Keep going if Yap is sent to the background with a photo half sent.
-        let background = UIApplication.shared.beginBackgroundTask(withName: "YapMediaSync")
+        // Keep going if Yap is sent to the background with a photo half sent. Handed
+        // back when iOS says the time is up, too (`YapBackgroundHold`).
+        let background = YapBackgroundHold(name: "YapMediaSync")
         var changed = false
         var sentWholeBatch = true
         defer {
             isUploading = false
-            if background != .invalid {
-                UIApplication.shared.endBackgroundTask(background)
-            }
+            background.end()
             if changed {
                 onRecordsChanged?()
             }

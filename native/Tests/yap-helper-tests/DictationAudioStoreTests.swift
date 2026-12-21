@@ -214,10 +214,10 @@ final class DictationAudioStoreTests: XCTestCase {
         // Wanted when the work starts, not when it ends: the check that guards the final name.
         for name in ["late.m4a", "late.wav"] {
             var asked = 0
-            let saved = DictationAudioStore.write(speech(seconds: 0.5), named: name, in: clips) {
+            let saved = DictationAudioStore.write(speech(seconds: 0.5), named: name, in: clips, isWanted: {
                 asked += 1
                 return asked == 1
-            }
+            })
             XCTAssertNil(saved)
             XCTAssertEqual(asked, 2, "Asked before encoding and again before the clip gets its name")
             XCTAssertEqual(clipFiles(), [])
@@ -225,10 +225,10 @@ final class DictationAudioStoreTests: XCTestCase {
         var asked = false
         let unmade = root.appendingPathComponent("unmade")
         XCTAssertNil(
-            DictationAudioStore.write(speech(seconds: 0.5), named: "never.m4a", in: unmade) {
+            DictationAudioStore.write(speech(seconds: 0.5), named: "never.m4a", in: unmade, isWanted: {
                 asked = true
                 return false
-            })
+            }))
         XCTAssertTrue(asked)
         XCTAssertFalse(FileManager.default.fileExists(atPath: unmade.path), "Not even the folder is made")
     }
@@ -261,19 +261,154 @@ final class DictationAudioStoreTests: XCTestCase {
         }
     }
 
-    func testEncoderCreatesItsFilePrivateWhenAsked() throws {
-        // The meeting encoder the clips use. Without `filePermissions` it keeps its old behavior.
+    // MARK: - Encoding into an open file
+
+    /// An empty file in the clips folder, open the way the store opens one.
+    private func openNew(_ name: String, _ access: Int32 = O_RDWR) throws -> Int32 {
         try FileManager.default.createDirectory(at: clips, withIntermediateDirectories: true)
-        try withOrdinaryUmask {
-            let asked = clips.appendingPathComponent("asked.m4a")
-            let plain = clips.appendingPathComponent("plain.m4a")
-            guard MeetingStorageTier.writeCompactAAC(samples16k: speech(seconds: 1), to: asked, filePermissions: 0o600),
-                  MeetingStorageTier.writeCompactAAC(samples16k: speech(seconds: 1), to: plain)
-            else { throw XCTSkip("No AAC encoder here") }
-            XCTAssertEqual(mode(asked), 0o600)
-            XCTAssertEqual(mode(plain), 0o644)
-            XCTAssertEqual(Double(try AVAudioFile(forReading: asked).length) / 16_000, 1.0, accuracy: 0.15)
+        let fd = open(clips.appendingPathComponent(name).path, access | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)
+        return try XCTUnwrap(fd >= 0 ? fd : nil)
+    }
+
+    /// Files under this test's folder that the process still has open.
+    private func openFiles() -> [String] {
+        (0..<getdtablesize()).compactMap { fd in
+            var path = [CChar](repeating: 0, count: Int(MAXPATHLEN))
+            guard fcntl(fd, F_GETPATH, &path) == 0 else { return nil }
+            let name = String(cString: path)
+            return name.contains(root.lastPathComponent) ? name : nil
         }
+    }
+
+    func testEncoderWritesAPlayableClipIntoTheFileItIsGiven() throws {
+        try withOrdinaryUmask {
+            let samples = speech(seconds: 4)
+            let fd = try openNew("clip.m4a")
+            var before = stat()
+            XCTAssertEqual(fstat(fd, &before), 0)
+            guard FileDescriptorAACEncoder.encode(samples16k: samples, to: fd) else {
+                close(fd)
+                throw XCTSkip("No AAC encoder here")
+            }
+            var after = stat()
+            XCTAssertEqual(fstat(fd, &after), 0, "The file is left open for the caller")
+            XCTAssertEqual(close(fd), 0)
+
+            let url = clips.appendingPathComponent("clip.m4a")
+            var named = stat()
+            XCTAssertEqual(lstat(url.path, &named), 0)
+            XCTAssertEqual(named.st_ino, before.st_ino, "The very file that was opened, not a replacement")
+            XCTAssertEqual(mode(url), 0o600)
+            XCTAssertEqual(clipFiles(), ["clip.m4a"], "No file of the encoder's own")
+            XCTAssertEqual(openFiles(), [])
+
+            // Decoded, it is the tone that went in: same length, same loudness.
+            let file = try AVAudioFile(forReading: url)
+            XCTAssertEqual(file.fileFormat.streamDescription.pointee.mFormatID, kAudioFormatMPEG4AAC)
+            XCTAssertEqual(file.fileFormat.sampleRate, 16_000)
+            XCTAssertEqual(file.fileFormat.channelCount, 1)
+            let decoded = try MeetingStorageTier.decodeAudioFileTo16kMono(at: url)
+            XCTAssertEqual(Double(decoded.count) / 16_000, 4.0, accuracy: 0.15)
+            func rms(_ x: [Float]) -> Float { (x.reduce(0) { $0 + $1 * $1 } / Float(max(1, x.count))).squareRoot() }
+            XCTAssertEqual(rms(decoded), rms(samples), accuracy: 0.02)
+            // And the player History uses opens it from memory.
+            XCTAssertEqual(try AVAudioPlayer(data: Data(contentsOf: url)).duration, 4.0, accuracy: 0.15)
+        }
+    }
+
+    func testEncoderRefusesAFileItCannotUse() throws {
+        let samples = speech(seconds: 0.5)
+        let writeOnly = try openNew("write-only.m4a", O_WRONLY)
+        let readOnly = open(clips.appendingPathComponent("write-only.m4a").path, O_RDONLY)
+        let used = try openNew("used.m4a")
+        XCTAssertEqual(write(used, "taken", 5), 5)
+        let empty = try openNew("empty.m4a")
+        var pipes: [Int32] = [-1, -1]
+        XCTAssertEqual(pipe(&pipes), 0)
+        defer { for fd in [writeOnly, readOnly, used, empty] + pipes { close(fd) } }
+
+        for (what, fd) in [("write-only", writeOnly), ("read-only", readOnly), ("in use", used), ("pipe", pipes[1]), ("closed", -1)] {
+            XCTAssertFalse(FileDescriptorAACEncoder.encode(samples16k: samples, to: fd), what)
+        }
+        XCTAssertFalse(FileDescriptorAACEncoder.encode(samples16k: [], to: empty), "Nothing to encode")
+        XCTAssertEqual(try Data(contentsOf: clips.appendingPathComponent("used.m4a")), Data("taken".utf8))
+        XCTAssertNotEqual(fcntl(empty, F_GETFD), -1, "A refused file is still the caller's")
+    }
+
+    func testEncoderReportsWritesThatStartFailingPartway() throws {
+        // The descriptor is swapped for a read-only one mid-encode, so every later write fails
+        // as it would on a full disk.
+        let fd = try openNew("failing.m4a")
+        defer { close(fd) }
+        let decoy = root.appendingPathComponent("decoy")
+        try Data("untouched".utf8).write(to: decoy)
+        let readOnly = open(decoy.path, O_RDONLY)
+        defer { close(readOnly) }
+        let samples = speech(seconds: 600)
+        let finished = expectation(description: "the encoder returned")
+        let result = Listening()  // counts successes
+        DispatchQueue.global().async {
+            if FileDescriptorAACEncoder.encode(samples16k: samples, to: fd) { result.stop() }
+            finished.fulfill()
+        }
+        var info = stat()
+        let deadline = Date().addingTimeInterval(20)
+        while fstat(fd, &info) == 0, info.st_size < 60_000, Date() < deadline { usleep(200) }
+        XCTAssertGreaterThanOrEqual(info.st_size, 60_000, "The encode never got going")
+        XCTAssertEqual(dup2(readOnly, fd), fd)
+        wait(for: [finished], timeout: 60)
+        XCTAssertEqual(result.stops, 0, "A clip with writes missing must not pass for a good one")
+        XCTAssertEqual(try Data(contentsOf: decoy), Data("untouched".utf8))
+    }
+
+    func testFailedEncodeLeavesNothingAndFallsBackToWAV() throws {
+        let samples = speech(seconds: 0.5)
+        let saved = DictationAudioStore.write(samples, named: "clip.m4a", in: clips, encodeAAC: { _, file in
+            XCTAssertEqual(write(file, "half a clip", 11), 11)
+            return false
+        })
+        XCTAssertEqual(saved, "clip.wav")
+        XCTAssertEqual(clipFiles(), ["clip.wav"], "The half-written file is gone")
+        XCTAssertEqual(mode(clips.appendingPathComponent("clip.wav")), 0o600)
+        XCTAssertEqual(try Data(contentsOf: clips.appendingPathComponent("clip.wav")), DictationAudioStore.wavData(samples))
+        XCTAssertEqual(openFiles(), [])
+    }
+
+    func testLinkPutUnderAPartialClipsNameReceivesNothing() throws {
+        // The race itself: the moment the file exists, its name is made to point elsewhere.
+        let target = try makeOutside(holding: "victim.m4a")
+        let original = try Data(contentsOf: target)
+        try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: target.path)
+        var encoded = false
+        let saved = DictationAudioStore.write(speech(seconds: 1), named: "clip.m4a", in: clips, encodeAAC: { samples, file in
+            guard let staged = self.clipFiles().first(where: DictationAudioStore.isPartialClip) else { return false }
+            let url = self.clips.appendingPathComponent(staged)
+            XCTAssertEqual(unlink(url.path), 0)
+            XCTAssertEqual(symlink(target.path, url.path), 0)
+            encoded = DictationAudioStore.encodeAAC(samples, to: file)
+            return true
+        })
+        XCTAssertTrue(encoded, "The encoder does not notice: it never looks at the name")
+        XCTAssertNil(saved, "What is under the name is not the clip, so it is not published")
+        XCTAssertEqual(try Data(contentsOf: target), original)
+        XCTAssertEqual(mode(target), 0o644, "Nor is its mode changed")
+        XCTAssertEqual(clipFiles(), [])
+        XCTAssertEqual(openFiles(), [])
+    }
+
+    func testFolderSwappedForALinkMidEncodeReceivesNothing() throws {
+        let target = try makeOutside(holding: "memo.wav")
+        let folder = target.deletingLastPathComponent()
+        let moved = root.appendingPathComponent("moved")
+        let saved = DictationAudioStore.write(speech(seconds: 1), named: "clip.m4a", in: clips, encodeAAC: { samples, file in
+            XCTAssertEqual(rename(self.clips.path, moved.path), 0)
+            XCTAssertEqual(symlink(folder.path, self.clips.path), 0)
+            return DictationAudioStore.encodeAAC(samples, to: file)
+        })
+        XCTAssertNotNil(saved)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: folder.path), ["memo.wav"])
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: moved.path), [try XCTUnwrap(saved)],
+                       "It stays in the folder that was opened")
     }
 
     func testTakeWithoutAudioGetsALineAndNoLink() throws {
@@ -350,8 +485,6 @@ final class DictationAudioStoreTests: XCTestCase {
         // What an interrupted encode leaves: audio under a hidden name no history line links to.
         let now = Date()
         let abandoned = try plant(".3f2a.m4a.1b2c3d4e.tmp.m4a", age: 3600, now: now)
-        // The encoder's own file, inside the store's, and the WAV fallback's.
-        let abandonedInner = try plant("..3f2a.m4a.1b2c3d4e.tmp.m4a.9a8b7c6d.tmp.m4a", age: 3600, now: now)
         let abandonedWav = try plant(".3f2a.wav.1b2c3d4e.tmp.wav", age: 3600, now: now)
         let inProgress = try plant(".9c1d.m4a.5e6f7a8b.tmp.m4a", age: 5, now: now)
         let otherHidden = try plant(".DS_Store", age: 30 * 86_400, now: now)
@@ -359,10 +492,9 @@ final class DictationAudioStoreTests: XCTestCase {
         XCTAssertFalse(DictationAudioStore.isPartialClip("clip.m4a"))
         XCTAssertFalse(DictationAudioStore.isPartialClip(".DS_Store"))
 
-        XCTAssertEqual(DictationAudioStore.prune(in: clips, now: now), 3)
+        XCTAssertEqual(DictationAudioStore.prune(in: clips, now: now), 2)
         let fm = FileManager.default
         XCTAssertFalse(fm.fileExists(atPath: abandoned.path))
-        XCTAssertFalse(fm.fileExists(atPath: abandonedInner.path))
         XCTAssertFalse(fm.fileExists(atPath: abandonedWav.path))
         XCTAssertTrue(fm.fileExists(atPath: inProgress.path), "An encode still running is left alone")
         XCTAssertTrue(fm.fileExists(atPath: otherHidden.path))

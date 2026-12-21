@@ -163,9 +163,12 @@ enum DictationAudioStore {
             info(name).map { $0.st_mode & S_IFMT == S_IFREG } ?? false
         }
 
-        /// A regular file only its owner can read.
-        func isPrivateFile(_ name: String) -> Bool {
-            info(name).map { $0.st_mode & S_IFMT == S_IFREG && $0.st_mode & 0o077 == 0 } ?? false
+        /// Whether `name` is still the file open as `file`, and one only its owner can read.
+        func isPrivateFile(_ name: String, openAs file: Int32) -> Bool {
+            var opened = stat()
+            guard let named = info(name), fstat(file, &opened) == 0 else { return false }
+            return named.st_dev == opened.st_dev && named.st_ino == opened.st_ino
+                && opened.st_mode & S_IFMT == S_IFREG && opened.st_mode & 0o077 == 0
         }
 
         func names() -> [String] {
@@ -187,10 +190,17 @@ enum DictationAudioStore {
             return names
         }
 
-        /// A new, empty file that only its owner can read, before anything is written to it.
-        func createPrivate(_ name: String) -> FileHandle? {
-            let file = openat(fd, name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
-            return file >= 0 ? FileHandle(fileDescriptor: file, closeOnDealloc: true) : nil
+        /// Runs `body` on a new, empty file that only its owner can read, before anything is
+        /// written to it. The file is closed afterwards.
+        func withNewPrivateFile(_ name: String, _ body: (Int32) -> Bool) -> Bool {
+            let file = openat(fd, name, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+            guard file >= 0 else { return false }
+            defer { Darwin.close(file) }
+            guard fchmod(file, 0o600) == 0, body(file) else {
+                unlink(name)
+                return false
+            }
+            return true
         }
 
         func read(_ name: String, maxBytes: Int64) -> Data? {
@@ -250,40 +260,49 @@ enum DictationAudioStore {
 
     /// Writes one clip and returns the name it was saved under. Runs on the caller's thread.
     static func write(
-        _ samples16k: [Float], named name: String, in directory: URL, isWanted: () -> Bool = { true }
+        _ samples16k: [Float], named name: String, in directory: URL,
+        encodeAAC: ([Float], Int32) -> Bool = encodeAAC, isWanted: () -> Bool = { true }
     ) -> String? {
-        write(.samples16k(samples16k), named: name, in: directory, isWanted: isWanted)
+        write(.samples16k(samples16k), named: name, in: directory, encodeAAC: encodeAAC, isWanted: isWanted)
+    }
+
+    /// Encodes samples into an open file. Tests pass their own to `write` to fail or interfere.
+    static func encodeAAC(_ samples16k: [Float], to file: Int32) -> Bool {
+        FileDescriptorAACEncoder.encode(samples16k: samples16k, to: file)
     }
 
     /// `isWanted` is asked before any work is done and again as the finished clip is about to
     /// appear under its name; a clip that is no longer wanted leaves nothing behind. It is
     /// called with the store's lock held, so it must not call back into the store.
     private static func write(
-        _ audio: Audio, named name: String, in directory: URL, isWanted: () -> Bool
+        _ audio: Audio, named name: String, in directory: URL,
+        encodeAAC: ([Float], Int32) -> Bool = encodeAAC, isWanted: () -> Bool
     ) -> String? {
         guard isSafeFilename(name), !audio.isEmpty, state.withLock(isWanted) else { return nil }
         let samples16k = audio.resolved()
         guard !samples16k.isEmpty else { return nil }
         let saved: String?? = withFolder(directory, create: true) { folder in
-            // A clip is built under a hidden name and is private from the moment that file exists.
+            // A clip is built under a hidden name, private from the moment that file exists, and
+            // written only through the descriptor it was created with: once open, the file is
+            // never looked up by path again, so nothing put under its name can receive audio.
             if name.hasSuffix(".m4a") {
                 let staged = stagingName(for: name)
-                if MeetingStorageTier.writeCompactAAC(
-                    samples16k: samples16k, to: directory.appendingPathComponent(staged, isDirectory: false),
-                    filePermissions: 0o600)
-                {
-                    return commit(staged, as: name, in: folder, isWanted: isWanted) ? name : nil
+                var encoded = false
+                let kept = folder.withNewPrivateFile(staged) { file in
+                    encoded = encodeAAC(samples16k, file)
+                    return encoded && commit(staged, openAs: file, as: name, in: folder, isWanted: isWanted)
                 }
+                if encoded { return kept ? name : nil }
             }
             // The same clip as 16-bit PCM, for a Mac or a test runner without the AAC encoder.
             let fallback = stem(name) + ".wav"
             let staged = stagingName(for: fallback)
-            guard let file = folder.createPrivate(staged) else { return nil }
-            guard (try? file.write(contentsOf: wavData(samples16k))) != nil, (try? file.close()) != nil else {
-                folder.unlink(staged)
-                return nil
+            let kept = folder.withNewPrivateFile(staged) { file in
+                let handle = FileHandle(fileDescriptor: file, closeOnDealloc: false)
+                return (try? handle.write(contentsOf: wavData(samples16k))) != nil
+                    && commit(staged, openAs: file, as: fallback, in: folder, isWanted: isWanted)
             }
-            return commit(staged, as: fallback, in: folder, isWanted: isWanted) ? fallback : nil
+            return kept ? fallback : nil
         }
         return saved ?? nil
     }
@@ -293,14 +312,15 @@ enum DictationAudioStore {
         ".\(name).\(UUID().uuidString.prefix(8).lowercased()).tmp.\(name.hasSuffix(".wav") ? "wav" : "m4a")"
     }
 
-    /// Gives a finished clip its name, unless it stopped being wanted while it was encoded. The
-    /// question and the rename happen under one lock, so `cancelPending` cannot fall between them.
+    /// Gives a finished clip its name, unless it stopped being wanted while it was encoded or
+    /// `staged` is no longer the file that was written. The question and the rename happen under
+    /// one lock, so `cancelPending` cannot fall between them.
     private static func commit(
-        _ staged: String, as name: String, in folder: Folder, isWanted: () -> Bool
+        _ staged: String, openAs file: Int32, as name: String, in folder: Folder, isWanted: () -> Bool
     ) -> Bool {
-        let kept = state.withLock { isWanted() && folder.isPrivateFile(staged) && folder.rename(staged, to: name) }
-        if !kept { folder.unlink(staged) }
-        return kept
+        state.withLock {
+            isWanted() && folder.isPrivateFile(staged, openAs: file) && folder.rename(staged, to: name)
+        }
     }
 
     /// 16 kHz mono 16-bit PCM in a WAV container.
@@ -406,8 +426,7 @@ enum DictationAudioStore {
     /// than any encode could still be running.
     static let partialClipMaxAge: TimeInterval = 600
 
-    /// Whether `name` is a hidden file a clip is built in (`stagingName`, and the encoder's own
-    /// in `MeetingStorageTier.writeCompactAAC`).
+    /// Whether `name` is a hidden file a clip is built in (`stagingName`).
     static func isPartialClip(_ name: String) -> Bool {
         name.hasPrefix(".") && (name.hasSuffix(".tmp.m4a") || name.hasSuffix(".tmp.wav"))
     }

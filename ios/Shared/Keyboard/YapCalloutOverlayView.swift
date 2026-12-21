@@ -94,7 +94,204 @@ private final class YapOverlayPlateView: UIView {
     }
 }
 
-/// The key-press callouts and the long-press row of alternates.
+/// The trail a gliding finger leaves: a tapered ribbon in Yap's orange, widest under the
+/// finger and thinning to nothing along the last sixth of a second of its path.
+///
+/// One `CAShapeLayer` whose path is a filled outline of that ribbon, rebuilt as the finger
+/// moves and on every frame while it rests, so the tail keeps shortening. A few dozen
+/// points at most: no bitmap, no blur, nothing a keyboard extension's memory would notice.
+/// The display link only runs while a finger is gliding.
+@MainActor
+final class YapGlideTrailLayer: CAShapeLayer {
+    /// How long a point stays part of the trail.
+    static let lifetime: CFTimeInterval = 0.160
+    /// How long the trail takes to fade once the finger lifts.
+    static let fadeOut: CFTimeInterval = 0.180
+    /// Half the ribbon's width under the finger.
+    static let headHalfWidth: CGFloat = 4.5
+    /// Yap's orange, `#FF6B2C`, let through enough for the keys to show.
+    static let color = YapKeyboardVoiceAccent.fill.withAlphaComponent(0.72)
+
+    private var points: [(point: CGPoint, time: CFTimeInterval)] = []
+    private var link: CADisplayLink?
+    private var isLive = false
+    private var isDirty = false
+
+    override init() {
+        super.init()
+        configure()
+    }
+
+    override init(layer: Any) {
+        super.init(layer: layer)
+        configure()
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    private func configure() {
+        fillColor = Self.color.cgColor
+        strokeColor = nil
+        lineJoin = .round
+        // Its own changes are never animated: the path follows the finger frame by frame.
+        actions = ["path": NSNull(), "opacity": NSNull(), "hidden": NSNull()]
+        isHidden = true
+    }
+
+    /// Starts a trail from the path the finger has already drawn.
+    func begin(points start: [CGPoint]) {
+        removeAnimation(forKey: "yap.trail.fade")
+        opacity = 1
+        isHidden = false
+        isLive = true
+        let now = CACurrentMediaTime()
+        // Only its last stretch: the rest would be gone by now had it been drawn live.
+        let recent = start.suffix(12)
+        points = recent.enumerated().map { offset, point in
+            (point, now - Self.lifetime * Double(recent.count - 1 - offset) / Double(max(recent.count, 1)))
+        }
+        rebuild(now: now)
+        if link == nil {
+            let link = CADisplayLink(target: YapTrailLinkTarget(self), selector: #selector(YapTrailLinkTarget.tick))
+            link.add(to: .main, forMode: .common)
+            self.link = link
+        }
+    }
+
+    /// Adds a point. The ribbon is redrawn by `flush()`, once for however many points one
+    /// touch event brought, or by the next frame, whichever comes first.
+    func extend(to point: CGPoint) {
+        guard isLive else { return }
+        points.append((point, CACurrentMediaTime()))
+        isDirty = true
+    }
+
+    func flush() {
+        guard isLive, isDirty else { return }
+        rebuild(now: CACurrentMediaTime())
+    }
+
+    /// The finger lifted: the trail fades where it is and is gone.
+    func end(animated: Bool) {
+        guard isLive else { return }
+        isLive = false
+        stopLink()
+        points.removeAll(keepingCapacity: true)
+        guard animated, path != nil else {
+            clear()
+            return
+        }
+        let fade = CABasicAnimation(keyPath: "opacity")
+        fade.fromValue = presentation()?.opacity ?? opacity
+        fade.toValue = 0
+        fade.duration = Self.fadeOut
+        fade.timingFunction = CAMediaTimingFunction(name: .easeOut)
+        opacity = 0
+        add(fade, forKey: "yap.trail.fade")
+    }
+
+    /// Gone at once, with nothing left behind: the keyboard is leaving.
+    func clear() {
+        isLive = false
+        stopLink()
+        points.removeAll()
+        removeAnimation(forKey: "yap.trail.fade")
+        path = nil
+        isHidden = true
+    }
+
+    fileprivate func tick() {
+        guard isLive else {
+            stopLink()
+            return
+        }
+        rebuild(now: CACurrentMediaTime())
+    }
+
+    private func stopLink() {
+        link?.invalidate()
+        link = nil
+    }
+
+    private func rebuild(now: CFTimeInterval) {
+        isDirty = false
+        let cutoff = now - Self.lifetime
+        if let firstLive = points.firstIndex(where: { $0.time >= cutoff }) {
+            if firstLive > 0 { points.removeFirst(firstLive) }
+        } else if let head = points.last {
+            // The finger is resting: only the point under it is left.
+            points = [head]
+        }
+        path = Self.ribbon(through: points.map(\.point), ages: points.map { now - $0.time })
+    }
+
+    /// The outline of a ribbon through `points`, as wide as each point is young.
+    static func ribbon(through points: [CGPoint], ages: [CFTimeInterval]) -> CGPath? {
+        guard let head = points.last else { return nil }
+        let path = CGMutablePath()
+        guard points.count >= 2 else {
+            // A finger at rest still shows where it is.
+            path.addEllipse(in: CGRect(
+                x: head.x - headHalfWidth, y: head.y - headHalfWidth,
+                width: headHalfWidth * 2, height: headHalfWidth * 2
+            ))
+            return path
+        }
+        var left: [CGPoint] = []
+        var right: [CGPoint] = []
+        left.reserveCapacity(points.count)
+        right.reserveCapacity(points.count)
+        for index in points.indices {
+            let before = points[max(index - 1, 0)]
+            let after = points[min(index + 1, points.count - 1)]
+            var dx = after.x - before.x
+            var dy = after.y - before.y
+            let length = (dx * dx + dy * dy).squareRoot()
+            if length > 0.001 {
+                dx /= length
+                dy /= length
+            } else {
+                dx = 1
+                dy = 0
+            }
+            // Thinner the older the point: nothing at the tail, full width at the finger.
+            let youth = CGFloat(max(0, min(1, 1 - ages[index] / lifetime)))
+            let half = headHalfWidth * youth.squareRoot()
+            left.append(CGPoint(x: points[index].x - dy * half, y: points[index].y + dx * half))
+            right.append(CGPoint(x: points[index].x + dy * half, y: points[index].y - dx * half))
+        }
+        path.move(to: left[0])
+        for point in left.dropFirst() { path.addLine(to: point) }
+        for point in right.reversed() { path.addLine(to: point) }
+        path.closeSubpath()
+        // A round end under the finger.
+        path.addEllipse(in: CGRect(
+            x: head.x - headHalfWidth, y: head.y - headHalfWidth,
+            width: headHalfWidth * 2, height: headHalfWidth * 2
+        ))
+        return path
+    }
+}
+
+/// What the trail's display link calls. The link keeps its target alive, so the target
+/// holds the layer weakly and the layer is free to go.
+@MainActor
+private final class YapTrailLinkTarget: NSObject {
+    private weak var layer: YapGlideTrailLayer?
+
+    init(_ layer: YapGlideTrailLayer) {
+        self.layer = layer
+    }
+
+    @objc func tick() {
+        layer?.tick()
+    }
+}
+
+/// The key-press callouts, the long-press row of alternates, and a gliding finger's trail.
 ///
 /// A sibling above both the accessory bar and the key deck, so a callout over the top row
 /// overlaps the bar instead of being cut off by it. It never takes a touch: the finger that
@@ -134,6 +331,8 @@ public final class YapCalloutOverlayView: UIView {
 
     private var callouts: [Callout] = []
     private var ribbon: Ribbon?
+    /// Made the first time a finger glides.
+    private var trail: YapGlideTrailLayer?
 
     public init(palette: YapKeyboardSurfacePalette) {
         self.palette = palette
@@ -213,6 +412,49 @@ public final class YapCalloutOverlayView: UIView {
         callout.touchID = nil
         callout.dismissAt = nil
         callout.plate.isHidden = true
+    }
+
+    // MARK: Glide trail
+
+    /// A finger has turned out to be gliding: its trail starts from the path so far.
+    ///
+    /// - Parameter reduceMotion: with Reduce Motion on the trail is still drawn, since it
+    ///   only follows the finger, and goes at once on lift instead of fading.
+    public func beginTrail(points: [CGPoint], reduceMotion: Bool) {
+        let trail = self.trail ?? makeTrail()
+        trailFades = !reduceMotion
+        trail.frame = bounds
+        trail.begin(points: points)
+    }
+
+    public func extendTrail(to point: CGPoint) {
+        trail?.extend(to: point)
+    }
+
+    /// Redraws the trail for the points added since it was last drawn.
+    public func flushTrail() {
+        trail?.flush()
+    }
+
+    /// The gliding finger lifted.
+    public func endTrail() {
+        trail?.end(animated: trailFades)
+    }
+
+    /// No trail outlives the keyboard, the field or the layout it was drawn on.
+    public func cancelTrail() {
+        trail?.clear()
+    }
+
+    private var trailFades = true
+
+    private func makeTrail() -> YapGlideTrailLayer {
+        let trail = YapGlideTrailLayer()
+        trail.contentsScale = displayScale
+        // Under the callouts and the alternates, over the keys.
+        layer.insertSublayer(trail, at: 0)
+        self.trail = trail
+        return trail
     }
 
     // MARK: Alternates
@@ -302,6 +544,9 @@ public final class YapCalloutOverlayView: UIView {
     /// Drops the pooled plates. They are rebuilt on the next key press.
     public func purge() {
         dismissAll()
+        trail?.clear()
+        trail?.removeFromSuperlayer()
+        trail = nil
         for callout in callouts {
             callout.plate.removeFromSuperview()
         }

@@ -375,7 +375,7 @@ public struct YapTextShadowEngine: Sendable {
     public var smartDashUndo: SmartDashUndo?
 
     /// The tail rests on something: a host sync or an edit of Yap's own.
-    private var hasBasis = false
+    public private(set) var hasBasis = false
     private var nextSequence: UInt64 = 1
 
     public init() {}
@@ -591,6 +591,24 @@ public struct YapTextShadowEngine: Sendable {
             if let newest = earlier.max() { return stale(firstUnconfirmed: newest) }
         }
         return .contradictory
+    }
+
+    /// The text before the cursor as the shadow alone has it, without asking the host.
+    ///
+    /// For the letter in the middle of a word, typed straight after the host was seen to
+    /// agree with the shadow: nothing about that letter needs the host, and every read of
+    /// it is time between the tap and the character. Nothing may be deleted on this: a
+    /// destructive edit still goes through `verifyTail`, which asks the host itself.
+    ///
+    /// Reported as `.lagging`: what the shadow holds beyond the last host sync is its own
+    /// edits, which the host has not been seen to show.
+    public var localContext: YapEffectiveContext {
+        YapEffectiveContext(
+            text: shadow.tail,
+            source: .shadow,
+            startsAtFieldStart: tailStartsAtFieldStart,
+            relation: .lagging
+        )
     }
 
     /// The text before the cursor to decide from, given what the host reports right now.

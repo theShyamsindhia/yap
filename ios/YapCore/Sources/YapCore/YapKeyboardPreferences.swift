@@ -99,6 +99,11 @@ public struct YapKeyboardPreferences: Codable, Equatable, Sendable {
     public var longPressAlternates: Bool
     /// Hold 123 or Shift, slide to a key and let go: one symbol or capital, then back.
     public var slideChords: Bool
+    /// Slide a finger from letter to letter to type a whole word.
+    public var glideTyping: Bool
+    /// Slide along the space bar to move the cursor, and left from Delete to take out
+    /// whole words.
+    public var gboardGestures: Bool
 
     // MARK: - Voice & Layout
 
@@ -121,7 +126,7 @@ public struct YapKeyboardPreferences: Codable, Equatable, Sendable {
 
     /// How many of the fields above are settings the user sees. The two that follow the
     /// dictionary reset are not.
-    public static let userConfigurableCount = 21
+    public static let userConfigurableCount = 23
 
     public init(
         autoCapitalization: Bool = true,
@@ -141,6 +146,8 @@ public struct YapKeyboardPreferences: Codable, Equatable, Sendable {
         spacebarTrackpad: Bool = true,
         longPressAlternates: Bool = true,
         slideChords: Bool = true,
+        glideTyping: Bool = true,
+        gboardGestures: Bool = true,
         defaultDeckMode: YapKeyboardDeckMode = YapKeyboardDeckMode.defaultMode,
         autoListenOnKeyboardOpen: Bool = true,
         showToolbarExtras: Bool = true,
@@ -165,6 +172,8 @@ public struct YapKeyboardPreferences: Codable, Equatable, Sendable {
         self.spacebarTrackpad = spacebarTrackpad
         self.longPressAlternates = longPressAlternates
         self.slideChords = slideChords
+        self.glideTyping = glideTyping
+        self.gboardGestures = gboardGestures
         self.defaultDeckMode = defaultDeckMode
         self.autoListenOnKeyboardOpen = autoListenOnKeyboardOpen
         self.showToolbarExtras = showToolbarExtras
@@ -200,6 +209,9 @@ public struct YapKeyboardPreferences: Codable, Equatable, Sendable {
         spacebarTrackpad = flag(.spacebarTrackpad, d.spacebarTrackpad)
         longPressAlternates = flag(.longPressAlternates, d.longPressAlternates)
         slideChords = flag(.slideChords, d.slideChords)
+        // Added after Build 10. Preferences saved before then have neither key: both are on.
+        glideTyping = flag(.glideTyping, d.glideTyping)
+        gboardGestures = flag(.gboardGestures, d.gboardGestures)
         // A deck this build does not know reads as the default one.
         defaultDeckMode = (try? c.decodeIfPresent(YapKeyboardDeckMode.self, forKey: .defaultDeckMode)) ?? d.defaultDeckMode
         autoListenOnKeyboardOpen = flag(.autoListenOnKeyboardOpen, d.autoListenOnKeyboardOpen)

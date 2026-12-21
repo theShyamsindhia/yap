@@ -31,6 +31,7 @@ public final class YapKeyboardFeedbackController {
     private let selection = UISelectionFeedbackGenerator()
     private var lastSelectionAt: TimeInterval = -.infinity
     private var lastRepeatClickAt: TimeInterval = -.infinity
+    private var prepareScheduled = false
 
     public init(settings: YapKeyboardRuntimeSettings = .default) {
         self.settings = settings
@@ -45,6 +46,19 @@ public final class YapKeyboardFeedbackController {
         if settings.effectiveTrackpadHaptics {
             medium.prepare()
             selection.prepare()
+        }
+    }
+
+    /// Warms the generators on the next turn of the run loop, once however often it is
+    /// asked. For the end of a touch: the character and the keycap's release are on screen
+    /// before anything is done for the key press after this one.
+    public func prepareSoon() {
+        guard !prepareScheduled else { return }
+        prepareScheduled = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.prepareScheduled = false
+            self.prepare()
         }
     }
 
@@ -85,6 +99,27 @@ public final class YapKeyboardFeedbackController {
     public func trackpadActivated() {
         if settings.effectiveTrackpadHaptics { medium.impactOccurred() }
         selection.prepare()
+    }
+
+    /// Space was slid sideways and moves the cursor from here: one light tap, no click.
+    public func caretSlideActivated() {
+        if settings.effectiveTrackpadHaptics { light.impactOccurred() }
+        selection.prepare()
+    }
+
+    /// A Delete swipe took out one more word: a selection tick and a click, like a key.
+    public func sweepDeleted() {
+        click()
+        guard settings.effectiveModifierHaptics else { return }
+        selection.selectionChanged()
+        selection.prepare()
+    }
+
+    /// Sliding back put a swept word back: one light tap.
+    public func sweepRestored() {
+        guard settings.effectiveModifierHaptics else { return }
+        light.impactOccurred()
+        light.prepare()
     }
 
     /// The cursor moved a character, or another alternate is selected.

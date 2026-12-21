@@ -143,6 +143,9 @@ public final class YapKeyboardTypingSession: ObservableObject {
     private var requestedGeneration: UInt64?
     private var displayedGeneration: UInt64?
     private var wordState = YapHitboxWordState.unknown
+    /// The glide decoder, with the user's own names and terms beside the language's
+    /// words. Made the first time a finger glides, and again when the vocabulary changes.
+    private var glideDecoder: YapGlideDecoder?
     private var lastDocumentID: String?
     private var retryScheduled = false
     /// What the deck last measured, waiting for the turn of the run loop it is published on.
@@ -206,7 +209,9 @@ public final class YapKeyboardTypingSession: ObservableObject {
             isSecure: traits.isSecureTextEntry,
             isStrictASCII: traits.keyboardKind.isStrictASCII,
             autocorrectionEnabled: traits.autocorrectionEnabled,
-            previousCharacter: coordinator.effectiveContext.text.last,
+            // What the last key left before the cursor, as the typing engine already has
+            // it: the host is not asked again for the sake of the next touch.
+            previousCharacter: coordinator.typingContext.text.last,
             wordState: wordState
         )
     }
@@ -289,9 +294,75 @@ public final class YapKeyboardTypingSession: ObservableObject {
         finish(coordinator.handleShiftHoldCancelled(now: now), now: now)
     }
 
+    /// - Parameter slides: the finger slid along Space, rather than holding it still.
     @discardableResult
-    func trackpadBegan(now: TimeInterval) -> YapTypingResult {
-        finish(coordinator.handleTrackpadBegan(now: now), now: now)
+    func trackpadBegan(now: TimeInterval, slides: Bool = false) -> YapTypingResult {
+        finish(coordinator.handleTrackpadBegan(now: now, slides: slides), now: now)
+    }
+
+    // MARK: Delete swipe
+
+    @discardableResult
+    func backspaceSweepBegan(now: TimeInterval) -> YapTypingResult {
+        finish(coordinator.handleBackspaceSweepBegan(now: now), now: now)
+    }
+
+    @discardableResult
+    func backspaceSweepDelete(now: TimeInterval) -> YapTypingResult {
+        finish(coordinator.handleBackspaceSweepDelete(now: now), now: now)
+    }
+
+    @discardableResult
+    func backspaceSweepRestore(now: TimeInterval) -> YapTypingResult {
+        finish(coordinator.handleBackspaceSweepRestore(now: now), now: now)
+    }
+
+    @discardableResult
+    func backspaceSweepEnded(now: TimeInterval) -> YapTypingResult {
+        finish(coordinator.handleBackspaceSweepEnded(now: now), now: now)
+    }
+
+    // MARK: Glide
+
+    /// Whether a finger sliding from letter to letter types a word here: the user has it
+    /// on, and the field is one where words are predicted at all. Never in a secure field,
+    /// a web address, an email address or a keypad.
+    var allowsGlide: Bool {
+        settings.glideTyping && coordinator.policy.allowsPredictions
+    }
+
+    /// A finger slid from letter to letter and lifted. Reads its path as a word and types
+    /// the likeliest; the bar offers the others. Returns `false` when the path reads as no
+    /// word, and nothing was typed.
+    @discardableResult
+    func glide(points: [CGPoint], snapshot: YapKeyLayoutSnapshot, now: TimeInterval) -> Bool {
+        guard allowsGlide, let geometry = YapGlideKeyboardGeometry(snapshot: snapshot) else { return false }
+        let candidates = decoder().decode(
+            path: points, geometry: geometry, previousWord: coordinator.previousWordHint
+        )
+        guard !candidates.isEmpty else { return false }
+        let result = finish(coordinator.handleGlide(candidates: candidates.map(\.word), now: now), now: now)
+        return result.contains(.glideInserted)
+    }
+
+    /// Parses the word list ahead of the first glide, off the main thread. A few
+    /// milliseconds, once for the life of the keyboard.
+    func warmGlide() {
+        guard settings.glideTyping, isDeckActive else { return }
+        DispatchQueue.global(qos: .utility).async {
+            _ = YapGlideLexicon.english
+        }
+    }
+
+    private func decoder() -> YapGlideDecoder {
+        if let glideDecoder { return glideDecoder }
+        var lexicons = [YapGlideLexicon.english]
+        // Contact names and the terms Yap has learned, written the way the user writes them.
+        let own = YapGlideLexicon(userWords: coordinator.corrector.vocabularyTerms)
+        if own.count > 0 { lexicons.append(own) }
+        let decoder = YapGlideDecoder(lexicons: lexicons)
+        glideDecoder = decoder
+        return decoder
     }
 
     @discardableResult
@@ -329,6 +400,9 @@ public final class YapKeyboardTypingSession: ObservableObject {
     /// candidate belongs to a word that is no longer the one under the cursor.
     public func suggestionTapped(slot: Int) {
         guard displayedGeneration == coordinator.editGeneration else { return }
+        // What is on the bar is what the tap is for, whoever put it there.
+        guard quickType.slots.indices.contains(slot), quickType.slots[slot] == coordinator.quickType.slots[slot]
+        else { return }
         feedback.barTap()
         let now = Self.now()
         finish(coordinator.handleSuggestionTap(slot: slot, now: now), now: now)
@@ -367,6 +441,7 @@ public final class YapKeyboardTypingSession: ObservableObject {
         requestedGeneration = nil
         displayedGeneration = nil
         wordState = .unknown
+        glideDecoder = nil
         let result = coordinator.handleDisappear()
         checker.forget()
         if !quickType.isEmpty || quickType.isSuppressed { quickType = .empty }
@@ -410,12 +485,14 @@ public final class YapKeyboardTypingSession: ObservableObject {
 
     public func updateSupplementaryLexicon(_ entries: [YapSupplementaryLexiconEntry]) {
         coordinator.updateSupplementaryLexicon(entries)
+        glideDecoder = nil
         requestedGeneration = nil
         refreshQuickType()
     }
 
     public func updateLearnedCorrections(_ corrections: [YapLearnedCorrection]) {
         coordinator.updateLearnedCorrections(corrections)
+        glideDecoder = nil
         requestedGeneration = nil
         refreshQuickType()
     }
@@ -511,7 +588,8 @@ public final class YapKeyboardTypingSession: ObservableObject {
         switch event {
         case .inserted, .autocorrected, .textReplacementExpanded, .suggestionAccepted, .curlyQuote,
              .smartDash, .doubleSpacePeriod, .autoSpaceEaten, .deleted, .undidReplacement,
-             .undidAutoPeriod, .undidSmartDash:
+             .undidAutoPeriod, .undidSmartDash, .glideInserted, .glideReplaced, .undidGlide,
+             .sweepDeleted, .sweepRestored, .sweepUndone:
             return true
         case .deferredBackspace, .backspaceStopped, .cursorMoved, .shiftChanged, .wiped, .ignored:
             return false
@@ -532,10 +610,27 @@ public final class YapKeyboardTypingSession: ObservableObject {
 
     /// Asks the serial queue for the bar that goes with the text as it is now.
     ///
-    /// The corrector is a value: the queue gets its own copy, and only the spell checker
-    /// behind it is shared. A request for text that has since changed is skipped before it
-    /// starts, and a result for it is refused when it comes back.
+    /// The corrector is a value whose vocabulary is one shared, unchanging object: the
+    /// queue's copy is a few words, however many names and terms it knows, and only the
+    /// spell checker behind it is shared. A request for text that has since changed is
+    /// skipped before it starts, and a result for it is refused when it comes back.
+    ///
+    /// A bar the typing engine pinned itself (a swiped word's alternates, the Undo pill
+    /// after a Delete swipe) is shown at once and nothing is worked out in its place: it
+    /// is there with the predictive bar switched off, too.
     private func refreshQuickType() {
+        if isDeckActive, let pinned = coordinator.pinnedQuickType {
+            let generation = coordinator.editGeneration
+            newestGeneration.set(generation)
+            requestedGeneration = generation
+            displayedGeneration = generation
+            if quickType != pinned { quickType = pinned }
+            if wordState != .unknown {
+                wordState = .unknown
+                onHitboxContextChange?()
+            }
+            return
+        }
         guard settings.predictiveBar, isDeckActive, let request = coordinator.quickTypeRequest else {
             newestGeneration.invalidate()
             requestedGeneration = nil
@@ -573,6 +668,8 @@ public final class YapKeyboardTypingSession: ObservableObject {
     private func publish(_ state: YapQuickTypeBarState, wordState word: YapHitboxWordState, generation: UInt64) {
         guard coordinator.publishQuickType(state, forGeneration: generation) else { return }
         displayedGeneration = generation
+        // What the coordinator kept: its own bar, if it has pinned one meanwhile.
+        let state = coordinator.quickType
         if quickType != state { quickType = state }
         if wordState != word {
             wordState = word
@@ -583,9 +680,9 @@ public final class YapKeyboardTypingSession: ObservableObject {
 
 /// One bar to work out, handed to the QuickType queue.
 ///
-/// Safe to send across: the corrector is a value, so the queue has its own copy of every
-/// table in it, and the one reference inside, the spell checker, lets a single caller in
-/// at a time.
+/// Safe to send across: the corrector is a value whose tables are one immutable object
+/// shared by reference, so making a job copies nothing, and the other reference inside,
+/// the spell checker, lets a single caller in at a time.
 private struct YapQuickTypeJob: @unchecked Sendable {
     let corrector: YapKeyboardCorrectorEngine
     let request: YapCorrectorContext

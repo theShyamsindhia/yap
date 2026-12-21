@@ -80,19 +80,35 @@ public struct YapKeyboardPalette {
         Color(red: r / 255, green: g / 255, blue: b / 255)
     }
 
-    public static func resolve(_ scheme: ColorScheme) -> YapKeyboardPalette {
+    /// - Parameter translucent: the keyboard sits on the system's keyboard glass, in the
+    ///   extension, and the user has asked for neither less transparency nor more
+    ///   contrast. Keys and the candidate capsule are then let through as the system's
+    ///   own are (`YapKeyboardSurfacePalette.GlassKeyFill`); otherwise they are solid.
+    public static func resolve(_ scheme: ColorScheme, translucent: Bool = false) -> YapKeyboardPalette {
         let dark = scheme == .dark
         // Fixed values for the scheme asked for, not the one the device happens to be in:
         // a field that asks for a dark keyboard in a light app still gets the dark bar.
         let candidateLabel = Color(uiColor: YapKeyboardSurfacePalette.quickTypeLabel(isDark: dark))
-        let activeCandidateFill = Color(uiColor: YapKeyboardSurfacePalette.quickTypeActiveFill(isDark: dark))
         let activeCandidateLabel = Color(uiColor: YapKeyboardSurfacePalette.quickTypeActiveLabel(isDark: dark))
         if #available(iOS 26.0, *) {
+            let activeCandidateFill = Color(uiColor: YapKeyboardSurfacePalette.quickTypeActiveFill(
+                isDark: dark, translucent: translucent
+            ))
+            let glass = YapKeyboardSurfacePalette.GlassKeyFill.self
+            let key: Color
+            let keyPressed: Color
+            if translucent {
+                key = Color(uiColor: dark ? glass.dark : glass.light)
+                keyPressed = Color(uiColor: dark ? glass.darkPressed : glass.lightPressed)
+            } else {
+                key = dark ? gray(0x44) : .white
+                keyPressed = dark ? gray(0x62) : rgb(0xCD, 0xCF, 0xD6)
+            }
             return YapKeyboardPalette(
-                key: dark ? gray(0x44) : .white,
-                keyPressed: dark ? gray(0x62) : rgb(0xCD, 0xCF, 0xD6),
-                functionKey: dark ? gray(0x44) : .white,
-                functionKeyPressed: dark ? gray(0x62) : rgb(0xCD, 0xCF, 0xD6),
+                key: key,
+                keyPressed: keyPressed,
+                functionKey: key,
+                functionKeyPressed: keyPressed,
                 keyShadow: .clear,
                 backdrop: dark ? gray(0x20) : rgb(0xE2, 0xE3, 0xE8),
                 label: dark ? .white : .black,
@@ -105,6 +121,7 @@ public struct YapKeyboardPalette {
                 showsBarHairline: false
             )
         }
+        let activeCandidateFill = Color(uiColor: YapKeyboardSurfacePalette.quickTypeActiveFill(isDark: dark))
         return YapKeyboardPalette(
             key: dark ? rgb(0x5A, 0x5A, 0x5E) : .white,
             keyPressed: dark ? rgb(0x3A, 0x3A, 0x3C) : rgb(0xAE, 0xB3, 0xBE),
@@ -441,6 +458,8 @@ public struct YapKeyboardView: View {
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.displayScale) private var displayScale
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorSchemeContrast) private var contrast
 
     @State private var drawer: Drawer? = nil
     @State private var selectedWindow: YapCatchUpWindow
@@ -504,8 +523,14 @@ public struct YapKeyboardView: View {
         typing.field.appearance.isDark(fallbackIsDark: colorScheme == .dark) ? .dark : .light
     }
 
+    /// In the extension the keyboard sits on the system's glass and its keys let it
+    /// through, as the letter keys do. The sandbox paints its own backdrop and keeps them
+    /// solid, and so does anyone who has asked for less transparency or more contrast.
     private var palette: YapKeyboardPalette {
-        YapKeyboardPalette.resolve(resolvedScheme)
+        YapKeyboardPalette.resolve(
+            resolvedScheme,
+            translucent: !paintsBackdrop && !reduceTransparency && contrast != .increased
+        )
     }
 
     /// Under the letter keys the bar is as tall as the key layout reserves for it.
@@ -630,8 +655,13 @@ public struct YapKeyboardView: View {
     /// The three QuickType slots, while the letter keys are up and there is something to
     /// suggest. Capture, a waiting dictation, a fresh result or a passing note come first,
     /// and a field that allows no predictions shows Yap's own status line.
+    ///
+    /// A bar the typing engine pinned itself is shown wherever the letters are, with the
+    /// predictive bar switched off as well: the other words a swipe could have been, and
+    /// the Undo pill after a swipe left from Delete, are answers to what the user just
+    /// did, not predictions.
     private var quickTypeState: YapQuickTypeBarState? {
-        guard isQwerty, typing.settings.predictiveBar else { return nil }
+        guard isQwerty else { return nil }
         let activity: YapAccessoryBarContent.Activity
         switch barMode {
         case .capture: activity = .capturing
@@ -639,6 +669,10 @@ public struct YapKeyboardView: View {
         case .result: activity = .result
         case .standard: activity = statusText.isEmpty ? .idle : .result
         }
+        if typing.quickType.isPinned, barMode == .standard {
+            return typing.quickType
+        }
+        guard typing.settings.predictiveBar else { return nil }
         let content = YapAccessoryBarContent.resolve(
             activity: activity, quickType: typing.quickType, policy: typing.policy
         )
@@ -663,19 +697,56 @@ public struct YapKeyboardView: View {
     ///
     /// Hairlines stand between ordinary predictions. The ones on either side of the
     /// candidate that will be applied are hidden, so its capsule stands by itself.
+    @ViewBuilder
     private func quickTypeBar(_ state: YapQuickTypeBarState) -> some View {
-        let applies = state.slots.map { $0?.willAutoApply ?? false }
-        return HStack(spacing: 0) {
-            ForEach(0..<3, id: \.self) { slot in
-                if slot > 0 {
-                    barDivider
-                        .opacity(applies[slot - 1] || applies[slot] ? 0 : 1)
+        if let restore = state.restoreCandidate, let slot = state.slots.firstIndex(of: restore) {
+            undoPill(restore, slot: slot)
+        } else {
+            let applies = state.slots.map { $0?.willAutoApply ?? false }
+            // A swipe that could only have been two words leaves the third slot empty:
+            // no hairline stands beside nothing.
+            let empty = state.slots.map { $0 == nil && state.isPinned }
+            HStack(spacing: 0) {
+                ForEach(0..<3, id: \.self) { slot in
+                    if slot > 0 {
+                        barDivider
+                            .opacity(applies[slot - 1] || applies[slot] || empty[slot - 1] || empty[slot] ? 0 : 1)
+                    }
+                    quickTypeSlot(state.slots[slot], slot: slot)
                 }
-                quickTypeSlot(state.slots[slot], slot: slot)
             }
+            .padding(.horizontal, 4)
+            .frame(height: barHeight)
         }
-        .padding(.horizontal, 4)
-        .frame(height: barHeight)
+    }
+
+    /// After a swipe left from Delete: one pill, in the middle of the bar, that puts back
+    /// everything the swipe took out. It says what that was, and goes with the next edit.
+    private func undoPill(_ candidate: YapQuickTypeCandidate, slot: Int) -> some View {
+        Button {
+            typing.suggestionTapped(slot: slot)
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: "arrow.uturn.backward")
+                    .font(.system(size: 13, weight: .semibold))
+                Text(candidate.displayText)
+                    .font(.system(size: 16))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            }
+            .foregroundStyle(palette.activeCandidateLabel)
+            .padding(.horizontal, 14)
+            .frame(height: candidateCapsuleHeight)
+            .background(Capsule().fill(palette.activeCandidateFill))
+            .frame(maxWidth: .infinity)
+            .frame(height: barHeight)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .padding(.horizontal, 12)
+        .accessibilityLabel("Undo delete")
+        .accessibilityValue(candidate.text)
+        .accessibilityIdentifier("yap_keyboard_undo_delete")
     }
 
     /// Height of the capsule round the candidate that will be applied: 36 pt under a

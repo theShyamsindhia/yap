@@ -1223,14 +1223,19 @@ final class YapBuild8IntegrationTests: XCTestCase {
         XCTAssertTrue(follow.contains(".sink { [weak self] ids in\n                self?.followRemoteMacSessions(isPaired: !ids.isEmpty)"))
         XCTAssertTrue(model.contains("if isPaired ?? sync.isPaired {\n            remoteMac.start()"))
 
-        // The card is at the top of the Ambient tab, with its controls.
+        // The card is above the Ambient timeline and above the Meetings library, with its
+        // controls.
         let tab = code(try source("Yap/Views/AmbientTabView.swift"))
-        let list = block(in: tab, from: "private var timelineList: some View {")
-        XCTAssertTrue(list.contains("List {\n            remoteSessionSection\n            captureSection"))
-        XCTAssertTrue(tab.contains("RemoteMacSessionBanner("))
-        XCTAssertTrue(tab.contains("privacyLockEnabled: model.settings.privacyLockEnabled,"))
-        XCTAssertTrue(tab.contains("onShowLiveActivity: model.canControlRemoteMac ? { model.showRemoteMacLiveActivity() } : nil"))
+        let page = block(in: tab, from: "private func timelinePage(scroller: ScrollViewProxy) -> some View {")
+        let card = try XCTUnwrap(page.range(of: "YapRemoteMacSessionCard(session: remote)"))
+        let scrubber = try XCTUnwrap(page.range(of: "AmbientDayScrubber("))
+        XCTAssertLessThan(card.lowerBound, scrubber.lowerBound)
+        XCTAssertTrue(code(try source("Yap/Views/MeetingsTabView.swift")).contains("YapRemoteMacSessionCard(session: remote)"))
         let banner = code(try source("Yap/Views/RemoteMacSessionBanner.swift"))
+        let wrapped = block(in: banner, from: "struct YapRemoteMacSessionCard: View {")
+        XCTAssertTrue(wrapped.contains("RemoteMacSessionBanner("))
+        XCTAssertTrue(wrapped.contains("privacyLockEnabled: model.settings.privacyLockEnabled,"))
+        XCTAssertTrue(wrapped.contains("onShowLiveActivity: model.canControlRemoteMac ? { model.showRemoteMacLiveActivity() } : nil"))
         XCTAssertTrue(banner.contains("YapRemoteMacActivityButton.row(for: session.status.mode, isPaused: isPaused, showingCatchUp: false)"))
         XCTAssertTrue(banner.contains("Label(\"Show Live Activity\", systemImage:"))
         XCTAssertTrue(banner.contains("Label(\"Hidden by Privacy Lock\", systemImage: \"lock.fill\")"))
@@ -2284,12 +2289,14 @@ final class YapBuild8IntegrationTests: XCTestCase {
         XCTAssertTrue(link.contains("showUnreadDot: hasUnread"))
         XCTAssertTrue(link.contains("hasUnread = tracker.hasUnread(runningVersion: runningVersion, build: runningBuild)"))
 
-        // Ambient first, and the keyboard is a page of Settings, not a tab.
+        // Ambient first, then Meetings, and the keyboard is a page of Settings, not a tab.
+        // Dictation is the second half of the Meetings tab.
         let root = code(try source("Yap/Views/YapRootView.swift"))
-        let tags = [".tag(YapTab.ambient)", ".tag(YapTab.dictate)", ".tag(YapTab.vibes)", ".tag(YapTab.settings)"]
+        let tags = [".tag(YapTab.ambient)", ".tag(YapTab.meetings)", ".tag(YapTab.vibes)", ".tag(YapTab.settings)"]
         let positions = try tags.map { try XCTUnwrap(root.range(of: $0)).lowerBound }
         XCTAssertEqual(positions, positions.sorted())
         XCTAssertFalse(root.contains("YapTab.keyboard"))
+        XCTAssertFalse(root.contains("YapTab.dictate"))
         let model = code(try source("Yap/Services/YapDictationBridge.swift"))
         XCTAssertTrue(model.contains("case \"keyboard\":\n            openSettings(.keyboard)"))
 

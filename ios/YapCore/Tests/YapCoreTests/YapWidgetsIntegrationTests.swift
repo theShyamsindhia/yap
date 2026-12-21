@@ -205,11 +205,13 @@ final class YapWidgetsIntegrationTests: XCTestCase {
         XCTAssertTrue(model.contains("@Published var widgetDestination: YapWidgetLink.Destination? = nil"))
         let open = block(in: model, from: "func open(_ destination: YapWidgetLink.Destination) {")
         for (place, tab) in [
-            ("case .vibes:", "selectedTab = .vibes"), ("case .history:", "selectedTab = .dictate"),
+            ("case .vibes:", "selectedTab = .vibes"), ("case .history:", "selectedTab = .meetings"),
             ("case .ambient, .visualNotes:", "selectedTab = .ambient"), ("case .compute:", "selectedTab = .settings"),
         ] {
             assertOrder(place, tab, in: open)
         }
+        // Dictations are the second half of the Meetings tab: the link brings that half up.
+        XCTAssertTrue(open.contains("case .history:\n            selectedTab = .meetings\n            meetingsSegment = .dictation"))
         // Quick Catch-Up's sheet is not left covering what was asked for.
         XCTAssertTrue(open.contains("isShowingCatchUpSheet = false"))
         XCTAssertTrue(open.contains("widgetDestination = destination == .ambient ? nil : destination"))

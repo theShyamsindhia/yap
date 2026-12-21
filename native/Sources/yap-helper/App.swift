@@ -2015,7 +2015,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                 return environment
             },
             compute: phoneSyncComputeHost(),
-            remote: phoneSyncRemoteHost()
+            remote: phoneSyncRemoteHost(),
+            // Settings → Resources shows an iPhone's samples as they come in.
+            phoneTelemetryReceived: { _ in PhoneResourceTelemetryMonitor.shared.telemetryArrived() }
         )
         let service = PhoneSyncService(host: host, model: store.phoneSync)
         // Photos from `POST /v1/media`: where they belong, and what the Ambient Vault keeps out.

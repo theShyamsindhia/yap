@@ -3,6 +3,10 @@ import SwiftUI
 /// Settings → Resources: Today's resource usage card (`12 AM → Now`) with 4 KPI tiles,
 /// an interactive dual-track SwiftUI `Canvas` timeline (Memory + CPU + colored activity spike markers),
 /// smooth pointer hover scrub, live refresh while open, and history clearing.
+///
+/// Once a paired iPhone has sent its own samples (`POST /v1/telemetry`), a device selector
+/// appears and the same card shows that iPhone's day instead, with its thermal state,
+/// battery and when it last synced underneath. Until then there is no selector at all.
 struct ResourceTimelineSection: View {
     enum ChartTrack: String, CaseIterable, Identifiable {
         case both = "Both"
@@ -13,6 +17,8 @@ struct ResourceTimelineSection: View {
     }
 
     @ObservedObject var monitor: ResourceUsageMonitor
+    /// The paired iPhones that have sent samples of their own. Empty until one has.
+    @ObservedObject var phoneMonitor: PhoneResourceTelemetryMonitor
     /// Optional fixed "now" used by off-screen preview tests; nil uses live `Date()`.
     var referenceNow: Date? = nil
     /// Disables the 3-second live refresh loop during off-screen snapshot rendering.
@@ -23,9 +29,32 @@ struct ResourceTimelineSection: View {
     @State private var hoveredSample: ResourceSample? = nil
     @State private var hoverNormalizedX: CGFloat? = nil
     @State private var confirmClear = false
+    /// The iPhone whose day is showing. Nil is this Mac.
+    @State private var selectedDeviceID: String?
 
-    private var summary: ResourceUsageSummary { monitor.summary }
-    private var samples: [ResourceSample] { monitor.samples }
+    init(
+        monitor: ResourceUsageMonitor,
+        phoneMonitor: PhoneResourceTelemetryMonitor = .shared,
+        referenceNow: Date? = nil,
+        isPreview: Bool = false,
+        initialDeviceID: String? = nil
+    ) {
+        self.monitor = monitor
+        self.phoneMonitor = phoneMonitor
+        self.referenceNow = referenceNow
+        self.isPreview = isPreview
+        _selectedDeviceID = State(initialValue: initialDeviceID)
+    }
+
+    /// The selected iPhone's day. Nil for this Mac, and for an iPhone that is no longer
+    /// listed: the card then falls back to this Mac by itself.
+    private var phoneTimeline: PhoneResourceTimeline? {
+        guard let selectedDeviceID else { return nil }
+        return phoneMonitor.timelines.first { $0.id == selectedDeviceID }
+    }
+
+    private var summary: ResourceUsageSummary { phoneTimeline?.summary ?? monitor.summary }
+    private var samples: [ResourceSample] { phoneTimeline?.samples ?? monitor.samples }
     private var effectiveNow: Date {
         referenceNow ?? max(Date(), samples.last?.timestamp ?? Date())
     }
@@ -52,16 +81,40 @@ struct ResourceTimelineSection: View {
             return Color(red: 0.88, green: 0.64, blue: 0.22)
         case .imageGen:
             return Color(red: 0.66, green: 0.45, blue: 0.94)
-        case .readAloud:
+        case .readAloud, .playback:
             return Color(red: 0.90, green: 0.44, blue: 0.62)
+        case .diarization:
+            return Color(red: 0.66, green: 0.45, blue: 0.94)
+        case .ocr:
+            return Color(red: 0.88, green: 0.64, blue: 0.22)
+        case .camera:
+            return Color(red: 0.86, green: 0.36, blue: 0.36)
+        case .sync:
+            return Color(red: 0.42, green: 0.66, blue: 0.78)
+        }
+    }
+
+    static func thermalColor(_ state: PhoneResourceThermalState?) -> Color {
+        switch state {
+        case .none: return .secondary
+        case .nominal: return Color(red: 0.24, green: 0.72, blue: 0.56)
+        case .fair: return Color(red: 0.88, green: 0.72, blue: 0.22)
+        case .serious: return Color(red: 0.94, green: 0.52, blue: 0.20)
+        case .critical: return Color(red: 0.90, green: 0.26, blue: 0.24)
         }
     }
 
     var body: some View {
         Section {
             VStack(alignment: .leading, spacing: 12) {
+                if !phoneMonitor.timelines.isEmpty {
+                    deviceSelectorRow
+                }
                 headerRow
                 kpiStrip
+                if let phoneTimeline {
+                    phonePillRow(phoneTimeline)
+                }
                 timelineCard
                 footerActionRow
             }
@@ -69,14 +122,14 @@ struct ResourceTimelineSection: View {
         } header: {
             Text("Today’s Resource Usage")
         } footer: {
-            Text("Measures physical memory footprint and CPU across Yap and active worker processes (yap-mlx, meeting-finalize, ambient-finalize). Saved locally as ~120 KB/day JSONL and pruned automatically after 7 days.")
+            Text(sectionFooterText)
                 .font(.system(size: 11))
                 .foregroundStyle(.secondary)
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
         .background {
             if !isPreview {
-                ResourceTimelineLiveRefresh(monitor: monitor)
+                ResourceTimelineLiveRefresh(monitor: monitor, phoneMonitor: phoneMonitor)
             }
         }
         .alert("Clear Resource History?", isPresented: $confirmClear) {
@@ -84,11 +137,84 @@ struct ResourceTimelineSection: View {
             Button("Clear History", role: .destructive) {
                 hoveredSample = nil
                 hoverNormalizedX = nil
-                monitor.clearHistory()
+                if let phoneTimeline {
+                    phoneMonitor.clearHistory(deviceId: phoneTimeline.id)
+                } else {
+                    monitor.clearHistory()
+                }
             }
         } message: {
-            Text("Removes saved daily resource telemetry files from ~/Library/Application Support/yap/telemetry/. Your dictations, meetings, and models are untouched.")
+            Text(clearMessageText)
         }
+    }
+
+    private var sectionFooterText: String {
+        if phoneTimeline != nil {
+            return "Measures Yap’s physical memory footprint and CPU on the iPhone, with its thermal state and battery. Sent by the paired iPhone over your own network, saved here as JSONL under telemetry/iphone/ and pruned automatically after 7 days. Numbers only: never what was said."
+        }
+        return "Measures physical memory footprint and CPU across Yap and active worker processes (yap-mlx, meeting-finalize, ambient-finalize). Saved locally as ~120 KB/day JSONL and pruned automatically after 7 days."
+    }
+
+    private var clearMessageText: String {
+        if let phoneTimeline {
+            return "Removes the resource telemetry \(phoneTimeline.device.deviceName) has sent this Mac. Nothing on the iPhone changes, and your dictations, meetings, and models are untouched."
+        }
+        return "Removes saved daily resource telemetry files from ~/Library/Application Support/yap/telemetry/. Your dictations, meetings, and models are untouched."
+    }
+
+    // MARK: - Device Selector (This Mac | iPhone)
+
+    private var deviceSelectorRow: some View {
+        let selection = Binding<String>(
+            get: { phoneTimeline?.id ?? "" },
+            set: { next in
+                hoveredSample = nil
+                hoverNormalizedX = nil
+                selectedDeviceID = next.isEmpty ? nil : next
+            }
+        )
+        return HStack(spacing: 8) {
+            // Two or three devices sit side by side. More than that would not fit: a menu.
+            if phoneMonitor.timelines.count <= 2 {
+                Picker("Device", selection: selection) {
+                    Text("This Mac").tag("")
+                    ForEach(phoneMonitor.timelines) { timeline in
+                        Text(timeline.device.deviceName).tag(timeline.id)
+                    }
+                }
+                .labelsHidden()
+                .pickerStyle(.segmented)
+                .controlSize(.small)
+                .fixedSize()
+            } else {
+                Picker("Device", selection: selection) {
+                    Text("This Mac").tag("")
+                    ForEach(phoneMonitor.timelines) { timeline in
+                        Text(timeline.device.deviceName).tag(timeline.id)
+                    }
+                }
+                .labelsHidden()
+                .pickerStyle(.menu)
+                .controlSize(.small)
+                .fixedSize()
+            }
+            Spacer(minLength: 0)
+        }
+        .accessibilityIdentifier("resources_device_selector")
+    }
+
+    /// What an activity is called on the device that is showing. On this Mac a meeting is
+    /// being finalized; on an iPhone it is being recorded.
+    private func activityName(_ activity: ResourceActivityTag) -> String {
+        phoneTimeline == nil ? activity.displayName : activity.phoneDisplayName
+    }
+
+    private var headerSubtitle: String {
+        guard let device = phoneTimeline?.device else { return "Yap & local AI worker footprint" }
+        // The selector above already says which iPhone. This says which Yap, on which iOS.
+        var parts = [device.appVersion.isEmpty ? "Yap for iPhone" : "Yap \(device.appVersion)"]
+        if !device.osVersion.isEmpty { parts.append(device.osVersion) }
+        return parts.joined(separator: " · ")
     }
 
     // MARK: - Header
@@ -103,12 +229,12 @@ struct ResourceTimelineSection: View {
                     Text("12 AM → Now")
                         .font(.system(size: 12.5, weight: .semibold))
                     if summary.sampleCount > 0 {
-                        Text("· \(summary.currentActivity.displayName)")
+                        Text("· \(activityName(summary.currentActivity))")
                             .font(.system(size: 11.5))
                             .foregroundStyle(.secondary)
                     }
                 }
-                Text("Yap & local AI worker footprint")
+                Text(headerSubtitle)
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
@@ -125,6 +251,7 @@ struct ResourceTimelineSection: View {
             .pickerStyle(.segmented)
             .controlSize(.small)
             .frame(width: 174)
+            .layoutPriority(1)
         }
     }
 
@@ -148,12 +275,24 @@ struct ResourceTimelineSection: View {
                 accent: summary.peakMemoryActivity.map { Self.activityColor($0, scheme: scheme) } ?? .secondary
             )
 
-            kpiTile(
-                title: "Idle Average",
-                value: summary.idleAverageMemoryMB.map { ResourceUsageFormatting.memory($0) } ?? "—",
-                detail: "At rest baseline",
-                accent: .secondary
-            )
+            if phoneTimeline != nil {
+                // On an iPhone the peak CPU says more than a resting baseline: it is what
+                // heats the phone and drains it.
+                kpiTile(
+                    title: "Peak CPU",
+                    value: summary.sampleCount > 0 ? ResourceUsageFormatting.cpu(summary.peakCPUPercent) : "—",
+                    detail: summary.idleAverageMemoryMB.map { "Idle \(ResourceUsageFormatting.memory($0))" }
+                        ?? "100% is one core",
+                    accent: Self.cpuLineColor
+                )
+            } else {
+                kpiTile(
+                    title: "Idle Average",
+                    value: summary.idleAverageMemoryMB.map { ResourceUsageFormatting.memory($0) } ?? "—",
+                    detail: "At rest baseline",
+                    accent: .secondary
+                )
+            }
 
             kpiTile(
                 title: "Active Compute",
@@ -178,6 +317,100 @@ struct ResourceTimelineSection: View {
             parts.append("CPU \(ResourceUsageFormatting.cpu(summary.peakCPUPercent))")
         }
         return parts.isEmpty ? "Peak today" : parts.joined(separator: " · ")
+    }
+
+    // MARK: - iPhone Telemetry Pills
+
+    /// Thermal Peak, Battery and Last Synced, each as wide as what it says. In a window too
+    /// narrow for all three in full, the icons stand in for the titles: a number is never
+    /// what gets cut short.
+    private func phonePillRow(_ timeline: PhoneResourceTimeline) -> some View {
+        ViewThatFits(in: .horizontal) {
+            phonePills(timeline, showsTitles: true)
+            phonePills(timeline, showsTitles: false)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityIdentifier("resources_iphone_pills")
+    }
+
+    private func phonePills(_ timeline: PhoneResourceTimeline, showsTitles: Bool) -> some View {
+        let extras = timeline.extras
+        return HStack(spacing: 6) {
+            telemetryPill(
+                systemImage: "thermometer.medium",
+                title: "Thermal Peak",
+                value: extras.peakThermalState?.displayName ?? "—",
+                tint: Self.thermalColor(extras.peakThermalState),
+                showsTitle: showsTitles
+            )
+            telemetryPill(
+                systemImage: Self.batterySymbol(extras),
+                title: "Battery",
+                value: ResourceUsageFormatting.battery(extras),
+                // Low Power Mode is the colour iOS gives it.
+                tint: extras.lowPowerMode == true ? Color(red: 0.88, green: 0.72, blue: 0.22) : .secondary,
+                showsTitle: showsTitles
+            )
+            telemetryPill(
+                systemImage: "arrow.triangle.2.circlepath",
+                title: "Last Synced",
+                value: lastSyncedText(timeline.device.lastReceivedAt),
+                tint: .secondary,
+                showsTitle: showsTitles
+            )
+        }
+    }
+
+    private func telemetryPill(
+        systemImage: String, title: String, value: String, tint: Color, showsTitle: Bool
+    ) -> some View {
+        HStack(spacing: 5) {
+            Image(systemName: systemImage)
+                .font(.system(size: 9.5, weight: .medium))
+                .foregroundStyle(tint)
+            if showsTitle {
+                Text(title)
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(.secondary)
+            }
+            Text(value)
+                .font(.system(size: 10.5, weight: .semibold).monospacedDigit())
+                .foregroundStyle(.primary)
+        }
+        .lineLimit(1)
+        .fixedSize()
+        .padding(.horizontal, 8)
+        .padding(.vertical, 4.5)
+        .background(Capsule(style: .continuous).fill(Surface.card(scheme)))
+        .overlay(Capsule(style: .continuous).strokeBorder(Surface.hairline(scheme), lineWidth: 0.6))
+        .help(title)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("\(title): \(value)")
+    }
+
+    static func batterySymbol(_ extras: PhoneResourceExtras) -> String {
+        if extras.currentBatteryState == .charging || extras.currentBatteryState == .full {
+            return "battery.100percent.bolt"
+        }
+        switch extras.currentBatteryLevel {
+        case .some(..<20): return "battery.25percent"
+        case .some(..<60): return "battery.50percent"
+        case .some(..<90): return "battery.75percent"
+        default: return "battery.100percent"
+        }
+    }
+
+    private static let dayTimeFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "MMM d, HH:mm"
+        return f
+    }()
+
+    /// The time for today, the day as well for anything older.
+    private func lastSyncedText(_ date: Date) -> String {
+        Calendar.current.isDate(date, inSameDayAs: effectiveNow)
+            ? Self.timeFormatter.string(from: date)
+            : Self.dayTimeFormatter.string(from: date)
     }
 
     private func kpiTile(title: String, value: String, detail: String, accent: Color) -> some View {
@@ -251,7 +484,7 @@ struct ResourceTimelineSection: View {
                         .fill(Self.activityColor(s.activity, scheme: scheme))
                         .frame(width: 6, height: 6)
                     Text(
-                        "\(Self.timeFormatter.string(from: s.timestamp))  ·  \(ResourceUsageFormatting.memory(s.memoryMB))  ·  \(ResourceUsageFormatting.cpu(s.cpuPercent)) CPU  ·  \(s.activity.displayName)"
+                        "\(Self.timeFormatter.string(from: s.timestamp))  ·  \(ResourceUsageFormatting.memory(s.memoryMB))  ·  \(ResourceUsageFormatting.cpu(s.cpuPercent)) CPU  ·  \(activityName(s.activity))"
                     )
                     .font(.system(size: 11, weight: .medium).monospacedDigit())
                     .foregroundStyle(.primary)
@@ -267,7 +500,9 @@ struct ResourceTimelineSection: View {
                     }
                 }
                 Spacer(minLength: 8)
-                Text(samples.isEmpty ? "Starts recording automatically" : "Hover timeline to inspect")
+                Text(samples.isEmpty
+                    ? (phoneTimeline == nil ? "Starts recording automatically" : "Syncs automatically")
+                    : "Hover timeline to inspect")
                     .font(.system(size: 10.5))
                     .foregroundStyle(.tertiary)
             }
@@ -292,10 +527,12 @@ struct ResourceTimelineSection: View {
             Image(systemName: "chart.xyaxis.line")
                 .font(.system(size: 18, weight: .light))
                 .foregroundStyle(.tertiary)
-            Text("Collecting today’s resource timeline…")
+            Text(phoneTimeline == nil ? "Collecting today’s resource timeline…" : "No samples from this iPhone today yet")
                 .font(.system(size: 11.5, weight: .medium))
                 .foregroundStyle(.secondary)
-            Text("Samples every 30s and on AI bursts since midnight.")
+            Text(phoneTimeline == nil
+                ? "Samples every 30s and on AI bursts since midnight."
+                : "They arrive when Yap on the iPhone next syncs with this Mac.")
                 .font(.system(size: 10.5))
                 .foregroundStyle(.tertiary)
         }
@@ -585,9 +822,11 @@ struct ResourceTimelineSection: View {
                             Circle()
                                 .fill(Self.activityColor(tag, scheme: scheme))
                                 .frame(width: 5, height: 5)
-                            Text(tag.displayName)
+                            // An iPhone names more kinds of work: the short names fit on one line.
+                            Text(phoneTimeline == nil ? tag.displayName : tag.shortLabel)
                                 .font(.system(size: 10))
                                 .foregroundStyle(.secondary)
+                                .lineLimit(1)
                         }
                     }
                     Spacer(minLength: 0)
@@ -605,7 +844,11 @@ struct ResourceTimelineSection: View {
 
     private var footerActionRow: some View {
         HStack(spacing: 8) {
-            if let updated = monitor.lastUpdated {
+            if let phoneTimeline {
+                Text("Synced \(lastSyncedText(phoneTimeline.device.lastReceivedAt)) · \(summary.sampleCount) sample\(summary.sampleCount == 1 ? "" : "s") today")
+                    .font(.system(size: 10.5).monospacedDigit())
+                    .foregroundStyle(.tertiary)
+            } else if let updated = monitor.lastUpdated {
                 Text("Updated \(Self.timeFormatter.string(from: updated)) · \(summary.sampleCount) sample\(summary.sampleCount == 1 ? "" : "s") today")
                     .font(.system(size: 10.5).monospacedDigit())
                     .foregroundStyle(.tertiary)
@@ -687,6 +930,7 @@ struct ResourceTimelineSection: View {
 
 private struct ResourceTimelineLiveRefresh: View {
     let monitor: ResourceUsageMonitor
+    let phoneMonitor: PhoneResourceTelemetryMonitor
 
     var body: some View {
         TabVisibilityReader { isActiveTab, windowOnScreen in
@@ -699,6 +943,10 @@ private struct ResourceTimelineLiveRefresh: View {
                     guard liveRefreshActive else { return }
                     monitor.beginUIObserving()
                     defer { monitor.endUIObserving() }
+                    // The iPhones' files are read now, and again whenever one sends more
+                    // while this page is showing.
+                    phoneMonitor.beginUIObserving()
+                    defer { phoneMonitor.endUIObserving() }
                     monitor.sampleNow(persist: false)
                     while !Task.isCancelled {
                         try? await Task.sleep(nanoseconds: 3_000_000_000)

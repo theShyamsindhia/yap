@@ -106,6 +106,7 @@ struct YapLiveActivityWidget: Widget {
                 DynamicIslandExpandedRegion(.leading) {
                     if let remote {
                         YapRemoteBadge(name: remote.remoteDisplayName)
+                            .environment(\.yapInExpandedIsland, true)
                             .padding(.leading, 4)
                     } else {
                         YapIslandLeading(state: state)
@@ -122,6 +123,9 @@ struct YapLiveActivityWidget: Widget {
                     }
                     .font(.subheadline.weight(.medium))
                     .foregroundStyle(.white.opacity(0.9))
+                    // A computer's has the cross after its clock (28), and a clock of ten
+                    // hours and more is 66 points wide: 96 is what that takes. Less would
+                    // not give the badge more, the camera is what bounds it.
                     .frame(maxWidth: remote == nil ? 80 : 96, alignment: .trailing)
                     .padding(.trailing, 4)
                 }
@@ -322,6 +326,57 @@ private struct YapAlwaysOnView: View {
 
 // MARK: - Dynamic Island
 
+/// The room the expanded Dynamic Island has under its header, and how it is spent.
+///
+/// Measured on a screenshot of Build 9 on an iPhone 402 points wide. The island stops
+/// growing at 160 points. Its header ends 40 points down and the bottom region starts at
+/// 49. What is drawn there is cut off 147 points down, 13 above the island's lower edge:
+/// the bottom region has 97 points and no more. The cut is round at its corners: 3 points
+/// above its lower edge it is already 32 points in from the island's side.
+///
+/// Build 9 put 108 there for a paired computer's Catch-Up (2, the label 14, 8, the
+/// bullets 44, 8, the buttons 32), so the buttons lost their lower third. This iPhone's
+/// own Catch-Up came to 97, and its two lines with their counts to 97 as well.
+///
+/// What is spent now, from the top: 2, the body, 6, the buttons (28), and 4. This iPhone's
+/// Catch-Up is three bullets (51) and makes 91. A computer's is its label and two bullets
+/// (14 and 33, 5 apart) and makes 92; with a third bullet under the label it would make
+/// 109, which the island does not have. The tallest of the rest is this iPhone's two
+/// lines with their counts, at 93. The buttons end 7 points or more above the cut.
+private enum YapIslandMetrics {
+    /// Between the body and the buttons, and between the rows of a computer's body.
+    static let spacing: CGFloat = 6
+    /// The same, with a computer's Catch-Up showing: its label sits close over its lines.
+    static let catchUpSpacing: CGFloat = 5
+    /// Off each side: with the 4 below, the outer buttons' round ends stay well inside
+    /// the island's own round corners.
+    static let sideInset: CGFloat = 6
+    static let topInset: CGFloat = 2
+    static let bottomInset: CGFloat = 4
+    /// Three bullets of one line each, 2 apart: 51, and 2 to spare, so that half a point
+    /// of rounding does not cost the third.
+    static let catchUpHeight: CGFloat = 53
+    /// Two bullets of one line each, 2 apart, under "Catch-Up · 15m": 33.3, and as much
+    /// to spare.
+    static let remoteCatchUpHeight: CGFloat = 36
+    /// A dictation's result, which has no buttons under it: 2 above it and 4 below.
+    static let resultHeight: CGFloat = 88
+}
+
+/// Set on what is drawn in the expanded Dynamic Island. The pieces that are on the Lock
+/// Screen too read it to take the smaller of their two sizes: the buttons, the bullets of
+/// Quick Catch-Up and the computer's badge.
+private struct YapInExpandedIslandKey: EnvironmentKey {
+    static let defaultValue = false
+}
+
+private extension EnvironmentValues {
+    var yapInExpandedIsland: Bool {
+        get { self[YapInExpandedIslandKey.self] }
+        set { self[YapInExpandedIslandKey.self] = newValue }
+    }
+}
+
 /// The expanded Dynamic Island's leading corner: the session's symbol and name.
 private struct YapIslandLeading: View {
     let state: YapLiveActivityAttributes.ContentState
@@ -350,9 +405,19 @@ private struct YapIslandBottom: View {
     @Environment(\.isLuminanceReduced) private var isLuminanceReduced
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: YapIslandMetrics.spacing) {
             if state.mode == .completed {
-                YapDictationResult(state: state)
+                // A title of two lines over two lines of text and the small print is 99
+                // points tall, which the island does not have: the small print
+                // gives up its second line first, then what was said does.
+                YapHeightCap(maximum: YapIslandMetrics.resultHeight) {
+                    ViewThatFits(in: .vertical) {
+                        YapDictationResult(state: state)
+                        YapDictationResult(state: state, detailLineLimit: 1)
+                        YapDictationResult(state: state, textLineLimit: 1, detailLineLimit: 1)
+                    }
+                }
+                .clipped()
             } else if isLuminanceReduced {
                 if state.mode.capturesAudio {
                     YapLiveWaveformView(bars: state.waveformBars, style: .still, height: 24)
@@ -360,12 +425,14 @@ private struct YapIslandBottom: View {
             } else {
                 // About as tall as the latest line it stands in for: three bullets of
                 // one line each, or one of two.
-                YapLiveBody(state: state, catchUpHeight: 56, waveformHeight: 28)
+                YapLiveBody(state: state, catchUpHeight: YapIslandMetrics.catchUpHeight, waveformHeight: 28)
                 YapLiveButtons(state: state)
             }
         }
-        .padding(.horizontal, 4)
-        .padding(.top, 2)
+        .padding(.horizontal, YapIslandMetrics.sideInset)
+        .padding(.top, YapIslandMetrics.topInset)
+        .padding(.bottom, YapIslandMetrics.bottomInset)
+        .environment(\.yapInExpandedIsland, true)
     }
 }
 
@@ -394,21 +461,31 @@ private struct YapRemoteGlyph: View {
 
 /// Which computer is listening: the symbol and its name in a capsule. The name is the one
 /// the user gave it, read at runtime; nothing here names a product.
+///
+/// In the expanded Dynamic Island it stands beside the camera, and the camera is what
+/// bounds it: on an iPhone 402 points wide the capsule was 99 points wide with its name
+/// cut short, whatever is on the other side. Build 9 left the name 58 of them, and a name
+/// of eleven letters is 78 wide. There the capsule is trimmer and its symbol smaller,
+/// which leaves the name 65, and the name is drawn smaller before it is cut short: 84
+/// points of name fit.
 private struct YapRemoteBadge: View {
     let name: String
+    @Environment(\.yapInExpandedIsland) private var inIsland
 
     var body: some View {
-        HStack(spacing: 5) {
+        HStack(spacing: inIsland ? 4 : 5) {
             Image(systemName: "laptopcomputer")
                 .font(.caption.weight(.semibold))
+                .imageScale(inIsland ? .small : .medium)
             Text(name)
                 .font(.caption.weight(.semibold))
                 .lineLimit(1)
                 .truncationMode(.tail)
+                .minimumScaleFactor(inIsland ? 0.78 : 1)
         }
         .foregroundStyle(.white)
-        .padding(.horizontal, 8)
-        .padding(.vertical, 4)
+        .padding(.horizontal, inIsland ? 7 : 8)
+        .padding(.vertical, inIsland ? 3 : 4)
         .background(Color.white.opacity(0.16), in: Capsule())
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("On \(name)")
@@ -469,7 +546,8 @@ private struct YapRemoteModeRow: View {
     }
 }
 
-/// "Catch-Up · 5m", beside the badge while the bullets are showing.
+/// "Catch-Up · 5m" while the bullets are showing: beside the badge on the Lock Screen,
+/// over the bullets in the expanded Dynamic Island.
 private struct YapRemoteCatchUpLabel: View {
     let state: YapLiveActivityAttributes.ContentState
 
@@ -559,6 +637,7 @@ private struct YapRemoteButton<Label: View>: View {
 private struct YapRemoteButtons: View {
     let identity: YapLiveActivityIdentity
     let state: YapLiveActivityAttributes.ContentState
+    @Environment(\.yapInExpandedIsland) private var inIsland
 
     var body: some View {
         YapPillRow(spacing: 6) {
@@ -572,7 +651,7 @@ private struct YapRemoteButtons: View {
                 }
             }
         }
-        .frame(height: YapLivePill.height)
+        .frame(height: YapLivePill.height(inIsland: inIsland))
     }
 }
 
@@ -625,6 +704,9 @@ private struct YapRemoteLockScreenView: View {
 
 /// The expanded Dynamic Island under the badge and the clock: what the computer is doing
 /// and one line of what it heard, or Quick Catch-Up, and the buttons.
+///
+/// Quick Catch-Up is its label and two bullets here. A third does not fit over the buttons
+/// (`YapIslandMetrics`); the Lock Screen has the room for all three.
 private struct YapRemoteIslandBottom: View {
     let state: YapLiveActivityAttributes.ContentState
     let identity: YapLiveActivityIdentity
@@ -632,19 +714,24 @@ private struct YapRemoteIslandBottom: View {
     @Environment(\.isLuminanceReduced) private var isLuminanceReduced
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(
+            alignment: .leading,
+            spacing: state.showingCatchUp ? YapIslandMetrics.catchUpSpacing : YapIslandMetrics.spacing
+        ) {
             if state.showingCatchUp, !isLuminanceReduced {
                 YapRemoteCatchUpLabel(state: state)
             } else {
                 YapRemoteModeRow(state: state, isStale: isStale)
             }
             if !isLuminanceReduced {
-                YapRemoteBody(state: state, catchUpHeight: 44, lineLimit: 1)
+                YapRemoteBody(state: state, catchUpHeight: YapIslandMetrics.remoteCatchUpHeight, lineLimit: 1)
                 YapRemoteButtons(identity: identity, state: state)
             }
         }
-        .padding(.horizontal, 4)
-        .padding(.top, 2)
+        .padding(.horizontal, YapIslandMetrics.sideInset)
+        .padding(.top, YapIslandMetrics.topInset)
+        .padding(.bottom, YapIslandMetrics.bottomInset)
+        .environment(\.yapInExpandedIsland, true)
     }
 }
 
@@ -741,6 +828,11 @@ private struct YapLiveStandby: View {
 private struct YapDictationResult: View {
     let state: YapLiveActivityAttributes.ContentState
 
+    /// How many lines what was said may take, and the small print under it. The expanded
+    /// Dynamic Island asks for fewer when the rest is tall.
+    var textLineLimit = 2
+    var detailLineLimit = 2
+
     /// A dictation that produced text shows it. A saved meeting has none to show.
     private var showsText: Bool {
         state.completion?.hasText == true
@@ -769,7 +861,7 @@ private struct YapDictationResult: View {
                     Text(state.bodyText)
                         .font(.subheadline)
                         .foregroundStyle(.white.opacity(state.isPrivacyLocked ? 0.7 : 0.9))
-                        .lineLimit(2)
+                        .lineLimit(textLineLimit)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
             }
@@ -779,7 +871,7 @@ private struct YapDictationResult: View {
                     .font(.caption)
                     .monospacedDigit()
                     .foregroundStyle(.white.opacity(0.55))
-                    .lineLimit(2)
+                    .lineLimit(detailLineLimit)
             }
         }
         .accessibilityElement(children: .combine)
@@ -888,22 +980,34 @@ struct YapLiveWaveformView: View {
 /// Quick Catch-Up in the activity: up to three short lines. Each gets two lines of text
 /// when they all fit in `maximumHeight`, and one line ending in an ellipsis when they do
 /// not, so nothing is ever cut off halfway through a line.
+///
+/// When one line each is still too tall (a small `maximumHeight`, or larger text), the
+/// last bullet is left out whole, and then the second. `ViewThatFits` draws its last
+/// choice whether it fits or not, so the last choice is the shortest there is, and the
+/// whole is clipped to `maximumHeight`. Build 9 ended on all three: given 44 points in
+/// the expanded Dynamic Island they took 53, the last 9 of them over the buttons.
+///
+/// In the expanded Dynamic Island the lines are a point closer together.
 private struct YapCatchUpBullets: View {
     let bullets: [String]
     let maximumHeight: CGFloat
+    @Environment(\.yapInExpandedIsland) private var inIsland
 
     var body: some View {
         YapHeightCap(maximum: maximumHeight) {
             ViewThatFits(in: .vertical) {
                 list(linesEach: 2)
                 list(linesEach: 1)
+                list(first: 2, linesEach: 1)
+                list(first: 1, linesEach: 1)
             }
         }
+        .clipped()
     }
 
-    private func list(linesEach: Int) -> some View {
-        VStack(alignment: .leading, spacing: 3) {
-            ForEach(Array(bullets.enumerated()), id: \.offset) { _, bullet in
+    private func list(first count: Int? = nil, linesEach: Int) -> some View {
+        VStack(alignment: .leading, spacing: inIsland ? 2 : 3) {
+            ForEach(Array(bullets.prefix(count ?? bullets.count).enumerated()), id: \.offset) { _, bullet in
                 HStack(alignment: .firstTextBaseline, spacing: 6) {
                     Text("•")
                         .foregroundStyle(.white.opacity(0.45))
@@ -921,6 +1025,9 @@ private struct YapCatchUpBullets: View {
 
 /// Offers its content `maximum` points of height and then takes only what the content
 /// uses. A plain `frame(maxHeight:)` would stretch to the maximum and leave a gap.
+///
+/// It never reports more than `maximum`, but content that is taller is still drawn at its
+/// own height, over whatever is below: follow it with `clipped()`.
 private struct YapHeightCap: Layout {
     let maximum: CGFloat
 
@@ -1059,6 +1166,8 @@ private struct YapLiveBody: View {
 private struct YapLiveButtons: View {
     let state: YapLiveActivityAttributes.ContentState
 
+    @Environment(\.yapInExpandedIsland) private var inIsland
+
     private var actions: [YapLiveActivityAction] {
         state.actions
     }
@@ -1078,7 +1187,7 @@ private struct YapLiveButtons: View {
                     )
             }
         }
-        .frame(height: YapLivePill.height)
+        .frame(height: YapLivePill.height(inIsland: inIsland))
         .opacity(isSettled ? 0.4 : 1)
         .disabled(isSettled)
     }
@@ -1173,10 +1282,19 @@ private struct YapPillRow: Layout {
 
 private struct YapLivePill: View {
     // Plain numbers, read by `YapPillRow`, whose `Layout` methods do not run on the main
-    // actor. A view's members are main-actor isolated by default; these two are not.
+    // actor. A view's members are main-actor isolated by default; these are not.
     nonisolated static let height: CGFloat = 32
+    /// In the expanded Dynamic Island, where every point of height is counted
+    /// (`YapIslandMetrics`). The Lock Screen keeps 32.
+    nonisolated static let islandHeight: CGFloat = 28
     /// The least room a label keeps on each side inside its capsule.
     nonisolated static let minimumInset: CGFloat = 8
+
+    nonisolated static func height(inIsland: Bool) -> CGFloat {
+        inIsland ? islandHeight : height
+    }
+
+    @Environment(\.yapInExpandedIsland) private var inIsland
 
     let title: String
     let systemImage: String
@@ -1216,7 +1334,7 @@ private struct YapLivePill: View {
         .font(.footnote.weight(.semibold))
         .foregroundStyle(isProminent ? Color.black : Color.white)
         .frame(maxWidth: .infinity)
-        .frame(height: Self.height)
+        .frame(height: Self.height(inIsland: inIsland))
         .background(Color.white.opacity(isProminent ? 0.92 : 0.14), in: Capsule())
         .contentShape(Capsule())
     }

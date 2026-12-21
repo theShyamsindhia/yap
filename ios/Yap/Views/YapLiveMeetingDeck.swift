@@ -8,9 +8,11 @@ import YapCore
 //   Monolith Disc   the black platter: the sweep is how far into the hour the meeting is,
 //                   the outer lamps what the microphone heard, the inner ones where turns
 //                   were written down; the hub keeps the clock
-//   TE Composer     the clock on black glass beside the level, a grille under it
-//   Alabaster       the level round the halo platter, two meters, and the dot-matrix pill
-//                   with the clock; the jog dial pauses and resumes
+//   TE Composer     the clock on black glass beside the level
+//   Alabaster       the level round the halo platter, and the clock on a dot-matrix pill
+//
+// The transcript is what a meeting's page is for: the head is as low as it can be and still
+// be read from across a table.
 
 /// The head of the live meeting's deck in the chosen housing.
 struct YapLiveMeetingHead: View {
@@ -18,14 +20,11 @@ struct YapLiveMeetingHead: View {
     let isPaused: Bool
     /// How many people have spoken. `nil` under Privacy Lock.
     let speakers: Int?
-    let route: String
-    let isStreaming: Bool
     let isLocked: Bool
     /// When each turn began, in seconds from the meeting's start.
     let turnOffsets: [Double]
     /// The height of the whole page: the head takes its share of it.
     let height: CGFloat
-    let onPause: () -> Void
 
     @EnvironmentObject private var model: YapAppModel
     @ObservedObject private var meter = YapDeckMeter.shared
@@ -38,16 +37,26 @@ struct YapLiveMeetingHead: View {
             case .alabaster: alabaster
             }
         }
-        .accessibilityElement(children: .contain)
-        .accessibilityIdentifier("live_meeting_head")
+        // One thing to VoiceOver, however it is drawn: that it is recording, and for how long.
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(status)
+        .accessibilityValue(
+            [YapEditorialFormat.clock(model.meetingElapsed() ?? 0), speakerLine].compactMap { $0 }.joined(separator: ", ")
+        )
+        .accessibilityIdentifier("live_meeting_clock")
     }
 
-    private var isLive: Bool {
-        !isPaused
+    private var status: String {
+        isPaused ? "Paused" : "Recording"
     }
 
-    private var speakerLine: String {
-        guard let speakers else { return "Privacy Lock on" }
+    /// Red while it records, amber while it is paused.
+    private var lamp: Color {
+        isPaused ? YapDeckInk.amber : YapDeckInk.red
+    }
+
+    private var speakerLine: String? {
+        guard let speakers, speakers > 0 else { return nil }
         return speakers == 1 ? "1 speaker" : "\(speakers) speakers"
     }
 
@@ -58,40 +67,29 @@ struct YapLiveMeetingHead: View {
     // MARK: C · Monolith Disc
 
     private var monolith: some View {
-        let size = min(222, max(150, height * 0.3))
-        return VStack(spacing: 0) {
-            TimelineView(YapDeckTick.second) { context in
-                let elapsed = model.meetingElapsed(at: context.date) ?? 0
-                YapDeckMonoPlatter(
-                    deck: deck,
-                    size: size,
-                    // How far into the hour the meeting is: the lit sweep is the meeting so far.
-                    sweep: YapDeckHourRing.sweep(at: Date(timeIntervalSince1970: elapsed)),
-                    hub: size * 82 / 222,
-                    quarters: nil,
-                    outer: meter.meeting.buckets,
-                    inner: wordsHeard(elapsed: elapsed)
-                ) {
-                    VStack(spacing: 3) {
-                        YapDeckLED(deck: deck, color: isLive ? YapDeckInk.red : YapDeckInk.amber, on: true, size: 5)
-                        YapDeckLegend(isLive ? "Rec" : "Paused", size: size > 190 ? 9.5 : 8.5, color: YapDeckInk.keyInkDark, weight: .bold)
-                        Text(YapEditorialFormat.clock(elapsed))
-                            .font(.deckMono(size > 190 ? 11.5 : 10.5, .medium))
-                            .foregroundStyle(Color(hex: 0x4C4C4A))
+        let size = min(196, max(140, height * 0.28))
+        return TimelineView(YapDeckTick.second) { context in
+            let elapsed = model.meetingElapsed(at: context.date) ?? 0
+            YapDeckMonoPlatter(
+                deck: deck,
+                size: size,
+                // How far into the hour the meeting is: the lit sweep is the meeting so far.
+                sweep: YapDeckHourRing.sweep(at: Date(timeIntervalSince1970: elapsed)),
+                hub: size * 0.42,
+                quarters: nil,
+                outer: meter.meeting.buckets,
+                inner: wordsHeard(elapsed: elapsed)
+            ) {
+                VStack(spacing: 3) {
+                    YapDeckLED(deck: deck, color: lamp)
+                    YapDeckLegend(YapEditorialFormat.clock(elapsed), size: size > 170 ? 19 : 16, color: YapDeckInk.keyInkDark, weight: .medium)
+                    if isPaused {
+                        YapDeckLegend(status, size: 11, color: Color(hex: 0x5A5A58))
                     }
                 }
             }
-            .padding(.top, 2)
-            .accessibilityHidden(true)
-            HStack(spacing: 0) {
-                ringKey("Outer ring · iPhone mic", YapDeckInk.lamp)
-                Spacer(minLength: 8)
-                ringKey("Inner ring · words heard", YapDeckInk.amber)
-            }
-            .padding(.horizontal, 22)
-            .padding(.top, 8)
-            .accessibilityHidden(true)
         }
+        .padding(.top, 2)
     }
 
     /// The inner ring: where in this hour of the meeting a turn was written down.
@@ -105,123 +103,73 @@ struct YapLiveMeetingHead: View {
         return lamps.buckets
     }
 
-    private func ringKey(_ text: String, _ color: Color) -> some View {
-        HStack(spacing: 6) {
-            YapDeckLED(deck: deck, color: color, on: true, size: 4.5)
-            YapDeckLegend(text, size: 8.5, color: deck.engrave)
-        }
-    }
-
     // MARK: A · TE Composer
 
     private var composer: some View {
-        let screen = min(168, max(128, height * 0.23))
-        return VStack(spacing: 0) {
-            YapDeckOLED(radius: 18) {
-                VStack(alignment: .leading, spacing: 0) {
-                    HStack(spacing: 6) {
-                        YapDeckLED(deck: deck, color: isLive ? YapDeckInk.orange : YapDeckInk.amber, on: true, size: 5)
-                        YapDeckLegend(isLive ? "Rec · Meeting" : "Paused · Meeting", size: 9.5, color: YapDeckInk.orange, weight: .semibold)
-                        Spacer(minLength: 6)
-                        YapDeckLegend(isStreaming ? "Streaming to Mac" : "iPhone mic", size: 8.5, color: Color.white.opacity(0.55))
+        YapDeckOLED(radius: 18) {
+            VStack(alignment: .leading, spacing: 0) {
+                HStack(spacing: 7) {
+                    YapDeckLED(deck: deck, color: lamp)
+                    YapDeckLegend(status, size: 13, color: YapDeckInk.glass.opacity(0.72))
+                    Spacer(minLength: 6)
+                    if let speakerLine {
+                        YapDeckLegend(speakerLine, size: 13, color: YapDeckInk.glass.opacity(0.55), weight: .regular)
                     }
-                    HStack(alignment: .center, spacing: 16) {
-                        TimelineView(YapDeckTick.second) { context in
-                            Text(clock(at: context.date))
-                                .font(.system(size: screen > 150 ? 56 : 44, weight: .light).monospacedDigit())
-                                .foregroundStyle(YapDeckInk.glass)
-                                .lineLimit(1)
-                                .minimumScaleFactor(0.5)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-                        .layoutPriority(1)
-                        YapDeckLevelBars(levels: isLive ? meter.history.levels : [], color: YapDeckInk.glass, barWidth: 2.5, gap: 2.5)
-                            .frame(height: screen > 150 ? 46 : 36)
-                            .frame(minWidth: 60)
-                    }
-                    .padding(.top, 6)
-                    Spacer(minLength: 0)
-                    HStack(spacing: 13) {
-                        Image(systemName: "mic.fill")
-                            .foregroundStyle(isLive ? YapDeckInk.orange : Color.white.opacity(0.25))
-                        Image(systemName: isStreaming ? "macbook.and.iphone" : "iphone")
-                            .foregroundStyle(YapDeckInk.orange)
-                        Image(systemName: "lock.shield.fill")
-                            .foregroundStyle(isLocked ? YapDeckInk.orange : Color.white.opacity(0.25))
-                        Spacer(minLength: 6)
-                        YapDeckLegend(speakerLine, size: 8, color: Color.white.opacity(0.55))
-                    }
-                    .font(.system(size: 12, weight: .semibold))
                 }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 13)
-            }
-            .frame(height: screen)
-            .padding(.horizontal, 14)
-            .padding(.top, 2)
-            .accessibilityHidden(true)
-            HStack(spacing: 7) {
-                YapDeckScrew(deck: deck)
-                YapDeckLED(deck: deck, color: YapDeckInk.orange, on: isLive).padding(.leading, 4)
-                YapDeckLED(deck: deck, color: YapDeckInk.amber, on: isPaused)
-                YapDeckLED(deck: deck, color: YapDeckInk.green, on: isStreaming)
-                Spacer(minLength: 8)
-                YapDeckLegend("Yap Meeting Recorder", size: 9, color: deck.engrave)
-                YapDeckScrew(deck: deck)
+                Spacer(minLength: 0)
+                HStack(alignment: .center, spacing: 18) {
+                    TimelineView(YapDeckTick.second) { context in
+                        Text(clock(at: context.date))
+                            .font(.system(size: 52, weight: .light).monospacedDigit())
+                            .foregroundStyle(YapDeckInk.glass)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.5)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .layoutPriority(1)
+                    YapDeckLevelBars(levels: isPaused ? [] : meter.history.levels, color: YapDeckInk.glass, barWidth: 2.5, gap: 2.5)
+                        .frame(height: 42)
+                        .frame(minWidth: 60)
+                }
             }
             .padding(.horizontal, 18)
-            .padding(.top, 9)
-            .accessibilityHidden(true)
-            YapDeckGrille(deck: deck)
-                .frame(height: height > 620 ? 18 : 12)
-                .padding(.horizontal, 18)
-                .padding(.top, 8)
+            .padding(.top, 14)
+            .padding(.bottom, 8)
         }
+        .frame(height: 116)
+        .padding(.horizontal, 14)
+        .padding(.top, 2)
     }
 
     // MARK: B · Alabaster
 
     private var alabaster: some View {
-        let disc = min(138, max(104, height * 0.19))
-        return VStack(spacing: 0) {
-            HStack(spacing: 14) {
-                YapDeckHaloDisc(
-                    deck: deck, size: disc, label: nil,
-                    levels: isLive ? meter.history.bars(112) : [],
-                    isLive: isLive
-                ) {
-                    YapDeckHaloPin()
-                }
-                VStack(alignment: .leading, spacing: 11) {
-                    YapDeckLiveSlit(
-                        deck: deck, label: isLive ? "Rec" : "Paused",
-                        model: isStreaming ? "Yap Meeting · Mac" : "Yap Meeting · On device",
-                        lit: isLive
-                    )
-                    YapDeckSegmentMeter(deck: deck, name: "iPhone mic", symbol: "iphone", level: isLive ? meter.level : 0, segments: 12)
-                    YapDeckSegmentMeter(deck: deck, name: "Peak", symbol: "waveform", level: isLive ? meter.peak : 0, segments: 12)
-                    YapDeckLegend(speakerLine, size: 8.5, color: deck.engrave)
-                }
+        let disc = min(136, max(104, height * 0.19))
+        return HStack(spacing: 20) {
+            YapDeckHaloDisc(
+                deck: deck, size: disc, label: nil,
+                levels: isPaused ? [] : meter.history.bars(112),
+                isLive: !isPaused
+            ) {
+                YapDeckHaloPin()
             }
-            .padding(.horizontal, 18)
-            .padding(.top, 2)
-            .accessibilityHidden(true)
-            TimelineView(YapDeckTick.second) { context in
-                YapDeckPillAndDial(text: "\(isLive ? "REC" : "PAUSE") · \(clock(at: context.date))", pitch: 2.9, lamp: isLive ? YapDeckInk.red : nil) {
-                    Button {
-                        YapHaptics.light()
-                        onPause()
-                    } label: {
-                        YapDeckJogDial(size: 62, symbol: isPaused ? "play.fill" : "pause.fill")
+            VStack(alignment: .leading, spacing: 9) {
+                HStack(spacing: 7) {
+                    YapDeckLED(deck: deck, color: lamp, size: 6)
+                    YapDeckLegend(status, size: 13, color: deck.ink)
+                    if let speakerLine {
+                        YapDeckLegend(speakerLine, size: 13, color: deck.ink3, weight: .regular)
                     }
-                    .buttonStyle(YapDeckPressStyle())
-                    // The Pause key of the transport says the same to VoiceOver, once.
-                    .accessibilityHidden(true)
+                }
+                .padding(.leading, 6)
+                TimelineView(YapDeckTick.second) { context in
+                    YapDeckRecessedPill(text: clock(at: context.date), pitch: 3.3, height: 54)
                 }
             }
-            .padding(.horizontal, 22)
-            .padding(.top, 8)
+            Spacer(minLength: 0)
         }
+        .padding(.horizontal, 20)
+        .padding(.top, 2)
     }
 }
 
@@ -236,11 +184,11 @@ struct YapLiveMeetingCompactHead: View {
     var body: some View {
         YapDeckOLED(radius: 10) {
             HStack(spacing: 9) {
-                YapDeckLED(deck: deck, color: isPaused ? YapDeckInk.amber : YapDeckInk.red, on: true, size: 5)
+                YapDeckLED(deck: deck, color: isPaused ? YapDeckInk.amber : YapDeckInk.red)
                 TimelineView(YapDeckTick.second) { context in
                     YapDeckLegend(
-                        "\(isPaused ? "Paused" : "Rec") \(YapEditorialFormat.clock(model.meetingElapsed(at: context.date) ?? 0))",
-                        size: 10, color: YapDeckInk.glass, weight: .semibold
+                        YapEditorialFormat.clock(model.meetingElapsed(at: context.date) ?? 0),
+                        size: 14, color: YapDeckInk.glass
                     )
                 }
                 YapDeckLevelBars(levels: isPaused ? [] : meter.history.levels, color: YapDeckInk.glass, barWidth: 2, gap: 2)
@@ -252,12 +200,15 @@ struct YapLiveMeetingCompactHead: View {
         .frame(height: 38)
         .padding(.horizontal, 16)
         .padding(.top, 4)
-        .accessibilityHidden(true)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(isPaused ? "Paused" : "Recording")
+        .accessibilityValue(YapEditorialFormat.clock(model.meetingElapsed() ?? 0))
+        .accessibilityIdentifier("live_meeting_clock")
     }
 }
 
 /// A photo or a clip in the live meeting's strip: its picture over what it is and when.
-/// The one just taken is outlined and lit.
+/// The one just taken is outlined.
 struct YapLiveMeetingVisualTile: View {
     let deck: YapDeck
     let moment: YapVisualMoment
@@ -265,34 +216,23 @@ struct YapLiveMeetingVisualTile: View {
     let stamp: String
     let isFresh: Bool
 
-    /// Lit as new for this long after it was taken.
+    /// Outlined as new for this long after it was taken.
     static let freshFor: TimeInterval = 90
+    private static let width: CGFloat = 92
 
     var body: some View {
         TimelineView(.periodic(from: .now, by: 15)) { context in
             let lit = isFresh && context.date.timeIntervalSince(moment.capturedAt) < Self.freshFor
             VStack(alignment: .leading, spacing: 5) {
-                YapDeckVisualThumb(moment: moment, width: 112, height: 58, radius: 7)
+                YapDeckVisualThumb(moment: moment, width: Self.width, height: 62, radius: 7)
                     .overlay {
                         if lit {
                             RoundedRectangle(cornerRadius: 7, style: .continuous)
                                 .strokeBorder(YapDeckInk.orange, lineWidth: 1.5)
                         }
                     }
-                HStack(spacing: 4) {
-                    if lit {
-                        YapDeckLED(deck: deck, color: YapDeckInk.orange, on: true, size: 4)
-                    } else {
-                        Image(systemName: moment.isVideo ? "video.fill" : "camera.fill")
-                            .font(.system(size: 8, weight: .semibold))
-                            .foregroundStyle(deck.engrave)
-                    }
-                    YapDeckLegend(
-                        "\(moment.displayLabel) \(stamp)", size: 7.5,
-                        color: lit ? (deck.dark ? YapDeckInk.orange : YapDeckInk.orangeDeep) : deck.engrave, fitted: true
-                    )
-                }
-                .frame(width: 112, alignment: .leading)
+                YapDeckLegend("\(moment.kind.displayLabel) \(stamp)", size: 11, color: deck.ink2, weight: .regular, fitted: true)
+                    .frame(width: Self.width, alignment: .leading)
             }
         }
     }

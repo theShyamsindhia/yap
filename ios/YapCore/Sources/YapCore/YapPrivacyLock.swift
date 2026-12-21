@@ -11,6 +11,8 @@ public struct YapPrivacyLockEffects: Equatable, Sendable {
     /// A summary being read aloud has to stop: hiding it on screen while the speaker carries
     /// on reading it out would not be a lock.
     public var stopsReadAloud: Bool
+    /// A saved meeting being played back has to stop as well: its audio is what was said.
+    public var stopsMeetingPlayback: Bool
     /// Summaries still being worked out belong to the old state and must not be shown.
     public var discardsPendingSummaries: Bool
     /// Live Activities carry a line of transcript or Catch-Up bullets: redraw them now.
@@ -22,6 +24,7 @@ public struct YapPrivacyLockEffects: Equatable, Sendable {
     public static let none = YapPrivacyLockEffects(
         changed: false,
         stopsReadAloud: false,
+        stopsMeetingPlayback: false,
         discardsPendingSummaries: false,
         refreshesLiveActivities: false,
         refreshesWidgets: false
@@ -30,7 +33,7 @@ public struct YapPrivacyLockEffects: Equatable, Sendable {
 
 public enum YapPrivacyLock {
     /// One line for wherever the switch is explained.
-    public static let explanation = "Hides summaries and live transcripts in Yap, Yap Keyboard, and Live Activities."
+    public static let explanation = "Hides transcripts, summaries, photos, and meeting audio in Yap, Yap Keyboard, and Live Activities."
 
     /// For wherever Paired Mac Compute is explained: the two are separate. Privacy Lock is
     /// about what shows on screen, not about where audio is processed.
@@ -41,10 +44,17 @@ public enum YapPrivacyLock {
         return YapPrivacyLockEffects(
             changed: true,
             stopsReadAloud: isEnabled,
+            stopsMeetingPlayback: isEnabled,
             discardsPendingSummaries: true,
             refreshesLiveActivities: true,
             refreshesWidgets: true
         )
+    }
+
+    /// The stored photo or clip a screen may show or open: none while the lock is on. The
+    /// camera can still take new ones then, but not lead to what is already there.
+    public static func storedMedia<Media>(_ media: Media?, isLocked: Bool) -> Media? {
+        isLocked ? nil : media
     }
 
     /// Whether a Live Activity for `mode` shows anything Privacy Lock is there to hide.

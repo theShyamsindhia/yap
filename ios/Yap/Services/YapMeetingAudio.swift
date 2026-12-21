@@ -10,9 +10,11 @@ import YapCore
 //              and nothing else: not Ambient Listening before or after it, not a dictation
 //              made during it, and nothing while it is paused.
 //   Files      `meeting-audio/<meeting>.m4a` and `.json` in the app's own Application
-//              Support, kept out of backups (`YapMeetingAudioFiles`).
+//              Support, kept out of backups and encrypted until the iPhone is first
+//              unlocked (`YapMeetingAudioStore`).
 //   Player     `YapMeetingPlayback` plays it, and keeps the place in the meeting that a
-//              scrub platter shows.
+//              scrub platter shows. Not while Privacy Lock is on
+//              (`YapMeetingPlaybackGate`).
 //
 // The audio never leaves this iPhone. Nothing here logs a title, a file name or a word.
 
@@ -43,30 +45,16 @@ final class YapMeetingAudioRecorder: @unchecked Sendable {
     )
 
     /// Where the audio is kept. `nil` when the app has no Application Support directory.
-    static var directory: URL? {
-        guard let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else {
-            return nil
+    static var store: YapMeetingAudioStore? {
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first.map {
+            YapMeetingAudioStore(directory: $0.appendingPathComponent(YapMeetingAudioFiles.directoryName, isDirectory: true))
         }
-        return support.appendingPathComponent(YapMeetingAudioFiles.directoryName, isDirectory: true)
-    }
-
-    static func audioURL(for meeting: UUID) -> URL? {
-        directory?.appendingPathComponent(YapMeetingAudioFiles.audioFilename(for: meeting), isDirectory: false)
-    }
-
-    static func timelineURL(for meeting: UUID) -> URL? {
-        directory?.appendingPathComponent(YapMeetingAudioFiles.timelineFilename(for: meeting), isDirectory: false)
     }
 
     /// The audio of `meeting` and when each stretch of it was recorded, once the meeting
     /// has been stopped. `nil` when none was kept.
     static func stored(for meeting: UUID) -> (url: URL, timeline: YapMeetingAudioTimeline)? {
-        guard let url = audioURL(for: meeting), let mapURL = timelineURL(for: meeting),
-              FileManager.default.fileExists(atPath: url.path),
-              let data = try? Data(contentsOf: mapURL),
-              let timeline = try? JSONDecoder().decode(YapMeetingAudioTimeline.self, from: data),
-              !timeline.isEmpty else { return nil }
-        return (url, timeline)
+        store?.stored(for: meeting)
     }
 
     /// The meeting whose audio is being written right now.
@@ -126,13 +114,26 @@ final class YapMeetingAudioRecorder: @unchecked Sendable {
             if fileMeeting == meeting {
                 closeFile()
             }
-            Self.delete(meeting)
+            Self.store?.remove(meeting: meeting)
         }
     }
 
-    /// Deletes the audio of every meeting but the one being recorded.
+    /// Deletes the audio of every meeting. The one being recorded loses what was recorded
+    /// of it so far, and its audio carries on from here.
     func removeAll() {
-        prune(meetings: [], budget: 0)
+        queue.async { [self] in
+            let current = fileMeeting
+            closeFile()
+            Self.store?.prune(meetings: [], recording: nil, budget: 0)
+            if let current {
+                open(current)
+            }
+        }
+    }
+
+    /// Waits until everything asked for so far has been done to the files. For tests.
+    func waitForFiles() {
+        queue.sync {}
     }
 
     /// Deletes the audio of meetings that are gone, and then the oldest until what is
@@ -140,26 +141,9 @@ final class YapMeetingAudioRecorder: @unchecked Sendable {
     func prune(meetings: Set<UUID>, budget: Int = YapMeetingAudioFiles.byteBudget) {
         let current = recordingMeeting
         queue.async {
-            guard let directory = Self.directory else { return }
-            let keys: Set<URLResourceKey> = [.fileSizeKey, .contentModificationDateKey]
-            let files = (try? FileManager.default.contentsOfDirectory(
-                at: directory, includingPropertiesForKeys: Array(keys), options: [.skipsHiddenFiles]
-            )) ?? []
-            var stored: [UUID: YapMeetingAudioFiles.Stored] = [:]
-            for url in files {
-                guard let meeting = YapMeetingAudioFiles.meeting(ofFilename: url.lastPathComponent) else { continue }
-                let values = try? url.resourceValues(forKeys: keys)
-                var item = stored[meeting] ?? YapMeetingAudioFiles.Stored(meeting: meeting, bytes: 0, modified: .distantPast)
-                item.bytes += values?.fileSize ?? 0
-                item.modified = max(item.modified, values?.contentModificationDate ?? .distantPast)
-                stored[meeting] = item
-            }
-            let gone = YapMeetingAudioFiles.evictions(
-                stored: Array(stored.values), meetings: meetings, recording: current, budget: budget
-            )
-            gone.forEach(Self.delete)
-            if !gone.isEmpty {
-                yapLog(.app, "meeting.audio_pruned", ["count": gone.count])
+            let gone = Self.store?.prune(meetings: meetings, recording: current, budget: budget) ?? 0
+            if gone > 0 {
+                yapLog(.app, "meeting.audio_pruned", ["count": gone])
             }
         }
     }
@@ -167,31 +151,30 @@ final class YapMeetingAudioRecorder: @unchecked Sendable {
     // MARK: On the Queue
 
     private func open(_ meeting: UUID) {
-        guard let directory = Self.directory, let url = Self.audioURL(for: meeting), let format else { return }
+        guard let store = Self.store, let format else { return }
         do {
-            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-            // Not in a backup: the audio stays on this iPhone.
-            var values = URLResourceValues()
-            values.isExcludedFromBackup = true
-            var folder = directory
-            try? folder.setResourceValues(values)
-            Self.delete(meeting)
+            try store.prepareDirectory()
+            store.remove(meeting: meeting)
             let settings: [String: Any] = [
                 AVFormatIDKey: kAudioFormatMPEG4AAC,
                 AVSampleRateKey: YapMeetingAudioFiles.sampleRate,
                 AVNumberOfChannelsKey: 1,
                 AVEncoderBitRateKey: YapMeetingAudioFiles.bitRate
             ]
-            file = try AVAudioFile(
-                forWriting: url,
+            let created = try AVAudioFile(
+                forWriting: store.audioURL(for: meeting),
                 settings: settings,
                 commonFormat: format.commonFormat,
                 interleaved: false
             )
+            // Before a sample is written to it. Without it, nothing is kept.
+            try store.protectAudio(for: meeting)
+            file = created
             fileMeeting = meeting
             timeline = YapMeetingAudioTimeline()
             unsavedSeconds = 0
         } catch {
+            store.remove(meeting: meeting)
             file = nil
             fileMeeting = nil
             yapLog(.app, "meeting.audio_failed", ["stage": "open", "code": YapDiagnosticLog.code(for: error)])
@@ -237,23 +220,18 @@ final class YapMeetingAudioRecorder: @unchecked Sendable {
         timeline = YapMeetingAudioTimeline()
         if seconds <= 0 {
             // Nothing was recorded: a meeting stopped at once, or one that was all pause.
-            Self.delete(meeting)
+            Self.store?.remove(meeting: meeting)
         }
         yapLog(.app, "meeting.audio_kept", ["seconds": Int(seconds)])
     }
 
     private func saveTimeline() {
         unsavedSeconds = 0
-        guard let meeting = fileMeeting, let url = Self.timelineURL(for: meeting),
-              let data = try? JSONEncoder().encode(timeline) else { return }
-        try? data.write(to: url, options: .atomic)
-    }
-
-    private static func delete(_ meeting: UUID) {
-        for url in [audioURL(for: meeting), timelineURL(for: meeting)] {
-            if let url {
-                try? FileManager.default.removeItem(at: url)
-            }
+        guard let meeting = fileMeeting else { return }
+        do {
+            try Self.store?.saveTimeline(timeline, for: meeting)
+        } catch {
+            yapLog(.app, "meeting.audio_failed", ["stage": "timeline", "code": YapDiagnosticLog.code(for: error)])
         }
     }
 }
@@ -270,6 +248,9 @@ final class YapMeetingAudioRecorder: @unchecked Sendable {
 ///
 /// It never takes the microphone, and never changes the audio session while Yap is
 /// listening or recording: it then plays through the session that is already there.
+///
+/// It plays nothing, and holds no audio, while Privacy Lock is on: the gate stops and
+/// unloads it the moment the lock comes on, and is asked again before every load and play.
 @MainActor
 final class YapMeetingPlayback: NSObject, ObservableObject, AVAudioPlayerDelegate {
     /// Seconds into the meeting.
@@ -290,6 +271,17 @@ final class YapMeetingPlayback: NSObject, ObservableObject, AVAudioPlayerDelegat
     private var ownsSession = false
     /// Whether Yap has the microphone right now.
     var isMicrophoneInUse: () -> Bool = { false }
+    private let gate: YapMeetingPlaybackGate
+
+    /// - Parameter gate: the app's own, unless a test brings one.
+    init(gate: YapMeetingPlaybackGate? = nil) {
+        let gate = gate ?? .shared
+        self.gate = gate
+        super.init()
+        gate.register(self) { [weak self] in
+            self?.unload()
+        }
+    }
 
     /// Where the playhead is, 0 to 1.
     var progress: Double {
@@ -302,6 +294,10 @@ final class YapMeetingPlayback: NSObject, ObservableObject, AVAudioPlayerDelegat
     ///   - meeting: the recording on this iPhone, or `nil` for a meeting from the Mac.
     ///   - span: how long the meeting is, from its start to the last thing in it.
     func load(meeting: UUID?, startedAt: Date, span: Double) {
+        guard !gate.isLocked else {
+            unload()
+            return
+        }
         let span = span.isFinite ? max(0, span) : 0
         guard loaded != meeting || abs(duration - span) > 0.5 || self.startedAt != startedAt else { return }
         let isSame = loaded == meeting
@@ -335,7 +331,7 @@ final class YapMeetingPlayback: NSObject, ObservableObject, AVAudioPlayerDelegat
     }
 
     func play() {
-        guard duration > 0, !isPlaying else { return }
+        guard !gate.isLocked, duration > 0, !isPlaying else { return }
         if position >= duration - 0.05 {
             // At the end: Play starts again from the beginning.
             position = 0
@@ -372,6 +368,18 @@ final class YapMeetingPlayback: NSObject, ObservableObject, AVAudioPlayerDelegat
     func stop() {
         pause()
         player?.stop()
+    }
+
+    /// Stops, and lets go of the meeting and its audio: Privacy Lock came on, or the audio
+    /// is being deleted. `load` gets it ready again.
+    func unload() {
+        stop()
+        player = nil
+        loaded = nil
+        timeline = YapMeetingAudioTimeline()
+        hasAudio = false
+        position = 0
+        duration = 0
     }
 
     /// Moves the playhead to `seconds` into the meeting.

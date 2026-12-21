@@ -14,7 +14,7 @@ struct YapDeckStylePicker: View {
                 card(style)
             }
         }
-        .padding(.vertical, 6)
+        .padding(.vertical, 8)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("settings_deck_style_picker")
     }
@@ -49,17 +49,11 @@ struct YapDeckStylePicker: View {
                                 .transition(.scale.combined(with: .opacity))
                         }
                     }
-                VStack(spacing: 1) {
-                    Text(style.displayName)
-                        .font(.footnote.weight(.semibold))
-                        .foregroundStyle(.primary)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.75)
-                    Text(style == .default ? "Default" : " ")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                        .accessibilityHidden(style != .default)
-                }
+                Text(style.displayName)
+                    .font(.footnote.weight(isSelected ? .semibold : .regular))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.75)
             }
             .frame(maxWidth: .infinity)
             .contentShape(Rectangle())

@@ -591,8 +591,8 @@ public struct YapSettings: Codable, Equatable, Sendable {
     /// Which hardware the camera, Ambient, a live meeting and a saved conversation are
     /// drawn as. Chosen in Settings, under Appearance.
     public var hardwareDeckStyle: YapHardwareDeckStyle
-    /// Keep the audio of each meeting on this iPhone, so its page can play it back. Off
-    /// until it is switched on: a meeting is then kept as its transcript alone. The audio
+    /// Keep the audio of each meeting on this iPhone, so its page can play it back. On
+    /// unless it is switched off: a meeting is then kept as its transcript alone. The audio
     /// stays here: it is never synced or uploaded, and goes when the meeting is deleted.
     public var keepMeetingAudio: Bool
     /// Includes tombstones. Use `activeVocabulary` for anything user-facing.
@@ -645,7 +645,7 @@ public struct YapSettings: Codable, Equatable, Sendable {
         soundTaggingEnabled: Bool = true,
         moodAnalysisEnabled: Bool = true,
         hardwareDeckStyle: YapHardwareDeckStyle = .default,
-        keepMeetingAudio: Bool = false,
+        keepMeetingAudio: Bool = true,
         vocabulary: [YapVocabularyEntry] = YapSettings.defaultVocabulary,
         snippets: [YapSnippet] = YapSettings.defaultSnippets
     ) {
@@ -726,7 +726,7 @@ public struct YapSettings: Codable, Equatable, Sendable {
         soundTaggingEnabled = flag(.soundTaggingEnabled, d.soundTaggingEnabled)
         moodAnalysisEnabled = flag(.moodAnalysisEnabled, d.moodAnalysisEnabled)
         // Added with the hardware decks. Settings from before have neither: the decks are
-        // the default style, and no meeting's audio is kept.
+        // the default style, and the audio of meetings from then on is kept.
         hardwareDeckStyle = (try? c.decodeIfPresent(YapHardwareDeckStyle.self, forKey: .hardwareDeckStyle))
             ?? d.hardwareDeckStyle
         keepMeetingAudio = flag(.keepMeetingAudio, d.keepMeetingAudio)

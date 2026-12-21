@@ -127,7 +127,6 @@ enum YapDeckInk {
     static let orange = Color(red: 1, green: 0.353, blue: 0.122)
     static let orangeDeep = Color(red: 0.80, green: 0.25, blue: 0.05)
     static let amber = Color(red: 1, green: 0.66, blue: 0.2)
-    static let green = Color(red: 0.25, green: 0.84, blue: 0.47)
     static let red = Color(red: 0.95, green: 0.22, blue: 0.2)
     static let oled = Color(red: 0.02, green: 0.02, blue: 0.025)
     /// What is lit on black glass.
@@ -178,13 +177,31 @@ extension View {
     /// A page that opens on a deck has the tab bar over it: the bar is the housing's too,
     /// or its labels are dark on dark.
     func yapDeckTabBar(_ deck: YapDeck) -> some View {
-        safeAreaInset(edge: .bottom, spacing: 0) {
-            // The foot of the housing, behind the bar's glass: what scrolls under it is
-            // not seen through it, as at the top.
-            YapDeckSeam(deck: deck)
-                .background(deck.chassisBottom, ignoresSafeAreaEdges: .bottom)
-        }
-        .toolbarColorScheme(deck.scheme, for: .tabBar)
+        modifier(YapDeckTabBar(deck: deck))
+    }
+}
+
+extension EnvironmentValues {
+    /// Whether the tab a view is in is the one on screen. Set by `YapRootView`.
+    @Entry var yapIsTabShown = true
+}
+
+private struct YapDeckTabBar: ViewModifier {
+    let deck: YapDeck
+
+    @Environment(\.yapIsTabShown) private var isShown
+
+    func body(content: Content) -> some View {
+        content
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                // The foot of the housing, behind the bar's glass: what scrolls under it is
+                // not seen through it, as at the top.
+                YapDeckSeam(deck: deck)
+                    .background(deck.chassisBottom, ignoresSafeAreaEdges: .bottom)
+            }
+            // Only from the tab on screen. The one bar is shared: another housing chosen in
+            // Settings changed the bar from behind it, and the selected tab lost its color.
+            .toolbarColorScheme(isShown ? deck.scheme : nil, for: .tabBar)
     }
 }
 
@@ -198,19 +215,19 @@ enum YapDeckTick {
 
 // MARK: - Lettering and Lamps
 
-/// A silk-screened legend: small capitals in the monospaced face, letter-spaced.
+/// What is printed on a deck: a key's name, a reading. A word or two in the system face, as
+/// they are written, with figures that do not jump about as they count.
 ///
-/// It is as wide as its words. One that carries a name of any length (a Mac's, a
-/// meeting's) is `fitted`: it takes the room it is given and grows smaller before it is
-/// ever cut short.
+/// It is as wide as its words. One that may be short of room is `fitted`: it takes the room
+/// it is given and grows smaller before it is ever cut short.
 struct YapDeckLegend: View {
     let text: String
-    var size: CGFloat = 8.5
+    var size: CGFloat = 11.5
     var color: Color
     var weight: Font.Weight = .medium
     var fitted = false
 
-    init(_ text: String, size: CGFloat = 8.5, color: Color, weight: Font.Weight = .medium, fitted: Bool = false) {
+    init(_ text: String, size: CGFloat = 11.5, color: Color, weight: Font.Weight = .medium, fitted: Bool = false) {
         self.text = text
         self.size = size
         self.color = color
@@ -219,15 +236,14 @@ struct YapDeckLegend: View {
     }
 
     var body: some View {
-        let label = Text(text.uppercased())
-            .font(.deckMono(size, weight))
-            .tracking(size * 0.09)
+        let label = Text(text)
+            .font(.deckUI(size, weight).monospacedDigit())
             .foregroundStyle(color)
             .lineLimit(1)
         if fitted {
             // Smaller for want of width only: its height is its own, or a page short of
             // room would shrink it to nothing with the width to spare.
-            label.minimumScaleFactor(0.6).fixedSize(horizontal: false, vertical: true)
+            label.minimumScaleFactor(0.75).fixedSize(horizontal: false, vertical: true)
         } else {
             label.fixedSize()
         }
@@ -281,6 +297,8 @@ struct YapDeckSeam: View {
     }
 }
 
+/// A lamp. It is lit for something that is so right now (recording, listening, paused, the
+/// mode in use) and is never there for decoration: a key with nothing to say has none.
 struct YapDeckLED: View {
     let deck: YapDeck
     var color: Color = YapDeckInk.orange
@@ -328,65 +346,16 @@ struct YapDeckGrille: View {
     }
 }
 
-/// A slotted screw head.
-struct YapDeckScrew: View {
-    let deck: YapDeck
-    var size: CGFloat = 13
-
-    var body: some View {
-        Circle()
-            .fill(
-                LinearGradient(
-                    colors: deck.dark ? [Color(hex: 0x8D9195), Color(hex: 0x5C6064)] : [Color.white, Color(hex: 0xCFD0CE)],
-                    startPoint: .top, endPoint: .bottom)
-            )
-            .frame(width: size, height: size)
-            .overlay(Circle().strokeBorder(Color.black.opacity(0.35), lineWidth: 0.5))
-            .overlay(
-                Image(systemName: "asterisk")
-                    .font(.system(size: size * 0.55, weight: .heavy))
-                    .foregroundStyle(Color.black.opacity(deck.dark ? 0.55 : 0.35))
-            )
-            .shadow(color: .black.opacity(0.4), radius: 0.5, y: 0.5)
-            .accessibilityHidden(true)
-    }
-}
-
-/// A lamp and a word in a small capsule: `● SYNCED`.
-struct YapDeckStatusPill: View {
-    let deck: YapDeck
-    let text: String
-    var color: Color = YapDeckInk.green
-    var lit = true
-
-    var body: some View {
-        HStack(spacing: 4.5) {
-            Circle()
-                .fill(lit ? color : deck.ink3)
-                .frame(width: 4.5, height: 4.5)
-                .shadow(color: lit ? color.opacity(0.8) : .clear, radius: 2)
-            YapDeckLegend(text, size: 7.5, color: deck.ink2, weight: .semibold)
-        }
-        .padding(.horizontal, 6.5)
-        .padding(.vertical, 3.5)
-        .background(Capsule().fill(deck.ink.opacity(deck.dark ? 0.08 : 0.06)))
-        .overlay(Capsule().strokeBorder(deck.ink.opacity(0.08), lineWidth: 0.5))
-        .fixedSize()
-    }
-}
-
 // MARK: - Keys
 
 enum YapDeckKeyTone {
-    case plain, ivory, orange, grey, ink
+    case plain, ivory, orange
 
     func cap(_ deck: YapDeck) -> [Color] {
         switch self {
         case .plain: return [deck.keyTop, deck.keyBottom]
         case .ivory: return [Color(hex: 0xF3F0E8), Color(hex: 0xDEDAD0)]
         case .orange: return [Color(red: 1, green: 0.42, blue: 0.19), Color(red: 0.93, green: 0.3, blue: 0.08)]
-        case .grey: return [Color(hex: 0x8B8E91), Color(hex: 0x74777A)]
-        case .ink: return [Color(hex: 0x303030), Color(hex: 0x1C1C1C)]
         }
     }
 
@@ -394,7 +363,7 @@ enum YapDeckKeyTone {
         switch self {
         case .plain: return deck.keyInk
         case .ivory: return YapDeckInk.keyInkDark
-        case .orange, .grey, .ink: return .white
+        case .orange: return .white
         }
     }
 }
@@ -402,18 +371,19 @@ enum YapDeckKeyTone {
 /// What one key of a deck is and does.
 struct YapDeckKey: Identifiable {
     let id: String
-    /// What is printed on it. A line break splits it over two lines on a square key.
+    /// What is printed on it, or under it on a round key.
     var label: String
     var symbol: String
     var tone: YapDeckKeyTone = .plain
     /// The symbol's own colour on a round key, when it is not the key's ink.
     var tint: Color?
-    var lamp: Color = YapDeckInk.orange
-    var lampOn = false
-    /// The line under a square key.
-    var sub = ""
+    /// Lit while what the key stands for is going on. `nil` the rest of the time, and on
+    /// a key that only does something.
+    var lamp: Color?
     var isEnabled = true
     var accessibilityLabel: String
+    /// What the key does not print: how many marks there are, that something is ready.
+    var accessibilityValue = ""
     var accessibilityHint = ""
     var action: () -> Void
     /// Pressing and holding, when the key does something else then.
@@ -465,6 +435,7 @@ private struct YapDeckKeyButton<Label: View>: View {
             }
         )
         .accessibilityLabel(key.accessibilityLabel)
+        .accessibilityValue(key.accessibilityValue)
         .accessibilityHint(key.accessibilityHint)
         .accessibilityActions {
             if let hold = key.holdAction, key.isEnabled {
@@ -475,27 +446,17 @@ private struct YapDeckKeyButton<Label: View>: View {
     }
 }
 
-/// A square key in its pocket, with a lamp above and a legend below.
+/// A square key in its pocket, with its name and its symbol on it.
 struct YapDeckPad: View {
     let deck: YapDeck
     let key: YapDeckKey
     var height: CGFloat = 78
-    var legendSize: CGFloat = 9.5
-    var symbolSize: CGFloat = 15
-    var showsLamp = true
+    var legendSize: CGFloat = 12
+    var symbolSize: CGFloat = 16
 
     var body: some View {
         YapDeckKeyButton(key: key) {
-            VStack(spacing: 5) {
-                if showsLamp {
-                    YapDeckLED(deck: deck, color: key.lamp, on: key.lampOn).frame(height: 8)
-                }
-                keycap
-                if !key.sub.isEmpty {
-                    YapDeckLegend(key.sub, size: 7.5, color: deck.engrave, fitted: true)
-                }
-            }
-            .contentShape(Rectangle())
+            keycap.contentShape(Rectangle())
         }
     }
 
@@ -518,13 +479,12 @@ struct YapDeckPad: View {
                 .shadow(color: .black.opacity(deck.dark ? 0.6 : 0.2), radius: 1.2, y: 1.6)
                 .padding(3)
             VStack(alignment: .leading, spacing: 0) {
-                VStack(alignment: .leading, spacing: 2) {
-                    ForEach(key.label.components(separatedBy: "\n"), id: \.self) { line in
-                        YapDeckLegend(line, size: legendSize, color: ink, weight: .semibold)
-                    }
-                }
+                YapDeckLegend(key.label, size: legendSize, color: ink, weight: .semibold, fitted: true)
                 Spacer(minLength: 0)
                 HStack {
+                    if let lamp = key.lamp {
+                        YapDeckLED(deck: deck, color: lamp)
+                    }
                     Spacer(minLength: 0)
                     Image(systemName: key.symbol)
                         .font(.system(size: symbolSize, weight: .medium))
@@ -545,7 +505,6 @@ struct YapDeckRoundKey: View {
     let deck: YapDeck
     let key: YapDeckKey
     var size: CGFloat = 54
-    var legendSize: CGFloat = 9
 
     var body: some View {
         YapDeckKeyButton(key: key) {
@@ -554,7 +513,7 @@ struct YapDeckRoundKey: View {
     }
 
     private var cap: some View {
-        VStack(spacing: 8) {
+        VStack(spacing: 7) {
             ZStack {
                 Circle()
                     .fill(deck.well)
@@ -581,15 +540,19 @@ struct YapDeckRoundKey: View {
                     .font(.system(size: size * 0.32, weight: .medium))
                     .foregroundStyle(key.tint ?? key.tone.ink(deck))
             }
-            HStack(spacing: 5) {
-                YapDeckLED(deck: deck, color: key.lamp, on: key.lampOn, size: 4)
-                YapDeckLegend(key.label.replacingOccurrences(of: "\n", with: " "), size: legendSize, color: deck.engrave, weight: .semibold)
+            if !key.label.isEmpty {
+                HStack(spacing: 5) {
+                    if let lamp = key.lamp {
+                        YapDeckLED(deck: deck, color: lamp, size: 4.5)
+                    }
+                    YapDeckLegend(key.label, color: deck.ink2)
+                }
             }
         }
     }
 }
 
-/// Square keys, each under its lamp and over its legend.
+/// Square keys side by side.
 struct YapDeckPadRow: View {
     let deck: YapDeck
     let keys: [YapDeckKey]
@@ -641,26 +604,17 @@ struct YapDeckKeyRow: View {
     }
 }
 
-/// A rotary knob: skirt, cap and one index line.
+/// A rotary knob: skirt and cap.
 struct YapDeckKnob: View {
     let deck: YapDeck
     var tone: YapDeckKeyTone = .plain
     var size: CGFloat = 50
-    var angle: Double = -40
 
     private var colors: [Color] {
         switch tone {
         case .orange: return [Color(red: 1, green: 0.45, blue: 0.22), Color(red: 0.9, green: 0.28, blue: 0.07)]
         case .ivory: return [Color(hex: 0xF7F5EF), Color(hex: 0xD9D5CB)]
         default: return deck.dark ? [Color(hex: 0x3D4145), Color(hex: 0x222528)] : [Color.white, Color(hex: 0xE2E2E0)]
-        }
-    }
-
-    private var index: Color {
-        switch tone {
-        case .orange: return .white
-        case .ivory: return YapDeckInk.keyInkDark
-        default: return deck.dark ? Color(hex: 0xECEAE4) : YapDeckInk.keyInkDark
         }
     }
 
@@ -675,11 +629,6 @@ struct YapDeckKnob: View {
                 .fill(LinearGradient(colors: [colors[0], colors[1]], startPoint: .bottom, endPoint: .top))
                 .frame(width: size * 0.6, height: size * 0.6)
                 .overlay(Circle().strokeBorder(Color.white.opacity(deck.dark ? 0.1 : 0.7), lineWidth: 0.5))
-            Capsule()
-                .fill(index)
-                .frame(width: 2, height: size * 0.17)
-                .offset(y: -size * 0.385)
-                .rotationEffect(.degrees(angle))
         }
         .frame(width: size + 8, height: size + 8)
     }
@@ -897,33 +846,6 @@ struct YapDeckMatrixPill: View {
     }
 }
 
-/// Lettering set around a circle, centred on `centre` degrees clockwise from twelve o'clock.
-struct YapDeckArcText: View {
-    let text: String
-    let radius: CGFloat
-    var centre: Double = 0
-    var step: Double = 3.2
-    var size: CGFloat = 7
-    var color: Color
-
-    var body: some View {
-        let chars = Array(text.uppercased())
-        let start = centre - step * Double(chars.count - 1) / 2
-        ZStack {
-            ForEach(0..<chars.count, id: \.self) { i in
-                Text(String(chars[i]))
-                    .font(.deckMono(size, .medium))
-                    .foregroundStyle(color)
-                    .fixedSize()
-                    .offset(y: -radius)
-                    .rotationEffect(.degrees(start + step * Double(i)))
-            }
-        }
-        .frame(width: radius * 2, height: radius * 2)
-        .accessibilityHidden(true)
-    }
-}
-
 /// Ticks, arcs and dot rings drawn about a centre. Angles are clockwise from twelve o'clock.
 struct YapDeckDial {
     let ctx: GraphicsContext
@@ -955,85 +877,25 @@ struct YapDeckDial {
 
 // MARK: - The Matte-White Housing
 
-/// The jog dial of the white housing: a ring of four marks round a centre button.
-struct YapDeckJogDial: View {
-    var size: CGFloat = 62
-    /// What the centre button shows.
-    var symbol: String?
-    var symbolTint: Color = YapDeckInk.keyInkDark
-
-    var body: some View {
-        ZStack {
-            Circle()
-                .fill(LinearGradient(colors: [Color.white, Color(hex: 0xE9E9E7)], startPoint: .top, endPoint: .bottom))
-                .shadow(color: .black.opacity(0.22), radius: 3, y: 2.5)
-            Circle().strokeBorder(Color.black.opacity(0.07), lineWidth: 0.75)
-            ForEach(Array(["backward.end.fill", "plus", "forward.end.fill", "minus"].enumerated()), id: \.offset) { i, name in
-                Image(systemName: name)
-                    .font(.system(size: size * 0.11, weight: .bold))
-                    .foregroundStyle(Color.black.opacity(0.42))
-                    .offset(
-                        x: [-1.0, 0, 1, 0][i] * size * 0.36,
-                        y: [0.0, -1, 0, 1][i] * size * 0.36)
-            }
-            Circle()
-                .fill(LinearGradient(colors: [Color(hex: 0xEDEDEB), Color.white], startPoint: .top, endPoint: .bottom))
-                .frame(width: size * 0.46, height: size * 0.46)
-                .overlay(Circle().strokeBorder(Color.black.opacity(0.1), lineWidth: 0.75))
-            if let symbol {
-                Image(systemName: symbol)
-                    .font(.system(size: size * 0.17, weight: .bold))
-                    .foregroundStyle(symbolTint)
-            }
-        }
-        .frame(width: size, height: size)
-    }
-}
-
-/// The capsule housing of the white deck: the dot-matrix pill beside the jog dial. The
-/// pill takes whatever width is left beside the dial.
-struct YapDeckPillAndDial<Dial: View>: View {
+/// The dot-matrix pill in the recess the white housing has for it.
+struct YapDeckRecessedPill: View {
     let text: String
-    var pitch: CGFloat = 2.5
+    var pitch: CGFloat = 2.7
+    var height: CGFloat = 46
     var lamp: Color?
-    @ViewBuilder var dial: Dial
 
     var body: some View {
-        HStack(spacing: 12) {
-            GeometryReader { geo in
-                YapDeckMatrixPill(text: text, pitch: pitch, width: geo.size.width, height: 56, lamp: lamp)
-            }
-            .frame(height: 56)
-            dial
-        }
-        .padding(9)
-        .background(
-            Capsule()
-                .fill(LinearGradient(colors: [Color(hex: 0xE2E3E1), Color(hex: 0xD6D7D5)], startPoint: .top, endPoint: .bottom))
-        )
-        .overlay(
-            Capsule().strokeBorder(
-                LinearGradient(colors: [Color.black.opacity(0.16), Color.white], startPoint: .top, endPoint: .bottom),
-                lineWidth: 1)
-        )
-    }
-}
-
-/// The slit that is lit red while the white deck is recording, and what it is recording.
-struct YapDeckLiveSlit: View {
-    let deck: YapDeck
-    let label: String
-    let model: String
-    var lit = true
-
-    var body: some View {
-        HStack(spacing: 7) {
-            Capsule().fill(lit ? YapDeckInk.red : Color.black.opacity(0.16)).frame(width: 18, height: 3.5)
-                .shadow(color: lit ? YapDeckInk.red.opacity(0.8) : .clear, radius: 3)
-            YapDeckLegend(label, size: 9, color: deck.engrave, weight: .semibold)
-            Spacer(minLength: 8)
-            YapDeckLegend(model, size: 8.5, color: deck.engrave)
-        }
+        YapDeckMatrixPill(text: text, pitch: pitch, height: height, lamp: lamp)
+            .padding(5)
+            .background(
+                Capsule()
+                    .fill(LinearGradient(colors: [Color(hex: 0xE2E3E1), Color(hex: 0xD6D7D5)], startPoint: .top, endPoint: .bottom))
+            )
+            .overlay(
+                Capsule().strokeBorder(
+                    LinearGradient(colors: [Color.black.opacity(0.16), Color.white], startPoint: .top, endPoint: .bottom),
+                    lineWidth: 1)
+            )
     }
 }
 
@@ -1050,36 +912,6 @@ struct YapDeckAlabasterPanel: View {
             )
             .padding(.horizontal, 8)
             .accessibilityHidden(true)
-    }
-}
-
-/// A level meter of the white housing: a name and a row of segments, the top ones red.
-struct YapDeckSegmentMeter: View {
-    let deck: YapDeck
-    let name: String
-    let symbol: String
-    /// 0 to 1.
-    let level: Double
-    var segments = 16
-
-    var body: some View {
-        let lit = Int((min(max(level, 0), 1) * Double(segments)).rounded())
-        HStack(spacing: 8) {
-            Image(systemName: symbol)
-                .font(.system(size: 11, weight: .medium))
-                .foregroundStyle(deck.ink2)
-                .frame(width: 16)
-            YapDeckLegend(name, size: 9, color: deck.ink2, weight: .semibold)
-            Spacer(minLength: 6)
-            HStack(spacing: 2.5) {
-                ForEach(0..<segments, id: \.self) { i in
-                    RoundedRectangle(cornerRadius: 1)
-                        .fill(i < lit ? (i >= segments - 3 ? YapDeckInk.red : YapDeckInk.keyInkDark) : Color.black.opacity(0.1))
-                        .frame(width: 5.5, height: 10)
-                }
-            }
-        }
-        .accessibilityHidden(true)
     }
 }
 
@@ -1127,33 +959,30 @@ struct YapDeckTurnRow: View {
     }
 }
 
-/// A photo or a clip that has landed in the stream, with what kind it is and where it went.
+/// A photo or a clip that has landed in the stream: its picture, what kind it is, and what
+/// it says.
 struct YapDeckVisualCard: View {
     let deck: YapDeck
     let moment: YapVisualMoment
     let detail: String
-    let status: String
-    var statusColor: Color = YapDeckInk.green
-    var statusLit = true
+    /// Something still to come of it: that it is waiting to sync.
+    var status: String?
 
     var body: some View {
         HStack(spacing: 11) {
             YapDeckVisualThumb(moment: moment, width: 84, height: 58, radius: 6)
             VStack(alignment: .leading, spacing: 4.5) {
-                HStack(spacing: 5) {
-                    Image(systemName: moment.isVideo ? "video.fill" : "camera.fill")
-                        .font(.system(size: 10.5, weight: .semibold))
-                        .foregroundStyle(deck.ink2)
-                    Text(moment.displayLabel)
-                        .font(.deckUI(13.5, .semibold))
-                        .foregroundStyle(deck.ink)
-                        .lineLimit(1)
-                }
+                Text(moment.displayLabel)
+                    .font(.deckUI(13.5, .semibold))
+                    .foregroundStyle(deck.ink)
+                    .lineLimit(1)
                 Text(detail)
                     .font(.deckUI(12))
                     .foregroundStyle(deck.ink2)
                     .lineLimit(1)
-                YapDeckStatusPill(deck: deck, text: status, color: statusColor, lit: statusLit)
+                if let status {
+                    YapDeckLegend(status, size: 11, color: deck.ink3)
+                }
             }
             Spacer(minLength: 0)
         }
@@ -1226,24 +1055,5 @@ struct YapDeckVisualThumb: View {
                     image = loaded
                 }
             }
-    }
-}
-
-/// The right-hand end of a deck's navigation bar while it records: a red lamp and the clock.
-struct YapDeckRecClock: View {
-    let deck: YapDeck
-    let clock: String
-    var lit = true
-
-    var body: some View {
-        HStack(spacing: 6) {
-            YapDeckLED(deck: deck, color: YapDeckInk.red, on: lit, size: 6)
-            Text(clock)
-                .font(.deckMono(13.5, .semibold))
-                .foregroundStyle(deck.ink)
-        }
-        .fixedSize()
-        // Off the ends of the bar's own glass.
-        .padding(.horizontal, 6)
     }
 }

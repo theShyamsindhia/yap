@@ -4,20 +4,22 @@ import YapCore
 
 // A saved conversation's deck: a scrub platter with the conversation once round it, its
 // marks, photos and clips pinned to the rim where they were, the timecode, the turn under
-// the playhead, and Play, 15s back, Mark and Share.
+// the playhead, and 15s back, 15s on, Mark and Share.
 //
 //   Monolith Disc   the black platter, lit as far as the playhead; the timecode on a
-//                   dot-matrix pill between −15 and +15
+//                   dot-matrix pill
 //   TE Composer     the timecode on black glass over the level of the whole conversation;
 //                   the slate wheel with who spoke when round it
-//   Alabaster       the white scrub wheel, dark up to the playhead; the timecode pill and
-//                   the jog dial, which plays and pauses
+//   Alabaster       the white scrub wheel, dark up to the playhead; the timecode pill
+//
+// The middle of the platter plays and pauses, on every housing. It is the only thing on the
+// deck that does.
 //
 // Going round the platter with a finger moves the playhead through the conversation, and
 // a touch on it moves the playhead there. A pin moves it to what it stands for.
 //
 // A meeting whose audio was kept plays it. One with none still has a playhead: Play moves
-// it through the transcript at the speed it was said, and the deck says "Text only".
+// it through the transcript at the speed it was said, and the deck says "Transcript only".
 
 // MARK: - What a Deck Shows
 
@@ -170,7 +172,7 @@ struct YapPlaybackDeckView<Header: View>: View {
             }
         }
         // The pins stand 24 out from the rim and are 28 across: none reaches out of the box.
-        .frame(height: 2 * radius + 80)
+        .frame(height: 2 * radius + 82)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("playback_platter")
     }
@@ -187,6 +189,7 @@ struct YapPlaybackDeckView<Header: View>: View {
             .accessibilityIdentifier("playback_scrubber")
     }
 
+    /// The one control that plays and pauses.
     private func playButton<Label: View>(diameter: CGFloat, @ViewBuilder label: () -> Label) -> some View {
         Button {
             YapHaptics.light()
@@ -197,53 +200,61 @@ struct YapPlaybackDeckView<Header: View>: View {
                 .contentShape(Circle())
         }
         .buttonStyle(YapDeckPressStyle())
+        .disabled(playback.duration <= 0)
         .accessibilityLabel(playback.isPlaying ? "Pause" : "Play")
-        .accessibilityIdentifier("playback_hub_button")
+        .accessibilityHint(playback.hasAudio ? "" : "No audio was kept for this conversation: Play moves through the transcript")
+        .accessibilityIdentifier("playback_play_button")
     }
 
-    /// Play, 15s, Mark, Share: the same four on every housing.
+    private func playSymbol(size: CGFloat, color: Color) -> some View {
+        Image(systemName: playback.isPlaying ? "pause.fill" : "play.fill")
+            .font(.system(size: size, weight: .bold))
+            .foregroundStyle(color)
+            .contentTransition(.symbolEffect(.replace))
+    }
+
+    /// Why there is nothing to hear. Nothing is said when there is.
+    @ViewBuilder
+    private var silentNote: some View {
+        if !playback.hasAudio {
+            YapDeckLegend("Transcript only", size: 12, color: deck.ink2, weight: .regular)
+                .accessibilityIdentifier("playback_text_only")
+        }
+    }
+
+    /// 15s back, 15s on, Mark, Share: the same four on every housing.
     private var keys: [YapDeckKey] {
         [
             YapDeckKey(
-                id: "playback_play_button",
-                label: playback.isPlaying ? "Pause" : "Play",
-                symbol: playback.isPlaying ? "pause.fill" : "play.fill",
-                tone: .orange,
-                lampOn: playback.isPlaying,
-                sub: playback.hasAudio ? "Audio" : "Text only",
-                isEnabled: playback.duration > 0,
-                accessibilityLabel: playback.isPlaying ? "Pause" : "Play",
-                accessibilityHint: playback.hasAudio ? "" : "No audio was kept for this conversation: Play moves through the transcript",
-                action: { playback.toggle() }
-            ),
-            YapDeckKey(
-                id: "playback_back_button",
-                label: "−15s",
+                id: "playback_skip_back",
+                label: "Back",
                 symbol: "gobackward.15",
-                lamp: YapDeckInk.amber,
-                sub: "Back",
                 isEnabled: playback.duration > 0,
                 accessibilityLabel: "Back 15 Seconds",
                 action: { playback.skip(-15) }
             ),
             YapDeckKey(
+                id: "playback_skip_forward",
+                label: "Forward",
+                symbol: "goforward.15",
+                isEnabled: playback.duration > 0,
+                accessibilityLabel: "Forward 15 Seconds",
+                action: { playback.skip(15) }
+            ),
+            YapDeckKey(
                 id: "playback_mark_button",
                 label: "Mark",
-                symbol: data.markCount > 0 ? "bookmark.fill" : "bookmark",
+                symbol: "bookmark",
                 tone: deck.style == .teComposer ? .ivory : .plain,
-                lamp: YapDeckInk.amber,
-                lampOn: data.markCount > 0,
-                sub: data.markCount == 0 ? "None yet" : (data.markCount == 1 ? "1 mark" : "\(data.markCount) marks"),
                 isEnabled: actions.mark != nil,
                 accessibilityLabel: "Mark This Place",
+                accessibilityValue: data.markCount == 0 ? "" : (data.markCount == 1 ? "1 mark" : "\(data.markCount) marks"),
                 action: { actions.mark?(playback.position) }
             ),
             YapDeckKey(
                 id: "playback_share_button",
                 label: "Share",
                 symbol: "square.and.arrow.up",
-                lamp: YapDeckInk.green,
-                sub: "Text",
                 isEnabled: actions.shareText != nil,
                 accessibilityLabel: "Share",
                 action: { isSharing = true }
@@ -289,9 +300,7 @@ struct YapPlaybackDeckView<Header: View>: View {
                                 deck: deck, moment: coming.moment,
                                 detail: coming.moment.trimmedCaption
                                     ?? coming.moment.trimmedOCRText.map { YapVisualOCRText.preview($0, lines: 1, limit: 60) }
-                                    ?? "Taken \(coming.moment.capturedAt.formatted(date: .omitted, time: .shortened))",
-                                status: "Pinned \(YapCameraReadout.clock(coming.time))",
-                                statusColor: YapDeckInk.orange
+                                    ?? coming.moment.capturedAt.formatted(date: .omitted, time: .shortened)
                             )
                         }
                         .buttonStyle(YapDeckPressStyle())
@@ -354,10 +363,9 @@ struct YapPlaybackDeckView<Header: View>: View {
                 scrubbable(
                     YapDeckMonoPlatter(
                         deck: deck, size: size, sweep: playback.progress * 360, hub: hub, quarters: nil,
-                        // The outer lamps are where there was talk; the inner ones are lit
-                        // all the way round when there is audio to play.
+                        // The outer lamps are where there was talk.
                         outer: data.density,
-                        inner: playback.hasAudio ? Array(repeating: 1, count: 72) : [],
+                        inner: [],
                         showsAhead: true
                     ) {
                         EmptyView()
@@ -366,24 +374,17 @@ struct YapPlaybackDeckView<Header: View>: View {
                 )
                 .overlay {
                     playButton(diameter: hub) {
-                        VStack(spacing: 3) {
-                            Image(systemName: playback.isPlaying ? "pause.fill" : "play.fill")
-                                .font(.system(size: 11, weight: .bold))
-                                .foregroundStyle(YapDeckInk.orange)
-                            YapDeckLegend(playback.isPlaying ? "Playing" : "Paused", size: 8.5, color: YapDeckInk.keyInkDark, weight: .bold)
-                            YapDeckLegend(playback.hasAudio ? "Audio" : "Text", size: 7.5, color: Color(hex: 0x6C6C6A))
-                        }
+                        playSymbol(size: hub * 0.34, color: YapDeckInk.orange)
                     }
                 }
             }
-            HStack(spacing: 4) {
-                skipButton(-15)
-                YapDeckMatrixPill(text: timecode, pitch: 2.6, width: min(232, width - 150), height: 46)
+            VStack(spacing: 8) {
+                YapDeckMatrixPill(text: timecode, pitch: 2.6, height: 44)
                     .accessibilityIdentifier("playback_timecode")
-                skipButton(15)
+                silentNote
             }
-            .padding(.top, 2)
-            .padding(.bottom, 13)
+            .padding(.top, 4)
+            .padding(.bottom, 14)
             YapDeckSeam(deck: deck)
             // Over the transcript, not under it: a longer turn must not move the key a
             // finger is on its way to.
@@ -400,21 +401,6 @@ struct YapPlaybackDeckView<Header: View>: View {
         }
     }
 
-    private func skipButton(_ seconds: Double) -> some View {
-        Button {
-            YapHaptics.light()
-            playback.skip(seconds)
-        } label: {
-            YapDeckLegend(seconds < 0 ? "−15" : "+15", size: 9, color: deck.engrave, weight: .semibold)
-                .frame(width: 44, height: 46)
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(YapDeckPressStyle())
-        .disabled(playback.duration <= 0)
-        .accessibilityLabel(seconds < 0 ? "Back 15 Seconds" : "Forward 15 Seconds")
-        .accessibilityIdentifier(seconds < 0 ? "playback_skip_back" : "playback_skip_forward")
-    }
-
     // MARK: A · TE Composer
 
     private func composer(_ active: Int?) -> some View {
@@ -423,17 +409,6 @@ struct YapPlaybackDeckView<Header: View>: View {
         return VStack(spacing: 0) {
             YapDeckOLED(radius: 18) {
                 VStack(alignment: .leading, spacing: 0) {
-                    HStack(spacing: 6) {
-                        Image(systemName: playback.isPlaying ? "play.fill" : "pause.fill")
-                            .font(.system(size: 8, weight: .bold))
-                            .foregroundStyle(YapDeckInk.orange)
-                        YapDeckLegend(playback.isPlaying ? "Play · Saved" : "Paused · Saved", size: 9.5, color: YapDeckInk.orange, weight: .semibold)
-                        Spacer(minLength: 6)
-                        YapDeckLegend(
-                            "\(data.pins.count == 1 ? "1 pin" : "\(data.pins.count) pins") · \(playback.hasAudio ? "Audio" : "Text only")",
-                            size: 8.5, color: Color.white.opacity(0.55)
-                        )
-                    }
                     HStack(alignment: .firstTextBaseline, spacing: 8) {
                         Text(YapCameraReadout.clock(playback.position))
                             .font(.system(size: 40, weight: .light).monospacedDigit())
@@ -442,11 +417,11 @@ struct YapPlaybackDeckView<Header: View>: View {
                             .font(.system(size: 19, weight: .light).monospacedDigit())
                             .foregroundStyle(Color.white.opacity(0.5))
                         Spacer(minLength: 0)
+                        silentNote
                     }
                     .lineLimit(1)
                     .minimumScaleFactor(0.6)
                     .fixedSize(horizontal: false, vertical: true)
-                    .padding(.top, 3)
                     .accessibilityElement(children: .combine)
                     .accessibilityIdentifier("playback_timecode")
                     Spacer(minLength: 0)
@@ -462,46 +437,34 @@ struct YapPlaybackDeckView<Header: View>: View {
                         }
                     }
                 }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 13)
+                .padding(.horizontal, 18)
+                .padding(.top, 10)
+                .padding(.bottom, 16)
             }
-            .frame(height: 122)
+            .frame(height: 106)
             .padding(.horizontal, 14)
             .padding(.top, 6)
-            HStack(spacing: 7) {
-                YapDeckScrew(deck: deck)
-                YapDeckLED(deck: deck, color: YapDeckInk.orange, on: playback.isPlaying).padding(.leading, 4)
-                YapDeckLED(deck: deck, color: YapDeckInk.amber, on: data.markCount > 0)
-                YapDeckLED(deck: deck, color: YapDeckInk.green, on: playback.hasAudio)
-                Spacer(minLength: 8)
-                YapDeckLegend("Yap Playback", size: 9, color: deck.engrave)
-                YapDeckScrew(deck: deck)
-            }
-            .padding(.horizontal, 18)
-            .padding(.top, 10)
-            .accessibilityHidden(true)
             pinned(radius: 86 * k) {
                 scrubbable(
                     YapDeckSlatePlatter(deck: deck, size: size, progress: playback.progress, voices: data.voices) {
                         EmptyView()
                     }
-                    .yapDeckScrubSurface(size: size, hubRadius: size * 0.17 + 6, progress: playback.progress, duration: playback.duration, onScrub: scrub)
+                    .yapDeckScrubSurface(size: size, hubRadius: size * 0.18 + 6, progress: playback.progress, duration: playback.duration, onScrub: scrub)
                 )
                 .overlay {
-                    playButton(diameter: size * 0.3 + 8) {
+                    playButton(diameter: size * 0.34 + 8) {
                         ZStack {
-                            YapDeckKnob(deck: deck, tone: .ivory, size: size * 0.3, angle: playback.progress * 360)
-                            Image(systemName: playback.isPlaying ? "pause.fill" : "play.fill")
-                                .font(.system(size: size * 0.058, weight: .bold))
-                                .foregroundStyle(YapDeckInk.keyInkDark)
+                            YapDeckKnob(deck: deck, tone: .orange, size: size * 0.34)
+                            playSymbol(size: size * 0.115, color: .white)
                         }
                     }
                 }
             }
-            .padding(.top, 2)
+            .padding(.top, 8)
+            .padding(.bottom, 6)
             YapDeckSeam(deck: deck)
             YapDeckKeyRow(deck: deck, keys: keys)
-                .padding(.top, 10)
+                .padding(.top, 12)
                 .padding(.bottom, 12)
             YapDeckSeam(deck: deck)
             transcript(active)
@@ -530,31 +493,17 @@ struct YapPlaybackDeckView<Header: View>: View {
                 .overlay {
                     playButton(diameter: hub) {
                         YapDeckHaloHub(diameter: hub) {
-                            VStack(spacing: 4) {
-                                Image(systemName: playback.isPlaying ? "pause.fill" : "play.fill")
-                                    .font(.system(size: 13, weight: .bold))
-                                    .foregroundStyle(YapDeckInk.orange)
-                                YapDeckLegend(playback.isPlaying ? "Playing" : "Paused", size: 8.5, color: deck.ink, weight: .bold)
-                                YapDeckLegend(playback.hasAudio ? "Audio" : "Text", size: 7.5, color: deck.ink3)
-                            }
+                            playSymbol(size: hub * 0.36, color: YapDeckInk.orange)
                         }
                     }
                 }
             }
-            YapDeckPillAndDial(text: timecode, pitch: 2.7) {
-                Button {
-                    YapHaptics.light()
-                    playback.toggle()
-                } label: {
-                    YapDeckJogDial(size: 62, symbol: playback.isPlaying ? "pause.fill" : "play.fill")
-                }
-                .buttonStyle(YapDeckPressStyle())
-                // The Play key and the hub say the same to VoiceOver.
-                .accessibilityHidden(true)
+            VStack(spacing: 8) {
+                YapDeckRecessedPill(text: timecode, pitch: 2.7, height: 46)
+                    .accessibilityIdentifier("playback_timecode")
+                silentNote
             }
-            .padding(.horizontal, 22)
             .padding(.top, 4)
-            .accessibilityIdentifier("playback_timecode")
             YapDeckKeyRow(deck: deck, keys: keys)
                 .padding(.top, 14)
             transcript(active)

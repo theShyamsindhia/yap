@@ -681,7 +681,7 @@ final class YapBuild4Tests: XCTestCase {
         XCTAssertEqual(YapPrivacyLock.effects(wasEnabled: false, isEnabled: false), .none)
         XCTAssertEqual(
             YapPrivacyLock.explanation,
-            "Hides summaries and live transcripts in Yap, Yap Keyboard, and Live Activities."
+            "Hides transcripts, summaries, photos, and meeting audio in Yap, Yap Keyboard, and Live Activities."
         )
     }
 

@@ -285,10 +285,18 @@ struct YapVisualMomentDetailView: View {
     /// Plays the clip, when this is one.
     @State private var player: AVPlayer?
 
+    /// Wherever it was opened from, nothing of the photo or the clip is here under the lock.
+    private var isPrivacyLocked: Bool {
+        model.settings.privacyLockEnabled
+    }
+
     var body: some View {
         NavigationStack {
             Group {
-                if let moment = visual.moment(momentID) {
+                if isPrivacyLocked {
+                    ContentUnavailableView("Hidden by Privacy Lock", systemImage: "lock.fill")
+                        .accessibilityIdentifier("visual_detail_locked")
+                } else if let moment = visual.moment(momentID) {
                     content(moment)
                 } else {
                     ContentUnavailableView(
@@ -299,7 +307,7 @@ struct YapVisualMomentDetailView: View {
                 }
             }
             .background(YapTheme.background)
-            .navigationTitle(visual.moment(momentID)?.displayLabel ?? "Photo")
+            .navigationTitle(isPrivacyLocked ? "Photo" : visual.moment(momentID)?.displayLabel ?? "Photo")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
@@ -309,6 +317,15 @@ struct YapVisualMomentDetailView: View {
         }
         .tint(YapTheme.control)
         .toggleStyle(YapSwitchStyle())
+        .onChange(of: isPrivacyLocked, initial: true) { _, locked in
+            guard locked else { return }
+            // A clip being played stops, and neither it nor the picture is held on to.
+            player?.pause()
+            player = nil
+            image = nil
+            isEditingCaption = false
+            captionDraft = ""
+        }
         .onDisappear {
             // A caption still being dictated for this photo ends with what was said.
             if visual.captioningID == momentID {

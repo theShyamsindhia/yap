@@ -388,6 +388,7 @@ final class YapAppModel: ObservableObject {
             window: loadedSettings.defaultCatchUpWindow,
             privacyLockEnabled: loadedSettings.privacyLockEnabled
         )
+        YapMeetingPlaybackGate.shared.setLocked(loadedSettings.privacyLockEnabled)
 
         // A fresh launch is never a warm bridge, whatever an earlier process left behind.
         store.clearBridgeStatus()
@@ -2830,6 +2831,8 @@ final class YapAppModel: ObservableObject {
         }
         bookmarks = store.loadBookmarks()
         YapWidgetReloader.shared.note(.bookmarksChanged)
+        // Its audio, out of any player that has it open and then off the disk.
+        YapMeetingPlaybackGate.shared.unloadAll()
         deleteTurns(turns.filter { $0.sessionId == uuid })
         YapMeetingAudioRecorder.shared.remove(meeting: uuid)
         // And the cover composed for it, last and at once: by now nothing lists the
@@ -3174,7 +3177,9 @@ final class YapAppModel: ObservableObject {
     func clearAmbientTurns() {
         store.clearTurns()
         store.clearBookmarks()
-        // What was said goes, and so does the sound of it.
+        // What was said goes, and so does the sound of it, from any player that has it open
+        // as well.
+        YapMeetingPlaybackGate.shared.unloadAll()
         YapMeetingAudioRecorder.shared.removeAll()
         turns = []
         bookmarks = []
@@ -3197,6 +3202,11 @@ final class YapAppModel: ObservableObject {
     func deleteTurns(_ removing: [YapTranscriptTurn]) {
         store.deleteTurns(ids: removing.map(\.id))
         turns = store.loadTurns()
+        // Ambient Listening keeps no audio. Any that is filed under what is forgotten, and
+        // is no meeting's here, goes with it all the same.
+        for session in Set(removing.compactMap(\.sessionId)) where !meetings.contains(where: { $0.id == session }) {
+            YapMeetingAudioRecorder.shared.remove(meeting: session)
+        }
         recapEngine.clearCache()
         refreshCatchUp()
         YapWidgetReloader.shared.note(.turnPersisted)
@@ -3961,6 +3971,9 @@ final class YapAppModel: ObservableObject {
         if effects.refreshesWidgets {
             YapWidgetReloader.shared.privacyLockChanged()
         }
+        // A meeting being played stops here, whichever page it is on, and none plays until
+        // the lock is off.
+        YapMeetingPlaybackGate.shared.setLocked(effects.stopsMeetingPlayback)
         if effects.stopsReadAloud {
             speechService.stopReadAloud()
         }

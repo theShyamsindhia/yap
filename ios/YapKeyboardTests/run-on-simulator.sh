@@ -13,6 +13,12 @@
 #
 # The simulator must be booted. Without a udid, the booted one is used.
 #
+# The keyboards the tests make are on stores of the tests' own, in a folder of this run
+# that goes when it ends. They are not on Yap's shared store: a process started on a
+# simulator is handed the simulator's real App Group, the one a Yap installed there keeps
+# its settings in. This script reads those settings before the tests and after, and fails
+# if they are not the same.
+#
 # The keyboard's own sources are compiled here, next to the tests, into one test bundle.
 # They are in no Xcode test target: `YapCoreTests` imports YapCore, and the keyboard's
 # sources name some of their types as YapCore names its own.
@@ -54,7 +60,7 @@ work="$(mktemp -d "${TMPDIR:-/tmp}/yap-keyboard-hosted-XXXXXX")"
 trap 'rm -rf "$work"' EXIT
 
 bundle="$work/YapKeyboardTests.xctest"
-mkdir -p "$bundle" "$work/home"
+mkdir -p "$bundle" "$work/home" "$work/stores"
 cat > "$bundle/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -81,7 +87,39 @@ xcrun --sdk iphonesimulator swiftc \
   "$products/YapCore.o"
 codesign --force --sign - "$bundle" 2>/dev/null
 
-# The shared store falls back to the home folder's Application Support where there is no
-# App Group. Its home is a folder of this run's own, so nothing is left on the simulator.
+# What a Yap installed on this simulator keeps in its App Group of the things a keyboard
+# saves: the keyboard's settings and Yap's own. One line for each file, with its hash.
+data="$(xcrun simctl getenv "$udid" HOME)"
+app_group_settings() {
+  local group id
+  local -a files
+  for group in "$data"/Containers/Shared/AppGroup/*(N/); do
+    id="$(plutil -extract MCMMetadataIdentifier raw \
+      "$group/.com.apple.mobile_container_manager.metadata.plist" 2>/dev/null || true)"
+    [[ "$id" == group.com.yap-dictate.app ]] || continue
+    files=("$group"/YapShared/yap.shared.(keyboardPreferences|settings).v1.json(N))
+    print -- "$group/YapShared: ${#files} of the settings files"
+    (( ${#files} == 0 )) || shasum -a 256 "${files[@]}"
+  done
+}
+before="$(app_group_settings)"
+
+# The tests' stores are in `stores`. The home folder is this run's as well, for whatever
+# the test process keeps of its own there, its defaults among them. That does not move
+# the App Group, which is not under the home folder.
+tests=0
 SIMCTL_CHILD_CFFIXED_USER_HOME="$work/home" \
-  xcrun simctl spawn "$udid" "$platform/Developer/Library/Xcode/Agents/xctest" "$bundle"
+SIMCTL_CHILD_YAP_KEYBOARD_TESTS_STORES="$work/stores" \
+  xcrun simctl spawn "$udid" "$platform/Developer/Library/Xcode/Agents/xctest" "$bundle" || tests=$?
+
+after="$(app_group_settings)"
+if [[ "$after" != "$before" ]]; then
+  print -u2 "Yap's settings in the simulator's App Group changed while the tests ran. Before:"
+  print -u2 -- "${before:-(no App Group for Yap)}"
+  print -u2 "After:"
+  print -u2 -- "${after:-(no App Group for Yap)}"
+  exit 1
+fi
+print "Yap's settings in the simulator's App Group are as they were:"
+print -- "${before:-(no App Group for Yap on this simulator)}"
+exit $tests

@@ -405,7 +405,7 @@ final class YapBuild9KeyboardCameraTests: XCTestCase {
         let model = block(in: keyboard, from: "final class KeyboardExtensionViewModel: ObservableObject {")
 
         // The view model is built without the transcript.
-        let initializer = block(in: model, from: "init(store: YapSharedStore = .shared) {")
+        let initializer = block(in: model, from: "init(store: YapSharedStore, diagnostics: YapDiagnosticLog?) {")
         XCTAssertFalse(initializer.contains("loadTurns"))
         // The settings are decoded once, and handed on to the preferences, which need one
         // of them when none of their own were saved yet.

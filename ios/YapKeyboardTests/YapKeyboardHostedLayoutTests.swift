@@ -19,21 +19,51 @@ import YapCore
 /// These run on a simulator: `run-on-simulator.sh`, next to this file, compiles them
 /// with the keyboard's sources and runs them. They cannot be in the YapCore package's
 /// tests, which run on the Mac and have no UIKit.
+///
+/// Every keyboard here is made on a store of the test's own. A process started on a
+/// simulator is handed the simulator's real App Group when it asks for one, entitled or
+/// not, so Yap's shared store in this process is the one the Yap installed there keeps
+/// its settings in. Nothing in this file names it, and the script checks that those
+/// settings are what they were once the tests have run.
+///
+/// What still leaves the process is the Darwin notification a save posts. It is how the
+/// keyboard hears of a change, and the same for every process on the simulator: a Yap
+/// that is running reads its own settings again and finds them as they were.
 @MainActor
 final class YapKeyboardHostedLayoutTests: XCTestCase {
     /// The widths the keyboard is given on an iPhone 16 Pro and an iPhone 18 Pro.
     private static let widths: [CGFloat] = [390, 393, 402]
 
-    private var savedPreferences: YapKeyboardPreferences?
+    /// The keyboard's store for one test: a folder and defaults nothing else uses.
+    private var store: YapSharedStore!
+    private var storeFolder: URL!
+    private var defaultsSuite: String!
 
     override func setUp() async throws {
         try await super.setUp()
-        savedPreferences = YapSharedStore.shared.loadKeyboardPreferences()
+        let id = UUID().uuidString
+        // The script names a folder that goes when the run ends, however it ends.
+        let parent = ProcessInfo.processInfo.environment["YAP_KEYBOARD_TESTS_STORES"]
+            .map { URL(fileURLWithPath: $0, isDirectory: true) } ?? FileManager.default.temporaryDirectory
+        let folder = parent.appendingPathComponent("yap-keyboard-hosted-store-\(id)", isDirectory: true)
+        let suite = "com.yap-dictate.ios.keyboard-tests.\(id)"
+        storeFolder = folder
+        defaultsSuite = suite
+        store = YapSharedStore(
+            customContainerURL: folder,
+            customDefaults: try XCTUnwrap(UserDefaults(suiteName: suite))
+        )
+        XCTAssertFalse(store.isUsingAppGroupContainer)
+        XCTAssertEqual(store.containerURL, folder)
     }
 
     override func tearDown() async throws {
-        if let savedPreferences {
-            YapSharedStore.shared.saveKeyboardPreferences(savedPreferences)
+        store = nil
+        if let defaultsSuite {
+            UserDefaults.standard.removePersistentDomain(forName: defaultsSuite)
+        }
+        if let storeFolder {
+            try? FileManager.default.removeItem(at: storeFolder)
         }
         try await super.tearDown()
     }
@@ -44,13 +74,16 @@ final class YapKeyboardHostedLayoutTests: XCTestCase {
     /// keyboard asks for.
     @MainActor
     private final class KeyboardHost {
-        let controller = KeyboardViewController()
+        let controller: KeyboardViewController
         let container = UIView(frame: .zero)
         let root: UIView
 
-        /// - Parameter laidOutByConstraintsAlone: Build 9's root, for the control at the
-        ///   end of this file.
-        init(laidOutByConstraintsAlone: Bool = false) {
+        /// - Parameters:
+        ///   - store: the store the keyboard is made on.
+        ///   - laidOutByConstraintsAlone: Build 9's root, for the control at the end of
+        ///     this file.
+        init(store: YapSharedStore, laidOutByConstraintsAlone: Bool = false) {
+            controller = KeyboardViewController(store: store)
             // `loadView` and `viewDidLoad` run here, with no width to be had yet.
             root = controller.view
             if laidOutByConstraintsAlone {
@@ -94,10 +127,16 @@ final class YapKeyboardHostedLayoutTests: XCTestCase {
         }
     }
 
+    /// A keyboard on this test's store, in a host that has not laid it out yet.
+    private func makeHost(laidOutByConstraintsAlone: Bool = false) -> KeyboardHost {
+        KeyboardHost(store: store, laidOutByConstraintsAlone: laidOutByConstraintsAlone)
+    }
+
+    /// Settings → Keyboard, as Yap would save it: into this test's store.
     private func save(_ mode: YapKeyboardDeckMode) {
         var preferences = YapKeyboardPreferences.default
         preferences.defaultDeckMode = mode
-        XCTAssertTrue(YapSharedStore.shared.saveKeyboardPreferences(preferences))
+        XCTAssertTrue(store.saveKeyboardPreferences(preferences))
     }
 
     /// Lets the main queue run until `condition` holds, for at most two seconds.
@@ -154,7 +193,7 @@ final class YapKeyboardHostedLayoutTests: XCTestCase {
 
     func testTheRootIsTheOneInputViewAndTakesItsWidthFromTheHost() throws {
         save(.voice)
-        let host = KeyboardHost()
+        let host = makeHost()
         XCTAssertTrue(host.root is YapAudibleInputView)
         XCTAssertTrue(host.controller.inputView === host.root)
         // The host says how wide the keyboard is through the root's frame, and Auto
@@ -166,11 +205,31 @@ final class YapKeyboardHostedLayoutTests: XCTestCase {
         XCTAssertEqual(host.askedHeight, YapKeyboardMetrics.voiceDeckHeight)
     }
 
+    func testTheKeyboardReadsAndWritesTheStoreItIsMadeOn() throws {
+        save(.abc)
+        // Saved where the test said, and nowhere under an App Group.
+        let saved = storeFolder.appendingPathComponent("\(YapSharedStore.keyboardPreferencesKey).json")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: saved.path))
+        XCTAssertFalse(saved.path.contains("/AppGroup/"))
+
+        // The keyboard opens on what that store says, here and on a second store that
+        // says otherwise: neither is the one the process would be given by default.
+        XCTAssertFalse(try XCTUnwrap(makeHost().surface).deck.isHidden)
+        let otherFolder = storeFolder.appendingPathComponent("other", isDirectory: true)
+        let other = YapSharedStore(customContainerURL: otherFolder, customDefaults: UserDefaults(suiteName: defaultsSuite))
+        var voice = YapKeyboardPreferences.default
+        voice.defaultDeckMode = .voice
+        XCTAssertTrue(other.saveKeyboardPreferences(voice))
+        let host = KeyboardHost(store: other)
+        XCTAssertTrue(try XCTUnwrap(host.surface).deck.isHidden)
+        XCTAssertEqual(host.askedHeight, YapKeyboardMetrics.voiceDeckHeight)
+    }
+
     // MARK: - Voice-Only
 
     func testTheVoiceKeyboardFillsTheHostFromNoWidthAtAll() throws {
         save(.voice)
-        let host = KeyboardHost()
+        let host = makeHost()
         // Before the host has laid it out there is no width, and that is not kept.
         XCTAssertEqual(host.root.frame.width, 0)
         XCTAssertEqual(host.askedHeight, YapKeyboardMetrics.voiceDeckHeight)
@@ -189,7 +248,7 @@ final class YapKeyboardHostedLayoutTests: XCTestCase {
 
     func testNativeKeyboardHasEveryKeyOnceTheHostGivesItsWidth() throws {
         save(.abc)
-        let host = KeyboardHost()
+        let host = makeHost()
         let deck = try XCTUnwrap(host.surface).deck
         // Chosen in Settings, so the letters are what the keyboard opens on.
         XCTAssertFalse(deck.isHidden)
@@ -208,7 +267,7 @@ final class YapKeyboardHostedLayoutTests: XCTestCase {
 
     func testSwitchingModeWhileUpChangesTheKeysAndTheHeight() throws {
         save(.voice)
-        let host = KeyboardHost()
+        let host = makeHost()
         let width: CGFloat = 402
         host.layOut(width: width)
         let deck = try XCTUnwrap(host.surface).deck
@@ -231,6 +290,48 @@ final class YapKeyboardHostedLayoutTests: XCTestCase {
         try assertFillsHost(host, width: width, height: YapKeyboardMetrics.voiceDeckHeight)
     }
 
+    // MARK: - A Layer With a Transform
+
+    /// A layer that is scaled keeps the host's size as its own and stays in the middle.
+    ///
+    /// Sized by its frame, it would be given bounds twice the host's to make a box of the
+    /// host's size once halved, and the letters would be laid out for 804 pt.
+    func testALayerWithATransformIsStillTheHostsSize() throws {
+        save(.abc)
+        let host = makeHost()
+        let surface = try XCTUnwrap(host.surface)
+        let chrome = try XCTUnwrap(host.chrome)
+        let half = CGAffineTransform(scaleX: 0.5, y: 0.5)
+        let layers: [UIView] = [chrome, surface.deck, surface.overlay]
+        for layer in layers {
+            layer.transform = half
+        }
+
+        for width in Self.widths {
+            host.layOut(width: width)
+            let height = YapKeyLayoutEngine.preferredHeight(availableWidth: width, isCompactLandscape: false)
+            let size = CGSize(width: width, height: height)
+            XCTAssertEqual(surface.view.bounds.size, size, "\(width)")
+            for layer in layers {
+                XCTAssertEqual(layer.bounds.size, size, "\(width) \(type(of: layer))")
+                XCTAssertEqual(layer.center, CGPoint(x: width / 2, y: height / 2), "\(width) \(type(of: layer))")
+                XCTAssertEqual(layer.transform, half)
+            }
+            // The letters are laid out for the width the keyboard has.
+            XCTAssertEqual(surface.deck.snapshot.size, size, "\(width)")
+            XCTAssertEqual(surface.deck.snapshot.rows.map(\.count), [10, 9, 9, 5], "\(width)")
+        }
+
+        // Back at the identity each is the host's bounds again, with nothing left over.
+        for layer in layers {
+            layer.transform = .identity
+        }
+        host.layOut(width: 402)
+        let height = YapKeyLayoutEngine.preferredHeight(availableWidth: 402, isCompactLandscape: false)
+        try assertFillsHost(host, width: 402, height: height)
+        assertShowsEveryKey(surface.deck, width: 402)
+    }
+
     // MARK: - Control
 
     /// Build 9's one line, put back on a keyboard that is otherwise today's: the root is
@@ -240,7 +341,7 @@ final class YapKeyboardHostedLayoutTests: XCTestCase {
     /// model in this file no longer tells the two apart and needs another look.
     func testARootLaidOutByConstraintsAloneIsZeroWide() throws {
         save(.abc)
-        let host = KeyboardHost(laidOutByConstraintsAlone: true)
+        let host = makeHost(laidOutByConstraintsAlone: true)
         host.layOut(width: 402)
         XCTAssertEqual(host.root.frame.width, 0)
         XCTAssertEqual(host.root.frame.height, host.askedHeight)

@@ -229,16 +229,24 @@ final class YapBuild10KeyboardLayoutTests: XCTestCase {
 
         let didLoad = block(in: surface, from: "public override func viewDidLoad() {")
         let each = block(in: didLoad, from: "for layer in layers {")
-        XCTAssertTrue(each.contains("layer.frame = view.bounds"))
+        XCTAssertTrue(each.contains("fit(layer, to: view.bounds)"))
         XCTAssertTrue(each.contains("layer.autoresizingMask = [.flexibleWidth, .flexibleHeight]"))
 
         // And once more after each pass, whatever size the view was when they were added.
         let didLayout = block(in: surface, from: "public override func viewDidLayoutSubviews() {")
         XCTAssertTrue(didLayout.contains("super.viewDidLayoutSubviews()"))
         XCTAssertTrue(didLayout.contains("let bounds = view.bounds"))
-        XCTAssertTrue(didLayout.contains("for layer in layers where layer.frame != bounds {"))
-        XCTAssertTrue(didLayout.contains("layer.frame = bounds"))
-        // Frames only. Constraints here would be more for the keyboard's height to fight.
+        XCTAssertTrue(block(in: didLayout, from: "for layer in layers {").contains("fit(layer, to: bounds)"))
+
+        // By size and center, which mean the same under any transform. A frame does not:
+        // set on a layer that is scaled, it gives the layer bounds of another size, and
+        // the keys are laid out for a width the keyboard does not have.
+        let fit = block(in: surface, from: "private func fit(_ layer: UIView, to bounds: CGRect) {")
+        XCTAssertTrue(fit.contains("layer.bounds.size = bounds.size"))
+        XCTAssertTrue(fit.contains("let center = CGPoint(x: bounds.midX, y: bounds.midY)"))
+        XCTAssertTrue(fit.contains("layer.center = center"))
+        XCTAssertFalse(surface.contains(".frame"))
+        // No constraints either: they would be more for the keyboard's height to fight.
         XCTAssertFalse(surface.contains("NSLayoutConstraint"))
         XCTAssertFalse(surface.contains("translatesAutoresizingMaskIntoConstraints"))
     }
@@ -317,6 +325,8 @@ final class YapBuild10KeyboardLayoutTests: XCTestCase {
             "testTheVoiceKeyboardFillsTheHostFromNoWidthAtAll",
             "testNativeKeyboardHasEveryKeyOnceTheHostGivesItsWidth",
             "testSwitchingModeWhileUpChangesTheKeysAndTheHeight",
+            "testTheKeyboardReadsAndWritesTheStoreItIsMadeOn",
+            "testALayerWithATransformIsStillTheHostsSize",
             // The control: Build 9's root, which those must be able to tell from today's.
             "testARootLaidOutByConstraintsAloneIsZeroWide"
         ] {
@@ -326,6 +336,55 @@ final class YapBuild10KeyboardLayoutTests: XCTestCase {
         let project = try source("Yap.xcodeproj/project.pbxproj")
         XCTAssertFalse(project.contains("YapKeyboardHostedLayoutTests"))
         XCTAssertFalse(project.contains("YapKeyboardTests"))
+    }
+
+    func testTheHostedTestsKeepToAStoreOfTheirOwn() throws {
+        // A process started on a simulator is given the simulator's real App Group, so
+        // Yap's shared store there is the installed Yap's. The hosted tests never name it.
+        let tests = code(try source("YapKeyboardTests/YapKeyboardHostedLayoutTests.swift"))
+        XCTAssertFalse(tests.contains("YapSharedStore.shared"))
+        XCTAssertFalse(tests.contains("KeyboardViewController()"))
+        XCTAssertFalse(tests.contains("yapLog("))
+        XCTAssertTrue(tests.contains("customContainerURL: folder,"))
+        XCTAssertTrue(tests.contains("controller = KeyboardViewController(store: store)"))
+
+        // The keyboard keeps to the store it is made on. Yap's is named where iOS makes
+        // the keyboard, and nowhere else in the file.
+        let keyboard = code(try source("YapKeyboard/KeyboardViewController.swift"))
+        XCTAssertFalse(keyboard.contains("YapSharedStore.shared"))
+        XCTAssertFalse(keyboard.contains("yapLog("))
+        XCTAssertEqual(count(of: "store = .shared", in: keyboard), 2)
+        XCTAssertEqual(count(of: "KeyboardExtensionViewModel(store: .shared, diagnostics: nil)", in: keyboard), 2)
+        let controller = block(in: keyboard, from: "final class KeyboardViewController: UIInputViewController {")
+        for made in [
+            "override init(nibName nibNameOrNil: String?, bundle nibBundleOrNil: Bundle?) {",
+            "required init?(coder: NSCoder) {"
+        ] {
+            let initializer = block(in: controller, from: made)
+            XCTAssertTrue(initializer.contains("store = .shared"), made)
+            XCTAssertTrue(initializer.contains("KeyboardExtensionViewModel(store: .shared, diagnostics: nil)"), made)
+        }
+        let injected = block(in: controller, from: "init(store: YapSharedStore) {")
+        XCTAssertTrue(injected.contains("self.store = store"))
+        XCTAssertTrue(injected.contains("diagnostics: YapDiagnosticLog(directory: store.containerURL)"))
+        XCTAssertFalse(injected.contains(".shared"))
+        // The photos for a recap and the learned corrections come from that store too.
+        XCTAssertTrue(keyboard.contains("visualMoments: viewModel.visualMoments,"))
+        XCTAssertTrue(controller.contains("let learned = store.loadLearnedCorrections()"))
+        let model = block(in: keyboard, from: "final class KeyboardExtensionViewModel: ObservableObject {")
+        XCTAssertTrue(block(in: model, from: "func log(_ event: String, _ fields: KeyValuePairs<String, Any?> = [:]) {").contains("(diagnostics ?? .shared).log(.keyboard, event, fields)"))
+
+        // The script hands the tests a folder of the run's own and compares Yap's settings
+        // in the App Group before the tests with after.
+        let script = try source("YapKeyboardTests/run-on-simulator.sh")
+        XCTAssertTrue(script.contains("SIMCTL_CHILD_YAP_KEYBOARD_TESTS_STORES=\"$work/stores\""))
+        XCTAssertTrue(tests.contains("environment[\"YAP_KEYBOARD_TESTS_STORES\"]"))
+        let ran = try XCTUnwrap(script.range(of: "xcrun simctl spawn \"$udid\""))
+        let before = try XCTUnwrap(script.range(of: "before=\"$(app_group_settings)\""))
+        let after = try XCTUnwrap(script.range(of: "after=\"$(app_group_settings)\""))
+        XCTAssertLessThan(before.lowerBound, ran.lowerBound)
+        XCTAssertLessThan(ran.lowerBound, after.lowerBound)
+        XCTAssertTrue(script[after.upperBound...].contains("if [[ \"$after\" != \"$before\" ]]; then"))
     }
 
     func testThisFileIsInTheProjectsTestTarget() throws {

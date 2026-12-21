@@ -357,29 +357,36 @@ extension QuickCaptureCamera: AVCaptureFileOutputRecordingDelegate {
 /// nothing is written or removed through it.
 enum QuickCaptureScratch {
     /// Inside the temporary folder macOS keeps for this user alone. It is asked of the system
-    /// rather than of `TMPDIR`, which may name the `/tmp` everyone shares.
-    static let directory: URL = {
+    /// rather than of `TMPDIR`, which may name the `/tmp` everyone shares. Nil when the system
+    /// does not name one: captures are then refused, never kept somewhere else.
+    static let directory: URL? = {
         var buffer = [CChar](repeating: 0, count: Int(PATH_MAX))
         let length = confstr(_CS_DARWIN_USER_TEMP_DIR, &buffer, buffer.count)
-        let parent = length > 0 && length <= buffer.count
-            ? URL(fileURLWithPath: String(cString: buffer), isDirectory: true) : Paths.support
-        return parent.appendingPathComponent("yap-quick-capture", isDirectory: true)
+        return folder(inTemporary: length > 0 && length <= buffer.count ? String(cString: buffer) : nil)
     }()
 
+    /// The captures' folder inside the temporary folder the system named, if it named one.
+    static func folder(inTemporary path: String?) -> URL? {
+        guard let path, path.hasPrefix("/") else { return nil }
+        return URL(fileURLWithPath: path, isDirectory: true)
+            .appendingPathComponent("yap-quick-capture", isDirectory: true)
+    }
+
     /// A new name to capture to, or nil when the folder cannot be trusted.
-    static func url(extension ext: String, in directory: URL = directory) -> URL? {
-        guard PrivateDirectory.secure(directory, create: true) else { return nil }
+    static func url(extension ext: String, in directory: URL? = directory) -> URL? {
+        guard let directory, PrivateDirectory.secure(directory, create: true) else { return nil }
         return directory.appendingPathComponent("\(UUID().uuidString).\(ext)", isDirectory: false)
     }
 
     /// Whether `url` is one of these temporary files.
-    static func holds(_ url: URL, in directory: URL = directory) -> Bool {
-        url.deletingLastPathComponent().standardizedFileURL.path == directory.standardizedFileURL.path
+    static func holds(_ url: URL, in directory: URL? = directory) -> Bool {
+        guard let directory else { return false }
+        return url.deletingLastPathComponent().standardizedFileURL.path == directory.standardizedFileURL.path
     }
 
     /// Removes one temporary file. Anything that is not one is left alone.
-    static func remove(_ url: URL, in directory: URL = directory) {
-        guard holds(url, in: directory),
+    static func remove(_ url: URL, in directory: URL? = directory) {
+        guard let directory, holds(url, in: directory),
               let descriptor = PrivateDirectory.openDescriptor(directory, create: false)
         else { return }
         defer { close(descriptor) }
@@ -388,8 +395,9 @@ enum QuickCaptureScratch {
 
     /// Removes whatever an interrupted capture left behind. Returns how many files went.
     @discardableResult
-    static func sweep(in directory: URL = directory) -> Int {
-        guard let descriptor = PrivateDirectory.openDescriptor(directory, create: false) else { return 0 }
+    static func sweep(in directory: URL? = directory) -> Int {
+        guard let directory, let descriptor = PrivateDirectory.openDescriptor(directory, create: false)
+        else { return 0 }
         // `closedir` closes the descriptor with the stream.
         guard let stream = fdopendir(descriptor) else {
             close(descriptor)

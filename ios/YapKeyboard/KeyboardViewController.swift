@@ -47,6 +47,9 @@ final class KeyboardExtensionViewModel: ObservableObject {
     var openSystemSettings: (() -> Void)?
 
     private let store: YapSharedStore
+    /// The diagnostic log that goes with `store`. `nil` for Yap's shared one, which is
+    /// not made until there is a line to write to it.
+    private let diagnostics: YapDiagnosticLog?
     private var activeRequest: YapKeyboardPendingRequest?
     private var lastHandledFinalId: UUID?
     private var undo = YapKeyboardUndoStack()
@@ -83,8 +86,12 @@ final class KeyboardExtensionViewModel: ObservableObject {
     /// decoding the same files twice on the main thread is time the first frame waits for.
     private static let launchFreshness: TimeInterval = 1
 
-    init(store: YapSharedStore = .shared) {
+    /// - Parameters:
+    ///   - store: the shared store the keyboard reads and writes. Yap's, in the extension.
+    ///   - diagnostics: the log in that store. `nil` for Yap's shared log.
+    init(store: YapSharedStore, diagnostics: YapDiagnosticLog?) {
         self.store = store
+        self.diagnostics = diagnostics
         // Read once, here. The turns are not: see `loadTurnsIfNeeded()`.
         let loadedSettings = store.loadSettings()
         self.settings = loadedSettings
@@ -101,6 +108,12 @@ final class KeyboardExtensionViewModel: ObservableObject {
         for (token, name) in observerTokens {
             YapDarwinNotifier.shared.removeObserver(token, for: name)
         }
+    }
+
+    /// The photos in the keyboard's store, for the Catch-Up recap. Read when one is made.
+    var visualMoments: @Sendable () -> [YapVisualMoment] {
+        let store = self.store
+        return { store.loadVisualMoments() }
     }
 
     // MARK: - Lifecycle
@@ -804,7 +817,7 @@ final class KeyboardExtensionViewModel: ObservableObject {
     /// Without Full Access the shared container cannot be written, so nothing is logged.
     func log(_ event: String, _ fields: KeyValuePairs<String, Any?> = [:]) {
         guard hasFullAccess else { return }
-        yapLog(.keyboard, event, fields)
+        (diagnostics ?? .shared).log(.keyboard, event, fields)
     }
 
     func flash(_ message: String, duration: TimeInterval = 2.2) {
@@ -895,7 +908,11 @@ final class YapDocumentProxyBridge: YapTextInputBridge {
 /// The Yap keyboard extension. Stays light: it links only `YapCore`, never `FluidAudio`
 /// or Core ML, and leaves all audio work to the host app.
 final class KeyboardViewController: UIInputViewController {
-    private let viewModel = KeyboardExtensionViewModel()
+    /// The shared store this keyboard reads and writes: Yap's, as iOS makes the keyboard.
+    /// Everything the keyboard keeps goes through this one, so a keyboard made on another
+    /// store never touches the App Group.
+    private let store: YapSharedStore
+    private let viewModel: KeyboardExtensionViewModel
     private var surface: YapKeyboardSurfaceController?
     private var typing: YapKeyboardTypingSession?
     private var heightConstraint: NSLayoutConstraint?
@@ -927,6 +944,34 @@ final class KeyboardViewController: UIInputViewController {
     /// runs while the controller is still being initialized, before UIKit has set the
     /// controller up as an input view controller at all.
     private var rootInputView: YapAudibleInputView?
+
+    /// How iOS makes the keyboard: on Yap's shared store. The view model is made here,
+    /// before `super.init`, which is when it was made as a property with a default.
+    override init(nibName nibNameOrNil: String?, bundle nibBundleOrNil: Bundle?) {
+        store = .shared
+        viewModel = KeyboardExtensionViewModel(store: .shared, diagnostics: nil)
+        super.init(nibName: nibNameOrNil, bundle: nibBundleOrNil)
+    }
+
+    required init?(coder: NSCoder) {
+        store = .shared
+        viewModel = KeyboardExtensionViewModel(store: .shared, diagnostics: nil)
+        super.init(coder: coder)
+    }
+
+    /// A keyboard on a store of its own, with its log in that store's folder.
+    ///
+    /// `ios/YapKeyboardTests` runs this controller on a simulator, where the App Group is
+    /// the one the installed Yap uses: its settings are not the tests' to read or to
+    /// overwrite.
+    init(store: YapSharedStore) {
+        self.store = store
+        viewModel = KeyboardExtensionViewModel(
+            store: store,
+            diagnostics: YapDiagnosticLog(directory: store.containerURL)
+        )
+        super.init(nibName: nil, bundle: nil)
+    }
 
     /// Makes the root the way UIKit expects of an input view controller.
     ///
@@ -1232,8 +1277,9 @@ final class KeyboardViewController: UIInputViewController {
         }
         // The shared container can only be read with Full Access.
         guard hasFullAccess else { return }
+        let store = self.store
         DispatchQueue.global(qos: .utility).async { [weak self] in
-            let learned = YapSharedStore.shared.loadLearnedCorrections()
+            let learned = store.loadLearnedCorrections()
             DispatchQueue.main.async {
                 guard let self, self.lexiconRequest == request else { return }
                 self.typing?.updateLearnedCorrections(learned)
@@ -1422,6 +1468,7 @@ private struct KeyboardExtensionRootView: View {
             defaultCatchUpWindow: viewModel.settings.defaultCatchUpWindow,
             paintsBackdrop: false,
             isCompact: viewModel.isCompact,
+            visualMoments: viewModel.visualMoments,
             typing: typing,
             actions: actions
         )

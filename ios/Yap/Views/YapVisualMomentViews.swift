@@ -306,6 +306,12 @@ struct YapVisualMomentDetailView: View {
         }
         .tint(YapTheme.control)
         .toggleStyle(YapSwitchStyle())
+        .onDisappear {
+            // A caption still being dictated for this photo ends with what was said.
+            if visual.captioningID == momentID {
+                visual.finishVoiceCaption()
+            }
+        }
         .accessibilityIdentifier("visual_detail_view")
     }
 
@@ -320,17 +326,44 @@ struct YapVisualMomentDetailView: View {
             }
 
             Section("Caption") {
-                if let caption = moment.trimmedCaption {
+                let isCaptioning = visual.captioningID == moment.id
+                if isCaptioning {
+                    // What has been heard so far.
+                    Text(visual.captionPartial.isEmpty ? "Listening…" : visual.captionPartial)
+                        .foregroundStyle(.secondary)
+                        .accessibilityIdentifier("visual_detail_caption_partial")
+                } else if let caption = moment.trimmedCaption {
                     Text(caption)
                         .textSelection(.enabled)
                         .accessibilityIdentifier("visual_detail_caption")
                 }
+                // Say it: a short dictation that becomes the caption, on this iPhone.
+                Button {
+                    visual.toggleVoiceCaption(for: moment)
+                } label: {
+                    if isCaptioning {
+                        Label {
+                            Text("Done")
+                        } icon: {
+                            YapWaveformView(
+                                level: visual.captionLevel, isActive: true, barCount: 4,
+                                tint: YapTheme.control, maxBarHeight: 16, barWidth: 2.5, spacing: 2
+                            )
+                        }
+                    } else {
+                        YapRowLabel(moment.trimmedCaption == nil ? "Voice Caption" : "Redo Voice Caption", systemImage: "mic")
+                    }
+                }
+                .disabled(!isCaptioning && !visual.canRecordCaption)
+                .accessibilityLabel(isCaptioning ? "Finish Voice Caption" : "Record Voice Caption")
+                .accessibilityIdentifier("visual_detail_voice_caption")
                 Button {
                     captionDraft = moment.trimmedCaption ?? ""
                     isEditingCaption = true
                 } label: {
                     YapRowLabel(moment.trimmedCaption == nil ? "Add Caption" : "Edit Caption", systemImage: "text.bubble")
                 }
+                .disabled(isCaptioning)
                 .accessibilityIdentifier("visual_detail_edit_caption")
             }
 

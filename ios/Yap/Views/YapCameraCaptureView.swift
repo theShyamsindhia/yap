@@ -8,9 +8,14 @@ import YapCore
 // day's Vibes cover.
 //
 // One click takes the photo: the on-screen shutter, either volume button, or the Camera
-// Control (`AVCaptureEventInteraction`). The photo is saved the moment it is taken; the card
-// that slides up over the viewfinder is for adding to it (a voice caption, the cover switch)
-// or throwing it away, and the viewfinder stays live behind it for the next one.
+// Control (`AVCaptureEventInteraction`). The photo is saved the moment it is taken and the
+// viewfinder stays clear for the next one: a small pill says "Saved" for a few seconds and
+// offers Undo, and its thumbnail opens the photo, where a caption, the cover switch and
+// Delete are.
+//
+// The back camera is all of its lenses at once. A row of stops (0.5×, 1×, 2×, 3× or 5×) sits
+// above the modes, a pinch zooms between them, and the camera always opens on 1×
+// (`YapCameraLensPlanner`).
 
 // MARK: - Modes
 
@@ -100,6 +105,17 @@ final class YapCameraController: NSObject, ObservableObject, AVCapturePhotoCaptu
     @Published private(set) var position: AVCaptureDevice.Position = .back
     /// The camera in use. The preview makes its rotation coordinator from it.
     @Published private(set) var device: AVCaptureDevice?
+    /// The stops of the lens picker. Empty on the front camera, which has no picker.
+    @Published private(set) var lensOptions: [YapCameraLensOption] = []
+    /// The camera's zoom right now, as the device counts it (`videoZoomFactor`).
+    @Published private(set) var currentRawZoom: CGFloat = 1.0
+    /// The device zoom factor that is 1× to the user: 2.0 on a camera with an ultra-wide.
+    @Published private(set) var wideRawZoom: CGFloat = 1.0
+    /// As far as a pinch zooms in: ten times the main lens.
+    @Published private(set) var maxPinchRawZoom: CGFloat = 1.0
+    @Published private(set) var minRawZoom: CGFloat = 1.0
+    /// The stops and limits of the camera in use, as one value.
+    @Published private(set) var zoomSetup: YapCameraZoomSetup = .none
 
     /// Set up before anything else touches it: with this off, starting the session does
     /// not change the audio session's category, mode or route, and does not interrupt it.
@@ -117,6 +133,41 @@ final class YapCameraController: NSObject, ObservableObject, AVCapturePhotoCaptu
     private var completion: ((Data?) -> Void)?
     /// Set by the preview: the angle a photo taken now has to be turned by to be upright.
     var captureRotationAngle: () -> CGFloat? = { nil }
+    /// Follows the device's zoom, so the picker is right when the Camera Control's own
+    /// slider zooms as well. Only touched on the session queue.
+    private var zoomObservation: NSKeyValueObservation?
+    /// The zoom a tap on a stop is moving to. Until the camera gets there the picker says
+    /// where it is going, not the zooms it passes on the way. Main thread.
+    private var rampTarget: (zoom: CGFloat, until: Date)?
+
+    /// The back camera with the most lenses, as one device: all three, the wide with the
+    /// ultra-wide, the wide with a telephoto, or the wide alone.
+    private static let backCameras: [AVCaptureDevice.DeviceType] = [
+        .builtInTripleCamera, .builtInDualWideCamera, .builtInDualCamera, .builtInWideAngleCamera
+    ]
+
+    private static func camera(at position: AVCaptureDevice.Position) -> AVCaptureDevice? {
+        let types: [AVCaptureDevice.DeviceType] = position == .back ? backCameras : [.builtInWideAngleCamera]
+        for type in types {
+            if let device = AVCaptureDevice.default(type, for: .video, position: position) {
+                return device
+            }
+        }
+        return nil
+    }
+
+    /// The stops and limits of `device`. The front camera gets no picker.
+    private static func zoomSetup(for device: AVCaptureDevice, position: AVCaptureDevice.Position) -> YapCameraZoomSetup {
+        let hasUltraWide = device.isVirtualDevice
+            && device.constituentDevices.contains { $0.deviceType == .builtInUltraWideCamera }
+        return YapCameraZoomSetup(
+            hasUltraWide: hasUltraWide,
+            switchOverZoomFactors: device.virtualDeviceSwitchOverVideoZoomFactors.map(\.doubleValue),
+            minZoom: Double(device.minAvailableVideoZoomFactor),
+            maxZoom: Double(device.maxAvailableVideoZoomFactor),
+            showsLensPicker: position == .back
+        )
+    }
 
     /// The viewfinder is on screen. Called on the main thread.
     func start() {
@@ -174,6 +225,8 @@ final class YapCameraController: NSObject, ObservableObject, AVCapturePhotoCaptu
             guard self.lifecycle.isCurrent(ticket) else { return }
             if !self.session.isRunning {
                 self.session.startRunning()
+                // Still on 1×, should starting have put the zoom back.
+                self.restoreZoomAfterStart()
             }
             // `startRunning()` takes a while. Stopped meanwhile: `stop()` has queued its own
             // `stopRunning()` behind this block, and this makes sure of it.
@@ -191,9 +244,36 @@ final class YapCameraController: NSObject, ObservableObject, AVCapturePhotoCaptu
     /// output, never an audio input. On the session queue. Returns what went wrong, or
     /// `nil` when the session is ready.
     private func configure(position: AVCaptureDevice.Position) -> State? {
-        guard let device = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: position) else {
+        guard let device = Self.camera(at: position) else {
             return .unavailable
         }
+        if let problem = connect(device) {
+            return problem
+        }
+        // The session has settled on a format by now, and with it on how far the camera
+        // zooms. The back camera opens on 1×, its main lens: on a device with an
+        // ultra-wide the zoom would otherwise start at the ultra-wide, 0.5×.
+        let setup = Self.zoomSetup(for: device, position: position)
+        let zoom = CGFloat(setup.defaultRawFactor)
+        setZoom(zoom, on: device)
+        observeZoom(of: device)
+        DispatchQueue.main.async {
+            self.position = position
+            self.device = device
+            self.rampTarget = nil
+            self.zoomSetup = setup
+            self.lensOptions = setup.options
+            self.wideRawZoom = CGFloat(setup.wideRawFactor)
+            self.minRawZoom = CGFloat(setup.minRawFactor)
+            self.maxPinchRawZoom = CGFloat(setup.maxPinchRawFactor)
+            self.currentRawZoom = zoom
+        }
+        return nil
+    }
+
+    /// Makes `device` the session's one input, beside the photo output. On the session
+    /// queue. Returns what went wrong, or `nil`.
+    private func connect(_ device: AVCaptureDevice) -> State? {
         session.beginConfiguration()
         defer { session.commitConfiguration() }
         session.sessionPreset = .photo
@@ -218,11 +298,90 @@ final class YapCameraController: NSObject, ObservableObject, AVCapturePhotoCaptu
         if #available(iOS 18.0, *) {
             configureCameraControl(for: device)
         }
-        DispatchQueue.main.async {
-            self.position = position
-            self.device = device
-        }
         return nil
+    }
+
+    // MARK: Zoom
+
+    /// Sets the zoom at once, inside what the device allows. On the session queue.
+    private func setZoom(_ zoom: CGFloat, on device: AVCaptureDevice) {
+        guard (try? device.lockForConfiguration()) != nil else { return }
+        defer { device.unlockForConfiguration() }
+        if device.isRampingVideoZoom {
+            device.cancelVideoZoomRamp()
+        }
+        device.videoZoomFactor = min(max(zoom, device.minAvailableVideoZoomFactor), device.maxAvailableVideoZoomFactor)
+    }
+
+    /// The session has just started. A zoom set before that is kept, and this makes sure
+    /// of it: opening on the ultra-wide is the one thing the camera must not do.
+    private func restoreZoomAfterStart() {
+        guard let device = input?.device else { return }
+        let setup = Self.zoomSetup(for: device, position: device.position)
+        let wanted = CGFloat(setup.defaultRawFactor)
+        // Only when the zoom fell back to the widest lens. Any other zoom is the user's.
+        guard wanted > device.minAvailableVideoZoomFactor,
+              abs(device.videoZoomFactor - device.minAvailableVideoZoomFactor) < 0.01 else { return }
+        setZoom(wanted, on: device)
+    }
+
+    private func observeZoom(of device: AVCaptureDevice) {
+        zoomObservation?.invalidate()
+        zoomObservation = device.observe(\.videoZoomFactor, options: [.new]) { [weak self] device, _ in
+            let zoom = device.videoZoomFactor
+            DispatchQueue.main.async {
+                self?.zoomChanged(to: zoom, on: device)
+            }
+        }
+    }
+
+    /// The device says its zoom changed: a ramp on its way, a pinch, or the Camera
+    /// Control's slider. Main thread.
+    private func zoomChanged(to zoom: CGFloat, on device: AVCaptureDevice) {
+        guard device == self.device else { return }
+        if let target = rampTarget {
+            // On the way to a stop: say the stop until the camera is there.
+            if abs(zoom - target.zoom) < 0.01 || Date() > target.until {
+                rampTarget = nil
+            } else {
+                return
+            }
+        }
+        if abs(zoom - currentRawZoom) > 0.001 {
+            currentRawZoom = zoom
+        }
+    }
+
+    /// A tap on a stop in the lens picker: the camera glides there.
+    func selectLens(_ option: YapCameraLensOption) {
+        guard state == .running, lensOptions.contains(option) else { return }
+        let target = CGFloat(zoomSetup.clamped(option.rawZoomFactor))
+        rampTarget = (target, Date().addingTimeInterval(0.8))
+        currentRawZoom = target
+        queue.async { [weak self] in
+            guard let self, let device = self.input?.device,
+                  (try? device.lockForConfiguration()) != nil else { return }
+            defer { device.unlockForConfiguration() }
+            if device.isRampingVideoZoom {
+                device.cancelVideoZoomRamp()
+            }
+            let clamped = min(max(target, device.minAvailableVideoZoomFactor), device.maxAvailableVideoZoomFactor)
+            device.ramp(toVideoZoomFactor: clamped, withRate: 12)
+        }
+    }
+
+    /// A pinch on the viewfinder: the zoom follows the fingers, between the widest lens
+    /// and ten times the main one.
+    func setPinchZoom(rawFactor: CGFloat) {
+        guard state == .running, rawFactor.isFinite else { return }
+        let clamped = min(max(rawFactor, minRawZoom), max(minRawZoom, maxPinchRawZoom))
+        rampTarget = nil
+        guard abs(clamped - currentRawZoom) > 0.001 else { return }
+        currentRawZoom = clamped
+        queue.async { [weak self] in
+            guard let self, let device = self.input?.device else { return }
+            self.setZoom(clamped, on: device)
+        }
     }
 
     /// The Camera Control's own zoom and exposure sliders, on iPhones that have it. A light
@@ -321,6 +480,10 @@ private final class YapCameraPreviewUIView: UIView {
     }
 
     var onShutter: (() -> Void)?
+    /// The camera's zoom as a pinch begins, and where a pinch wants it.
+    var currentZoom: () -> CGFloat = { 1 }
+    var onPinchZoom: ((CGFloat) -> Void)?
+    private var zoomAtPinchStart: CGFloat = 1
     private var rotation: AVCaptureDevice.RotationCoordinator?
     private var captureInteraction: UIInteraction?
 
@@ -328,6 +491,19 @@ private final class YapCameraPreviewUIView: UIView {
         super.init(frame: frame)
         backgroundColor = .black
         previewLayer.videoGravity = .resizeAspectFill
+        addGestureRecognizer(UIPinchGestureRecognizer(target: self, action: #selector(pinched(_:))))
+    }
+
+    /// Two fingers on the viewfinder zoom, from where the zoom was when they came down.
+    @objc private func pinched(_ pinch: UIPinchGestureRecognizer) {
+        switch pinch.state {
+        case .began:
+            zoomAtPinchStart = currentZoom()
+        case .changed:
+            onPinchZoom?(zoomAtPinchStart * pinch.scale)
+        default:
+            break
+        }
     }
 
     @available(*, unavailable)
@@ -369,6 +545,8 @@ private final class YapCameraPreviewUIView: UIView {
     func tearDown() {
         removeCaptureInteraction()
         onShutter = nil
+        onPinchZoom = nil
+        currentZoom = { 1 }
         rotation = nil
         previewLayer.session = nil
     }
@@ -406,6 +584,8 @@ private struct YapCameraPreview: UIViewRepresentable {
         let view = YapCameraPreviewUIView()
         view.previewLayer.session = camera.session
         view.onShutter = onShutter
+        view.currentZoom = { [weak camera] in camera?.currentRawZoom ?? 1 }
+        view.onPinchZoom = { [weak camera] zoom in camera?.setPinchZoom(rawFactor: zoom) }
         camera.captureRotationAngle = { [weak view] in view?.captureRotationAngle }
         return view
     }
@@ -443,8 +623,10 @@ struct YapCameraCaptureView: View {
     @Environment(\.dismiss) private var dismiss
 
     @State private var mode: YapCameraMode
-    /// The photo the review card is about.
-    @State private var reviewID: UUID?
+    /// What the pill above the lens picker says: the photo just saved, or that it was undone.
+    @State private var notice: YapCaptureNotice?
+    /// Takes the pill away again after a few seconds. Cancelled by Undo and by the next photo.
+    @State private var noticeDismissal: Task<Void, Never>?
     @State private var viewing: YapVisualMoment?
     @State private var shutterFlash = false
     @State private var isSaving = false
@@ -454,8 +636,25 @@ struct YapCameraCaptureView: View {
         _mode = State(initialValue: YapCameraMode(kind: YapVisualCaptureService.shared.defaultKind))
     }
 
-    private var review: YapVisualMoment? {
-        visual.moment(reviewID)
+    /// The photo "Saved · Undo" is about, while it is still there to undo.
+    private var savedNotice: (moment: YapVisualMoment, destination: String?)? {
+        guard case .saved(let id, let destination) = notice, let moment = visual.moment(id) else { return nil }
+        return (moment, destination)
+    }
+
+    /// The pill is up: either "Saved" for a photo that still exists, or "Undone".
+    private var isShowingNotice: Bool {
+        notice == .undone || savedNotice != nil
+    }
+
+    /// What is being recorded, here and on the paired Mac.
+    private var recordingContext: YapCaptureDestination {
+        YapCaptureDestination(
+            localMeetingTitle: model.activeMeeting?.title,
+            isLocalAmbient: model.isAmbientListening,
+            remoteMacMode: model.remoteMacSession?.status.mode,
+            remoteMacTitle: model.remoteMacSession?.macName
+        )
     }
 
     var body: some View {
@@ -473,21 +672,6 @@ struct YapCameraCaptureView: View {
             VStack(spacing: 0) {
                 topBar
                 Spacer(minLength: 12)
-                if let review {
-                    YapCaptureReviewCard(
-                        moment: review,
-                        showsPhotoCovers: model.settings.useRealPhotoDayCovers,
-                        onOpen: { viewing = review },
-                        onDelete: {
-                            visual.delete(review)
-                            reviewID = nil
-                        },
-                        onClose: { reviewID = nil }
-                    )
-                    .padding(.horizontal, 14)
-                    .padding(.bottom, 14)
-                    .transition(.move(edge: .bottom).combined(with: .opacity))
-                }
                 controls
             }
         }
@@ -496,12 +680,13 @@ struct YapCameraCaptureView: View {
         .tint(.white)
         .statusBarHidden()
         .persistentSystemOverlays(.hidden)
-        .animation(.spring(response: 0.34, dampingFraction: 0.86), value: reviewID)
+        .animation(.spring(response: 0.34, dampingFraction: 0.86), value: notice)
         .onAppear {
             camera.start()
         }
         .onDisappear {
             camera.stop()
+            noticeDismissal?.cancel()
             visual.cancelVoiceCaption()
             // What was just taken goes to the Mac now, with whatever was added to it.
             visual.mediaSync.uploadPendingSoon(after: 0.5, reason: .afterCapture)
@@ -598,22 +783,7 @@ struct YapCameraCaptureView: View {
 
             Spacer()
 
-            if let meeting = model.activeMeeting {
-                // Says where a whiteboard taken now is filed.
-                HStack(spacing: 6) {
-                    Circle()
-                        .fill(YapTheme.recording)
-                        .frame(width: 7, height: 7)
-                    Text(meeting.title.isEmpty ? "Meeting" : meeting.title)
-                        .font(.footnote.weight(.semibold))
-                        .lineLimit(1)
-                }
-                .padding(.horizontal, 12)
-                .frame(height: 32)
-                .yapCameraGlass(in: Capsule())
-                .accessibilityElement(children: .combine)
-                .accessibilityLabel("Recording \(meeting.title.isEmpty ? "meeting" : meeting.title)")
-            }
+            recordingPill
 
             Spacer()
 
@@ -636,10 +806,56 @@ struct YapCameraCaptureView: View {
         .padding(.top, 8)
     }
 
+    /// Says what is being recorded, and so where a whiteboard taken now is filed: the
+    /// meeting on this iPhone by its title, and a meeting or Ambient on the paired Mac
+    /// beside it. One capsule for both.
+    @ViewBuilder
+    private var recordingPill: some View {
+        let context = recordingContext
+        if context.statusTitle != nil {
+            let macMode = model.remoteMacSession?.status.mode
+            let showsMac = macMode?.isActive == true
+            HStack(spacing: 8) {
+                if let meeting = model.activeMeeting {
+                    HStack(spacing: 6) {
+                        Circle()
+                            .fill(YapTheme.recording)
+                            .frame(width: 7, height: 7)
+                        Text(meeting.title.isEmpty ? "Meeting" : meeting.title)
+                            .lineLimit(1)
+                    }
+                    if showsMac {
+                        Capsule()
+                            .fill(.white.opacity(0.3))
+                            .frame(width: 1, height: 14)
+                    }
+                }
+                if showsMac, let macMode {
+                    HStack(spacing: 5) {
+                        Image(systemName: "desktopcomputer")
+                            .imageScale(.small)
+                        Text(macMode == .meeting ? "Mac Meeting" : "Mac Ambient")
+                            .lineLimit(1)
+                    }
+                    // The meeting's title gives way, not what the Mac is doing.
+                    .fixedSize()
+                    .layoutPriority(1)
+                }
+            }
+            .font(.footnote.weight(.semibold))
+            .padding(.horizontal, 12)
+            .frame(height: 32)
+            .yapCameraGlass(in: Capsule())
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(context.statusAccessibilityLabel ?? "Recording")
+            .accessibilityIdentifier("camera_recording_pill")
+        }
+    }
+
     // MARK: Controls
 
     private var controls: some View {
-        VStack(spacing: 14) {
+        VStack(spacing: 12) {
             if let failureMessage {
                 Text(failureMessage)
                     .font(.footnote.weight(.medium))
@@ -648,7 +864,10 @@ struct YapCameraCaptureView: View {
                     .padding(.vertical, 6)
                     .yapCameraGlass(in: Capsule())
                     .accessibilityIdentifier("camera_failure_message")
-            } else if review == nil {
+            } else if isShowingNotice {
+                noticePill
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            } else {
                 Text(mode.hint(useRealPhotoDayCovers: model.settings.useRealPhotoDayCovers))
                     .font(.footnote)
                     .foregroundStyle(.white.opacity(0.85))
@@ -657,10 +876,99 @@ struct YapCameraCaptureView: View {
                     .minimumScaleFactor(0.8)
                     .accessibilityIdentifier("camera_mode_hint")
             }
+            if camera.state == .running, camera.position == .back, camera.lensOptions.count >= 2 {
+                lensPicker
+                    .transition(.opacity)
+            }
             modePills
             shutterRow
         }
         .padding(.bottom, 18)
+        .animation(.easeOut(duration: 0.18), value: camera.lensOptions)
+    }
+
+    // MARK: Saved, Undo
+
+    /// "Saved" with the photo's thumbnail and Undo, or "Undone". Small, and gone by itself.
+    @ViewBuilder
+    private var noticePill: some View {
+        if let saved = savedNotice {
+            YapCaptureUndoPill(
+                moment: saved.moment,
+                destination: saved.destination,
+                onOpen: { viewing = saved.moment },
+                onUndo: { undo(saved.moment) }
+            )
+        } else if notice == .undone {
+            Label("Undone", systemImage: "arrow.uturn.backward")
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(.white)
+                .padding(.horizontal, 16)
+                .frame(height: 40)
+                .yapCameraGlass(in: Capsule())
+                .accessibilityIdentifier("camera_undone_pill")
+        }
+    }
+
+    /// Shows `notice` and takes it away again after `seconds`, unless Undo or the next
+    /// photo gets there first.
+    private func show(_ notice: YapCaptureNotice, for seconds: TimeInterval) {
+        noticeDismissal?.cancel()
+        self.notice = notice
+        noticeDismissal = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(Int(seconds * 1000)))
+            guard !Task.isCancelled, self.notice == notice else { return }
+            self.notice = nil
+        }
+    }
+
+    /// Undo: the photo that was just saved is gone again, from this iPhone and, when it
+    /// went there, from the Mac.
+    private func undo(_ moment: YapVisualMoment) {
+        noticeDismissal?.cancel()
+        visual.undoCapture(moment)
+        YapHaptics.medium()
+        show(.undone, for: YapCaptureUndo.undoneDuration)
+        AccessibilityNotification.Announcement("Photo undone").post()
+    }
+
+    // MARK: Lens Picker
+
+    /// The stops of the back camera on one small strip of glass: `.5`, `1`, `2`, `3` or
+    /// `5`. The one the camera is on is filled and says the zoom as it is right now, so
+    /// `1×`, or `1.4×` after a pinch.
+    private var lensPicker: some View {
+        let zoom = Double(camera.currentRawZoom)
+        let activeID = camera.zoomSetup.activeLensID(forRawZoom: zoom)
+        return HStack(spacing: 4) {
+            ForEach(camera.lensOptions) { option in
+                let isActive = option.id == activeID
+                Button {
+                    YapHaptics.light()
+                    camera.selectLens(option)
+                } label: {
+                    Text(camera.zoomSetup.title(for: option, rawZoom: zoom))
+                        .font(.system(size: isActive ? 12.5 : 12, weight: isActive ? .bold : .semibold, design: .rounded))
+                        .monospacedDigit()
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.7)
+                        .foregroundStyle(isActive ? Color.black : Color.white)
+                        .frame(width: 34, height: 34)
+                        .background(isActive ? Color.white : Color.white.opacity(0.14), in: Circle())
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("\(option.label) times zoom")
+                .accessibilityValue(isActive ? camera.zoomSetup.title(for: option, rawZoom: zoom) : "")
+                .accessibilityAddTraits(isActive ? [.isSelected] : [])
+                .accessibilityIdentifier("camera_lens_\(option.label)")
+            }
+        }
+        .padding(4)
+        .yapCameraGlass(in: Capsule())
+        .animation(.easeOut(duration: 0.15), value: activeID)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("camera_lens_picker")
     }
 
     /// Monochrome pills on one strip of glass: the selected one is filled. Centered when
@@ -784,13 +1092,20 @@ struct YapCameraCaptureView: View {
 
     private func save(_ photoData: Data) {
         let kind = mode.kind
+        // Where it goes is what is being recorded as the shutter is pressed.
+        let destination = visual.captureDestinationLabel(for: kind)
         isSaving = true
         Task { @MainActor in
             let moment = await visual.capture(photoData: photoData, kind: kind)
             isSaving = false
             if let moment {
-                reviewID = moment.id
+                // Saved already. The pill takes the place of the one for the photo before.
+                show(
+                    .saved(id: moment.id, destination: destination),
+                    for: YapCaptureUndo.savedDuration(voiceOverRunning: UIAccessibility.isVoiceOverRunning)
+                )
                 YapHaptics.light()
+                AccessibilityNotification.Announcement("Photo saved").post()
             } else {
                 failureMessage = "That photo couldn't be saved."
                 YapHaptics.warning()
@@ -807,163 +1122,72 @@ private struct YapShutterButtonStyle: ButtonStyle {
     }
 }
 
-// MARK: - Review Card
+// MARK: - Saved, Undo
 
-/// What slides up after a photo is taken. The photo is already saved; this adds to it.
-private struct YapCaptureReviewCard: View {
+/// What the pill above the lens picker is saying.
+private enum YapCaptureNotice: Equatable {
+    /// The photo that was just saved, and where it went (`Meeting & Mac Ambient`).
+    case saved(id: UUID, destination: String?)
+    case undone
+}
+
+/// The pill that comes up after the shutter. The photo is already saved, and the
+/// viewfinder stays clear: a thumbnail that opens the photo, "Saved" with where it went,
+/// and Undo.
+private struct YapCaptureUndoPill: View {
     let moment: YapVisualMoment
-    /// "Real-Photo Day Covers". Off, Vibes shows no photo as a cover, and the card says so
-    /// beside its cover switch.
-    let showsPhotoCovers: Bool
+    /// `Meeting`, `Ambient & Mac Meeting`. `nil` when nothing is being recorded.
+    let destination: String?
     let onOpen: () -> Void
-    let onDelete: () -> Void
-    let onClose: () -> Void
-
-    @ObservedObject private var visual = YapVisualCaptureService.shared
-
-    private var isCaptioning: Bool {
-        visual.captioningID == moment.id
-    }
+    let onUndo: () -> Void
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack(alignment: .top, spacing: 12) {
-                Button(action: onOpen) {
-                    YapVisualThumbnail(moment: moment, side: 60, cornerRadius: 12)
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("View Photo")
-
-                VStack(alignment: .leading, spacing: 5) {
-                    HStack(spacing: 6) {
-                        YapVisualKindPill(kind: moment.kind)
-                        Label("Saved", systemImage: "checkmark")
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(.secondary)
-                    }
-                    summary
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-
-                Button(action: onClose) {
-                    Image(systemName: "chevron.down")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 30, height: 30)
-                        .background(Color.white.opacity(0.12), in: Circle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Hide")
-                .accessibilityIdentifier("camera_review_close")
+        HStack(spacing: 10) {
+            // The photo itself: a caption, the cover switch, its text and Delete are there.
+            Button(action: onOpen) {
+                YapVisualThumbnail(moment: moment, side: 38, cornerRadius: 9)
             }
+            .buttonStyle(.plain)
+            .accessibilityLabel("View Photo")
+            .accessibilityHint("Add a caption, set it as the Vibes cover, or delete it")
+            .accessibilityIdentifier("camera_undo_thumbnail")
 
-            VStack(alignment: .leading, spacing: 4) {
-                if moment.kind != .dayCover {
-                    Toggle(isOn: Binding(
-                        get: { moment.useAsDayCover },
-                        set: { visual.setDayCover(moment, $0) }
-                    )) {
-                        Label("Set as Today’s Vibes Cover", systemImage: "sparkles")
-                            .font(.subheadline)
-                    }
-                    .toggleStyle(YapSwitchStyle())
-                    .accessibilityHint(showsPhotoCovers ? "" : YapPhotoCoverCopy.offExplanation)
-                    .accessibilityIdentifier("camera_review_cover_toggle")
-                } else {
-                    Label("Today’s Vibes Cover", systemImage: "sparkles")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                }
-                // The choice is kept either way. Off, Vibes does not show it, and the
-                // card does not let it look as if it did.
-                if !showsPhotoCovers {
-                    Label(YapPhotoCoverCopy.offNote, systemImage: "eye.slash")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .accessibilityIdentifier("camera_review_cover_off_note")
-                }
-            }
-
-            HStack(spacing: 10) {
-                Button {
-                    visual.toggleVoiceCaption(for: moment)
-                } label: {
-                    HStack(spacing: 8) {
-                        if isCaptioning {
-                            YapWaveformView(level: visual.captionLevel, isActive: true, barCount: 5, tint: .black, maxBarHeight: 16)
-                            Text("Done")
-                        } else {
-                            Image(systemName: "mic.fill")
-                            Text(moment.trimmedCaption == nil ? "Voice Caption" : "Redo Caption")
-                        }
-                    }
+            VStack(alignment: .leading, spacing: 1) {
+                Text("Saved")
                     .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(isCaptioning ? Color.black : Color.white)
-                    .frame(maxWidth: .infinity)
-                    .frame(height: 42)
-                    .background(isCaptioning ? Color.white : Color.white.opacity(0.14), in: Capsule())
+                if let destination {
+                    Text(destination)
+                        .font(.caption)
+                        .foregroundStyle(.white.opacity(0.72))
+                        .lineLimit(1)
+                        .accessibilityIdentifier("camera_undo_destination")
+                }
+            }
+            .accessibilityElement(children: .combine)
+            .accessibilityLabel(destination.map { "Saved to \($0)" } ?? "Saved")
+
+            Button(action: onUndo) {
+                Text("Undo")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.black)
+                    .padding(.horizontal, 14)
+                    .frame(height: 32)
+                    .background(Color.white, in: Capsule())
                     .contentShape(Capsule())
-                }
-                .buttonStyle(.plain)
-                .disabled(!isCaptioning && !visual.canRecordCaption)
-                .opacity(!isCaptioning && !visual.canRecordCaption ? 0.4 : 1)
-                .accessibilityLabel(isCaptioning ? "Finish Voice Caption" : "Record Voice Caption")
-                .accessibilityIdentifier("camera_review_caption_button")
-
-                Button(role: .destructive, action: onDelete) {
-                    Image(systemName: "trash")
-                        .font(.system(size: 15, weight: .semibold))
-                        .foregroundStyle(.white)
-                        .frame(width: 42, height: 42)
-                        .background(Color.white.opacity(0.14), in: Circle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Delete Photo")
-                .accessibilityIdentifier("camera_review_delete")
             }
+            .buttonStyle(.plain)
+            .padding(.leading, 4)
+            .accessibilityHint("Deletes the photo that was just taken")
+            .accessibilityIdentifier("camera_undo_button")
         }
-        .padding(14)
         .foregroundStyle(.white)
-        .yapCameraGlass(in: RoundedRectangle(cornerRadius: 24, style: .continuous))
-        .accessibilityIdentifier("camera_review_card")
-    }
-
-    /// The caption being dictated, the caption, the text in the photo, or that it is being read.
-    @ViewBuilder
-    private var summary: some View {
-        if isCaptioning {
-            Text(visual.captionPartial.isEmpty ? "Listening…" : visual.captionPartial)
-                .font(.footnote)
-                .lineLimit(2)
-                .accessibilityIdentifier("camera_review_caption_partial")
-        } else {
-            if let caption = moment.trimmedCaption {
-                Text(caption)
-                    .font(.footnote.weight(.medium))
-                    .lineLimit(2)
-                    .accessibilityIdentifier("camera_review_caption")
-            }
-            if let text = moment.trimmedOCRText {
-                Text(YapVisualOCRText.preview(text))
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(moment.trimmedCaption == nil ? 2 : 1)
-                    .accessibilityIdentifier("camera_review_ocr")
-            } else if visual.readingIDs.contains(moment.id) {
-                HStack(spacing: 6) {
-                    ProgressView()
-                        .controlSize(.mini)
-                    Text("Reading text…")
-                }
-                .font(.footnote)
-                .foregroundStyle(.secondary)
-            } else if moment.trimmedCaption == nil {
-                Text(moment.kind.readsText ? "No text found" : moment.capturedAt.formatted(date: .omitted, time: .shortened))
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-            }
-        }
+        .padding(.leading, 7)
+        .padding(.trailing, 9)
+        .padding(.vertical, 7)
+        .yapCameraGlass(in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .padding(.horizontal, 16)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("camera_undo_pill")
     }
 }
 

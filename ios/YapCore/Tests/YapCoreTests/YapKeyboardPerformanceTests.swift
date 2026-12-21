@@ -103,27 +103,124 @@ final class YapKeyboardPerformanceTests: XCTestCase {
         // Type 20 ordinary lowercase letters and read both `quickTypeRequest` and
         // `lastKnownCharacterBeforeCursor` after each keystroke (matching `YapKeyboardTypingSession`).
         let letters = Array("elloworldperformance")
+        let interval: TimeInterval = 0.05
         var now: TimeInterval = 1.2
+        var lettersThatReadTheHost = 0
         for ch in letters {
+            let readsBefore = bridge.totalReads
             let result = coordinator.handleCharacter(String(ch), now: now)
             XCTAssertTrue(result.contains(.inserted))
             XCTAssertNotNil(coordinator.quickTypeRequest)
             XCTAssertEqual(coordinator.lastKnownCharacterBeforeCursor, ch)
-            now += 0.05
+            let reads = bridge.totalReads - readsBefore
+            // Never more than 1 `documentIdentifier` + 1 `documentContextBeforeInput` for a key.
+            XCTAssertLessThanOrEqual(reads, 2, "letter \(ch) read the host \(reads) times")
+            if reads > 0 { lettersThatReadTheHost += 1 }
+            now += interval
         }
 
-        // Exactly 1 `documentIdentifier` + 1 `documentContextBeforeInput` read per keystroke,
-        // zero `documentContextAfterInput`, zero `hasText`, zero `selectedText`!
+        // The unified touch path: a letter in running text goes in with ZERO proxy reads
+        // while the host was seen to agree with the shadow. No host callback ever arrives
+        // in this test, so the only reads left are the 350 ms staleness fallback looking
+        // at the host again, and each of those looks is the perf pass's two-read budget:
+        // 1 `documentIdentifier` + 1 `documentContextBeforeInput`, zero
+        // `documentContextAfterInput`, zero `hasText`, zero `selectedText`.
+        let staleLooks = Int((Double(letters.count) * interval / YapTextShadowEngine.laggingHostGrace).rounded(.up))
         XCTAssertEqual(bridge.insertWrites, letters.count)
-        XCTAssertEqual(bridge.documentIdentifierReads, letters.count)
-        XCTAssertEqual(bridge.beforeReads, letters.count)
+        XCTAssertGreaterThan(lettersThatReadTheHost, 0, "a host that never calls back is still looked at")
+        XCTAssertLessThanOrEqual(lettersThatReadTheHost, staleLooks)
+        XCTAssertEqual(bridge.documentIdentifierReads, lettersThatReadTheHost)
+        XCTAssertEqual(bridge.beforeReads, lettersThatReadTheHost)
         XCTAssertEqual(bridge.afterReads, 0, "ordinary letter typing must never read documentContextAfterInput")
         XCTAssertEqual(bridge.hasTextReads, 0, "non-empty prefix must never trigger redundant hasText XPC read")
         XCTAssertEqual(bridge.selectedTextReads, 0, "ordinary letters must never read selectedText")
         XCTAssertLessThanOrEqual(
-            bridge.totalReads, letters.count * 2,
-            "expected <= 2 proxy reads per steady-state letter keystroke, got \(bridge.totalReads) for \(letters.count) keys"
+            bridge.totalReads, staleLooks * 2,
+            "expected zero proxy reads per steady-state letter and <= 2 per staleness look, got \(bridge.totalReads) for \(letters.count) keys"
         )
+    }
+
+    /// With the host calling back after every key, as a real text field does, the touch
+    /// path asks it nothing at all, and what each callback asks stays inside the perf
+    /// pass's budget: the document, the text before the cursor and the selection, once
+    /// each, never `hasText` or the text after the cursor while there is text before it.
+    func testLettersWithHostCallbacksUseZeroTouchPathReadsAndThreeReadCallbacks() {
+        let bridge = CountingTextBridge()
+        let coordinator = YapTypingSessionCoordinator(
+            bridge: bridge,
+            spellChecker: FastNoOpSpellChecker(),
+            traits: YapTextFieldTraits(),
+            now: 1.0
+        )
+        coordinator.quickTypeMode = .deferred
+        _ = coordinator.handleCharacter("h", now: 1.1)
+        _ = coordinator.handleHostCallback(now: 1.105)
+
+        var now: TimeInterval = 1.2
+        for ch in "elloworldperformance" {
+            bridge.resetCounts()
+            _ = coordinator.handleCharacter(String(ch), now: now)
+            XCTAssertNotNil(coordinator.quickTypeRequest)
+            XCTAssertEqual(coordinator.lastKnownCharacterBeforeCursor, ch)
+            XCTAssertEqual(bridge.totalReads, 0, "letter \(ch) read the host on the touch path")
+            XCTAssertEqual(bridge.insertWrites, 1)
+
+            bridge.resetCounts()
+            _ = coordinator.handleHostCallback(now: now + 0.004)
+            XCTAssertEqual(bridge.documentIdentifierReads, 1)
+            XCTAssertEqual(bridge.beforeReads, 1)
+            XCTAssertEqual(bridge.selectedTextReads, 1)
+            XCTAssertEqual(bridge.hasTextReads, 0)
+            XCTAssertEqual(bridge.afterReads, 0)
+            now += 0.12
+        }
+    }
+
+    /// Space, punctuation and Backspace look before they act, and ask nothing twice:
+    /// once the edit is in, what it left is worked out, not read back from the host.
+    func testSpacePunctuationAndBackspaceReadNothingAfterTheirEdit() {
+        let bridge = CountingTextBridge()
+        let coordinator = YapTypingSessionCoordinator(
+            bridge: bridge,
+            spellChecker: FastNoOpSpellChecker(),
+            traits: YapTextFieldTraits(),
+            now: 1.0
+        )
+        coordinator.quickTypeMode = .deferred
+        var now: TimeInterval = 1.1
+        for ch in "hello" {
+            _ = coordinator.handleCharacter(String(ch), now: now)
+            _ = coordinator.handleHostCallback(now: now + 0.004)
+            now += 0.1
+        }
+
+        func budget(_ name: String, _ action: () -> Void) {
+            bridge.resetCounts()
+            action()
+            _ = coordinator.quickTypeRequest
+            _ = coordinator.lastKnownCharacterBeforeCursor
+            XCTAssertLessThanOrEqual(bridge.documentIdentifierReads, 1, name)
+            XCTAssertLessThanOrEqual(bridge.beforeReads, 1, name)
+            XCTAssertLessThanOrEqual(bridge.selectedTextReads, 1, name)
+            XCTAssertEqual(bridge.hasTextReads, 0, name)
+            XCTAssertEqual(bridge.afterReads, 0, name)
+            _ = coordinator.handleHostCallback(now: now + 0.004)
+            now += 0.1
+        }
+
+        budget("space") { _ = coordinator.handleSpace(now: now) }
+        budget("letter after space") { _ = coordinator.handleCharacter("w", now: now) }
+        budget("comma") { _ = coordinator.handleCharacter(",", now: now) }
+        budget("backspace") {
+            _ = coordinator.handleBackspaceDown(now: now)
+            _ = coordinator.handleBackspaceUp(now: now + 0.02)
+        }
+        budget("backspace again") {
+            _ = coordinator.handleBackspaceDown(now: now)
+            _ = coordinator.handleBackspaceUp(now: now + 0.02)
+        }
+        XCTAssertEqual(bridge.text, "Hello ")
+        XCTAssertEqual(coordinator.lastKnownCharacterBeforeCursor, " ")
     }
 
     func testQuickTypeRequestAndHitboxCharacterPerformZeroProxyReadsAfterEdit() {

@@ -39,6 +39,10 @@ public enum YapTouchRole: Equatable, Sendable {
     case layerChord(origin: YapKeyboardLayer)
     case spacebar(isTrackpad: Bool)
     case backspace
+    /// Delete, slid to the left: it takes out a word for every step the finger goes on.
+    case backspaceSweep
+    /// A finger sliding from letter to letter to type a whole word.
+    case glide
     /// A character key whose row of alternates is open.
     case alternatePicker
     /// Return, Globe or Mic.
@@ -95,6 +99,20 @@ public struct YapActiveTouch: Equatable, Sendable {
     var trackpadLastX: CGFloat = 0
     /// The Mic key has been held long enough to start a dictation, and is still down.
     var micHoldActive = false
+    /// Space, landed alone: sliding along it moves the cursor at once.
+    var slideCandidate = false
+    /// Delete, landed alone: sliding left from it sweeps whole words.
+    var sweepCandidate = false
+    /// How many words the sweep has taken that it has not put back.
+    var sweepLevel = 0
+    var sweepEnded = false
+    /// A letter, landed alone on the letters layer: it may yet turn out to be a glide.
+    var glideCandidate = false
+    /// Where the finger has been since it landed, while it is a glide or may become one.
+    var glidePath: [CGPoint] = []
+    var glideLength: CGFloat = 0
+    /// Letter keys the finger has been on, its first included.
+    var glideKeys = 0
 
     /// The character key this finger is on.
     public var currentKey: YapKeyID? {
@@ -127,6 +145,28 @@ public enum YapTouchFeedback: Equatable, Sendable {
     case trackpadActivated
     /// A different alternate is selected: selection haptic, no click.
     case alternateSelectionChanged
+    /// Space was slid sideways and moves the cursor from here on: light haptic, no click.
+    case caretSlideActivated
+}
+
+/// Which of the sliding gestures the arbiter looks for. All off unless the surface says
+/// otherwise: they are the user's to switch on in Settings, and a field's to forbid.
+public struct YapTouchGestureOptions: Equatable, Sendable {
+    /// Sliding from letter to letter types a word.
+    public var glide: Bool
+    /// Sliding along Space moves the cursor at once, without the hold.
+    public var spaceSlide: Bool
+    /// Sliding left from Delete takes out whole words, and back right restores them.
+    public var backspaceSweep: Bool
+
+    public init(glide: Bool = false, spaceSlide: Bool = false, backspaceSweep: Bool = false) {
+        self.glide = glide
+        self.spaceSlide = spaceSlide
+        self.backspaceSweep = backspaceSweep
+    }
+
+    public static let none = YapTouchGestureOptions()
+    public static let all = YapTouchGestureOptions(glide: true, spaceSlide: true, backspaceSweep: true)
 }
 
 /// How Shift stands, as far as the keys' labels go. Whoever owns the Shift state sets it on
@@ -211,6 +251,9 @@ public enum YapTouchEffect: Equatable, Sendable {
     /// Stop repeating.
     case backspaceUp(touchID: UInt64)
     case trackpadBegan(touchID: UInt64)
+    /// Space was slid sideways: it is the trackpad from this moment, with no hold. The
+    /// same `trackpadMoved` and `trackpadEnded` follow, and no space is typed.
+    case caretSlideBegan(touchID: UInt64)
     /// The finger moved `deltaX` points sideways since the last report.
     case trackpadMoved(touchID: UInt64, deltaX: CGFloat)
     case trackpadEnded(touchID: UInt64)
@@ -229,6 +272,25 @@ public enum YapTouchEffect: Equatable, Sendable {
     /// layout changed). Nothing is typed by the key; the host decides what becomes of what
     /// was said.
     case micHoldCancelled(touchID: UInt64)
+    /// The finger on Delete slid left. Delete has stopped repeating (`backspaceUp` came
+    /// first) and takes out whole words from here.
+    case backspaceSweepBegan(touchID: UInt64)
+    /// One step further left: take out the word before the cursor.
+    case backspaceSweepDelete(touchID: UInt64)
+    /// One step back to the right: put back the word taken last.
+    case backspaceSweepRestore(touchID: UInt64)
+    /// The sweeping finger lifted, or was taken away. What it took out stays out.
+    case backspaceSweepEnded(touchID: UInt64)
+    /// A finger on a letter turned out to be sliding from key to key. `points` is where it
+    /// has been since it landed. Its keycap is no longer pressed and its callout is gone.
+    case glideBegan(touchID: UInt64, points: [CGPoint])
+    case glideMoved(touchID: UInt64, point: CGPoint)
+    /// The gliding finger lifted, or another finger landed. `points` is its whole path, to
+    /// be read as a word. `fallback` is the key it lifted on, typed instead when the path
+    /// reads as no word at all.
+    case glideEnded(touchID: UInt64, points: [CGPoint], fallback: YapCharacterCommit?)
+    /// The gliding finger left the keyboard or was taken away. Nothing is typed.
+    case glideCancelled(touchID: UInt64)
 }
 
 public extension Sequence where Element == YapTouchEffect {
@@ -274,6 +336,21 @@ public struct YapTouchArbiter: Sendable {
     public static let cancelAbove: CGFloat = 28
     /// A finger this far below the deck has left the keyboard.
     public static let cancelBelow: CGFloat = 36
+    /// How far along Space a finger slides before it moves the cursor, with no hold.
+    public static let spaceSlideThreshold: CGFloat = 10
+    /// How far left of where it landed a finger on Delete slides before it sweeps words.
+    public static let sweepThreshold: CGFloat = 14
+    /// How much further left each next word is.
+    public static let sweepStep: CGFloat = 24
+    /// How far back past a step's edge the finger comes before that step's word returns,
+    /// so a finger resting on the edge does not flick a word in and out.
+    public static let sweepHysteresis: CGFloat = 8
+    /// A finger has to travel further than this, over two letter keys or more, to glide.
+    public static let glideMinimumTravel: CGFloat = 28
+    /// Path points closer together than this are not kept.
+    public static let glideSampleSpacing: CGFloat = 1.5
+    /// The most points one glide keeps. A longer path is thinned to half, as often as needed.
+    public static let glideMaximumSamples = 384
 
     // MARK: State
 
@@ -289,6 +366,9 @@ public struct YapTouchArbiter: Sendable {
     /// How Shift stands. Set it from the Shift state after every change. Within one event
     /// the arbiter works out for itself that a letter uses up `.once`.
     public var shiftMode: YapTouchShiftMode = .off
+    /// The sliding gestures to look for. Read when a finger lands: one that is already
+    /// down keeps what it landed with.
+    public var gestures = YapTouchGestureOptions.none
     /// Fingers that are down, in the order they landed.
     public private(set) var touches: [YapActiveTouch] = []
 
@@ -349,6 +429,25 @@ public struct YapTouchArbiter: Sendable {
 
     public var isTrackpadActive: Bool {
         touches.contains { $0.role == .spacebar(isTrackpad: true) && !$0.cancelled }
+    }
+
+    /// A finger is sliding from letter to letter and has not lifted.
+    public var isGlideActive: Bool {
+        touches.contains { $0.role == .glide && !$0.cancelled && !$0.committed }
+    }
+
+    /// Whether every point of this finger's path matters: it is gliding, or may yet turn
+    /// out to be. The surface then feeds in the touches the system coalesced between two
+    /// events as well, so a path drawn while the main thread was busy keeps its corners.
+    public func tracksPath(of touchID: UInt64) -> Bool {
+        guard let touch = touches.first(where: { $0.id == touchID }), !touch.cancelled, !touch.committed
+        else { return false }
+        return touch.role == .glide || (touch.role == .character && touch.glideCandidate)
+    }
+
+    /// A finger is sweeping words left from Delete.
+    public var isSweepActive: Bool {
+        touches.contains { $0.role == .backspaceSweep && !$0.cancelled && !$0.sweepEnded }
     }
 
     /// When `tick(now:)` next has something to do. Schedule one timer for this.
@@ -537,10 +636,15 @@ public struct YapTouchArbiter: Sendable {
         guard let key = resolution.key else { return effects }
         let isAlone = touches.isEmpty
         let touchID = event.touchID
-        for index in touches.indices {
-            if touches[index].role == .backspace, !touches[index].backspaceEnded, !touches[index].cancelled {
+        for index in touches.indices where !touches[index].cancelled {
+            if touches[index].role == .backspace, !touches[index].backspaceEnded {
                 touches[index].backspaceEnded = true
                 effects.append(.backspaceUp(touchID: touches[index].id))
+            }
+            // A sweep is over when another key is pressed: what it took stays out.
+            if touches[index].role == .backspaceSweep, !touches[index].sweepEnded {
+                touches[index].sweepEnded = true
+                effects.append(.backspaceSweepEnded(touchID: touches[index].id))
             }
         }
 
@@ -573,6 +677,13 @@ public struct YapTouchArbiter: Sendable {
             touch.highlightedKey = key.id
             effects += presentCallout(for: &touch, key: key)
             touch.alternateDeadline = key.hasAlternates ? event.timestamp + Self.alternateDelay : nil
+            // One finger, alone, on a letter of the letters layer: it may be a glide. A
+            // second finger never makes one: it types the first finger's letter at once.
+            if gestures.glide, isAlone, aimed.layer == .letters, key.isLetter {
+                touch.glideCandidate = true
+                touch.glidePath = [point]
+                touch.glideKeys = 1
+            }
             insert(touch)
 
         case .shift:
@@ -601,6 +712,7 @@ public struct YapTouchArbiter: Sendable {
             touch.role = .spacebar(isTrackpad: false)
             touch.highlightedKey = key.id
             touch.trackpadDeadline = isAlone ? event.timestamp + Self.trackpadDelay : nil
+            touch.slideCandidate = gestures.spaceSlide && isAlone
             effects.append(.feedback(.keyDown(.space)))
             effects.append(.highlight(touchID: touchID, key: key.id))
             insert(touch)
@@ -608,6 +720,7 @@ public struct YapTouchArbiter: Sendable {
         case .delete:
             touch.role = .backspace
             touch.highlightedKey = key.id
+            touch.sweepCandidate = gestures.backspaceSweep && isAlone
             effects.append(.feedback(.keyDown(.delete)))
             effects.append(.highlight(touchID: touchID, key: key.id))
             effects.append(.backspaceDown(touchID: touchID))
@@ -642,6 +755,10 @@ public struct YapTouchArbiter: Sendable {
     private mutating func cancelTrackpadCandidacy() {
         for index in touches.indices {
             touches[index].trackpadDeadline = nil
+            // Nor is a key pressed beside another one being slid along.
+            touches[index].slideCandidate = false
+            touches[index].sweepCandidate = false
+            touches[index].glideCandidate = false
         }
     }
 
@@ -667,6 +784,9 @@ public struct YapTouchArbiter: Sendable {
                 }
             case .alternatePicker:
                 effects += commitAlternate(at: index)
+            case .glide:
+                // The word is finished where the finger is: it goes in before the new key.
+                effects += endGlide(at: index)
             case .spacebar(isTrackpad: false):
                 effects += commitSpace(at: index)
             case .action(.return):
@@ -696,7 +816,25 @@ public struct YapTouchArbiter: Sendable {
                 // Still dropped by leaving the keyboard, like any held key.
                 return hasLeftKeyboard(event.point) ? cancelTouch(at: index) : []
             }
-            return retarget(at: index, event: event)
+            guard touches[index].glideCandidate, touches[index].role == .character else {
+                return retarget(at: index, event: event)
+            }
+            appendGlidePoint(snapshot.clampedToDeck(event.point), at: index)
+            var effects = retarget(at: index, event: event)
+            // Still a letter under the finger, on a second key or further, and further
+            // along than a tap ever slips: it is a glide from here.
+            if !touches[index].cancelled, touches[index].role == .character,
+               touches[index].glideKeys >= 2, touches[index].glideLength > Self.glideMinimumTravel {
+                effects += beginGlide(at: index)
+            }
+            return effects
+
+        case .glide:
+            guard !touches[index].committed else { return [] }
+            if hasLeftKeyboard(event.point) { return cancelTouch(at: index) }
+            let point = snapshot.clampedToDeck(event.point)
+            guard appendGlidePoint(point, at: index) else { return [] }
+            return [.glideMoved(touchID: touches[index].id, point: point)]
 
         case .alternatePicker:
             guard !touches[index].committed, let ribbon = touches[index].ribbon else { return [] }
@@ -730,15 +868,49 @@ public struct YapTouchArbiter: Sendable {
             guard !touches[index].committed else { return [] }
             if hasLeftKeyboard(event.point) { return cancelTouch(at: index) }
             let began = touches[index].beganPoint
-            let travel = ((event.point.x - began.x) * (event.point.x - began.x)
-                + (event.point.y - began.y) * (event.point.y - began.y)).squareRoot()
-            if travel > Self.trackpadSlop {
+            let dx = event.point.x - began.x
+            let dy = event.point.y - began.y
+            if touches[index].slideCandidate, abs(dx) >= Self.spaceSlideThreshold, abs(dx) >= abs(dy) {
+                // Slid along the key: the cursor moves from here, with no hold to wait out.
+                // What the finger travels from this point on is what moves it.
+                let touchID = touches[index].id
+                touches[index].slideCandidate = false
                 touches[index].trackpadDeadline = nil
+                touches[index].role = .spacebar(isTrackpad: true)
+                touches[index].trackpadLastX = event.point.x
+                touches[index].highlightedKey = nil
+                return [
+                    .feedback(.caretSlideActivated),
+                    .highlight(touchID: touchID, key: nil),
+                    .keycapLabelsDimmed(true),
+                    .caretSlideBegan(touchID: touchID)
+                ]
+            }
+            if (dx * dx + dy * dy).squareRoot() > Self.trackpadSlop {
+                // Drifted off, up or down: neither held still nor slid along.
+                touches[index].trackpadDeadline = nil
+                touches[index].slideCandidate = false
             }
             return []
 
         case .backspace:
-            return []
+            guard touches[index].sweepCandidate, !touches[index].backspaceEnded else { return [] }
+            let began = touches[index].beganPoint
+            let left = began.x - event.point.x
+            guard left >= Self.sweepThreshold, left >= abs(event.point.y - began.y) else { return [] }
+            // Slid left off the key: no more repeating, whole words from here.
+            let touchID = touches[index].id
+            touches[index].sweepCandidate = false
+            touches[index].backspaceEnded = true
+            touches[index].role = .backspaceSweep
+            touches[index].sweepLevel = 0
+            var effects: [YapTouchEffect] = [.backspaceUp(touchID: touchID), .backspaceSweepBegan(touchID: touchID)]
+            effects += sweepSteps(at: index, left: left)
+            return effects
+
+        case .backspaceSweep:
+            guard !touches[index].sweepEnded else { return [] }
+            return sweepSteps(at: index, left: touches[index].beganPoint.x - event.point.x)
 
         case .action(let keyID):
             guard !touches[index].committed else { return [] }
@@ -752,6 +924,82 @@ public struct YapTouchArbiter: Sendable {
             if !inside { touches[index].longPressDeadline = nil }
             return [.highlight(touchID: touches[index].id, key: inside ? keyID : nil)]
         }
+    }
+
+    /// Moves a sweep to the step the finger is on: one word out for each step further left
+    /// than it was, one word back for each step it has come back.
+    private mutating func sweepSteps(at index: Int, left: CGFloat) -> [YapTouchEffect] {
+        let touchID = touches[index].id
+        var level = touches[index].sweepLevel
+        var effects: [YapTouchEffect] = []
+        while left >= Self.sweepThreshold + Self.sweepStep * CGFloat(level) {
+            level += 1
+            effects.append(.backspaceSweepDelete(touchID: touchID))
+        }
+        while level > 0, left < Self.sweepThreshold + Self.sweepStep * CGFloat(level - 1) - Self.sweepHysteresis {
+            level -= 1
+            effects.append(.backspaceSweepRestore(touchID: touchID))
+        }
+        touches[index].sweepLevel = level
+        return effects
+    }
+
+    /// Adds a point to a finger's path. Returns whether it was far enough from the last
+    /// one to keep.
+    @discardableResult
+    private mutating func appendGlidePoint(_ point: CGPoint, at index: Int) -> Bool {
+        guard let last = touches[index].glidePath.last else {
+            touches[index].glidePath = [point]
+            return true
+        }
+        let step = ((point.x - last.x) * (point.x - last.x) + (point.y - last.y) * (point.y - last.y)).squareRoot()
+        guard step >= Self.glideSampleSpacing else { return false }
+        touches[index].glidePath.append(point)
+        touches[index].glideLength += step
+        if touches[index].glidePath.count > Self.glideMaximumSamples {
+            // A very long scribble: every other point goes, the two ends stay.
+            let path = touches[index].glidePath
+            var thinned: [CGPoint] = []
+            thinned.reserveCapacity(path.count / 2 + 2)
+            for offset in stride(from: 0, to: path.count, by: 2) {
+                thinned.append(path[offset])
+            }
+            if path.count % 2 == 0, let end = path.last { thinned.append(end) }
+            touches[index].glidePath = thinned
+        }
+        return true
+    }
+
+    /// A letter finger has turned out to be a glide: its keycap is let go, its callout and
+    /// its wait for alternates are dropped, and the path so far is handed over.
+    private mutating func beginGlide(at index: Int) -> [YapTouchEffect] {
+        let touchID = touches[index].id
+        var effects = clearPresentation(at: index, linger: 0)
+        touches[index].role = .glide
+        touches[index].glideCandidate = false
+        touches[index].alternateDeadline = nil
+        touches[index].currentSpec = nil
+        effects.append(.glideBegan(touchID: touchID, points: touches[index].glidePath))
+        return effects
+    }
+
+    /// The glide is over and its path is to be read as a word.
+    private mutating func endGlide(at index: Int) -> [YapTouchEffect] {
+        let touch = touches[index]
+        touches[index].committed = true
+        var fallback: YapCharacterCommit?
+        if let end = touch.glidePath.last, let key = snapshot.hitKey(at: end),
+           key.role == .character, let base = key.output {
+            fallback = YapCharacterCommit(
+                touchID: touch.id, key: key.id, text: key.output(shifted: touch.uppercase) ?? base, base: base
+            )
+        }
+        // A word uses up a one-letter Shift, as a letter does.
+        if shiftMode == .once, !isShiftHeld {
+            shiftMode = .off
+        }
+        hitboxContext.wordState = .unknown
+        return [.glideEnded(touchID: touch.id, points: touch.glidePath, fallback: fallback)]
     }
 
     /// The part of a keycap a sliding finger must reach before the key takes it: the drawn
@@ -804,6 +1052,7 @@ public struct YapTouchArbiter: Sendable {
         let touchID = touches[index].id
         var effects: [YapTouchEffect] = []
         if target.role == .character {
+            if target.isLetter { touches[index].glideKeys += 1 }
             touches[index].currentSpec = target
             touches[index].highlightedKey = target.id
             effects.append(.highlight(touchID: touchID, key: target.id))
@@ -890,6 +1139,19 @@ public struct YapTouchArbiter: Sendable {
                 // Whatever came after this finger in `touches` now starts at `index`.
                 handBackLayer(origin, youngerFrom: index, cause: .chordEnded)
             }
+
+        case .glide:
+            if !touch.committed {
+                effects += endGlide(at: index)
+            }
+            touches.remove(at: index)
+
+        case .backspaceSweep:
+            effects += clearPresentation(at: index, linger: 0)
+            if !touch.sweepEnded {
+                effects.append(.backspaceSweepEnded(touchID: touch.id))
+            }
+            touches.remove(at: index)
 
         case .spacebar(isTrackpad: true):
             touches.remove(at: index)
@@ -1060,6 +1322,8 @@ public struct YapTouchArbiter: Sendable {
                         effects.append(.dismissCallout(touchID: touchID, linger: 0))
                     }
                     touches[index].role = .alternatePicker
+                    touches[index].glideCandidate = false
+                    touches[index].glidePath = []
                     touches[index].alternateOpened = true
                     touches[index].ribbon = ribbon
                     touches[index].ribbonSelection = ribbon.defaultIndex
@@ -1109,6 +1373,8 @@ public struct YapTouchArbiter: Sendable {
         var effects = clearPresentation(at: index, linger: 0)
         touches[index].cancelled = true
         touches[index].currentSpec = nil
+        touches[index].glideCandidate = false
+        touches[index].glidePath = []
         touches[index].alternateDeadline = nil
         touches[index].trackpadDeadline = nil
         touches[index].longPressDeadline = nil
@@ -1122,6 +1388,16 @@ public struct YapTouchArbiter: Sendable {
         case .spacebar(isTrackpad: true):
             effects.append(.trackpadEnded(touchID: touch.id))
             effects.append(.keycapLabelsDimmed(false))
+        case .backspaceSweep:
+            // The words it took are already out: the sweep ends as if the finger lifted.
+            if !touch.sweepEnded {
+                touches[index].sweepEnded = true
+                effects.append(.backspaceSweepEnded(touchID: touch.id))
+            }
+        case .glide:
+            if !touch.committed {
+                effects.append(.glideCancelled(touchID: touch.id))
+            }
         case .layerChord(let origin):
             // The layer changed when the key went down. Cancelling takes that back.
             handBackLayer(origin, youngerFrom: index + 1, cause: .cancelled)

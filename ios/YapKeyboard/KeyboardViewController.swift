@@ -41,10 +41,11 @@ final class KeyboardExtensionViewModel: ObservableObject {
     var insertText: ((String) -> Bool)?
     /// Which document the cursor is in right now, and the text in front of it.
     var currentAnchor: (() -> YapDocumentAnchor)?
+    /// Only which document the cursor is in. Asked for every key that is typed, where
+    /// the whole anchor, with the text before the cursor and its hash, would be wasted.
+    var currentDocumentID: (() -> String?)?
     /// The text in front of the cursor, as the app hands it to the keyboard.
     var contextBeforeInput: (() -> String?)?
-    /// Reads only the focused document identifier without touching text context or traits.
-    var currentDocumentID: (() -> String?)?
     /// The keyboard preferences are not what they were: the typing session takes them.
     /// Handed the ones that were in effect before.
     var onKeyboardPreferencesChanged: ((_ previous: YapKeyboardPreferences) -> Void)?
@@ -1144,6 +1145,11 @@ final class KeyboardViewController: UIInputViewController {
     /// `viewDidLoad`. The host reads that and sizes itself, and so the root's frame, to it.
     override func loadView() {
         super.loadView()
+        // `.keyboard`, as before. On an iPhone 16 Pro on iOS 27 the glass sheet behind
+        // Yap's keys and behind the system keyboard's read the same to the pixel,
+        // `RGB(32, 32, 32)` with the same rim: this style puts nothing of its own over the
+        // system's glass. What made Yap look more solid was the keys' own fill
+        // (`YapKeyboardSurfacePalette.GlassKeyFill`), not the view they sit in.
         let root = YapAudibleInputView(frame: .zero, inputViewStyle: .keyboard)
         // Let the height constraint size the keyboard instead of the system default, which
         // is what clipped the top and bottom rows before.
@@ -1151,7 +1157,9 @@ final class KeyboardViewController: UIInputViewController {
         // What the host sets as well. Said here so that the root follows whatever it is
         // put in from the first frame it is given, whichever host that is.
         root.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-        root.backgroundColor = .clear
+        // Nothing of Yap's is painted behind the keys: the system's glass is the backdrop.
+        root.backgroundColor = YapKeyboardSurfacePalette.touchCatchingClear
+        root.isOpaque = false
         // A callout over the top row of keys reaches above the keyboard's own bounds.
         root.clipsToBounds = false
         inputView = root

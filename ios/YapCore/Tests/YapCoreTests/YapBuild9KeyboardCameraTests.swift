@@ -1090,9 +1090,11 @@ final class YapBuild9KeyboardCameraTests: XCTestCase {
         XCTAssertEqual(info["CFBundleDisplayName"] as? String, "Yap")
         XCTAssertFalse((info["NSCameraUsageDescription"] as? String ?? "").isEmpty)
 
-        // The same App Group as the app and the other extensions.
+        // A locked-camera extension runs while the device is locked and cannot access the
+        // shared App Group container: it writes only to `session.sessionContentURL` and reads
+        // `CameraCaptureIntent.appContext`, so its entitlements stay free of App Groups.
         let entitlements = try plist("YapLockedCameraCapture/YapLockedCameraCapture.entitlements")
-        XCTAssertEqual(entitlements["com.apple.security.application-groups"] as? [String], ["group.com.yap-dictate.app"])
+        XCTAssertNil(entitlements["com.apple.security.application-groups"])
         for other in ["Yap/Yap.entitlements", "YapKeyboard/YapKeyboard.entitlements", "YapLiveActivity/YapLiveActivity.entitlements"] {
             let groups = try plist(other)["com.apple.security.application-groups"] as? [String]
             XCTAssertEqual(groups, ["group.com.yap-dictate.app"], other)

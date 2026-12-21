@@ -3,8 +3,8 @@ import SwiftUI
 import WidgetKit
 import YapCore
 
-/// "Yap Snap": a control for Control Center, the Lock Screen's bottom corners and the
-/// Action Button, next to Yap Dictate and Yap Meeting.
+/// "Snap Whiteboard": a control for Control Center, the Lock Screen's bottom corners and
+/// the Action Button, next to Dictate and Record Meeting.
 ///
 /// A button, where the other two are toggles: there is nothing to show as on or off. It
 /// runs `YapCaptureVisualNoteIntent`, which opens Yap straight into its camera, ready to
@@ -22,10 +22,10 @@ struct YapCameraControl: ControlWidget {
     var body: some ControlWidgetConfiguration {
         StaticControlConfiguration(kind: Self.kind) {
             ControlWidgetButton(action: YapCaptureVisualNoteIntent()) {
-                Label("Snap Note", systemImage: "camera.viewfinder")
+                Label("Snap Whiteboard", systemImage: "camera.viewfinder")
             }
         }
-        .displayName("Yap Snap")
-        .description("Open Yap to capture a whiteboard, slide, or ambient moment with text recognition.")
+        .displayName("Snap Whiteboard")
+        .description("Open the camera to capture a whiteboard, slide, or ambient moment with text recognition.")
     }
 }

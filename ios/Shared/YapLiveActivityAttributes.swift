@@ -354,7 +354,7 @@ extension YapStartMeetingLiveIntent: AudioRecordingIntent {}
 
 /// "Stop": ends the session the Live Activity is showing.
 struct YapStopSessionIntent: LiveActivityIntent {
-    static let title: LocalizedStringResource = "Stop Yap Session"
+    static let title: LocalizedStringResource = "Stop Session"
     static let description = IntentDescription("Stops Ambient Listening, the meeting recording or the keyboard voice bridge.")
     static let isDiscoverable: Bool = false
 
@@ -415,8 +415,7 @@ struct YapRemoteSessionControlIntent: LiveActivityIntent {
 
 // MARK: - Dictation in the Dynamic Island
 
-/// "Dictate & Copy with Yap": the Action Button, the Yap Dictate control and the Shortcuts
-/// action. The first press starts recording in the background with only the Dynamic Island
+/// "Quick Dictate": the Action Button, the Dictate control and the Shortcuts action. The first press starts recording in the background with only the Dynamic Island
 /// showing; a second press (or Done) cleans the text up, copies it, saves it to history and
 /// types it where it is wanted: into the app on screen through Yap Keyboard, or on the
 /// paired Mac.
@@ -429,9 +428,9 @@ struct YapRemoteSessionControlIntent: LiveActivityIntent {
 /// action. iOS runs `perform()` in the Yap app process: that is what `LiveActivityIntent`
 /// and `AudioRecordingIntent` (below) ask for.
 struct YapQuickDictateIntent: LiveActivityIntent {
-    static let title: LocalizedStringResource = "Dictate & Copy with Yap"
+    static let title: LocalizedStringResource = "Quick Dictate"
     static let description = IntentDescription(
-        "Listens in a Live Activity without opening Yap, cleans up what you said, copies it to the clipboard, saves it to Yap's history, and pastes it on your paired computer when it's in reach. Run it again to finish.",
+        "Listens in a Live Activity without opening the app, cleans up what you said, copies it to the clipboard, saves it to history, and pastes it on your paired computer when it's in reach. Run it again to finish.",
         categoryName: "Dictation"
     )
     /// Never brings Yap forward: whatever app is on screen stays there.
@@ -462,12 +461,12 @@ struct YapQuickDictateIntent: LiveActivityIntent {
 @available(iOS 18.0, *)
 extension YapQuickDictateIntent: AudioRecordingIntent {}
 
-/// What the Yap Dictate control runs: the same dictation, told whether to start or finish
+/// What the Dictate control runs: the same dictation, told whether to start or finish
 /// so the control can show which of the two it is in.
 @available(iOS 18.0, *)
 struct YapSetDictationIntent: SetValueIntent, LiveActivityIntent, AudioRecordingIntent {
-    static let title: LocalizedStringResource = "Set Yap Dictation"
-    static let description = IntentDescription("Starts a Yap dictation in a Live Activity, or finishes the one that is running.")
+    static let title: LocalizedStringResource = "Set Dictation"
+    static let description = IntentDescription("Starts a dictation in a Live Activity, or finishes the one that is running.")
     static let isDiscoverable: Bool = false
     static let openAppWhenRun: Bool = false
 
@@ -558,15 +557,15 @@ struct YapTogglePauseSessionLiveIntent: LiveActivityIntent {
     }
 }
 
-/// What the Yap Meeting control runs: starts recording a meeting with only the Live
+/// What the Record Meeting control runs: starts recording a meeting with only the Live
 /// Activity showing, or stops and saves the one that is running.
 ///
 /// Like every App Intent here, its title and description must not name a product or
 /// feature of the platform's maker (ITMS-90626).
 @available(iOS 18.0, *)
 struct YapSetMeetingIntent: SetValueIntent, LiveActivityIntent, AudioRecordingIntent {
-    static let title: LocalizedStringResource = "Set Yap Meeting Recording"
-    static let description = IntentDescription("Starts recording a meeting with Yap in a Live Activity, or stops and saves the one that is running.")
+    static let title: LocalizedStringResource = "Set Meeting Recording"
+    static let description = IntentDescription("Starts recording a meeting in a Live Activity, or stops and saves the one that is running.")
     static let isDiscoverable: Bool = false
     static let openAppWhenRun: Bool = false
 
@@ -605,8 +604,8 @@ struct YapSetMeetingIntent: SetValueIntent, LiveActivityIntent, AudioRecordingIn
 /// feature of the platform's maker (ITMS-90626).
 @available(iOS 18.0, *)
 struct YapSetAmbientIntent: SetValueIntent, LiveActivityIntent, AudioRecordingIntent {
-    static let title: LocalizedStringResource = "Set Yap Ambient Listening"
-    static let description = IntentDescription("Turns Ambient Listening on with Yap in a Live Activity, or turns it off again.")
+    static let title: LocalizedStringResource = "Set Ambient Listening"
+    static let description = IntentDescription("Turns Ambient Listening on in a Live Activity, or turns it off again.")
     static let isDiscoverable: Bool = false
     static let openAppWhenRun: Bool = false
 
@@ -655,8 +654,8 @@ enum YapToggleActionOption: String, AppEnum {
     }
 }
 
-/// "Toggle Ambient Listening": the Shortcuts action, and so anything a shortcut can be
-/// put on. Turns Ambient Listening on in the background with only its Live Activity
+/// "Ambient Listening": the Shortcuts action, and so anything a shortcut can be put on.
+/// Its Action parameter says Toggle, Start or Stop. Turns Ambient Listening on in the background with only its Live Activity
 /// showing, or off again; Yap stays closed.
 ///
 /// Stop (and a toggle that stops) only ever ends Ambient Listening, never a meeting that
@@ -666,7 +665,7 @@ enum YapToggleActionOption: String, AppEnum {
 /// `perform()` in the Yap app process: that is what `LiveActivityIntent` and
 /// `AudioRecordingIntent` (below) ask for.
 struct YapToggleAmbientIntent: LiveActivityIntent {
-    static let title: LocalizedStringResource = "Toggle Ambient Listening"
+    static let title: LocalizedStringResource = "Ambient Listening"
     static let description = IntentDescription(
         "Starts, stops, or toggles Ambient Listening in the background with a Live Activity.",
         categoryName: "Ambient"
@@ -718,7 +717,8 @@ struct YapToggleAmbientIntent: LiveActivityIntent {
 @available(iOS 18.0, *)
 extension YapToggleAmbientIntent: AudioRecordingIntent {}
 
-/// "Toggle Meeting Notes": the Shortcuts action for a meeting recording. Starts one in
+/// "Record Meeting": the Shortcuts action for a meeting recording. Its Action parameter
+/// says Toggle, Start or Stop. Starts one in
 /// the background with only its Live Activity showing, or stops and saves the one that is
 /// running; Yap stays closed.
 ///
@@ -726,7 +726,7 @@ extension YapToggleAmbientIntent: AudioRecordingIntent {}
 /// Ambient already has, exactly like "Meeting" on the Ambient Live Activity
 /// (`YapStartMeetingLiveIntent`). Stopping it leaves Ambient Listening on.
 struct YapToggleMeetingIntent: LiveActivityIntent {
-    static let title: LocalizedStringResource = "Toggle Meeting Notes"
+    static let title: LocalizedStringResource = "Record Meeting"
     static let description = IntentDescription(
         "Starts, stops, or toggles meeting recording and notes in the background with a Live Activity.",
         categoryName: "Meetings"
@@ -743,7 +743,7 @@ struct YapToggleMeetingIntent: LiveActivityIntent {
     var action: YapToggleActionOption
 
     static var parameterSummary: some ParameterSummary {
-        Summary("\(\.$action) Meeting Notes")
+        Summary("\(\.$action) Meeting Recording")
     }
 
     init() {}

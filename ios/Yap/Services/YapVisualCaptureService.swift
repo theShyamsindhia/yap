@@ -179,6 +179,8 @@ final class YapVisualCaptureService: ObservableObject {
         case ambientTab = "ambient_tab"
         case intent
         case link
+        /// "Open Yap" in the locked camera.
+        case lockedCamera = "locked_camera"
     }
 
     func openCamera(from source: CameraSource) {
@@ -201,11 +203,16 @@ final class YapVisualCaptureService: ObservableObject {
     /// Stores what the camera just took and returns the new moment, already in the timeline.
     /// Its text is read afterwards and arrives through `moments`. `nil` when the data is
     /// not a photo or could not be written.
+    ///
+    /// - Parameter capturedAt: when the photo was taken, for one that was not taken just
+    ///   now: a photo from the locked camera is brought in the next time Yap runs, and
+    ///   belongs in the timeline where it was taken. `nil` is now.
     @discardableResult
     func capture(
         photoData: Data,
         kind: YapVisualMomentKind,
-        useAsDayCover: Bool = false
+        useAsDayCover: Bool = false,
+        capturedAt: Date? = nil
     ) async -> YapVisualMoment? {
         let startedAt = Date()
         let meetingId = app?.activeMeeting?.id
@@ -224,7 +231,7 @@ final class YapVisualCaptureService: ObservableObject {
         }
 
         let moment = YapVisualMoment(
-            capturedAt: startedAt,
+            capturedAt: capturedAt ?? startedAt,
             kind: kind,
             meetingId: meetingId,
             useAsDayCover: useAsDayCover || kind == .dayCover,

@@ -465,7 +465,8 @@ final class YapBuild8IntegrationTests: XCTestCase {
         XCTAssertTrue(keyboard.contains("observe(.keyboardPreferencesChanged) { $0.reloadKeyboardPreferences() }"))
         XCTAssertTrue(keyboard.contains("self.keyboardPreferences = store.loadKeyboardPreferences()"))
         let appear = block(in: keyboard, from: "func keyboardWillAppear() {")
-        XCTAssertTrue(appear.contains("reloadKeyboardPreferences()"))
+        // Not a second time within a moment of being built: `launchFreshness`.
+        XCTAssertTrue(appear.contains("reloadKeyboardPreferences(minimumInterval: Self.launchFreshness)"))
         let textChanged = block(in: keyboard, from: "override func textDidChange(_ textInput: UITextInput?) {")
         XCTAssertTrue(textChanged.contains("viewModel.reloadKeyboardPreferences(minimumInterval: Self.preferencesReloadInterval)"))
         let willAppear = block(in: keyboard, from: "override func viewWillAppear(_ animated: Bool) {")
@@ -2185,9 +2186,10 @@ final class YapBuild8IntegrationTests: XCTestCase {
                 .filter { $0.hasPrefix("\(key) = ") }
                 .map { String($0.dropFirst(key.count + 3).dropLast()) }
         }
-        // Yap, Yap Keyboard, the widget extension and the tests, Debug and Release.
-        XCTAssertEqual(values(of: "MARKETING_VERSION"), Array(repeating: "0.1.87", count: 8))
-        XCTAssertEqual(values(of: "CURRENT_PROJECT_VERSION"), Array(repeating: "8", count: 8))
+        // Yap, Yap Keyboard, the widget extension, the tests and, since Build 9, the locked
+        // camera extension, Debug and Release.
+        XCTAssertEqual(values(of: "MARKETING_VERSION"), Array(repeating: "0.1.87", count: 10))
+        XCTAssertEqual(values(of: "CURRENT_PROJECT_VERSION"), Array(repeating: "8", count: 10))
         XCTAssertEqual(YapChangelog.latest?.label, "0.1.87 (8)")
     }
 
@@ -2303,19 +2305,23 @@ final class YapBuild8IntegrationTests: XCTestCase {
                 $0.components(separatedBy: "\"").first
             }
         }
-        XCTAssertEqual(names("controls"), ["Yap Dictate", "Yap Meeting", "Yap Ambient", "Yap Snap"])
+        // Build 9 took "Yap" off the front of each: the system lists them under Yap already.
+        XCTAssertEqual(names("controls"), ["Dictate", "Record Meeting", "Ambient", "Snap Whiteboard"])
         XCTAssertEqual(names("widgets"), [
             "Yap Launchpad", "Quick Catch-Up", "Recent Dictations", "Today\u{2019}s Vibe", "Voice Rhythm",
             "Visual Notes", "Compute & Sync"
         ])
         XCTAssertEqual(names("shortcuts"), [
-            "Dictate & Copy", "Dictation Screen", "Quick Catch-Up", "Toggle Ambient Listening",
-            "Toggle Meeting Notes", "Snap Whiteboard"
+            "Quick Dictate", "Dictate in App", "Catch Up", "Ambient Listening", "Record Meeting", "Snap Whiteboard"
         ])
 
         // They are the ones the extension and the app really declare.
+        let controlFiles = [
+            "Dictate": "YapDictateControl", "Record Meeting": "YapMeetingControl",
+            "Ambient": "YapAmbientControl", "Snap Whiteboard": "YapCameraControl"
+        ]
         for control in names("controls") {
-            let file = "YapLiveActivity/\(control.replacingOccurrences(of: " ", with: "").replacingOccurrences(of: "Snap", with: "Camera"))Control.swift"
+            let file = "YapLiveActivity/\(try XCTUnwrap(controlFiles[control], control)).swift"
             XCTAssertTrue(code(try source(file)).contains(".displayName(\"\(control)\")"), control)
         }
         let widgetFolder = ios.appendingPathComponent("YapLiveActivity/Widgets")
@@ -2330,7 +2336,7 @@ final class YapBuild8IntegrationTests: XCTestCase {
         let shortcuts = code(try source("Yap/Intents/YapActionButtonIntents.swift"))
         XCTAssertEqual(shortcuts.components(separatedBy: "AppShortcut(\n").count - 1, 6)
         let shared = code(try source("Shared/YapLiveActivityAttributes.swift"))
-        XCTAssertTrue(shared.contains("static let title: LocalizedStringResource = \"Toggle Ambient Listening\""))
-        XCTAssertTrue(shared.contains("static let title: LocalizedStringResource = \"Toggle Meeting Notes\""))
+        XCTAssertTrue(shared.contains("static let title: LocalizedStringResource = \"Ambient Listening\""))
+        XCTAssertTrue(shared.contains("static let title: LocalizedStringResource = \"Record Meeting\""))
     }
 }

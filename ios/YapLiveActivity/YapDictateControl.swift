@@ -3,7 +3,7 @@ import SwiftUI
 import WidgetKit
 import YapCore
 
-/// "Yap Dictate": a control for the Action Button (Settings → Action Button → Controls),
+/// "Dictate": a control for the Action Button (Settings → Action Button → Controls),
 /// Control Center and the Lock Screen's bottom corners, where it sits like the flashlight.
 ///
 /// A toggle, so it shows what Yap is doing: off while idle, lit while a dictation is being
@@ -14,6 +14,10 @@ import YapCore
 ///
 /// Whether a dictation is running is read from the App Group, where Yap writes it; Yap
 /// asks for the control to be redrawn each time that changes.
+///
+/// The system lists it under Yap, so its name does not say Yap again. App Store Connect
+/// rejects a build (ITMS-90626) whose intent or control names a product or feature of the
+/// platform, so the words here stay generic.
 @available(iOS 18.0, *)
 struct YapDictateControl: ControlWidget {
     static let kind = YapControlKind.dictate
@@ -21,7 +25,7 @@ struct YapDictateControl: ControlWidget {
     var body: some ControlWidgetConfiguration {
         StaticControlConfiguration(kind: Self.kind, provider: Provider()) { isDictating in
             ControlWidgetToggle(
-                "Yap Dictate",
+                "Dictate",
                 isOn: isDictating,
                 action: YapSetDictationIntent()
             ) { isOn in
@@ -31,8 +35,8 @@ struct YapDictateControl: ControlWidget {
             }
             .tint(.orange)
         }
-        .displayName("Yap Dictate")
-        .description("Dictate from a Live Activity without opening Yap. Turn it off to finish: the text is copied and pasted on your paired computer.")
+        .displayName("Dictate")
+        .description("Dictate from a Live Activity without opening the app. Turn it off to finish: the text is copied and pasted on your paired computer.")
     }
 
     struct Provider: ControlValueProvider {

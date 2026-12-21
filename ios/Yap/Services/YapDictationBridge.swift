@@ -770,6 +770,12 @@ final class YapAppModel: ObservableObject {
 
         switch host {
         case "dictate":
+            if YapKeyboardWakeLink.request(from: url) == .wakeOnly {
+                // Yap Keyboard asked for the microphone and nothing else (`wake=1`): warm
+                // the bridge and show the way back. See `YapKeyboardWakeReturn.swift`.
+                handleKeyboardWake()
+                break
+            }
             selectedTab = .dictate
             if value("source") == "keyboard" {
                 // Cold wake from Yap Keyboard: take the microphone now, keep it warm, and let

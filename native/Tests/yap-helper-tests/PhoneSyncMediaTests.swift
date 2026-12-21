@@ -1121,7 +1121,7 @@ final class PhoneSyncMediaTests: XCTestCase {
         XCTAssertEqual(try permissions(coverURL), 0o600)
 
         // The Mac's own Home and History read it as the day's cover, colours and all.
-        let home = try XCTUnwrap(HomeDayCoverEvolution.cachedCover(forDayKey: today, directory: rig.covers))
+        let home = try XCTUnwrap(HomeDayCoverEvolution.cachedCover(forDayKey: today, directory: rig.covers, vault: .init(ambientVaultLocked: false)))
         XCTAssertEqual(home.url.lastPathComponent, coverName)
         XCTAssertEqual(home.entry.captionLine, "Monsoon over the lake")
         XCTAssertEqual(home.entry.reason, "Photo from iPhone")
@@ -2504,7 +2504,7 @@ final class PhoneSyncMediaTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: rig.root.appendingPathComponent(today).path), "not even its folder")
         XCTAssertEqual(files(under: rig.covers), [], "no cover image, no colours, no manifest")
         XCTAssertNil(PhoneSyncMediaDayCover.manifest(dayKey: today, directory: rig.covers))
-        XCTAssertNil(HomeDayCoverEvolution.cachedCover(forDayKey: today, directory: rig.covers))
+        XCTAssertNil(HomeDayCoverEvolution.cachedCover(forDayKey: today, directory: rig.covers, vault: .init(ambientVaultLocked: false)))
         XCTAssertEqual(rig.box.coverChanges, [], "Home was never told of a cover")
         let nothing = try await vibes(rig, token: token)
         XCTAssertEqual(nothing.days, [])
@@ -3047,7 +3047,7 @@ final class PhoneSyncMediaTests: XCTestCase {
             XCTAssertTrue(FileManager.default.fileExists(atPath: rig.covers.appendingPathComponent(version.fileName).path))
         }
         XCTAssertEqual(
-            HomeDayCoverEvolution.cachedCover(forDayKey: today, directory: rig.covers)?.url.lastPathComponent, named.fileName)
+            HomeDayCoverEvolution.cachedCover(forDayKey: today, directory: rig.covers, vault: .init(ambientVaultLocked: false))?.url.lastPathComponent, named.fileName)
         XCTAssertEqual(rig.box.coverChanges, [today], "Home is told what the day shows after all")
 
         // The disk recovers and the same photo is sent again: kept whole, and listed once.

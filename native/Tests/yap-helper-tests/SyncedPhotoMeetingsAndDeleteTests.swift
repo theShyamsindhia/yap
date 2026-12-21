@@ -1361,4 +1361,483 @@ final class SyncedPhotoMeetingsAndDeleteTests: XCTestCase {
         for id in ids { XCTAssertFalse(exists(id), "taken back stays taken back") }
         XCTAssertFalse(FileManager.default.fileExists(atPath: dayDirectory.path))
     }
+
+    // MARK: - 4. What the Ambient Vault keeps off Home, and what `recent.md` stops telling
+
+    private func png(width: Int = 64, height: Int = 32) throws -> Data {
+        let picture = try jpeg(width: width, height: height)
+        let source = try XCTUnwrap(CGImageSourceCreateWithData(picture as CFData, nil))
+        let image = try XCTUnwrap(CGImageSourceCreateImageAtIndex(source, 0, nil))
+        let output = NSMutableData()
+        let destination = try XCTUnwrap(CGImageDestinationCreateWithData(output, UTType.png.identifier as CFString, 1, nil))
+        CGImageDestinationAddImage(destination, image, nil)
+        XCTAssertTrue(CGImageDestinationFinalize(destination))
+        return output as Data
+    }
+
+    private func coverVersion(
+        _ version: Int, day: String, fromAmbient: Bool? = nil, session: String? = nil, caption: String = ""
+    ) throws -> HomeDayCoverVersion {
+        let name = "home-\(day)-\(LocalImageGenerator.landscapeCoverCacheVersion)-v\(version).png"
+        try FileManager.default.createDirectory(at: covers, withIntermediateDirectories: true)
+        try png().write(to: covers.appendingPathComponent(name))
+        return HomeDayCoverVersion(
+            version: version, fileName: name, aesthetic: .default, wordsThen: 200, daypart: .afternoon,
+            reason: fromAmbient == true ? "photo" : "milestone", captionLine: caption,
+            updatedAt: t0.addingTimeInterval(Double(version)), fromAmbient: fromAmbient, ambientSessionId: session)
+    }
+
+    /// Writes a day's manifest whose cover is the last of `versions`.
+    private func writeCovers(day: String, _ versions: [HomeDayCoverVersion]) {
+        var manifest = HomeDayCoverManifest(dayKey: day)
+        manifest.versions = versions
+        manifest.activeVersion = versions.last?.version
+        HomeDayCoverEvolution.saveManifest(manifest, directory: covers)
+    }
+
+    private func vault(locked: Bool, sealing: Set<String> = []) -> HomeCoverVault {
+        HomeCoverVault(ambientVaultLocked: locked, sealingSessionIds: sealing, meetingsRoot: meetings)
+    }
+
+    private func cover(_ day: String, _ vault: HomeCoverVault) -> (version: Int, listed: [Int])? {
+        HomeDayCoverEvolution.cachedCover(forDayKey: day, directory: covers, vault: vault)
+            .map { ($0.entry.version, $0.manifest.versions.map(\.version)) }
+    }
+
+    func testHomeCoverThatIsAnAmbientPhotoIsNotReadWhileTheVaultIsLocked() throws {
+        // A drawn cover, then a photo from an Ambient moment that became the day's cover.
+        writeCovers(day: today, [
+            try coverVersion(1, day: today, caption: "drawn"),
+            try coverVersion(2, day: today, fromAmbient: true, session: "amb-1", caption: "Secret whiteboard"),
+        ])
+        try writeSession(id: "amb-1", start: t0.addingTimeInterval(-900), isAmbient: true)
+
+        let open = try XCTUnwrap(cover(today, vault(locked: false)))
+        XCTAssertEqual(open.version, 2)
+        XCTAssertEqual(open.listed, [1, 2])
+
+        // Locked: the cover cached before the lock is not the one read after it. The day falls
+        // back to the drawn one, and the photo is not among the versions that can be picked.
+        let found = try XCTUnwrap(
+            HomeDayCoverEvolution.cachedCover(forDayKey: today, directory: covers, vault: vault(locked: true)))
+        XCTAssertEqual(found.entry.version, 1)
+        XCTAssertEqual(found.manifest.versions.map(\.version), [1])
+        XCTAssertEqual(found.manifest.currentEntry?.version, 1)
+        XCTAssertTrue(found.url.lastPathComponent.hasSuffix("-v1.png"))
+        XCTAssertFalse(found.manifest.versions.contains { $0.captionLine.contains("Secret") })
+
+        // A day that has nothing but the photo shows no cover at all.
+        let only = "2027-01-14"
+        writeCovers(day: only, [try coverVersion(1, day: only, fromAmbient: true)])
+        XCTAssertNotNil(cover(only, vault(locked: false)))
+        XCTAssertNil(cover(only, vault(locked: true)))
+
+        // A photo chosen for the day that is no Ambient moment's stays, vault or not.
+        let chosen = "2027-01-13"
+        writeCovers(day: chosen, [try coverVersion(1, day: chosen), try coverVersion(2, day: chosen, caption: "holiday")])
+        XCTAssertEqual(cover(chosen, vault(locked: true))?.version, 2)
+        XCTAssertEqual(cover(chosen, vault(locked: true))?.listed, [1, 2])
+
+        // Nothing on disk was changed by looking: unlocked again, the photo is the cover again.
+        XCTAssertEqual(cover(today, vault(locked: false))?.version, 2)
+    }
+
+    func testHomeCoverOfASealedMomentIsNotReadWhileOtherCoversAre() throws {
+        writeCovers(day: today, [
+            try coverVersion(1, day: today),
+            try coverVersion(2, day: today, fromAmbient: true, session: "amb-open"),
+            try coverVersion(3, day: today, fromAmbient: true, session: "amb-sealed"),
+        ])
+        try writeSession(id: "amb-open", start: t0.addingTimeInterval(-1800), isAmbient: true)
+        let sealed = try writeSession(id: "amb-sealed", start: t0.addingTimeInterval(-900), isAmbient: true)
+        XCTAssertEqual(cover(today, vault(locked: false))?.version, 3)
+
+        // Sealed on disk, the vault switch off: its photo is withheld, the other moment's is not.
+        try seal(sealed)
+        let after = try XCTUnwrap(cover(today, vault(locked: false)))
+        XCTAssertEqual(after.version, 2)
+        XCTAssertEqual(after.listed, [1, 2])
+
+        // A moment being sealed this instant is withheld before its seal is on disk.
+        let sealing = try XCTUnwrap(cover(today, vault(locked: false, sealing: ["amb-open"])))
+        XCTAssertEqual(sealing.version, 1)
+        XCTAssertEqual(sealing.listed, [1])
+
+        // A manifest that names no real session is not given the benefit of the doubt.
+        let odd = "2027-01-12"
+        writeCovers(day: odd, [try coverVersion(1, day: odd, fromAmbient: true, session: "../elsewhere")])
+        XCTAssertNil(cover(odd, vault(locked: false)))
+
+        // The fallback is a cover that is still on disk.
+        try FileManager.default.removeItem(at: covers.appendingPathComponent(try coverVersion(2, day: today).fileName))
+        XCTAssertEqual(cover(today, vault(locked: false))?.version, 1)
+    }
+
+    @MainActor
+    func testStoreClearsAnAmbientHomeCoverAtOnceWhenItsMomentIsSealedOrTheVaultLocks() async throws {
+        let day = HomeDayCoverEvolution.dayKey(for: Date())
+        writeCovers(day: day, [
+            try coverVersion(1, day: day),
+            try coverVersion(2, day: day, fromAmbient: true, session: "amb-1", caption: "Secret whiteboard"),
+        ])
+        let moment = try writeSession(id: "amb-1", start: Date().addingTimeInterval(-900), isAmbient: true)
+        var config = Config()
+        config.ambientEncryptWithSecureEnclave = false
+        let store = AppStore(config: config, state: DaemonState())
+        store.homeCoverRoots = (covers, meetings)
+
+        store.refreshCachedHomeCover()
+        await settle("the photo is Home's cover") { store.homeCoverManifest?.currentEntry?.version == 2 }
+        XCTAssertNotNil(store.homeCoverImage)
+        XCTAssertNotNil(store.homeCoverBackdrop)
+
+        // The moment is being sealed: gone before this returns, with nothing read from disk.
+        let revision = store.homeCoverRevision
+        store.ambientMomentsWillSeal(["amb-1"])
+        XCTAssertNil(store.homeCoverManifest)
+        XCTAssertNil(store.homeCoverImage)
+        XCTAssertNil(store.homeCoverBackdrop)
+        XCTAssertGreaterThan(store.homeCoverRevision, revision, "History's day covers are read again too")
+        // What is read next is the drawn cover, though the seal is not yet on disk.
+        await settle("the drawn cover") { store.homeCoverManifest?.currentEntry?.version == 1 }
+        XCTAssertEqual(store.homeCoverManifest?.versions.map(\.version), [1])
+        XCTAssertNotNil(store.homeCoverBackdrop)
+
+        // Sealed: still the drawn one, and a later read for any reason does not bring it back.
+        try seal(moment)
+        store.ambientMomentsDidSeal(["amb-1"])
+        store.refreshCachedHomeCover()
+        try await Task.sleep(nanoseconds: 300_000_000)
+        XCTAssertEqual(store.homeCoverManifest?.versions.map(\.version), [1])
+
+        // Opened again (Decrypt all): the photo may be the cover again.
+        try FileManager.default.removeItem(at: AmbientVault.envelopeURL(in: moment))
+        store.recheckHomeCoverAgainstVault()
+        await settle("shown again") { store.homeCoverManifest?.currentEntry?.version == 2 }
+
+        // "Lock existing" seals every unsealed moment: every Ambient photo cover leaves at once.
+        store.ambientMomentsWillSeal(nil)
+        XCTAssertNil(store.homeCoverManifest)
+        XCTAssertNil(store.homeCoverImage)
+        XCTAssertNil(store.homeCoverBackdrop)
+        store.ambientMomentsDidSeal(nil)
+        await settle("shown again") { store.homeCoverManifest?.currentEntry?.version == 2 }
+
+        // The Ambient Vault is switched on. The store's own config still says off, as it does
+        // when the switch is changed outside Settings: what the app says is what counts, now
+        // and for every later read.
+        guard AmbientVault.isHardwareAvailable else { return }
+        store.recheckHomeCoverAgainstVault(ambientVaultOn: true)
+        XCTAssertNil(store.homeCoverManifest)
+        XCTAssertNil(store.homeCoverImage)
+        XCTAssertNil(store.homeCoverBackdrop)
+        await settle("the drawn cover") { store.homeCoverManifest?.currentEntry?.version == 1 }
+        store.refreshCachedHomeCover()
+        try await Task.sleep(nanoseconds: 300_000_000)
+        XCTAssertEqual(store.homeCoverManifest?.versions.map(\.version), [1], "a later read is held to the lock too")
+        XCTAssertTrue(store.homeCoverVault().ambientVaultLocked)
+
+        store.recheckHomeCoverAgainstVault(ambientVaultOn: false)
+        await settle("unlocked") { store.homeCoverManifest?.currentEntry?.version == 2 }
+    }
+
+    @MainActor
+    func testStoreKeepsAHomeCoverThatIsNotAmbientsWhenTheVaultLocks() async throws {
+        let day = HomeDayCoverEvolution.dayKey(for: Date())
+        writeCovers(day: day, [try coverVersion(1, day: day), try coverVersion(2, day: day, caption: "holiday")])
+        let store = AppStore(config: Config(), state: DaemonState())
+        store.homeCoverRoots = (covers, meetings)
+        store.refreshCachedHomeCover()
+        await settle("loaded") { store.homeCoverManifest?.currentEntry?.version == 2 }
+        let image = store.homeCoverImage
+
+        store.recheckHomeCoverAgainstVault(ambientVaultOn: true)
+        XCTAssertEqual(store.homeCoverManifest?.currentEntry?.version, 2, "not cleared, not even for a frame")
+        XCTAssertTrue(store.homeCoverImage === image)
+        XCTAssertNotNil(store.homeCoverBackdrop)
+        store.ambientMomentsWillSeal(nil)
+        XCTAssertEqual(store.homeCoverManifest?.currentEntry?.version, 2)
+        store.ambientMomentsDidSeal(nil)
+        try await Task.sleep(nanoseconds: 300_000_000)
+        XCTAssertEqual(store.homeCoverManifest?.versions.map(\.version), [1, 2])
+        XCTAssertNotNil(store.homeCoverImage)
+    }
+
+    /// An Ambient session as `recent.md` is written from it: `spokeAgo` seconds ago, or silent.
+    private func ambientDocument(_ id: String, now: Date, spokeAgo: TimeInterval?) -> MeetingTranscriptDocument {
+        let start = now.addingTimeInterval(-3600)
+        let segments = spokeAgo.map { ago in
+            [MeetingSegment(
+                id: "s1", speakerId: "S0", speakerLabel: "S0", start: 3600 - ago - 4, end: 3600 - ago,
+                text: "look at the board", channel: .mic)]
+        } ?? []
+        return MeetingTranscriptDocument(
+            id: id, title: "Ambient", createdAt: ISO8601DateFormatter().string(from: start),
+            captureMode: .singleMic, speakers: [MeetingSpeaker(id: "S0", displayName: "Pooja")], segments: segments)
+    }
+
+    /// What the controller hands the bridge: one moment's photos, read from the folder as it is.
+    private func photosOnDisk(of session: String) -> [AmbientSyncedPhoto] {
+        AmbientTimelineStore.loadSyncedPhotos(
+            root: media, meetingsRoot: meetings, ambientVaultLocked: false, calendar: .current
+        ).filter { $0.sessionId == session }
+    }
+
+    func testTakingBackTheOnlyPhotoOfAPhotoOnlyEpisodeRemovesRecentContext() throws {
+        let now = Date()
+        let url = tmp.appendingPathComponent("recent.md")
+        let id = try writePhoto(
+            takenAt: now.addingTimeInterval(-40), kind: .whiteboard, attachedTo: .ambient, sessionId: "amb",
+            caption: "Salary bands", ocr: "L5 240k")
+        // Nothing said in the window: twenty minutes ago, and not at all.
+        for doc in [ambientDocument("amb", now: now, spokeAgo: 20 * 60), ambientDocument("amb", now: now, spokeAgo: nil)] {
+            AmbientAgentContextBridge.updateRecentContext(from: doc, photos: photosOnDisk(of: "amb"), now: now, to: url)
+            let written = try String(contentsOf: url, encoding: .utf8)
+            XCTAssertTrue(written.contains("Salary bands"))
+            XCTAssertTrue(written.contains("L5 240k"))
+            XCTAssertFalse(written.contains("look at the board"), "out of the window")
+        }
+
+        // The iPhone takes it back. The same refresh now has nothing to tell: the file goes,
+        // it is not left as it was until it expires.
+        let taken = PhoneSyncMediaFiles.takeBack(id: id, deviceId: "IPHONE-1", environment: environment())
+        XCTAssertEqual(taken.removed.map(\.id), [id])
+        XCTAssertEqual(photosOnDisk(of: "amb"), [])
+        AmbientAgentContextBridge.updateRecentContext(
+            from: ambientDocument("amb", now: now, spokeAgo: nil), photos: photosOnDisk(of: "amb"), now: now, to: url)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
+
+        // And when the words have left the window as well.
+        try Data("- **[Whiteboard]** (2:00 PM): Salary bands — L5 240k\n".utf8).write(to: url)
+        AmbientAgentContextBridge.updateRecentContext(
+            from: ambientDocument("amb", now: now, spokeAgo: 20 * 60), photos: [], now: now, to: url)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
+
+        // Nothing to tell and nothing written before: nothing is made.
+        AmbientAgentContextBridge.updateRecentContext(
+            from: ambientDocument("amb", now: now, spokeAgo: nil), photos: [], now: now, to: url)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
+    }
+
+    func testRecentContextDropsAPhotoTakenBackWhileItsEpisodeStillSpeaks() throws {
+        let now = Date()
+        let url = tmp.appendingPathComponent("recent.md")
+        let doc = ambientDocument("amb", now: now, spokeAgo: 60)
+        let gone = try writePhoto(
+            takenAt: now.addingTimeInterval(-40), kind: .slide, attachedTo: .ambient, sessionId: "amb",
+            caption: "Layoff list", ocr: "Names follow")
+        try writePhoto(
+            takenAt: now.addingTimeInterval(-30), kind: .whiteboard, attachedTo: .ambient, sessionId: "amb",
+            caption: "Sprint board")
+        AmbientAgentContextBridge.updateRecentContext(from: doc, photos: photosOnDisk(of: "amb"), now: now, to: url)
+        XCTAssertTrue(try String(contentsOf: url, encoding: .utf8).contains("Layoff list"))
+
+        XCTAssertEqual(
+            PhoneSyncMediaFiles.takeBack(id: gone, deviceId: "IPHONE-1", environment: environment()).removed.count, 1)
+        AmbientAgentContextBridge.updateRecentContext(from: doc, photos: photosOnDisk(of: "amb"), now: now, to: url)
+        let after = try String(contentsOf: url, encoding: .utf8)
+        XCTAssertFalse(after.contains("Layoff list"))
+        XCTAssertFalse(after.contains("Names follow"))
+        XCTAssertFalse(after.contains("[Slide]"))
+        XCTAssertTrue(after.contains("Sprint board"))
+        XCTAssertTrue(after.contains("look at the board"))
+    }
+
+    func testRecentContextWrittenForAClosedMomentIsRemovedOnlyWhenItTellsOfThatMomentsPhotos() throws {
+        let now = Date()
+        let url = tmp.appendingPathComponent("recent.md")
+        let doc = ambientDocument("amb-closed", now: now, spokeAgo: 60)
+        try writePhoto(
+            takenAt: now.addingTimeInterval(-40), attachedTo: .ambient, sessionId: "amb-closed", caption: "Salary bands")
+
+        // Words only: there is no photo in it to be stale about.
+        AmbientAgentContextBridge.updateRecentContext(from: doc, now: now, to: url)
+        XCTAssertFalse(AmbientAgentContextBridge.clear(ifTellingOfPhotosOf: "amb-closed", at: url))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: url.path))
+
+        // With a photo: another moment's photo does not touch it, its own removes it.
+        AmbientAgentContextBridge.updateRecentContext(from: doc, photos: photosOnDisk(of: "amb-closed"), now: now, to: url)
+        XCTAssertFalse(AmbientAgentContextBridge.clear(ifTellingOfPhotosOf: "amb-other", at: url))
+        XCTAssertFalse(AmbientAgentContextBridge.clear(ifTellingOfPhotosOf: "amb", at: url), "not a prefix of it either")
+        XCTAssertTrue(try String(contentsOf: url, encoding: .utf8).contains("Salary bands"))
+        XCTAssertTrue(AmbientAgentContextBridge.clear(ifTellingOfPhotosOf: "amb-closed", at: url))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
+
+        // No file: nothing to do.
+        XCTAssertFalse(AmbientAgentContextBridge.clear(ifTellingOfPhotosOf: "amb-closed", at: url))
+        // A file that cannot be read as what was written is not trusted to be clean.
+        try Data([0xFF, 0xFE, 0x00, 0xD8]).write(to: url)
+        XCTAssertTrue(AmbientAgentContextBridge.clear(ifTellingOfPhotosOf: "amb-closed", at: url))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
+    }
+
+    func testDeleteRemovesRecentContextThatStillToldOfAPhotoFromAMomentThatHasClosed() async throws {
+        // The app's own wiring: whatever changes a photo of Ambient's is told to the controller.
+        let url = tmp.appendingPathComponent("agent/recent.md")
+        let controller = AmbientRecordingController(
+            hardwareEnabled: false, finalizeQueue: .global(qos: .userInitiated),
+            storage: AmbientRecordingController.Storage(
+                meetingsRoot: meetings, cuesURL: tmp.appendingPathComponent("cues.json"),
+                loopsURL: tmp.appendingPathComponent("loops.json"), mediaRoot: media, homeCoversDir: covers,
+                agentContextURL: url))
+        let rig = makeRig()
+        rig.box.media.mediaChanged = { [box = rig.box] record in
+            box.note(record)
+            guard PhoneSyncMediaFiles.isAmbientCapture(record) else { return }
+            controller.refreshAgentContextForSyncedMedia(record)
+        }
+        let token = try await pair(rig)
+
+        // The moment closed two minutes ago. No episode is open: nothing can write the file again.
+        let now = Date()
+        let doc = ambientDocument("amb-closed", now: now, spokeAgo: 120)
+        let secret = try writePhoto(
+            takenAt: now.addingTimeInterval(-150), kind: .whiteboard, attachedTo: .ambient, sessionId: "amb-closed",
+            caption: "Salary bands", ocr: "L5 240k")
+        let elsewhere = try writePhoto(
+            takenAt: now.addingTimeInterval(-7200), attachedTo: .ambient, sessionId: "amb-this-morning")
+        let ofMeeting = try writePhoto(takenAt: now.addingTimeInterval(-100), sessionId: "mtg-1")
+        AmbientAgentContextBridge.updateRecentContext(from: doc, photos: photosOnDisk(of: "amb-closed"), now: now, to: url)
+        XCTAssertTrue(try String(contentsOf: url, encoding: .utf8).contains("L5 240k"))
+
+        // Another photo arrives for that moment. It is not in the file, and nothing in the file
+        // is untrue: the file stays, and so does what an agent can read of the moment.
+        let arrived = try writePhoto(
+            takenAt: now.addingTimeInterval(-110), attachedTo: .ambient, sessionId: "amb-closed", caption: "Later")
+        let arrivedRecord = try XCTUnwrap(PhoneSyncMediaFiles.record(
+            inSidecar: "\(arrived).json",
+            of: media.appendingPathComponent(PhoneSyncVibes.dayKey(for: now.addingTimeInterval(-110), calendar: calendar))))
+        XCTAssertTrue(PhoneSyncMediaFiles.isKept(arrivedRecord, in: media))
+        controller.refreshAgentContextForSyncedMedia(arrivedRecord)
+        XCTAssertTrue(controller.waitUntilQuiescentForTesting())
+        XCTAssertTrue(try String(contentsOf: url, encoding: .utf8).contains("L5 240k"))
+
+        // Photos that are not in it are taken back: it stays as it is.
+        for other in [elsewhere, ofMeeting] {
+            let response = try await delete(rig, token: token, other)
+            XCTAssertEqual(response.status, 200)
+        }
+        XCTAssertTrue(controller.waitUntilQuiescentForTesting())
+        XCTAssertTrue(try String(contentsOf: url, encoding: .utf8).contains("Salary bands"))
+
+        // The one it tells of is taken back: its caption and what was read in it are gone at
+        // once, not when the file would have expired.
+        let response = try await delete(rig, token: token, secret)
+        XCTAssertEqual(response.status, 200)
+        XCTAssertTrue(controller.waitUntilQuiescentForTesting())
+        XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
+        XCTAssertEqual(rig.box.changes.map(\.id), [elsewhere, ofMeeting, secret])
+        XCTAssertFalse(PhoneSyncMediaFiles.isKept(try XCTUnwrap(rig.box.changes.last), in: media))
+
+        // A meeting that was that moment is deleted, and its photos with it: the same.
+        AmbientAgentContextBridge.updateRecentContext(from: doc, photos: photosOnDisk(of: "amb-closed"), now: now, to: url)
+        XCTAssertTrue(try String(contentsOf: url, encoding: .utf8).contains("Later"))
+        controller.refreshAgentContextForRemovedMedia(ofSession: "amb-other")
+        XCTAssertTrue(controller.waitUntilQuiescentForTesting())
+        XCTAssertTrue(FileManager.default.fileExists(atPath: url.path))
+        controller.refreshAgentContextForRemovedMedia(ofSession: "amb-closed")
+        XCTAssertTrue(controller.waitUntilQuiescentForTesting())
+        XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
+    }
+
+    func testANewerVersionTellsOfTheAmbientVersionItReplaced() async throws {
+        let rig = makeRig()
+        let token = try await pair(rig)
+        let moment = UUID().uuidString
+        // The first version was kept with a moment that has since closed.
+        let first = try writePhoto(
+            takenAt: t0.addingTimeInterval(-20), kind: .whiteboard, attachedTo: .ambient, sessionId: "amb-closed",
+            caption: "Salary bands", momentId: moment, receivedAt: t0.addingTimeInterval(-19))
+        // A meeting's own picture that is replaced was never Ambient's: nobody is told of it.
+        let meetingMoment = UUID().uuidString
+        let meetingFirst = try writePhoto(
+            takenAt: t0.addingTimeInterval(-20), sessionId: "mtg-1", momentId: meetingMoment,
+            receivedAt: t0.addingTimeInterval(-19))
+        rig.box.media.liveAmbient = .init(id: "amb-live", startedAt: t0.addingTimeInterval(-10))
+
+        let second = UUID().uuidString
+        _ = try await post(rig, token: token, try body(id: second, ["momentId": moment, "caption": "Board"]))
+        XCTAssertFalse(exists(first))
+        // Told of both, the one that went first: its caption is no longer the photo's, and
+        // whoever told of it (`recent.md`) can see that it is gone.
+        let told = rig.box.changes
+        XCTAssertEqual(told.map(\.id), [first, second])
+        XCTAssertEqual(told.first?.ambientSession, "amb-closed")
+        XCTAssertFalse(PhoneSyncMediaFiles.isKept(told[0], in: media))
+        XCTAssertTrue(PhoneSyncMediaFiles.isKept(told[1], in: media))
+
+        rig.box.media.liveAmbient = nil
+        rig.box.media.activeMeeting = .init(id: "mtg-1", startedAt: t0.addingTimeInterval(-600))
+        let meetingSecond = UUID().uuidString
+        _ = try await post(rig, token: token, try body(id: meetingSecond, ["momentId": meetingMoment]))
+        XCTAssertFalse(exists(meetingFirst))
+        XCTAssertEqual(rig.box.changes.map(\.id), [first, second, meetingSecond])
+    }
+
+    func testOfflineForgetLeavesNoPhotoInRecentContext() throws {
+        let now = Date()
+        let url = tmp.appendingPathComponent("recent.md")
+        try writeSession(id: "amb-1", start: now.addingTimeInterval(-600), duration: 300, isAmbient: true)
+        let id = try writePhoto(
+            takenAt: now.addingTimeInterval(-500), attachedTo: .ambient, sessionId: "amb-1", caption: "Salary bands")
+        AmbientAgentContextBridge.updateRecentContext(
+            from: ambientDocument("amb-1", now: now, spokeAgo: 400), photos: photosOnDisk(of: "amb-1"), now: now, to: url)
+        XCTAssertTrue(try String(contentsOf: url, encoding: .utf8).contains("Salary bands"))
+
+        AmbientOfflineForget.run(
+            window: .lastHour, now: now, root: meetings, loopsURL: tmp.appendingPathComponent("loops.json"),
+            cuesURL: tmp.appendingPathComponent("cues.json"), agentContextURL: url, mediaRoot: media, homeCovers: covers)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
+        XCTAssertEqual(photosOnDisk(of: "amb-1").map(\.id).filter { $0 == id }, [])
+    }
+
+    func testSwitchingTheVaultOnLeavesNoRecentContextBehindAndLetsNoneBeWritten() throws {
+        let now = Date()
+        let url = tmp.appendingPathComponent("recent.md")
+        defer { AmbientAgentContextBridge.setAmbientVaultOn(false, at: url) }
+        let doc = ambientDocument("amb", now: now, spokeAgo: 60)
+        try writePhoto(
+            takenAt: now.addingTimeInterval(-40), attachedTo: .ambient, sessionId: "amb", caption: "Salary bands")
+        AmbientAgentContextBridge.updateRecentContext(from: doc, photos: photosOnDisk(of: "amb"), now: now, to: url)
+        XCTAssertTrue(try String(contentsOf: url, encoding: .utf8).contains("Salary bands"))
+
+        // The app's switch goes on: what was told before it does not wait to expire.
+        AmbientAgentContextBridge.setAmbientVaultOn(true, at: url)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
+        // A writer whose own settings have not caught up writes nothing, words or photos.
+        AmbientAgentContextBridge.updateRecentContext(from: doc, photos: photosOnDisk(of: "amb"), now: now, to: url)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
+        // And a file that turned up some other way does not survive its next refresh.
+        try Data("- **[Photo]** (2:00 PM): Salary bands\n".utf8).write(to: url)
+        AmbientAgentContextBridge.updateRecentContext(from: doc, now: now, to: url)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
+
+        // Switched off again: nothing comes back by itself, and the next refresh writes as before.
+        AmbientAgentContextBridge.setAmbientVaultOn(false, at: url)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
+        AmbientAgentContextBridge.updateRecentContext(from: doc, photos: photosOnDisk(of: "amb"), now: now, to: url)
+        XCTAssertTrue(try String(contentsOf: url, encoding: .utf8).contains("Salary bands"))
+    }
+
+    func testDeletingAMeetingSaysWhichAmbientMomentsLostAPhoto() throws {
+        try writeSession(id: "mtg-1", start: t0.addingTimeInterval(-600), isAmbient: false)
+        // A meeting's own picture, and an Ambient moment's that was made this meeting.
+        try writePhoto(takenAt: t0.addingTimeInterval(-300), sessionId: "mtg-1")
+        let plain = MeetingSyncedPhotos.forgetMeeting(id: "mtg-1", mediaRoot: media, meetingsRoot: meetings, homeCovers: covers)
+        XCTAssertEqual(plain.removedCount, 1)
+        XCTAssertEqual(plain.removedAmbientSessions, [], "no Ambient moment told of it")
+
+        try writePhoto(takenAt: t0.addingTimeInterval(-200), attachedTo: .ambient, sessionId: "mtg-1")
+        // One that is Ambient's as well is handed over, not removed: Ambient still has it.
+        let both = try writePhoto(
+            takenAt: t0.addingTimeInterval(-100), sessionId: "mtg-1", alsoAmbient: true, ambientSessionId: "amb-1")
+        let pruned = MeetingSyncedPhotos.forgetMeeting(id: "mtg-1", mediaRoot: media, meetingsRoot: meetings, homeCovers: covers)
+        XCTAssertEqual(pruned.removedCount, 1)
+        XCTAssertEqual(pruned.detachedCount, 1)
+        XCTAssertEqual(pruned.removedAmbientSessions, ["mtg-1"])
+        XCTAssertEqual(sidecar(both)?.sessionId, "amb-1")
+        XCTAssertEqual(
+            PhoneSyncMediaFiles.Pruned(removedAmbientSessions: ["a"]).merging(.init(removedAmbientSessions: ["b"]))
+                .removedAmbientSessions, ["a", "b"])
+    }
 }

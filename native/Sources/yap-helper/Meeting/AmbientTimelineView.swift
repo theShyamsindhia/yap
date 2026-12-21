@@ -1604,6 +1604,9 @@ struct AmbientTimelineView: View {
         let hidden = page.photos.byMoment.removeValue(forKey: m.id) ?? []
         if let open = lightboxPhoto, hidden.contains(where: { $0.id == open.id }) { lightboxPhoto = nil }
         AmbientPhotoImageCache.evict(hidden)
+        // So does a day cover made from one of them: off Home now, and not read while sealing.
+        let sealing: Set<String> = [m.id]
+        store.ambientMomentsWillSeal(sealing)
         Task.detached(priority: .userInitiated) {
             _ = try? AmbientVault.sealSession(in: dir, doc: existingDoc)
             await MainActor.run {
@@ -1611,6 +1614,7 @@ struct AmbientTimelineView: View {
                 store.reloadMeetings()
                 // Sealed now: the photos kept with it are no longer read.
                 store.reloadAmbientSyncedMedia()
+                store.ambientMomentsDidSeal(sealing)
             }
         }
     }

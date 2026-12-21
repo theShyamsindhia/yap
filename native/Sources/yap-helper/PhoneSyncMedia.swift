@@ -571,8 +571,11 @@ struct PhoneSyncMediaEnvironment: Sendable {
     var dayCoverChanged: @Sendable (String) -> Void = { _ in }
     /// A photo was kept (its sidecar is written, the versions it replaces are gone and the
     /// folder is within its quota), or one was taken back by the iPhone that sent it
-    /// (`DELETE /v1/media/<id>`) and is gone. Called off the main thread, never for a photo
-    /// that was declined or could not be saved. What listens reads the folder again.
+    /// (`DELETE /v1/media/<id>`) and is gone. Also, before the newer version it was replaced
+    /// by, for an earlier version that was Ambient's: its caption and what was read in it are
+    /// not the photo's any more. Called off the main thread, never for a photo that was
+    /// declined or could not be saved. What listens reads the folder again, and can tell a
+    /// photo that is gone by `PhoneSyncMediaFiles.isKept`.
     var mediaChanged: @Sendable (PhoneSyncMediaRecord) -> Void = { _ in }
     /// The vault and the sessions as they are this instant. The store asks on its own queue,
     /// first before it looks for a copy it already has and again before the sidecar that says a
@@ -701,6 +704,16 @@ enum PhoneSyncMediaFiles {
         return found
     }
 
+    /// Whether `record` is still kept under `root`: its sidecar is there, in a day's folder
+    /// that is a folder, and is what this endpoint writes. False once it was taken back,
+    /// replaced by a newer version, forgotten or pruned.
+    static func isKept(_ record: PhoneSyncMediaRecord, in root: URL) -> Bool {
+        guard PhoneSyncMedia.isDateKey(record.dateKey) else { return false }
+        let directory = root.appendingPathComponent(record.dateKey, isDirectory: true)
+        guard PhoneSyncFileStamp.isDirectory(directory) else { return false }
+        return self.record(inSidecar: "\(record.id).json", of: directory) != nil
+    }
+
     /// Removes one kept photo: its sidecar first, so a photo is never left described by nothing
     /// but its absence, then the photo, then the day cover made from it, then its day's folder
     /// if that is now empty. `record` must have come from `record(inSidecar:of:)`. True when
@@ -754,6 +767,9 @@ enum PhoneSyncMediaFiles {
         var detachedCount = 0
         /// One of them was the cover a day showed.
         var withdrewDayCover = false
+        /// The Ambient moments that photos which are gone were kept with: what tells of a
+        /// moment's photos (`recent.md`) must stop telling of these.
+        var removedAmbientSessions: Set<String> = []
 
         /// Anything at all changed, so whoever shows photos reads the folder again.
         var changedMedia: Bool { removedCount > 0 || detachedCount > 0 }
@@ -761,7 +777,8 @@ enum PhoneSyncMediaFiles {
         func merging(_ other: Pruned) -> Pruned {
             Pruned(
                 removedCount: removedCount + other.removedCount, detachedCount: detachedCount + other.detachedCount,
-                withdrewDayCover: withdrewDayCover || other.withdrewDayCover)
+                withdrewDayCover: withdrewDayCover || other.withdrewDayCover,
+                removedAmbientSessions: removedAmbientSessions.union(other.removedAmbientSessions))
         }
     }
 
@@ -938,6 +955,7 @@ enum PhoneSyncMediaFiles {
                 guard record.isAlsoAmbient else {
                     if remove(record, from: directory, environment: environment) { changedDays.insert(record.dateKey) }
                     pruned.removedCount += 1
+                    if let moment = record.ambientSession { pruned.removedAmbientSessions.insert(moment) }
                     continue
                 }
                 var kept = record
@@ -951,6 +969,7 @@ enum PhoneSyncMediaFiles {
                     // It could not be handed over, and the meeting is gone: nothing is left behind.
                     if remove(record, from: directory, environment: environment) { changedDays.insert(record.dateKey) }
                     pruned.removedCount += 1
+                    if let moment = record.ambientSession { pruned.removedAmbientSessions.insert(moment) }
                     continue
                 }
                 pruned.detachedCount += 1
@@ -1626,12 +1645,14 @@ enum PhoneSyncMediaRevisions {
 
     /// Removes every earlier version of the photo `kept` is the newest version of: sidecar,
     /// photo, and the day cover made from it. Runs on the store's queue once `kept` is saved,
-    /// so the photo is on this Mac throughout. Returns how many versions went.
+    /// so the photo is on this Mac throughout. Returns the sidecars of the versions that went.
     @discardableResult
-    static func supersede(with kept: PhoneSyncMediaRecord, environment: PhoneSyncMediaEnvironment) -> Int {
-        guard kept.momentId != nil else { return 0 }
+    static func supersede(
+        with kept: PhoneSyncMediaRecord, environment: PhoneSyncMediaEnvironment
+    ) -> [PhoneSyncMediaRecord] {
+        guard kept.momentId != nil else { return [] }
         let root = environment.root
-        var removed = 0
+        var removed: [PhoneSyncMediaRecord] = []
         var changedDays = Set<String>()
         for day in PhoneSyncMediaFiles.dayFolders(in: root) {
             let directory = root.appendingPathComponent(day, isDirectory: true)
@@ -1643,10 +1664,10 @@ enum PhoneSyncMediaRevisions {
                 if PhoneSyncMediaFiles.remove(record, from: directory, environment: environment) {
                     changedDays.insert(record.dateKey)
                 }
-                removed += 1
+                removed.append(record)
             }
         }
-        if removed > 0 { Log.info("phone sync: visual media replaced \(removed) earlier versions") }
+        if !removed.isEmpty { Log.info("phone sync: visual media replaced \(removed.count) earlier versions") }
         // A day that showed the old version's cover and was given no new one.
         for day in changedDays.sorted() where day != kept.dateKey || kept.dayCoverFileName == nil {
             environment.dayCoverChanged(day)
@@ -1868,17 +1889,17 @@ final class PhoneSyncMediaStore: @unchecked Sendable {
             alsoAttachedToAmbient: target.alsoAmbient ? true : nil, ambientSessionId: target.ambientSessionId)
         // The sidecar, the versions it replaces and the quota are one change to the folder:
         // a first slice's photos being given their session, or a Forget, waits for all of it.
-        let saved: Bool = PhoneSyncMediaFiles.withSidecarLock {
+        let replaced: [PhoneSyncMediaRecord]? = PhoneSyncMediaFiles.withSidecarLock {
             guard let data = PhoneSyncMediaFiles.encoded(record),
                   environment.write(data, directory.appendingPathComponent("\(upload.id).json"))
-            else { return false }
+            else { return nil }
             cover?.commit()
             // This version is kept, so the versions of the same photo it replaces can go.
-            PhoneSyncMediaRevisions.supersede(with: record, environment: environment)
+            let replaced = PhoneSyncMediaRevisions.supersede(with: record, environment: environment)
             PhoneSyncMediaPruner.prune(keeping: upload.id, environment: environment)
-            return true
+            return replaced
         }
-        guard saved else {
+        guard let replaced else {
             // No sidecar, so no photo: and no cover, colours or manifest entry left pointing at one.
             undo()
             return couldNotSave()
@@ -1912,6 +1933,8 @@ final class PhoneSyncMediaStore: @unchecked Sendable {
             }
         }
         if cover != nil { environment.dayCoverChanged(dateKey) }
+        // What an earlier version said of the photo is no longer so: told first, and gone.
+        for earlier in replaced where PhoneSyncMediaFiles.isAmbientCapture(earlier) { environment.mediaChanged(earlier) }
         environment.mediaChanged(record)
         return .json(200, PhoneSyncMediaResponse(
             id: upload.echoedID, saved: true, attachedTo: target.attachment.rawValue, sessionId: record.sessionId,

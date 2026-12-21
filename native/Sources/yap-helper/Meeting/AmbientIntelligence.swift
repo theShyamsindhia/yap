@@ -1320,6 +1320,21 @@ enum AmbientAgentContextBridge {
     /// Serializes writes against `clear()` so a Forget can never be undone by a late write.
     private static let lock = NSLock()
 
+    /// The Ambient Vault is on, as the app itself has it (its switch, on a Mac that can seal).
+    /// Asked under `lock` by every write. Whoever writes has a copy of the settings of its own
+    /// that can be behind; what an agent may read does not wait for it to catch up.
+    private static let ambientVaultOn = PhoneSyncLiveFlag(false)
+
+    /// The app read its Ambient Vault switch, or it changed. While the vault is on nothing is
+    /// written, and what was written before it was switched on (turns, and photos' captions and
+    /// text) is removed now, not when it expires.
+    static func setAmbientVaultOn(_ on: Bool, at url: URL = recentMarkdownURL) {
+        lock.lock()
+        defer { lock.unlock() }
+        ambientVaultOn.set(on)
+        if on { try? FileManager.default.removeItem(at: url) }
+    }
+
     /// How much of what was read in one photo `recent.md` is given.
     static let photoTextLimit = 400
     /// How many photos one `recent.md` holds: the newest ones.
@@ -1328,6 +1343,10 @@ enum AmbientAgentContextBridge {
     /// Writes a clean, bounded Markdown rolling transcript of the last `windowMinutes` (default 15m)
     /// of ambient speech when the user has explicitly opted into Agent Context.
     /// `shouldWrite` is re-checked under the lock right before writing (e.g. "not forgotten").
+    ///
+    /// The file is this session as it is now, never less: when no turn and no photo of it is
+    /// left to tell (the only photo was taken back, the words have left the window), the file is
+    /// removed under the same lock. So it is while the app says the Ambient Vault is on.
     ///
     /// `photos` are the photos a paired iPhone sent for this same session. Those taken in the
     /// window are set among the turns in the order things happened, each on one line: its
@@ -1357,7 +1376,15 @@ enum AmbientAgentContextBridge {
             .filter { $0.sessionId == doc.id && $0.capturedAt >= cutoff && $0.capturedAt <= now.addingTimeInterval(30) }
             .sorted { $0.capturedAt != $1.capturedAt ? $0.capturedAt < $1.capturedAt : $0.id < $1.id }
             .suffix(photoLimit)
-        guard !recentSegments.isEmpty || !recentPhotos.isEmpty else { return }
+        guard !recentSegments.isEmpty || !recentPhotos.isEmpty else {
+            // Nothing of this session may be told any more: the last photo was taken back, or
+            // what was said has left the window. What was written before does not stay behind
+            // to be read until it expires.
+            lock.lock()
+            defer { lock.unlock() }
+            try? FileManager.default.removeItem(at: url)
+            return
+        }
 
         let timeFmt = DateFormatter()
         timeFmt.dateFormat = "h:mm a"
@@ -1386,6 +1413,11 @@ enum AmbientAgentContextBridge {
 
         lock.lock()
         defer { lock.unlock() }
+        guard !ambientVaultOn.isOn else {
+            // Sealed moments are told to nobody, and nothing told before the seal is left.
+            try? FileManager.default.removeItem(at: url)
+            return
+        }
         guard shouldWrite() else { return }
         try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         try? lines.joined(separator: "\n").write(to: url, atomically: true, encoding: .utf8)
@@ -1405,6 +1437,29 @@ enum AmbientAgentContextBridge {
         lock.lock()
         defer { lock.unlock() }
         try? FileManager.default.removeItem(at: url)
+    }
+
+    /// A photo of `sessionId` was taken back, forgotten or replaced, and that session is not one
+    /// `recent.md` can be written from again (it is closed, muted, sealed or standing aside).
+    /// When the file was written for that session and tells of a photo, it is removed: nothing
+    /// in it says which photo a line is, so what it says of the one that is gone cannot stay.
+    /// A file with no photo in it, or one written for another session, is left alone.
+    /// Returns true when the file was removed.
+    @discardableResult
+    static func clear(ifTellingOfPhotosOf sessionId: String, at url: URL = recentMarkdownURL) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let data = FileManager.default.contents(atPath: url.path) else { return false }
+        if let text = String(data: data, encoding: .utf8) {
+            let lines = text.split(separator: "\n", omittingEmptySubsequences: true)
+            // The header ends with the session it was written for; a photo's line begins with its kind.
+            guard lines.contains(where: { $0.hasSuffix("(`\(sessionId)`)_") }),
+                  lines.contains(where: { $0.hasPrefix("- **[") })
+            else { return false }
+        }
+        // Written for that session with a photo in it, or not readable at all.
+        try? FileManager.default.removeItem(at: url)
+        return true
     }
 
     /// Removes `recent.md` when it hasn't been refreshed for `quietExpirySeconds`.

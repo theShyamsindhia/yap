@@ -1203,7 +1203,7 @@ final class LocalImageGeneratorTests: XCTestCase {
 
         // With only v2 on disk, loadManifest & cachedCover return v2 immediately!
         XCTAssertEqual(HomeDayCoverEvolution.loadManifest(dayKey: dayKey, directory: tmpDir)?.currentEntry?.fileName, v2File.lastPathComponent)
-        XCTAssertEqual(HomeDayCoverEvolution.cachedCover(forDayKey: dayKey, directory: tmpDir)?.url.lastPathComponent, v2File.lastPathComponent)
+        XCTAssertEqual(HomeDayCoverEvolution.cachedCover(forDayKey: dayKey, directory: tmpDir, vault: .init(ambientVaultLocked: false))?.url.lastPathComponent, v2File.lastPathComponent)
 
         // Once v3 is saved, v3 takes precedence cleanly.
         let pngLandscape = try XCTUnwrap(CoverImageQA.renderFallbackGradientPNG(paletteNames: ["sapphire", "cyan", "amber"], width: 768, height: 384))
@@ -1216,7 +1216,7 @@ final class LocalImageGeneratorTests: XCTestCase {
             automatic: true, now: Date(), in: &v3Manifest
         )
         HomeDayCoverEvolution.saveManifest(v3Manifest, directory: tmpDir)
-        XCTAssertEqual(HomeDayCoverEvolution.cachedCover(forDayKey: dayKey, directory: tmpDir)?.url.lastPathComponent, v3File.lastPathComponent)
+        XCTAssertEqual(HomeDayCoverEvolution.cachedCover(forDayKey: dayKey, directory: tmpDir, vault: .init(ambientVaultLocked: false))?.url.lastPathComponent, v3File.lastPathComponent)
 
         // 4. AmbientDayCoverEvolution: v2 instant fallback -> v3 upgrade precedence.
         let ambDir = tmpDir.appendingPathComponent("ambient", isDirectory: true)

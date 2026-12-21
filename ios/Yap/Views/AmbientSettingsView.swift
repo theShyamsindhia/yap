@@ -2,7 +2,8 @@ import SwiftUI
 import YapCore
 
 /// Settings → Ambient & Meetings: the Catch-Up window, when Ambient Listening starts by
-/// itself, what a paired Mac's session shows here, alerts, and Privacy Lock.
+/// itself, whether a meeting's audio is kept, what a paired Mac's session shows here,
+/// alerts, and Privacy Lock.
 struct AmbientSettingsView: View {
     @EnvironmentObject private var model: YapAppModel
     @EnvironmentObject private var sync: YapSyncManager
@@ -10,6 +11,7 @@ struct AmbientSettingsView: View {
     var body: some View {
         Form {
             captureSection
+            meetingAudioSection
             interruptionSection
             continuitySection
             alertsSection
@@ -39,6 +41,22 @@ struct AmbientSettingsView: View {
             Text("Capture & Catch-Up")
         } footer: {
             Text("Quick Catch-Up sums up the last 5, 10 or 15 minutes, here, in Yap Keyboard and in the Live Activity. Ambient Listening waits while you dictate and carries on when you are done.")
+        }
+    }
+
+    // MARK: - Meeting Audio
+
+    /// Whether a meeting's audio is kept, so its page can play it back. A section of its
+    /// own, so the line under the switch is about this switch alone.
+    private var meetingAudioSection: some View {
+        Section {
+            Toggle("Keep Meeting Audio", isOn: model.settingBinding(\.keepMeetingAudio))
+                .accessibilityIdentifier("ambient_settings_keep_meeting_audio")
+        } header: {
+            Text("Meeting Playback")
+        } footer: {
+            Text("Lets a meeting be played back from its page. Audio stays on this iPhone, out of sync and backups, and is deleted with its meeting. Off, new meetings keep only their transcript.")
+                .accessibilityIdentifier("ambient_settings_keep_meeting_audio_footer")
         }
     }
 

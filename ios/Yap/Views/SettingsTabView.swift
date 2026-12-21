@@ -1,9 +1,10 @@
 import SwiftUI
 import YapCore
 
-/// The Settings tab: a list of pages, one for each part of Yap, and nothing else. No switch
-/// is on this page itself; each row says in a word or two how its page is set.
+/// The Settings tab: how Yap looks, and then a list of pages, one for each part of Yap. No
+/// switch is on this page itself; each row says in a word or two how its page is set.
 ///
+///   Appearance              Hardware Deck Style: Monolith Disc · TE Composer · Alabaster
 ///   Features                Ambient & Meetings · Dictation & Correction · Keyboard · Vibes & Visual Capture
 ///   Connected & Compute     Paired Computers & Sync · Compute & Streaming · On-Device Models & Storage
 ///   System & Privacy        Shortcuts, Controls & Widgets · Privacy & Data
@@ -22,6 +23,7 @@ struct SettingsTabView: View {
     var body: some View {
         NavigationStack(path: $model.settingsPath) {
             List {
+                appearanceSection
                 featuresSection
                 connectedSection
                 systemSection
@@ -86,6 +88,21 @@ struct SettingsTabView: View {
             ShortcutsWidgetsGuideView()
         case .privacy:
             PrivacySettingsView()
+        }
+    }
+
+    // MARK: - Appearance
+
+    /// Which hardware the camera, the Ambient tab, a live meeting and a saved conversation
+    /// are drawn as. Chosen here, on three cards, and they follow at once.
+    private var appearanceSection: some View {
+        Section {
+            YapDeckStylePicker()
+        } header: {
+            Text("Appearance")
+        } footer: {
+            Text("Applies to Camera, Ambient, and Meetings.")
+                .accessibilityIdentifier("settings_deck_style_footer")
         }
     }
 

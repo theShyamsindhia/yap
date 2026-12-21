@@ -95,6 +95,8 @@ public struct YapVisualMoment: Identifiable, Codable, Equatable, Sendable {
     public var syncedToMacAt: Date?
     /// What the Mac said it did with the photo, from the last upload it saved.
     public var macReceipt: YapMediaReceipt?
+    /// The clip, when this moment is a video. `imageFilename` is then its poster frame.
+    public var video: YapVisualVideo?
 
     public init(
         id: UUID = UUID(),
@@ -110,6 +112,7 @@ public struct YapVisualMoment: Identifiable, Codable, Equatable, Sendable {
         uploadId: UUID? = nil,
         syncedToMacAt: Date? = nil,
         macReceipt: YapMediaReceipt? = nil,
+        video: YapVisualVideo? = nil,
         calendar: Calendar = .current
     ) {
         self.id = id
@@ -128,11 +131,12 @@ public struct YapVisualMoment: Identifiable, Codable, Equatable, Sendable {
         self.uploadId = uploadId ?? id
         self.syncedToMacAt = syncedToMacAt.map(YapMediaTimestamp.rounded)
         self.macReceipt = macReceipt
+        self.video = video
     }
 
     private enum CodingKeys: String, CodingKey {
         case id, capturedAt, kind, imageFilename, dateKey, meetingId, caption, ocrText, useAsDayCover
-        case dominantPalette, uploadId, syncedToMacAt, macReceipt
+        case dominantPalette, uploadId, syncedToMacAt, macReceipt, video
     }
 
     /// A record with a field missing or unreadable keeps the rest.
@@ -159,6 +163,9 @@ public struct YapVisualMoment: Identifiable, Codable, Equatable, Sendable {
         syncedToMacAt = c.yapTimestamp(.syncedToMacAt)
             ?? (try? c.decodeIfPresent(Date.self, forKey: .syncedToMacAt)).map(YapMediaTimestamp.rounded)
         macReceipt = try? c.decodeIfPresent(YapMediaReceipt.self, forKey: .macReceipt)
+        // A clip whose record names a file that is not a clip's is a photo: its poster.
+        let clip = try? c.decodeIfPresent(YapVisualVideo.self, forKey: .video)
+        video = clip.flatMap { YapVisualVideo.isValidFilename($0.filename) ? $0 : nil }
     }
 
     /// The two times are written as `YapMediaTimestamp` writes them, with their milliseconds,
@@ -180,6 +187,25 @@ public struct YapVisualMoment: Identifiable, Codable, Equatable, Sendable {
         try c.encode(uploadId, forKey: .uploadId)
         try c.encodeIfPresent(syncedToMacAt.map(YapMediaTimestamp.string(from:)), forKey: .syncedToMacAt)
         try c.encodeIfPresent(macReceipt, forKey: .macReceipt)
+        try c.encodeIfPresent(video, forKey: .video)
+    }
+
+    /// A video clip, not a photo.
+    public var isVideo: Bool {
+        video != nil
+    }
+
+    /// Whether this moment goes to the paired Mac. A photo does. A clip stays on this
+    /// iPhone: the Mac takes a JPEG of at most 2 MB (`POST /v1/media`), and a clip is
+    /// neither.
+    public var goesToMac: Bool {
+        !isVideo
+    }
+
+    /// The pill on it in the timeline: `Whiteboard`, or `Whiteboard Clip` for a video.
+    public var displayLabel: String {
+        guard isVideo else { return kind.displayLabel }
+        return kind == .ambientPhoto ? "Clip" : "\(kind.displayLabel) Clip"
     }
 
     public static func imageFilename(for id: UUID) -> String {
@@ -191,6 +217,11 @@ public struct YapVisualMoment: Identifiable, Codable, Equatable, Sendable {
     public static func isValidImageFilename(_ filename: String) -> Bool {
         guard filename.hasSuffix(".jpg"), filename.utf8.count == 40 else { return false }
         return UUID(uuidString: String(filename.dropLast(4))) != nil
+    }
+
+    /// Every file this moment has in `visual-moments/`: its photo or poster, and its clip.
+    public var filenames: [String] {
+        [imageFilename] + (video.map { [$0.filename] } ?? [])
     }
 
     /// The photos that were in `before` and are in `after` no longer: deleted, cleared, or
@@ -288,6 +319,67 @@ public struct YapVisualMoment: Identifiable, Codable, Equatable, Sendable {
             return nil
         }
         return trimmed
+    }
+}
+
+/// The clip of a video moment: `visual-moments/<id>.mov`, beside its poster frame.
+public struct YapVisualVideo: Codable, Equatable, Sendable {
+    /// `<id>.mov` inside `visual-moments/`. Never a path.
+    public var filename: String
+    public var durationSeconds: Double
+    public var pixelWidth: Int
+    public var pixelHeight: Int
+    /// Recorded with sound. A clip taken while Ambient Listening or a meeting had the
+    /// microphone has none: the camera leaves the microphone to them.
+    public var hasAudio: Bool
+    public var byteCount: Int
+
+    public init(
+        filename: String,
+        durationSeconds: Double,
+        pixelWidth: Int = 0,
+        pixelHeight: Int = 0,
+        hasAudio: Bool = false,
+        byteCount: Int = 0
+    ) {
+        self.filename = filename
+        self.durationSeconds = durationSeconds.isFinite ? max(0, durationSeconds) : 0
+        self.pixelWidth = max(0, pixelWidth)
+        self.pixelHeight = max(0, pixelHeight)
+        self.hasAudio = hasAudio
+        self.byteCount = max(0, byteCount)
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case filename, durationSeconds, pixelWidth, pixelHeight, hasAudio, byteCount
+    }
+
+    /// A record with a field missing or unreadable keeps the rest.
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(
+            filename: try c.decode(String.self, forKey: .filename),
+            durationSeconds: (try? c.decodeIfPresent(Double.self, forKey: .durationSeconds)) ?? 0,
+            pixelWidth: (try? c.decodeIfPresent(Int.self, forKey: .pixelWidth)) ?? 0,
+            pixelHeight: (try? c.decodeIfPresent(Int.self, forKey: .pixelHeight)) ?? 0,
+            hasAudio: (try? c.decodeIfPresent(Bool.self, forKey: .hasAudio)) ?? false,
+            byteCount: (try? c.decodeIfPresent(Int.self, forKey: .byteCount)) ?? 0
+        )
+    }
+
+    public static func filename(for id: UUID) -> String {
+        "\(id.uuidString.lowercased()).mov"
+    }
+
+    /// A UUID and `.mov`, nothing else: no slash, no dot-dot.
+    public static func isValidFilename(_ filename: String) -> Bool {
+        guard filename.hasSuffix(".mov"), filename.utf8.count == 40 else { return false }
+        return UUID(uuidString: String(filename.dropLast(4))) != nil
+    }
+
+    /// `0:14`.
+    public var durationLabel: String {
+        YapCameraReadout.clock(durationSeconds)
     }
 }
 
@@ -683,6 +775,49 @@ public extension YapSharedStore {
         visualMomentImageURL(for: moment).flatMap { try? Data(contentsOf: $0, options: .mappedIfSafe) }
     }
 
+    /// The most clips kept, and the most room they take. Past either the oldest go.
+    static let visualVideoLimit = 24
+    static let visualVideoByteLimit = 2 * 1024 * 1024 * 1024
+
+    /// The file a clip is in. `nil` for a name that is not a clip's.
+    func visualMomentVideoURL(filename: String) -> URL? {
+        guard YapVisualVideo.isValidFilename(filename) else { return nil }
+        return visualMomentsDirectory.appendingPathComponent(filename, isDirectory: false)
+    }
+
+    /// The clip of a video moment. `nil` for a photo.
+    func visualMomentVideoURL(for moment: YapVisualMoment) -> URL? {
+        moment.video.flatMap { visualMomentVideoURL(filename: $0.filename) }
+    }
+
+    /// Saves a clip, its poster frame and its record. The movie at `movieURL` is moved into
+    /// `visual-moments/` first and the poster written after it, so a record never points at
+    /// a file that is not there; when either fails nothing of the clip is left behind,
+    /// `movieURL` included. Returns `false` when it could not be saved.
+    @discardableResult
+    func addVisualMoment(_ moment: YapVisualMoment, posterJPEG: Data, movieAt movieURL: URL) -> Bool {
+        let fileManager = FileManager.default
+        guard let video = moment.video, let destination = visualMomentVideoURL(filename: video.filename) else {
+            try? fileManager.removeItem(at: movieURL)
+            return false
+        }
+        do {
+            try fileManager.createDirectory(at: visualMomentsDirectory, withIntermediateDirectories: true)
+            if fileManager.fileExists(atPath: destination.path) {
+                try fileManager.removeItem(at: destination)
+            }
+            try fileManager.moveItem(at: movieURL, to: destination)
+        } catch {
+            try? fileManager.removeItem(at: movieURL)
+            return false
+        }
+        guard addVisualMoment(moment, jpegData: posterJPEG) else {
+            try? fileManager.removeItem(at: destination)
+            return false
+        }
+        return true
+    }
+
     /// Oldest first, like turns.
     func loadVisualMoments() -> [YapVisualMoment] {
         loadVisualMomentRecords().sorted {
@@ -692,8 +827,10 @@ public extension YapSharedStore {
 
     /// Photos the paired Mac does not have yet, or has an older version of, in the order
     /// they are sent: oldest first, and the day's covers last (`inUploadOrder`).
+    ///
+    /// A clip is never among them: it stays on this iPhone (`goesToMac`).
     func pendingVisualMoments() -> [YapVisualMoment] {
-        YapVisualMoment.inUploadOrder(loadVisualMoments().filter { !$0.isSyncedToMac })
+        YapVisualMoment.inUploadOrder(loadVisualMoments().filter { !$0.isSyncedToMac && $0.goesToMac })
     }
 
     /// Saves a photo and its record. The photo is written first, so a record never points at
@@ -987,7 +1124,9 @@ public extension YapSharedStore {
     func pruneVisualMoments(
         keeping kept: UUID? = nil,
         maxCount: Int = YapSharedStore.visualMomentLimit,
-        maxBytes: Int = YapSharedStore.visualMomentByteLimit
+        maxBytes: Int = YapSharedStore.visualMomentByteLimit,
+        maxVideoCount: Int = YapSharedStore.visualVideoLimit,
+        maxVideoBytes: Int = YapSharedStore.visualVideoByteLimit
     ) -> [UUID] {
         let moments = loadVisualMomentRecords()
         let files = visualMomentFiles()
@@ -1003,12 +1142,24 @@ public extension YapSharedStore {
         var survivors = Set<UUID>()
         var removed: [YapVisualMoment] = []
         var bytes = 0
+        var clips = 0
+        var clipBytes = 0
         for moment in ranked {
+            // A photo, or a clip's poster, counts against the room photos have. The clip
+            // itself has room of its own: one clip is larger than every photo together.
             let size = sizes[moment.imageFilename] ?? 0
-            let fits = survivors.count < max(0, maxCount) && bytes + size <= max(0, maxBytes)
+            var fits = survivors.count < max(0, maxCount) && bytes + size <= max(0, maxBytes)
+            let clipSize = moment.video.map { sizes[$0.filename] ?? $0.byteCount } ?? 0
+            if moment.isVideo {
+                fits = fits && clips < max(0, maxVideoCount) && clipBytes + clipSize <= max(0, maxVideoBytes)
+            }
             if moment.id == kept || fits {
                 survivors.insert(moment.id)
                 bytes += size
+                if moment.isVideo {
+                    clips += 1
+                    clipBytes += clipSize
+                }
             } else {
                 removed.append(moment)
             }
@@ -1018,16 +1169,20 @@ public extension YapSharedStore {
             rememberPhotoCoverVersions(of: removed)
             saveVisualMomentRecords(moments.filter { survivors.contains($0.id) })
         }
-        let named = Set(moments.filter { survivors.contains($0.id) }.map(\.imageFilename))
+        let named = Set(moments.filter { survivors.contains($0.id) }.flatMap(\.filenames))
         for file in files where !named.contains(file.name) {
             try? FileManager.default.removeItem(at: visualMomentsDirectory.appendingPathComponent(file.name))
         }
         return removed.map(\.id)
     }
 
+    /// Deletes the moment's photo or poster, and its clip.
     private func removeVisualMomentImage(_ moment: YapVisualMoment) {
-        guard let url = visualMomentImageURL(for: moment) else { return }
-        try? FileManager.default.removeItem(at: url)
+        for url in [visualMomentImageURL(for: moment), visualMomentVideoURL(for: moment)] {
+            if let url {
+                try? FileManager.default.removeItem(at: url)
+            }
+        }
     }
 
     private func visualMomentFiles() -> [(name: String, bytes: Int)] {

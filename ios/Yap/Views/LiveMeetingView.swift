@@ -2,16 +2,20 @@ import SwiftUI
 import UIKit
 import YapCore
 
-/// The meeting being recorded, as a place to work in while it runs.
+/// The meeting being recorded, as a deck to work at while it runs, in the housing chosen
+/// in Settings.
 ///
-///   Header       the clock, the microphone's level, Pause and Stop
-///   Title        tap it to change it; under it, where the audio goes
-///   Transcript | Notes
-///   Photos       the ones snapped in this meeting, in a row, as soon as they are taken
-///   Action bar   + 12:34 (a timestamp into the notes), Bookmark, Snap
+///   Head         the platter or the screen: the clock and the microphone's level
+///   Title        tap it to change it; under it, the Mac the audio goes to, if it does
+///   Transcript | Notes, and + Note (a line of the notes at the time on the clock)
+///   Attachments  the photos and clips taken in this meeting, as soon as they are taken
+///   Transport    Stop, Pause, Mark, Camera
 ///
 /// Stop saves the meeting and puts its page where this one was. What is in the notes
 /// editor is saved first: the editor saves on a delay, and Stop does not wait for it.
+///
+/// While the title or the notes are being typed, the head, the visuals and the transport
+/// make way for the keyboard: a slim bar keeps the clock.
 ///
 /// Privacy Lock hides both halves, the notes as well as the transcript. The editor is
 /// emptied the moment the lock comes on (`YapLiveMeetingNotesDraft`), after what was in it
@@ -21,7 +25,6 @@ struct LiveMeetingView: View {
 
     @EnvironmentObject private var model: YapAppModel
     @ObservedObject private var visual = YapVisualCaptureService.shared
-    @Environment(\.colorScheme) private var scheme
 
     enum Tab: String, CaseIterable, Identifiable {
         case transcript = "Transcript"
@@ -65,6 +68,7 @@ struct LiveMeetingView: View {
         .navigationTitle("Live Meeting")
         .navigationBarTitleDisplayMode(.inline)
         .onAppear {
+            YapDeckMeter.shared.watch()
             // The lock may have been switched while this tab was not on screen.
             syncPrivacyLock()
             // Once per meeting: coming back from the camera keeps what was typed.
@@ -86,47 +90,81 @@ struct LiveMeetingView: View {
         .accessibilityIdentifier("live_meeting")
     }
 
+    /// The title or the notes are being typed: the keyboard is up.
+    private var isTyping: Bool {
+        titleFocused || notesFocused
+    }
+
     private func workspace(_ meeting: YapMeetingSession) -> some View {
         let turns = model.turns.filter { $0.sessionId == meeting.id }
         let marks = model.bookmarks.filter { $0.sessionId == meeting.id }.count
-        return VStack(spacing: 0) {
-            VStack(alignment: .leading, spacing: 14) {
-                header
-                titleBlock(meeting)
-                Picker("Section", selection: $tab) {
-                    ForEach(Tab.allCases) { tab in
-                        Text(tab.rawValue).tag(tab)
+        let deck = model.deck
+        return GeometryReader { geo in
+            VStack(spacing: 0) {
+                // Nor is there room for the head over the transcript on the shortest iPhones.
+                if isTyping || geo.size.height < 560 {
+                    YapLiveMeetingCompactHead(deck: deck, isPaused: model.isMeetingPaused)
+                        .transition(.opacity)
+                } else {
+                    YapLiveMeetingHead(
+                        deck: deck,
+                        isPaused: model.isMeetingPaused,
+                        speakers: isPrivacyLocked ? nil : Set(turns.map(\.speaker)).count,
+                        isLocked: isPrivacyLocked,
+                        turnOffsets: turns.map { $0.timestamp.timeIntervalSince(meeting.startedAt) },
+                        height: geo.size.height
+                    )
+                    .transition(.opacity)
+                }
+                titleBlock(meeting, deck: deck)
+                    .padding(.horizontal, 16)
+                    .padding(.top, 8)
+                HStack(spacing: 10) {
+                    Picker("Section", selection: $tab) {
+                        ForEach(Tab.allCases) { tab in
+                            Text(tab.rawValue).tag(tab)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .accessibilityIdentifier("live_meeting_tabs")
+                    stampButton(deck: deck)
+                }
+                .padding(.horizontal, 16)
+                .padding(.top, 8)
+                .padding(.bottom, 10)
+
+                YapDeckSeam(deck: deck)
+
+                Group {
+                    switch tab {
+                    case .transcript:
+                        transcript(turns, start: meeting.startedAt)
+                    case .notes:
+                        notes
                     }
                 }
-                .pickerStyle(.segmented)
-                .accessibilityIdentifier("live_meeting_tabs")
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(deck.style == .alabaster ? Color(hex: 0xF6F6F4) : deck.panel)
+
+                if !isTyping {
+                    YapDeckSeam(deck: deck)
+                    photoStrip(for: meeting)
+                    transport(marks: marks, deck: deck)
+                }
             }
-            .padding(.horizontal, YapEditorialPalette.margin)
-            .padding(.top, 10)
-            .padding(.bottom, 12)
-
-            YapHairline(faint: true)
-
-            photoStrip(for: meeting)
-
-            switch tab {
-            case .transcript:
-                transcript(turns, start: meeting.startedAt)
-            case .notes:
-                notes
-            }
+            .background(deck.chassis.ignoresSafeArea())
         }
-        .yapEditorialCanvas()
+        .yapDeckSurface(deck)
+        .yapDeckBars(deck)
+        .yapDeckTabBar(deck)
+        .animation(.snappy(duration: 0.22), value: isTyping)
         .sheet(item: $viewingPhoto) { moment in
             YapVisualMomentDetailView(momentID: moment.id)
                 .environmentObject(model)
         }
-        .safeAreaInset(edge: .bottom, spacing: 0) {
-            actionBar(marks: marks)
-        }
         .toolbar {
-            // Done is in the bar, not over the keyboard: there it would sit on the action bar.
-            if titleFocused || notesFocused {
+            // Done is in the bar, not over the keyboard: there it would sit on the notes.
+            if isTyping {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("Done") {
                         titleFocused = false
@@ -143,7 +181,7 @@ struct LiveMeetingView: View {
         .onChange(of: meeting.title) { _, title in
             if !titleFocused { titleDraft = title }
         }
-        // "+ 12:34" writes into the notes from outside the editor.
+        // "+ Note" writes into the notes from outside the editor.
         .onChange(of: meeting.notes) { _, stored in
             // Never over what is being typed, and never into a locked editor.
             notesDraft.adopt(stored: stored, isEditing: notesFocused)
@@ -152,51 +190,66 @@ struct LiveMeetingView: View {
             // Also when the meeting has just stopped: it is saved by its id, not by being
             // the one that is recorded.
             flushNotes()
+            YapDeckMeter.shared.unwatch()
         }
     }
 
-    // MARK: - Photos
+    // MARK: - Attachments
 
-    /// The photos snapped in this meeting, newest first, between the tabs and what they
-    /// show. A photo is here the moment it is taken, as it is in the Ambient timeline.
-    /// Nothing at all before the first one, and nothing while Privacy Lock is on: a
-    /// whiteboard is as much what was said in the meeting as its transcript is.
+    /// The photos and clips taken in this meeting, oldest first, between what the tabs show
+    /// and the transport. One is here the moment it is taken, as it is in the Ambient
+    /// timeline, and the newest is outlined while it is new. Nothing at all before the
+    /// first one: the transcript has the room. Nor while Privacy Lock is on: a whiteboard is
+    /// as much what was said in the meeting as its transcript is.
     @ViewBuilder
     private func photoStrip(for meeting: YapMeetingSession) -> some View {
+        let deck = model.deck
         let photos = isPrivacyLocked ? [] : visual.moments.filter { $0.meetingId == meeting.id }
         if !photos.isEmpty {
-            VStack(spacing: 0) {
-                HStack(spacing: 12) {
-                    Label(photos.count == 1 ? "1 photo" : "\(photos.count) photos", systemImage: "camera")
-                        .font(.yap(12, .medium, relativeTo: .caption1, limit: 1.2))
-                        .foregroundStyle(.secondary)
-                        .fixedSize()
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 6) {
+                    YapDeckLegend("Attachments", size: 13, color: deck.ink2)
+                    YapDeckLegend("\(photos.count)", size: 13, color: deck.ink3, weight: .regular)
                         .accessibilityIdentifier("live_meeting_photo_count")
+                }
+                .padding(.horizontal, 16)
+                ScrollViewReader { scroller in
                     ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 8) {
-                            ForEach(photos) { moment in
+                        HStack(alignment: .top, spacing: 8) {
+                            // Oldest first: the one just taken is at the end.
+                            ForEach(photos.reversed()) { moment in
                                 Button {
                                     viewingPhoto = moment
                                 } label: {
-                                    YapLiveMeetingPhotoThumbnail(moment: moment)
+                                    YapLiveMeetingVisualTile(
+                                        deck: deck, moment: moment,
+                                        stamp: YapEditorialFormat.clock(moment.capturedAt.timeIntervalSince(meeting.startedAt)),
+                                        isFresh: moment.id == photos.first?.id
+                                    )
                                 }
-                                .buttonStyle(.plain)
-                                .accessibilityLabel("\(moment.kind.displayLabel), \(moment.capturedAt.formatted(date: .omitted, time: .shortened))")
-                                .accessibilityHint("Shows the photo")
+                                .buttonStyle(YapDeckPressStyle())
+                                .accessibilityLabel("\(moment.displayLabel), \(moment.capturedAt.formatted(date: .omitted, time: .shortened))")
+                                .accessibilityHint(moment.isVideo ? "Shows the clip" : "Shows the photo")
                                 .accessibilityIdentifier("live_meeting_photo")
+                                .id(moment.id)
                             }
                         }
-                        .padding(.trailing, YapEditorialPalette.margin)
+                        .padding(.horizontal, 16)
+                    }
+                    .onChange(of: photos.first?.id, initial: true) { _, newest in
+                        guard let newest else { return }
+                        withAnimation(.snappy(duration: 0.25)) {
+                            scroller.scrollTo(newest, anchor: .trailing)
+                        }
                     }
                 }
-                .padding(.leading, YapEditorialPalette.margin)
-                .padding(.vertical, 8)
-
-                YapHairline(faint: true)
             }
+            .padding(.top, 10)
+            .padding(.bottom, 10)
             .transition(.opacity)
             .accessibilityElement(children: .contain)
             .accessibilityIdentifier("live_meeting_photo_strip")
+            YapDeckSeam(deck: deck)
         }
     }
 
@@ -228,92 +281,30 @@ struct LiveMeetingView: View {
         }
     }
 
-    // MARK: - Header
-
-    private var header: some View {
-        HStack(spacing: 10) {
-            HStack(spacing: 7) {
-                YapPulsingDot(isActive: !model.isMeetingPaused)
-                TimelineView(.periodic(from: .now, by: 1)) { context in
-                    Text(YapEditorialFormat.clock(model.meetingElapsed(at: context.date) ?? 0))
-                        .font(.yap(17, .semibold, mono: true, relativeTo: .headline, limit: 1.2))
-                        .foregroundStyle(YapEditorialPalette.ink)
-                }
-            }
-            .padding(.horizontal, 11)
-            .frame(minHeight: 36)
-            .background(YapEditorialPalette.accent.opacity(scheme == .dark ? 0.18 : 0.12), in: Capsule())
-            .overlay { Capsule().strokeBorder(YapEditorialPalette.accent.opacity(0.34), lineWidth: 0.6) }
-            .accessibilityElement(children: .ignore)
-            .accessibilityLabel(model.isMeetingPaused ? "Paused" : "Recording")
-            .accessibilityValue(YapEditorialFormat.clock(model.meetingElapsed() ?? 0))
-            .accessibilityIdentifier("live_meeting_clock")
-
-            YapLiveLevelBar(level: model.audioLevel, isActive: !model.isMeetingPaused, segments: 12)
-
-            Spacer(minLength: 4)
-
-            Button {
-                YapHaptics.light()
-                model.setMeetingPaused(!model.isMeetingPaused)
-            } label: {
-                Image(systemName: model.isMeetingPaused ? "play.fill" : "pause.fill")
-                    .frame(width: 20)
-            }
-            .buttonStyle(YapMatteButtonStyle(height: 40))
-            .accessibilityLabel(model.isMeetingPaused ? "Resume" : "Pause")
-            .accessibilityIdentifier("meeting_pause_button")
-
-            Button {
-                YapHaptics.medium()
-                // The notes first, and a title still being typed. Stop ends the meeting at
-                // once, and the editor's own save would come after it, to a meeting that
-                // is no longer recording.
-                flushNotes()
-                if titleFocused, let meeting = model.activeMeeting {
-                    commitTitle(meeting)
-                }
-                model.toggleMeetingRecording()
-            } label: {
-                HStack(spacing: 6) {
-                    Image(systemName: "stop.fill")
-                        .imageScale(.small)
-                    Text("Stop")
-                }
-                .font(.yap(15, .semibold, relativeTo: .subheadline, limit: 1.2))
-                .foregroundStyle(.white)
-                .padding(.horizontal, 14)
-                .frame(minHeight: 40)
-                .background(YapEditorialPalette.stop, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("End and Save Meeting")
-            .accessibilityIdentifier("meeting_toggle_button")
-        }
-        .animation(.snappy(duration: 0.2), value: model.isMeetingPaused)
-    }
-
     // MARK: - Title
 
-    private func titleBlock(_ meeting: YapMeetingSession) -> some View {
-        VStack(alignment: .leading, spacing: 3) {
+    private func titleBlock(_ meeting: YapMeetingSession, deck: YapDeck) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
             TextField("Meeting title", text: $titleDraft)
-                .font(.yap(22, .bold, relativeTo: .title2, limit: 1.3))
-                .tracking(-0.4)
-                .foregroundStyle(YapEditorialPalette.ink)
+                .font(.yap(19, .bold, relativeTo: .title3, limit: 1.25))
+                .tracking(-0.3)
+                .foregroundStyle(deck.ink)
                 .submitLabel(.done)
                 .focused($titleFocused)
                 .onSubmit { titleFocused = false }
                 .accessibilityLabel("Meeting title")
                 .accessibilityIdentifier("meeting_title_button")
-            Text(routeCaption)
-                .font(.yap(12, relativeTo: .caption1))
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
+            // Only when it leaves this iPhone.
+            if let mac = model.ambientStreamingMacName {
+                YapDeckLegend("Streaming to \(mac)", size: 13, color: deck.ink2, weight: .regular, fitted: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .accessibilityIdentifier("live_meeting_route")
+            }
             if let message = model.ambientStatusMessage {
                 Label(message, systemImage: "exclamationmark.triangle")
                     .font(.yap(12, relativeTo: .caption1))
                     .foregroundStyle(YapTheme.danger)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
     }
@@ -324,19 +315,6 @@ struct LiveMeetingView: View {
             titleDraft = meeting.title
         } else {
             model.renameActiveMeeting(name)
-        }
-    }
-
-    /// Where the audio goes: this iPhone's own recognizer, or a paired Mac. What is true of
-    /// the connection and nothing more.
-    private var routeCaption: String {
-        if model.isMeetingPaused { return "Paused · nothing is being recorded" }
-        if let mac = model.ambientStreamingMacName {
-            return "Streaming to \(mac) over your own network"
-        }
-        switch model.effectiveSpeechEngine {
-        case .parakeetLocal: return "On device · Parakeet · never uploaded"
-        case .appleOnDevice: return "On device · Apple Speech · never uploaded"
         }
     }
 
@@ -369,35 +347,53 @@ struct LiveMeetingView: View {
                 identifier: "live_meeting_locked"
             )
         } else {
+            let deck = model.deck
             let tints = YapSpeakerPalette.tints(for: turns.map(\.speaker))
             ScrollViewReader { scroller in
                 ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 0) {
+                    LazyVStack(alignment: .leading, spacing: 11) {
                         ForEach(turns) { turn in
-                            MeetingTurnRow(
-                                turn: turn,
-                                tint: YapSpeakerPalette.tint(for: turn.speaker, in: tints),
-                                stamp: YapEditorialFormat.clock(turn.timestamp.timeIntervalSince(start)),
-                                onCopy: { model.copyToClipboard(turn.text) }
+                            YapDeckTurnRow(
+                                deck: deck,
+                                time: YapEditorialFormat.clock(turn.timestamp.timeIntervalSince(start)),
+                                name: turn.speaker,
+                                nameColor: deck.voice(YapSpeakerPalette.tint(for: turn.speaker, in: tints)),
+                                text: turn.text,
+                                // The newest is the brightest; what came before recedes.
+                                dim: turn.id != turns.last?.id
                             )
+                            .contextMenu {
+                                Button {
+                                    model.copyToClipboard(turn.text)
+                                } label: {
+                                    Label("Copy", systemImage: "doc.on.doc")
+                                }
+                            }
+                            .accessibilityIdentifier("meeting_turn_row")
                         }
                         // What is being said has no words yet: it is written down when the
                         // sentence ends.
-                        HStack(spacing: 8) {
-                            YapAmbientCaret(animate: !model.isMeetingPaused)
-                            Text(model.isMeetingPaused
-                                ? "Paused"
-                                : (turns.isEmpty ? "Listening. What's said shows up here." : "Listening…"))
-                                .font(.yap(15, relativeTo: .subheadline))
-                                .foregroundStyle(.secondary)
+                        HStack(alignment: .firstTextBaseline, spacing: 8) {
+                            TimelineView(YapDeckTick.second) { context in
+                                YapDeckTimeStamp(
+                                    deck: deck,
+                                    time: YapEditorialFormat.clock(model.meetingElapsed(at: context.date) ?? 0),
+                                    lit: !model.isMeetingPaused
+                                )
+                            }
+                            Text("\(Text(model.isMeetingPaused ? "Paused" : (turns.isEmpty ? "Listening. What's said shows up here." : "Listening")).foregroundStyle(deck.ink2))\(Text(model.isMeetingPaused ? "" : " ▍").foregroundStyle(YapDeckInk.orange))")
+                                .font(.yap(14.5, relativeTo: .subheadline, limit: 1.25))
+                                .fixedSize(horizontal: false, vertical: true)
                         }
-                        .padding(.leading, 12)
-                        .padding(.vertical, 14)
+                        // Its margin goes with it, or following it would leave the line on
+                        // the edge.
+                        .padding(.bottom, 12)
                         .id(Self.bottomAnchor)
+                        .accessibilityElement(children: .combine)
                         .accessibilityIdentifier("live_meeting_provisional")
                     }
-                    .padding(.horizontal, YapEditorialPalette.margin - 12)
-                    .padding(.trailing, 12)
+                    .padding(.horizontal, 16)
+                    .padding(.top, 12)
                 }
                 .onChange(of: turns.count) { _, _ in
                     withAnimation(.snappy(duration: 0.25)) {
@@ -405,6 +401,11 @@ struct LiveMeetingView: View {
                     }
                 }
                 .onAppear {
+                    scroller.scrollTo(Self.bottomAnchor, anchor: .bottom)
+                }
+                // The first photo, or the keyboard, takes room from under it: the newest
+                // line stays the one in view.
+                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { _ in
                     scroller.scrollTo(Self.bottomAnchor, anchor: .bottom)
                 }
             }
@@ -430,10 +431,10 @@ struct LiveMeetingView: View {
     private var notesEditor: some View {
         ZStack(alignment: .topLeading) {
             if notesDraft.text.isEmpty {
-                Text("Notes for this meeting. Tap + \(YapEditorialFormat.clock(model.meetingElapsed() ?? 0)) below to start a line at the current time.")
+                Text("Notes for this meeting. Tap + Note to start a line at the current time.")
                     .font(.yap(16, relativeTo: .body))
                     .foregroundStyle(.tertiary)
-                    .padding(.horizontal, YapEditorialPalette.margin + 5)
+                    .padding(.horizontal, 21)
                     .padding(.vertical, 18)
                     .allowsHitTesting(false)
             }
@@ -441,7 +442,7 @@ struct LiveMeetingView: View {
                 .font(.yap(16, relativeTo: .body))
                 .scrollContentBackground(.hidden)
                 .focused($notesFocused)
-                .padding(.horizontal, YapEditorialPalette.margin)
+                .padding(.horizontal, 16)
                 .padding(.vertical, 10)
                 .accessibilityLabel("Meeting notes")
                 .accessibilityIdentifier("live_meeting_notes")
@@ -458,111 +459,102 @@ struct LiveMeetingView: View {
         }
     }
 
-    // MARK: - Action Bar
+    // MARK: - Transport
 
-    private func actionBar(marks: Int) -> some View {
-        HStack(spacing: 8) {
-            Button {
-                // What is typed and not yet saved goes in first, so the stamp lands after it.
-                flushNotes()
-                let stamped = model.stampActiveMeetingNotes()
-                // Under Privacy Lock the stamp is on the meeting and the editor stays shut.
-                guard !isPrivacyLocked, !notesDraft.isSealed, let stamped else { return }
-                notesDraft.text = stamped
-                tab = .notes
-                notesFocused = true
-            } label: {
-                TimelineView(.periodic(from: .now, by: 1)) { context in
-                    Label {
-                        Text(YapEditorialFormat.clock(model.meetingElapsed(at: context.date) ?? 0))
-                            .font(.yap(14, .medium, mono: true, relativeTo: .subheadline, limit: 1.2))
-                    } icon: {
-                        Image(systemName: "plus")
-                    }
-                    .frame(maxWidth: .infinity)
-                }
+    /// "+ Note": starts a line of the notes at the time on the meeting's clock.
+    private func stampButton(deck: YapDeck) -> some View {
+        Button {
+            YapHaptics.light()
+            // What is typed and not yet saved goes in first, so the stamp lands after it.
+            flushNotes()
+            let stamped = model.stampActiveMeetingNotes()
+            // Under Privacy Lock the stamp is on the meeting and the editor stays shut.
+            guard !isPrivacyLocked, !notesDraft.isSealed, let stamped else { return }
+            notesDraft.text = stamped
+            tab = .notes
+            notesFocused = true
+        } label: {
+            HStack(spacing: 5) {
+                Image(systemName: "plus").font(.system(size: 10, weight: .bold))
+                Text("Note").font(.deckUI(13, .semibold))
             }
-            .buttonStyle(YapMatteButtonStyle(height: 44))
-            .accessibilityLabel("Add timestamp to notes")
-            .accessibilityIdentifier("live_meeting_stamp_button")
-
-            Button {
-                model.markMoment()
-            } label: {
-                HStack(spacing: 6) {
-                    Image(systemName: marks > 0 ? "bookmark.fill" : "bookmark")
-                    Text("Bookmark")
-                    if marks > 0 {
-                        Text("\(marks)")
-                            .font(.yap(12, .semibold, mono: true, relativeTo: .caption1, limit: 1.2))
-                            .padding(.horizontal, 5)
-                            .padding(.vertical, 1)
-                            .background(YapEditorialPalette.ink.opacity(0.1), in: Capsule())
-                    }
-                }
-                .frame(maxWidth: .infinity)
-            }
-            .buttonStyle(YapMatteButtonStyle(height: 44))
-            .accessibilityLabel(marks > 0 ? "Bookmark, \(marks) so far" : "Bookmark")
-            .accessibilityIdentifier("ambient_mark_moment_button")
-
-            Button {
-                visual.openCamera(from: .meetingsTab)
-            } label: {
-                Label("Snap", systemImage: "camera.viewfinder")
-                    .frame(maxWidth: .infinity)
-            }
-            .buttonStyle(YapMatteButtonStyle(height: 44))
-            .accessibilityLabel("Snap Whiteboard")
-            .accessibilityIdentifier("live_meeting_snap_button")
+            .foregroundStyle(deck.keyInk)
+            .padding(.horizontal, 11)
+            .frame(height: 32)
+            .background(
+                Capsule().fill(LinearGradient(colors: [deck.keyTop, deck.keyBottom], startPoint: .top, endPoint: .bottom))
+            )
+            .overlay(
+                Capsule().strokeBorder(
+                    LinearGradient(colors: [Color.white.opacity(deck.dark ? 0.2 : 0.9), .clear], startPoint: .top, endPoint: .center),
+                    lineWidth: 1)
+            )
+            .shadow(color: .black.opacity(deck.dark ? 0.5 : 0.16), radius: 1.5, y: 1.5)
+            .fixedSize()
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
         }
-        .padding(.horizontal, YapEditorialPalette.margin)
-        .padding(.top, 10)
-        .padding(.bottom, 8)
-        .background(.bar)
-        .overlay(alignment: .top) { YapHairline() }
-    }
-}
-
-/// A photo in the live meeting's strip: 56 by 44 points, the shape of a whiteboard.
-private struct YapLiveMeetingPhotoThumbnail: View {
-    let moment: YapVisualMoment
-
-    @State private var image: UIImage?
-
-    init(moment: YapVisualMoment) {
-        self.moment = moment
-        _image = State(initialValue: YapVisualImageLoader.shared.memoryImage(
-            filename: moment.imageFilename, maxPixel: YapVisualThumbnail.pixelSize
-        ))
+        .buttonStyle(YapDeckPressStyle())
+        .accessibilityLabel("Add timestamp to notes")
+        .accessibilityIdentifier("live_meeting_stamp_button")
     }
 
-    var body: some View {
-        let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
-        VibePaletteGradient(palette: moment.displayPalette)
-            .overlay {
-                if let image {
-                    Image(uiImage: image)
-                        .resizable()
-                        .scaledToFill()
-                        .transition(.opacity)
-                }
-            }
-            .frame(width: 56, height: 44)
-            .clipShape(shape)
-            .overlay {
-                shape.strokeBorder(Color.primary.opacity(0.1), lineWidth: 0.5)
-            }
-            .contentShape(shape)
-            .task(id: moment.imageFilename) {
-                // The size every small photo in Yap is decoded at, so it is decoded once.
-                let loaded = await YapVisualImageLoader.shared.image(
-                    filename: moment.imageFilename, maxPixel: YapVisualThumbnail.pixelSize
-                )
-                guard !Task.isCancelled, loaded !== image else { return }
-                withAnimation(.easeInOut(duration: 0.2)) {
-                    image = loaded
-                }
-            }
+    /// Stop: the notes first, and a title still being typed. Stop ends the meeting at
+    /// once, and the editor's own save would come after it, to a meeting that is no
+    /// longer recording.
+    private func stopMeeting() {
+        YapHaptics.medium()
+        flushNotes()
+        if titleFocused, let meeting = model.activeMeeting {
+            commitTitle(meeting)
+        }
+        model.toggleMeetingRecording()
+    }
+
+    private func togglePause() {
+        model.setMeetingPaused(!model.isMeetingPaused)
+    }
+
+    /// Stop, Pause, Mark, Camera: the same four on every housing.
+    private func transport(marks: Int, deck: YapDeck) -> some View {
+        let keys = [
+            YapDeckKey(
+                id: "meeting_toggle_button",
+                label: "Stop",
+                symbol: "stop.fill",
+                tone: .orange,
+                accessibilityLabel: "End and Save Meeting",
+                action: stopMeeting
+            ),
+            YapDeckKey(
+                id: "meeting_pause_button",
+                label: model.isMeetingPaused ? "Resume" : "Pause",
+                symbol: model.isMeetingPaused ? "play.fill" : "pause.fill",
+                lamp: model.isMeetingPaused ? YapDeckInk.amber : nil,
+                accessibilityLabel: model.isMeetingPaused ? "Resume" : "Pause",
+                action: togglePause
+            ),
+            YapDeckKey(
+                id: "ambient_mark_moment_button",
+                label: "Mark",
+                symbol: marks > 0 ? "bookmark.fill" : "bookmark",
+                tone: deck.style == .teComposer ? .ivory : .plain,
+                accessibilityLabel: "Bookmark",
+                accessibilityValue: marks > 0 ? "\(marks) so far" : "",
+                action: { model.markMoment() }
+            ),
+            YapDeckKey(
+                id: "live_meeting_snap_button",
+                label: "Camera",
+                symbol: "camera",
+                accessibilityLabel: "Snap Whiteboard",
+                accessibilityHint: "Press and hold to record a clip",
+                action: { visual.openCamera(from: .meetingsTab) },
+                holdAction: { visual.openCamera(from: .meetingsTab, media: .video) }
+            )
+        ]
+        return YapDeckKeyRow(deck: deck, keys: keys)
+            .padding(.top, deck.style == .teComposer ? 10 : 12)
+            .padding(.bottom, 10)
     }
 }

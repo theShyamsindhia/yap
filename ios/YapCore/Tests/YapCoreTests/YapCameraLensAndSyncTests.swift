@@ -502,8 +502,8 @@ final class YapCameraLensAndSyncTests: XCTestCase {
     func testYapsCameraUsesEveryBackLensOpensOnOneTimesAndNeverTouchesAudio() throws {
         let camera = code(try source("Yap/Views/YapCameraCaptureView.swift"))
 
-        // Photos only. Ambient Listening and a meeting record through the audio session,
-        // and the camera leaves it exactly as it is.
+        // Ambient Listening and a meeting record through the audio session, and the camera
+        // leaves it exactly as it is. A clip's sound is `YapClipRecorder`'s alone.
         XCTAssertTrue(camera.contains("session.automaticallyConfiguresApplicationAudioSession = false"))
         XCTAssertFalse(camera.contains(".audio"))
         XCTAssertFalse(camera.contains("AVAudioSession"))
@@ -549,10 +549,55 @@ final class YapCameraLensAndSyncTests: XCTestCase {
         XCTAssertTrue(camera.contains("addGestureRecognizer(UIPinchGestureRecognizer(target: self, action: #selector(pinched(_:))))"))
         XCTAssertTrue(camera.contains("onPinchZoom?(zoomAtPinchStart * pinch.scale)"))
 
-        // The picker is there for the back camera with two stops or more.
-        XCTAssertTrue(camera.contains("camera.position == .back, camera.lensOptions.count >= 2"))
-        XCTAssertTrue(camera.contains(".frame(width: 34, height: 34)"))
-        XCTAssertTrue(camera.contains(".accessibilityIdentifier(\"camera_lens_picker\")"))
+        // The decks are given the back camera's stops and none for the front camera's, and
+        // every housing puts each of them where it can be pressed.
+        XCTAssertTrue(camera.contains("lenses: camera.position == .back ? camera.lensOptions : []"))
+        XCTAssertTrue(camera.contains("selectLens: { camera.selectLens($0) }"))
+        XCTAssertTrue(camera.contains("zoom: { camera.setPinchZoom(rawFactor: CGFloat($0)) }"))
+        let decks = code(try source("Yap/Views/YapCameraDecks.swift"))
+        XCTAssertTrue(decks.contains(".accessibilityIdentifier(\"camera_lens_dial\")"))
+        XCTAssertEqual(decks.components(separatedBy: ".accessibilityIdentifier(\"camera_lens_picker\")").count - 1, 2)
+        XCTAssertEqual(decks.components(separatedBy: ".yapCameraLens(option, isActive:").count - 1, 3)
+    }
+
+    func testAClipTakesTheMicrophoneOnlyWhenNothingElseInYapHasIt() throws {
+        let camera = code(try source("Yap/Views/YapCameraCaptureView.swift"))
+        XCTAssertTrue(camera.contains("camera.clips.isMicrophoneInUse = { YapVisualCaptureService.shared.isMicrophoneInUse }"))
+
+        let clips = code(try source("Yap/Services/YapClipRecorder.swift"))
+        // Until it has been told otherwise, the microphone is taken.
+        XCTAssertTrue(clips.contains("var isMicrophoneInUse: () -> Bool = { true }"))
+        // The audio session is set up in one place, which is only reached for sound.
+        XCTAssertEqual(clips.components(separatedBy: "setCategory(").count - 1, 1)
+        XCTAssertEqual(clips.components(separatedBy: "setActive(true").count - 1, 1)
+        let attach = block(in: clips, from: "func attach(to session: AVCaptureSession, track: YapClipAudio.Track) -> YapClipAudio.Track? {")
+        let silent = try XCTUnwrap(attach.range(of: "guard track == .sound else {"))
+        let sound = try XCTUnwrap(attach.range(of: "addMicrophone(to: session)"))
+        XCTAssertLessThan(silent.lowerBound, sound.lowerBound)
+        // Switched off again only if nothing has started listening since.
+        let release = block(in: clips, from: "private func releaseAudioSession() {")
+        let asked = try XCTUnwrap(release.range(of: "YapClipAudio.releasesAudioSession("))
+        let off = try XCTUnwrap(release.range(of: "setActive(false"))
+        XCTAssertLessThan(asked.lowerBound, off.lowerBound)
+
+        // Asked once more as a clip begins: something may have started listening since the
+        // camera was set to Video.
+        let start = block(in: camera, from: "func startRecording(_ completion: @escaping (YapRecordedClip?) -> Void) {")
+        let planned = try XCTUnwrap(start.range(of: "let track = clips.plannedTrack()"))
+        let released = try XCTUnwrap(start.range(of: "self.clips.releaseMicrophone(from: self.session)"))
+        let begun = try XCTUnwrap(start.range(of: "self.clips.start("))
+        XCTAssertLessThan(planned.lowerBound, released.lowerBound)
+        XCTAssertLessThan(released.lowerBound, begun.lowerBound)
+
+        // Everything in Yap that listens counts.
+        let service = code(try source("Yap/Services/YapVisualCaptureService.swift"))
+        let inUse = block(in: service, from: "var isMicrophoneInUse: Bool {")
+        for listener in ["isAmbientListening", "activeMeeting != nil", "isDictating", "islandDictation != nil", "captioningID != nil", "isEngineHot", "isAmbientCapturing"] {
+            XCTAssertTrue(inUse.contains(listener), listener)
+        }
+        // A clip is the meeting's it was begun in.
+        XCTAssertTrue(camera.contains("let meetingId = model.activeMeeting?.id\n        YapHaptics.medium()"))
+        XCTAssertTrue(camera.contains("visual.capture(clip: clip, kind: kind, meetingId: meetingId)"))
     }
 
     func testTheShutterSavesAtOnceAndASmallPillOffersUndo() throws {
@@ -577,7 +622,7 @@ final class YapCameraLensAndSyncTests: XCTestCase {
         XCTAssertTrue(pill.contains(".accessibilityIdentifier(\"camera_undo_button\")"))
         // Its thumbnail opens the photo, where the caption, the cover switch, the text
         // and Delete are.
-        XCTAssertTrue(camera.contains("onOpen: { viewing = saved.moment }"))
+        XCTAssertTrue(camera.contains("onOpen: { open(saved.moment) }"))
         XCTAssertTrue(camera.contains("YapVisualMomentDetailView(momentID: moment.id)"))
         let detail = code(try source("Yap/Views/YapVisualMomentViews.swift"))
         XCTAssertTrue(detail.contains("visual.toggleVoiceCaption(for: moment)"))
@@ -1066,17 +1111,20 @@ final class YapCameraLensAndSyncTests: XCTestCase {
         // Its own photos, and none of them under Privacy Lock.
         XCTAssertTrue(strip.contains("isPrivacyLocked ? [] : visual.moments.filter { $0.meetingId == meeting.id }"))
         XCTAssertTrue(strip.contains("if !photos.isEmpty {"))
-        XCTAssertTrue(strip.contains("photos.count == 1 ? \"1 photo\" : \"\\(photos.count) photos\""))
+        XCTAssertTrue(strip.contains("YapDeckLegend(\"Attachments\""))
+        XCTAssertTrue(strip.contains("YapDeckLegend(\"\\(photos.count)\""))
         XCTAssertTrue(strip.contains("viewingPhoto = moment"))
-        XCTAssertTrue(live.contains(".frame(width: 56, height: 44)"))
+        XCTAssertTrue(strip.contains("YapLiveMeetingVisualTile("))
         XCTAssertTrue(live.contains(".sheet(item: $viewingPhoto) { moment in\n            YapVisualMomentDetailView(momentID: moment.id)"))
-        // Between the tabs and what they show.
+        // Under what the tabs show, and over the transport.
         let workspace = block(in: live, from: "private func workspace(_ meeting: YapMeetingSession) -> some View {")
         let tabs = try XCTUnwrap(workspace.range(of: ".accessibilityIdentifier(\"live_meeting_tabs\")"))
         let photos = try XCTUnwrap(workspace.range(of: "photoStrip(for: meeting)"))
         let content = try XCTUnwrap(workspace.range(of: "switch tab {"))
-        XCTAssertLessThan(tabs.lowerBound, photos.lowerBound)
-        XCTAssertLessThan(photos.lowerBound, content.lowerBound)
+        let transport = try XCTUnwrap(workspace.range(of: "transport(marks: marks"))
+        XCTAssertLessThan(tabs.lowerBound, content.lowerBound)
+        XCTAssertLessThan(content.lowerBound, photos.lowerBound)
+        XCTAssertLessThan(photos.lowerBound, transport.lowerBound)
     }
 
     func testTheLockedCameraHasTheSameLensesAndUndoAndStillReachesNothing() throws {

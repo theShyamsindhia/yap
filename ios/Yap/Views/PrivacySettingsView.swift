@@ -137,8 +137,8 @@ struct PrivacySettingsView: View {
                 }
             } message: {
                 Text(visual.moments.isEmpty
-                    ? "Every turn and marked moment is removed from this iPhone. This can’t be undone."
-                    : "Every turn, marked moment and photo is removed from this iPhone. This can’t be undone.")
+                    ? "Every turn and marked moment is removed from this iPhone, meeting transcripts and audio included. This can’t be undone."
+                    : "Every turn, marked moment and photo is removed from this iPhone, meeting transcripts and audio included. This can’t be undone.")
             }
         } footer: {
             Text("Vocabulary, snippets and learned corrections are not affected.")

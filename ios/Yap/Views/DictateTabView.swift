@@ -1,6 +1,13 @@
 import SwiftUI
 import YapCore
 
+/// What a link asked of Dictation: a dictation to open, and how many times the Meetings
+/// tab was asked for from its top (`YapTabNavigation.rootResetToken`).
+private struct DictationLinkRequest: Equatable {
+    var destination: YapWidgetLink.Destination?
+    var reset: Int
+}
+
 /// Dictation, the second half of the Meetings tab: the microphone, what is being heard,
 /// and what was dictated. It has no navigation stack of its own; the Meetings tab's is
 /// the one it pushes a dictation onto.
@@ -82,9 +89,19 @@ struct DictateContentView: View {
             }
         }
         // `yap://history`, and `?id=` for one dictation in full. Asked for again when this
-        // half is first drawn: a link that launched Yap got here before it did.
-        .onChange(of: model.widgetDestination, initial: true) { _, destination in
-            guard case .history(let id) = destination else { return }
+        // half is first drawn: a link that launched Yap got here before it did. One
+        // handler for the link and for the tab being asked for from its top, so which
+        // comes first is never left to chance.
+        .onChange(of: DictationLinkRequest(
+            destination: model.widgetDestination, reset: model.meetingsNavigation.rootResetToken
+        ), initial: true) { before, request in
+            guard case .history(let id) = request.destination else {
+                // `yap://dictate`: the microphone, not under a dictation opened earlier.
+                if request.reset != before.reset {
+                    openedDictationID = nil
+                }
+                return
+            }
             model.widgetDestination = nil
             // One that has been deleted since the widget was drawn, or none: the list.
             openedDictationID = id.flatMap { id in

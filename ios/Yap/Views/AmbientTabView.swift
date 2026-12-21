@@ -1,6 +1,13 @@
 import SwiftUI
 import YapCore
 
+/// What a link asked of the Ambient tab: a photo to open, and how many times the tab was
+/// asked for from its top (`YapTabNavigation.rootResetToken`).
+private struct AmbientLinkRequest: Equatable {
+    var destination: YapWidgetLink.Destination?
+    var reset: Int
+}
+
 /// The Ambient tab, where Yap opens: one day of what was heard, as a timeline.
 ///
 ///   Crown        the day's cover washed across the top, behind the navigation bar
@@ -18,7 +25,6 @@ struct AmbientTabView: View {
     /// Photos taken in Yap. They sit on the rail between the moments.
     @ObservedObject private var visual = YapVisualCaptureService.shared
 
-    @State private var path = NavigationPath()
     /// `yyyy-MM-dd`. `nil` is today, so the tab moves on by itself at midnight.
     @State private var selectedDay: String?
     @State private var filter: YapAmbientFilter = .all
@@ -60,14 +66,25 @@ struct AmbientTabView: View {
     }
 
     var body: some View {
-        NavigationStack(path: $path) {
+        // The pages are on the model's `ambientNavigation`, so a link to this tab can take them
+        // off again (`YapAppModel.showAmbientTab`).
+        NavigationStack(path: $model.ambientNavigation.path) {
             ScrollViewReader { scroller in
                 timelinePage(scroller: scroller)
                     // `yap://ambient?section=visuals`, and `&id=` for one photo. Asked for
                     // again when this tab is first drawn: a link that launched Yap got here
-                    // before the tab did.
-                    .onChange(of: model.widgetDestination, initial: true) { _, destination in
-                        guard case .visualNotes(let id) = destination else { return }
+                    // before the tab did. One handler for the link and for the tab being
+                    // asked for from its top, so which comes first is never left to chance.
+                    .onChange(of: AmbientLinkRequest(
+                        destination: model.widgetDestination, reset: model.ambientNavigation.rootResetToken
+                    ), initial: true) { before, request in
+                        guard case .visualNotes(let id) = request.destination else {
+                            // `yap://ambient`: the timeline, not a photo opened earlier.
+                            if request.reset != before.reset {
+                                openedPhoto = nil
+                            }
+                            return
+                        }
                         model.widgetDestination = nil
                         open(photo: id, scroller: scroller)
                     }
@@ -147,7 +164,7 @@ struct AmbientTabView: View {
                             expanded = []
                         }
                     },
-                    onOpenVibes: vibesDay == nil ? nil : { path.append(VibeRoute.day(dayKey)) }
+                    onOpenVibes: vibesDay == nil ? nil : { model.ambientNavigation.path.append(.day(dayKey)) }
                 )
 
                 statusBar
@@ -504,7 +521,7 @@ struct AmbientTabView: View {
                         if meeting.isRecording {
                             model.showMeetingsTab(.meetings, route: .live)
                         } else {
-                            path.append(VibeRoute.meeting(meeting.id))
+                            model.ambientNavigation.path.append(.meeting(meeting.id))
                         }
                     },
                     onToast: show

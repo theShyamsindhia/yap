@@ -12,6 +12,8 @@ import XCTest
 ///   Library     a meeting recorded here is joined to its Vibes; one from the Mac has no
 ///               transcript; Privacy Lock leaves nothing that was said
 ///   Notes       a title, notes and a ticked action item are still there after a relaunch
+///   Review      a link to a tab clears what was pushed there; Privacy Lock seals the live
+///               notes; notes typed just before Stop are kept; ten minutes of quiet is said
 final class YapBuild9MeetingsAmbientTests: XCTestCase {
 
     // MARK: - Helpers
@@ -137,7 +139,7 @@ final class YapBuild9MeetingsAmbientTests: XCTestCase {
         let live = block(in: links, from: "case \"live-session\":")
         let dictation = try XCTUnwrap(live.range(of: "} else if islandDictation != nil {\n                showMeetingsTab(.dictation)"))
         let meeting = try XCTUnwrap(live.range(of: "} else if activeMeeting != nil {\n                showMeetingsTab(.meetings, route: .live)"))
-        let ambient = try XCTUnwrap(live.range(of: "} else if isAmbientListening {\n                selectedTab = .ambient"))
+        let ambient = try XCTUnwrap(live.range(of: "} else if isAmbientListening {\n                showAmbientTab()"))
         XCTAssertLessThan(dictation.lowerBound, meeting.lowerBound)
         XCTAssertLessThan(meeting.lowerBound, ambient.lowerBound)
         XCTAssertFalse(model.contains("selectedTab = .dictate"))
@@ -148,20 +150,115 @@ final class YapBuild9MeetingsAmbientTests: XCTestCase {
 
         // The Recent Dictations widget.
         let open = block(in: model, from: "func open(_ destination: YapWidgetLink.Destination) {")
-        XCTAssertTrue(open.contains("case .history:\n            selectedTab = .meetings\n            meetingsSegment = .dictation"))
+        XCTAssertTrue(open.contains("case .history:\n            showMeetingsTab(.dictation)"))
+    }
+
+    // MARK: - Review: A Link Clears What Was Pushed
+
+    func testALinkToATabReplacesWhatWasPushedThere() {
+        var meetings = YapTabNavigation<String>()
+        XCTAssertEqual(meetings.path, [])
+        XCTAssertEqual(meetings.rootResetToken, 0)
+
+        // A meeting's page is open, pushed by a tap in the list.
+        meetings.path = ["meeting-a"]
+        // `yap://meeting/live`: the live workspace, with nothing of before under it.
+        meetings.show("live")
+        XCTAssertEqual(meetings.path, ["live"])
+        XCTAssertEqual(meetings.rootResetToken, 0)
+        // Deeper still, then `yap://meetings`: the tab from its top.
+        meetings.path = ["live", "meeting-b"]
+        meetings.show()
+        XCTAssertEqual(meetings.path, [])
+        XCTAssertEqual(meetings.rootResetToken, 1)
+        // Asked for again with nothing pushed: the count still moves, for what the tab's
+        // view keeps over its first page (a dictation that was opened, a photo's sheet).
+        meetings.show(nil)
+        XCTAssertEqual(meetings.path, [])
+        XCTAssertEqual(meetings.rootResetToken, 2)
+        // The same page asked for twice is one page.
+        meetings.show("live")
+        meetings.show("live")
+        XCTAssertEqual(meetings.path, ["live"])
+        XCTAssertEqual(meetings.rootResetToken, 2)
+    }
+
+    func testRootLinksClearStaleNavigationPaths() throws {
+        let model = code(try source("Yap/Services/YapDictationBridge.swift"))
+        // The pushed pages are the model's, so a link can replace them.
+        XCTAssertTrue(model.contains("@Published var meetingsNavigation = YapTabNavigation<YapMeetingsRoute>()"))
+        XCTAssertTrue(model.contains("@Published var ambientNavigation = YapTabNavigation<VibeRoute>()"))
+        XCTAssertFalse(model.contains("meetingsRoute"))
+
+        // Every way to the Meetings tab goes through one place, which replaces the path:
+        // `route: nil` is the tab from its top.
+        let show = block(in: model, from: "func showMeetingsTab(_ segment: YapMeetingsSegment, route: YapMeetingsRoute? = nil) {")
+        XCTAssertTrue(show.contains("meetingsNavigation.show(route)"))
+        let ambient = block(in: model, from: "func showAmbientTab() {")
+        XCTAssertTrue(ambient.contains("selectedTab = .ambient\n        ambientNavigation.show()"))
+
+        let links = block(in: model, from: "func handleIncomingURL(_ url: URL) {")
+        // `yap://meetings` to the list, `yap://meeting/live` to the workspace.
+        XCTAssertTrue(links.contains("showMeetingsTab(.meetings, route: page == \"live\" && activeMeeting != nil ? .live : nil)"))
+        // `yap://dictate`, and the Live Activity's tap in each of its cases.
+        XCTAssertTrue(links.contains("showMeetingsTab(.dictation)\n            if value(\"source\") == \"keyboard\" {"))
+        let live = block(in: links, from: "case \"live-session\":")
+        XCTAssertEqual(live.components(separatedBy: "showMeetingsTab(").count - 1, 4)
+        XCTAssertTrue(live.contains("showAmbientTab()"))
+        XCTAssertFalse(live.contains("selectedTab ="))
+        // A mark keeps the live workspace it is counted in, and no other meeting's page.
+        let mark = block(in: links, from: "case YapLiveActivityAction.markMoment.rawValue:")
+        XCTAssertTrue(mark.contains("showMeetingsTab(.meetings, route: meetingsNavigation.path == [.live] ? .live : nil)"))
+
+        // A widget's link: Dictation and Ambient from their tops, before what the link
+        // names (a dictation, a photo) is opened there.
+        let open = block(in: model, from: "func open(_ destination: YapWidgetLink.Destination) {")
+        XCTAssertTrue(open.contains("case .history:\n            showMeetingsTab(.dictation)"))
+        XCTAssertTrue(open.contains("case .ambient, .visualNotes:\n            showAmbientTab()"))
+        let cleared = try XCTUnwrap(open.range(of: "showAmbientTab()"))
+        let handed = try XCTUnwrap(open.range(of: "widgetDestination = destination == .ambient ? nil : destination"))
+        XCTAssertLessThan(cleared.lowerBound, handed.lowerBound)
+        XCTAssertTrue(block(in: model, from: "func startAmbientInForeground() {").contains("showAmbientTab()"))
+
+        // The tabs draw the model's paths, and keep none of their own.
+        let meetings = code(try source("Yap/Views/MeetingsTabView.swift"))
+        let meetingsTab = block(in: meetings, from: "struct MeetingsTabView: View {")
+        XCTAssertTrue(meetingsTab.contains("NavigationStack(path: $model.meetingsNavigation.path) {"))
+        XCTAssertFalse(meetingsTab.contains("@State"))
+        XCTAssertTrue(meetingsTab.contains("LiveMeetingView(path: $model.meetingsNavigation.path)"))
+        let ambientTab = code(try source("Yap/Views/AmbientTabView.swift"))
+        XCTAssertTrue(ambientTab.contains("NavigationStack(path: $model.ambientNavigation.path) {"))
+        XCTAssertFalse(ambientTab.contains("NavigationPath()"))
+        XCTAssertTrue(ambientTab.contains("model.ambientNavigation.path.append(.meeting(meeting.id))"))
+
+        // What a tab's view keeps for itself is taken down when the tab is asked for from
+        // its top: the photo's sheet on Ambient, the opened dictation on Dictation. The
+        // link that names a photo or a dictation still opens it, in the same handler.
+        XCTAssertTrue(ambientTab.contains(
+            "destination: model.widgetDestination, reset: model.ambientNavigation.rootResetToken"
+        ))
+        let photo = block(in: ambientTab, from: "guard case .visualNotes(let id) = request.destination else {")
+        XCTAssertTrue(photo.contains("if request.reset != before.reset {\n                                openedPhoto = nil"))
+        let dictate = code(try source("Yap/Views/DictateTabView.swift"))
+        XCTAssertTrue(dictate.contains(
+            "destination: model.widgetDestination, reset: model.meetingsNavigation.rootResetToken"
+        ))
+        let dictation = block(in: dictate, from: "guard case .history(let id) = request.destination else {")
+        XCTAssertTrue(dictation.contains("if request.reset != before.reset {\n                    openedDictationID = nil"))
     }
 
     func testTheMeetingsTabIsOneStackWithDictationInsideIt() throws {
         let tab = code(try source("Yap/Views/MeetingsTabView.swift"))
         XCTAssertEqual(tab.components(separatedBy: "NavigationStack").count - 1, 1)
         let body = block(in: tab, from: "struct MeetingsTabView: View {")
-        XCTAssertTrue(body.contains("case .meetings:\n                    MeetingsLibraryView(path: $path)"))
+        XCTAssertTrue(body.contains("case .meetings:\n                    MeetingsLibraryView(path: $model.meetingsNavigation.path)"))
         XCTAssertTrue(body.contains("case .dictation:\n                    DictateContentView()"))
         XCTAssertTrue(body.contains("Picker(\"Show\", selection: $model.meetingsSegment) {"))
         XCTAssertTrue(body.contains(".pickerStyle(.segmented)"))
-        // A page asked for from outside is taken once, also when the tab is first drawn.
-        let taking = block(in: body, from: ".onChange(of: model.meetingsRoute, initial: true) { _, route in")
-        XCTAssertTrue(taking.contains("model.meetingsRoute = nil\n            path = [route]"))
+        // A page asked for from outside is on the model's path before the tab is drawn,
+        // so nothing has to be taken when it is.
+        XCTAssertTrue(body.contains("NavigationStack(path: $model.meetingsNavigation.path) {"))
+        XCTAssertFalse(body.contains("meetingsRoute"))
         // The library is not a grouped settings list.
         XCTAssertFalse(tab.contains(".insetGrouped"))
         XCTAssertFalse(tab.contains("List {"))
@@ -171,7 +268,7 @@ final class YapBuild9MeetingsAmbientTests: XCTestCase {
         let content = block(in: dictate, from: "struct DictateContentView: View {")
         XCTAssertFalse(content.contains("NavigationStack"))
         XCTAssertTrue(content.contains("YapDictateOrb(isListening: isAppDictation)"))
-        XCTAssertTrue(content.contains("guard case .history(let id) = destination else { return }"))
+        XCTAssertTrue(content.contains("guard case .history(let id) = request.destination else {"))
         XCTAssertTrue(content.contains(".navigationDestination(item: $openedDictationID) { id in"))
         XCTAssertTrue(content.contains(".accessibilityIdentifier(\"dictate_snippets_button\")"))
 
@@ -427,6 +524,7 @@ final class YapBuild9MeetingsAmbientTests: XCTestCase {
         XCTAssertEqual(quiet.count, 1)
         XCTAssertTrue(try XCTUnwrap(quiet.first).label.hasSuffix("quiet · nothing saved"))
         XCTAssertGreaterThanOrEqual(try XCTUnwrap(quiet.first).durationSeconds, YapAmbientTimeline.quietGap)
+        XCTAssertEqual(YapAmbientTimeline.quietGap, 10 * 60)
         // And sits between the two things it separates.
         let order = day.items.map { item -> String in
             switch item {
@@ -444,6 +542,58 @@ final class YapBuild9MeetingsAmbientTests: XCTestCase {
             if case .meeting(let marker) = item { return marker.isRecording }
             return false
         })
+    }
+
+    /// The quiet that ends an Ambient moment is the quiet that is said: ten minutes. At
+    /// fifteen, a gap of ten to fourteen minutes split the moment and left no row for it.
+    func testTenMinutesOfQuietIsSaidAndLessIsNot() throws {
+        XCTAssertEqual(YapAmbientTimeline.quietGap, 600)
+        XCTAssertEqual(YapAmbientTimeline.quietGap, YapLocalVibesBuilder.sessionGap)
+
+        /// The rows of a day with two things said, `minutes` after one another.
+        func rows(apart minutes: Double) throws -> [String] {
+            // One word, so the first moment ends where it starts but for that word.
+            let turns = [
+                turn("Maya", "Okay.", at: afternoon),
+                turn("You", "Back now.", at: afternoon.addingTimeInterval(minutes * 60)),
+            ]
+            let day = try XCTUnwrap(YapAmbientTimeline.days(turns: turns, calendar: calendar).first)
+            return day.items.map { item in
+                switch item {
+                case .episode: return "episode"
+                case .quiet(let gap): return "quiet \(Int((gap.durationSeconds / 60).rounded()))m"
+                default: return "other"
+                }
+            }
+        }
+
+        // Under ten minutes: one moment, and nothing said about the pause in it.
+        XCTAssertEqual(try rows(apart: 4), ["episode"])
+        XCTAssertEqual(try rows(apart: 9.5), ["episode"])
+        // Ten to fourteen minutes: two moments, and the quiet between them. These are
+        // the gaps that had no row.
+        for minutes in [11.0, 12, 13, 14] {
+            XCTAssertEqual(try rows(apart: minutes), ["episode", "quiet \(Int(minutes))m", "episode"], "\(minutes)")
+        }
+        // And on from there, as before.
+        XCTAssertEqual(try rows(apart: 15), ["episode", "quiet 15m", "episode"])
+        XCTAssertEqual(try rows(apart: 42), ["episode", "quiet 42m", "episode"])
+
+        // On the threshold itself, measured the way the rail measures it: from the end
+        // of one thing to the start of the next.
+        func gaps(seconds: TimeInterval) -> Int {
+            let older = YapAmbientTimeline.episode(of: [turn("Maya", "Okay.", at: afternoon)])
+            let newer = YapAmbientTimeline.episode(of: [
+                turn("You", "Back now.", at: older.end.addingTimeInterval(seconds)),
+            ])
+            return YapAmbientTimeline.withQuietGaps([.episode(older), .episode(newer)]).filter { item in
+                if case .quiet = item { return true }
+                return false
+            }.count
+        }
+        XCTAssertEqual(gaps(seconds: 599), 0)
+        XCTAssertEqual(gaps(seconds: 600), 1)
+        XCTAssertEqual(gaps(seconds: 14 * 60), 1)
     }
 
     func testAQuestionAskedLastIsLeftOpen() {
@@ -664,6 +814,177 @@ final class YapBuild9MeetingsAmbientTests: XCTestCase {
         XCTAssertTrue(load.contains("guard !isPrivacyLocked else { return }"))
         let save = block(in: detail, from: "private func saveNotes(_ id: String) {")
         XCTAssertTrue(save.contains("guard notesLoaded, !isPrivacyLocked else { return }"))
+    }
+
+    // MARK: - Review: The Live Workspace's Notes
+
+    func testPrivacyLockSealsTheNotesOfTheMeetingBeingRecorded() throws {
+        // Opened with the lock off: the meeting's notes are in the editor.
+        var draft = YapLiveMeetingNotesDraft(stored: "Ask Priya about the press kit.", isLocked: false)
+        XCTAssertFalse(draft.isSealed)
+        XCTAssertEqual(draft.text, "Ask Priya about the press kit.")
+        draft.text += "\nBudget is 40k."
+        XCTAssertEqual(draft.textToSave, "Ask Priya about the press kit.\nBudget is 40k.")
+
+        // The lock comes on: what was typed is handed back to be saved, and none of it
+        // is left in the editor.
+        XCTAssertEqual(draft.seal(), "Ask Priya about the press kit.\nBudget is 40k.")
+        XCTAssertTrue(draft.isSealed)
+        XCTAssertEqual(draft.text, "")
+        // Nothing to save: an empty editor is not what the notes are.
+        XCTAssertNil(draft.textToSave)
+        // Sealed twice hands back nothing the second time.
+        XCTAssertNil(draft.seal())
+        // Nothing is written into it, by typing or by a timestamp from the action bar.
+        draft.text = "typed under the lock"
+        XCTAssertEqual(draft.text, "")
+        draft.adopt(stored: "Ask Priya about the press kit.\nBudget is 40k.\n[12:34] ", isEditing: false)
+        XCTAssertEqual(draft.text, "")
+        XCTAssertNil(draft.textToSave)
+
+        // The lock goes off: the notes are read from the meeting again, the timestamp
+        // that was added meanwhile with them.
+        draft.unseal(stored: "Ask Priya about the press kit.\nBudget is 40k.\n[12:34] ")
+        XCTAssertFalse(draft.isSealed)
+        XCTAssertEqual(draft.text, "Ask Priya about the press kit.\nBudget is 40k.\n[12:34] ")
+        XCTAssertEqual(draft.textToSave, draft.text)
+
+        // Opened with the lock already on: the notes are never read into the editor.
+        let locked = YapLiveMeetingNotesDraft(stored: "Salary numbers.", isLocked: true)
+        XCTAssertTrue(locked.isSealed)
+        XCTAssertEqual(locked.text, "")
+        XCTAssertNil(locked.textToSave)
+
+        // Unlocked, a change from outside never lands on what is being typed.
+        var typing = YapLiveMeetingNotesDraft(stored: "One")
+        typing.text = "One two"
+        typing.adopt(stored: "One", isEditing: true)
+        XCTAssertEqual(typing.text, "One two")
+        typing.adopt(stored: "One\n[00:42] ", isEditing: false)
+        XCTAssertEqual(typing.text, "One\n[00:42] ")
+
+        // The page: under the lock the Notes half is the same placeholder as the
+        // transcript, and the editor is not in the view at all.
+        let live = code(try source("Yap/Views/LiveMeetingView.swift"))
+        XCTAssertTrue(live.contains("@State private var notesDraft = YapLiveMeetingNotesDraft()"))
+        let notes = block(in: live, from: "private var notes: some View {")
+        XCTAssertTrue(notes.contains("if isPrivacyLocked || notesDraft.isSealed {\n            lockedPlaceholder("))
+        XCTAssertTrue(notes.contains("identifier: \"live_meeting_notes_locked\""))
+        XCTAssertTrue(notes.contains("} else {\n            notesEditor"))
+        XCTAssertFalse(notes.contains("TextEditor"))
+        XCTAssertEqual(live.components(separatedBy: "TextEditor(").count - 1, 1)
+        XCTAssertTrue(block(in: live, from: "private var notesEditor: some View {").contains("TextEditor(text: $notesDraft.text)"))
+        let transcript = block(in: live, from: "private func transcript(_ turns: [YapTranscriptTurn], start: Date) -> some View {")
+        XCTAssertTrue(transcript.contains("if isPrivacyLocked {\n            lockedPlaceholder("))
+        XCTAssertTrue(live.contains("Text(\"Hidden by Privacy Lock\")"))
+
+        // The lock is watched. Coming on: save, then empty the editor, in that order.
+        XCTAssertTrue(live.contains(".onChange(of: isPrivacyLocked) { _, _ in\n            syncPrivacyLock()"))
+        let sync = block(in: live, from: "private func syncPrivacyLock() {")
+        let flush = try XCTUnwrap(sync.range(of: "flushNotes()"))
+        let seal = try XCTUnwrap(sync.range(of: "notesDraft.seal()"))
+        XCTAssertLessThan(flush.lowerBound, seal.lowerBound)
+        // Going off: read again, for the meeting this page is for and no other.
+        XCTAssertTrue(sync.contains(
+            "} else if notesDraft.isSealed, let meeting = model.activeMeeting, meeting.id == meetingID {\n            notesDraft.unseal(stored: meeting.notes)"
+        ))
+        // Looked at again when the page comes back on screen.
+        XCTAssertTrue(block(in: live, from: ".onAppear {").contains("syncPrivacyLock()"))
+        // A timestamp from the action bar does not open the editor under the lock.
+        XCTAssertTrue(live.contains("guard !isPrivacyLocked, !notesDraft.isSealed, let stamped else { return }"))
+        // Saving goes through the one place that refuses a sealed editor.
+        let save = block(in: live, from: "private func flushNotes() {")
+        XCTAssertTrue(save.contains("guard let meetingID, let text = notesDraft.textToSave else { return }"))
+        XCTAssertFalse(live.contains("model.setMeetingNotes("))
+    }
+
+    func testNotesTypedRightBeforeStoppingAMeetingAreNotLost() throws {
+        let (store, cleanup) = makeStore()
+        defer { cleanup() }
+        let id = UUID()
+        let other = UUID()
+        let recording = YapMeetingSession(id: id, title: "Weekly Sync", startedAt: afternoon, notes: "Agenda")
+        var active: YapMeetingSession? = recording
+        var meetings = [
+            recording,
+            YapMeetingSession(id: other, title: "Earlier", startedAt: afternoon.addingTimeInterval(-3600), isActive: false, notes: "Kept"),
+        ]
+        store.saveMeetings(meetings)
+
+        // While it is recorded: on the meeting being recorded and in the list.
+        XCTAssertTrue(YapMeetingNotesSave.apply("Agenda\nShip Friday", toSessionID: id, active: &active, meetings: &meetings))
+        XCTAssertEqual(active?.notes, "Agenda\nShip Friday")
+        XCTAssertEqual(meetings[0].notes, "Agenda\nShip Friday")
+        // The same notes again change nothing, so nothing is written.
+        XCTAssertFalse(YapMeetingNotesSave.apply("Agenda\nShip Friday", toSessionID: id, active: &active, meetings: &meetings))
+
+        // Stop: the recording ends at once, as `stopMeetingRecording` ends it. The last
+        // line was typed within the editor's half second and is not saved yet.
+        var stopped = try XCTUnwrap(active)
+        stopped.isActive = false
+        stopped.endedAt = afternoon.addingTimeInterval(1800)
+        meetings[0] = stopped
+        active = nil
+        store.saveMeetings(meetings)
+        XCTAssertEqual(store.loadMeetings().first?.notes, "Agenda\nShip Friday")
+
+        // The editor saves by the meeting's id, and the meeting is found in the list.
+        let last = "Agenda\nShip Friday\nOwner: Maya"
+        XCTAssertTrue(YapMeetingNotesSave.apply(last, toSessionID: id, active: &active, meetings: &meetings))
+        XCTAssertNil(active)
+        store.saveMeetings(meetings)
+        let saved = try XCTUnwrap(reopened(store).loadMeetings().first { $0.id == id })
+        XCTAssertEqual(saved.notes, last)
+        XCTAssertFalse(saved.isActive)
+        XCTAssertEqual(saved.endedAt, afternoon.addingTimeInterval(1800))
+        // Nobody else's notes are touched, a later recording's included.
+        XCTAssertEqual(reopened(store).loadMeetings().first { $0.id == other }?.notes, "Kept")
+        var next: YapMeetingSession? = YapMeetingSession(title: "Next", startedAt: afternoon.addingTimeInterval(2000))
+        XCTAssertFalse(YapMeetingNotesSave.apply(last, toSessionID: id, active: &next, meetings: &meetings))
+        XCTAssertEqual(next?.notes, "")
+        // A meeting that was deleted is not brought back by its notes.
+        meetings.removeAll { $0.id == id }
+        XCTAssertFalse(YapMeetingNotesSave.apply("Too late", toSessionID: id, active: &active, meetings: &meetings))
+        XCTAssertEqual(meetings.map(\.id), [other])
+
+        // The model saves by session id, to the list and the store, whether or not the
+        // meeting is still the one being recorded.
+        let model = code(try source("Yap/Services/YapDictationBridge.swift"))
+        let saveNotes = block(in: model, from: "func saveMeetingNotes(_ notes: String, forSessionID id: UUID) {")
+        XCTAssertTrue(saveNotes.contains("YapMeetingNotesSave.apply(notes, toSessionID: id, active: &active, meetings: &all)"))
+        XCTAssertTrue(saveNotes.contains("store.saveMeetings(all)"))
+        XCTAssertFalse(saveNotes.contains("guard activeMeeting"))
+
+        // The page keeps the id of the meeting it was opened for, and saves to that.
+        let live = code(try source("Yap/Views/LiveMeetingView.swift"))
+        XCTAssertTrue(live.contains("@State private var meetingID: UUID?"))
+        XCTAssertTrue(block(in: live, from: ".onAppear {").contains("meetingID = meeting.id"))
+        let flush = block(in: live, from: "private func flushNotes() {")
+        XCTAssertTrue(flush.contains("saveNotesTask?.cancel()"))
+        XCTAssertTrue(flush.contains("model.saveMeetingNotes(text, forSessionID: meetingID)"))
+
+        // Stop: the notes before the meeting is stopped.
+        let stop = block(in: live, from: "YapHaptics.medium()")
+        let flushed = try XCTUnwrap(stop.range(of: "flushNotes()"))
+        let toggled = try XCTUnwrap(stop.range(of: "model.toggleMeetingRecording()"))
+        XCTAssertLessThan(flushed.lowerBound, toggled.lowerBound)
+        XCTAssertEqual(live.components(separatedBy: "model.toggleMeetingRecording()").count - 1, 1)
+        // Stopped from somewhere else (the Live Activity), and when the page goes away:
+        // saved all the same, with no condition on the meeting still being recorded.
+        let stoppedElsewhere = block(in: live, from: ".onChange(of: model.activeMeeting?.id) { _, active in")
+        XCTAssertTrue(stoppedElsewhere.contains("flushNotes()\n            path = [.meeting(YapMeetingLibrary.localID(meetingID))]"))
+        let gone = block(in: live, from: ".onDisappear {")
+        XCTAssertTrue(gone.contains("flushNotes()"))
+        XCTAssertFalse(gone.contains("activeMeeting"))
+        // The editor's own delayed save goes the same way.
+        XCTAssertTrue(block(in: live, from: ".onChange(of: notesDraft.text) { _, _ in").contains("flushNotes()"))
+
+        // A saved meeting's page saves what was typed before the lock takes it away.
+        let detail = code(try source("Yap/Views/MeetingDetailView.swift"))
+        let locking = block(in: detail, from: ".onChange(of: isPrivacyLocked) { _, locked in")
+        let kept = try XCTUnwrap(locking.range(of: "model.setMeetingNotes(id: entry.id, notesDraft)"))
+        let emptied = try XCTUnwrap(locking.range(of: "notesDraft = \"\""))
+        XCTAssertLessThan(kept.lowerBound, emptied.lowerBound)
     }
 
     func testTurnsFromTheMacAreNotAMeetingOfThisIPhone() {

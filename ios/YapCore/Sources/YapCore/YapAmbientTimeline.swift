@@ -283,8 +283,11 @@ public struct YapAmbientDay: Identifiable, Equatable, Sendable {
 // MARK: - Building It
 
 public enum YapAmbientTimeline {
-    /// Two things further apart than this have a quiet row between them.
-    public static let quietGap: TimeInterval = 15 * 60
+    /// Two things this far apart, or further, have a quiet row between them. Ten minutes:
+    /// the silence that ends an Ambient moment (`YapLocalVibesBuilder.sessionGap`), so
+    /// wherever the timeline starts a new moment for the quiet, it says the quiet as well.
+    /// It was fifteen, and a gap of ten to fourteen minutes split the moment and said nothing.
+    public static let quietGap: TimeInterval = 10 * 60
     /// A mark made this close to a moment belongs to it.
     public static let bookmarkSlack: TimeInterval = 90
     public static let headlineLength = 72
@@ -418,7 +421,7 @@ public enum YapAmbientTimeline {
         return turns.first { YapLocalVibesBuilder.wordCount($0.text) >= 4 } ?? turns.first
     }
 
-    /// Newest first, with a quiet row wherever two neighbours are more than `quietGap` apart.
+    /// Newest first, with a quiet row wherever two neighbours are `quietGap` apart or more.
     static func withQuietGaps(_ items: [YapAmbientTimelineItem]) -> [YapAmbientTimelineItem] {
         let sorted = items.sorted { $0.start != $1.start ? $0.start > $1.start : $0.id < $1.id }
         var out: [YapAmbientTimelineItem] = []

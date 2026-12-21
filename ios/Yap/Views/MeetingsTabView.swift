@@ -9,14 +9,17 @@ import YapCore
 /// A meeting opens `MeetingDetailView`; the one being recorded opens `LiveMeetingView`.
 struct MeetingsTabView: View {
     @EnvironmentObject private var model: YapAppModel
-    @State private var path: [YapMeetingsRoute] = []
 
     var body: some View {
-        NavigationStack(path: $path) {
+        // The pages are on the model's `meetingsNavigation`, so a link can replace them: a page
+        // asked for from outside (the Live Activity's tap, `yap://meeting/live`) is there
+        // before this tab is drawn, and a link to the tab itself empties it
+        // (`YapAppModel.showMeetingsTab`).
+        NavigationStack(path: $model.meetingsNavigation.path) {
             Group {
                 switch model.meetingsSegment {
                 case .meetings:
-                    MeetingsLibraryView(path: $path)
+                    MeetingsLibraryView(path: $model.meetingsNavigation.path)
                 case .dictation:
                     DictateContentView()
                 }
@@ -38,23 +41,16 @@ struct MeetingsTabView: View {
             .navigationDestination(for: YapMeetingsRoute.self) { route in
                 switch route {
                 case .live:
-                    LiveMeetingView(path: $path)
+                    LiveMeetingView(path: $model.meetingsNavigation.path)
                 case .meeting(let id):
                     MeetingDetailView(meetingID: id)
                 }
             }
         }
-        // A page asked for from outside: the Live Activity's tap, `yap://meeting/live`.
-        // Asked for again when this tab is first drawn, like a widget's link.
-        .onChange(of: model.meetingsRoute, initial: true) { _, route in
-            guard let route else { return }
-            model.meetingsRoute = nil
-            path = [route]
-        }
-        // Dictation is the root of the stack: a link to it is not left under a meeting.
+        // Dictation is the root of the stack: it is never shown under a meeting.
         .onChange(of: model.meetingsSegment) { _, segment in
-            if segment == .dictation, !path.isEmpty {
-                path = []
+            if segment == .dictation, !model.meetingsNavigation.path.isEmpty {
+                model.meetingsNavigation.path = []
             }
         }
     }

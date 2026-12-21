@@ -183,6 +183,11 @@ struct MeetingDetailView: View {
         .onChange(of: isPrivacyLocked) { _, locked in
             // The lock takes the notes off the screen; unlocked, they are read again.
             if locked {
+                // What was typed a moment ago is saved before it is taken off the screen.
+                saveNotesTask?.cancel()
+                if notesLoaded {
+                    model.setMeetingNotes(id: entry.id, notesDraft)
+                }
                 notesLoaded = false
                 notesDraft = ""
             }

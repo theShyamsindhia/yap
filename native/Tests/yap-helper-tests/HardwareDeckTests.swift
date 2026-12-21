@@ -141,6 +141,31 @@ final class RotaryScrubMathTests: XCTestCase {
         XCTAssertEqual(RotaryScrubMath.time(forAngle: 180, duration: 0), 0)
     }
 
+    func testARecordingWithoutARealLengthReadsAsItsStart() {
+        let pins: [RotaryScrubMath.Pin] = [
+            .init(id: "a", time: 0, kind: .mark), .init(id: "b", time: 30, kind: .photo),
+        ]
+        for duration in [Double.infinity, -.infinity, .nan, 0, -1] {
+            for time in [0.0, 30] {
+                XCTAssertEqual(RotaryScrubMath.angle(forTime: time, duration: duration), 0, "\(duration)")
+            }
+            for degrees in [0.0, 180] {
+                XCTAssertEqual(RotaryScrubMath.time(forAngle: degrees, duration: duration), 0, "\(duration)")
+                XCTAssertEqual(
+                    RotaryScrubMath.dragTime(toAngle: degrees, from: 30, duration: duration), 0, "\(duration)")
+            }
+            XCTAssertEqual(RotaryScrubMath.place(pins, duration: duration), [], "\(duration)")
+        }
+    }
+
+    func testALevelThatIsNotANumberReadsAsSilence() {
+        for level in [Float.infinity, -.infinity, .nan, 0] {
+            XCTAssertEqual(DeckLevelMath.decibels(level), -60, "\(level)")
+        }
+        XCTAssertEqual(DeckLevelMath.decibels(1), 0)
+        XCTAssertEqual(DeckLevelMath.decibels(0.1), -20)
+    }
+
     func testADragStopsAtBothEndsInsteadOfJumpingAcrossTwelve() {
         // Clockwise past twelve near the end: held at the end, not sent to the start.
         XCTAssertEqual(RotaryScrubMath.dragTime(toAngle: 8, from: 590, duration: 600), 600, accuracy: 1e-9)

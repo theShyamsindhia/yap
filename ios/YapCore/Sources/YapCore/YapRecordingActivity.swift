@@ -479,6 +479,12 @@ public struct YapLiveActivityContent: Codable, Hashable, Sendable {
     public var pausedDuration: TimeInterval
     /// The seconds on the clock while the recording is paused; `nil` while it runs.
     public var frozenElapsed: Int?
+    /// A paired computer's activity: the symbol that computer goes by now, one of
+    /// `YapDeviceIconCatalog.all`. It is here, and not only in the attributes, because the
+    /// attributes of an activity cannot change: choosing another symbol in Mac Sync
+    /// updates the state, and the activity that is up is redrawn with it. `nil` for this
+    /// iPhone's own sessions and for a state from before the picker.
+    public var remoteIconSymbolName: String?
 
     public init(
         mode: YapLiveSessionMode,
@@ -498,7 +504,8 @@ public struct YapLiveActivityContent: Codable, Hashable, Sendable {
         pausedByUser: Bool = false,
         waveform: YapWaveformBars? = nil,
         pausedDuration: TimeInterval = 0,
-        frozenElapsed: Int? = nil
+        frozenElapsed: Int? = nil,
+        remoteIconSymbolName: String? = nil
     ) {
         self.mode = mode
         self.startedAt = startedAt
@@ -518,6 +525,7 @@ public struct YapLiveActivityContent: Codable, Hashable, Sendable {
         self.waveform = waveform
         self.pausedDuration = pausedDuration
         self.frozenElapsed = frozenElapsed
+        self.remoteIconSymbolName = YapDeviceIconCatalog.validated(remoteIconSymbolName)
     }
 
     /// Builds the state ActivityKit stores.
@@ -643,7 +651,9 @@ public struct YapLiveActivityContent: Codable, Hashable, Sendable {
             pausedByUser: try values.decodeIfPresent(Bool.self, forKey: .pausedByUser) ?? false,
             waveform: try values.decodeIfPresent(YapWaveformBars.self, forKey: .waveform),
             pausedDuration: try values.decodeIfPresent(TimeInterval.self, forKey: .pausedDuration) ?? 0,
-            frozenElapsed: try values.decodeIfPresent(Int.self, forKey: .frozenElapsed)
+            frozenElapsed: try values.decodeIfPresent(Int.self, forKey: .frozenElapsed),
+            // One malformed symbol costs the symbol, not the activity and its Stop button.
+            remoteIconSymbolName: try? values.decodeIfPresent(String.self, forKey: .remoteIconSymbolName)
         )
     }
 

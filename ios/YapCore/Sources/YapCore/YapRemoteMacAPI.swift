@@ -363,12 +363,28 @@ public struct YapRemoteMacSession: Equatable, Identifiable, Sendable {
     public var status: YapRemoteMacStatus
     /// The Mac did not answer just now, and this is what it said a moment ago.
     public var isStale: Bool
+    /// The symbol that Mac goes by on this iPhone (`YapPairedMac.resolvedIconSymbolName`),
+    /// filled in by whoever knows the paired Macs (`withIcons(of:)`). The Mac itself never
+    /// says: `nil` as the poller hands a session over, and its name decides then.
+    public var macIconSymbolName: String?
 
-    public init(macID: UUID, macName: String, status: YapRemoteMacStatus, isStale: Bool = false) {
+    public init(
+        macID: UUID,
+        macName: String,
+        status: YapRemoteMacStatus,
+        isStale: Bool = false,
+        macIconSymbolName: String? = nil
+    ) {
         self.macID = macID
         self.macName = macName
         self.status = status
         self.isStale = isStale
+        self.macIconSymbolName = YapDeviceIconCatalog.validated(macIconSymbolName)
+    }
+
+    /// The symbol to draw for the Mac this session is on.
+    public var resolvedIconSymbolName: String {
+        YapDeviceIconCatalog.resolvedSymbolName(chosen: macIconSymbolName, name: macName)
     }
 
     /// One id per session: the Mac and when the session began.

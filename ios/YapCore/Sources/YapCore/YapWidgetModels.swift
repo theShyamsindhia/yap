@@ -34,6 +34,9 @@ public enum YapWidgetPrivacy {
     public static let lockIsOn = "Privacy Lock is on"
     /// In place of one paired computer's name.
     public static let computerLabel = "Paired computer"
+    /// The symbol in place of the one a computer goes by, with Privacy Lock on: the one the
+    /// user chose can say which computer it is as well as its name does.
+    public static let computerSymbolName = "desktopcomputer"
     /// In place of the names of the models a paired computer runs.
     public static let protectedModels = "Protected"
     /// In place of the name of the speech model on this device.
@@ -375,6 +378,9 @@ public struct YapLaunchpadWidgetSnapshot: Equatable, Sendable {
     /// The Primary Sync computer's name, `YapWidgetPrivacy.computerLabel` with Privacy Lock
     /// on, `nil` when none is paired.
     public var computerLabel: String?
+    /// The symbol that computer goes by (`YapPairedMac.resolvedIconSymbolName`), a plain
+    /// computer with Privacy Lock on, `nil` when none is paired.
+    public var computerSymbolName: String?
     /// "Auto" or "On-Device": where voice is processed.
     public var routeLabel: String
     public var isPrivacyLocked: Bool
@@ -387,6 +393,7 @@ public struct YapLaunchpadWidgetSnapshot: Equatable, Sendable {
         isBridgeWarm: Bool = false,
         bridgeWarmUntil: Date? = nil,
         computerLabel: String? = nil,
+        computerSymbolName: String? = nil,
         routeLabel: String = YapComputeWidgetSnapshot.onDeviceLabel,
         isPrivacyLocked: Bool = false
     ) {
@@ -397,6 +404,7 @@ public struct YapLaunchpadWidgetSnapshot: Equatable, Sendable {
         self.isBridgeWarm = isBridgeWarm
         self.bridgeWarmUntil = bridgeWarmUntil
         self.computerLabel = computerLabel
+        self.computerSymbolName = computerSymbolName
         self.routeLabel = routeLabel
         self.isPrivacyLocked = isPrivacyLocked
     }
@@ -947,13 +955,23 @@ public struct YapWidgetComputerRow: Equatable, Identifiable, Sendable {
     public var isPrimary: Bool
     public var computeEnabled: Bool
     public var modelSummary: String
+    /// The symbol this computer goes by; a plain computer with Privacy Lock on.
+    public var symbolName: String
 
-    public init(id: UUID, name: String, isPrimary: Bool, computeEnabled: Bool, modelSummary: String) {
+    public init(
+        id: UUID,
+        name: String,
+        isPrimary: Bool,
+        computeEnabled: Bool,
+        modelSummary: String,
+        symbolName: String = YapWidgetPrivacy.computerSymbolName
+    ) {
         self.id = id
         self.name = name
         self.isPrimary = isPrimary
         self.computeEnabled = computeEnabled
         self.modelSummary = modelSummary
+        self.symbolName = symbolName
     }
 }
 
@@ -988,6 +1006,9 @@ public struct YapComputeWidgetSnapshot: Equatable, Sendable {
     /// There is a computer to switch to or away from.
     public var canToggleComputeRoute: Bool
     public var computers: [YapWidgetComputerRow]
+    /// The symbol of the computer voice goes to first, when it goes to one; a plain
+    /// computer with Privacy Lock on.
+    public var routeComputerSymbolName: String?
 
     public init(
         isPrivacyLocked: Bool = false,
@@ -1004,7 +1025,8 @@ public struct YapComputeWidgetSnapshot: Equatable, Sendable {
         isBridgeWarm: Bool = false,
         bridgeWarmUntil: Date? = nil,
         canToggleComputeRoute: Bool = false,
-        computers: [YapWidgetComputerRow] = []
+        computers: [YapWidgetComputerRow] = [],
+        routeComputerSymbolName: String? = nil
     ) {
         self.isPrivacyLocked = isPrivacyLocked
         self.isPaired = isPaired
@@ -1021,6 +1043,7 @@ public struct YapComputeWidgetSnapshot: Equatable, Sendable {
         self.bridgeWarmUntil = bridgeWarmUntil
         self.canToggleComputeRoute = canToggleComputeRoute
         self.computers = computers
+        self.routeComputerSymbolName = routeComputerSymbolName
     }
 
     /// Synced within the last quarter of an hour.

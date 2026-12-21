@@ -88,6 +88,11 @@ public enum YapWidgetSnapshotBuilder {
         return name.isEmpty ? YapWidgetPrivacy.computerLabel : name
     }
 
+    /// The symbol a computer is drawn with: its own, or a plain one with Privacy Lock on.
+    private static func symbolName(of computer: YapPairedMac, privacyLockEnabled: Bool) -> String {
+        privacyLockEnabled ? YapWidgetPrivacy.computerSymbolName : computer.resolvedIconSymbolName
+    }
+
     /// "Parakeet TDT v3 · Gemma 4 E2B" for a computer. Empty when it has not said.
     static func modelSummary(of computer: YapPairedMac) -> String {
         guard let capabilities = computer.capabilities else { return "" }
@@ -160,6 +165,7 @@ public enum YapWidgetSnapshotBuilder {
             isBridgeWarm: isBridgeWarm,
             bridgeWarmUntil: warmUntil,
             computerLabel: computerLabel,
+            computerSymbolName: shown.map { symbolName(of: $0, privacyLockEnabled: privacyLockEnabled) },
             routeLabel: routeLabel,
             isPrivacyLocked: privacyLockEnabled
         )
@@ -911,7 +917,8 @@ public enum YapWidgetSnapshotBuilder {
                 name: privacyLockEnabled ? lockedName(index: index, of: computers.count) : name(of: computer),
                 isPrimary: computer.id == primary?.id,
                 computeEnabled: computer.computeEnabled,
-                modelSummary: privacyLockEnabled ? YapWidgetPrivacy.protectedModels : modelSummary(of: computer)
+                modelSummary: privacyLockEnabled ? YapWidgetPrivacy.protectedModels : modelSummary(of: computer),
+                symbolName: symbolName(of: computer, privacyLockEnabled: privacyLockEnabled)
             )
         }
 
@@ -960,7 +967,8 @@ public enum YapWidgetSnapshotBuilder {
             isBridgeWarm: warmUntil != nil,
             bridgeWarmUntil: warmUntil,
             canToggleComputeRoute: !computers.isEmpty,
-            computers: rows
+            computers: rows,
+            routeComputerSymbolName: route.computer.map { symbolName(of: $0, privacyLockEnabled: privacyLockEnabled) }
         )
     }
 

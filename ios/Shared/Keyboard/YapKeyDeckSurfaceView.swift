@@ -104,6 +104,11 @@ public final class YapKeyDeckSurfaceView: UIView {
     private var shownLayer: YapKeyboardLayer
     private var trackpadIsLive = false
     private var needsRender = false
+    /// True when palette, display scale, or purged caches require a full deck render
+    /// rather than a targeted Shift / Mic / Return partial update.
+    private var needsFullRender = true
+    private var lastRenderedSnapshot: YapKeyLayoutSnapshot?
+    private var lastRenderedScale: CGFloat = 0
     /// What the keycaps were last drawn for. The arbiter spends a one-letter Shift by
     /// itself the moment a letter is typed, so "did Shift change" cannot be asked of it:
     /// the deck is redrawn whenever what it shows no longer matches this.
@@ -177,6 +182,11 @@ public final class YapKeyDeckSurfaceView: UIView {
         fatalError("init(coder:) has not been implemented")
     }
 
+    deinit {
+        timer?.invalidate()
+        NotificationCenter.default.removeObserver(self)
+    }
+
     // MARK: Layout
 
     /// The layout the deck is drawn and hit-tested with.
@@ -233,6 +243,7 @@ public final class YapKeyDeckSurfaceView: UIView {
 
     private func renderIfNeeded() {
         let snapshot = arbiter.snapshot
+        let scale = max(traitCollection.displayScale, 1)
         let state = DrawnState(
             shiftState: session.shiftState,
             isShiftHeld: arbiter.isShiftHeld,
@@ -241,23 +252,74 @@ public final class YapKeyDeckSurfaceView: UIView {
             returnKey: snapshot.returnKey,
             voicePhase: session.voicePhase
         )
-        guard needsRender || state != drawn else { return }
+        let geometryChanged = lastRenderedSnapshot != snapshot
+        let scaleChanged = lastRenderedScale != scale
+        guard needsFullRender || geometryChanged || scaleChanged || state != drawn else {
+            needsRender = false
+            return
+        }
+        let previousDrawn = drawn
+        let previousSnapshot = lastRenderedSnapshot
+        let hadFullRender = !needsFullRender && !scaleChanged && previousDrawn != nil && previousSnapshot != nil
         needsRender = false
+        needsFullRender = false
         drawn = state
         shownLayer = snapshot.layer
-        renderer.render(snapshot, state: YapKeycapRenderState(
+        lastRenderedSnapshot = snapshot
+        lastRenderedScale = scale
+
+        let renderState = YapKeycapRenderState(
             palette: palette,
             shiftState: session.shiftState,
             isShiftHeld: arbiter.isShiftHeld,
             isUppercase: arbiter.isUppercase,
-            pressed: Set(pressedKeys.values),
-            displayScale: max(traitCollection.displayScale, 1),
+            pressed: pressedKeys.isEmpty ? [] : Set(pressedKeys.values),
+            displayScale: scale,
             voicePhase: session.voicePhase
-        ))
+        )
+
+        if hadFullRender, let prev = previousDrawn, let prevSnap = previousSnapshot {
+            if !geometryChanged {
+                let shiftChanged = state.shiftState != prev.shiftState
+                    || state.isShiftHeld != prev.isShiftHeld
+                    || state.isUppercase != prev.isUppercase
+                let voiceChanged = state.voicePhase != prev.voicePhase
+                if shiftChanged && !voiceChanged {
+                    // Common 120Hz hot path: one-shot Shift arm/release updates ONLY Shift + letter labels.
+                    renderer.updateShiftAndCase(snapshot, state: renderState)
+                    accessibilityCache = nil
+                    return
+                }
+                if voiceChanged && !shiftChanged {
+                    // Voice phase transition updates ONLY the Mic slot.
+                    renderer.updateKey(.mic, in: snapshot, state: renderState)
+                    accessibilityCache = nil
+                    return
+                }
+            } else if state.layer == prev.layer
+                        && state.shiftState == prev.shiftState
+                        && state.isShiftHeld == prev.isShiftHeld
+                        && state.isUppercase == prev.isUppercase
+                        && state.voicePhase == prev.voicePhase
+                        && state.returnKey != prev.returnKey
+                        && snapshot.size == prevSnap.size
+                        && snapshot.keyboardType == prevSnap.keyboardType
+                        && snapshot.keys.count == prevSnap.keys.count
+                        && snapshot.key(.return)?.visualFrame == prevSnap.key(.return)?.visualFrame {
+                // Return enabled/disabled toggle updates ONLY the Return slot.
+                renderer.updateKey(.return, in: snapshot, state: renderState)
+                accessibilityCache = nil
+                return
+            }
+        }
+
+        renderer.render(snapshot, state: renderState)
         if let globe = snapshot.key(.globe) {
-            globeControl.frame = globe.hitFrame
-            globeControl.isHidden = false
-        } else {
+            if globeControl.frame != globe.hitFrame {
+                globeControl.frame = globe.hitFrame
+            }
+            if globeControl.isHidden { globeControl.isHidden = false }
+        } else if !globeControl.isHidden {
             globeControl.isHidden = true
         }
         accessibilityCache = nil
@@ -274,6 +336,7 @@ public final class YapKeyDeckSurfaceView: UIView {
         palette = resolved
         overlay?.palette = resolved
         needsRender = true
+        needsFullRender = true
         renderIfNeeded()
     }
 
@@ -309,7 +372,18 @@ public final class YapKeyDeckSurfaceView: UIView {
     }
 
     fileprivate func fingersBegan(_ touches: Set<UITouch>) {
+        if touches.count == 1, let touch = touches.first {
+            nextTouchID &+= 1
+            touchIDs[ObjectIdentifier(touch)] = nextTouchID
+            let event = YapTouchEvent(
+                touchID: nextTouchID, point: touch.location(in: self), timestamp: touch.timestamp
+            )
+            let prior = arbiter.touches
+            apply(arbiter.touchBegan(event), now: touch.timestamp, prior: prior)
+            return
+        }
         var events: [YapTouchEvent] = []
+        events.reserveCapacity(touches.count)
         for touch in touches.sorted(by: { $0.timestamp < $1.timestamp }) {
             nextTouchID &+= 1
             touchIDs[ObjectIdentifier(touch)] = nextTouchID
@@ -332,6 +406,18 @@ public final class YapKeyDeckSurfaceView: UIView {
     }
 
     fileprivate func fingersEnded(_ touches: Set<UITouch>) {
+        if touches.count == 1, let touch = touches.first {
+            if let touchID = touchIDs.removeValue(forKey: ObjectIdentifier(touch)) {
+                let prior = arbiter.touches
+                let event = YapTouchEvent(touchID: touchID, point: touch.location(in: self), timestamp: touch.timestamp)
+                liftedTouchIDs.insert(touchID)
+                apply(arbiter.touchEnded(event), now: touch.timestamp, prior: prior)
+                liftedTouchIDs.remove(touchID)
+                setPressed(nil, for: touchID)
+            }
+            session.feedback.prepare()
+            return
+        }
         for touch in touches.sorted(by: { $0.timestamp < $1.timestamp }) {
             guard let touchID = touchIDs.removeValue(forKey: ObjectIdentifier(touch)) else { continue }
             let prior = arbiter.touches
@@ -599,8 +685,11 @@ public final class YapKeyDeckSurfaceView: UIView {
     }
 
     private func reschedule() {
-        let deadlines = [arbiter.nextDeadline, backspaceDeadline, idleDeadline, overlay?.nextDeadline]
-        guard let earliest = deadlines.compactMap({ $0 }).min() else {
+        var earliest = arbiter.nextDeadline
+        if let d = backspaceDeadline, earliest == nil || d < earliest! { earliest = d }
+        if let d = idleDeadline, earliest == nil || d < earliest! { earliest = d }
+        if let d = overlay?.nextDeadline, earliest == nil || d < earliest! { earliest = d }
+        guard let earliest else {
             timer?.fireDate = .distantFuture
             return
         }
@@ -668,10 +757,12 @@ public final class YapKeyDeckSurfaceView: UIView {
 
     /// Memory is short: drop what can be drawn again.
     public func purgeCaches() {
+        YapKeyLayoutEngine.purgeLayoutCache()
         renderer.purge()
         overlay?.purge()
         accessibilityCache = nil
         needsRender = true
+        needsFullRender = true
         setNeedsLayout()
     }
 

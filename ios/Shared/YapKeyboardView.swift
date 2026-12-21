@@ -80,8 +80,14 @@ public struct YapKeyboardPalette {
         Color(red: r / 255, green: g / 255, blue: b / 255)
     }
 
+    private static let cachedLight: YapKeyboardPalette = build(dark: false)
+    private static let cachedDark: YapKeyboardPalette = build(dark: true)
+
     public static func resolve(_ scheme: ColorScheme) -> YapKeyboardPalette {
-        let dark = scheme == .dark
+        scheme == .dark ? cachedDark : cachedLight
+    }
+
+    private static func build(dark: Bool) -> YapKeyboardPalette {
         // Fixed values for the scheme asked for, not the one the device happens to be in:
         // a field that asks for a dark keyboard in a light app still gets the dark bar.
         let candidateLabel = Color(uiColor: YapKeyboardSurfacePalette.quickTypeLabel(isDark: dark))
@@ -479,7 +485,7 @@ public struct YapKeyboardView: View {
         self.needsInputModeSwitchKey = needsInputModeSwitchKey
         self.canUndo = canUndo
         self.offersUndoFirst = offersUndoFirst
-        self.snippets = snippets.filter { !$0.isDeleted }
+        self.snippets = snippets.contains(where: \.isDeleted) ? snippets.filter { !$0.isDeleted } : snippets
         self.turns = turns
         self.privacyLockEnabled = privacyLockEnabled
         self.defaultCatchUpWindow = defaultCatchUpWindow

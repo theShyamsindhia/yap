@@ -19,6 +19,11 @@ private final class YapOverlayPlateView: UIView {
     /// Clipped to the plate's shape. Glyph layers go into `contentLayer`.
     private var backing: UIView
     private var isGlass = false
+    private var appliedPalette: YapKeyboardSurfacePalette?
+    private var appliedCornerRadius: CGFloat = -1
+    private var appliedDisplayScale: CGFloat = -1
+    private var shadowBoundsSize: CGSize = .zero
+    private var shadowCornerRadius: CGFloat = -1
 
     /// Where the plate's glyphs are drawn, above the fill.
     private(set) var contentLayer: CALayer
@@ -50,6 +55,12 @@ private final class YapOverlayPlateView: UIView {
 
     /// Restyles the plate. Glyph layers survive a change of backing.
     func apply(_ palette: YapKeyboardSurfacePalette, cornerRadius: CGFloat, displayScale: CGFloat) {
+        if appliedPalette == palette, appliedCornerRadius == cornerRadius, appliedDisplayScale == displayScale {
+            return
+        }
+        appliedPalette = palette
+        appliedCornerRadius = cornerRadius
+        appliedDisplayScale = displayScale
         let wantsGlass = palette.usesGlassPlates && Self.allowsGlass
         if wantsGlass != isGlass {
             let glyphs = contentLayer.sublayers ?? []
@@ -86,11 +97,29 @@ private final class YapOverlayPlateView: UIView {
 
     /// Moves the plate. Never animated: a callout that slid into place would trail the finger.
     func place(at frame: CGRect) {
-        UIView.performWithoutAnimation {
-            self.frame = frame
-            backing.frame = bounds
+        let sizeChanged = self.bounds.size != frame.size
+        if self.frame != frame {
+            UIView.performWithoutAnimation {
+                self.frame = frame
+                if sizeChanged || backing.frame != bounds {
+                    backing.frame = bounds
+                }
+            }
         }
-        layer.shadowPath = UIBezierPath(roundedRect: bounds, cornerRadius: layer.cornerRadius).cgPath
+        if layer.shadowOpacity > 0 {
+            let radius = layer.cornerRadius
+            if shadowBoundsSize != bounds.size || shadowCornerRadius != radius {
+                shadowBoundsSize = bounds.size
+                shadowCornerRadius = radius
+                layer.shadowPath = CGPath(
+                    roundedRect: bounds, cornerWidth: radius, cornerHeight: radius, transform: nil
+                )
+            }
+        } else if layer.shadowPath != nil {
+            shadowBoundsSize = .zero
+            shadowCornerRadius = -1
+            layer.shadowPath = nil
+        }
     }
 }
 
@@ -112,10 +141,30 @@ public final class YapCalloutOverlayView: UIView {
         }
     }
 
+    private struct GlyphCache: Equatable {
+        var string: String = ""
+        var pointSize: CGFloat = -1
+        var weight: UIFont.Weight = .regular
+        var color: UIColor = .clear
+        var scale: CGFloat = -1
+        var frame: CGRect = .null
+    }
+
+    private struct FontKey: Hashable {
+        var pointSize: CGFloat
+        var weight: UIFont.Weight
+    }
+
+    private struct CachedFont {
+        let ctFont: CTFont
+        let lineHeight: CGFloat
+    }
+
     @MainActor
     private final class Callout {
         let plate = YapOverlayPlateView()
         let glyph = YapStaticTextLayer()
+        var glyphCache = GlyphCache()
         var touchID: UInt64?
         /// When a lingering callout goes away, on the uptime clock.
         var dismissAt: TimeInterval?
@@ -127,6 +176,7 @@ public final class YapCalloutOverlayView: UIView {
         let plate = YapOverlayPlateView()
         let selection = YapStaticLayer()
         var cells: [YapStaticTextLayer] = []
+        var cellCaches: [GlyphCache] = []
         var touchID: UInt64?
         var geometry: YapAlternateRibbonGeometry?
         var selectedIndex: Int?
@@ -134,6 +184,7 @@ public final class YapCalloutOverlayView: UIView {
 
     private var callouts: [Callout] = []
     private var ribbon: Ribbon?
+    private var fontCache: [FontKey: CachedFont] = [:]
 
     public init(palette: YapKeyboardSurfacePalette) {
         self.palette = palette
@@ -167,12 +218,12 @@ public final class YapCalloutOverlayView: UIView {
         callout.plate.apply(palette, cornerRadius: geometry.cornerRadius, displayScale: displayScale)
         callout.plate.place(at: geometry.bubbleFrame)
         setGlyph(
-            callout.glyph, label,
+            callout.glyph, cache: &callout.glyphCache, label,
             style: YapKeycapTypography.plateStyle(for: label, pointSize: geometry.glyphPointSize),
             in: CGRect(origin: .zero, size: geometry.bubbleFrame.size),
             color: palette.label
         )
-        callout.plate.isHidden = false
+        if callout.plate.isHidden { callout.plate.isHidden = false }
     }
 
     /// Takes a finger's bubble away now, or at `deadline` on the uptime clock.
@@ -187,7 +238,13 @@ public final class YapCalloutOverlayView: UIView {
 
     /// The earliest moment a lingering bubble is due to go.
     public var nextDeadline: TimeInterval? {
-        callouts.compactMap(\.dismissAt).min()
+        var earliest: TimeInterval?
+        for callout in callouts {
+            if let deadline = callout.dismissAt, earliest == nil || deadline < earliest! {
+                earliest = deadline
+            }
+        }
+        return earliest
     }
 
     /// Hides every bubble whose time is up.
@@ -230,6 +287,7 @@ public final class YapCalloutOverlayView: UIView {
             configure(cell)
             ribbon.plate.contentLayer.addSublayer(cell)
             ribbon.cells.append(cell)
+            ribbon.cellCaches.append(GlyphCache())
         }
         for cell in ribbon.cells[geometry.items.count...] {
             cell.isHidden = true
@@ -272,7 +330,7 @@ public final class YapCalloutOverlayView: UIView {
             let cell = geometry.cellFrames[position].offsetBy(dx: -origin.x, dy: -origin.y)
             let isSelected = position == index
             setGlyph(
-                ribbon.cells[position], item,
+                ribbon.cells[position], cache: &ribbon.cellCaches[position], item,
                 style: YapKeycapTypography.plateStyle(for: item, pointSize: 24),
                 in: cell,
                 color: isSelected ? palette.selectionLabel : palette.label
@@ -308,12 +366,14 @@ public final class YapCalloutOverlayView: UIView {
         callouts.removeAll()
         ribbon?.plate.removeFromSuperview()
         ribbon = nil
+        fontCache.removeAll()
     }
 
     private func restyle() {
         for callout in callouts where callout.touchID != nil {
             callout.plate.apply(palette, cornerRadius: callout.cornerRadius, displayScale: displayScale)
             callout.glyph.foregroundColor = palette.label.cgColor
+            callout.glyphCache.color = palette.label
         }
         if let ribbon, let geometry = ribbon.geometry, let index = ribbon.selectedIndex {
             ribbon.plate.apply(palette, cornerRadius: geometry.cornerRadius, displayScale: displayScale)
@@ -329,28 +389,50 @@ public final class YapCalloutOverlayView: UIView {
         glyph.isWrapped = false
     }
 
+    private func cachedFont(pointSize: CGFloat, weight: UIFont.Weight) -> CachedFont {
+        let key = FontKey(pointSize: pointSize, weight: weight)
+        if let existing = fontCache[key] { return existing }
+        let font = UIFont.systemFont(ofSize: pointSize, weight: weight)
+        let entry = CachedFont(ctFont: font as CTFont, lineHeight: ceil(font.lineHeight))
+        fontCache[key] = entry
+        return entry
+    }
+
     private func setGlyph(
         _ layer: YapStaticTextLayer,
+        cache: inout GlyphCache,
         _ string: String,
         style: YapKeycapLabelStyle,
         in frame: CGRect,
         color: UIColor
     ) {
-        let font = UIFont.systemFont(ofSize: style.pointSize, weight: palette.fontWeight)
-        let lineHeight = ceil(font.lineHeight)
-        layer.isHidden = false
-        layer.contentsScale = displayScale
-        layer.font = font as CTFont
-        layer.fontSize = style.pointSize
-        layer.foregroundColor = color.cgColor
-        if (layer.string as? String) != string {
-            layer.string = string
-        }
-        layer.frame = CGRect(
+        let weight = palette.fontWeight
+        let scale = displayScale
+        let font = cachedFont(pointSize: style.pointSize, weight: weight)
+        let targetFrame = CGRect(
             x: frame.minX,
-            y: (frame.midY - lineHeight / 2 + style.baselineOffset).rounded(toScale: displayScale),
+            y: (frame.midY - font.lineHeight / 2 + style.baselineOffset).rounded(toScale: scale),
             width: frame.width,
-            height: lineHeight
+            height: font.lineHeight
         )
+        let next = GlyphCache(
+            string: string,
+            pointSize: style.pointSize,
+            weight: weight,
+            color: color,
+            scale: scale,
+            frame: targetFrame
+        )
+        if layer.isHidden { layer.isHidden = false }
+        if cache == next { return }
+        if cache.scale != scale { layer.contentsScale = scale }
+        if cache.pointSize != style.pointSize || cache.weight != weight {
+            layer.font = font.ctFont
+            layer.fontSize = style.pointSize
+        }
+        if cache.color != color { layer.foregroundColor = color.cgColor }
+        if cache.string != string { layer.string = string }
+        if cache.frame != targetFrame { layer.frame = targetFrame }
+        cache = next
     }
 }

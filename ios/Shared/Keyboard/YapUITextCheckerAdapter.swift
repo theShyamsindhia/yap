@@ -30,6 +30,7 @@ public final class YapUITextCheckerAdapter: YapSpellChecking, @unchecked Sendabl
     private let gate = DispatchSemaphore(value: 1)
     private let cacheLock = NSLock()
     private var enabled = true
+    private var deferredRelease = false
 
     /// Off for the voice-only keyboard: no `UITextChecker` is made, and every question is
     /// answered "nothing to say". The checker and its dictionaries cost a keyboard
@@ -57,13 +58,17 @@ public final class YapUITextCheckerAdapter: YapSpellChecking, @unchecked Sendabl
     private var answers: [String: Answer] = [:]
     private var order: [String] = []
     private var resolvedLanguages: [String: String] = [:]
+    /// Monotonic generation bumped on `forget()` so an in-flight background lookup cannot
+    /// repopulate `answers` after a secure-field or disappear wipe.
+    private var cacheGeneration: UInt64 = 0
 
     public init() {}
 
     // MARK: YapSpellChecking
 
     public func isMisspelled(_ word: String, language: String) -> Bool {
-        if let cached = cached(word)?.isMisspelled { return cached }
+        let (cachedAnswer, generation) = cachedWithGeneration(word)
+        if let cached = cachedAnswer?.isMisspelled { return cached }
         let result: Bool? = withChecker { checker, resolved in
             let range = NSRange(location: 0, length: (word as NSString).length)
             let found = checker.rangeOfMisspelledWord(
@@ -72,37 +77,47 @@ public final class YapUITextCheckerAdapter: YapSpellChecking, @unchecked Sendabl
             return found.location != NSNotFound
         } forLanguage: { language }
         guard let result else { return false }
-        remember(word) { $0.isMisspelled = result }
+        remember(word, expectedGeneration: generation) { $0.isMisspelled = result }
         return result
     }
 
     public func guesses(forWord word: String, language: String) -> [String] {
-        if let cached = cached(word)?.guesses { return cached }
+        let (cachedAnswer, generation) = cachedWithGeneration(word)
+        if let cached = cachedAnswer?.guesses { return cached }
         let result: [String]? = withChecker { checker, resolved in
             let range = NSRange(location: 0, length: (word as NSString).length)
             return checker.guesses(forWordRange: range, in: word, language: resolved) ?? []
         } forLanguage: { language }
         guard let result else { return [] }
-        remember(word) { $0.guesses = result }
+        remember(word, expectedGeneration: generation) { $0.guesses = result }
         return result
     }
 
     public func completions(forPartialWord partial: String, language: String) -> [String] {
-        if let cached = cached(partial)?.completions { return cached }
+        let (cachedAnswer, generation) = cachedWithGeneration(partial)
+        if let cached = cachedAnswer?.completions { return cached }
         let result: [String]? = withChecker { checker, resolved in
             let range = NSRange(location: 0, length: (partial as NSString).length)
             return checker.completions(forPartialWordRange: range, in: partial, language: resolved) ?? []
         } forLanguage: { language }
         guard let result else { return [] }
-        remember(partial) { $0.completions = result }
+        remember(partial, expectedGeneration: generation) { $0.completions = result }
         return result
+    }
+
+    /// Pre-warms `UITextChecker` and resolves `language` on a background queue so the
+    /// first Space or punctuation press never stalls the main thread on cold init.
+    public func prewarm(language: String = "en_US") {
+        guard isEnabled else { return }
+        _ = withChecker({ _, _ in true }, forLanguage: { language })
     }
 
     // MARK: Memory
 
-    /// Forgets every remembered answer. Call when the keyboard goes away.
+    /// Forgets every remembered answer. Call when the keyboard goes away or enters a secure field.
     public func forget() {
         cacheLock.lock()
+        cacheGeneration &+= 1
         answers.removeAll()
         order.removeAll()
         cacheLock.unlock()
@@ -111,8 +126,17 @@ public final class YapUITextCheckerAdapter: YapSpellChecking, @unchecked Sendabl
     /// Lets the checker itself go, on a memory warning. The next word makes a new one.
     public func releaseChecker() {
         forget()
-        // Never waits on the main thread: a checker that is busy right now is kept.
-        guard gate.wait(timeout: Thread.isMainThread ? .now() : .distantFuture) == .success else { return }
+        // Never waits on the main thread: if a lookup is in flight, mark a deferred
+        // release so it frees the checker immediately before releasing the gate.
+        guard gate.wait(timeout: Thread.isMainThread ? .now() : .distantFuture) == .success else {
+            cacheLock.lock()
+            deferredRelease = true
+            cacheLock.unlock()
+            return
+        }
+        cacheLock.lock()
+        deferredRelease = false
+        cacheLock.unlock()
         checker = nil
         resolvedLanguages.removeAll()
         gate.signal()
@@ -129,7 +153,17 @@ public final class YapUITextCheckerAdapter: YapSpellChecking, @unchecked Sendabl
         guard isEnabled else { return nil }
         let deadline: DispatchTime = Thread.isMainThread ? .now() + mainThreadBudget : .distantFuture
         guard gate.wait(timeout: deadline) == .success else { return nil }
-        defer { gate.signal() }
+        defer {
+            cacheLock.lock()
+            let shouldRelease = deferredRelease
+            if shouldRelease { deferredRelease = false }
+            cacheLock.unlock()
+            if shouldRelease {
+                self.checker = nil
+                self.resolvedLanguages.removeAll()
+            }
+            gate.signal()
+        }
         // Switched off while this caller was waiting its turn.
         guard isEnabled else { return nil }
         let checker = self.checker ?? UITextChecker()
@@ -152,15 +186,20 @@ public final class YapUITextCheckerAdapter: YapSpellChecking, @unchecked Sendabl
         return resolved
     }
 
-    private func cached(_ word: String) -> Answer? {
+    private func cachedWithGeneration(_ word: String) -> (Answer?, UInt64) {
         cacheLock.lock()
         defer { cacheLock.unlock() }
-        return answers[word]
+        return (answers[word], cacheGeneration)
     }
 
-    private func remember(_ word: String, _ update: (inout Answer) -> Void) {
+    private func remember(
+        _ word: String,
+        expectedGeneration: UInt64,
+        _ update: (inout Answer) -> Void
+    ) {
         cacheLock.lock()
         defer { cacheLock.unlock() }
+        guard cacheGeneration == expectedGeneration else { return }
         var answer = answers[word] ?? Answer()
         update(&answer)
         if answers[word] == nil {

@@ -16,10 +16,12 @@ final class QuickCaptureController {
     /// same keys for Copy as Pathname.
     static let shortcutDisplay = "⌥⌘C"
 
-    let camera = QuickCaptureCamera()
+    let camera: QuickCaptureCamera
     private var panel: QuickCaptureFloatingPanel?
     private var keyMonitor: Any?
     private var hasPositioned = false
+
+    init(camera: QuickCaptureCamera = QuickCaptureCamera()) { self.camera = camera }
 
     var isVisible: Bool { panel?.isVisible ?? false }
 

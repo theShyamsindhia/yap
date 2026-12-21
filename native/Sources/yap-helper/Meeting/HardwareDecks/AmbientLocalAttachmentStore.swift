@@ -116,7 +116,7 @@ struct AmbientLocalAttachment: Identifiable, Equatable, Sendable {
     }
 }
 
-/// What is written beside an attachment's file, as `<UUID>.json`.
+/// What is written beside an attachment's file, as `<UUID>.meta.json`.
 struct AmbientLocalAttachmentRecord: Codable, Equatable, Sendable {
     var version = 1
     var id: String
@@ -200,7 +200,9 @@ struct AmbientLocalAttachmentPrivacy: Equatable, Sendable {
     }
 }
 
-/// Attachments kept on this Mac: `<root>/<UUID>.<ext>` beside `<root>/<UUID>.json`.
+/// Attachments kept on this Mac: `<root>/<UUID>.<ext>` beside `<root>/<UUID>.meta.json`.
+/// An attachment's extension never holds a dot, so none can be named like a sidecar, a dropped
+/// `.json` file included.
 ///
 /// Nothing a user typed or a file was called is ever part of a path: files are named for a UUID
 /// this store makes, with an extension from a short alphabet. A source is read without following
@@ -258,9 +260,19 @@ enum AmbientLocalAttachmentStore {
         return root.appendingPathComponent("\(id).\(ext)", isDirectory: false)
     }
 
+    /// What every sidecar's name ends in, after its attachment's UUID.
+    static let sidecarSuffix = ".meta.json"
+
     static func sidecarURL(id: String, root: URL) -> URL? {
         guard PhoneSyncMedia.canonicalID(id) == id else { return nil }
-        return root.appendingPathComponent("\(id).json", isDirectory: false)
+        return root.appendingPathComponent(id + sidecarSuffix, isDirectory: false)
+    }
+
+    /// The attachment a file named `name` is the sidecar of, or nil when it is not a sidecar.
+    static func sidecarID(_ name: String) -> String? {
+        guard name.hasSuffix(sidecarSuffix) else { return nil }
+        let id = String(name.dropLast(sidecarSuffix.count))
+        return PhoneSyncMedia.canonicalID(id) == id ? id : nil
     }
 
     static func byteLabel(_ bytes: Int) -> String {
@@ -273,18 +285,12 @@ enum AmbientLocalAttachmentStore {
 
     // MARK: The folder
 
-    /// Makes `root` (mode 0700) and returns it only when it is a real folder of this Mac's own:
-    /// a link in its place is refused, whatever it points at.
+    /// Makes `root` (mode 0700) and returns it only when it is a real folder of this user's own:
+    /// a link in its place is refused, whatever it points at. One already there that others
+    /// could read is tightened to 0700.
     static func prepareRoot(_ root: URL) throws -> URL {
         guard !TestDataGuard.refusesToTouch(root) else { throw AmbientLocalAttachmentError.refused }
-        var info = stat()
-        if lstat(root.path, &info) != 0 {
-            try? FileManager.default.createDirectory(
-                at: root, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        }
-        guard lstat(root.path, &info) == 0, info.st_mode & S_IFMT == S_IFDIR else {
-            throw AmbientLocalAttachmentError.storeUnavailable
-        }
+        guard PrivateDirectory.secure(root, create: true) else { throw AmbientLocalAttachmentError.storeUnavailable }
         return root
     }
 
@@ -447,7 +453,7 @@ enum AmbientLocalAttachmentStore {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
         let encoded = try encoder.encode(record)
-        let partial = root.appendingPathComponent(".\(record.id).json.partial", isDirectory: false)
+        let partial = root.appendingPathComponent(".\(record.id)\(sidecarSuffix).partial", isDirectory: false)
         let descriptor = open(partial.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
         guard descriptor >= 0 else { throw AmbientLocalAttachmentError.writeFailed }
         do {
@@ -490,12 +496,10 @@ enum AmbientLocalAttachmentStore {
         guard PhoneSyncFileStamp.isDirectory(root) else { return [] }
         let names = (try? FileManager.default.contentsOfDirectory(atPath: root.path)) ?? []
         return names.compactMap { name -> AmbientLocalAttachmentRecord? in
-            guard !name.hasPrefix("."), (name as NSString).pathExtension == "json" else { return nil }
-            let stem = (name as NSString).deletingPathExtension
-            guard PhoneSyncMedia.canonicalID(stem) == stem,
+            guard let id = sidecarID(name),
                   let data = PhoneSyncFileStamp.read(root.appendingPathComponent(name), limit: maxSidecarBytes),
                   let record = try? JSONDecoder().decode(AmbientLocalAttachmentRecord.self, from: data),
-                  record.id == stem, sanitizedExtension(record.fileExtension) == record.fileExtension
+                  record.id == id, sanitizedExtension(record.fileExtension) == record.fileExtension
             else { return nil }
             return record
         }
@@ -552,7 +556,7 @@ enum AmbientLocalAttachmentStore {
         let names = (try? FileManager.default.contentsOfDirectory(atPath: root.path)) ?? []
         for name in names {
             let visible = name.hasPrefix(".") ? String(name.dropFirst()) : name
-            // `<id>.<ext>`, `<id>.json`, and their `.partial` leftovers: nothing else.
+            // `<id>.<ext>`, `<id>.meta.json`, and their `.partial` leftovers: nothing else.
             guard visible.hasPrefix(id + "."), !visible.contains("/") else { continue }
             let url = root.appendingPathComponent(name, isDirectory: false)
             var info = stat()
@@ -639,10 +643,11 @@ enum AmbientLocalAttachmentStore {
     }
 
     /// Clears what an interrupted save left behind: a hidden half-written file, a file with no
-    /// sidecar, a sidecar with no file. Never touches anything not named for a UUID.
+    /// sidecar, a sidecar with no file. Never touches anything not named for a UUID. A folder others could
+    /// read is tightened first, so one from before is put right at launch.
     @discardableResult
     static func sweep(root: URL = rootDirectory, olderThan age: TimeInterval = 3600, now: Date = Date()) -> Int {
-        guard !TestDataGuard.refusesToTouch(root), PhoneSyncFileStamp.isDirectory(root) else { return 0 }
+        guard !TestDataGuard.refusesToTouch(root), PrivateDirectory.secure(root, create: false) else { return 0 }
         lock.lock()
         defer { lock.unlock() }
         let names = (try? FileManager.default.contentsOfDirectory(atPath: root.path)) ?? []
@@ -656,14 +661,16 @@ enum AmbientLocalAttachmentStore {
                 if name.hasSuffix(".partial"), unlink(url.path) == 0 { cleared += 1 }
                 continue
             }
+            if let id = sidecarID(name) {
+                // A sidecar whose file is gone, or that is not one of this store's.
+                if present.isDisjoint(with: known.filter { $0.hasPrefix(id + ".") }), unlink(url.path) == 0 {
+                    cleared += 1
+                }
+                continue
+            }
             let stem = (name as NSString).deletingPathExtension
             guard PhoneSyncMedia.canonicalID(stem) == stem else { continue }
-            if (name as NSString).pathExtension == "json" {
-                // A sidecar whose file is gone, or that is not one of this store's.
-                if !known.contains(where: { $0.hasPrefix(stem + ".") }), unlink(url.path) == 0 { cleared += 1 }
-            } else if !present.contains("\(stem).json"), unlink(url.path) == 0 {
-                cleared += 1
-            }
+            if !present.contains(stem + sidecarSuffix), unlink(url.path) == 0 { cleared += 1 }
         }
         return cleared
     }

@@ -14,6 +14,25 @@ struct QuickCaptureDevice: Identifiable, Equatable {
     var symbol: String { isContinuity ? "iphone" : "desktopcomputer" }
 }
 
+/// What the camera asks of the system, so a test can stand in for the permission prompt and the
+/// hardware.
+struct QuickCaptureCameraSystem {
+    /// Whether this build may ask for the camera at all. Asking without a usage description
+    /// ends the process, so a build without one never asks.
+    var isSupported: () -> Bool = { Bundle.main.object(forInfoDictionaryKey: "NSCameraUsageDescription") != nil }
+    var authorization: () -> AVAuthorizationStatus = { AVCaptureDevice.authorizationStatus(for: .video) }
+    /// May answer long after it was asked, and on any thread.
+    var requestAccess: (@escaping (Bool) -> Void) -> Void = { answer in
+        AVCaptureDevice.requestAccess(for: .video) { answer($0) }
+    }
+    var discover: () -> [AVCaptureDevice] = {
+        AVCaptureDevice.DiscoverySession(
+            deviceTypes: [.builtInWideAngleCamera, .external, .continuityCamera],
+            mediaType: .video, position: .unspecified
+        ).devices
+    }
+}
+
 /// Runs the camera for the Quick Capture panel: a live preview, a still, or a short silent clip.
 /// The session lives only while the panel is open, and everything it captures is handed straight
 /// to the attachment store. Session work happens on its own queue; what the view reads is
@@ -63,6 +82,11 @@ final class QuickCaptureCamera: NSObject, ObservableObject, @unchecked Sendable 
     @Published private(set) var isCapturing = false
 
     let session = AVCaptureSession()
+    private let system: QuickCaptureCameraSystem
+    /// Whether the panel wants the camera now. Main thread only, as is `generation`.
+    private var isActive = false
+    /// Counts every start and stop, so an answer to an earlier one is known to be stale.
+    private var generation = 0
     private let queue = DispatchQueue(label: "yap.quick-capture.camera", qos: .userInitiated)
     private let photoOutput = AVCapturePhotoOutput()
     private let movieOutput = AVCaptureMovieFileOutput()
@@ -72,17 +96,9 @@ final class QuickCaptureCamera: NSObject, ObservableObject, @unchecked Sendable 
     private var movieCompletion: ((URL?) -> Void)?
     private var observers: [NSObjectProtocol] = []
 
-    /// Whether this build may ask for the camera at all. Asking without a usage description
-    /// ends the process, so a build without one never asks.
-    static var buildSupportsCamera: Bool {
-        Bundle.main.object(forInfoDictionaryKey: "NSCameraUsageDescription") != nil
-    }
-
-    static func discover() -> [AVCaptureDevice] {
-        AVCaptureDevice.DiscoverySession(
-            deviceTypes: [.builtInWideAngleCamera, .external, .continuityCamera],
-            mediaType: .video, position: .unspecified
-        ).devices
+    init(system: QuickCaptureCameraSystem = QuickCaptureCameraSystem()) {
+        self.system = system
+        super.init()
     }
 
     static func describe(_ device: AVCaptureDevice) -> QuickCaptureDevice {
@@ -102,20 +118,24 @@ final class QuickCaptureCamera: NSObject, ObservableObject, @unchecked Sendable 
 
     // MARK: Lifecycle
 
-    /// Opens the camera, asking for permission first when it has never been asked.
+    /// Opens the camera, asking for permission first when it has never been asked. Permission
+    /// given after `stop()` opens nothing: the panel that wanted the camera is gone.
     func start() {
-        guard Self.buildSupportsCamera else {
+        generation += 1
+        isActive = true
+        guard system.isSupported() else {
             availability = .unsupported
             return
         }
-        switch AVCaptureDevice.authorizationStatus(for: .video) {
+        switch system.authorization() {
         case .authorized:
             begin()
         case .notDetermined:
             availability = .needsPermission
-            AVCaptureDevice.requestAccess(for: .video) { [weak self] granted in
+            let asked = generation
+            system.requestAccess { [weak self] granted in
                 DispatchQueue.main.async {
-                    guard let self else { return }
+                    guard let self, self.isActive, self.generation == asked else { return }
                     if granted { self.begin() } else { self.availability = .denied }
                 }
             }
@@ -146,6 +166,10 @@ final class QuickCaptureCamera: NSObject, ObservableObject, @unchecked Sendable 
 
     /// Closes the camera: the light goes out, and a clip being recorded is finished and kept.
     func stop() {
+        generation += 1
+        isActive = false
+        let stopped = generation
+        if availability == .needsPermission { availability = .idle }
         for observer in observers { NotificationCenter.default.removeObserver(observer) }
         observers = []
         queue.async { [weak self] in
@@ -153,6 +177,8 @@ final class QuickCaptureCamera: NSObject, ObservableObject, @unchecked Sendable 
             if self.movieOutput.isRecording { self.movieOutput.stopRecording() }
             if self.session.isRunning { self.session.stopRunning() }
             DispatchQueue.main.async {
+                // Opened again since: that start says how the camera is now.
+                guard self.generation == stopped else { return }
                 if self.availability == .live || self.availability == .starting { self.availability = .idle }
             }
         }
@@ -168,7 +194,7 @@ final class QuickCaptureCamera: NSObject, ObservableObject, @unchecked Sendable 
     }
 
     private func refreshDevices() {
-        let found = Self.discover().map(Self.describe)
+        let found = system.discover().map(Self.describe)
         if found != devices { devices = found }
     }
 
@@ -189,7 +215,7 @@ final class QuickCaptureCamera: NSObject, ObservableObject, @unchecked Sendable 
 
     /// Switches to another camera.
     func select(_ deviceID: String) {
-        guard deviceID != selectedDeviceID, !isRecording else { return }
+        guard isActive, deviceID != selectedDeviceID, !isRecording else { return }
         UserDefaults.standard.set(deviceID, forKey: Self.rememberedKey)
         queue.async { [weak self] in
             guard let self else { return }
@@ -223,7 +249,7 @@ final class QuickCaptureCamera: NSObject, ObservableObject, @unchecked Sendable 
     }
 
     private func open(deviceID: String?) -> Bool {
-        guard let deviceID, let device = Self.discover().first(where: { $0.uniqueID == deviceID }),
+        guard let deviceID, let device = system.discover().first(where: { $0.uniqueID == deviceID }),
               let next = try? AVCaptureDeviceInput(device: device)
         else { return false }
         session.beginConfiguration()
@@ -274,7 +300,10 @@ final class QuickCaptureCamera: NSObject, ObservableObject, @unchecked Sendable 
             }
             return
         }
-        let url = Self.temporaryClipURL()
+        guard let url = QuickCaptureScratch.url(extension: "mov") else {
+            completion(nil)
+            return
+        }
         isRecording = true
         recordingStartedAt = Date()
         queue.async { [weak self] in
@@ -289,11 +318,6 @@ final class QuickCaptureCamera: NSObject, ObservableObject, @unchecked Sendable 
             self.movieCompletion = completion
             self.movieOutput.startRecording(to: url, recordingDelegate: self)
         }
-    }
-
-    /// A file in this user's own temporary folder, named for nothing but a UUID.
-    static func temporaryClipURL() -> URL {
-        QuickCaptureScratch.url(extension: "mov")
     }
 }
 
@@ -319,7 +343,7 @@ extension QuickCaptureCamera: AVCaptureFileOutputRecordingDelegate {
         let ok = error == nil || finished == true
         let completion = movieCompletion
         movieCompletion = nil
-        if !ok { unlink(outputFileURL.path) }
+        if !ok { QuickCaptureScratch.remove(outputFileURL) }
         DispatchQueue.main.async { [weak self] in
             self?.isRecording = false
             self?.recordingStartedAt = nil
@@ -329,28 +353,65 @@ extension QuickCaptureCamera: AVCaptureFileOutputRecordingDelegate {
 }
 
 /// Where a capture sits for the moment between being made and being kept: a folder of this
-/// user's own, readable by no one else.
+/// user's own, readable by no one else. A link or another user's folder in its place is refused:
+/// nothing is written or removed through it.
 enum QuickCaptureScratch {
-    static var directory: URL {
-        FileManager.default.temporaryDirectory.appendingPathComponent("yap-quick-capture", isDirectory: true)
-    }
+    /// Inside the temporary folder macOS keeps for this user alone. It is asked of the system
+    /// rather than of `TMPDIR`, which may name the `/tmp` everyone shares.
+    static let directory: URL = {
+        var buffer = [CChar](repeating: 0, count: Int(PATH_MAX))
+        let length = confstr(_CS_DARWIN_USER_TEMP_DIR, &buffer, buffer.count)
+        let parent = length > 0 && length <= buffer.count
+            ? URL(fileURLWithPath: String(cString: buffer), isDirectory: true) : Paths.support
+        return parent.appendingPathComponent("yap-quick-capture", isDirectory: true)
+    }()
 
-    static func url(extension ext: String) -> URL {
-        let directory = directory
-        try? FileManager.default.createDirectory(
-            at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+    /// A new name to capture to, or nil when the folder cannot be trusted.
+    static func url(extension ext: String, in directory: URL = directory) -> URL? {
+        guard PrivateDirectory.secure(directory, create: true) else { return nil }
         return directory.appendingPathComponent("\(UUID().uuidString).\(ext)", isDirectory: false)
     }
 
     /// Whether `url` is one of these temporary files.
-    static func holds(_ url: URL) -> Bool {
+    static func holds(_ url: URL, in directory: URL = directory) -> Bool {
         url.deletingLastPathComponent().standardizedFileURL.path == directory.standardizedFileURL.path
     }
 
-    /// Removes whatever an interrupted capture left behind.
-    static func sweep() {
-        let names = (try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? []
-        for name in names { unlink(directory.appendingPathComponent(name).path) }
+    /// Removes one temporary file. Anything that is not one is left alone.
+    static func remove(_ url: URL, in directory: URL = directory) {
+        guard holds(url, in: directory),
+              let descriptor = PrivateDirectory.openDescriptor(directory, create: false)
+        else { return }
+        defer { close(descriptor) }
+        removeRegularFile(url.lastPathComponent, at: descriptor)
+    }
+
+    /// Removes whatever an interrupted capture left behind. Returns how many files went.
+    @discardableResult
+    static func sweep(in directory: URL = directory) -> Int {
+        guard let descriptor = PrivateDirectory.openDescriptor(directory, create: false) else { return 0 }
+        // `closedir` closes the descriptor with the stream.
+        guard let stream = fdopendir(descriptor) else {
+            close(descriptor)
+            return 0
+        }
+        defer { closedir(stream) }
+        var names: [String] = []
+        while let entry = readdir(stream) {
+            names.append(withUnsafePointer(to: &entry.pointee.d_name) { name in
+                name.withMemoryRebound(to: CChar.self, capacity: Int(entry.pointee.d_namlen) + 1) { String(cString: $0) }
+            })
+        }
+        return names.filter { removeRegularFile($0, at: descriptor) }.count
+    }
+
+    /// Unlinks `name` in the open folder, and only when it is a regular file: never a link.
+    @discardableResult
+    private static func removeRegularFile(_ name: String, at descriptor: Int32) -> Bool {
+        var info = stat()
+        guard fstatat(descriptor, name, &info, AT_SYMLINK_NOFOLLOW) == 0, info.st_mode & S_IFMT == S_IFREG
+        else { return false }
+        return unlinkat(descriptor, name, 0) == 0
     }
 }
 
@@ -406,7 +467,7 @@ enum ScreenRegionGrabber {
     /// What a finished run means: a real picture was written, or the user pressed Escape.
     static func outcome(exitStatus: Int32, output url: URL) -> Outcome {
         guard let stamp = PhoneSyncFileStamp.of(url), stamp.size > 0 else {
-            unlink(url.path)
+            QuickCaptureScratch.remove(url)
             return exitStatus == 0 || exitStatus == 1 ? .cancelled : .failed
         }
         return .captured(url)
@@ -430,7 +491,10 @@ enum ScreenRegionGrabber {
             completion(.failed)
             return
         }
-        let output = QuickCaptureScratch.url(extension: "png")
+        guard let output = QuickCaptureScratch.url(extension: "png") else {
+            completion(.failed)
+            return
+        }
         let process = Process()
         process.executableURL = tool
         process.arguments = arguments(output: output)

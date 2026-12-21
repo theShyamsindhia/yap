@@ -18,6 +18,10 @@ final class KeyboardExtensionViewModel: ObservableObject {
     /// no longer be where it was asked for.
     @Published private(set) var pendingText: String?
     @Published var settings: YapSettings
+    /// Settings → Keyboard, as Yap last saved it. Read from the shared store when the
+    /// keyboard is built, when it appears, as the field changes, and the moment Yap says a
+    /// switch was flipped (`keyboardPreferencesChanged`).
+    @Published private(set) var keyboardPreferences: YapKeyboardPreferences
     @Published var turns: [YapTranscriptTurn]
     @Published var hasFullAccess: Bool = false
     @Published var needsInputModeSwitchKey: Bool = true
@@ -32,6 +36,9 @@ final class KeyboardExtensionViewModel: ObservableObject {
     var currentAnchor: (() -> YapDocumentAnchor)?
     /// The text in front of the cursor, as the app hands it to the keyboard.
     var contextBeforeInput: (() -> String?)?
+    /// The keyboard preferences are not what they were: the typing session takes them.
+    /// Handed the ones that were in effect before.
+    var onKeyboardPreferencesChanged: ((_ previous: YapKeyboardPreferences) -> Void)?
     /// Opens the host app. The completion reports whether iOS accepted the request.
     var openHostApp: ((URL, @escaping (Bool) -> Void) -> Void)?
     var openSystemSettings: (() -> Void)?
@@ -46,6 +53,7 @@ final class KeyboardExtensionViewModel: ObservableObject {
     private var noteTask: Task<Void, Never>?
     private var warmthTimer: Timer?
     private var observerTokens: [(UUID, YapDarwinNotification)] = []
+    private var keyboardPreferencesLoadedAt = Date.distantPast
     private(set) var isVisible = false
     /// The keyboard has finished appearing, so the text field it types into is known.
     private var isOnScreen = false
@@ -62,6 +70,7 @@ final class KeyboardExtensionViewModel: ObservableObject {
     init(store: YapSharedStore = .shared) {
         self.store = store
         self.settings = store.loadSettings()
+        self.keyboardPreferences = store.loadKeyboardPreferences()
         self.turns = store.loadTurns()
         observeBridge()
     }
@@ -77,6 +86,7 @@ final class KeyboardExtensionViewModel: ObservableObject {
     func keyboardWillAppear() {
         isVisible = true
         settings = store.loadSettings()
+        reloadKeyboardPreferences()
         turns = store.loadTurns()
         // Tells Yap that the keyboard is set up. Only reaches it with Full Access.
         store.saveKeyboardSetupStatus(YapKeyboardSetupStatus(hasFullAccess: hasFullAccess))
@@ -204,6 +214,23 @@ final class KeyboardExtensionViewModel: ObservableObject {
         }
     }
 
+    /// Reads Settings → Keyboard again and, when anything in it changed, hands it on.
+    ///
+    /// - Parameter minimumInterval: skip the read when the last one was more recent than
+    ///   this. `textDidChange` passes one: it fires for every key, and the Darwin
+    ///   notification is what carries a change that is made while the keyboard is up.
+    func reloadKeyboardPreferences(minimumInterval: TimeInterval = 0) {
+        let now = Date()
+        guard now.timeIntervalSince(keyboardPreferencesLoadedAt) >= minimumInterval else { return }
+        keyboardPreferencesLoadedAt = now
+        let loaded = store.loadKeyboardPreferences()
+        guard loaded != keyboardPreferences else { return }
+        let previous = keyboardPreferences
+        keyboardPreferences = loaded
+        log("preferences_changed", ["generation": loaded.dictionaryResetGeneration])
+        onKeyboardPreferencesChanged?(previous)
+    }
+
     /// Called ~220 ms after the keyboard appears. Starts listening only when the bridge is
     /// already warm; a cold bridge is never woken without a tap, so nothing steals focus.
     ///
@@ -217,7 +244,9 @@ final class KeyboardExtensionViewModel: ObservableObject {
         let status = store.loadBridgeStatus()
         guard YapBridgeLogic.shouldAutoListen(
             hasFullAccess: hasFullAccess,
-            autoListenEnabled: settings.autoListenOnKeyboardAppear,
+            // "Auto-Listen on Keyboard Open". Saving it writes the older setting in
+            // `YapSettings` too, and reading it falls back there, so the two agree.
+            autoListenEnabled: keyboardPreferences.autoListenOnKeyboardOpen,
             isWarm: YapBridgeLogic.isWarm(status),
             isBusy: phase.isBusy || activeRequest != nil,
             isQwerty: isQwerty,
@@ -723,6 +752,44 @@ final class KeyboardExtensionViewModel: ObservableObject {
             model.settings = model.store.loadSettings()
             model.turns = model.store.loadTurns()
         }
+        // A switch was flipped in Settings → Keyboard while this keyboard is alive.
+        observe(.keyboardPreferencesChanged) { $0.reloadKeyboardPreferences() }
+    }
+}
+
+/// The text field the keyboard types into, as the typing engine sees it.
+///
+/// Every read goes to the controller's `textDocumentProxy` at that moment: the proxy
+/// object is replaced when the field changes, so it is never kept. What it reports may be
+/// stale, `nil` or cut short, which is why nothing is decided from it directly: the
+/// coordinator's shadow buffer stands between.
+final class YapDocumentProxyBridge: YapTextInputBridge {
+    private weak var controller: KeyboardViewController?
+
+    init(controller: KeyboardViewController) {
+        self.controller = controller
+    }
+
+    private var proxy: UITextDocumentProxy? {
+        controller?.textDocumentProxy
+    }
+
+    var documentContextBeforeInput: String? { proxy?.documentContextBeforeInput }
+    var documentContextAfterInput: String? { proxy?.documentContextAfterInput }
+    var selectedText: String? { proxy?.selectedText }
+    var hasText: Bool { proxy?.hasText ?? false }
+    var documentIdentifier: String? { proxy?.documentIdentifier.uuidString }
+
+    func insertText(_ text: String) {
+        controller?.typeFromKeys(text)
+    }
+
+    func deleteBackward() {
+        controller?.deleteFromKeys()
+    }
+
+    func adjustTextPosition(byCharacterOffset offset: Int) {
+        proxy?.adjustTextPosition(byCharacterOffset: offset)
     }
 }
 
@@ -730,19 +797,47 @@ final class KeyboardExtensionViewModel: ObservableObject {
 /// or Core ML, and leaves all audio work to the host app.
 final class KeyboardViewController: UIInputViewController {
     private let viewModel = KeyboardExtensionViewModel()
-    private var hostingController: UIHostingController<KeyboardExtensionRootView>?
+    private var surface: YapKeyboardSurfaceController?
+    private var typing: YapKeyboardTypingSession?
     private var heightConstraint: NSLayoutConstraint?
     private var isQwerty = false
     private var drawerOpen = false
     private var autoListenWork: DispatchWorkItem?
+    /// Goes up each time the contact names and text replacements are asked for, so an
+    /// answer that arrives after a newer request is dropped.
+    private var lexiconRequest = 0
+    /// How often `textDidChange` may read the keyboard preferences again.
+    private static let preferencesReloadInterval: TimeInterval = 1
+
+    /// The keyboard's one root: both `view` and `inputView`, set in `loadView()`. The
+    /// system shows `inputView`, so the surface, its edges and the height constraint all
+    /// go on this view and nothing in this file reaches for `view` instead.
+    ///
+    /// It conforms to `UIInputViewAudioFeedback`: only then does `playInputClick()` sound,
+    /// and only if the user has Keyboard Clicks on.
+    private let rootInputView: YapAudibleInputView = {
+        let root = YapAudibleInputView(frame: .zero, inputViewStyle: .keyboard)
+        // Let the height constraint size the keyboard instead of the system default, which
+        // is what clipped the top and bottom rows before.
+        root.allowsSelfSizing = true
+        root.backgroundColor = .clear
+        // A callout over the top row of keys reaches above the keyboard's own bounds.
+        root.clipsToBounds = false
+        return root
+    }()
+
+    override func loadView() {
+        // Both, and the same view: what is laid out is then what the system shows.
+        view = rootInputView
+        inputView = rootInputView
+    }
 
     override func viewDidLoad() {
         super.viewDidLoad()
-
-        // Let the height constraint below size the keyboard instead of the system default,
-        // which is what clipped the top and bottom rows before.
-        inputView?.allowsSelfSizing = true
-        view.backgroundColor = .clear
+        assert(
+            view === rootInputView && inputView === rootInputView,
+            "The keyboard's view and inputView must be the one root input view"
+        )
 
         viewModel.hasFullAccess = hasFullAccess
         viewModel.needsInputModeSwitchKey = needsInputModeSwitchKey
@@ -794,6 +889,7 @@ final class KeyboardViewController: UIInputViewController {
                 self?.viewModel.userTyped()
                 self?.textDocumentProxy.deleteBackward()
                 self?.viewModel.ownEditHappened()
+                self?.typing?.noteExternalEdit()
             },
             onDeleteWord: { [weak self] in self?.deleteWordBackward() },
             onNewLine: { [weak self] in
@@ -814,30 +910,53 @@ final class KeyboardViewController: UIInputViewController {
             }
         )
 
-        let hosting = UIHostingController(
-            rootView: KeyboardExtensionRootView(viewModel: viewModel, actions: actions)
+        // The keyboard's settings: Settings → Keyboard, read from the shared store and
+        // mapped one for one (`YapKeyboardRuntimeSettings.init(preferences:)`). Without
+        // Full Access the store cannot be read and these are Apple's defaults.
+        let typing = YapKeyboardTypingSession(
+            bridge: YapDocumentProxyBridge(controller: self),
+            settings: YapKeyboardRuntimeSettings(preferences: viewModel.keyboardPreferences),
+            field: currentField()
         )
-        hosting.view.backgroundColor = .clear
-        hosting.view.translatesAutoresizingMaskIntoConstraints = false
-        // The SwiftUI deck is laid out for the exact height requested below, so it must not
-        // also be inset by safe areas or pushed around by keyboard avoidance.
-        hosting.safeAreaRegions = []
-        hosting.sizingOptions = []
+        // From here on every change to them reaches the session as it is made.
+        viewModel.onKeyboardPreferencesChanged = { [weak self] previous in
+            guard let self else { return }
+            self.typing?.apply(self.viewModel.keyboardPreferences, replacing: previous)
+        }
+        typing.onLocalEdit = { [weak self] in self?.viewModel.userTyped() }
+        typing.onMicTap = { [weak self] in self?.viewModel.voiceTapped() }
+        self.typing = typing
+        isQwerty = typing.isDeckActive
 
-        addChild(hosting)
-        view.addSubview(hosting.view)
+        // SwiftUI bar and voice deck, the UIKit key deck, and the callout overlay on top.
+        let surface = YapKeyboardSurfaceController(
+            session: typing,
+            chrome: AnyView(KeyboardExtensionRootView(viewModel: viewModel, typing: typing, actions: actions)),
+            isOverSystemBackdrop: true
+        )
+        addChild(surface)
+        surface.view.translatesAutoresizingMaskIntoConstraints = false
+        rootInputView.addSubview(surface.view)
         NSLayoutConstraint.activate([
-            hosting.view.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-            hosting.view.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            hosting.view.topAnchor.constraint(equalTo: view.topAnchor),
-            hosting.view.bottomAnchor.constraint(equalTo: view.bottomAnchor)
+            surface.view.leadingAnchor.constraint(equalTo: rootInputView.leadingAnchor),
+            surface.view.trailingAnchor.constraint(equalTo: rootInputView.trailingAnchor),
+            surface.view.topAnchor.constraint(equalTo: rootInputView.topAnchor),
+            surface.view.bottomAnchor.constraint(equalTo: rootInputView.bottomAnchor)
         ])
-        hosting.didMove(toParent: self)
-        hostingController = hosting
+        surface.didMove(toParent: self)
+        self.surface = surface
 
-        // Explicit height for the whole input view. Priority 999 so it never fights the
-        // temporary constraints iOS installs while the keyboard animates in.
-        let height = view.heightAnchor.constraint(equalToConstant: currentHeight)
+        // Globe: every touch on the key goes to the system, which switches keyboard on a
+        // tap and shows its list of keyboards on a long press.
+        surface.deck.globeControl.addTarget(
+            self, action: #selector(handleInputModeList(from:with:)), for: .allTouchEvents
+        )
+        surface.deck.onGlobeTap = { [weak self] in self?.advanceToNextInputMode() }
+
+        // Explicit height for the whole input view, on the root the system shows. Priority
+        // 999 so it never fights the temporary constraints iOS installs while the keyboard
+        // animates in.
+        let height = rootInputView.heightAnchor.constraint(equalToConstant: currentHeight)
         height.priority = UILayoutPriority(999)
         height.isActive = true
         heightConstraint = height
@@ -849,6 +968,8 @@ final class KeyboardViewController: UIInputViewController {
         viewModel.needsInputModeSwitchKey = needsInputModeSwitchKey
         updateHeight(animated: false)
         viewModel.keyboardWillAppear()
+        typing?.begin(field: currentField())
+        loadLexicons()
     }
 
     override func viewDidAppear(_ animated: Bool) {
@@ -869,6 +990,10 @@ final class KeyboardViewController: UIInputViewController {
         super.viewWillDisappear(animated)
         autoListenWork?.cancel()
         autoListenWork = nil
+        // No finger, callout or repeat outlives the keyboard, and nothing typed is kept.
+        surface?.cancelInteraction()
+        typing?.end()
+        lexiconRequest += 1
         viewModel.keyboardDidDisappear()
     }
 
@@ -881,11 +1006,58 @@ final class KeyboardViewController: UIInputViewController {
         super.textDidChange(textInput)
         viewModel.needsInputModeSwitchKey = needsInputModeSwitchKey
         viewModel.documentChanged()
+        // A change made in Yap while its notification could not be delivered (the keyboard
+        // was suspended) is picked up here. At most once a second: this runs for every key.
+        viewModel.reloadKeyboardPreferences(minimumInterval: Self.preferencesReloadInterval)
+        typing?.hostDidChange(field: currentField())
     }
 
     override func selectionDidChange(_ textInput: UITextInput?) {
         super.selectionDidChange(textInput)
         viewModel.documentChanged()
+        typing?.hostDidChange(field: currentField())
+    }
+
+    override func didReceiveMemoryWarning() {
+        super.didReceiveMemoryWarning()
+        // Forget what was typed, let the spell checker go and drop what can be redrawn.
+        surface?.cancelInteraction()
+        typing?.handleMemoryWarning()
+        surface?.deck.purgeCaches()
+    }
+
+    // MARK: - Field And Lexicons
+
+    /// What the focused field asks of the keyboard, read fresh from the proxy.
+    private func currentField() -> YapKeyboardFieldContext {
+        YapKeyboardFieldContext(
+            inputTraits: textDocumentProxy,
+            needsInputModeSwitchKey: needsInputModeSwitchKey
+        )
+    }
+
+    /// Contact names and text replacements from the system, and the corrections Yap has
+    /// learned. Both are held in memory by the typing engine and nowhere else: they are
+    /// never written out or logged from here.
+    private func loadLexicons() {
+        lexiconRequest += 1
+        let request = lexiconRequest
+        requestSupplementaryLexicon { [weak self] lexicon in
+            let entries = YapSupplementaryLexiconEntry.entries(from: lexicon)
+            DispatchQueue.main.async {
+                guard let self, self.lexiconRequest == request else { return }
+                self.typing?.updateSupplementaryLexicon(entries)
+            }
+        }
+        // The shared container can only be read with Full Access.
+        guard hasFullAccess else { return }
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let learned = YapSharedStore.shared.loadLearnedCorrections()
+            DispatchQueue.main.async {
+                guard let self, self.lexiconRequest == request else { return }
+                self.typing?.updateLearnedCorrections(learned)
+            }
+        }
     }
 
     // MARK: - Height
@@ -894,8 +1066,15 @@ final class KeyboardViewController: UIInputViewController {
         traitCollection.verticalSizeClass == .compact
     }
 
+    /// From the input view's own width, never the screen's: in a split or a floating
+    /// keyboard they differ.
     private var currentHeight: CGFloat {
-        YapKeyboardMetrics.height(isQwerty: isQwerty, drawerOpen: drawerOpen, compact: isCompactHeight)
+        YapKeyboardMetrics.height(
+            isQwerty: isQwerty,
+            drawerOpen: drawerOpen,
+            compact: isCompactHeight,
+            width: rootInputView.bounds.width
+        )
     }
 
     private func updateHeight(animated: Bool) {
@@ -905,18 +1084,35 @@ final class KeyboardViewController: UIInputViewController {
         }
         let target = currentHeight
         guard let heightConstraint, heightConstraint.constant != target else { return }
+        // A host that gives less than this gets the bar alone: the deck collapses itself
+        // below 100 pt, and the constraint yields rather than fight the host's own.
         heightConstraint.constant = target
-        guard animated, view.window != nil else { return }
+        guard animated, rootInputView.window != nil else { return }
         UIView.animate(withDuration: 0.2) {
-            self.view.superview?.layoutIfNeeded()
+            self.rootInputView.superview?.layoutIfNeeded()
         }
     }
 
     // MARK: - Text
 
+    /// Text that did not come from a key: a dictation, a snippet, Catch-Up, the voice
+    /// deck's own Space and Return.
     private func insertTextTracked(_ text: String) {
         textDocumentProxy.insertText(text)
         viewModel.recordInsertion(text)
+        typing?.noteExternalEdit()
+    }
+
+    /// A key on the letter deck typed `text`, by way of the typing engine.
+    fileprivate func typeFromKeys(_ text: String) {
+        textDocumentProxy.insertText(text)
+        viewModel.recordInsertion(text)
+    }
+
+    /// The typing engine deleted one character: Delete, or part of a correction.
+    fileprivate func deleteFromKeys() {
+        textDocumentProxy.deleteBackward()
+        viewModel.ownEditHappened()
     }
 
     private func deleteWordBackward() {
@@ -939,6 +1135,7 @@ final class KeyboardViewController: UIInputViewController {
         }
         viewModel.userTyped()
         viewModel.ownEditHappened()
+        typing?.noteExternalEdit()
     }
 
     /// Takes the keyboard's last insertion back out, and only that. The exact text is
@@ -953,6 +1150,7 @@ final class KeyboardViewController: UIInputViewController {
             textDocumentProxy.deleteBackward()
         }
         viewModel.ownEditHappened()
+        typing?.noteExternalEdit()
     }
 
     // MARK: - Opening The Host App
@@ -994,6 +1192,7 @@ final class KeyboardViewController: UIInputViewController {
 
 private struct KeyboardExtensionRootView: View {
     @ObservedObject var viewModel: KeyboardExtensionViewModel
+    let typing: YapKeyboardTypingSession
     let actions: YapKeyboardActions
 
     var body: some View {
@@ -1013,6 +1212,7 @@ private struct KeyboardExtensionRootView: View {
             defaultCatchUpWindow: viewModel.settings.defaultCatchUpWindow,
             paintsBackdrop: false,
             isCompact: viewModel.isCompact,
+            typing: typing,
             actions: actions
         )
     }

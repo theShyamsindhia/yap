@@ -4,16 +4,20 @@ import SwiftUI
 import UIKit
 import YapCore
 
-/// The setup guide: four short steps from a fresh install to a first dictation. Shown once
-/// at launch to someone new, and any time from Settings → Run Setup Guide.
+/// The setup guide: four short steps from a fresh install to a first dictation. Shown at
+/// launch until it has been answered, and any time from Settings → Run Setup Guide.
+///
+/// It is answered in one of two ways, and both are recorded: going through to "Start Using
+/// Yap", or tapping Skip in the top bar. Someone who updated from a build that had no guide
+/// sees it once as well; Skip is how they say they do not need it, and it is then never
+/// shown at launch again.
 ///
 ///   1. Welcome            what Yap is
 ///   2. Permissions        microphone, speech recognition, notifications
 ///   3. Your Mac           pairing, and where voice is processed
 ///   4. Instant Triggers   Lock Screen control, Action Button, Yap Keyboard
 struct OnboardingFlowView: View {
-    /// Opened from Settings: it can be closed at any step, and finishing it changes nothing
-    /// about whether it comes up at launch.
+    /// Opened from Settings: Close takes the place of Skip, and closing it records nothing.
     var isRerun = false
 
     @EnvironmentObject private var model: YapAppModel
@@ -28,6 +32,8 @@ struct OnboardingFlowView: View {
     @State private var computeChoice: YapComputeMode.Kind?
     /// The first Mac was paired on that step, in this run of the guide.
     @State private var pairedFirstMacInGuide = false
+    /// Yap was in use before this guide was ever answered: an update, not a fresh install.
+    @State private var isUpgrade = false
 
     enum Step: Int, CaseIterable {
         case welcome
@@ -44,7 +50,7 @@ struct OnboardingFlowView: View {
                 Group {
                     switch step {
                     case .welcome:
-                        OnboardingWelcomeStep()
+                        OnboardingWelcomeStep(isUpgrade: isUpgrade)
                     case .permissions:
                         OnboardingPermissionsStep(permissions: permissions)
                     case .mac:
@@ -77,7 +83,8 @@ struct OnboardingFlowView: View {
         .toggleStyle(YapSwitchStyle())
         .interactiveDismissDisabled(!isRerun)
         .onAppear {
-            yapLog(.app, "onboarding.shown", ["rerun": isRerun])
+            isUpgrade = !isRerun && model.store.isExistingUserForOnboarding
+            yapLog(.app, "onboarding.shown", ["rerun": isRerun, "upgrade": isUpgrade])
         }
     }
 
@@ -114,14 +121,24 @@ struct OnboardingFlowView: View {
 
             Spacer()
 
-            Button("Close") {
-                dismiss()
+            // Opened from Settings it is closed; at launch it is skipped, which is recorded
+            // as a choice. Either way there is always a way out, on every step.
+            if isRerun {
+                Button("Close") {
+                    dismiss()
+                }
+                .font(.body)
+                .frame(minWidth: 44, minHeight: 44)
+                .accessibilityIdentifier("onboarding_close")
+            } else {
+                Button("Skip") {
+                    skip()
+                }
+                .font(.body)
+                .frame(minWidth: 44, minHeight: 44)
+                .accessibilityHint("Closes the setup guide. You can run it later from Settings.")
+                .accessibilityIdentifier("onboarding_skip")
             }
-            .font(.body)
-            .frame(minWidth: 44, minHeight: 44)
-            .opacity(isRerun ? 1 : 0)
-            .disabled(!isRerun)
-            .accessibilityIdentifier("onboarding_close")
         }
         .padding(.horizontal, 12)
         .padding(.top, 4)
@@ -187,8 +204,19 @@ struct OnboardingFlowView: View {
         }
     }
 
+    /// Skip in the top bar. Recorded as the user's own choice, so the guide is not put in
+    /// front of them again; nothing else is changed, the Compute mode included.
+    private func skip() {
+        model.store.markOnboardingCompleted(skipped: true)
+        yapLog(.app, "onboarding.skipped", [
+            "step": step.rawValue,
+            "upgrade": isUpgrade
+        ])
+        dismiss()
+    }
+
     private func finish() {
-        model.store.markOnboardingCompleted()
+        model.store.markOnboardingCompleted(skipped: false)
         yapLog(.app, "onboarding.finished", [
             "rerun": isRerun,
             "macs": sync.pairedMacs.count,
@@ -274,6 +302,9 @@ private struct OnboardingSymbol: View {
 // MARK: - Step 1: Welcome
 
 private struct OnboardingWelcomeStep: View {
+    /// Yap was already in use: the guide is new to them, the app is not.
+    var isUpgrade = false
+
     var body: some View {
         VStack(alignment: .leading, spacing: 28) {
             VStack(alignment: .leading, spacing: 20) {
@@ -281,7 +312,9 @@ private struct OnboardingWelcomeStep: View {
                     .frame(width: 84, height: 84)
                 OnboardingHeader(
                     title: "Private voice, everywhere",
-                    subtitle: "Dictate into any app, and catch up on what was said. It runs on your own devices."
+                    subtitle: isUpgrade
+                        ? "Yap has a setup guide now. It takes a minute, and you can tap Skip if you don’t need it."
+                        : "Dictate into any app, and catch up on what was said. It runs on your own devices."
                 )
             }
             .padding(.top, 12)

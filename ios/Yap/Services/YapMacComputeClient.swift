@@ -15,6 +15,37 @@ struct YapPairedMacComputeHook {
     /// The dictation in progress was started from the Action Button or the Dynamic Island:
     /// it finishes inside an App Intent's few seconds, wherever Yap happens to be.
     var finishesInsideIntent: @MainActor () -> Bool = { false }
+
+    // Thin-Client Streaming (Settings → Compute & Streaming)
+
+    /// Opens a live stream to a paired Mac for a dictation, or for one utterance of Ambient
+    /// Listening or a meeting. `nil` when nothing is to be streamed: the switch is off, no
+    /// Mac that takes streams is ready and in reach, or the one that is was just busy.
+    var openStream: @MainActor (YapComputeStreamMode) -> YapThinClientStreamHandle? = { _ in nil }
+    /// The Mac a stream opened now would go to, by name. `nil` when none would be opened.
+    /// Asking opens nothing.
+    var streamTargetName: @MainActor () -> String? = { nil }
+    /// A stream is over. With a failure, that Mac is left alone for a moment; without one,
+    /// it is known to be there and free.
+    var streamEnded: @MainActor (_ macID: UUID, _ failure: YapComputeFailure?) -> Void = { _, _ in }
+    /// Ambient Listening is about to hand over an utterance: is what is known of the Macs
+    /// still fresh enough to decide where it goes? Checks them again when it is not.
+    var refreshReadiness: @MainActor () -> Void = {}
+}
+
+/// One live stream to one paired Mac, and what the speech service needs to know about it.
+struct YapThinClientStreamHandle {
+    let stream: YapThinClientStream
+    let macID: UUID
+    let macName: String
+    /// "Skip Eager iPhone Model Load" applies: this iPhone's speech model is left unloaded
+    /// while the stream is alive, and loaded the moment it is not.
+    let skipsEagerLocalModelLoad: Bool
+    /// "Fall back to this iPhone if offline". Off, a Mac that lets go does not hand the
+    /// work to this iPhone silently: the one-shot offload decides, and says so.
+    let fallsBackToDevice: Bool
+    /// Over Wi-Fi or over Tailscale, as that Mac was last reached.
+    let transport: @Sendable () -> YapComputeTransport?
 }
 
 /// Paired Mac Compute as the app uses it: checks what a Mac can do, and sends a finished

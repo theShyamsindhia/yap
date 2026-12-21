@@ -4,15 +4,45 @@ import SwiftUI
 import WidgetKit
 import YapCore
 
+/// Everything the extension offers: the Live Activity, the four controls, and the seven
+/// widgets.
+///
+/// That is twelve, and a bundle's body takes ten at most. So the controls and the widgets
+/// are bundles of their own, and this one has three children however many of either
+/// there come to be.
 @main
 struct YapLiveActivityWidgetBundle: WidgetBundle {
     var body: some Widget {
         YapLiveActivityWidget()
+        // Controls are newer than the app's deployment target.
         if #available(iOS 18.0, *) {
-            YapDictateControl()
-            YapMeetingControl()
-            YapCameraControl()
+            YapControlsWidgetBundle().body
         }
+        YapHomeAndLockWidgetsBundle().body
+    }
+}
+
+/// The controls: Yap Dictate, Yap Meeting, Yap Ambient and Yap Camera.
+@available(iOS 18.0, *)
+struct YapControlsWidgetBundle: WidgetBundle {
+    var body: some Widget {
+        YapDictateControl()
+        YapMeetingControl()
+        YapAmbientControl()
+        YapCameraControl()
+    }
+}
+
+/// The widgets, in the order the gallery lists them.
+struct YapHomeAndLockWidgetsBundle: WidgetBundle {
+    var body: some Widget {
+        YapLaunchpadWidget()
+        YapQuickCatchUpWidget()
+        YapDictationWidget()
+        YapVibesWidget()
+        YapVoiceRhythmWidget()
+        YapVisualNotesWidget()
+        YapComputeStatusWidget()
     }
 }
 
@@ -38,35 +68,79 @@ struct YapLiveActivityWidgetBundle: WidgetBundle {
 /// On the Always-On display (`isLuminanceReduced`) everything that moves or asks to be
 /// pressed goes away: a dim dot that does not pulse, the name, the clock, and a still
 /// outline of a waveform.
+///
+/// A session that a paired computer is running has an activity of its own, drawn by the
+/// same widget (`attributes.isRemoteMac`, further down under "A Paired Computer's
+/// Session"). It leads with a computer and that computer's name wherever this iPhone's
+/// own shows its session's symbol, so the two are told apart at a glance when both are up.
 struct YapLiveActivityWidget: Widget {
     /// Tapping the activity itself opens Yap on the session it shows, or on the whole
-    /// Quick Catch-Up while its bullets are showing.
-    private static func openURL(for state: YapLiveActivityAttributes.ContentState) -> URL? {
-        state.showingCatchUp ? YapLiveActivityAction.catchUp.url : URL(string: "yap://live-session")
+    /// Quick Catch-Up while its bullets are showing. A paired computer's opens the
+    /// Ambient tab, where that computer's card is.
+    private static func openURL(for context: ActivityViewContext<YapLiveActivityAttributes>) -> URL? {
+        if context.attributes.isRemoteMac {
+            return URL(string: "yap://ambient")
+        }
+        return context.state.showingCatchUp ? YapLiveActivityAction.catchUp.url : URL(string: "yap://live-session")
     }
 
     var body: some WidgetConfiguration {
         ActivityConfiguration(for: YapLiveActivityAttributes.self) { context in
-            YapLockScreenActivityView(state: context.state)
-                .activitySystemActionForegroundColor(.white)
-                .widgetURL(Self.openURL(for: context.state))
+            Group {
+                if context.attributes.isRemoteMac {
+                    YapRemoteLockScreenView(
+                        identity: context.attributes.identity,
+                        state: context.state,
+                        isStale: context.isStale
+                    )
+                } else {
+                    YapLockScreenActivityView(state: context.state)
+                }
+            }
+            .activitySystemActionForegroundColor(.white)
+            .widgetURL(Self.openURL(for: context))
         } dynamicIsland: { context in
             let state = context.state
+            let remote: YapLiveActivityIdentity? = context.attributes.isRemoteMac ? context.attributes.identity : nil
             return DynamicIsland {
                 DynamicIslandExpandedRegion(.leading) {
-                    YapIslandLeading(state: state)
+                    if let remote {
+                        YapRemoteBadge(name: remote.remoteDisplayName)
+                            .padding(.leading, 4)
+                    } else {
+                        YapIslandLeading(state: state)
+                    }
                 }
                 DynamicIslandExpandedRegion(.trailing) {
-                    YapLiveTrailing(state: state)
-                        .font(.subheadline.weight(.medium))
-                        .foregroundStyle(.white.opacity(0.9))
-                        .frame(maxWidth: 80, alignment: .trailing)
-                        .padding(.trailing, 4)
+                    Group {
+                        if let remote {
+                            // The clock, and the cross that sends this activity away.
+                            YapRemoteTrailing(identity: remote, state: state, isStale: context.isStale)
+                        } else {
+                            YapLiveTrailing(state: state)
+                        }
+                    }
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(.white.opacity(0.9))
+                    .frame(maxWidth: remote == nil ? 80 : 96, alignment: .trailing)
+                    .padding(.trailing, 4)
                 }
                 DynamicIslandExpandedRegion(.bottom) {
-                    YapIslandBottom(state: state)
+                    if let remote {
+                        YapRemoteIslandBottom(state: state, identity: remote, isStale: context.isStale)
+                    } else {
+                        YapIslandBottom(state: state)
+                    }
                 }
             } compactLeading: {
+                if remote != nil {
+                    // A computer, where this iPhone's own session shows a waveform or people.
+                    HStack(spacing: 4) {
+                        YapRemoteGlyph(isDimmed: state.isPaused || context.isStale)
+                        YapLiveDot(isVisible: state.showsLiveDot && !context.isStale)
+                    }
+                    .padding(.leading, 2)
+                } else {
                 HStack(spacing: 4) {
                     if state.mode == .dictating {
                         // Recording: the dot leads, as it does in Voice Memos.
@@ -82,8 +156,21 @@ struct YapLiveActivityWidget: Widget {
                     }
                 }
                 .padding(.leading, 2)
+                }
             } compactTrailing: {
                 switch state.mode {
+                case _ where remote != nil:
+                    // The session's own symbol, then its clock: which kind it is, and how long.
+                    HStack(spacing: 3) {
+                        Image(systemName: state.mode.symbolName)
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.white.opacity(0.7))
+                        YapLiveTimer(state: state)
+                            .font(.footnote.weight(.medium))
+                            .foregroundStyle(.white.opacity(context.isStale ? 0.6 : 0.9))
+                            .minimumScaleFactor(0.8)
+                    }
+                    .frame(maxWidth: 62)
                 case .completed:
                     Image(systemName: state.resultMarkSymbolName)
                         .font(.footnote.weight(.bold))
@@ -115,6 +202,9 @@ struct YapLiveActivityWidget: Widget {
                         .minimumScaleFactor(0.8)
                 }
             } minimal: {
+                if remote != nil {
+                    YapRemoteGlyph(isDimmed: state.isPaused || context.isStale)
+                } else {
                 HStack(spacing: 2) {
                     if state.mode == .dictating {
                         // The one session that is recording because of a button press.
@@ -126,8 +216,9 @@ struct YapLiveActivityWidget: Widget {
                         isDimmed: state.pausedByUser
                     )
                 }
+                }
             }
-            .widgetURL(Self.openURL(for: state))
+            .widgetURL(Self.openURL(for: context))
             .keylineTint(.white.opacity(0.35))
         }
     }
@@ -271,6 +362,285 @@ private struct YapIslandBottom: View {
                 // one line each, or one of two.
                 YapLiveBody(state: state, catchUpHeight: 56, waveformHeight: 28)
                 YapLiveButtons(state: state)
+            }
+        }
+        .padding(.horizontal, 4)
+        .padding(.top, 2)
+    }
+}
+
+// MARK: - A Paired Computer's Session
+
+// The activity of a session that is running on a paired computer, not here. Everything on
+// it comes from what that computer said, by way of Yap: the state is built in the app
+// (`YapLiveActivityContent.remoteMac`), and with Privacy Lock on it holds the lock text and
+// nothing that was said. This side only draws it.
+//
+// Its buttons are one intent (`YapRemoteSessionControlIntent`) told which button, which
+// computer and which session. It runs in Yap with Yap closed, the control goes to that
+// computer, and the activity is redrawn in place.
+
+/// The symbol that says "this one is a computer's": the compact and minimal island.
+private struct YapRemoteGlyph: View {
+    var isDimmed = false
+
+    var body: some View {
+        Image(systemName: "laptopcomputer")
+            .font(.footnote.weight(.semibold))
+            .foregroundStyle(.white.opacity(isDimmed ? 0.6 : 1))
+            .accessibilityLabel("Paired computer")
+    }
+}
+
+/// Which computer is listening: the symbol and its name in a capsule. The name is the one
+/// the user gave it, read at runtime; nothing here names a product.
+private struct YapRemoteBadge: View {
+    let name: String
+
+    var body: some View {
+        HStack(spacing: 5) {
+            Image(systemName: "laptopcomputer")
+                .font(.caption.weight(.semibold))
+            Text(name)
+                .font(.caption.weight(.semibold))
+                .lineLimit(1)
+                .truncationMode(.tail)
+        }
+        .foregroundStyle(.white)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 4)
+        .background(Color.white.opacity(0.16), in: Capsule())
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("On \(name)")
+    }
+}
+
+/// Opposite the badge: the session's clock, and the cross that sends this activity away
+/// for the session. The clock is the system's, so it goes on counting between updates.
+private struct YapRemoteTrailing: View {
+    let identity: YapLiveActivityIdentity
+    let state: YapLiveActivityAttributes.ContentState
+    /// Yap has not been able to bring this up to date for a while. It only can while it
+    /// is running, so what is shown may be old: it steps back, and says so to VoiceOver.
+    let isStale: Bool
+    var showsDismiss = true
+    @Environment(\.isLuminanceReduced) private var isLuminanceReduced
+
+    var body: some View {
+        HStack(spacing: 6) {
+            YapLiveTimer(state: state)
+                .frame(maxWidth: .infinity, alignment: .trailing)
+                .opacity(isStale ? 0.6 : 1)
+                .accessibilityHint(isStale ? "May be out of date" : "")
+            // Nothing asks to be pressed on the Always-On display.
+            if showsDismiss, !isLuminanceReduced {
+                YapRemoteButton(.dismiss, identity: identity) {
+                    Image(systemName: YapRemoteMacActivityButton.dismiss.symbolName)
+                        .font(.caption2.weight(.bold))
+                        .foregroundStyle(.white.opacity(0.75))
+                        .frame(width: 22, height: 22)
+                        .background(Color.white.opacity(0.14), in: Circle())
+                        .contentShape(Circle())
+                }
+            }
+        }
+    }
+}
+
+/// The session's own symbol and name ("Meeting", "Meeting Paused", "Ambient") and the
+/// recording dot: what the computer is doing, under which computer it is.
+private struct YapRemoteModeRow: View {
+    let state: YapLiveActivityAttributes.ContentState
+    let isStale: Bool
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Image(systemName: state.mode.symbolName)
+                .font(.footnote.weight(.semibold))
+                .opacity(state.isPaused ? 0.6 : 1)
+            Text(state.titleText)
+                .font(.footnote.weight(.semibold))
+                .lineLimit(1)
+            YapLiveDot(isVisible: state.showsLiveDot && !isStale)
+            Spacer(minLength: 0)
+        }
+        .foregroundStyle(.white.opacity(isStale ? 0.7 : 1))
+        .accessibilityElement(children: .combine)
+    }
+}
+
+/// "Catch-Up · 5m", beside the badge while the bullets are showing.
+private struct YapRemoteCatchUpLabel: View {
+    let state: YapLiveActivityAttributes.ContentState
+
+    var body: some View {
+        Text("Catch-Up · \(state.catchUpWindowMinutes)m")
+            .font(.caption.weight(.medium))
+            .foregroundStyle(.white.opacity(0.6))
+            .lineLimit(1)
+            .accessibilityLabel("Catch-Up, last \(state.catchUpWindowMinutes) minutes")
+    }
+}
+
+/// The latest line the computer heard and how many moments were marked, or Quick Catch-Up
+/// once its button was pressed. Locked, either is the lock text: the app never puts what
+/// was said into a locked activity (`YapLiveActivityContent.remoteMac`).
+private struct YapRemoteBody: View {
+    let state: YapLiveActivityAttributes.ContentState
+    var catchUpHeight: CGFloat = 56
+    var lineLimit = 2
+
+    var body: some View {
+        if state.showsCatchUpBullets {
+            YapCatchUpBullets(bullets: state.catchUpBullets, maximumHeight: catchUpHeight)
+        } else {
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                if state.isPrivacyLocked {
+                    Image(systemName: "lock.fill")
+                        .font(.footnote)
+                        .foregroundStyle(.white.opacity(0.7))
+                }
+                Text(state.bodyText)
+                    .font(.subheadline)
+                    .foregroundStyle(.white.opacity(isQuietLine ? 0.7 : 1))
+                    .lineLimit(lineLimit)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                if let marked = state.shownBookmarkCount {
+                    HStack(spacing: 3) {
+                        Image(systemName: "bookmark.fill")
+                            .imageScale(.small)
+                        Text("\(marked)")
+                    }
+                    .font(.caption)
+                    .monospacedDigit()
+                    .foregroundStyle(.white.opacity(0.55))
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel("\(marked) marked")
+                }
+            }
+        }
+    }
+
+    /// Yap's own words, not something that was said.
+    private var isQuietLine: Bool {
+        state.latestSnippet == nil || state.isPrivacyLocked || state.catchUpNotice != nil
+    }
+}
+
+/// One button of a paired computer's activity: the intent that carries it, around a label.
+private struct YapRemoteButton<Label: View>: View {
+    let button: YapRemoteMacActivityButton
+    let identity: YapLiveActivityIdentity
+    let label: Label
+
+    init(_ button: YapRemoteMacActivityButton, identity: YapLiveActivityIdentity, @ViewBuilder label: () -> Label) {
+        self.button = button
+        self.identity = identity
+        self.label = label()
+    }
+
+    var body: some View {
+        Button(
+            intent: YapRemoteSessionControlIntent(
+                button,
+                computer: identity.remoteMacId ?? "",
+                session: identity.remoteSessionId ?? ""
+            )
+        ) {
+            label
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(button.accessibilityLabel(computerName: identity.remoteDisplayName))
+    }
+}
+
+/// The row of buttons: Catch-Up (or Live), Meeting or Pause/Resume, Mark, Stop. Each goes
+/// to the computer this activity is for, and to no other.
+private struct YapRemoteButtons: View {
+    let identity: YapLiveActivityIdentity
+    let state: YapLiveActivityAttributes.ContentState
+
+    var body: some View {
+        YapPillRow(spacing: 6) {
+            ForEach(YapRemoteMacActivityButton.row(for: state), id: \.self) { button in
+                YapRemoteButton(button, identity: identity) {
+                    YapLivePill(
+                        title: button.title,
+                        systemImage: button.symbolName,
+                        symbolColor: button == .stop ? .red : .white
+                    )
+                }
+            }
+        }
+        .frame(height: YapLivePill.height)
+    }
+}
+
+/// The Lock Screen banner of a paired computer's session.
+///
+/// The Lock Screen gives a Live Activity 160 points. With 12 of padding above and below:
+/// the badge and the clock (24), what the computer is doing (18), two lines of what it
+/// heard (40) and the buttons (32), 7 apart. Catch-Up needs the room of the second row,
+/// so its label moves up beside the badge and three one-line bullets take its place.
+private struct YapRemoteLockScreenView: View {
+    let identity: YapLiveActivityIdentity
+    let state: YapLiveActivityAttributes.ContentState
+    let isStale: Bool
+    @Environment(\.isLuminanceReduced) private var isLuminanceReduced
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            HStack(spacing: 8) {
+                YapRemoteBadge(name: identity.remoteDisplayName)
+                if state.showingCatchUp, !isLuminanceReduced {
+                    YapRemoteCatchUpLabel(state: state)
+                        .layoutPriority(1)
+                }
+                Spacer(minLength: 8)
+                // A timer's text takes all the width it is offered, which would leave the
+                // computer's name none: it is held to what a clock needs.
+                YapRemoteTrailing(identity: identity, state: state, isStale: isStale)
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(.white)
+                    .frame(maxWidth: 112, alignment: .trailing)
+            }
+            .frame(height: 24)
+            if isLuminanceReduced {
+                // Always-On: which computer, what it is doing and for how long. No words
+                // and no buttons.
+                YapRemoteModeRow(state: state, isStale: isStale)
+            } else {
+                if !state.showingCatchUp {
+                    YapRemoteModeRow(state: state, isStale: isStale)
+                }
+                YapRemoteBody(state: state, catchUpHeight: 64)
+                YapRemoteButtons(identity: identity, state: state)
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
+        .activityBackgroundTint(Color.black.opacity(isLuminanceReduced ? 0.85 : 0.5))
+    }
+}
+
+/// The expanded Dynamic Island under the badge and the clock: what the computer is doing
+/// and one line of what it heard, or Quick Catch-Up, and the buttons.
+private struct YapRemoteIslandBottom: View {
+    let state: YapLiveActivityAttributes.ContentState
+    let identity: YapLiveActivityIdentity
+    let isStale: Bool
+    @Environment(\.isLuminanceReduced) private var isLuminanceReduced
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if state.showingCatchUp, !isLuminanceReduced {
+                YapRemoteCatchUpLabel(state: state)
+            } else {
+                YapRemoteModeRow(state: state, isStale: isStale)
+            }
+            if !isLuminanceReduced {
+                YapRemoteBody(state: state, catchUpHeight: 44, lineLimit: 1)
+                YapRemoteButtons(identity: identity, state: state)
             }
         }
         .padding(.horizontal, 4)
@@ -826,6 +1196,13 @@ private struct YapLivePill: View {
         self.systemImage = mode.map(action.symbolName(for:)) ?? action.symbolName
         self.symbolColor = symbolColor
         self.isProminent = isProminent
+    }
+
+    /// A button that is not one of this iPhone's own session's: a paired computer's.
+    init(title: String, systemImage: String, symbolColor: Color = .white) {
+        self.title = title
+        self.systemImage = systemImage
+        self.symbolColor = symbolColor
     }
 
     var body: some View {

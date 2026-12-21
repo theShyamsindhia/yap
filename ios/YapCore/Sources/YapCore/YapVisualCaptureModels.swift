@@ -345,6 +345,36 @@ public struct YapMediaReceipt: Codable, Equatable, Sendable {
     }
 }
 
+/// One version of a day's cover on the Mac that is a photo from this iPhone.
+///
+/// The Mac names a day's cover by the day and nothing else (`artworkId`), whatever is on
+/// it: the cover it painted, a photo sent from here, the cover it painted afterwards. What
+/// tells them apart is the validator (`artworkEtag`), which changes with the file. So the
+/// Mac's copy of a photo is known by the two together, as the Mac gave them when it made
+/// the photo the day's cover (`YapMediaReceipt`), and a cover of the same day with another
+/// validator is not that photo.
+public struct YapPhotoCoverVersion: Codable, Hashable, Sendable {
+    public var artworkId: String
+    public var artworkEtag: String
+
+    public init(artworkId: String, artworkEtag: String) {
+        self.artworkId = artworkId
+        self.artworkEtag = artworkEtag
+    }
+
+    /// The version the Mac said this photo became, or `nil` when the Mac did not make it a
+    /// cover, or did not say which version of the day's cover it is.
+    public init?(receipt: YapMediaReceipt?) {
+        guard let receipt, let artwork = receipt.coverArtworkId, let etag = receipt.artworkEtag else { return nil }
+        self.init(artworkId: artwork, artworkEtag: etag)
+        guard isValid else { return nil }
+    }
+
+    var isValid: Bool {
+        YapArtwork.isValidID(artworkId) && YapArtwork.isValidEtag(artworkEtag)
+    }
+}
+
 /// A day on which a photo Privacy Lock hides went to the Mac to be its cover.
 ///
 /// Written before the photo is sent, and kept whatever happens to the photo afterwards. The
@@ -765,6 +795,12 @@ public extension YapSharedStore {
                 rememberPrivateCoverDays(of: [uploaded])
             }
         }
+        // Which version of the day's cover the photo is, written down apart from the
+        // photo as well: it is how the Mac's copy is still known for a photo once the
+        // photo is deleted here, or what the Mac said about it is dropped.
+        if let version = YapPhotoCoverVersion(receipt: receipt) {
+            rememberPhotoCoverVersions([version])
+        }
         guard let index = found else { return }
         var current = moments[index]
         var sent = uploaded
@@ -796,6 +832,9 @@ public extension YapSharedStore {
     /// The user unpaired, and the Mac's Vibes are thrown away: nothing that Mac made is
     /// shown any more, so there is nothing of it left for Privacy Lock to hide. The only
     /// place what is known about its covers is forgotten.
+    ///
+    /// Which versions of its covers were photos from here is kept (`photoCoverVersions`).
+    /// That Mac still has its copies, and shows them again as soon as it is paired again.
     func forgetMacVibes() {
         clearVibesSnapshot()
         resetVisualMomentSync(forgettingPrivateCovers: true)
@@ -810,6 +849,8 @@ public extension YapSharedStore {
             // The receipts go; what they said about private covers stays.
             rememberPrivateCovers(of: moments)
         }
+        // And which versions of a day's cover are these photos, either way.
+        rememberPhotoCoverVersions(of: moments)
         guard moments.contains(where: { $0.isSyncedToMac || $0.macReceipt != nil }) else { return }
         saveVisualMomentRecords(moments.map { moment in
             var moment = moment
@@ -826,12 +867,15 @@ public extension YapSharedStore {
         guard !removed.isEmpty else { return }
         moments.removeAll { $0.id == id }
         rememberPrivateCovers(of: removed)
+        rememberPhotoCoverVersions(of: removed)
         saveVisualMomentRecords(moments)
         removed.forEach(removeVisualMomentImage)
     }
 
     func clearVisualMoments() {
-        rememberPrivateCovers(of: loadVisualMomentRecords())
+        let removed = loadVisualMomentRecords()
+        rememberPrivateCovers(of: removed)
+        rememberPhotoCoverVersions(of: removed)
         saveVisualMomentRecords([])
         try? FileManager.default.removeItem(at: visualMomentsDirectory)
     }
@@ -897,6 +941,38 @@ public extension YapSharedStore {
         return savePrivateCoverDayRecords(Array(days.suffix(Self.privateCoverDayLimit)))
     }
 
+    // MARK: Covers the Mac Made From Photos
+
+    /// The most versions remembered apart from the photos. Vibes goes back a month, and a
+    /// day has one cover; a photo sent again after a change can add a version.
+    static let photoCoverVersionLimit = 256
+
+    /// Every version of a day's cover on the Mac that is a photo from this iPhone: the
+    /// photos still here, and the ones deleted since, or whose receipt was dropped. The Mac
+    /// keeps its copy either way and goes on naming it as that day's cover, so with
+    /// "Real-Photo Day Covers" off Vibes leaves exactly these out (`applyingDayCovers`).
+    /// A cover the Mac paints for the same day afterwards is another version, and is not
+    /// among them.
+    func photoCoverVersions() -> Set<YapPhotoCoverVersion> {
+        let kept = loadVisualMomentRecords().compactMap { YapPhotoCoverVersion(receipt: $0.macReceipt) }
+        return Set(kept).union(loadPhotoCoverVersionRecords())
+    }
+
+    /// The photos are going, or what the Mac said about them is; the Mac's copies stay.
+    private func rememberPhotoCoverVersions(of moments: [YapVisualMoment]) {
+        rememberPhotoCoverVersions(moments.compactMap { YapPhotoCoverVersion(receipt: $0.macReceipt) })
+    }
+
+    private func rememberPhotoCoverVersions(_ versions: [YapPhotoCoverVersion]) {
+        guard !versions.isEmpty else { return }
+        var known = loadPhotoCoverVersionRecords().filter { !versions.contains($0) }
+        for version in versions where !known.contains(version) {
+            known.append(version)
+        }
+        // The ones heard of longest ago go first.
+        savePhotoCoverVersionRecords(Array(known.suffix(Self.photoCoverVersionLimit)))
+    }
+
     /// How much room the photos take.
     func visualMomentBytes() -> Int {
         visualMomentFiles().reduce(0) { $0 + $1.bytes }
@@ -938,6 +1014,7 @@ public extension YapSharedStore {
         }
         if !removed.isEmpty {
             rememberPrivateCovers(of: removed)
+            rememberPhotoCoverVersions(of: removed)
             saveVisualMomentRecords(moments.filter { survivors.contains($0.id) })
         }
         let named = Set(moments.filter { survivors.contains($0.id) }.map(\.imageFilename))
@@ -1015,18 +1092,40 @@ public extension YapLocalVibesBuilder {
     /// sent, the Mac's cover of that day is a copy of it, and `GET /v1/vibes` names it like
     /// any other artwork; it would be drawn the moment the photo here is held back.
     ///
+    /// With "Real-Photo Day Covers" off (`useRealPhotoDayCovers`), no photo is a cover: a
+    /// day keeps the cover the Mac painted for it, or its colors when there is none. The
+    /// Mac's cover of a day is a copy of the photo once the photo was sent to be one, so
+    /// that copy and its caption are left out as well, and the day shows its colors.
+    ///
+    /// The Mac's copy is told from a cover the Mac painted by its version, not by its
+    /// name. The Mac calls a day's cover the same whatever is on it (`artworkId`), and
+    /// gives each file its own validator (`artworkEtag`). A cover is the photo's copy when
+    /// both are the ones the Mac gave for the photo (`YapPhotoCoverVersion`), whether the
+    /// photo is still on this iPhone or not. The day painted again on the Mac has the same
+    /// name and another validator: that cover and its caption are shown.
+    ///
+    /// Nothing changes about what Privacy Lock hides: that is taken out first, either way,
+    /// by the cover's name and by its day, whichever version the Mac shows.
+    ///
     /// - Parameters:
     ///   - privateCoverArtworkIDs: the Mac's artwork of days whose cover it made from a
     ///     photo the lock hides (`YapSharedStore.privateCoverArtworkIDs`). It names the days
     ///     whose photo is no longer on this iPhone; the ones in `moments` are found here.
     ///   - privateCoverDays: the days such a photo was sent to the Mac to be the cover of
     ///     (`YapSharedStore.privateCoverDays`), answered for or not, still here or not.
+    ///   - photoCoverVersions: the versions of the Mac's covers that are photos from this
+    ///     iPhone (`YapSharedStore.photoCoverVersions`). They name the photos that are no
+    ///     longer on this iPhone, and the ones whose receipt is gone; those in `moments`
+    ///     are found here. Only read with "Real-Photo Day Covers" off.
+    ///   - useRealPhotoDayCovers: `YapSettings.useRealPhotoDayCovers`.
     static func applyingDayCovers(
         to snapshot: YapVibesSnapshot,
         moments: [YapVisualMoment],
         privacyLockEnabled: Bool,
         privateCoverArtworkIDs: Set<String> = [],
         privateCoverDays: [YapPrivateCoverDay] = [],
+        photoCoverVersions: Set<YapPhotoCoverVersion> = [],
+        useRealPhotoDayCovers: Bool = true,
         now: Date = Date(),
         calendar: Calendar = .current
     ) -> YapVibesSnapshot {
@@ -1049,11 +1148,40 @@ public extension YapLocalVibesBuilder {
                 }
             }
         }
+        // The Mac's covers that are a photo from this iPhone, by version: the ones the Mac
+        // gave for a photo that is here, and the ones remembered for photos that are not.
+        var photoVersions = Set<YapPhotoCoverVersion>()
+        // A cover whose version is not known on one side or the other cannot be told from
+        // one painted since. Then only a photo that is the cover right now speaks for its
+        // day: one that was a cover once names a day that may have a painted cover again.
+        var currentCoverArtwork = Set<String>()
+        var unversionedCoverArtwork = Set<String>()
+        if !useRealPhotoDayCovers {
+            photoVersions = photoCoverVersions
+            for moment in moments {
+                guard let artwork = moment.macReceipt?.coverArtworkId else { continue }
+                if moment.becomesCoverOnMac {
+                    currentCoverArtwork.insert(artwork)
+                }
+                if let version = YapPhotoCoverVersion(receipt: moment.macReceipt) {
+                    photoVersions.insert(version)
+                } else if moment.becomesCoverOnMac {
+                    unversionedCoverArtwork.insert(artwork)
+                }
+            }
+        }
+        func isCopyOfAPhoto(_ day: YapVibesDay) -> Bool {
+            guard !useRealPhotoDayCovers, let artwork = day.artworkId else { return false }
+            guard let etag = day.artworkEtag else { return currentCoverArtwork.contains(artwork) }
+            return photoVersions.contains(YapPhotoCoverVersion(artworkId: artwork, artworkEtag: etag))
+                || unversionedCoverArtwork.contains(artwork)
+        }
         copy.days = copy.days.map { day in
             var day = day
             // Only this function names a local cover.
             day.localCoverFilename = nil
-            if lockedDays.contains(day.date) || day.artworkId.map(lockedArtwork.contains) == true {
+            let isLocked = lockedDays.contains(day.date) || day.artworkId.map(lockedArtwork.contains) == true
+            if isLocked || isCopyOfAPhoto(day) {
                 day.artworkId = nil
                 day.artworkEtag = nil
                 day.artworkSource = nil
@@ -1062,6 +1190,8 @@ public extension YapLocalVibesBuilder {
             }
             return day
         }
+        // No photo is put on a day. What the lock hides is out already.
+        guard useRealPhotoDayCovers else { return copy }
 
         let today = calendar.startOfDay(for: now)
         let window = Set((0..<dayLimit).compactMap { offset in

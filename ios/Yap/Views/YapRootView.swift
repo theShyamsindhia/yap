@@ -5,14 +5,9 @@ struct YapRootView: View {
     @State private var isShowingOnboarding = false
 
     var body: some View {
+        // Four tabs, Ambient first: it is where Yap opens. The keyboard's page is in
+        // Settings, where its sandbox can take the whole screen.
         TabView(selection: $model.selectedTab) {
-            DictateTabView()
-                .tint(YapTheme.control)
-                .tabItem {
-                    Label("Dictate", systemImage: "mic.fill")
-                }
-                .tag(YapTab.dictate)
-
             AmbientTabView()
                 .tint(YapTheme.control)
                 .tabItem {
@@ -20,19 +15,19 @@ struct YapRootView: View {
                 }
                 .tag(YapTab.ambient)
 
+            DictateTabView()
+                .tint(YapTheme.control)
+                .tabItem {
+                    Label("Dictate", systemImage: "mic.fill")
+                }
+                .tag(YapTab.dictate)
+
             VibesTabView()
                 .tint(YapTheme.control)
                 .tabItem {
                     Label("Vibes", systemImage: "sparkles")
                 }
                 .tag(YapTab.vibes)
-
-            KeyboardTabView()
-                .tint(YapTheme.control)
-                .tabItem {
-                    Label("Keyboard", systemImage: "keyboard")
-                }
-                .tag(YapTab.keyboard)
 
             SettingsTabView()
                 .tint(YapTheme.control)
@@ -59,9 +54,18 @@ struct YapRootView: View {
                 .tint(YapTheme.control)
                 .toggleStyle(YapSwitchStyle())
         }
-        // The setup guide, once, for someone new. Anyone who was already using Yap when it
-        // arrived is marked as done without seeing it; it is in Settings for them.
-        .fullScreenCover(isPresented: $isShowingOnboarding) {
+        // The setup guide, until it has been answered: finished, or left with Skip. That
+        // takes in someone who was already using Yap when the guide arrived, and has never
+        // been through it. Skip is how they say they don't need it, and it is not shown
+        // at launch again.
+        //
+        // "Auto-Start on App Open" waits for the guide: it is asked once the guide is off
+        // the screen, finished or skipped, and not before. Someone who updates with the
+        // switch on gets the guide first and Ambient Listening after it. Asking is safe to
+        // repeat: it starts nothing that is already on, and only once per launch.
+        .fullScreenCover(isPresented: $isShowingOnboarding, onDismiss: {
+            model.startAmbientAtLaunchIfAsked()
+        }) {
             OnboardingFlowView()
                 .environmentObject(model)
                 .environmentObject(model.sync)
@@ -69,6 +73,8 @@ struct YapRootView: View {
         .task {
             if model.store.shouldPresentOnboardingAtLaunch() {
                 isShowingOnboarding = true
+            } else {
+                model.startAmbientAtLaunchIfAsked()
             }
         }
         // Yap's camera, wherever it was asked for.

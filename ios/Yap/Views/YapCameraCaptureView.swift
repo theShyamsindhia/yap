@@ -51,13 +51,15 @@ enum YapCameraMode: String, CaseIterable, Identifiable {
         }
     }
 
-    /// One line under the pills, so it is clear what a photo taken now turns into.
-    var hint: String {
+    /// One line under the pills, so it is clear what a photo taken now turns into. With
+    /// "Real-Photo Day Covers" off a cover is kept but not shown in Vibes, and the line
+    /// says that.
+    func hint(useRealPhotoDayCovers: Bool) -> String {
         switch self {
         case .whiteboard: return "Text is read on this iPhone and added to Catch-Up"
         case .slide: return "Text is read on this iPhone and added to Catch-Up"
         case .moment: return "Saved to your Ambient timeline"
-        case .cover: return "Becomes today's cover in Vibes"
+        case .cover: return YapPhotoCoverCopy.cameraHint(useRealPhotoDayCovers: useRealPhotoDayCovers)
         }
     }
 
@@ -474,6 +476,7 @@ struct YapCameraCaptureView: View {
                 if let review {
                     YapCaptureReviewCard(
                         moment: review,
+                        showsPhotoCovers: model.settings.useRealPhotoDayCovers,
                         onOpen: { viewing = review },
                         onDelete: {
                             visual.delete(review)
@@ -646,7 +649,7 @@ struct YapCameraCaptureView: View {
                     .yapCameraGlass(in: Capsule())
                     .accessibilityIdentifier("camera_failure_message")
             } else if review == nil {
-                Text(mode.hint)
+                Text(mode.hint(useRealPhotoDayCovers: model.settings.useRealPhotoDayCovers))
                     .font(.footnote)
                     .foregroundStyle(.white.opacity(0.85))
                     .shadow(color: .black.opacity(0.5), radius: 3, y: 1)
@@ -809,6 +812,9 @@ private struct YapShutterButtonStyle: ButtonStyle {
 /// What slides up after a photo is taken. The photo is already saved; this adds to it.
 private struct YapCaptureReviewCard: View {
     let moment: YapVisualMoment
+    /// "Real-Photo Day Covers". Off, Vibes shows no photo as a cover, and the card says so
+    /// beside its cover switch.
+    let showsPhotoCovers: Bool
     let onOpen: () -> Void
     let onDelete: () -> Void
     let onClose: () -> Void
@@ -851,20 +857,32 @@ private struct YapCaptureReviewCard: View {
                 .accessibilityIdentifier("camera_review_close")
             }
 
-            if moment.kind != .dayCover {
-                Toggle(isOn: Binding(
-                    get: { moment.useAsDayCover },
-                    set: { visual.setDayCover(moment, $0) }
-                )) {
-                    Label("Set as Today’s Vibes Cover", systemImage: "sparkles")
+            VStack(alignment: .leading, spacing: 4) {
+                if moment.kind != .dayCover {
+                    Toggle(isOn: Binding(
+                        get: { moment.useAsDayCover },
+                        set: { visual.setDayCover(moment, $0) }
+                    )) {
+                        Label("Set as Today’s Vibes Cover", systemImage: "sparkles")
+                            .font(.subheadline)
+                    }
+                    .toggleStyle(YapSwitchStyle())
+                    .accessibilityHint(showsPhotoCovers ? "" : YapPhotoCoverCopy.offExplanation)
+                    .accessibilityIdentifier("camera_review_cover_toggle")
+                } else {
+                    Label("Today’s Vibes Cover", systemImage: "sparkles")
                         .font(.subheadline)
+                        .foregroundStyle(.secondary)
                 }
-                .toggleStyle(YapSwitchStyle())
-                .accessibilityIdentifier("camera_review_cover_toggle")
-            } else {
-                Label("Today’s Vibes Cover", systemImage: "sparkles")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
+                // The choice is kept either way. Off, Vibes does not show it, and the
+                // card does not let it look as if it did.
+                if !showsPhotoCovers {
+                    Label(YapPhotoCoverCopy.offNote, systemImage: "eye.slash")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityIdentifier("camera_review_cover_off_note")
+                }
             }
 
             HStack(spacing: 10) {

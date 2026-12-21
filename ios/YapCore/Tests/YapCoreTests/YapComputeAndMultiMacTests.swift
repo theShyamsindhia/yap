@@ -1802,9 +1802,11 @@ final class YapComputeAndMultiMacTests: XCTestCase {
         defer { cleanup() }
 
         XCTAssertFalse(store.hasCompletedOnboarding)
+        XCTAssertFalse(store.isExistingUserForOnboarding)
         XCTAssertTrue(store.shouldPresentOnboardingAtLaunch())
-        XCTAssertTrue(store.shouldPresentOnboardingAtLaunch(), "asking does not mark it as done for someone new")
+        XCTAssertTrue(store.shouldPresentOnboardingAtLaunch(), "asking does not mark it as done")
         XCTAssertFalse(store.hasCompletedOnboarding)
+        XCTAssertEqual(store.loadOnboardingState(), YapOnboardingState(), "asking writes nothing")
 
         store.markOnboardingCompleted(now: Date(timeIntervalSince1970: 1_734_600_000))
         XCTAssertTrue(store.hasCompletedOnboarding)
@@ -1812,26 +1814,32 @@ final class YapComputeAndMultiMacTests: XCTestCase {
         let state = store.loadOnboardingState()
         XCTAssertEqual(state.completedAt, 1_734_600_000)
         XCTAssertFalse(state.skippedForExistingUser)
+        XCTAssertFalse(state.skippedByUser, "finishing the last step is not a skip")
+        XCTAssertEqual(state.acknowledgedVersion, YapOnboardingPolicy.currentVersion)
 
-        // Running the guide again from Settings keeps the first date.
+        // Running the guide again from Settings and finishing it records that run.
         store.markOnboardingCompleted(now: Date(timeIntervalSince1970: 1_800_000_000))
-        XCTAssertEqual(store.loadOnboardingState().completedAt, 1_734_600_000)
+        XCTAssertEqual(store.loadOnboardingState().completedAt, 1_800_000_000)
+        XCTAssertFalse(store.shouldPresentOnboardingAtLaunch())
     }
 
-    func testOnboardingIsNeverForcedOnSomeoneAlreadyUsingYap() {
+    /// Updating from a build that had no setup guide (Builds 1–6): there is history, a
+    /// paired Mac, turns or a keyboard, and nothing at all on file about the guide. They
+    /// have not been through it, so it is shown, every launch, until they answer.
+    func testSomeoneUpdatingFromABuildWithoutTheGuideIsShownIt() {
         // Someone with history.
         do {
             let (store, cleanup) = makeStore()
             defer { cleanup() }
             store.appendDictation(YapDictationItem(rawText: "hi", formattedText: "Hi."))
-            XCTAssertFalse(store.shouldPresentOnboardingAtLaunch(now: Date(timeIntervalSince1970: 77)))
-            let state = store.loadOnboardingState()
-            XCTAssertTrue(state.hasCompletedOnboarding, "marked as done on the spot")
-            XCTAssertTrue(state.skippedForExistingUser)
-            XCTAssertEqual(state.completedAt, 77)
-            // Deleting that history later does not bring the guide back.
+            XCTAssertTrue(store.isExistingUserForOnboarding)
+            XCTAssertTrue(store.shouldPresentOnboardingAtLaunch())
+            XCTAssertEqual(store.loadOnboardingState(), YapOnboardingState(), "nothing is marked as done behind their back")
+            XCTAssertTrue(store.shouldPresentOnboardingAtLaunch(), "and it comes up again next launch")
+            XCTAssertFalse(store.hasCompletedOnboarding)
+            // Deleting that history changes nothing about it.
             store.saveHistory([])
-            XCTAssertFalse(store.shouldPresentOnboardingAtLaunch())
+            XCTAssertTrue(store.shouldPresentOnboardingAtLaunch())
         }
         // Someone with a paired Mac, saved by a build that knew one Mac.
         do {
@@ -1841,37 +1849,151 @@ final class YapComputeAndMultiMacTests: XCTestCase {
             state.isPaired = true
             state.macName = "Mac Studio"
             store.saveSyncState(state)
-            XCTAssertFalse(store.shouldPresentOnboardingAtLaunch())
-            XCTAssertTrue(store.hasCompletedOnboarding)
+            XCTAssertTrue(store.isExistingUserForOnboarding)
+            XCTAssertTrue(store.shouldPresentOnboardingAtLaunch())
+            XCTAssertFalse(store.hasCompletedOnboarding)
         }
         // Someone with Ambient turns, or who has had Yap Keyboard on screen.
         do {
             let (store, cleanup) = makeStore()
             defer { cleanup() }
             store.appendTurn(YapTranscriptTurn(speaker: "You", text: "Hello.", timestamp: Date(), source: .ambient))
-            XCTAssertFalse(store.shouldPresentOnboardingAtLaunch())
+            XCTAssertTrue(store.isExistingUserForOnboarding)
+            XCTAssertTrue(store.shouldPresentOnboardingAtLaunch())
         }
         do {
             let (store, cleanup) = makeStore()
             defer { cleanup() }
             store.saveKeyboardSetupStatus(YapKeyboardSetupStatus(hasFullAccess: true))
-            XCTAssertFalse(store.shouldPresentOnboardingAtLaunch())
+            XCTAssertTrue(store.isExistingUserForOnboarding)
+            XCTAssertTrue(store.shouldPresentOnboardingAtLaunch())
         }
 
+        XCTAssertTrue(YapOnboardingPolicy.shouldPresentAtLaunch(state: YapOnboardingState()))
+        // Who is asking no longer matters: the older entry point says the same.
         XCTAssertTrue(YapOnboardingPolicy.shouldPresentAtLaunch(state: YapOnboardingState(), isExistingUser: false))
-        XCTAssertFalse(YapOnboardingPolicy.shouldPresentAtLaunch(state: YapOnboardingState(), isExistingUser: true))
-        XCTAssertFalse(YapOnboardingPolicy.shouldPresentAtLaunch(
-            state: YapOnboardingState(hasCompletedOnboarding: true), isExistingUser: false
-        ))
+        XCTAssertTrue(YapOnboardingPolicy.shouldPresentAtLaunch(state: YapOnboardingState(), isExistingUser: true))
         XCTAssertFalse(YapOnboardingPolicy.isExistingUser(hasHistory: false, hasTurns: false, hasPairedMac: false, hasUsedKeyboard: false))
+    }
+
+    /// 0.1.84 and earlier marked anyone already using Yap as done the first time they
+    /// asked, without the guide ever being on screen. That is on file for those users as
+    /// `hasCompletedOnboarding` with `skippedForExistingUser`, and nothing acknowledged.
+    func testSomeoneAnEarlierBuildSilentlySkippedIsShownTheGuide() throws {
+        let (store, cleanup) = makeStore()
+        defer { cleanup() }
+        store.appendDictation(YapDictationItem(rawText: "hi", formattedText: "Hi."))
+
+        // Exactly what that build wrote, read back by this one.
+        let written = try JSONDecoder().decode(
+            YapOnboardingState.self,
+            from: json(#"{"hasCompletedOnboarding":true,"completedAt":77,"skippedForExistingUser":true}"#)
+        )
+        XCTAssertEqual(written, YapOnboardingState(
+            hasCompletedOnboarding: true, completedAt: 77, skippedForExistingUser: true, skippedByUser: false, acknowledgedVersion: 0
+        ))
+        store.saveOnboardingState(written)
+
+        XCTAssertTrue(store.hasCompletedOnboarding, "what that build believed")
+        XCTAssertTrue(store.shouldPresentOnboardingAtLaunch(), "but they never saw it")
+        XCTAssertTrue(store.shouldPresentOnboardingAtLaunch())
+        XCTAssertEqual(store.loadOnboardingState(), written, "asking leaves it as it was")
+
+        // Going through it now settles it, and the silent skip is no longer what is on file.
+        store.markOnboardingCompleted(skipped: false, now: Date(timeIntervalSince1970: 500))
+        let state = store.loadOnboardingState()
+        XCTAssertEqual(state, YapOnboardingState(
+            hasCompletedOnboarding: true,
+            completedAt: 500,
+            skippedForExistingUser: false,
+            skippedByUser: false,
+            acknowledgedVersion: YapOnboardingPolicy.currentVersion
+        ))
+        XCTAssertFalse(store.shouldPresentOnboardingAtLaunch())
+
+        // The same for someone marked as done with nothing else on file, however that came about.
+        XCTAssertTrue(YapOnboardingPolicy.shouldPresentAtLaunch(state: YapOnboardingState(hasCompletedOnboarding: true)))
+        XCTAssertTrue(YapOnboardingPolicy.shouldPresentAtLaunch(
+            state: YapOnboardingState(hasCompletedOnboarding: true, completedAt: 77, skippedForExistingUser: true)
+        ))
+    }
+
+    /// Skip, tapped in the guide: recorded as their choice, and never asked again.
+    func testSkippingTheGuideIsRememberedAsAChoiceAndNeverAskedAgain() {
+        for isUpgrade in [false, true] {
+            let (store, cleanup) = makeStore()
+            defer { cleanup() }
+            if isUpgrade {
+                store.appendDictation(YapDictationItem(rawText: "hi", formattedText: "Hi."))
+                store.saveOnboardingState(YapOnboardingState(
+                    hasCompletedOnboarding: true, completedAt: 77, skippedForExistingUser: true
+                ))
+            }
+            XCTAssertTrue(store.shouldPresentOnboardingAtLaunch())
+
+            store.markOnboardingCompleted(skipped: true, now: Date(timeIntervalSince1970: 900))
+            let state = store.loadOnboardingState()
+            XCTAssertTrue(state.skippedByUser, "they chose to skip")
+            XCTAssertFalse(state.skippedForExistingUser, "which is not the silent skip of an earlier build")
+            XCTAssertTrue(state.hasCompletedOnboarding)
+            XCTAssertEqual(state.acknowledgedVersion, YapOnboardingPolicy.currentVersion)
+            XCTAssertEqual(state.completedAt, 900)
+
+            // Not this launch, not the next, and not after anything else they do in Yap.
+            XCTAssertFalse(store.shouldPresentOnboardingAtLaunch())
+            XCTAssertFalse(store.shouldPresentOnboardingAtLaunch())
+            store.appendDictation(YapDictationItem(rawText: "more", formattedText: "More."))
+            store.saveHistory([])
+            XCTAssertFalse(store.shouldPresentOnboardingAtLaunch())
+            XCTAssertEqual(store.loadOnboardingState(), state)
+        }
+
+        // Skipped first, then run from Settings and finished: no longer a skip.
+        let (store, cleanup) = makeStore()
+        defer { cleanup() }
+        store.markOnboardingCompleted(skipped: true)
+        store.markOnboardingCompleted(skipped: false)
+        XCTAssertFalse(store.loadOnboardingState().skippedByUser)
+        XCTAssertFalse(store.shouldPresentOnboardingAtLaunch())
+    }
+
+    func testOnlyAnAnswerToThisVersionOfTheGuideSettlesIt() {
+        let current = YapOnboardingPolicy.currentVersion
+        XCTAssertEqual(current, 1)
+        XCTAssertTrue(YapOnboardingPolicy.shouldPresentAtLaunch(state: YapOnboardingState(acknowledgedVersion: current - 1)))
+        XCTAssertFalse(YapOnboardingPolicy.shouldPresentAtLaunch(state: YapOnboardingState(acknowledgedVersion: current)))
+        XCTAssertFalse(
+            YapOnboardingPolicy.shouldPresentAtLaunch(state: YapOnboardingState(acknowledgedVersion: current + 1)),
+            "a later build's guide was answered: nothing older is shown after a downgrade"
+        )
+        // What a later build recorded is not wound back by answering again here.
+        let later = YapOnboardingState(acknowledgedVersion: current + 3).acknowledged(skipped: true, now: Date(timeIntervalSince1970: 5))
+        XCTAssertEqual(later.acknowledgedVersion, current + 3)
+        XCTAssertTrue(later.skippedByUser)
+        XCTAssertEqual(later.completedAt, 5)
     }
 
     func testOnboardingStateSavedByAnyBuildStillReads() throws {
         let empty = try JSONDecoder().decode(YapOnboardingState.self, from: json("{}"))
         XCTAssertEqual(empty, YapOnboardingState())
+        XCTAssertFalse(empty.skippedByUser)
+        XCTAssertEqual(empty.acknowledgedVersion, 0)
         let done = try JSONDecoder().decode(YapOnboardingState.self, from: json(#"{"hasCompletedOnboarding":true,"somethingNew":1}"#))
         XCTAssertTrue(done.hasCompletedOnboarding)
         XCTAssertNil(done.completedAt)
+        XCTAssertEqual(done.acknowledgedVersion, 0)
+        // Fields of the wrong kind fall back one by one.
+        let odd = try JSONDecoder().decode(
+            YapOnboardingState.self,
+            from: json(#"{"hasCompletedOnboarding":true,"skippedByUser":"yes","acknowledgedVersion":"one"}"#)
+        )
+        XCTAssertTrue(odd.hasCompletedOnboarding)
+        XCTAssertFalse(odd.skippedByUser)
+        XCTAssertEqual(odd.acknowledgedVersion, 0)
+        // And what this build writes comes back as it was.
+        let answered = YapOnboardingState().acknowledged(skipped: true, now: Date(timeIntervalSince1970: 12))
+        let round = try JSONDecoder().decode(YapOnboardingState.self, from: JSONEncoder().encode(answered))
+        XCTAssertEqual(round, answered)
     }
 }
 

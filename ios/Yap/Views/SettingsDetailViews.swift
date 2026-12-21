@@ -1,92 +1,10 @@
-import AppIntents
 import SwiftUI
 import UIKit
 import YapCore
 
-// MARK: - Action Button
-
-/// Settings → Action Button: whether it pastes on the Mac, how to assign Yap Dictate to
-/// the Action Button, how to put Yap Dictate and Yap Meeting in the Lock Screen's bottom
-/// corners, and a way to try it.
-struct ActionButtonSetupView: View {
-    @EnvironmentObject private var model: YapAppModel
-    @EnvironmentObject private var sync: YapSyncManager
-
-    var body: some View {
-        Form {
-            Section {
-                if sync.isPaired {
-                    Toggle("Auto-Paste to Mac", isOn: Binding(
-                        get: { model.settings.autoPasteToMacEnabled },
-                        set: { model.settings.autoPasteToMacEnabled = $0; model.saveSettings() }
-                    ))
-                    .accessibilityIdentifier("action_button_auto_paste")
-                } else {
-                    NavigationLink {
-                        MacSyncView()
-                    } label: {
-                        LabeledContent("Auto-Paste to Mac", value: "Pair a Mac first")
-                    }
-                    .accessibilityIdentifier("action_button_pair_mac")
-                }
-            } footer: {
-                Text(autoPasteFooter)
-            }
-
-            Section {
-                YapRowLabel("Open Settings → Action Button", systemImage: "1.circle")
-                YapRowLabel("Swipe to Controls, then tap Choose a Control", systemImage: "2.circle")
-                YapRowLabel("Search for Yap and pick Yap Dictate", systemImage: "3.circle")
-            } header: {
-                Text("Set Up")
-            } footer: {
-                Text("Prefer Shortcuts? Swipe to Shortcut instead and pick Yap → Dictate & Copy.")
-            }
-
-            Section {
-                Button {
-                    model.beginQuickDictate()
-                } label: {
-                    Label("Try Quick Dictate", systemImage: "play.circle")
-                }
-                .accessibilityIdentifier("action_button_try")
-            } footer: {
-                Text("Press and hold the Action Button, then talk. Yap records in the Dynamic Island while the app you're in stays on screen. Press again when you're done: Yap transcribes it, copies the cleaned-up text, and the Dynamic Island opens to say where it went. Touch and hold the Dynamic Island for Pause, Done and Cancel.")
-            }
-
-            Section {
-                YapRowLabel("Touch and hold the Lock Screen, then tap Customize", systemImage: "1.circle")
-                YapRowLabel("Tap a bottom corner shortcut, then choose a control", systemImage: "2.circle")
-                YapRowLabel("Search for Yap and pick Yap Dictate or Yap Meeting", systemImage: "3.circle")
-            } header: {
-                Text("Lock Screen Shortcuts")
-            } footer: {
-                Text("Yap Dictate and Yap Meeting sit in the Lock Screen's bottom corners like the flashlight. Touch and hold one to start; it stays lit while Yap records. Touch and hold again to finish a dictation, or to stop and save a meeting. Both are in Control Center's controls gallery too, so they work without an Action Button. Yap Snap is there as well: it opens Yap's camera to capture a whiteboard, a slide or a moment.")
-            }
-
-            Section {
-                ShortcutsLink()
-                    .shortcutsLinkStyle(.automaticOutline)
-                    .frame(maxWidth: .infinity)
-                    .listRowBackground(Color.clear)
-            }
-        }
-        .navigationTitle("Action Button")
-        .navigationBarTitleDisplayMode(.inline)
-    }
-
-    private var autoPasteFooter: String {
-        guard sync.isPaired else {
-            return "With a paired Mac, what you dictate is also pasted into whatever you're typing in there."
-        }
-        let mac = sync.state.macName ?? "your Mac"
-        return "Pastes what you dictate into whatever you're typing in on \(mac). It's always copied on this iPhone too, and when your Mac isn't in reach that's all that happens."
-    }
-}
-
 // MARK: - Ambient Alerts
 
-/// Settings → Ambient Alerts: a notification when a watched word is said or a watched sound
+/// Settings → Ambient & Meetings → Sound & Mention Notifications: a notification when a watched word is said or a watched sound
 /// is heard while Yap is listening. iOS is asked for permission when the first alert is
 /// switched on here, and not before.
 struct AmbientAlertsView: View {

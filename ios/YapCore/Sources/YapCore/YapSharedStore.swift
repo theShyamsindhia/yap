@@ -13,6 +13,8 @@ public enum YapDarwinNotification: String, CaseIterable, Sendable {
     case keyboardDelivery = "com.yap-dictate.ios.darwin.keyboardDelivery"
     /// Yap Keyboard has answered such a delivery.
     case keyboardDeliveryAck = "com.yap-dictate.ios.darwin.keyboardDeliveryAck"
+    /// The keyboard's own settings (`YapKeyboardPreferences`) were saved.
+    case keyboardPreferencesChanged = "com.yap-dictate.ios.darwin.keyboardPreferencesChanged"
 
     public var cfName: CFNotificationName {
         CFNotificationName(rawValue as CFString)
@@ -114,11 +116,13 @@ public final class YapSharedStore: @unchecked Sendable {
         case keyboardDeliveryAck = "yap.shared.keyboardDeliveryAck.v1"
         case dictationActivity = "yap.shared.dictationActivity.v1"
         case meetingActivity = "yap.shared.meetingActivity.v1"
+        case ambientActivity = "yap.shared.ambientActivity.v1"
         case computePreference = "yap.shared.computePreference.v1"
         case onboarding = "yap.shared.onboarding.v1"
         case visualMoments = "yap.shared.visualMoments.v1"
         case formerPrivateCovers = "yap.shared.formerPrivateCovers.v1"
         case privateCoverDays = "yap.shared.privateCoverDays.v1"
+        case photoCoverVersions = "yap.shared.photoCoverVersions.v1"
     }
 
     public let appGroupID: String
@@ -494,11 +498,31 @@ public final class YapSharedStore: @unchecked Sendable {
         return wasActive != isRecording
     }
 
+    // MARK: - Ambient Listening In Progress (Yap Ambient Control)
+
+    /// Whether Ambient Listening is on, as the Yap Ambient control shows it.
+    public func isAmbientActive(now: Date = Date()) -> Bool {
+        load(YapAmbientActivityState.self, for: .ambientActivity)?.isActive(now: now) ?? false
+    }
+
+    /// Returns whether the value changed, so the control is only redrawn when it has to be.
+    @discardableResult
+    public func setAmbientActive(_ isListening: Bool, now: Date = Date()) -> Bool {
+        let wasActive = isAmbientActive(now: now)
+        save(
+            YapAmbientActivityState(isListening: isListening, updatedAt: now),
+            for: .ambientActivity,
+            mirrorToDefaults: false
+        )
+        return wasActive != isListening
+    }
+
     /// Whether the control of `kind` shows as on. An unknown kind is off.
     public func isControlActive(_ kind: String, now: Date = Date()) -> Bool {
         switch kind {
         case YapControlKind.dictate: return isDictationActive(now: now)
         case YapControlKind.meeting: return isMeetingActive(now: now)
+        case YapControlKind.ambient: return isAmbientActive(now: now)
         default: return false
         }
     }
@@ -511,6 +535,7 @@ public final class YapSharedStore: @unchecked Sendable {
         switch kind {
         case YapControlKind.dictate: return setDictationActive(isActive, now: now)
         case YapControlKind.meeting: return setMeetingActive(isActive, now: now)
+        case YapControlKind.ambient: return setAmbientActive(isActive, now: now)
         default: return false
         }
     }
@@ -636,34 +661,35 @@ public final class YapSharedStore: @unchecked Sendable {
         loadOnboardingState().hasCompletedOnboarding
     }
 
-    /// "Start Using Yap": the guide is not shown at launch again.
-    public func markOnboardingCompleted(now: Date = Date()) {
-        var state = loadOnboardingState()
-        state.hasCompletedOnboarding = true
-        state.completedAt = state.completedAt ?? now.timeIntervalSince1970
-        saveOnboardingState(state)
+    /// The guide was on screen and answered: finished ("Start Using Yap", `skipped: false`)
+    /// or left with Skip (`skipped: true`). Either way it is not shown at launch again.
+    public func markOnboardingCompleted(skipped: Bool = false, now: Date = Date()) {
+        saveOnboardingState(loadOnboardingState().acknowledged(skipped: skipped, now: now))
     }
 
-    /// Whether the setup guide should come up at launch. Someone who was already using Yap
-    /// when the guide arrived is marked as done on the spot, so it never comes up for them
-    /// unless they ask for it in Settings.
-    public func shouldPresentOnboardingAtLaunch(now: Date = Date()) -> Bool {
-        let state = loadOnboardingState()
-        guard !state.hasCompletedOnboarding else { return false }
-        let isExistingUser = YapOnboardingPolicy.isExistingUser(
+    /// Whether the setup guide should come up at launch: until this version of it has been
+    /// finished or skipped on screen. Asking changes nothing on disk, so someone who updated
+    /// from a build without the guide, or whom an earlier build marked as done without
+    /// showing it, sees it once, and keeps seeing it until they answer.
+    public func shouldPresentOnboardingAtLaunch() -> Bool {
+        YapOnboardingPolicy.shouldPresentAtLaunch(state: loadOnboardingState())
+    }
+
+    /// Whether Yap was already in use before the guide was answered: there are dictations,
+    /// turns, a paired Mac, or the keyboard has been on screen. The guide greets an upgrade
+    /// differently from a fresh install.
+    public var isExistingUserForOnboarding: Bool {
+        YapOnboardingPolicy.isExistingUser(
             hasHistory: !loadHistory().isEmpty,
             hasTurns: !loadTurns().isEmpty,
             hasPairedMac: !loadSyncState().macs.isEmpty,
             hasUsedKeyboard: loadKeyboardSetupStatus() != nil
         )
-        if isExistingUser {
-            saveOnboardingState(YapOnboardingState(
-                hasCompletedOnboarding: true,
-                completedAt: now.timeIntervalSince1970,
-                skippedForExistingUser: true
-            ))
-        }
-        return YapOnboardingPolicy.shouldPresentAtLaunch(state: state, isExistingUser: isExistingUser)
+    }
+
+    /// For store extensions in other files: posts only where this store posts at all.
+    func postIfNotifying(_ notification: YapDarwinNotification) {
+        notifier?.post(notification)
     }
 
     // MARK: - Sample Conversation Seeder (Simulator / Demo Helper)
@@ -828,6 +854,17 @@ public final class YapSharedStore: @unchecked Sendable {
     func savePrivateCoverDayRecords(_ days: [YapPrivateCoverDay]) -> Bool {
         guard days != loadPrivateCoverDayRecords() else { return true }
         return save(days, for: .privateCoverDays, mirrorToDefaults: false)
+    }
+
+    /// The versions of a day's cover on the Mac that are a photo from this iPhone, kept
+    /// apart from the photos so they outlast them (`photoCoverVersions`).
+    func loadPhotoCoverVersionRecords() -> [YapPhotoCoverVersion] {
+        (load([YapPhotoCoverVersion].self, for: .photoCoverVersions) ?? []).filter(\.isValid)
+    }
+
+    func savePhotoCoverVersionRecords(_ versions: [YapPhotoCoverVersion]) {
+        guard versions != loadPhotoCoverVersionRecords() else { return }
+        save(versions, for: .photoCoverVersions, mirrorToDefaults: false)
     }
 
     // MARK: - Low-Level Persistence

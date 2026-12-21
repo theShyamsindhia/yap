@@ -7,7 +7,8 @@ import YapCore
 ///
 /// `YapQuickDictateIntent`, the one that records from the Dynamic Island without opening
 /// Yap, lives in `Shared/YapLiveActivityAttributes.swift`: the Yap Dictate control in the
-/// widget extension needs it too.
+/// widget extension needs it too. So do `YapToggleAmbientIntent` and
+/// `YapToggleMeetingIntent`, which never open Yap either.
 @MainActor
 final class YapIntentRouter {
     static let shared = YapIntentRouter()
@@ -143,6 +144,28 @@ struct YapAppShortcuts: AppShortcutsProvider {
             ],
             shortTitle: "Quick Catch-Up",
             systemImageName: "sparkles"
+        )
+        // Both run in the background with only a Live Activity showing. The phrases
+        // take the action as it is named in the picker: "Toggle", "Start" or "Stop".
+        AppShortcut(
+            intent: YapToggleAmbientIntent(),
+            phrases: [
+                "\(\.$action) Ambient Listening with \(.applicationName)",
+                "\(\.$action) \(.applicationName) Ambient Listening",
+                "Ambient Listening with \(.applicationName)"
+            ],
+            shortTitle: "Ambient Listening",
+            systemImageName: "waveform.circle"
+        )
+        AppShortcut(
+            intent: YapToggleMeetingIntent(),
+            phrases: [
+                "\(\.$action) Meeting Notes with \(.applicationName)",
+                "\(\.$action) \(.applicationName) Meeting Notes",
+                "Meeting Notes with \(.applicationName)"
+            ],
+            shortTitle: "Meeting Notes",
+            systemImageName: "record.circle"
         )
         AppShortcut(
             intent: YapCaptureVisualNoteIntent(),

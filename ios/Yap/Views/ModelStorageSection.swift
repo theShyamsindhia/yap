@@ -1,32 +1,24 @@
 import SwiftUI
 import YapCore
 
-/// The one row Settings shows for speech models: which tier is in use and how much room it
-/// takes, "Smart · 498 MB". Everything else is a push away, in `SpeechModelsView`.
-struct SpeechModelsRow: View {
+/// What the Settings hub says about the on-device models: which tier is in use and how
+/// much room it takes, "Smart · 498 MB". Everything else is a push away, in
+/// `ModelStorageSettingsView`.
+struct ModelStorageSummaryText: View {
     @EnvironmentObject private var model: YapAppModel
     @ObservedObject var storage: YapModelStorageManager
 
     var body: some View {
-        NavigationLink {
-            SpeechModelsView(storage: storage)
-        } label: {
-            LabeledContent {
-                Text(summary)
-                    .monospacedDigit()
-            } label: {
-                YapRowLabel("Speech Models", systemImage: "cpu")
+        Text(summary)
+            .monospacedDigit()
+            .task {
+                await storage.refresh()
             }
-        }
-        .accessibilityIdentifier("settings_speech_models")
-        .task {
-            await storage.refresh()
-        }
     }
 
     private var summary: String {
-        if let installing = storage.installingTier {
-            return "Downloading \(installing.displayName)…"
+        if storage.installingTier != nil {
+            return "Downloading…"
         }
         guard storage.reading.hasMeasured else {
             return model.settings.modelTier.displayName
@@ -49,6 +41,8 @@ struct SpeechModelsView: View {
     @ObservedObject var storage: YapModelStorageManager
     /// Off when this screen was reached from Compute, which is where the link would lead.
     var showsComputeLink = true
+    /// What the navigation bar says: this page is also Settings → On-Device Models & Storage.
+    var title = "Speech Models"
 
     @State private var confirmingRemoval: YapModelRemoval?
 
@@ -87,7 +81,7 @@ struct SpeechModelsView: View {
                         LabeledContent {
                             Text(sync.computeBadge)
                         } label: {
-                            YapRowLabel("Compute", systemImage: "bolt")
+                            YapRowLabel("Compute & Streaming", systemImage: "bolt")
                         }
                     }
                     .accessibilityIdentifier("speech_models_compute")
@@ -118,7 +112,7 @@ struct SpeechModelsView: View {
                 }
             }
         }
-        .navigationTitle("Speech Models")
+        .navigationTitle(title)
         .navigationBarTitleDisplayMode(.inline)
         .task {
             await storage.refresh()
@@ -138,7 +132,7 @@ struct SpeechModelsView: View {
         } header: {
             Text("On-Device Neural Pipeline")
         } footer: {
-            Text("These run after speech recognition, on this iPhone. Switch Neural Formatting and AI Dictation Polish on or off in Settings → Dictation.")
+            Text("These run after speech recognition, on this iPhone. Switch Neural Formatting and AI Dictation Polish on or off in Settings → Dictation & Correction.")
         }
     }
 

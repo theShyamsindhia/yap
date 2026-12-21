@@ -15,12 +15,16 @@ public struct YapPrivacyLockEffects: Equatable, Sendable {
     public var discardsPendingSummaries: Bool
     /// Live Activities carry a line of transcript or Catch-Up bullets: redraw them now.
     public var refreshesLiveActivities: Bool
+    /// Widgets show Catch-Up bullets, dictations, photos and computer names: reload every
+    /// one of them at once, not after the short wait other changes are gathered up in.
+    public var refreshesWidgets: Bool
 
     public static let none = YapPrivacyLockEffects(
         changed: false,
         stopsReadAloud: false,
         discardsPendingSummaries: false,
-        refreshesLiveActivities: false
+        refreshesLiveActivities: false,
+        refreshesWidgets: false
     )
 }
 
@@ -38,7 +42,8 @@ public enum YapPrivacyLock {
             changed: true,
             stopsReadAloud: isEnabled,
             discardsPendingSummaries: true,
-            refreshesLiveActivities: true
+            refreshesLiveActivities: true,
+            refreshesWidgets: true
         )
     }
 

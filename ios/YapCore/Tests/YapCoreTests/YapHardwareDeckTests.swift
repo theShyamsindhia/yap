@@ -79,7 +79,8 @@ final class YapHardwareDeckTests: XCTestCase {
         object.removeValue(forKey: "keepMeetingAudio")
         let old = try JSONDecoder().decode(YapSettings.self, from: JSONSerialization.data(withJSONObject: object))
         XCTAssertEqual(old.hardwareDeckStyle, .monolith)
-        XCTAssertFalse(old.keepMeetingAudio)
+        // Settings from before meetings had audio keep it from here on, as a new install does.
+        XCTAssertTrue(old.keepMeetingAudio)
     }
 
     func testAStyleFromANewerBuildReadsAsTheDefaultAndKeepsTheSettings() throws {
@@ -228,52 +229,47 @@ final class YapHardwareDeckTests: XCTestCase {
     // MARK: - Readouts
 
     func testFocalLengthOfEachLens() {
-        XCTAssertEqual(YapCameraReadout.focalLength(forDisplayFactor: 0.5), "13MM")
-        XCTAssertEqual(YapCameraReadout.focalLength(forDisplayFactor: 1), "24MM")
-        XCTAssertEqual(YapCameraReadout.focalLength(forDisplayFactor: 2), "48MM")
-        XCTAssertEqual(YapCameraReadout.focalLength(forDisplayFactor: 3), "77MM")
-        XCTAssertEqual(YapCameraReadout.focalLength(forDisplayFactor: 5), "120MM")
+        XCTAssertEqual(YapCameraReadout.focalLength(forDisplayFactor: 0.5), "13 mm")
+        XCTAssertEqual(YapCameraReadout.focalLength(forDisplayFactor: 1), "24 mm")
+        XCTAssertEqual(YapCameraReadout.focalLength(forDisplayFactor: 2), "48 mm")
+        XCTAssertEqual(YapCameraReadout.focalLength(forDisplayFactor: 3), "77 mm")
+        XCTAssertEqual(YapCameraReadout.focalLength(forDisplayFactor: 5), "120 mm")
         // Between lenses it follows the zoom.
-        XCTAssertEqual(YapCameraReadout.focalLength(forDisplayFactor: 1.5), "36MM")
-        XCTAssertEqual(YapCameraReadout.focalLength(forDisplayFactor: 10), "240MM")
-        XCTAssertEqual(YapCameraReadout.focalLength(forDisplayFactor: 0), "24MM")
-        XCTAssertEqual(YapCameraReadout.focalLength(forDisplayFactor: .nan), "24MM")
+        XCTAssertEqual(YapCameraReadout.focalLength(forDisplayFactor: 1.5), "36 mm")
+        XCTAssertEqual(YapCameraReadout.focalLength(forDisplayFactor: 10), "240 mm")
+        XCTAssertEqual(YapCameraReadout.focalLength(forDisplayFactor: 0), "24 mm")
+        XCTAssertEqual(YapCameraReadout.focalLength(forDisplayFactor: .nan), "24 mm")
     }
 
     func testFocalLengthFollowsThePlannersStops() {
         let setup = proSetup
         let lengths = setup.options.map { YapCameraReadout.focalLength(forDisplayFactor: $0.displayFactor) }
-        XCTAssertEqual(lengths, ["13MM", "24MM", "48MM", "120MM"])
+        XCTAssertEqual(lengths, ["13 mm", "24 mm", "48 mm", "120 mm"])
     }
 
-    func testTheReadoutNamesTheLensAndWhatIsRecorded() {
+    func testTheReadoutNamesTheLensAndHowSharpAClipIs() {
         XCTAssertEqual(
-            YapCameraReadout.line(displayFactor: 1, isVideo: true, videoQuality: .uhd4K, photoFormat: "HEIF"),
-            "24MM · 4K"
+            YapCameraReadout.line(displayFactor: 1, isVideo: true, videoQuality: .uhd4K),
+            "24 mm · 4K"
         )
         XCTAssertEqual(
-            YapCameraReadout.line(displayFactor: 5, isVideo: false, videoQuality: .uhd4K, photoFormat: "HEIF"),
-            "120MM · HEIF"
+            YapCameraReadout.line(displayFactor: 5, isVideo: false, videoQuality: .uhd4K),
+            "120 mm"
         )
         XCTAssertEqual(
-            YapCameraReadout.line(displayFactor: 0.5, isVideo: true, videoQuality: .hd1080, photoFormat: "JPEG"),
-            "13MM · HD"
+            YapCameraReadout.line(displayFactor: 0.5, isVideo: true, videoQuality: .hd1080),
+            "13 mm · HD"
         )
         XCTAssertEqual(
-            YapCameraReadout.line(displayFactor: nil, isVideo: false, videoQuality: .hd1080, photoFormat: "JPEG"),
-            "FRONT · JPEG"
+            YapCameraReadout.line(displayFactor: nil, isVideo: false, videoQuality: .hd1080),
+            "Front"
         )
         XCTAssertEqual(YapCameraReadout.VideoQuality(shortSide: 2_160), .uhd4K)
         XCTAssertEqual(YapCameraReadout.VideoQuality(shortSide: 1_080), .hd1080)
         XCTAssertEqual(YapCameraReadout.VideoQuality(shortSide: 720), .hd720)
     }
 
-    func testCounterAndClock() {
-        XCTAssertEqual(YapCameraReadout.counter(0), "N° 000")
-        XCTAssertEqual(YapCameraReadout.counter(1), "N° 001")
-        XCTAssertEqual(YapCameraReadout.counter(12), "N° 012")
-        XCTAssertEqual(YapCameraReadout.counter(4_000), "N° 999")
-        XCTAssertEqual(YapCameraReadout.counter(-3), "N° 000")
+    func testClock() {
         XCTAssertEqual(YapCameraReadout.clock(0), "0:00")
         XCTAssertEqual(YapCameraReadout.clock(14.9), "0:14")
         XCTAssertEqual(YapCameraReadout.clock(725), "12:05")
@@ -333,15 +329,21 @@ final class YapHardwareDeckTests: XCTestCase {
     }
 
     func testPinsThatWouldOverlapAreMovedApart() {
-        let placed = YapPlaybackScrub.pinAngles([100, 102, 104, 250], minimumSeparation: 18)
-        XCTAssertEqual(placed.count, 4)
-        XCTAssertEqual(placed[0], 100)
-        XCTAssertEqual(placed[1], 118)
-        XCTAssertEqual(placed[2], 136)
-        XCTAssertEqual(placed[3], 250)
+        // About the middle of where they belong: one goes back, one stays, one goes on.
+        XCTAssertEqual(
+            YapPlaybackScrub.pinAngles([100, 102, 104, 250], minimumSeparation: 18), [84, 102, 120, 250]
+        )
         // They come back in the order they went in, whatever order that was.
-        let shuffled = YapPlaybackScrub.pinAngles([250, 104, 100, 102], minimumSeparation: 18)
-        XCTAssertEqual(shuffled, [250, 136, 100, 118])
+        XCTAssertEqual(
+            YapPlaybackScrub.pinAngles([250, 104, 100, 102], minimumSeparation: 18), [250, 120, 84, 102]
+        )
+        // At the same instant, the order they came in is kept.
+        XCTAssertEqual(YapPlaybackScrub.pinAngles([100, 100], minimumSeparation: 18), [91, 109])
+        // Moving one pair apart runs into the pin beside it, which moves along with them.
+        let chain = YapPlaybackScrub.pinAngles([100, 101, 125], minimumSeparation: 18)
+        XCTAssertEqual(chain[0], 100 - 28.0 / 3, accuracy: 0.001)
+        XCTAssertEqual(chain[1] - chain[0], 18, accuracy: 0.001)
+        XCTAssertEqual(chain[2] - chain[1], 18, accuracy: 0.001)
         // Nothing to move.
         XCTAssertEqual(YapPlaybackScrub.pinAngles([10, 200], minimumSeparation: 18), [10, 200])
         XCTAssertEqual(YapPlaybackScrub.pinAngles([], minimumSeparation: 18), [])
@@ -349,15 +351,39 @@ final class YapHardwareDeckTests: XCTestCase {
     }
 
     func testPinsAtTheEndOfTheRecordingStayInsideIt() {
-        let placed = YapPlaybackScrub.pinAngles([350, 355, 358], minimumSeparation: 18)
-        XCTAssertEqual(placed.last!, 351, accuracy: 0.001)
-        XCTAssertEqual(placed[1], 333, accuracy: 0.001)
-        XCTAssertEqual(placed[0], 315, accuracy: 0.001)
+        XCTAssertEqual(YapPlaybackScrub.pinAngles([350, 355, 358], minimumSeparation: 18), [324, 342, 360])
+        // The end of the recording is where its beginning is: a pin at each does not touch.
+        XCTAssertEqual(YapPlaybackScrub.pinAngles([0, 180, 360], minimumSeparation: 18), [9, 180, 351])
         // More pins than fit at that spacing are spread, in order, and none leaves the platter.
         let many = YapPlaybackScrub.pinAngles(Array(repeating: 180.0, count: 30), minimumSeparation: 18)
         XCTAssertEqual(many, many.sorted())
         XCTAssertTrue(many.allSatisfy { $0 >= 0 && $0 <= 360 })
-        XCTAssertGreaterThan(many[1] - many[0], 5)
+        XCTAssertEqual(many[1] - many[0], 12, accuracy: 0.001)
+    }
+
+    func testNoTwoPinsEverTouch() {
+        // The rims the three housings have, with a pin of 28 and 8 between.
+        for orbit in [110.0, 118, 122] {
+            let separation = YapPlaybackScrub.pinSeparation(diameter: 28, gap: 8, radius: orbit)
+            for seed in 1...200 {
+                // Bunched up, spread out and in no order, the same every time it is run.
+                var state = UInt64(seed)
+                let angles = (0..<(2 + seed % 13)).map { _ -> Double in
+                    state = state &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407
+                    return Double(state >> 33).truncatingRemainder(dividingBy: seed % 3 == 0 ? 40 : 361)
+                }
+                let placed = YapPlaybackScrub.pinAngles(angles, minimumSeparation: separation)
+                XCTAssertEqual(placed, YapPlaybackScrub.pinAngles(angles, minimumSeparation: separation))
+                for i in angles.indices {
+                    XCTAssertTrue((0...360).contains(placed[i]))
+                    for j in angles.indices where i != j {
+                        if angles[i] < angles[j] { XCTAssertLessThan(placed[i], placed[j]) }
+                        let apart = 2 * orbit * abs(sin((placed[i] - placed[j]) / 2 * .pi / 180))
+                        XCTAssertGreaterThan(apart, 28 + 7.9, "seed \(seed)")
+                    }
+                }
+            }
+        }
     }
 
     func testAConversationLaidOutAlongItsLength() {
@@ -663,8 +689,12 @@ final class YapHardwareDeckTests: XCTestCase {
         )
         XCTAssertEqual(YapClipAudio.track(isMicrophoneInUse: false, isMicrophoneAuthorized: true), .sound)
         XCTAssertNil(YapClipAudio.notice(for: .sound))
-        XCTAssertNotNil(YapClipAudio.notice(for: .pictureOnly(.recorderHasMicrophone)))
-        XCTAssertNotNil(YapClipAudio.notice(for: .pictureOnly(.microphoneDenied)))
+        XCTAssertNil(YapClipAudio.explanation(for: .sound))
+        XCTAssertEqual(YapClipAudio.notice(for: .pictureOnly(.recorderHasMicrophone)), "Silent")
+        XCTAssertEqual(YapClipAudio.notice(for: .pictureOnly(.microphoneDenied)), "No mic")
+        // The reason is still there for VoiceOver.
+        XCTAssertTrue(YapClipAudio.explanation(for: .pictureOnly(.recorderHasMicrophone))?.contains("already recording") == true)
+        XCTAssertTrue(YapClipAudio.explanation(for: .pictureOnly(.microphoneDenied))?.contains("microphone access is off") == true)
     }
 
     func testTheCameraOnlyGivesBackAnAudioSessionItSwitchedOn() {
@@ -764,11 +794,283 @@ final class YapHardwareDeckTests: XCTestCase {
         )
     }
 
-    func testMeetingAudioIsKeptOnlyOnceItIsSwitchedOn() throws {
-        XCTAssertFalse(YapSettings().keepMeetingAudio)
-        let on = try JSONDecoder().decode(
-            YapSettings.self, from: JSONEncoder().encode(YapSettings(keepMeetingAudio: true))
+    func testMeetingAudioIsKeptUntilItIsSwitchedOff() throws {
+        XCTAssertTrue(YapSettings().keepMeetingAudio)
+        // Switched off, it stays off.
+        let off = try JSONDecoder().decode(
+            YapSettings.self, from: JSONEncoder().encode(YapSettings(keepMeetingAudio: false))
         )
-        XCTAssertTrue(on.keepMeetingAudio)
+        XCTAssertFalse(off.keepMeetingAudio)
+        let model = try source("Yap/Services/YapDictationBridge.swift")
+        XCTAssertTrue(model.contains("if settings.keepMeetingAudio {\n            YapMeetingAudioRecorder.shared.begin(meeting: meeting.id)"))
+    }
+
+    // MARK: - A Meeting's Audio on Disk
+
+    private func makeAudioStore() -> (YapMeetingAudioStore, () -> Void) {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("YapMeetingAudioTests-\(UUID().uuidString)/meeting-audio", isDirectory: true)
+        return (YapMeetingAudioStore(directory: directory), {
+            try? FileManager.default.removeItem(at: directory.deletingLastPathComponent())
+        })
+    }
+
+    private var tenSeconds: YapMeetingAudioTimeline {
+        var timeline = YapMeetingAudioTimeline()
+        timeline.append(seconds: 10, endingAt: Date(timeIntervalSince1970: 1_800_000_010))
+        return timeline
+    }
+
+    /// Puts a meeting's audio and timeline in `store`, as the recorder leaves them.
+    private func keepAudio(of meeting: UUID, in store: YapMeetingAudioStore) throws {
+        try store.prepareDirectory()
+        try Data("audio".utf8).write(to: store.audioURL(for: meeting))
+        try store.protectAudio(for: meeting)
+        try store.saveTimeline(tenSeconds, for: meeting)
+    }
+
+    private func protection(of url: URL) throws -> FileProtectionType? {
+        try FileManager.default.attributesOfItem(atPath: url.path)[.protectionKey] as? FileProtectionType
+    }
+
+    func testAMeetingsAudioIsProtectedOnDisk() throws {
+        XCTAssertEqual(YapMeetingAudioStore.protection, .completeUntilFirstUserAuthentication)
+        let (store, cleanUp) = makeAudioStore()
+        defer { cleanUp() }
+        let meeting = UUID()
+        let files = [store.directory, store.audioURL(for: meeting), store.timelineURL(for: meeting)]
+        // Each starts out in another class, so it is seen to be put in this one and not to
+        // have been in it by default.
+        let other = FileProtectionType.completeUnlessOpen
+        try FileManager.default.createDirectory(at: store.directory, withIntermediateDirectories: true)
+        for file in files.dropFirst() {
+            try Data("x".utf8).write(to: file)
+        }
+        for file in files {
+            try FileManager.default.setAttributes([.protectionKey: other], ofItemAtPath: file.path)
+        }
+        try XCTSkipIf(try protection(of: files[0]) == nil, "this Mac's disk has no protection classes")
+        for file in files {
+            XCTAssertEqual(try protection(of: file), other, file.lastPathComponent)
+        }
+
+        try store.prepareDirectory()
+        XCTAssertEqual(try protection(of: files[0]), .completeUntilFirstUserAuthentication)
+        XCTAssertEqual(try store.directory.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup, true)
+        try store.protectAudio(for: meeting)
+        XCTAssertEqual(try protection(of: files[1]), .completeUntilFirstUserAuthentication)
+        try store.saveTimeline(tenSeconds, for: meeting)
+        XCTAssertEqual(try protection(of: files[2]), .completeUntilFirstUserAuthentication)
+        XCTAssertEqual(store.stored(for: meeting)?.timeline, tenSeconds)
+
+        // An audio file that cannot be protected is an error, and not kept without.
+        XCTAssertThrowsError(try store.protectAudio(for: UUID()))
+        let recorder = try source("Yap/Services/YapMeetingAudio.swift")
+        let made = try XCTUnwrap(recorder.range(of: "let created = try AVAudioFile("))
+        let protected = try XCTUnwrap(recorder.range(of: "try store.protectAudio(for: meeting)"))
+        let used = try XCTUnwrap(recorder.range(of: "file = created"))
+        XCTAssertLessThan(made.lowerBound, protected.lowerBound)
+        XCTAssertLessThan(protected.lowerBound, used.lowerBound)
+    }
+
+    func testDeletingAMeetingAndClearingEverythingTakeTheAudioAndTheTimeline() throws {
+        let (store, cleanUp) = makeAudioStore()
+        defer { cleanUp() }
+        let meetings = [UUID(), UUID(), UUID()]
+        for meeting in meetings {
+            try keepAudio(of: meeting, in: store)
+        }
+        func names() throws -> Set<String> {
+            Set(try FileManager.default.contentsOfDirectory(atPath: store.directory.path))
+        }
+        XCTAssertEqual(try names().count, 6)
+
+        // One meeting: both of its files, and nobody else's.
+        store.remove(meeting: meetings[0])
+        XCTAssertNil(store.stored(for: meetings[0]))
+        XCTAssertEqual(try names(), Set(meetings.dropFirst().flatMap {
+            [YapMeetingAudioFiles.audioFilename(for: $0), YapMeetingAudioFiles.timelineFilename(for: $0)]
+        }))
+        // Everything.
+        XCTAssertEqual(store.prune(meetings: [], recording: nil, budget: 0), 2)
+        XCTAssertEqual(try names(), [])
+
+        // And that is what the app does: with the audio out of any player first.
+        let model = try source("Yap/Services/YapDictationBridge.swift")
+        for (function, deletes) in [
+            ("func deleteMeeting(id: String) {", "YapMeetingAudioRecorder.shared.remove(meeting: uuid)"),
+            ("func clearAmbientTurns() {", "YapMeetingAudioRecorder.shared.removeAll()"),
+        ] {
+            let body = block(in: model, from: function)
+            let unloaded = try XCTUnwrap(body.range(of: "YapMeetingPlaybackGate.shared.unloadAll()"), function)
+            let deleted = try XCTUnwrap(body.range(of: deletes), function)
+            XCTAssertLessThan(unloaded.lowerBound, deleted.lowerBound, function)
+        }
+        // Forgetting an Ambient moment goes through here.
+        XCTAssertTrue(block(in: model, from: "func deleteTurns(_ removing: [YapTranscriptTurn]) {")
+            .contains("YapMeetingAudioRecorder.shared.remove(meeting: session)"))
+    }
+
+    // MARK: - Privacy Lock
+
+    /// A player as `YapMeetingPlayback` is one: it asks the gate before it loads or plays,
+    /// and unloads when the gate says so.
+    @MainActor
+    private final class TestPlayer {
+        let gate: YapMeetingPlaybackGate
+        var isLoaded = false
+        var isPlaying = false
+
+        init(gate: YapMeetingPlaybackGate) {
+            self.gate = gate
+            gate.register(self) { [weak self] in
+                self?.isPlaying = false
+                self?.isLoaded = false
+            }
+        }
+
+        func load() { isLoaded = !gate.isLocked }
+        func play() { isPlaying = !gate.isLocked && isLoaded }
+    }
+
+    @MainActor
+    func testPrivacyLockStopsAMeetingBeingPlayedAndKeepsItStopped() throws {
+        // Shut until the app has read its settings.
+        XCTAssertTrue(YapMeetingPlaybackGate().isLocked)
+        let gate = YapMeetingPlaybackGate(isLocked: false)
+        let player = TestPlayer(gate: gate)
+        let other = TestPlayer(gate: gate)
+        for player in [player, other] {
+            player.load()
+            player.play()
+            XCTAssertTrue(player.isPlaying)
+        }
+
+        // Every one of them, before `setLocked` returns.
+        gate.setLocked(true)
+        for player in [player, other] {
+            XCTAssertFalse(player.isPlaying)
+            XCTAssertFalse(player.isLoaded)
+            player.load()
+            player.play()
+            XCTAssertFalse(player.isLoaded)
+            XCTAssertFalse(player.isPlaying)
+        }
+
+        // Off again: what was unloaded is loaded again, and does not start by itself.
+        gate.setLocked(false)
+        XCTAssertFalse(player.isPlaying)
+        player.load()
+        player.play()
+        XCTAssertTrue(player.isPlaying)
+        // Its audio is being deleted.
+        gate.unloadAll()
+        XCTAssertFalse(player.isLoaded)
+        XCTAssertFalse(gate.isLocked)
+
+        // The gate does not keep a player alive.
+        weak var gone: TestPlayer?
+        do {
+            let page = TestPlayer(gate: gate)
+            gone = page
+        }
+        XCTAssertNil(gone)
+    }
+
+    func testPrivacyLockReachesTheMeetingPlayer() throws {
+        XCTAssertTrue(YapPrivacyLock.effects(wasEnabled: false, isEnabled: true).stopsMeetingPlayback)
+        XCTAssertFalse(YapPrivacyLock.effects(wasEnabled: true, isEnabled: false).stopsMeetingPlayback)
+
+        let model = try source("Yap/Services/YapDictationBridge.swift")
+        XCTAssertTrue(model.contains("YapMeetingPlaybackGate.shared.setLocked(loadedSettings.privacyLockEnabled)"))
+        let effects = block(in: model, from: "private func applyPrivacyLockEffects(_ effects: YapPrivacyLockEffects) {")
+        XCTAssertTrue(effects.contains("YapMeetingPlaybackGate.shared.setLocked(effects.stopsMeetingPlayback)"))
+
+        let player = try source("Yap/Services/YapMeetingAudio.swift")
+        XCTAssertTrue(player.contains("gate.register(self) { [weak self] in\n            self?.unload()"))
+        XCTAssertTrue(block(in: player, from: "func load(meeting: UUID?, startedAt: Date, span: Double) {")
+            .contains("guard !gate.isLocked else {\n            unload()\n            return"))
+        XCTAssertTrue(block(in: player, from: "    func play() {").contains("guard !gate.isLocked, duration > 0, !isPlaying else { return }"))
+        let unload = block(in: player, from: "func unload() {")
+        XCTAssertTrue(unload.contains("stop()"))
+        XCTAssertTrue(unload.contains("player = nil"))
+
+        // The page does it too, and has no deck to press Play on.
+        let page = try source("Yap/Views/MeetingDetailView.swift")
+        XCTAssertTrue(block(in: page, from: ".onChange(of: isPrivacyLocked) { _, locked in").contains("playback.unload()"))
+        XCTAssertTrue(block(in: page, from: "private func showsDeck(_ entry: YapMeetingLibraryEntry) -> Bool {").contains("!isPrivacyLocked"))
+    }
+
+    func testPrivacyLockHidesStoredPhotosInTheCamera() throws {
+        let newest = YapVisualMoment(kind: .whiteboard)
+        XCTAssertEqual(YapPrivacyLock.storedMedia(newest, isLocked: false)?.id, newest.id)
+        XCTAssertNil(YapPrivacyLock.storedMedia(newest, isLocked: true))
+        XCTAssertNil(YapPrivacyLock.storedMedia(YapVisualMoment?.none, isLocked: false))
+
+        let camera = try source("Yap/Views/YapCameraCaptureView.swift")
+        // The deck is given no last capture to show.
+        XCTAssertTrue(camera.contains("last: YapPrivacyLock.storedMedia(visual.moments.first, isLocked: isPrivacyLocked),"))
+        // Nothing is opened, from the deck or from the pill, but through the one place that
+        // refuses; and what is open is closed when the lock comes on.
+        XCTAssertTrue(block(in: camera, from: "private func open(_ moment: YapVisualMoment) {")
+            .contains("viewing = YapPrivacyLock.storedMedia(moment, isLocked: isPrivacyLocked)"))
+        XCTAssertTrue(camera.contains(".onChange(of: isPrivacyLocked, initial: true) { _, locked in\n            if locked { viewing = nil }"))
+        XCTAssertEqual(camera.components(separatedBy: "viewing = ").count - 1, 2)
+        XCTAssertTrue(block(in: camera, from: "private struct YapCaptureUndoPill: View {").contains("if !isLocked {"))
+
+        // The photo's page shows neither picture nor player under the lock, wherever it was
+        // opened from, and lets go of both.
+        let detail = try source("Yap/Views/YapVisualMomentViews.swift")
+        let page = block(in: detail, from: "struct YapVisualMomentDetailView: View {")
+        XCTAssertTrue(page.contains("if isPrivacyLocked {\n                    ContentUnavailableView(\"Hidden by Privacy Lock\""))
+        let locking = block(in: page, from: ".onChange(of: isPrivacyLocked, initial: true) { _, locked in")
+        for line in ["player?.pause()", "player = nil", "image = nil"] {
+            XCTAssertTrue(locking.contains(line), line)
+        }
+    }
+
+    // MARK: - Restraint
+
+    /// What the decks used to say about themselves, and a second and third Play.
+    func testTheDecksDoNotExplainOrRepeatThemselves() throws {
+        let files = [
+            "YapAmbientDeckView", "YapLiveMeetingDeck", "YapPlaybackDeckView", "YapCameraDecks", "YapDeckKit",
+            "YapDeckPlatters", "YapDeckStylePicker", "LiveMeetingView", "YapCameraCaptureView", "SettingsTabView",
+        ]
+        let all = try files.map { try source("Yap/Views/\($0).swift") }.joined(separator: "\n")
+        for phrase in [
+            "private to this iPhone", "Outer ring", "Inner ring", "never uploaded\"", "Attached visuals", "this meeting\"",
+            "Snap /", "The look of the camera", "Picture only", "N° ", "Session \\(",
+        ] {
+            XCTAssertFalse(all.contains(phrase), phrase)
+        }
+        let playback = try source("Yap/Views/YapPlaybackDeckView.swift")
+        XCTAssertEqual(playback.components(separatedBy: "playback.toggle()").count - 1, 1)
+        // One in each housing.
+        XCTAssertEqual(playback.components(separatedBy: " playButton(diameter:").count - 1, 3)
+    }
+
+    private func source(_ path: String) throws -> String {
+        let ios = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        return try String(contentsOf: ios.appendingPathComponent(path), encoding: .utf8)
+    }
+
+    /// From `opening` to the brace that closes it.
+    private func block(in code: String, from opening: String, file: StaticString = #filePath, line: UInt = #line) -> String {
+        guard let start = code.range(of: opening) else {
+            XCTFail("\(opening) is missing", file: file, line: line)
+            return ""
+        }
+        var depth = 1
+        var index = start.upperBound
+        while index < code.endIndex {
+            if code[index] == "{" { depth += 1 }
+            if code[index] == "}" { depth -= 1 }
+            if depth == 0 { return String(code[start.lowerBound...index]) }
+            index = code.index(after: index)
+        }
+        XCTFail("\(opening) is never closed", file: file, line: line)
+        return ""
     }
 }

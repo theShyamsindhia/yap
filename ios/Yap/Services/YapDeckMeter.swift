@@ -23,8 +23,6 @@ final class YapDeckMeter: ObservableObject {
     private(set) var level: Double = 0
     /// The last minute or so, oldest first.
     private(set) var history = YapDeckLevelHistory(capacity: 120)
-    /// The loudest of the last few seconds, falling back slowly, as a peak lamp holds.
-    private(set) var peak: Double = 0
     /// What was heard in each part of this hour.
     private(set) var hour = YapDeckHourRing(lamps: 90)
     /// What was heard in each part of the meeting being recorded, by how far into it.
@@ -84,7 +82,6 @@ final class YapDeckMeter: ObservableObject {
             timer?.invalidate()
             timer = nil
             level = 0
-            peak = 0
             history.reset()
             publish()
         }
@@ -120,7 +117,6 @@ final class YapDeckMeter: ObservableObject {
         }
         level = reading
         history.push(reading)
-        peak = max(reading, peak - 0.02)
         hour.record(level: reading, at: Date())
         publish()
     }

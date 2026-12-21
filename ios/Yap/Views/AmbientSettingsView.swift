@@ -55,7 +55,7 @@ struct AmbientSettingsView: View {
         } header: {
             Text("Meeting Playback")
         } footer: {
-            Text("Keeps the audio of each meeting you record on this iPhone, so its page can play it back from any point. The audio stays on this iPhone: it is never synced, sent to a Mac or included in a backup, and it is deleted with its meeting. Off, a meeting is kept as its transcript alone. Changing this affects meetings recorded from then on.")
+            Text("Lets a meeting be played back from its page. Audio stays on this iPhone, out of sync and backups, and is deleted with its meeting. Off, new meetings keep only their transcript.")
                 .accessibilityIdentifier("ambient_settings_keep_meeting_audio_footer")
         }
     }

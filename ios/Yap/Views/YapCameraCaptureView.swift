@@ -11,7 +11,8 @@ import YapCore
 // Control (`AVCaptureEventInteraction`). The photo is saved the moment it is taken and the
 // viewfinder stays clear for the next one: a small pill says "Saved" for a few seconds and
 // offers Undo, and its thumbnail opens the photo, where a caption, the cover switch and
-// Delete are.
+// Delete are. Under Privacy Lock the camera still takes photos and shows none that are
+// stored: no thumbnail, and nothing to open.
 //
 // The back camera is all of its lenses at once. Its stops (0.5×, 1×, 2×, 3× or 5×) are on
 // the deck, a pinch zooms between them, and the camera always opens on 1×
@@ -62,9 +63,8 @@ enum YapCameraMode: String, CaseIterable, Identifiable {
         }
     }
 
-    /// One line under the pills, so it is clear what a photo taken now turns into. With
-    /// "Real-Photo Day Covers" off a cover is kept but not shown in Vibes, and the line
-    /// says that.
+    /// What a photo taken now turns into, for VoiceOver. With "Real-Photo Day Covers" off a
+    /// cover is kept but not shown in Vibes, and this says that.
     func hint(useRealPhotoDayCovers: Bool) -> String {
         switch self {
         case .whiteboard: return "Text is read on this iPhone and added to Catch-Up"
@@ -72,6 +72,12 @@ enum YapCameraMode: String, CaseIterable, Identifiable {
         case .moment: return "Saved to your Ambient timeline"
         case .cover: return YapPhotoCoverCopy.cameraHint(useRealPhotoDayCovers: useRealPhotoDayCovers)
         }
+    }
+
+    /// Where a photo went, under "Saved", when nothing is being recorded for it to go with.
+    func savedPlace(useRealPhotoDayCovers: Bool) -> String {
+        guard self == .cover else { return "Ambient timeline" }
+        return useRealPhotoDayCovers ? "Today's Vibes cover" : "Not shown in Vibes"
     }
 
     init(kind: YapVisualMomentKind) {
@@ -136,8 +142,6 @@ final class YapCameraController: NSObject, ObservableObject, AVCapturePhotoCaptu
     @Published private(set) var recordingStartedAt: Date?
     /// What a clip is recorded as: 4K where the camera does it.
     @Published private(set) var videoQuality: YapCameraReadout.VideoQuality = .hd1080
-    /// What the camera hands over for a photo: `HEIF`, or `JPEG`.
-    @Published private(set) var photoFormat = "HEIF"
     /// Whether a clip taken now has sound, and why not when it has none.
     @Published private(set) var clipAudio: YapClipAudio.Track = .sound
     /// No camera here, and a made-up one in its place: the Simulator, in a Debug build.
@@ -344,10 +348,8 @@ final class YapCameraController: NSObject, ObservableObject, AVCapturePhotoCaptu
         }
         // Set to Video, the camera flipped to keeps recording clips, at what it can do.
         let quality = sessionMedia == .video ? applyVideoPreset() : nil
-        let format = output.availablePhotoCodecTypes.contains(.hevc) ? "HEIF" : "JPEG"
-        DispatchQueue.main.async {
-            self.photoFormat = format
-            if let quality {
+        if let quality {
+            DispatchQueue.main.async {
                 self.videoQuality = quality
             }
         }
@@ -524,7 +526,6 @@ final class YapCameraController: NSObject, ObservableObject, AVCapturePhotoCaptu
             guard self.lifecycle.isCurrent(ticket) else { return }
             self.isSimulated = true
             self.videoQuality = .uhd4K
-            self.photoFormat = "HEIF"
             self.adoptSimulatedLenses(for: .back)
         }
     }
@@ -907,13 +908,15 @@ struct YapCameraCaptureView: View {
     @State private var shutterFlash = false
     @State private var isSaving = false
     @State private var failureMessage: String?
-    /// How many photos and clips this visit to the camera has taken: `N° 001`.
-    @State private var takenCount = 0
     /// Close was pressed in the middle of a clip: the camera goes once the clip is saved.
     @State private var closesAfterClip = false
 
     init() {
         _mode = State(initialValue: YapCameraMode(kind: YapVisualCaptureService.shared.defaultKind))
+    }
+
+    private var isPrivacyLocked: Bool {
+        model.settings.privacyLockEnabled
     }
 
     /// The photo "Saved · Undo" is about, while it is still there to undo.
@@ -993,24 +996,19 @@ struct YapCameraCaptureView: View {
             }
         }
         .sheet(item: $viewing) { moment in
+            // Shows nothing of it under Privacy Lock, should the lock come on while it is up.
             YapVisualMomentDetailView(momentID: moment.id)
                 .environmentObject(model)
+        }
+        .onChange(of: isPrivacyLocked, initial: true) { _, locked in
+            if locked { viewing = nil }
         }
         .accessibilityIdentifier("camera_capture_view")
     }
 
     // MARK: Deck
 
-    /// What the deck's status lamp says.
-    private var status: YapCameraDeckStatus {
-        if !camera.isOperable { return .offline }
-        if camera.isRecording { return .recording }
-        if camera.isCapturing || isSaving { return .saving }
-        if savedNotice != nil { return .saved }
-        return camera.media == .video ? .standby : .ready
-    }
-
-    /// `24MM · 4K`, `120MM · HEIF`: the lens the zoom is on, and what the shutter records.
+    /// `24 mm`, `120 mm · 4K`: the lens the zoom is on, and how sharp a clip is.
     private var readout: String {
         // The back camera before it is running, or with one lens and no stops, is on 1×.
         var factor: Double? = camera.position == .back ? 1 : nil
@@ -1024,8 +1022,7 @@ struct YapCameraCaptureView: View {
         return YapCameraReadout.line(
             displayFactor: factor,
             isVideo: camera.media == .video,
-            videoQuality: camera.videoQuality,
-            photoFormat: camera.photoFormat
+            videoQuality: camera.videoQuality
         )
     }
 
@@ -1034,7 +1031,8 @@ struct YapCameraCaptureView: View {
             deck: model.deck,
             mode: mode,
             media: camera.media,
-            status: status,
+            useRealPhotoDayCovers: model.settings.useRealPhotoDayCovers,
+            isRecording: camera.isRecording,
             recordingStartedAt: camera.recordingStartedAt,
             isBusy: camera.isCapturing || isSaving,
             isOperable: camera.isOperable && !camera.isSwitchingMedia,
@@ -1043,8 +1041,7 @@ struct YapCameraCaptureView: View {
             zoomSetup: camera.zoomSetup,
             rawZoom: Double(camera.currentRawZoom),
             readout: readout,
-            count: takenCount,
-            last: visual.moments.first,
+            last: YapPrivacyLock.storedMedia(visual.moments.first, isLocked: isPrivacyLocked),
             levels: visual.isMicrophoneInUse ? meter.history.levels : [],
             width: width,
             bottomInset: bottomInset
@@ -1067,9 +1064,14 @@ struct YapCameraCaptureView: View {
             },
             openLast: {
                 guard !camera.isRecording, let last = visual.moments.first else { return }
-                viewing = last
+                open(last)
             }
         )
+    }
+
+    /// Opens a stored photo or clip over the viewfinder. None is under Privacy Lock.
+    private func open(_ moment: YapVisualMoment) {
+        viewing = YapPrivacyLock.storedMedia(moment, isLocked: isPrivacyLocked)
     }
 
     // MARK: Viewfinder
@@ -1158,7 +1160,8 @@ struct YapCameraCaptureView: View {
                     .accessibilityLabel("Close Camera")
                     .accessibilityIdentifier("camera_close_button")
                     Spacer(minLength: 0)
-                    if camera.isRecording {
+                    // The sampler and the white housing have the clip's clock on the deck.
+                    if camera.isRecording, model.deck.style == .monolith {
                         clipClock
                             .transition(.opacity.combined(with: .scale(scale: 0.9)))
                     }
@@ -1293,8 +1296,8 @@ struct YapCameraCaptureView: View {
 
     // MARK: Message
 
-    /// One line or one pill above the deck: what went wrong, "Saved" with Undo, or what
-    /// the shutter does in this mode.
+    /// Above the deck, and only when there is something to say: what went wrong, "Saved" with
+    /// Undo for a few seconds, or that a clip has no sound.
     @ViewBuilder
     private var message: some View {
         if let failureMessage {
@@ -1308,31 +1311,19 @@ struct YapCameraCaptureView: View {
         } else if isShowingNotice {
             noticePill
                 .transition(.move(edge: .bottom).combined(with: .opacity))
-        } else {
-            Text(hint)
+        } else if camera.media == .video, let silent = YapClipAudio.notice(for: camera.clipAudio) {
+            Label(silent, systemImage: "mic.slash.fill")
                 .font(.footnote.weight(.medium))
-                .foregroundStyle(.white)
-                .lineLimit(1)
-                .minimumScaleFactor(0.8)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 6)
+                .imageScale(.small)
+                .foregroundStyle(.white.opacity(0.9))
+                .padding(.horizontal, 11)
+                .padding(.vertical, 5)
                 // Dark of its own: what is behind it is, often as not, a whiteboard.
                 .background(Color.black.opacity(0.62), in: Capsule())
-                .padding(.horizontal, 16)
-                .accessibilityIdentifier("camera_mode_hint")
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(YapClipAudio.explanation(for: camera.clipAudio) ?? silent)
+                .accessibilityIdentifier("camera_silent_badge")
         }
-    }
-
-    /// What a photo taken now turns into. Set to Video: that a clip has no sound, when it
-    /// has none, or where it is kept.
-    private var hint: String {
-        guard camera.media == .video else {
-            return mode.hint(useRealPhotoDayCovers: model.settings.useRealPhotoDayCovers)
-        }
-        if let silent = YapClipAudio.notice(for: camera.clipAudio) {
-            return silent
-        }
-        return model.activeMeeting != nil ? "A clip is kept with this meeting, on this iPhone" : "A clip is kept in your Ambient timeline, on this iPhone"
     }
 
     // MARK: Saved, Undo
@@ -1344,7 +1335,8 @@ struct YapCameraCaptureView: View {
             YapCaptureUndoPill(
                 moment: saved.moment,
                 destination: saved.destination,
-                onOpen: { viewing = saved.moment },
+                isLocked: isPrivacyLocked,
+                onOpen: { open(saved.moment) },
                 onUndo: { undo(saved.moment) }
             )
         } else if notice == .undone {
@@ -1375,7 +1367,6 @@ struct YapCameraCaptureView: View {
     private func undo(_ moment: YapVisualMoment) {
         noticeDismissal?.cancel()
         visual.undoCapture(moment)
-        takenCount = max(0, takenCount - 1)
         YapHaptics.medium()
         show(.undone, for: YapCaptureUndo.undoneDuration)
         AccessibilityNotification.Announcement(moment.isVideo ? "Clip undone" : "Photo undone").post()
@@ -1416,12 +1407,12 @@ struct YapCameraCaptureView: View {
         let kind = mode.kind
         // Where it goes is what is being recorded as the shutter is pressed.
         let destination = visual.captureDestinationLabel(for: kind)
+            ?? mode.savedPlace(useRealPhotoDayCovers: model.settings.useRealPhotoDayCovers)
         isSaving = true
         Task { @MainActor in
             let moment = await visual.capture(photoData: photoData, kind: kind)
             isSaving = false
             if let moment {
-                takenCount += 1
                 // Saved already. The pill takes the place of the one for the photo before.
                 show(
                     .saved(id: moment.id, destination: destination),
@@ -1452,7 +1443,7 @@ struct YapCameraCaptureView: View {
         notice = nil
         let kind = YapVisualCaptureService.clipKind(for: mode.kind)
         // Where it is kept is what is being recorded as the clip begins.
-        let destination = visual.clipDestinationLabel(for: kind)
+        let destination = visual.clipDestinationLabel(for: kind) ?? YapCameraMode.moment.savedPlace(useRealPhotoDayCovers: false)
         let meetingId = model.activeMeeting?.id
         YapHaptics.medium()
         AccessibilityNotification.Announcement("Recording").post()
@@ -1473,7 +1464,6 @@ struct YapCameraCaptureView: View {
             let moment = await visual.capture(clip: clip, kind: kind, meetingId: meetingId)
             isSaving = false
             if let moment {
-                takenCount += 1
                 show(
                     .saved(id: moment.id, destination: destination),
                     for: YapCaptureUndo.savedDuration(voiceOverRunning: UIAccessibility.isVoiceOverRunning)
@@ -1512,31 +1502,35 @@ private struct YapCaptureUndoPill: View {
     let moment: YapVisualMoment
     /// `Meeting`, `Ambient & Mac Meeting`. `nil` when nothing is being recorded.
     let destination: String?
+    /// Privacy Lock is on: the photo is not shown, and Undo is still offered.
+    let isLocked: Bool
     let onOpen: () -> Void
     let onUndo: () -> Void
 
     var body: some View {
         HStack(spacing: 10) {
-            // The photo itself: a caption, the cover switch, its text and Delete are there.
-            Button(action: onOpen) {
-                YapVisualThumbnail(moment: moment, side: 38, cornerRadius: 9)
-            }
-            .buttonStyle(.plain)
-            .overlay(alignment: .bottomTrailing) {
-                if moment.isVideo {
-                    Image(systemName: "video.fill")
-                        .font(.system(size: 8, weight: .bold))
-                        .foregroundStyle(.white)
-                        .frame(width: 16, height: 16)
-                        .background(Color.black.opacity(0.7), in: Circle())
-                        .offset(x: 3, y: 3)
-                        .allowsHitTesting(false)
-                        .accessibilityHidden(true)
+            if !isLocked {
+                // The photo itself: a caption, the cover switch, its text and Delete are there.
+                Button(action: onOpen) {
+                    YapVisualThumbnail(moment: moment, side: 38, cornerRadius: 9)
                 }
+                .buttonStyle(.plain)
+                .overlay(alignment: .bottomTrailing) {
+                    if moment.isVideo {
+                        Image(systemName: "video.fill")
+                            .font(.system(size: 8, weight: .bold))
+                            .foregroundStyle(.white)
+                            .frame(width: 16, height: 16)
+                            .background(Color.black.opacity(0.7), in: Circle())
+                            .offset(x: 3, y: 3)
+                            .allowsHitTesting(false)
+                            .accessibilityHidden(true)
+                    }
+                }
+                .accessibilityLabel(moment.isVideo ? "View Clip" : "View Photo")
+                .accessibilityHint("Add a caption, set it as the Vibes cover, or delete it")
+                .accessibilityIdentifier("camera_undo_thumbnail")
             }
-            .accessibilityLabel(moment.isVideo ? "View Clip" : "View Photo")
-            .accessibilityHint("Add a caption, set it as the Vibes cover, or delete it")
-            .accessibilityIdentifier("camera_undo_thumbnail")
 
             VStack(alignment: .leading, spacing: 1) {
                 Text("Saved")
@@ -1567,7 +1561,7 @@ private struct YapCaptureUndoPill: View {
             .accessibilityIdentifier("camera_undo_button")
         }
         .foregroundStyle(.white)
-        .padding(.leading, 7)
+        .padding(.leading, isLocked ? 14 : 7)
         .padding(.trailing, 9)
         .padding(.vertical, 7)
         .yapCameraGlass(in: RoundedRectangle(cornerRadius: 16, style: .continuous))

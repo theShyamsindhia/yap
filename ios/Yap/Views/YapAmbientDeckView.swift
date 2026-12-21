@@ -8,14 +8,15 @@ import YapCore
 //   Monolith Disc   the hour platter: the sweep is how far into the hour it is, the outer
 //                   lamps what the microphone heard in it, the inner ones where words were
 //                   written down; the newest line on a strip of black glass
-//   TE Composer     a screen of black glass with the clock, the level and the last three
-//                   lines; a grille; the newest turns and photo in a recessed pane
-//   Alabaster       the halo platter with the level round its rim, the dot-matrix pill and
-//                   jog dial, the newest line pressed into the panel, two level meters
+//   TE Composer     a screen of black glass with the clock and the level; a grille; the
+//                   newest turns and photo in a recessed pane
+//   Alabaster       the halo platter with the level round its rim, the clock on a
+//                   dot-matrix pill, the newest line pressed into the panel
 //
-// Every one of them has the same four keys: Rec Meeting, Mark, Snap, Catch-Up.
+// Every one of them has the same four keys: Record, Mark, Camera, Catch-Up.
 //
-// Nothing on a deck is made up. With Privacy Lock on, what was said is not on it.
+// Nothing on a deck is made up, and nothing on it is said twice. With Privacy Lock on, what
+// was said is not on it.
 
 // MARK: - What a Deck Shows
 
@@ -61,9 +62,8 @@ struct YapAmbientDeckData {
     var isPaired: Bool
     var marksToday: Int
     var catchUpCount: Int
-    /// `On device · Parakeet`, or the Mac the audio is streamed to.
-    var route: String
-    var isStreaming: Bool
+    /// The Mac the audio is streamed to. `nil` while it stays on this iPhone.
+    var streamingMac: String?
 
     /// `Listening`, `Standby`.
     var statusWord: String {
@@ -71,13 +71,13 @@ struct YapAmbientDeckData {
         case .standby: return "Standby"
         case .listening: return "Listening"
         case .paused: return "Paused"
-        case .meeting(let isPaused): return isPaused ? "Rec Paused" : "Rec Meeting"
+        case .meeting(let isPaused): return isPaused ? "Paused" : "Recording"
         }
     }
 
-    /// `3 voices · 612 words`. Under Privacy Lock, that the lock is on.
-    var counts: String {
-        if isLocked { return "Privacy Lock on" }
+    /// `3 voices · 612 words`. `nil` before the first word, and under Privacy Lock.
+    var counts: String? {
+        guard !isLocked, wordCount > 0 else { return nil }
         let voices = voiceCount == 1 ? "1 voice" : "\(voiceCount) voices"
         let words = wordCount == 1 ? "1 word" : "\(wordCount.formatted()) words"
         return "\(voices) · \(words)"
@@ -119,7 +119,7 @@ struct YapAmbientDeckData {
         voiceCount = speakers.count
         wordCount = heard.reduce(0) { $0 + $1.text.split(whereSeparator: \.isWhitespace).count }
         let tints = YapSpeakerPalette.tints(for: speakers)
-        lines = isLocked ? [] : heard.suffix(3).map { turn in
+        lines = isLocked ? [] : heard.suffix(6).map { turn in
             Line(
                 id: turn.id, speaker: turn.speaker, text: turn.text, time: turn.timestamp,
                 tint: YapSpeakerPalette.tint(for: turn.speaker, in: tints)
@@ -138,16 +138,7 @@ struct YapAmbientDeckData {
         }.count
         catchUpCount = isLocked ? 0 : model.catchUpSummary.bullets.count
 
-        if let mac = model.ambientStreamingMacName {
-            route = "Streaming · \(mac)"
-            isStreaming = true
-        } else {
-            isStreaming = false
-            switch model.effectiveSpeechEngine {
-            case .parakeetLocal: route = "On device · Parakeet"
-            case .appleOnDevice: route = "On device · Apple Speech"
-            }
-        }
+        streamingMac = model.ambientStreamingMacName
     }
 
     /// The clock of what is running: `42:18`. `0:00` in standby.
@@ -170,17 +161,13 @@ struct YapAmbientDeckData {
         if let video = moment.video {
             return "\(video.durationLabel) · \(time)"
         }
-        return "Taken \(time)"
+        return time
     }
 
-    /// Where the photo is: `Synced to Mac`, `Waiting to sync`, `On this iPhone`.
-    func visualStatus(_ moment: YapVisualMoment) -> (text: String, color: Color, lit: Bool) {
-        if !moment.goesToMac || !isPaired {
-            return ("On this iPhone", YapDeckInk.green, false)
-        }
-        return moment.isSyncedToMac
-            ? ("Synced to Mac", YapDeckInk.green, true)
-            : ("Waiting to sync", YapDeckInk.amber, true)
+    /// `Waiting to sync`, while a photo is on its way to a paired Mac. Once it is there, or
+    /// when it stays here, there is nothing to say.
+    func visualStatus(_ moment: YapVisualMoment) -> String? {
+        moment.goesToMac && isPaired && !moment.isSyncedToMac ? "Waiting to sync" : nil
     }
 }
 
@@ -236,20 +223,19 @@ struct YapAmbientDeckView: View {
         )
     }
 
-    /// Rec Meeting, Mark, Snap, Catch-Up: the same four on every housing.
+    /// Record, Mark, Camera, Catch-Up: the same four on every housing.
     private func keys(_ data: YapAmbientDeckData) -> [YapDeckKey] {
         let isMeeting = model.activeMeeting != nil
         let deck = model.deck
         return [
             YapDeckKey(
                 id: "ambient_rec_meeting_button",
-                label: "Rec\nMeeting",
+                label: isMeeting ? "Meeting" : "Record",
                 symbol: "record.circle",
                 tone: deck.style == .teComposer ? .orange : .plain,
                 tint: deck.style == .teComposer ? nil : YapDeckInk.orange,
-                lamp: YapDeckInk.red,
-                lampOn: isMeeting,
-                sub: isMeeting ? "Open" : "Start",
+                // The key it is lit on is orange on the sampler: red would be lost there.
+                lamp: isMeeting ? (deck.style == .teComposer ? .white : YapDeckInk.red) : nil,
                 accessibilityLabel: isMeeting ? "Open Live Meeting" : "Record Meeting",
                 accessibilityHint: isMeeting ? "" : "Ambient Listening, if on, carries on underneath",
                 action: {
@@ -263,11 +249,9 @@ struct YapAmbientDeckView: View {
                 id: "ambient_mark_moment_button",
                 label: "Mark",
                 symbol: "bookmark",
-                lamp: YapDeckInk.amber,
-                lampOn: data.marksToday > 0,
-                sub: data.marksToday == 0 ? "None yet" : "\(data.marksToday) today",
                 isEnabled: model.canMarkMoment,
                 accessibilityLabel: "Mark Moment",
+                accessibilityValue: data.marksToday == 0 ? "" : "\(data.marksToday) today",
                 accessibilityHint: model.canMarkMoment ? "" : "Available while Yap is listening",
                 action: {
                     if model.markMoment() != nil {
@@ -277,11 +261,8 @@ struct YapAmbientDeckView: View {
             ),
             YapDeckKey(
                 id: "ambient_snap_button",
-                label: "Snap",
+                label: "Camera",
                 symbol: "camera",
-                lamp: YapDeckInk.green,
-                lampOn: data.visual != nil,
-                sub: "Photo",
                 accessibilityLabel: "Snap Whiteboard",
                 accessibilityHint: "Press and hold to record a clip",
                 action: { visual.openCamera(from: .ambientTab) },
@@ -292,10 +273,8 @@ struct YapAmbientDeckView: View {
                 label: "Catch-Up",
                 symbol: "sparkles",
                 tone: deck.style == .teComposer ? .ivory : .plain,
-                lamp: YapDeckInk.amber,
-                lampOn: data.catchUpCount > 0,
-                sub: data.catchUpCount > 0 ? "\(data.catchUpCount) ready" : model.selectedCatchUpWindow.displayTitle,
                 accessibilityLabel: "Catch Up",
+                accessibilityValue: data.catchUpCount > 0 ? "\(data.catchUpCount) ready" : "",
                 accessibilityHint: "Summarizes the last few minutes",
                 action: {
                     model.refreshCatchUp()
@@ -315,7 +294,8 @@ struct YapAmbientDeckActions {
 
 // MARK: - Shared Pieces
 
-/// The row every housing starts with: where the audio goes, Search, and Listen or Stop.
+/// The row every housing starts with: how much has been heard, Search, and Listen or Stop.
+/// Only when the audio goes to a paired Mac does it say where it goes.
 private struct YapAmbientDeckHeader: View {
     let deck: YapDeck
     let data: YapAmbientDeckData
@@ -323,20 +303,19 @@ private struct YapAmbientDeckHeader: View {
 
     var body: some View {
         HStack(spacing: 10) {
-            HStack(spacing: 4.5) {
-                Circle()
-                    .fill(data.phase.isOn ? (data.isStreaming ? YapDeckInk.amber : YapDeckInk.green) : deck.ink3)
-                    .frame(width: 4.5, height: 4.5)
-                    .shadow(color: data.phase.isOn ? YapDeckInk.green.opacity(0.8) : .clear, radius: 2)
-                YapDeckLegend(data.route, size: 7.5, color: deck.ink2, weight: .semibold, fitted: true)
+            HStack(spacing: 6) {
+                if let mac = data.streamingMac {
+                    Image(systemName: "desktopcomputer")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(deck.ink2)
+                        .accessibilityLabel("Streaming to \(mac)")
+                        .accessibilityIdentifier("ambient_route")
+                }
+                if let counts = data.counts {
+                    YapDeckLegend(counts, size: 13, color: deck.ink2, weight: .regular, fitted: true)
+                        .accessibilityIdentifier("ambient_deck_counts")
+                }
             }
-            .padding(.horizontal, 6.5)
-            .padding(.vertical, 3.5)
-            .background(Capsule().fill(deck.tint(0.9)))
-            .overlay(Capsule().strokeBorder(deck.ink.opacity(0.08), lineWidth: 0.5))
-            .accessibilityElement(children: .ignore)
-            .accessibilityLabel(data.route)
-            .accessibilityIdentifier("ambient_route")
             Spacer(minLength: 4)
             if let search = actions.search {
                 Button(action: search) {
@@ -375,7 +354,7 @@ private struct YapAmbientDeckHeader: View {
                 } else {
                     Circle().frame(width: 7.5, height: 7.5)
                 }
-                YapDeckLegend(isMeeting ? "Open" : (isOn ? "Stop" : "Listen"), size: 9.5, color: isOn ? deck.keyInk : .white, weight: .bold)
+                YapDeckLegend(isMeeting ? "Open" : (isOn ? "Stop" : "Listen"), size: 13, color: isOn ? deck.keyInk : .white, weight: .semibold)
             }
             .foregroundStyle(isOn ? deck.keyInk : .white)
             .padding(.horizontal, 13)
@@ -427,15 +406,27 @@ private struct YapAmbientVisualButton: View {
         Button {
             open(moment)
         } label: {
-            YapDeckVisualCard(
-                deck: deck, moment: moment, detail: data.visualDetail(moment),
-                status: status.text, statusColor: status.color, statusLit: status.lit
-            )
+            YapDeckVisualCard(deck: deck, moment: moment, detail: data.visualDetail(moment), status: status)
         }
         .buttonStyle(YapDeckPressStyle())
-        .accessibilityLabel("\(moment.displayLabel), \(data.visualDetail(moment)). \(status.text)")
+        .accessibilityLabel("\(moment.displayLabel), \(data.visualDetail(moment)).\(status.map { " \($0)" } ?? "")")
         .accessibilityHint("Shows it")
         .accessibilityIdentifier("ambient_deck_visual")
+    }
+}
+
+/// Who said the newest line, in front of it on its strip. A long name gives way to the words.
+private struct YapAmbientSpeakerName: View {
+    let name: String
+    let color: Color
+
+    var body: some View {
+        ViewThatFits(in: .horizontal) {
+            YapDeckLegend(name, size: 13.5, color: color, weight: .semibold)
+            Text(name).font(.deckUI(13.5, .semibold)).foregroundStyle(color).lineLimit(1)
+        }
+        .frame(maxWidth: 84, alignment: .leading)
+        .fixedSize(horizontal: true, vertical: false)
     }
 }
 
@@ -453,8 +444,8 @@ private struct YapAmbientMonolithDeck: View {
     var body: some View {
         // The platter takes what the rest leaves it, between a size that still reads and
         // the size it was drawn at.
-        let fixed: CGFloat = data.visual == nil ? 318 : 402
-        let platter = min(324, max(196, height - fixed))
+        let fixed: CGFloat = data.visual == nil ? 262 : 346
+        let platter = min(332, max(196, height - fixed))
         VStack(spacing: 0) {
             YapAmbientDeckHeader(deck: deck, data: data, actions: actions)
             TimelineView(.periodic(from: .now, by: 5)) { context in
@@ -464,40 +455,33 @@ private struct YapAmbientMonolithDeck: View {
                     // The hour platter: how far into the hour it is.
                     sweep: data.phase.isOn ? YapDeckHourRing.sweep(at: context.date) : 0,
                     hub: platter * 106 / 324,
-                    arc: data.isStreaming ? "Streaming to your Mac" : "Always-on · private to this iPhone",
                     outer: data.phase.isOn ? meter.hour.buckets : [],
                     inner: data.phase.isOn ? wordsHeard(at: context.date) : []
                 ) {
-                    VStack(spacing: 5) {
-                        YapDeckLED(deck: deck, color: data.phase.isLive ? YapDeckInk.orange : YapDeckInk.amber, on: data.phase.isOn, size: 5)
-                        YapDeckLegend(data.statusWord, size: platter > 260 ? 9.5 : 8.5, color: YapDeckInk.keyInkDark, weight: .bold)
-                        YapAmbientDeckClock(data: data) { clock in
-                            Text(clock)
-                                .font(.deckMono(11, .medium))
-                                .foregroundStyle(Color(hex: 0x5A5A58))
+                    VStack(spacing: 4) {
+                        if data.phase.isOn {
+                            YapDeckLED(deck: deck, color: data.phase.isLive ? YapDeckInk.orange : YapDeckInk.amber, size: 5)
+                        }
+                        YapDeckLegend(data.statusWord, size: platter > 260 ? 13 : 11, color: YapDeckInk.keyInkDark, weight: .semibold)
+                        if data.phase.isOn {
+                            YapAmbientDeckClock(data: data) { clock in
+                                YapDeckLegend(clock, size: platter > 260 ? 13 : 11, color: Color(hex: 0x5A5A58), weight: .regular)
+                            }
                         }
                     }
                 }
             }
-            .padding(.top, 2)
+            .padding(.top, 4)
             // The engraving is not read out letter by letter: the platter says what it is doing.
             .accessibilityElement(children: .ignore)
             .accessibilityLabel(data.statusWord)
             .accessibilityIdentifier("ambient_deck_platter")
-            HStack(spacing: 0) {
-                ringKey("Outer ring · iPhone mic", YapDeckInk.lamp)
-                Spacer(minLength: 8)
-                ringKey("Inner ring · words heard", YapDeckInk.amber)
-            }
-            .padding(.horizontal, 22)
-            .padding(.top, 10)
-            YapDeckSeam(deck: deck).padding(.top, 11)
+            Spacer(minLength: 12)
+            YapDeckSeam(deck: deck)
             YapDeckOLED(radius: 10) {
                 HStack(spacing: 9) {
                     if let line = data.lines.last {
-                        YapDeckLegend(line.speaker, size: 9, color: line.tint.textOnCharcoal.color, weight: .semibold)
-                            .frame(maxWidth: 76, alignment: .leading)
-                            .fixedSize()
+                        YapAmbientSpeakerName(name: line.speaker, color: line.tint.textOnCharcoal.color)
                         YapDeckTicker(text: line.text, font: .deckUI(14), color: YapDeckInk.glass)
                             .frame(maxWidth: .infinity)
                     } else {
@@ -526,17 +510,7 @@ private struct YapAmbientMonolithDeck: View {
                     .padding(.horizontal, 16)
                     .padding(.top, 9)
             }
-            Spacer(minLength: 10)
-            HStack {
-                YapAmbientDeckClock(data: data) { clock in
-                    YapDeckLegend("Session \(clock)", size: 8.5, color: deck.engrave)
-                }
-                Spacer(minLength: 8)
-                YapDeckLegend(data.counts, size: 8.5, color: deck.engrave)
-                    .accessibilityIdentifier("ambient_deck_counts")
-            }
-            .padding(.horizontal, 22)
-            Spacer(minLength: 10)
+            Spacer(minLength: 12)
             YapDeckSeam(deck: deck)
             YapDeckKeyRow(deck: deck, keys: actions.keys)
                 .padding(.top, 12)
@@ -557,13 +531,6 @@ private struct YapAmbientMonolithDeck: View {
         }
         return lamps.buckets
     }
-
-    private func ringKey(_ text: String, _ color: Color) -> some View {
-        HStack(spacing: 6) {
-            YapDeckLED(deck: deck, color: color, on: data.phase.isOn, size: 4.5)
-            YapDeckLegend(text, size: 8.5, color: deck.engrave)
-        }
-    }
 }
 
 // MARK: - A · TE Composer
@@ -577,31 +544,17 @@ private struct YapAmbientTEDeck: View {
     @ObservedObject private var meter = YapDeckMeter.shared
 
     var body: some View {
-        // The screen gives up a little on a shorter iPhone; the pane under it takes the rest.
-        let screen = min(270, max(214, height - 420))
         VStack(spacing: 0) {
             YapAmbientDeckHeader(deck: deck, data: data, actions: actions)
             YapDeckOLED(radius: 18) { self.screen }
-                .frame(height: screen)
+                .frame(height: 124)
                 .padding(.horizontal, 14)
                 .padding(.top, 2)
-            HStack(spacing: 7) {
-                YapDeckScrew(deck: deck)
-                YapDeckLED(deck: deck, color: YapDeckInk.orange, on: data.phase.isOn).padding(.leading, 4)
-                YapDeckLED(deck: deck, color: YapDeckInk.amber, on: data.marksToday > 0)
-                YapDeckLED(deck: deck, color: YapDeckInk.green, on: data.visual != nil)
-                Spacer(minLength: 8)
-                YapDeckLegend("Yap Ambient Recorder", size: 9, color: deck.engrave)
-                YapDeckScrew(deck: deck)
-            }
-            .padding(.horizontal, 18)
-            .padding(.top, 10)
-            .accessibilityHidden(true)
             YapDeckGrille(deck: deck)
                 .frame(height: 30)
                 .padding(.horizontal, 18)
-                .padding(.top, 9)
-            YapDeckSeam(deck: deck).padding(.top, 11)
+                .padding(.top, 12)
+            YapDeckSeam(deck: deck).padding(.top, 12)
             pane
                 .padding(.horizontal, 16)
                 .padding(.vertical, 12)
@@ -615,23 +568,21 @@ private struct YapAmbientTEDeck: View {
         }
         // One screen and no more: the keys are always in reach, and the pane shows what
         // fits over them. Only an iPhone too short for the parts themselves scrolls.
-        .frame(height: max(height, 600))
+        .frame(height: max(height, 470))
     }
 
+    /// The clock and the level. The words are in the pane under it.
     private var screen: some View {
         VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 6) {
-                YapDeckLED(deck: deck, color: YapDeckInk.orange, on: data.phase.isOn, size: 5)
-                YapDeckLegend("Ambient · \(data.statusWord)", size: 9.5, color: YapDeckInk.orange, weight: .semibold)
-                Spacer(minLength: 6)
-                TimelineView(.everyMinute) { context in
-                    YapDeckLegend(
-                        context.date.formatted(.dateTime.weekday(.abbreviated).day().month(.abbreviated).hour().minute()),
-                        size: 8.5, color: Color.white.opacity(0.55)
-                    )
+            HStack(spacing: 7) {
+                if data.phase.isOn {
+                    YapDeckLED(deck: deck, color: data.phase.isLive ? YapDeckInk.orange : YapDeckInk.amber)
                 }
+                YapDeckLegend(data.statusWord, size: 13, color: YapDeckInk.glass.opacity(0.72))
+                    .accessibilityIdentifier("ambient_deck_status")
             }
-            HStack(alignment: .center, spacing: 14) {
+            Spacer(minLength: 0)
+            HStack(alignment: .center, spacing: 18) {
                 YapAmbientDeckClock(data: data) { clock in
                     Text(clock)
                         .font(.system(size: 56, weight: .light).monospacedDigit())
@@ -640,63 +591,15 @@ private struct YapAmbientTEDeck: View {
                         .minimumScaleFactor(0.5)
                         .accessibilityIdentifier("ambient_deck_clock")
                 }
-                VStack(alignment: .leading, spacing: 6) {
-                    YapDeckLegend(data.phase.isLive ? "Capturing" : data.statusWord, size: 9, color: Color.white.opacity(0.85), weight: .semibold)
-                    YapDeckLegend(data.counts, size: 8.5, color: Color.white.opacity(0.55), fitted: true)
-                        .accessibilityIdentifier("ambient_deck_counts")
-                }
                 .layoutPriority(1)
-                Spacer(minLength: 0)
-            }
-            .padding(.top, 4)
-            YapDeckLevelBars(levels: data.phase.isLive ? meter.history.levels : [], color: YapDeckInk.glass, barWidth: 2.5, gap: 2.5)
-                .frame(height: 40)
-                .padding(.top, 2)
-            VStack(alignment: .leading, spacing: 7) {
-                if data.lines.isEmpty {
-                    Text(data.placeholder)
-                        .font(.deckUI(14))
-                        .foregroundStyle(YapDeckInk.glass.opacity(0.6))
-                        .lineLimit(2)
-                        .fixedSize(horizontal: false, vertical: true)
-                } else {
-                    ForEach(Array(data.lines.enumerated()), id: \.element.id) { index, line in
-                        let isNewest = index == data.lines.count - 1
-                        ticker(line, strength: isNewest ? 1 : (index == data.lines.count - 2 ? 0.7 : 0.45), live: isNewest && data.phase.isLive)
-                    }
-                }
-            }
-            .padding(.top, 12)
-            .accessibilityIdentifier("ambient_deck_live_line")
-            Spacer(minLength: 6)
-            HStack(spacing: 13) {
-                Image(systemName: "mic.fill")
-                    .foregroundStyle(data.phase.isLive ? YapDeckInk.orange : Color.white.opacity(0.25))
-                Image(systemName: data.isStreaming ? "desktopcomputer" : "iphone")
-                    .foregroundStyle(data.phase.isOn ? YapDeckInk.orange : Color.white.opacity(0.25))
-                Image(systemName: "lock.shield.fill")
-                    .foregroundStyle(data.isLocked ? YapDeckInk.orange : Color.white.opacity(0.25))
-                Spacer(minLength: 6)
-                YapDeckLegend(data.route, size: 8, color: Color.white.opacity(0.55), fitted: true)
-            }
-            .font(.system(size: 12, weight: .semibold))
-            .accessibilityHidden(true)
-        }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 15)
-    }
-
-    private func ticker(_ line: YapAmbientDeckData.Line, strength: Double, live: Bool) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 8) {
-            YapDeckLegend(line.speaker, size: 8.5, color: line.tint.textOnCharcoal.color.opacity(0.5 + 0.5 * strength), weight: .semibold, fitted: true)
-                .frame(width: 58, alignment: .leading)
-            YapDeckTicker(text: line.text, font: .deckUI(14.5), color: YapDeckInk.glass.opacity(strength))
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .frame(height: 18)
-            if live {
-                Rectangle().fill(YapDeckInk.orange).frame(width: 6, height: 13)
+                YapDeckLevelBars(levels: data.phase.isLive ? meter.history.levels : [], color: YapDeckInk.glass, barWidth: 2.5, gap: 2.5)
+                    .frame(height: 46)
+                    .frame(minWidth: 80)
             }
         }
+        .padding(.horizontal, 18)
+        .padding(.top, 15)
+        .padding(.bottom, 10)
     }
 
     /// The newest turns and the newest photo, in the order they came.
@@ -710,12 +613,18 @@ private struct YapAmbientTEDeck: View {
         } else {
             // As much of it as there is room for: the newest turn goes last.
             ViewThatFits(in: .vertical) {
+                stream(turns: 6, lines: 4)
+                stream(turns: 5, lines: 4)
+                stream(turns: 4, lines: 4)
+                stream(turns: 3, lines: 4)
+                stream(turns: 3, lines: 3)
                 stream(turns: 2, lines: 3)
                 stream(turns: 2, lines: 2)
                 stream(turns: 1, lines: 3)
                 stream(turns: 1, lines: 2)
                 stream(turns: 1, lines: 1)
             }
+            .accessibilityIdentifier("ambient_deck_live_line")
         }
     }
 
@@ -765,8 +674,8 @@ private struct YapAmbientAlabasterDeck: View {
     @ObservedObject private var meter = YapDeckMeter.shared
 
     var body: some View {
-        let fixed: CGFloat = data.visual == nil ? 372 : 456
-        let disc = min(262, max(176, height - fixed))
+        let fixed: CGFloat = data.visual == nil ? 284 : 368
+        let disc = min(300, max(132, height - fixed))
         ZStack(alignment: .top) {
             // The white panel the lower half is moulded from begins behind the platter.
             YapDeckAlabasterPanel().padding(.top, 44 + disc * 0.76)
@@ -781,54 +690,20 @@ private struct YapAmbientAlabasterDeck: View {
                 }
                 .accessibilityElement(children: .ignore)
                 .accessibilityLabel(data.statusWord)
-                YapDeckLiveSlit(
-                    deck: deck, label: data.phase.isLive ? "Live" : "Idle",
-                    model: data.isStreaming ? "Yap Ambient · Mac" : "Yap Ambient · On device",
-                    lit: data.phase.isLive
-                )
-                .padding(.horizontal, 28)
-                .padding(.top, 6)
                 YapAmbientDeckClock(data: data) { clock in
-                    YapDeckPillAndDial(text: "AMBIENT · \(clock)", pitch: 2.5) {
-                        Button {
-                            YapHaptics.light()
-                            actions.toggleListening()
-                        } label: {
-                            YapDeckJogDial(
-                                size: 62,
-                                symbol: data.phase.isOn ? "stop.fill" : "mic.fill",
-                                symbolTint: data.phase.isOn ? YapDeckInk.keyInkDark : YapDeckInk.orangeDeep
-                            )
-                        }
-                        .buttonStyle(YapDeckPressStyle())
-                        // The row above says the same to VoiceOver, once.
-                        .accessibilityHidden(true)
-                    }
+                    YapDeckRecessedPill(text: clock, pitch: 3, height: 48)
                 }
-                .padding(.horizontal, 22)
-                .padding(.top, 13)
+                .padding(.top, 8)
+                .accessibilityIdentifier("ambient_deck_clock")
                 liveLine
                     .padding(.horizontal, 22)
-                    .padding(.top, 13)
+                    .padding(.top, 14)
                 if let moment = data.visual {
                     YapAmbientVisualButton(deck: deck, data: data, moment: moment, open: actions.openVisual)
                         .padding(.horizontal, 22)
                         .padding(.top, 9)
                 }
-                Spacer(minLength: 10)
-                VStack(spacing: 10) {
-                    YapDeckSegmentMeter(deck: deck, name: "This iPhone", symbol: "iphone", level: data.phase.isLive ? meter.level : 0)
-                    YapDeckSegmentMeter(deck: deck, name: "Peak", symbol: "waveform", level: data.phase.isLive ? meter.peak : 0)
-                }
-                .padding(.horizontal, 30)
-                HStack {
-                    Spacer(minLength: 0)
-                    YapDeckLegend(data.counts, size: 8.5, color: deck.engrave)
-                        .accessibilityIdentifier("ambient_deck_counts")
-                }
-                .padding(.horizontal, 30)
-                .padding(.top, 8)
-                Spacer(minLength: 10)
+                Spacer(minLength: 14)
                 YapDeckKeyRow(deck: deck, keys: actions.keys)
                     .padding(.bottom, 12)
             }
@@ -839,9 +714,7 @@ private struct YapAmbientAlabasterDeck: View {
     private var liveLine: some View {
         HStack(spacing: 9) {
             if let line = data.lines.last {
-                YapDeckLegend(line.speaker, size: 9, color: deck.voice(line.tint), weight: .semibold)
-                    .frame(maxWidth: 76, alignment: .leading)
-                    .fixedSize()
+                YapAmbientSpeakerName(name: line.speaker, color: deck.voice(line.tint))
                 YapDeckTicker(text: line.text, font: .deckUI(14.5), color: deck.ink)
                     .frame(maxWidth: .infinity)
             } else {
@@ -855,11 +728,6 @@ private struct YapAmbientAlabasterDeck: View {
             if data.phase.isLive {
                 Rectangle().fill(YapDeckInk.orange).frame(width: 6, height: 13)
             }
-            YapDeckLevelBars(
-                levels: data.phase.isLive ? meter.history.levels : [],
-                color: YapDeckInk.keyInkDark, accent: YapDeckInk.orange, dim: Color.black.opacity(0.16)
-            )
-            .frame(width: 58, height: 18)
         }
         .padding(.horizontal, 13)
         .frame(height: 42)

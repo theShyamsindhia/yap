@@ -6,7 +6,7 @@ import Foundation
 //   Style       `YapHardwareDeckStyle`, kept in `YapSettings.hardwareDeckStyle`
 //   Lens dial   which angle each lens stop is engraved at, and the zoom an angle stands for
 //   Scrubbing   the place in a recording an angle round the platter stands for
-//   Readouts    `24MM`, `N° 001`, `0:14`
+//   Readouts    `24 mm`, `0:14`
 //
 // Nothing here draws or touches a camera, so all of it can be unit tested. Angles are in
 // degrees, clockwise from twelve o'clock, as a clock face is read.
@@ -238,7 +238,7 @@ public struct YapLensDial: Equatable, Sendable {
 // MARK: - Focal Length and Quality
 
 /// What the camera deck says beside the dial: the focal length of the lens in use, as it
-/// would be on a full-frame camera, and what a press of the shutter records.
+/// would be on a full-frame camera, and how sharp a clip is.
 public enum YapCameraReadout {
     /// The main lens of an iPhone: 1× is 24 mm.
     public static let mainLensMillimetres = 24.0
@@ -258,9 +258,9 @@ public enum YapCameraReadout {
         return max(1, Int((mainLensMillimetres * displayFactor).rounded()))
     }
 
-    /// `13MM`, `24MM`, `48MM`, `120MM`.
+    /// `13 mm`, `24 mm`, `48 mm`, `120 mm`.
     public static func focalLength(forDisplayFactor displayFactor: Double) -> String {
-        "\(millimetres(forDisplayFactor: displayFactor))MM"
+        "\(millimetres(forDisplayFactor: displayFactor)) mm"
     }
 
     /// What a clip is recorded as.
@@ -281,27 +281,20 @@ public enum YapCameraReadout {
         }
     }
 
-    /// The whole readout: `24MM · 4K` for a clip, `24MM · HEIF` for a photo. The front
-    /// camera has no lens stops and says `FRONT`.
+    /// The whole readout: `24 mm` for a photo, `24 mm · 4K` for a clip. The front camera
+    /// has no lens stops and says `Front`.
     ///
     /// - Parameters:
     ///   - displayFactor: the zoom as the user counts it, or `nil` on the front camera.
     ///   - isVideo: the camera is set to Video.
     ///   - videoQuality: what a clip is recorded as.
-    ///   - photoFormat: what the camera hands over for a photo: `HEIF` or `JPEG`.
     public static func line(
         displayFactor: Double?,
         isVideo: Bool,
-        videoQuality: VideoQuality,
-        photoFormat: String
+        videoQuality: VideoQuality
     ) -> String {
-        let lens = displayFactor.map(focalLength(forDisplayFactor:)) ?? "FRONT"
-        return "\(lens) · \(isVideo ? videoQuality.rawValue : photoFormat)"
-    }
-
-    /// `N° 001`: how many photos and clips this visit to the camera has taken.
-    public static func counter(_ count: Int) -> String {
-        String(format: "N° %03d", max(0, min(count, 999)))
+        let lens = displayFactor.map(focalLength(forDisplayFactor:)) ?? "Front"
+        return isVideo ? "\(lens) · \(videoQuality.rawValue)" : lens
     }
 
     /// `0:14`, `12:05`: how long a clip has been recording, or lasts.
@@ -349,35 +342,62 @@ public enum YapPlaybackScrub {
         return active
     }
 
+    /// How far apart two badges `diameter` across have to stand on a circle of `radius`,
+    /// in degrees, for `gap` to be left between them in a straight line.
+    public static func pinSeparation(diameter: Double, gap: Double, radius: Double) -> Double {
+        guard radius > 0, diameter + gap > 0 else { return 0 }
+        return 2 * asin(min(1, (diameter + gap) / (2 * radius))) * 180 / .pi
+    }
+
     /// Where the pins stand off the rim, given where each belongs (`angles`, in any
-    /// order). Pins closer together than `minimumSeparation` are moved apart, as little
-    /// as it takes, so no two sit on top of each other; a pin never moves past its
-    /// neighbour, and none is moved off the ends of the recording. Returned in the order
-    /// they came.
+    /// order). Pins closer together than `minimumSeparation` are moved apart about the
+    /// middle of where they belong, as little as it takes, so none sits on top of another,
+    /// over twelve o'clock included, where the end of the recording meets its beginning.
+    /// They keep the order they are in, and none is moved off the ends of the recording.
+    /// The same pins always end up in the same places. Returned in the order they came.
     public static func pinAngles(_ angles: [Double], minimumSeparation: Double) -> [Double] {
         guard angles.count > 1, minimumSeparation > 0 else { return angles.map(clampedAngle) }
-        let order = angles.indices.sorted { angles[$0] < angles[$1] }
-        var placed = order.map { clampedAngle(angles[$0]) }
-        // More pins than fit at that spacing are spread evenly instead.
-        let room = 360.0 - minimumSeparation
-        let separation = min(minimumSeparation, room / Double(placed.count - 1))
-        // Forwards, pushing each pin clear of the one before it; then backwards, pulling
-        // them back inside the end of the recording.
-        for index in placed.indices.dropFirst() {
-            placed[index] = max(placed[index], placed[index - 1] + separation)
+        let order = angles.indices.sorted {
+            let (a, b) = (clampedAngle(angles[$0]), clampedAngle(angles[$1]))
+            return a == b ? $0 < $1 : a < b
         }
-        let limit = 360.0 - minimumSeparation / 2
-        if let last = placed.indices.last, placed[last] > limit {
-            placed[last] = limit
-            for index in placed.indices.dropLast().reversed() {
-                placed[index] = min(placed[index], placed[index + 1] - separation)
-            }
+        let wanted = order.map { clampedAngle(angles[$0]) }
+        // More pins than fit at that spacing are spread evenly instead.
+        let separation = min(minimumSeparation, 360 / Double(wanted.count))
+        var placed = spread(wanted, separation: separation, within: 0...360)
+        if placed[placed.count - 1] - placed[0] > 360 - separation {
+            // The last would touch the first across twelve o'clock.
+            placed = spread(wanted, separation: separation, within: separation / 2...360 - separation / 2)
         }
         var result = angles
         for (rank, index) in order.enumerated() {
             result[index] = placed[rank]
         }
         return result
+    }
+
+    /// `wanted`, ascending, moved the least it takes (least squares) to be `separation`
+    /// apart inside `range`: pins that crowd each other are gathered into a group, which
+    /// is centred on where its pins belong.
+    private static func spread(_ wanted: [Double], separation: Double, within range: ClosedRange<Double>) -> [Double] {
+        // With the spacing taken out of each, all that is left to ask is that none comes
+        // before the one in front of it.
+        var groups: [(sum: Double, count: Int)] = []
+        for (index, angle) in wanted.enumerated() {
+            groups.append((angle - Double(index) * separation, 1))
+            while groups.count > 1 {
+                let last = groups[groups.count - 1]
+                let before = groups[groups.count - 2]
+                guard before.sum / Double(before.count) > last.sum / Double(last.count) else { break }
+                groups.removeLast(2)
+                groups.append((before.sum + last.sum, before.count + last.count))
+            }
+        }
+        let highest = max(range.lowerBound, range.upperBound - Double(wanted.count - 1) * separation)
+        return groups
+            .flatMap { Array(repeating: $0.sum / Double($0.count), count: $0.count) }
+            .enumerated()
+            .map { min(max($1, range.lowerBound), highest) + Double($0) * separation }
     }
 
     private static func clampedAngle(_ angle: Double) -> Double {
@@ -519,12 +539,21 @@ public enum YapClipAudio {
     /// A clip shorter than this is a slip of the finger, and is not kept.
     public static let minimumSeconds: Double = 0.4
 
-    /// One line under the top bar when a clip has no sound, so it is no surprise later.
+    /// A word on the camera when a clip has no sound, so it is no surprise later.
     public static func notice(for track: Track) -> String? {
         switch track {
         case .sound: return nil
-        case .pictureOnly(.recorderHasMicrophone): return "Picture only: Yap is already recording the sound"
-        case .pictureOnly(.microphoneDenied): return "Picture only: microphone access is off"
+        case .pictureOnly(.recorderHasMicrophone): return "Silent"
+        case .pictureOnly(.microphoneDenied): return "No mic"
+        }
+    }
+
+    /// The same with the reason, for VoiceOver.
+    public static func explanation(for track: Track) -> String? {
+        switch track {
+        case .sound: return nil
+        case .pictureOnly(.recorderHasMicrophone): return "Clips have no sound: Yap is already recording it"
+        case .pictureOnly(.microphoneDenied): return "Clips have no sound: microphone access is off"
         }
     }
 }

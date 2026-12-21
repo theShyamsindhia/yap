@@ -6,8 +6,8 @@ import YapCore
 ///
 ///   Deck       for a conversation with a transcript or kept audio: the scrub platter in
 ///              the housing chosen in Settings, with its marks and photos round the rim,
-///              the turn under the playhead, and Play, 15s, Mark, Share
-///              (`YapPlaybackDeckView`). The cover, the title and when it was are at its top
+///              the turn under the playhead, and Play, 15s each way, Mark, Share
+///              (`YapPlaybackDeckView`). The cover, the title and the day are at its top
 ///   Crown      otherwise: the cover washed across the top, behind the navigation bar
 ///   Hero       otherwise: the sleeve in the middle, the title under it (tap it to change
 ///              it), when and how long, how it felt, and three things to do with it
@@ -222,7 +222,7 @@ struct MeetingDetailView: View {
                 dismiss()
             }
         } message: {
-            Text("The meeting, its transcript, its marked moments and its cover are removed from this iPhone. This can't be undone.")
+            Text("The meeting, its audio, transcript, marked moments and cover are removed from this iPhone. This can't be undone.")
         }
         .alert("Rename Speaker", isPresented: isRenamingSpeaker) {
             TextField("Name", text: $speakerNameDraft)
@@ -263,7 +263,7 @@ struct MeetingDetailView: View {
             // The lock takes the notes off the screen; unlocked, they are read again.
             if locked {
                 // Nothing that was said is played while the lock is on.
-                playback.stop()
+                playback.unload()
                 // What was typed a moment ago is saved before it is taken off the screen.
                 saveNotesTask?.cancel()
                 if notesLoaded {
@@ -335,7 +335,8 @@ struct MeetingDetailView: View {
     }
 
     /// The conversation's title block at the top of the deck: its cover as a small sleeve,
-    /// the title (tap it to change it), when and how long, and how it felt.
+    /// the title (tap it to change it), when it was and how many spoke. How long it is, the
+    /// timecode says, and how it felt has a card of its own further down.
     private func deckHeader(_ entry: YapMeetingLibraryEntry, deck: YapDeck) -> some View {
         HStack(alignment: .center, spacing: 12) {
             coverButton(entry, style: .crispThumb)
@@ -345,19 +346,29 @@ struct MeetingDetailView: View {
                     .font(.headline)
                     .foregroundStyle(deck.ink)
                     .lineLimit(1...2)
-                Text(meta(entry))
-                    .font(.footnote)
+                Text(deckMeta(entry))
+                    .font(.subheadline)
                     .monospacedDigit()
                     .foregroundStyle(deck.ink2)
                     .fixedSize(horizontal: false, vertical: true)
                     .accessibilityIdentifier("meeting_detail_meta")
-                facts(entry, on: deck.scheme)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
         }
         .padding(.horizontal, 18)
         .padding(.top, 8)
         .padding(.bottom, 6)
+    }
+
+    /// "Today, 2:15 PM · 3 speakers". A meeting that was never named has the time in its
+    /// title already.
+    private func deckMeta(_ entry: YapMeetingLibraryEntry) -> String {
+        let day = YapMeetingLibrary.dayLabel(YapVibesDates.dayKey(for: entry.startedAt, calendar: .current))
+        let time = entry.startedAt.formatted(date: .omitted, time: .shortened)
+        var parts = [entry.title.contains(time) ? day : "\(day), \(time)"]
+        if entry.speakerCount > 0 { parts.append(YapEditorialFormat.count(entry.speakerCount, "speaker")) }
+        if entry.source == .mac { parts.append("From Mac") }
+        return parts.joined(separator: " · ")
     }
 
     /// The cover's own colors: what the cards are washed with and the pills are tinted
@@ -492,8 +503,8 @@ struct MeetingDetailView: View {
         return parts.joined(separator: " · ")
     }
 
-    /// "● Calm · 84 Chill · This iPhone": how it felt and where it was recorded, as one
-    /// quiet line under the title, the way an album's genre and year are set.
+    /// "Calm · 84 Chill": how it felt, as one quiet line under the title, the way an album's
+    /// genre and year are set. One that came from a Mac says so; the rest are this iPhone's.
     private func facts(_ entry: YapMeetingLibraryEntry, on scheme: ColorScheme) -> some View {
         HStack(spacing: 6) {
             if let mood = entry.vibeMood {
@@ -505,18 +516,17 @@ struct MeetingDetailView: View {
                         .accessibilityHidden(true)
                     Text(mood.label)
                 }
-                Text("·").accessibilityHidden(true)
             }
             if let chill = entry.vibes?.chillScore {
+                if entry.vibeMood != nil { Text("·").accessibilityHidden(true) }
                 Text("\(chill) Chill")
                     .accessibilityLabel("Chill score \(chill)")
-                Text("·").accessibilityHidden(true)
             }
-            Label(
-                entry.source == .mac ? "From Mac" : "This iPhone",
-                systemImage: entry.source == .mac ? "desktopcomputer" : "iphone"
-            )
-            .labelStyle(.titleAndIcon)
+            if entry.source == .mac {
+                if entry.vibeMood != nil || entry.vibes?.chillScore != nil { Text("·").accessibilityHidden(true) }
+                Label("From Mac", systemImage: "desktopcomputer")
+                    .labelStyle(.titleAndIcon)
+            }
         }
         .font(.footnote)
         .foregroundStyle(.secondary)
@@ -550,11 +560,14 @@ struct MeetingDetailView: View {
                 .disabled(shareable == nil)
                 .accessibilityIdentifier("meeting_detail_copy")
 
-                ShareLink(item: shareable ?? entry.title) {
-                    MeetingActionLabel(title: "Share", systemImage: "square.and.arrow.up")
+                // The deck has a Share key of its own.
+                if !showsDeck(entry) {
+                    ShareLink(item: shareable ?? entry.title) {
+                        MeetingActionLabel(title: "Share", systemImage: "square.and.arrow.up")
+                    }
+                    .disabled(shareable == nil)
+                    .accessibilityIdentifier("meeting_detail_share")
                 }
-                .disabled(shareable == nil)
-                .accessibilityIdentifier("meeting_detail_share")
             } else {
                 Button {
                     titleFocused = true
@@ -887,7 +900,7 @@ struct MeetingDetailView: View {
         case .acoustic?:
             Divider()
             if hasSpeakerModel {
-                Label("Voice fingerprint · Speaker AI is installed and tells the next meeting's speakers apart.", systemImage: "waveform")
+                Label("The speaker model is installed, for the next meeting on.", systemImage: "waveform")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
@@ -897,7 +910,7 @@ struct MeetingDetailView: View {
                     model.openSettings(.models)
                 } label: {
                     HStack(spacing: 8) {
-                        Label("Voice fingerprint · Install Speaker AI in Model Storage for higher accuracy", systemImage: "waveform")
+                        Label("Improve speaker separation", systemImage: "waveform")
                             .font(.footnote)
                             .foregroundStyle(.secondary)
                             .multilineTextAlignment(.leading)

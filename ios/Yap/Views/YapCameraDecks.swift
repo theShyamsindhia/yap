@@ -6,59 +6,26 @@ import YapCore
 // camera: the same modes, the same lens stops from `YapCameraLensPlanner`, the same
 // shutter, Flip and last capture. Only how they are drawn differs.
 //
-//   Monolith Disc   mode pills with a lamp, a machined lens dial round the white shutter,
-//                   the status and the last capture on its left, the lens and Flip on its right
+//   Monolith Disc   mode pills, a machined lens dial round the white shutter, the last
+//                   capture on its left and Flip on its right
 //   TE Composer     a strip of black glass, four mode pads, a block of lens keys, the
 //                   orange shutter, the last capture in a pocket, Flip
 //   Alabaster       the lenses on a frosted strip over the picture, mode pills, a
-//                   dot-matrix counter, the halo shutter, the last capture, Flip
+//                   dot-matrix readout, the halo shutter, the last capture, Flip
+//
+// Nothing on them says that the camera is ready: that is what a camera is.
 
 // MARK: - State
-
-/// What the camera is doing, as a deck's status lamp says it.
-enum YapCameraDeckStatus: Equatable {
-    case ready
-    case saving
-    case saved
-    /// Set to Video and not recording.
-    case standby
-    case recording
-    /// No camera to take anything with.
-    case offline
-
-    var legend: String {
-        switch self {
-        case .ready: return "Ready"
-        case .saving: return "Saving"
-        case .saved: return "Saved"
-        case .standby: return "Stby"
-        case .recording: return "Rec"
-        case .offline: return "No Cam"
-        }
-    }
-
-    var lamp: Color {
-        switch self {
-        case .ready: return YapDeckInk.green
-        case .saving: return YapDeckInk.amber
-        case .saved: return YapDeckInk.green
-        case .standby: return YapDeckInk.amber
-        case .recording: return YapDeckInk.red
-        case .offline: return YapDeckInk.amber
-        }
-    }
-
-    var isLit: Bool {
-        self != .offline
-    }
-}
 
 /// Everything a camera deck shows. Made by the camera screen from the camera itself.
 struct YapCameraDeckState {
     var deck: YapDeck
     var mode: YapCameraMode
     var media: YapCaptureMedia
-    var status: YapCameraDeckStatus
+    /// "Real-Photo Day Covers" is on: what Cover does is said with it to VoiceOver.
+    var useRealPhotoDayCovers: Bool
+    /// A clip is being recorded, and when it began, once the camera says it has.
+    var isRecording: Bool
     var recordingStartedAt: Date?
     /// A photo is being taken or saved: the shutter is down.
     var isBusy: Bool
@@ -68,20 +35,15 @@ struct YapCameraDeckState {
     var lenses: [YapCameraLensOption]
     var zoomSetup: YapCameraZoomSetup
     var rawZoom: Double
-    /// `24MM · 4K`.
+    /// `24 mm`, or `24 mm · 4K` for a clip.
     var readout: String
-    /// How many photos and clips this visit to the camera has taken.
-    var count: Int
+    /// The newest photo or clip there is. `nil` under Privacy Lock.
     var last: YapVisualMoment?
     /// The microphone's level, when Yap is listening: the strip of the sampler shows it.
     var levels: [Double]
     /// The deck's width, and the room under it the home indicator needs.
     var width: CGFloat
     var bottomInset: CGFloat
-
-    var isRecording: Bool {
-        status == .recording
-    }
 
     var activeLensID: String? {
         zoomSetup.activeLensID(forRawZoom: rawZoom)
@@ -125,7 +87,7 @@ struct YapCameraDeck: View {
         }
         .yapDeckSurface(state.deck)
         .animation(.easeOut(duration: 0.16), value: state.mode)
-        .animation(.easeOut(duration: 0.16), value: state.status)
+        .animation(.easeOut(duration: 0.16), value: state.isRecording)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("camera_deck")
     }
@@ -133,26 +95,18 @@ struct YapCameraDeck: View {
 
 // MARK: - Shared Pieces
 
-/// `REC 0:14` while a clip is recording, counted from when it began; otherwise the status.
-private struct YapCameraStatusLegend: View {
-    let state: YapCameraDeckState
-    var size: CGFloat = 9.5
-    var color: Color
+/// How long the clip has been recording, counted from when it began.
+private struct YapCameraClipClock<Content: View>: View {
+    let since: Date?
+    @ViewBuilder var content: (String) -> Content
 
     var body: some View {
-        Group {
-            if state.isRecording, let since = state.recordingStartedAt {
-                TimelineView(.periodic(from: since, by: 0.5)) { context in
-                    YapDeckLegend(
-                        "Rec \(YapCameraReadout.clock(context.date.timeIntervalSince(since)))",
-                        size: size, color: color, weight: .semibold
-                    )
-                }
-            } else {
-                YapDeckLegend(state.status.legend, size: size, color: color, weight: .semibold)
-            }
+        TimelineView(.periodic(from: since ?? .now, by: 0.5)) { context in
+            content(YapCameraReadout.clock(since.map { context.date.timeIntervalSince($0) } ?? 0))
         }
-        .accessibilityIdentifier("camera_status")
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Recording")
+        .accessibilityIdentifier("camera_clip_clock")
     }
 }
 
@@ -218,8 +172,10 @@ private struct YapCameraLastCapture<Shape: InsettableShape>: View {
 
 private extension View {
     /// What the mode switch says to VoiceOver and to a test.
-    func yapCameraMode(_ mode: YapCameraMode, isSelected: Bool) -> some View {
+    func yapCameraMode(_ mode: YapCameraMode, isSelected: Bool, state: YapCameraDeckState) -> some View {
         accessibilityLabel(mode.accessibilityTitle)
+            // What a photo taken in it turns into.
+            .accessibilityHint(mode.hint(useRealPhotoDayCovers: state.useRealPhotoDayCovers))
             .accessibilityAddTraits(isSelected ? [.isSelected] : [])
             .accessibilityIdentifier("camera_mode_\(mode.rawValue)")
     }
@@ -253,49 +209,36 @@ private struct YapCameraMonolithDeck: View {
 
     var body: some View {
         // The dial gives way before the columns beside it do, on a narrower iPhone.
-        let column: CGFloat = 92
-        let dialSize = min(170, max(132, state.width - 28 - column * 2 - 8))
+        let column: CGFloat = 84
+        let dialSize = min(176, max(132, state.width - 28 - column * 2 - 8))
         VStack(spacing: 0) {
             modePills
             ZStack {
                 HStack(alignment: .center) {
-                    VStack(spacing: 10) {
-                        HStack(spacing: 6) {
-                            YapDeckLED(deck: d, color: state.status.lamp, on: state.status.isLit, size: 5)
-                            YapCameraStatusLegend(state: state, color: d.ink)
-                        }
-                        ZStack {
-                            Circle().fill(d.well).frame(width: 62, height: 62)
-                                .overlay(
-                                    Circle().strokeBorder(
-                                        LinearGradient(colors: [Color.black.opacity(0.7), Color.white.opacity(0.1)], startPoint: .top, endPoint: .bottom),
-                                        lineWidth: 1)
-                                )
-                            YapCameraLastCapture(
-                                state: state, action: actions.openLast, width: 52, height: 52, radius: 26, shape: Circle()
+                    ZStack {
+                        Circle().fill(d.well).frame(width: 62, height: 62)
+                            .overlay(
+                                Circle().strokeBorder(
+                                    LinearGradient(colors: [Color.black.opacity(0.7), Color.white.opacity(0.1)], startPoint: .top, endPoint: .bottom),
+                                    lineWidth: 1)
                             )
-                        }
-                        YapDeckLegend(YapCameraReadout.counter(state.count), size: 8.5, color: d.engrave, weight: .semibold)
-                            .accessibilityLabel("\(state.count) taken")
-                            .accessibilityIdentifier("camera_counter")
+                        YapCameraLastCapture(
+                            state: state, action: actions.openLast, width: 52, height: 52, radius: 26, shape: Circle()
+                        )
                     }
                     .frame(width: column)
                     Spacer(minLength: 0)
-                    VStack(spacing: 10) {
-                        YapDeckLegend(state.readout, size: 9.5, color: d.ink, weight: .semibold)
-                            .accessibilityIdentifier("camera_readout")
-                        YapDeckRoundKey(
-                            deck: d,
-                            key: YapDeckKey(
-                                id: "camera_flip_button", label: "Flip", symbol: "arrow.triangle.2.circlepath",
-                                lampOn: !state.isBackCamera,
-                                isEnabled: state.isOperable && !state.isRecording,
-                                accessibilityLabel: state.isBackCamera ? "Switch to Front Camera" : "Switch to Back Camera",
-                                action: actions.flip
-                            ),
-                            size: 52, legendSize: 8.5
-                        )
-                    }
+                    YapDeckRoundKey(
+                        deck: d,
+                        key: YapDeckKey(
+                            id: "camera_flip_button", label: "", symbol: "arrow.triangle.2.circlepath",
+                            tint: state.isBackCamera ? nil : YapDeckInk.orange,
+                            isEnabled: state.isOperable && !state.isRecording,
+                            accessibilityLabel: state.isBackCamera ? "Switch to Front Camera" : "Switch to Back Camera",
+                            action: actions.flip
+                        ),
+                        size: 52
+                    )
                     .frame(width: column)
                 }
                 YapCameraLensDial(state: state, actions: actions, size: dialSize)
@@ -327,13 +270,15 @@ private struct YapCameraMonolithDeck: View {
                 Button {
                     actions.setMode(mode)
                 } label: {
-                    HStack(spacing: 6) {
-                        YapDeckLED(deck: d, color: YapDeckInk.orange, on: isSelected, size: 4.5)
-                        YapDeckLegend(mode.title, size: 8.5, color: isSelected ? d.ink : d.engrave, weight: .semibold)
-                            .minimumScaleFactor(0.8)
+                    HStack(spacing: 5) {
+                        if isSelected {
+                            YapDeckLED(deck: d, size: 4.5)
+                        }
+                        YapDeckLegend(mode.title, size: 12, color: isSelected ? d.ink : d.engrave, fitted: true)
                     }
+                    .padding(.horizontal, 7)
                     .frame(maxWidth: .infinity)
-                    .frame(height: 30)
+                    .frame(height: 32)
                     .background(
                         Capsule().fill(
                             LinearGradient(colors: [d.keyTop, d.keyBottom], startPoint: .top, endPoint: .bottom))
@@ -352,7 +297,7 @@ private struct YapCameraMonolithDeck: View {
                 .buttonStyle(YapDeckPressStyle())
                 .disabled(state.isRecording)
                 .padding(.vertical, -7)
-                .yapCameraMode(mode, isSelected: isSelected)
+                .yapCameraMode(mode, isSelected: isSelected, state: state)
             }
         }
     }
@@ -433,8 +378,8 @@ private struct YapCameraLensDial: View {
                     .offset(x: (r - 28) * CGFloat(cos(a)), y: (r - 28) * CGFloat(sin(a)))
                     .accessibilityHidden(true)
             }
-            YapDeckLegend(state.isBackCamera ? "Lens" : "Front", size: 7, color: d.engrave.opacity(0.9))
-                .offset(y: r - 22)
+            YapDeckLegend(state.readout, size: 11, color: d.engrave)
+                .offset(y: r - 26)
                 .accessibilityHidden(true)
         }
         .frame(width: size, height: size)
@@ -442,7 +387,7 @@ private struct YapCameraLensDial: View {
         .gesture(turning(dial))
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("Lens")
-        .accessibilityValue(state.zoomLabel)
+        .accessibilityValue("\(state.zoomLabel), \(state.readout)")
         .accessibilityAdjustableAction { direction in
             step(direction == .increment ? 1 : -1)
         }
@@ -595,20 +540,30 @@ private struct YapCameraTEDeck: View {
         VStack(spacing: 0) {
             YapDeckOLED(radius: 9) {
                 HStack(spacing: 8) {
-                    YapDeckLED(deck: d, color: state.isRecording ? YapDeckInk.orange : state.status.lamp, on: state.status.isLit, size: 5)
-                    YapCameraStatusLegend(state: state, size: 10, color: YapDeckInk.orange)
-                    YapDeckLevelBars(levels: state.levels, color: YapDeckInk.glass, barWidth: 1.5, gap: 1.5)
-                        .frame(height: 13)
-                    YapDeckLegend(
-                        "\(state.media.title) · \(state.zoomLabel) · \(state.readout.components(separatedBy: " · ").first ?? "")",
-                        size: 8.5, color: Color.white.opacity(0.62)
-                    )
-                    .accessibilityIdentifier("camera_readout")
+                    if state.isRecording {
+                        YapCameraClipClock(since: state.recordingStartedAt) { clock in
+                            HStack(spacing: 7) {
+                                YapDeckLED(deck: d, color: YapDeckInk.red)
+                                YapDeckLegend(clock, size: 13, color: YapDeckInk.glass)
+                            }
+                        }
+                    } else {
+                        YapDeckLegend(state.zoomLabel, size: 13, color: YapDeckInk.glass)
+                            .accessibilityHidden(true)
+                    }
+                    if state.levels.isEmpty {
+                        Spacer(minLength: 0)
+                    } else {
+                        YapDeckLevelBars(levels: state.levels, color: YapDeckInk.glass, barWidth: 1.5, gap: 1.5)
+                            .frame(height: 14)
+                    }
+                    YapDeckLegend(state.readout, size: 13, color: YapDeckInk.glass.opacity(0.6), weight: .regular)
+                        .accessibilityIdentifier("camera_readout")
                 }
-                .padding(.horizontal, 12)
+                .padding(.horizontal, 13)
                 .frame(maxHeight: .infinity)
             }
-            .frame(height: 34)
+            .frame(height: 36)
             HStack(alignment: .top, spacing: 8) {
                 ForEach(YapCameraMode.allCases) { mode in
                     let isSelected = mode == state.mode
@@ -616,12 +571,13 @@ private struct YapCameraTEDeck: View {
                         deck: d,
                         key: YapDeckKey(
                             id: "camera_mode_\(mode.rawValue)", label: mode.title, symbol: mode.deckSymbol,
-                            tone: isSelected ? .ivory : .plain, lampOn: isSelected,
+                            tone: isSelected ? .ivory : .plain,
                             isEnabled: !state.isRecording,
                             accessibilityLabel: mode.accessibilityTitle,
+                            accessibilityHint: mode.hint(useRealPhotoDayCovers: state.useRealPhotoDayCovers),
                             action: { actions.setMode(mode) }
                         ),
-                        height: 50, legendSize: 8, symbolSize: 12
+                        height: 54, legendSize: 11.5, symbolSize: 13
                     )
                     .accessibilityAddTraits(isSelected ? [.isSelected] : [])
                 }
@@ -640,22 +596,11 @@ private struct YapCameraTEDeck: View {
                             )
                         }
                         .frame(width: 92, height: 46)
-                        .overlay(alignment: .bottomTrailing) {
-                            YapDeckLegend(String(format: "%03d", min(state.count, 999)), size: 7.5, color: .white, weight: .bold)
-                                .padding(.horizontal, 4).padding(.vertical, 2)
-                                .background(Color.black.opacity(0.7), in: RoundedRectangle(cornerRadius: 3))
-                                .padding(7)
-                                .allowsHitTesting(false)
-                                .accessibilityLabel("\(state.count) taken")
-                                .accessibilityIdentifier("camera_counter")
-                        }
                         Button(action: actions.flip) {
                             smallKey(on: !state.isBackCamera) {
-                                HStack(spacing: 6) {
-                                    Image(systemName: "arrow.triangle.2.circlepath").font(.system(size: 11, weight: .semibold))
-                                    YapDeckLegend("Flip", size: 8.5, color: state.isBackCamera ? d.keyInk : YapDeckInk.keyInkDark, weight: .semibold)
-                                }
-                                .foregroundStyle(state.isBackCamera ? d.keyInk : YapDeckInk.keyInkDark)
+                                Image(systemName: "arrow.triangle.2.circlepath")
+                                    .font(.system(size: 14, weight: .semibold))
+                                    .foregroundStyle(state.isBackCamera ? d.keyInk : YapDeckInk.keyInkDark)
                             }
                             .frame(width: 92, height: 38)
                         }
@@ -695,7 +640,7 @@ private struct YapCameraTEDeck: View {
         let keyWidth: CGFloat = perRow == 3 ? 34 : 42
         if state.lenses.isEmpty {
             smallKey(on: false) {
-                YapDeckLegend(state.zoomLabel, size: 8.5, color: d.engrave, weight: .semibold)
+                YapDeckLegend(state.zoomLabel, size: 12, color: d.engrave)
             }
             .frame(width: 92, height: 40)
             .accessibilityHidden(true)
@@ -755,11 +700,7 @@ private struct YapCameraTEDeck: View {
     /// The one orange control: round, like the sampler's orange knob. A white square
     /// while a clip is recording, a white dot when it is set to Video.
     private var shutter: some View {
-        VStack(spacing: 6) {
-            HStack(spacing: 9) {
-                YapDeckLED(deck: d, color: YapDeckInk.orange, on: state.isOperable, size: 5)
-                YapDeckLED(deck: d, color: state.isRecording ? YapDeckInk.red : YapDeckInk.orange, on: state.media == .video, size: 5)
-            }
+        Group {
             YapCameraShutterButton(state: state, action: actions.shutter) {
                 ZStack {
                     Circle().fill(d.well).frame(width: 90, height: 90)
@@ -819,36 +760,23 @@ private struct YapCameraAlabasterDeck: View {
                 lensCapsule
             }
             VStack(spacing: 0) {
-                HStack(spacing: 7) {
-                    Capsule().fill(state.isRecording ? YapDeckInk.red : Color.black.opacity(0.16)).frame(width: 18, height: 3.5)
-                        .shadow(color: state.isRecording ? YapDeckInk.red.opacity(0.8) : .clear, radius: 3)
-                    YapCameraStatusLegend(state: state, size: 9, color: d.engrave)
-                    Spacer(minLength: 8)
-                    YapDeckLegend(state.readout, size: 8.5, color: d.engrave)
-                        .accessibilityIdentifier("camera_readout")
-                }
-                .padding(.horizontal, 6)
                 modePills
-                    .padding(.top, 12)
                 ZStack {
                     HStack(alignment: .center) {
-                        // The clip's clock moves; the counter only when something is taken.
-                        TimelineView(.periodic(from: .now, by: state.isRecording ? 0.5 : 3_600)) { context in
-                            YapDeckMatrixPill(
-                                text: counterText(at: context.date), pitch: 2.7, height: 46,
-                                lamp: state.isRecording ? YapDeckInk.red : nil
-                            )
+                        Group {
+                            if state.isRecording {
+                                YapCameraClipClock(since: state.recordingStartedAt) { clock in
+                                    YapDeckRecessedPill(text: clock, lamp: YapDeckInk.red)
+                                }
+                            } else {
+                                // One thing: how sharp a clip will be, or the lens a photo is
+                                // taken with.
+                                YapDeckRecessedPill(text: state.readout.components(separatedBy: " · ").last ?? state.readout)
+                                    .accessibilityElement(children: .ignore)
+                                    .accessibilityLabel(state.readout)
+                                    .accessibilityIdentifier("camera_readout")
+                            }
                         }
-                        .padding(5)
-                        .background(
-                            Capsule().fill(LinearGradient(colors: [Color(hex: 0xE2E3E1), Color(hex: 0xD6D7D5)], startPoint: .top, endPoint: .bottom))
-                        )
-                        .overlay(
-                            Capsule().strokeBorder(
-                                LinearGradient(colors: [Color.black.opacity(0.16), Color.white], startPoint: .top, endPoint: .bottom),
-                                lineWidth: 1)
-                        )
-                        .accessibilityIdentifier("camera_counter")
                         Spacer(minLength: 0)
                         HStack(spacing: 10) {
                             YapCameraLastCapture(
@@ -898,14 +826,6 @@ private struct YapCameraAlabasterDeck: View {
         }
     }
 
-    /// The clip's clock while one is recording; otherwise how many have been taken.
-    private func counterText(at now: Date) -> String {
-        if state.isRecording, let since = state.recordingStartedAt {
-            return YapCameraReadout.clock(now.timeIntervalSince(since))
-        }
-        return String(format: "%03d", min(state.count, 999))
-    }
-
     private var modePills: some View {
         HStack(spacing: 6) {
             ForEach(YapCameraMode.allCases) { mode in
@@ -935,7 +855,7 @@ private struct YapCameraAlabasterDeck: View {
                 .buttonStyle(YapDeckPressStyle())
                 .disabled(state.isRecording)
                 .padding(.vertical, -6)
-                .yapCameraMode(mode, isSelected: isSelected)
+                .yapCameraMode(mode, isSelected: isSelected, state: state)
             }
         }
     }

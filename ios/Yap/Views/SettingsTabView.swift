@@ -99,7 +99,7 @@ struct SettingsTabView: View {
         } header: {
             Text("Appearance")
         } footer: {
-            Text("Hardware Deck Style: \(model.settings.hardwareDeckStyle.displayName). The look of the camera, Ambient, a live meeting and playback. Each keeps its own look in Light and in Dark.")
+            Text("Applies to Camera, Ambient, and Meetings.")
                 .accessibilityIdentifier("settings_deck_style_footer")
         }
     }

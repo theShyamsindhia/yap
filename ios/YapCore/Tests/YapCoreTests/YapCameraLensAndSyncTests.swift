@@ -622,7 +622,7 @@ final class YapCameraLensAndSyncTests: XCTestCase {
         XCTAssertTrue(pill.contains(".accessibilityIdentifier(\"camera_undo_button\")"))
         // Its thumbnail opens the photo, where the caption, the cover switch, the text
         // and Delete are.
-        XCTAssertTrue(camera.contains("onOpen: { viewing = saved.moment }"))
+        XCTAssertTrue(camera.contains("onOpen: { open(saved.moment) }"))
         XCTAssertTrue(camera.contains("YapVisualMomentDetailView(momentID: moment.id)"))
         let detail = code(try source("Yap/Views/YapVisualMomentViews.swift"))
         XCTAssertTrue(detail.contains("visual.toggleVoiceCaption(for: moment)"))
@@ -1111,8 +1111,8 @@ final class YapCameraLensAndSyncTests: XCTestCase {
         // Its own photos, and none of them under Privacy Lock.
         XCTAssertTrue(strip.contains("isPrivacyLocked ? [] : visual.moments.filter { $0.meetingId == meeting.id }"))
         XCTAssertTrue(strip.contains("if !photos.isEmpty {"))
-        XCTAssertTrue(strip.contains("if !isPrivacyLocked {"))
-        XCTAssertTrue(strip.contains("photos.count == 1 ? \"1 this meeting\" : \"\\(photos.count) this meeting\""))
+        XCTAssertTrue(strip.contains("YapDeckLegend(\"Attachments\""))
+        XCTAssertTrue(strip.contains("YapDeckLegend(\"\\(photos.count)\""))
         XCTAssertTrue(strip.contains("viewingPhoto = moment"))
         XCTAssertTrue(strip.contains("YapLiveMeetingVisualTile("))
         XCTAssertTrue(live.contains(".sheet(item: $viewingPhoto) { moment in\n            YapVisualMomentDetailView(momentID: moment.id)"))

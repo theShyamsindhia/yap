@@ -2162,7 +2162,7 @@ final class YapBuild8IntegrationTests: XCTestCase {
         XCTAssertTrue(begin.contains("noteAmbientStreamTarget(pairedMacCompute?.streamTargetName())"))
         XCTAssertTrue(onMac.contains("noteAmbientStreamTarget(handle.macName)"))
         let tab = code(try source("Yap/Views/AmbientTabView.swift"))
-        let line = block(in: tab, from: "private var privacyLine: String {")
+        let line = block(in: tab, from: "private var streamingLine: String? {")
         XCTAssertTrue(line.contains("Streaming live audio straight to \\(mac) over your own network."))
         XCTAssertFalse(line.localizedCaseInsensitiveContains("encrypted"))
         XCTAssertTrue(code(try source("YapCore/Sources/YapCore/YapPeerSync.swift")).contains("NWConnection(to: target, using: .tcp)"))

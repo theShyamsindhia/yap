@@ -93,6 +93,146 @@ public struct YapMeetingAudioTimeline: Codable, Equatable, Sendable {
     }
 }
 
+/// The folder meetings' audio is kept in: what each file is called, how it is protected on
+/// disk, and how it goes.
+public struct YapMeetingAudioStore: Sendable {
+    /// Encrypted until the iPhone is unlocked for the first time after it starts. Nothing
+    /// stricter: a meeting goes on being recorded with the iPhone locked, and a file under
+    /// `.complete` cannot be written then.
+    public static let protection = FileProtectionType.completeUntilFirstUserAuthentication
+
+    public let directory: URL
+
+    public init(directory: URL) {
+        self.directory = directory
+    }
+
+    public func audioURL(for meeting: UUID) -> URL {
+        directory.appendingPathComponent(YapMeetingAudioFiles.audioFilename(for: meeting), isDirectory: false)
+    }
+
+    public func timelineURL(for meeting: UUID) -> URL {
+        directory.appendingPathComponent(YapMeetingAudioFiles.timelineFilename(for: meeting), isDirectory: false)
+    }
+
+    /// Makes the folder: protected, so that what is made in it is from its first byte, and
+    /// not in a backup, so that the audio stays on this iPhone.
+    public func prepareDirectory() throws {
+        try FileManager.default.createDirectory(
+            at: directory, withIntermediateDirectories: true, attributes: [.protectionKey: Self.protection]
+        )
+        // It may have been there already, without.
+        try Self.protect(directory)
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        var folder = directory
+        try? folder.setResourceValues(values)
+    }
+
+    /// Protects a meeting's audio file. Called as soon as the file is there, before
+    /// anything is written to it.
+    public func protectAudio(for meeting: UUID) throws {
+        try Self.protect(audioURL(for: meeting))
+    }
+
+    public func saveTimeline(_ timeline: YapMeetingAudioTimeline, for meeting: UUID) throws {
+        let url = timelineURL(for: meeting)
+        try JSONEncoder().encode(timeline).write(
+            to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication]
+        )
+        try Self.protect(url)
+    }
+
+    /// A meeting's audio and when each stretch of it was recorded. `nil` when none was kept.
+    public func stored(for meeting: UUID) -> (url: URL, timeline: YapMeetingAudioTimeline)? {
+        let url = audioURL(for: meeting)
+        guard FileManager.default.fileExists(atPath: url.path),
+              let data = try? Data(contentsOf: timelineURL(for: meeting)),
+              let timeline = try? JSONDecoder().decode(YapMeetingAudioTimeline.self, from: data),
+              !timeline.isEmpty else { return nil }
+        return (url, timeline)
+    }
+
+    /// Deletes a meeting's audio and its timeline.
+    public func remove(meeting: UUID) {
+        for url in [audioURL(for: meeting), timelineURL(for: meeting)] {
+            try? FileManager.default.removeItem(at: url)
+        }
+    }
+
+    /// Deletes what `YapMeetingAudioFiles.evictions` says goes. Returns how many meetings
+    /// lost their audio.
+    @discardableResult
+    public func prune(meetings: Set<UUID>, recording: UUID?, budget: Int = YapMeetingAudioFiles.byteBudget) -> Int {
+        let keys: Set<URLResourceKey> = [.fileSizeKey, .contentModificationDateKey]
+        let files = (try? FileManager.default.contentsOfDirectory(
+            at: directory, includingPropertiesForKeys: Array(keys), options: [.skipsHiddenFiles]
+        )) ?? []
+        var stored: [UUID: YapMeetingAudioFiles.Stored] = [:]
+        for url in files {
+            guard let meeting = YapMeetingAudioFiles.meeting(ofFilename: url.lastPathComponent) else { continue }
+            let values = try? url.resourceValues(forKeys: keys)
+            var item = stored[meeting] ?? YapMeetingAudioFiles.Stored(meeting: meeting, bytes: 0, modified: .distantPast)
+            item.bytes += values?.fileSize ?? 0
+            item.modified = max(item.modified, values?.contentModificationDate ?? .distantPast)
+            stored[meeting] = item
+        }
+        let gone = YapMeetingAudioFiles.evictions(
+            stored: Array(stored.values), meetings: meetings, recording: recording, budget: budget
+        )
+        gone.forEach(remove)
+        return gone.count
+    }
+
+    private static func protect(_ url: URL) throws {
+        try FileManager.default.setAttributes([.protectionKey: protection], ofItemAtPath: url.path)
+    }
+}
+
+/// Whether a saved meeting may be played, asked by every player before it loads or plays
+/// anything, and the one place that stops them all.
+///
+/// Privacy Lock shuts it: what is playing stops and is unloaded there and then, whichever
+/// page it is on, and nothing plays until the lock is off again. It starts shut, until the
+/// app has read its settings.
+@MainActor
+public final class YapMeetingPlaybackGate {
+    public static let shared = YapMeetingPlaybackGate()
+
+    private struct Player {
+        weak var owner: AnyObject?
+        let unload: @MainActor () -> Void
+    }
+
+    public private(set) var isLocked: Bool
+    private var players: [Player] = []
+
+    public init(isLocked: Bool = true) {
+        self.isLocked = isLocked
+    }
+
+    /// `unload` stops `owner` and lets go of its audio. It must not hold on to `owner`.
+    public func register(_ owner: AnyObject, unload: @escaping @MainActor () -> Void) {
+        players.removeAll { $0.owner == nil || $0.owner === owner }
+        players.append(Player(owner: owner, unload: unload))
+    }
+
+    /// Privacy Lock is on, or off. On, every player is stopped before this returns.
+    public func setLocked(_ locked: Bool) {
+        isLocked = locked
+        if locked {
+            unloadAll()
+        }
+    }
+
+    /// Stops every player and unloads its audio: the lock came on, or the audio is being
+    /// deleted, and a player would go on playing a file that is gone.
+    public func unloadAll() {
+        players.removeAll { $0.owner == nil }
+        players.forEach { $0.unload() }
+    }
+}
+
 /// Where a meeting's audio is kept, and which of it goes when there is too much.
 public enum YapMeetingAudioFiles {
     public static let directoryName = "meeting-audio"

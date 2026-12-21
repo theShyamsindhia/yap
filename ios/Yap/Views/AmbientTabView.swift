@@ -12,11 +12,11 @@ private struct AmbientLinkRequest: Equatable {
 /// and under it one day of what was heard, as a timeline.
 ///
 ///   Deck         the first screen: the platter or the screen of the housing chosen in
-///                Settings, the newest line, the newest photo, and Rec Meeting, Mark,
-///                Snap, Catch-Up (`YapAmbientDeckView`)
+///                Settings, the newest line, the newest photo, and Record, Mark, Camera,
+///                Catch-Up (`YapAmbientDeckView`)
 ///   Crown        the day's cover washed across the top of the timeline
 ///   Day          the sleeve with the date, a step to the day before and after, the day's count
-///   Notes        why the microphone could not be taken, and where the audio goes
+///   Notes        why the microphone could not be taken, and the Mac the audio goes to
 ///   A paired Mac's session, only while one is running
 ///   Filter       All · Bookmarked · Visuals
 ///   Scrubber     the day from left to right: moments, meetings, and now
@@ -310,7 +310,7 @@ struct AmbientTabView: View {
     }
 
     /// What the deck has no room for: the search field, why the microphone could not be
-    /// taken, and where the audio goes.
+    /// taken, and that the audio goes to a paired Mac, when it does.
     private var statusNotes: some View {
         VStack(alignment: .leading, spacing: 8) {
             if isSearching {
@@ -334,24 +334,26 @@ struct AmbientTabView: View {
                     .foregroundStyle(YapTheme.danger)
                     .accessibilityIdentifier("ambient_status_message")
             }
-            Text(privacyLine)
-                .font(.yap(12, relativeTo: .caption1))
-                .foregroundStyle(.tertiary)
-                .fixedSize(horizontal: false, vertical: true)
+            if let streamingLine {
+                Text(streamingLine)
+                    .font(.yap(12, relativeTo: .caption1))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
         .animation(.snappy(duration: 0.2), value: captureState)
     }
 
-    /// Where the audio really goes right now.
+    /// Where the audio goes, when it leaves this iPhone. While it stays here there is
+    /// nothing to say.
     ///
     /// It says what is true of the connection: straight to the paired Mac, over the user's
     /// own network. Yap Sync is plain HTTP with a pairing token on the local network (it is
     /// only encrypted where Tailscale carries it), so this does not call it encrypted.
-    private var privacyLine: String {
-        if let mac = model.ambientStreamingMacName {
-            return "Streaming live audio straight to \(mac) over your own network. Falls back to this iPhone if it goes offline."
+    private var streamingLine: String? {
+        model.ambientStreamingMacName.map { mac in
+            "Streaming live audio straight to \(mac) over your own network. Falls back to this iPhone if it goes offline."
         }
-        return "Audio is processed on this iPhone and is never uploaded."
     }
 
     // MARK: - Filter
@@ -575,8 +577,8 @@ struct AmbientTabView: View {
             }
         } message: {
             Text(visual.moments.isEmpty
-                ? "Every turn and marked moment is removed from this iPhone, meeting transcripts included. This can't be undone."
-                : "Every turn, marked moment and photo is removed from this iPhone, meeting transcripts included. This can't be undone.")
+                ? "Every turn and marked moment is removed from this iPhone, meeting transcripts and audio included. This can't be undone."
+                : "Every turn, marked moment and photo is removed from this iPhone, meeting transcripts and audio included. This can't be undone.")
         }
         #if DEBUG
         .confirmationDialog(

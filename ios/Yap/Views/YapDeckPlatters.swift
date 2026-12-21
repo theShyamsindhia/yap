@@ -49,10 +49,15 @@ struct YapDeckHaloDisc<Centre: View>: View {
             Circle()
                 .strokeBorder(Color.black.opacity(0.08), lineWidth: 0.75)
                 .frame(width: 118 * k, height: 118 * k)
-            centre
-            if let label {
-                YapDeckLegend(label, size: 8.5, color: deck.ink2, weight: .semibold)
-                    .offset(y: 78 * k)
+            if let label, size < 190 {
+                // Too small to have it between the middle and the ring.
+                YapDeckLegend(label, size: 11, color: deck.ink2)
+            } else {
+                centre
+                if let label {
+                    YapDeckLegend(label, size: 12, color: deck.ink2)
+                        .offset(y: 82 * k)
+                }
             }
         }
         .frame(width: size, height: size)
@@ -89,12 +94,6 @@ struct YapDeckHaloDisc<Centre: View>: View {
                     color = Color.black.opacity(0.2 + 0.25 * level)
                 }
                 dial.tick(Double(i) * 3, from: rim - length, to: rim, color, width: 1.6)
-            }
-            for a in [45.0, 135, 225, 315] {
-                dial.dot(a, radius: 36 * k, size: 3.5, Color.black.opacity(0.16))
-            }
-            for a in [62.0, 240, 300] {
-                dial.tick(a, from: 66 * k, to: 76 * k, Color.black.opacity(0.55), width: 1.6)
             }
         }
     }
@@ -139,7 +138,6 @@ struct YapDeckMonoPlatter<Hub: View>: View {
     /// The white hub's diameter.
     var hub: CGFloat = 100
     var quarters: [String]? = ["00", "15", "30", "45"]
-    var arc: String?
     /// The outer ring of 90 lamps: how much there was in each part, 0 to 1.
     var outer: [Double]
     /// The inner ring of 72 lamps, lit amber.
@@ -172,7 +170,7 @@ struct YapDeckMonoPlatter<Hub: View>: View {
                         .padding(5)
                 )
             Canvas { ctx, canvas in
-                engrave(ctx, canvas, k, seamInner: seamInner, band: band)
+                engrave(ctx, canvas, k, band: band)
             }
             if let quarters {
                 ForEach(Array(quarters.enumerated()), id: \.offset) { i, label in
@@ -181,9 +179,6 @@ struct YapDeckMonoPlatter<Hub: View>: View {
                         .foregroundStyle(deck.engrave)
                         .offset(x: [0.0, 110, 0, -110][i] * k, y: [-110.0, 0, 110, 0][i] * k)
                 }
-            }
-            if let arc {
-                YapDeckArcText(text: arc, radius: (seamInner + band) / 2 + 3, centre: 0, step: 3.3, size: 6.5, color: deck.engrave)
             }
             Circle().fill(Color.black).frame(width: well, height: well)
                 .overlay(
@@ -200,14 +195,9 @@ struct YapDeckMonoPlatter<Hub: View>: View {
         .frame(width: size, height: size)
     }
 
-    private func engrave(_ ctx: GraphicsContext, _ canvas: CGSize, _ k: CGFloat, seamInner: CGFloat, band: CGFloat) {
+    private func engrave(_ ctx: GraphicsContext, _ canvas: CGSize, _ k: CGFloat, band: CGFloat) {
         let dial = YapDeckDial(ctx: ctx, centre: CGPoint(x: canvas.width / 2, y: canvas.height / 2))
         let seam = Color.black.opacity(0.75)
-        for a in [62.0, 298] {
-            dial.tick(a, from: seamInner, to: 168 * k, seam, width: 1)
-            dial.tick(a + 0.35, from: seamInner, to: 168 * k, Color.white.opacity(0.05), width: 0.5)
-        }
-        dial.tick(180, from: seamInner, to: band, seam, width: 1)
         dial.arc(radius: band, from: 0, to: 360, seam, width: 1)
         for i in 0..<120 {
             let a = Double(i) * 3
@@ -323,14 +313,18 @@ struct YapDeckPin: Identifiable, Equatable {
 }
 
 /// Marks and photos standing off the rim of a platter, each tied to its place on the rim by
-/// a hairline. Two that belong almost at the same place stand side by side, and their
-/// hairlines still end where each belongs.
+/// a hairline. Those that belong almost at the same place are moved apart until there is
+/// air between them, in the order they happened, and their hairlines still end where each
+/// belongs (`YapPlaybackScrub.pinAngles`).
 struct YapDeckPinRing: View {
     let deck: YapDeck
     /// The platter's radius.
     let radius: CGFloat
     var reach: CGFloat = 24
     var pin: CGFloat = 28
+    /// The least there is between two of them. A clip's small camera stands 3 out from its
+    /// badge.
+    var gap: CGFloat = 8
     let pins: [YapDeckPin]
     /// How long the recording is, in seconds.
     let duration: Double
@@ -344,8 +338,7 @@ struct YapDeckPinRing: View {
         let orbit = radius + reach
         let shown = Self.shown(pins)
         let angles = shown.map { YapPlaybackScrub.angle(forTime: $0.time, duration: duration) }
-        // Far enough apart that two badges do not touch.
-        let separation = Double(pin + 4) / Double(orbit) * 180 / .pi
+        let separation = YapPlaybackScrub.pinSeparation(diameter: Double(pin), gap: Double(gap), radius: Double(orbit))
         let placed = YapPlaybackScrub.pinAngles(angles, minimumSeparation: separation)
         ZStack {
             Canvas { ctx, canvas in
@@ -366,8 +359,9 @@ struct YapDeckPinRing: View {
                 } label: {
                     badge(item.kind)
                         .frame(width: pin, height: pin)
-                        // A finger needs more than twenty-eight points.
-                        .frame(width: 40, height: 40)
+                        // A finger needs more than twenty-eight points, up to where the
+                        // next one begins.
+                        .frame(width: pin + gap, height: pin + gap)
                         .contentShape(Circle())
                 }
                 .buttonStyle(YapDeckPressStyle())

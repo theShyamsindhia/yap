@@ -40,8 +40,16 @@ public struct YapKeyboardAccessibility: Equatable, Sendable {
 /// the system keyboard draws every key in one flat fill with no drop shadow; earlier
 /// systems use lighter character keys, darker function keys and a 1 px bottom shadow.
 public struct YapKeyboardSurfacePalette: Equatable {
+    /// The radius of a keycap on iOS 26 and later.
+    ///
+    /// Keycaps are drawn with a continuous corner curve, which starts turning further from
+    /// the corner than a circle of the same radius does: at 8.5 pt the straight edge only
+    /// begins 10.7 pt in, and the key looks rounder than the system's. At 7 pt it begins
+    /// 8.7 pt in, which is where the system keyboard's does on iOS 27.
+    public static let glassEraKeycapCornerRadius: CGFloat = 7
+
     public var isDark: Bool
-    /// iOS 26 or later: one flat fill, 8.5 pt corners, no key shadow.
+    /// iOS 26 or later: one flat fill, corners that read as 8.5 pt, no key shadow.
     public var isGlassEra: Bool
     public var accessibility: YapKeyboardAccessibility
 
@@ -145,7 +153,7 @@ public struct YapKeyboardSurfacePalette: Equatable {
                 secondaryLabel: dark ? UIColor(white: 1, alpha: 0.6) : UIColor(white: 0, alpha: 0.62),
                 keyStroke: stroke,
                 keyShadowOpacity: 0,
-                cornerRadius: 8.5,
+                cornerRadius: glassEraKeycapCornerRadius,
                 plateFill: dark ? gray(0x6B) : .white,
                 plateGlassTint: dark ? UIColor(white: 1, alpha: 0.16) : UIColor(white: 1, alpha: 0.62),
                 plateStroke: dark ? UIColor(white: 1, alpha: 0.16) : UIColor(white: 0, alpha: 0.07),
@@ -188,6 +196,30 @@ public struct YapKeyboardSurfacePalette: Equatable {
     }
 }
 
+// MARK: - QuickType bar
+
+/// The colors of the three QuickType slots, as the system keyboard draws them on iOS 27.
+///
+/// The candidate that Space or punctuation will put in sits in a neutral capsule with the
+/// label color on it, not a blue one. The other candidates are a step quieter than a key's
+/// label. Opaque values, measured over the keyboard's own backdrop.
+extension YapKeyboardSurfacePalette {
+    /// The capsule behind the candidate that will be applied.
+    public static func quickTypeActiveFill(isDark: Bool) -> UIColor {
+        isDark ? rgb(115, 115, 115) : rgb(235, 237, 240)
+    }
+
+    /// The candidate that will be applied.
+    public static func quickTypeActiveLabel(isDark: Bool) -> UIColor {
+        isDark ? .white : .black
+    }
+
+    /// Every other candidate.
+    public static func quickTypeLabel(isDark: Bool) -> UIColor {
+        isDark ? rgb(162, 162, 162) : rgb(74, 74, 76)
+    }
+}
+
 // MARK: - Typography
 
 /// How one keycap's label is set. Sizes are fixed: the system keyboard does not follow
@@ -208,8 +240,11 @@ public enum YapKeycapTypography {
     public static let lowercase = YapKeycapLabelStyle(pointSize: 25, baselineOffset: -1.5)
     public static let uppercase = YapKeycapLabelStyle(pointSize: 23)
     public static let numeral = YapKeycapLabelStyle(pointSize: 22.5)
-    /// `123`, `ABC`, `return`, `Go`, and keys that type more than one character.
+    /// `Go`, `Search`, `Done`, and keys that type more than one character.
     public static let function = YapKeycapLabelStyle(pointSize: 16)
+    /// `123`, `ABC` and `#+=`, all one size. At 18 pt `123` is 82 by 40 px at 3x, the size
+    /// the system keyboard draws it on iOS 27, and its line box centres it on the keycap.
+    public static let layerToggle = YapKeycapLabelStyle(pointSize: 18)
     /// The digits of the number pads, and the letters under them.
     public static let keypadDigit = YapKeycapLabelStyle(pointSize: 25, baselineOffset: -5)
     public static let keypadLetters = YapKeycapLabelStyle(pointSize: 10, baselineOffset: 13)
@@ -219,7 +254,9 @@ public enum YapKeycapTypography {
     /// The style for a keycap that shows `label`.
     public static func style(for key: YapKeySpec, label: String, isLandscape: Bool) -> YapKeycapLabelStyle {
         var style: YapKeycapLabelStyle
-        if key.role != .character {
+        if key.role.isLayerToggle {
+            style = layerToggle
+        } else if key.role != .character {
             style = function
         } else if key.secondaryLabel != nil {
             style = keypadDigit
@@ -247,7 +284,17 @@ public enum YapKeycapTypography {
     }
 
     /// The SF Symbol a function key shows, or nil for a key that shows text.
-    public static func symbolName(for role: YapKeyRole, shiftState: YapShiftState, isShiftHeld: Bool) -> String? {
+    ///
+    /// - Parameter returnKeyType: the type Return is drawn as. A plain Return shows the
+    ///   system's return arrow, as it does on iOS 27; one a field has named (`Go`,
+    ///   `Search`, `Send`, `Done`, `Next`, `Join`, `Route`) keeps its word. Nil for a
+    ///   caller that only asks about the other keys.
+    public static func symbolName(
+        for role: YapKeyRole,
+        shiftState: YapShiftState,
+        isShiftHeld: Bool,
+        returnKeyType: YapReturnKeyType? = nil
+    ) -> String? {
         switch role {
         case .shift:
             if shiftState == .capsLock { return "capslock.fill" }
@@ -255,6 +302,7 @@ public enum YapKeycapTypography {
         case .delete: return "delete.left"
         case .globe: return "globe"
         case .mic: return "mic.fill"
+        case .return: return returnKeyType == .default ? "return" : nil
         default: return nil
         }
     }
@@ -263,6 +311,7 @@ public enum YapKeycapTypography {
         switch role {
         case .delete: return 21
         case .mic: return 19
+        case .return: return 18
         default: return 20
         }
     }

@@ -174,8 +174,11 @@ final class YapKeycapRenderer {
         }
         slot.isPressed = state.pressed.contains(key.id)
 
+        // Each edge on a whole device pixel. A letter key is a fraction of a pixel wide of
+        // a whole number, and drawn as measured its sides would be soft and the gap beside
+        // it would look wider than it is. Snapped, keys are 98 or 99 px with 20 px between.
         let cap = slot.cap
-        cap.frame = frame
+        cap.frame = frame.pixelAligned(toScale: state.displayScale)
         cap.cornerRadius = min(palette.cornerRadius, frame.height / 2, frame.width / 2)
         cap.backgroundColor = (slot.isPressed ? slot.pressedFill : slot.fill).cgColor
         if let stroke = palette.keyStroke {
@@ -200,12 +203,16 @@ final class YapKeycapRenderer {
         // Glyph. A disabled Return keeps its place and fades its label.
         let opacity: Float = key.role == .return ? Float(snapshot.returnKey.labelOpacity) : 1
         let symbol = YapKeycapTypography.symbolName(
-            for: key.role, shiftState: state.shiftState, isShiftHeld: state.isShiftHeld
+            for: key.role, shiftState: state.shiftState, isShiftHeld: state.isShiftHeld,
+            returnKeyType: snapshot.returnKey.type
         )
         if let symbol {
             slot.text.isHidden = true
             slot.secondary.isHidden = true
-            showIcon(symbol, in: slot, key: key, color: glyphColor, state: state, isLandscape: snapshot.isLandscape)
+            showIcon(
+                symbol, in: slot, key: key, color: glyphColor, opacity: opacity,
+                state: state, isLandscape: snapshot.isLandscape
+            )
             return
         }
         slot.icon.isHidden = true
@@ -281,6 +288,7 @@ final class YapKeycapRenderer {
         in slot: Slot,
         key: YapKeySpec,
         color: UIColor,
+        opacity: Float,
         state: YapKeycapRenderState,
         isLandscape: Bool
     ) {
@@ -296,7 +304,7 @@ final class YapKeycapRenderer {
         let size = CGSize(width: CGFloat(mask.width) / scale, height: CGFloat(mask.height) / scale)
         let frame = key.visualFrame
         slot.icon.isHidden = false
-        slot.icon.opacity = 1
+        slot.icon.opacity = opacity
         slot.icon.backgroundColor = color.cgColor
         slot.icon.frame = CGRect(
             x: (frame.midX - size.width / 2).rounded(toScale: scale),
@@ -307,6 +315,19 @@ final class YapKeycapRenderer {
         slot.iconMask.frame = slot.icon.bounds
         slot.iconMask.contents = mask
         slot.iconMask.contentsScale = scale
+    }
+}
+
+extension CGRect {
+    /// The rectangle with each of its four edges moved to the nearest device pixel.
+    func pixelAligned(toScale scale: CGFloat) -> CGRect {
+        let left = minX.rounded(toScale: scale)
+        let top = minY.rounded(toScale: scale)
+        return CGRect(
+            x: left, y: top,
+            width: maxX.rounded(toScale: scale) - left,
+            height: maxY.rounded(toScale: scale) - top
+        )
     }
 }
 

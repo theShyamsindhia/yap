@@ -83,10 +83,12 @@ public struct YapKeyboardPalette {
     public var label: Color
     public var secondaryLabel: Color
     public var divider: Color
-    /// The QuickType candidate that Space or punctuation will put in: the same system blue
-    /// as the Return key when it is Go or Send, and as the chosen cell of an alternate row.
-    public var selection: Color
-    public var selectionLabel: Color
+    /// A QuickType candidate. A step quieter than a key's label, as the system's are.
+    public var candidateLabel: Color
+    /// The QuickType candidate that Space or punctuation will put in: a neutral capsule
+    /// with the label color on it, the way the system keyboard marks its own on iOS 27.
+    public var activeCandidateFill: Color
+    public var activeCandidateLabel: Color
     public var cornerRadius: CGFloat
     public var showsBarHairline: Bool
 
@@ -100,13 +102,11 @@ public struct YapKeyboardPalette {
 
     public static func resolve(_ scheme: ColorScheme) -> YapKeyboardPalette {
         let dark = scheme == .dark
-        // Resolved for the scheme asked for, not the one the device happens to be in: a
-        // field that asks for a dark keyboard in a light app still gets the dark blue.
-        let systemBlue = Color(
-            uiColor: UIColor.systemBlue.resolvedColor(
-                with: UITraitCollection(userInterfaceStyle: dark ? .dark : .light)
-            )
-        )
+        // Fixed values for the scheme asked for, not the one the device happens to be in:
+        // a field that asks for a dark keyboard in a light app still gets the dark bar.
+        let candidateLabel = Color(uiColor: YapKeyboardSurfacePalette.quickTypeLabel(isDark: dark))
+        let activeCandidateFill = Color(uiColor: YapKeyboardSurfacePalette.quickTypeActiveFill(isDark: dark))
+        let activeCandidateLabel = Color(uiColor: YapKeyboardSurfacePalette.quickTypeActiveLabel(isDark: dark))
         if #available(iOS 26.0, *) {
             return YapKeyboardPalette(
                 key: dark ? gray(0x44) : .white,
@@ -118,9 +118,10 @@ public struct YapKeyboardPalette {
                 label: dark ? .white : .black,
                 secondaryLabel: dark ? Color.white.opacity(0.6) : Color.black.opacity(0.62),
                 divider: dark ? Color.white.opacity(0.14) : Color.black.opacity(0.14),
-                selection: systemBlue,
-                selectionLabel: .white,
-                cornerRadius: 8.5,
+                candidateLabel: candidateLabel,
+                activeCandidateFill: activeCandidateFill,
+                activeCandidateLabel: activeCandidateLabel,
+                cornerRadius: YapKeyboardSurfacePalette.glassEraKeycapCornerRadius,
                 showsBarHairline: false
             )
         }
@@ -134,8 +135,9 @@ public struct YapKeyboardPalette {
             label: dark ? .white : .black,
             secondaryLabel: dark ? Color.white.opacity(0.6) : Color.black.opacity(0.6),
             divider: dark ? Color.white.opacity(0.16) : Color.black.opacity(0.16),
-            selection: systemBlue,
-            selectionLabel: .white,
+            candidateLabel: candidateLabel,
+            activeCandidateFill: activeCandidateFill,
+            activeCandidateLabel: activeCandidateLabel,
             cornerRadius: 5,
             showsBarHairline: true
         )
@@ -568,15 +570,21 @@ public struct YapKeyboardView: View {
     /// Slot 0 keeps what was typed or offers to take a correction back, slot 1 is the best
     /// candidate, slot 2 the next. A compact toggle at the edge leads back to the voice
     /// deck, where Catch-Up and Snippets are.
+    ///
+    /// Hairlines stand between ordinary predictions. The ones on either side of the
+    /// candidate that will be applied are hidden, so its capsule stands by itself.
     private func quickTypeBar(_ state: YapQuickTypeBarState) -> some View {
-        HStack(spacing: 0) {
+        let applies = state.slots.map { $0?.willAutoApply ?? false }
+        return HStack(spacing: 0) {
             ForEach(0..<3, id: \.self) { slot in
                 if slot > 0 {
                     barDivider
+                        .opacity(applies[slot - 1] || applies[slot] ? 0 : 1)
                 }
                 quickTypeSlot(state.slots[slot], slot: slot)
             }
             barDivider
+                .opacity(applies[2] ? 0 : 1)
             Button {
                 typing.feedback.barTap()
                 typing.isDeckActive = false
@@ -595,6 +603,12 @@ public struct YapKeyboardView: View {
         .frame(height: barHeight)
     }
 
+    /// Height of the capsule round the candidate that will be applied: 36 pt under a
+    /// full-height bar, less where the bar itself is shorter.
+    private var candidateCapsuleHeight: CGFloat {
+        min(36, max(barHeight - 6, 22))
+    }
+
     @ViewBuilder
     private func quickTypeSlot(_ candidate: YapQuickTypeCandidate?, slot: Int) -> some View {
         if let candidate {
@@ -603,18 +617,18 @@ public struct YapKeyboardView: View {
             } label: {
                 Text(candidate.displayText)
                     .font(.system(size: 16))
-                    .foregroundStyle(candidate.willAutoApply ? palette.selectionLabel : palette.label)
+                    .foregroundStyle(candidate.willAutoApply ? palette.activeCandidateLabel : palette.candidateLabel)
                     .lineLimit(1)
                     .minimumScaleFactor(0.7)
-                    .padding(.horizontal, 8)
+                    .padding(.horizontal, 10)
                     .frame(maxWidth: .infinity)
-                    .frame(height: max(barHeight - 10, 22))
+                    .frame(height: candidateCapsuleHeight)
                     .background {
-                        // Space or punctuation will put this one in: a system blue pill,
-                        // the same blue as the Return key and a chosen alternate.
+                        // Space or punctuation will put this one in: a neutral capsule,
+                        // not a blue one. Blue is for Return and a chosen alternate.
                         if candidate.willAutoApply {
-                            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                .fill(palette.selection)
+                            Capsule()
+                                .fill(palette.activeCandidateFill)
                         }
                     }
                     .padding(.horizontal, 3)
@@ -623,6 +637,7 @@ public struct YapKeyboardView: View {
             }
             .buttonStyle(.plain)
             .accessibilityLabel(candidate.displayText)
+            .accessibilityAddTraits(candidate.willAutoApply ? .isSelected : [])
             .accessibilityIdentifier("yap_keyboard_quicktype_\(slot)")
         } else {
             Color.clear

@@ -83,8 +83,8 @@ final class YapAdaptiveHitboxEngineTests: XCTestCase {
         XCTAssertEqual(YapAdaptiveHitboxEngine.score(point: oneDown, key: h, logProbability: 0), -0.5, accuracy: 1e-9)
 
         let point = CGPoint(x: cap.midX + 10, y: cap.midY - 6)
-        let dx = 10 / (0.55 * 32.0)
-        let dy = -6 / (0.50 * 43.0)
+        let dx = 10 / (0.55 * cap.width)
+        let dy = -6 / (0.50 * cap.height)
         XCTAssertEqual(
             YapAdaptiveHitboxEngine.score(point: point, key: h, logProbability: -1.5),
             -0.5 * (dx * dx + dy * dy) + 0.22 * -1.5, accuracy: 1e-9

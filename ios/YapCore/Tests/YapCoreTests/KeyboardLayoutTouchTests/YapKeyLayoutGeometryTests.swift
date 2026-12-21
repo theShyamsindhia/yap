@@ -46,19 +46,40 @@ final class YapKeyLayoutGeometryTests: XCTestCase {
         XCTAssertEqual(snapshot.metrics.topReserve, 6)
         XCTAssertEqual(snapshot.metrics.keyHeight, 43)
         XCTAssertEqual(snapshot.metrics.rowGap, 11)
-        XCTAssertEqual(snapshot.metrics.keyGap, 7)
+        // 20 px at 3x between letters, as the system keyboard has on iOS 27.
+        XCTAssertEqual(snapshot.metrics.keyGap, 20.0 / 3.0, accuracy: 0.0001)
+        XCTAssertEqual(snapshot.metrics.keyGap, YapKeyboardMetrics.standardPortraitKeyGap)
         XCTAssertEqual(snapshot.metrics.rowsHeight, 205)
 
         // Row 0 starts 48 pt down, right under the bar and its reserve.
         let q = snapshot.typing("q")
         XCTAssertEqual(q.visualFrame.minY, 48)
         XCTAssertEqual(q.visualFrame.height, 43)
-        XCTAssertEqual(q.visualFrame.width, 32, accuracy: 0.001)
-        XCTAssertEqual(snapshot.typing("w").visualFrame.minX - q.visualFrame.maxX, 7, accuracy: 0.001)
+        XCTAssertEqual(q.visualFrame.width, 32.3, accuracy: 0.001)
+        XCTAssertEqual(snapshot.typing("w").visualFrame.minX - q.visualFrame.maxX, 20.0 / 3.0, accuracy: 0.001)
         XCTAssertEqual(snapshot.typing("a").visualFrame.minY - q.visualFrame.maxY, 11, accuracy: 0.001)
         XCTAssertEqual(snapshot.accessoryBarFrame, CGRect(x: 0, y: 0, width: 390, height: 42))
         XCTAssertEqual(snapshot.deckTop, 42)
         XCTAssertEqual(snapshot.size.height, snapshot.metrics.naturalHeight)
+    }
+
+    func testLetterKeysAreAsWideAsTheSystemsOnAStandardPhone() {
+        // 402 pt across at 3x. The sandbox draws the deck 3 pt in from each side, the
+        // extension edge to edge: in both a letter key is 98 to 100 px with 20 px beside it.
+        for width in [CGFloat(396), 402] {
+            let snapshot = layout(width)
+            let row = snapshot.keys(inRow: 0)
+            XCTAssertEqual(row.count, 10, "\(width)")
+            for (left, right) in zip(row, row.dropFirst()) {
+                XCTAssertEqual((right.visualFrame.minX - left.visualFrame.maxX) * 3, 20, accuracy: 0.001, "\(width)")
+                // No dead zone for the narrower gap: one key's touch area ends where the next begins.
+                XCTAssertEqual(left.hitFrame.maxX, right.hitFrame.minX, accuracy: 0.0001, "\(width)")
+            }
+            for key in row {
+                XCTAssertTrue((98...100.5).contains(key.visualFrame.width * 3), "\(width) \(key.visualFrame.width * 3)")
+            }
+        }
+        XCTAssertEqual(layout(396).typing("q").visualFrame.width * 3, 98.7, accuracy: 0.001)
     }
 
     func testEachWidthClassHasItsOwnMeasurements() {
@@ -70,7 +91,8 @@ final class YapKeyLayoutGeometryTests: XCTestCase {
         for width in [CGFloat(381), 390, 402, 427] {
             let metrics = YapKeyboardMetrics.resolve(availableWidth: width, isCompactLandscape: false)
             XCTAssertEqual(metrics.widthClass, .standardPortrait, "\(width)")
-            XCTAssertEqual([metrics.accessoryBarHeight, metrics.topReserve, metrics.keyHeight, metrics.rowGap, metrics.keyGap], [42, 6, 43, 11, 7])
+            XCTAssertEqual([metrics.accessoryBarHeight, metrics.topReserve, metrics.keyHeight, metrics.rowGap], [42, 6, 43, 11])
+            XCTAssertEqual(metrics.keyGap, 20.0 / 3.0, accuracy: 0.0001, "\(width)")
             XCTAssertTrue((3.5...4).contains(metrics.sideGutter))
         }
         for width in [CGFloat(428), 430, 440] {
@@ -208,7 +230,7 @@ final class YapKeyLayoutGeometryTests: XCTestCase {
         let snapshot = layout(390)
         let a = snapshot.typing("a")
         let l = snapshot.typing("l")
-        XCTAssertEqual(a.visualFrame.minX, 23, accuracy: 0.001)
+        XCTAssertEqual(a.visualFrame.minX, 22.9833, accuracy: 0.001)
         XCTAssertEqual(a.hitFrame.minX, 0)
         XCTAssertEqual(l.hitFrame.maxX, 390, accuracy: 0.0001)
         for x in stride(from: CGFloat(0), through: 22.6, by: 1.13) {

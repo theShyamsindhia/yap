@@ -303,8 +303,8 @@ struct DictateTabView: View {
             if badge != YapProcessedBy.thisDevice { return badge }
         }
         switch model.effectiveSpeechEngine {
-        case .parakeetLocal: return "Parakeet · On device"
-        case .appleOnDevice: return "Apple Speech · On device"
+        case .parakeetLocal: return "On device · Parakeet"
+        case .appleOnDevice: return "On device · Apple Speech"
         }
     }
 

@@ -864,3 +864,155 @@ extension FormatterTests {
         ] { assertFormats(input, input) }
     }
 }
+
+// MARK: - "I mean", spliced articles and email local parts (dictation history audit)
+
+extension FormatterTests {
+    func testLeadingIMeanIsKeptWhenItIntroducesAQuestionOrStatement() {
+        // Was: "When are you doing?" and "I told now, but it just showed up as no."
+        for said in [
+            "I mean, when are you doing?",
+            "I mean when are you doing?",
+            "I told I mean now, but it just showed up as no.",
+            "I mean, is it done?",
+            "Okay. I mean, when are you doing?",
+        ] {
+            assertFormats(said, said)
+            XCTAssertEqual(Dictation.text(from: said, format: true, useFDT: false, screen: nil), said)
+        }
+        // The neural tagger marks "I mean," as a filler; this is what stops the deletion.
+        XCTAssertTrue(DisfluencyCleaner.shouldPreserveFillerPair(words: ["I", "mean,", "when", "are", "you", "doing?"], at: 0))
+        XCTAssertTrue(DisfluencyCleaner.shouldPreserveFillerPair(words: ["I", "mean", "when", "are", "you", "doing?"], at: 0))
+        XCTAssertTrue(
+            DisfluencyCleaner.shouldPreserveFillerPair(
+                words: ["Okay.", "I", "mean,", "is", "the", "build", "really", "done", "yet?"], at: 1))
+        // After a quoting verb it is what was said, not a filler.
+        XCTAssertTrue(
+            DisfluencyCleaner.shouldPreserveFillerPair(
+                words: ["I", "told", "I", "mean", "now,", "but", "it", "just", "showed", "up", "as", "no."], at: 2))
+        // Local AI polish is held to the same rule, wherever in the take the phrase is.
+        for (input, output) in [
+            ("I mean, when are you doing?", "When are you doing?"),
+            ("I told I mean now, but it just showed up as no.", "I told now, but it just showed up as no."),
+            ("That works for me. I mean, when are you doing the release?", "That works for me. When are you doing the release?"),
+        ] {
+            XCTAssertEqual(
+                DictationRewriter.validate(input: input, output: output), .reject("dropped_meaningful_i_mean"), input)
+            XCTAssertEqual(DictationRewriter.validate(input: input, output: input), .accept, input)
+        }
+        // A hedge in the middle of a question is still a filler.
+        XCTAssertFalse(
+            DisfluencyCleaner.shouldPreserveFillerPair(
+                words: ["Could", "we,", "I", "mean,", "just", "ship", "the", "release", "tomorrow?"], at: 2))
+    }
+
+    func testLeadingIMeanSurvivesTheNeuralCleanup() throws {
+        try XCTSkipUnless(DisfluencyCleaner.shared.isAvailable, "the disfluency model is not installed here")
+        for said in ["I mean, when are you doing?", "I told I mean now, but it just showed up as no."] {
+            XCTAssertEqual(Dictation.text(from: said, format: true, useFDT: true, screen: nil), said)
+        }
+    }
+
+    func testIMeanCorrectionNeverLeavesTwoArticles() {
+        // Was: "The the re rendering of the reaction."
+        let said = "The reaction, I mean, the re rendering of the reaction."
+        let expected = "The re rendering of the reaction."
+        assertFormats(said, expected)
+        assertFormats(expected, expected)
+        XCTAssertEqual(Dictation.text(from: said, format: true, useFDT: false, screen: nil), expected)
+        // Mid-sentence, the words before the corrected phrase stay.
+        assertFormats(
+            "We should fix the reaction, I mean, the re rendering of the reaction.",
+            "We should fix the re rendering of the reaction.")
+        assertFormats("Open my notes, I mean, my meeting notes.", "Open my meeting notes.")
+        // Discourse that only starts with the same article is not a restated phrase.
+        for untouched in [
+            "I like the dog, I mean, the dog is loud.",
+            "We saw the dog, I mean, the neighbor fed the dog.",
+            "The meeting went well, I mean, the client loved the demo.",
+            "It's fine, I mean, really, it's fine.",
+            "Call John, I mean, tomorrow, not today.",
+            "The code is messy. I mean, we should probably refactor it eventually.",
+        ] {
+            assertFormats(untouched, untouched)
+        }
+    }
+
+    func testDeletionsNeverPushTwoArticlesTogether() {
+        // What the neural pass returns for the sentence above once it deletes "reaction, I mean,".
+        XCTAssertEqual(
+            Formatter.collapseSpliceDuplicates(
+                "The the re rendering of the reaction.", original: "The reaction, I mean, the re rendering of the reaction."),
+            "The re rendering of the reaction.")
+        XCTAssertEqual(
+            Formatter.collapseSpliceDuplicates(
+                "We should fix the the re rendering.", original: "We should fix the reaction, I mean, the re rendering."),
+            "We should fix the re rendering.")
+        XCTAssertEqual(
+            Formatter.collapseSpliceDuplicates("Open my my notes and a a draft.", original: "Open my old, my notes and a, um, a draft."),
+            "Open my notes and a draft.")
+        // A pair the speaker's text already had is not this pass's to remove, and nothing else is touched.
+        XCTAssertEqual(
+            Formatter.collapseSpliceDuplicates("Say the the twice.", original: "Say the the twice, please."),
+            "Say the the twice.")
+        for same in ["I know that that works.", "She gave her her book.", "The theme is the thesis.", ""] {
+            XCTAssertEqual(Formatter.collapseSpliceDuplicates(same, original: same + " Um."), same)
+        }
+    }
+
+    func testNeuralCleanupDoesNotLeaveTheThe() throws {
+        try XCTSkipUnless(DisfluencyCleaner.shared.isAvailable, "the disfluency model is not installed here")
+        for said in [
+            "The reaction, I mean, the re rendering of the reaction.",
+            "We should fix the reaction, I mean, the re rendering of the reaction.",
+        ] {
+            let text = Dictation.text(from: said, format: true, useFDT: true, screen: nil)
+            XCTAssertFalse(text.lowercased().contains("the the"), text)
+            XCTAssertTrue(text.lowercased().hasSuffix("the re rendering of the reaction."), text)
+        }
+    }
+
+    func testEmailLocalPartIsNeverInlineCode() {
+        // Was: "`Raj.fps`. 2000 at gmail.com."
+        let onScreen: Set<String> = ["Raj.fps", "john.doe", "user_name"]
+        for said in [
+            "Raj.fps 2000 at gmail.com.",
+            "Raj.fps. 2000 at gmail.com.",
+            "raj.fps 2000 at gmail.com",
+            "Email john.doe at gmail.com please.",
+            "Send it to user_name at gmail.com",
+            "Send it to userName at gmail.com today.",
+            "Send it to config.local 2000 at gmail.com today.",
+            "Reach me on Raj.fps 2000 @ gmail.com",
+            "Reach me on Raj.fps @gmail.com.",
+            "Write to john.doe at company dot io.",
+        ] {
+            XCTAssertEqual(Formatter.formatInlineCode(said), said, said)
+            XCTAssertEqual(Formatter.formatInlineCode(said, screenCodeTokens: onScreen), said, said)
+        }
+        // The whole pipeline, in an app that wants inline code: the address is assembled, never backticked.
+        for format in [true, false] {
+            let text = Dictation.text(
+                from: "Raj.fps 2000 at gmail.com.", format: format, useFDT: false, screen: nil, inlineCode: true)
+            XCTAssertFalse(text.contains("`"), text)
+        }
+        XCTAssertEqual(
+            Dictation.text(from: "Raj.fps 2000 at gmail.com.", format: true, useFDT: false, screen: nil, inlineCode: true),
+            "raj.fps2000@gmail.com")
+
+        // Code next to an address, or before "at" something that is not one, is still code.
+        XCTAssertEqual(
+            Formatter.formatInlineCode("Check user_name and then email me at gmail.com."),
+            "Check `user_name` and then email me at gmail.com.")
+        XCTAssertEqual(Formatter.formatInlineCode("Look at fetch_data at line 40."), "Look at `fetch_data` at line 40.")
+        XCTAssertEqual(
+            Formatter.formatInlineCode("See config.json at docs.yap.dev for the keys."),
+            "See `config.json` at docs.yap.dev for the keys.")
+        XCTAssertEqual(
+            Formatter.formatInlineCode("Is it in main.swift? At gmail.com they use it."),
+            "Is it in `main.swift`? At gmail.com they use it.")
+        XCTAssertEqual(
+            Formatter.formatInlineCode("Run yap logs to inspect DisfluencyCleaner.", screenCodeTokens: ["yap logs", "DisfluencyCleaner"]),
+            "Run `yap logs` to inspect `DisfluencyCleaner`.")
+    }
+}

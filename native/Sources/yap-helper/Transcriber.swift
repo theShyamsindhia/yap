@@ -1187,7 +1187,13 @@ struct ScreenVocabulary: Sendable {
 struct DictationTrace: Sendable, Equatable {
     /// The text before local AI polish rewrote it (nil when polish did not run).
     var rawBeforePolish: String?
+    /// Whether polish returned something other than what it was given. Polish that is switched on but
+    /// declines, times out or is turned down by its validator leaves this false.
+    var polishChanged = false
     var learned = LearnedOutcome(text: "")
+
+    /// `rawBeforePolish` for the history entry: only when polish changed the text.
+    var polishedFrom: String? { polishChanged ? rawBeforePolish : nil }
 
     static let none = DictationTrace()
 }
@@ -1226,13 +1232,19 @@ enum Dictation {
             //    ("The web UI, the web UI", "what files the what files") collapse cleanly.
             text = Formatter.format(text, options: options)
             // 2) Neural 65M joint tagger removes nuanced fillers & adds paragraphs, missing periods, and quotes.
+            // Both neural passes delete words without rejoining what is left, so a deletion between two
+            // articles ("The reaction, I mean, the re rendering") must not leave "The the".
             if useFDT && options.removeFillers && DisfluencyCleaner.shared.isAvailable {
+                let before = text
                 text = DisfluencyCleaner.shared.clean(text)
+                text = Formatter.collapseSpliceDuplicates(text, original: before)
                 text = Formatter.tidy(text, capitalize: options.capitalizeSentences)
             }
             // 3) Dedicated 22M cross-encoder drops uncued sentence-level self-corrections (0 ms on 1-sentence takes).
             if useFDT && options.cleanRestarts && SentenceRepairer.shared.isAvailable {
+                let before = text
                 text = SentenceRepairer.shared.repair(text)
+                text = Formatter.collapseSpliceDuplicates(text, original: before)
                 text = Formatter.tidy(text, capitalize: options.capitalizeSentences)
             }
             text = Vocabulary.unifyWithinNote(text)
@@ -1315,6 +1327,7 @@ enum Dictation {
                 text, style: style, formattingRaw: !format, hints: hints,
                 priority: llmPriority, requestGroup: llmGroup, requestSeq: llmSeq, draftHint: llmDraftHint)
             if polished != text {
+                trace.polishChanged = true
                 text = wantsInlineCode
                     ? Formatter.formatInlineCode(polished, screenCodeTokens: screen?.codeTokens ?? [])
                     : polished

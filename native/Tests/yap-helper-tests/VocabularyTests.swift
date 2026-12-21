@@ -457,3 +457,127 @@ final class VocabularyTests: XCTestCase {
         }
     }
 }
+
+// MARK: - Function-word phrases (dictation history audit)
+
+extension VocabularyTests {
+    /// Every way a screen can reach the transcript: the free passes, the near-miss scan that decides
+    /// whether to check the audio, and acceptance of what the audio check suggests.
+    private func assertSurvives(
+        _ said: String, screen texts: [String], always: [String] = [], file: StaticString = #filePath,
+        line: UInt = #line
+    ) {
+        let screen = ScreenVocabulary(texts: texts, always: always)
+        for format in [false, true] {
+            XCTAssertEqual(
+                Dictation.text(from: said, format: format, useFDT: false, screen: screen), said,
+                "format: \(format)", file: file, line: line)
+        }
+        XCTAssertEqual(Vocabulary.soundAlike(said, phrases: screen.phrases), said, file: file, line: line)
+        XCTAssertEqual(
+            Vocabulary.snap(said, to: screen.identifiers + screen.terms + screen.personalTerms), said,
+            file: file, line: line)
+    }
+
+    func testIDontKnowSurvivesIdentityOnScreen() {
+        // Was: "IDENTITY know."
+        let screens: [[String]] = [
+            ["IDENTITY"],
+            ["YAP_CODESIGN_IDENTITY=\"Apple Development\" npm run build:app", "IDENTITY ENABLED identity Identity"],
+            ["IDont IDONT IDENTITY"],
+        ]
+        for texts in screens {
+            assertSurvives("I don't know.", screen: texts)
+            assertSurvives("I don’t know.", screen: texts)
+            XCTAssertEqual(
+                Vocabulary.nearMisses(in: "I don't know.", terms: ScreenVocabulary(texts: texts, always: []).terms),
+                [])
+        }
+        XCTAssertFalse(Vocabulary.acceptsReplacement(of: "I don't", with: "IDENTITY"))
+        XCTAssertFalse(Vocabulary.acceptsReplacement(of: "I don't,", with: "IDont"))
+        XCTAssertFalse(Vocabulary.acceptsReplacement(of: "I don't", with: "IDont"))
+    }
+
+    func testIGotMyChannelSurvivesAckTimeOnScreen() {
+        // Was: "ack time channel." ("I got my" and "ack time" share the sound key AKTM.)
+        XCTAssertEqual(
+            Vocabulary.soundKey("I") + Vocabulary.soundKey("got") + Vocabulary.soundKey("my"),
+            Vocabulary.soundKey("ack") + Vocabulary.soundKey("time"))
+        for texts in [
+            ["ack time"], ["ack time: 30 ms", "ACK_TIME", "ackTime"], ["AckTime", "IGotMy", "Ack Time channel"],
+        ] {
+            assertSurvives("I got my channel.", screen: texts)
+        }
+        for term in ["ack time", "AckTime", "IGotMy", "ACK_TIME"] {
+            XCTAssertFalse(Vocabulary.acceptsReplacement(of: "I got my", with: term), term)
+        }
+        // Even when the user always listens for the term, a sound alone does not make it what was said.
+        assertSurvives("I got my channel.", screen: ["ack time"], always: ["ack time"])
+    }
+
+    func testPlanThisOutSurvivesUUIDOnScreen() {
+        // Was: "Let's plan this a UUID"
+        for texts in [["UUID"], ["a UUID", "this a UUID", "pass a UUID string"], ["ThisOut", "THISOUT", "UUID"]] {
+            assertSurvives("Let's plan this out.", screen: texts)
+            assertSurvives("Let's plan this out", screen: texts)
+        }
+        for term in ["UUID", "a UUID", "ThisOut"] {
+            XCTAssertFalse(Vocabulary.acceptsReplacement(of: "this out", with: term), term)
+            XCTAssertFalse(Vocabulary.acceptsReplacement(of: "out", with: term), term)
+        }
+    }
+
+    func testFunctionWordPhrasesAreNotFoldedIntoIdentifiersThatSpellTheSame() {
+        // The same failure where the letters match exactly, so no sound or spelling threshold stops it.
+        let cases: [(said: String, screen: [String])] = [
+            ("Is this working?", ["IsThis", "ISTHIS"]),
+            ("It has a status field.", ["AStatus", "aStatus"]),
+            ("I am here now.", ["IAM policy for AWS"]),
+            ("I need to do this today.", ["TODO: fix later", "ToDo list"]),
+            ("It is in it already.", ["INIT", "__init__"]),
+            ("Go to the end of it.", ["GOTO"]),
+            ("Just do it now.", ["DoIt"]),
+            ("That is as is.", ["ASIS"]),
+        ]
+        for testCase in cases {
+            assertSurvives(testCase.said, screen: testCase.screen)
+        }
+        for (heard, term) in [("is this", "IsThis"), ("a status", "AStatus"), ("in it", "INIT"), ("to do", "TODO")] {
+            XCTAssertFalse(Vocabulary.acceptsReplacement(of: heard, with: term), "\(heard) → \(term)")
+            XCTAssertEqual(Vocabulary.nearMisses(in: "Well, \(heard) fine?", terms: [term]), [], term)
+        }
+    }
+
+    func testFunctionWordClassification() {
+        for word in ["I", "don't", "Don’t", "it's", "we'll", "this", "out", "is", "a", "my", "to", "can't"] {
+            XCTAssertTrue(Vocabulary.isFunctionWord(word), word)
+        }
+        for word in ["status", "channel", "Priya's", "dog's", "tube", "got", "plan"] {
+            XCTAssertFalse(Vocabulary.isFunctionWord(word), word)
+        }
+        for words in [["I", "don't"], ["this", "out"], ["is", "this"], ["I", "got", "my"], ["in", "it"]] {
+            XCTAssertTrue(Vocabulary.isFunctionWordRun(words), words.joined(separator: " "))
+        }
+        XCTAssertTrue(Vocabulary.isFunctionWordPhrase(["a", "status"]))
+        for words in [["you", "tube"], ["my", "Yank"], ["Fluid", "Audio"], ["read", "me"], ["super", "base"], ["this"]] {
+            XCTAssertFalse(Vocabulary.isFunctionWordRun(words), words.joined(separator: " "))
+        }
+    }
+
+    func testRealTermsStillSnapAroundFunctionWords() {
+        // Content words joined into a product name, with or without a pronoun in front.
+        XCTAssertEqual(Vocabulary.snap("whether Fluid Audio runs", to: ["FluidAudio"]), "whether FluidAudio runs")
+        XCTAssertEqual(Vocabulary.snap("Watch it on you tube.", to: ["YouTube"]), "Watch it on YouTube.")
+        XCTAssertEqual(Vocabulary.snap("Open the read me first.", to: ["README"]), "Open the README first.")
+        XCTAssertEqual(Vocabulary.snap("Re 727 of Re 729.", to: ["RE-727", "RE-729"]), "RE-727 of RE-729.")
+        // A looser match on a name is left to the audio, as before.
+        XCTAssertTrue(Vocabulary.acceptsReplacement(of: "my Yank", with: "Mayank"))
+        XCTAssertTrue(Vocabulary.acceptsReplacement(of: "you tube", with: "YouTube"))
+        // A term the user added themselves is theirs to say.
+        XCTAssertEqual(Vocabulary.snap("Is this working?", to: ["IsThis"], always: ["IsThis"]), "IsThis working?")
+        // Sound-alike phrases of content words are untouched by the new guard.
+        let screen = Vocabulary.phraseIndex(from: ["Then run `yap logs` to see what happened. Open diff"])
+        XCTAssertEqual(Vocabulary.soundAlike("Yeah, plugs.", phrases: screen), "yap logs.")
+        XCTAssertEqual(Vocabulary.soundAlike("Run YAP logs and open div.", phrases: screen), "Run YAP logs and open diff.")
+    }
+}

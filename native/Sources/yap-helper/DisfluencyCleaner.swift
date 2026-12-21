@@ -438,6 +438,11 @@ final class DisfluencyCleaner: @unchecked Sendable {
                 if index == sentStart && !isQuestion && fragmentStarters.contains(nextBare) {
                     return true
                 }
+                // "I mean, when are you doing?": opening a question, it presses the point being asked
+                // and retracts nothing. Without it the question reads as a new, unrelated one.
+                if index == sentStart && isQuestion {
+                    return true
+                }
             } else if firstBare == "you" && secondBare == "know" {
                 if !hasCommaAfter && youKnowComplementStarters.contains(nextBare) {
                     return true

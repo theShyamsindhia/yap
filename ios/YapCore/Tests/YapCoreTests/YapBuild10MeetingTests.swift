@@ -14,6 +14,9 @@ import XCTest
 ///              six compositions; a cover is fills, glows and paths and nothing else
 ///   Deleted    a cover being drawn when its meeting is deleted is never written, and
 ///              neither is one asked for before the deletion
+///   Room       a library with more meetings than there is room for covers settles: the
+///              newest and the opened get one, once; removing a cover does not wait for
+///              the directory to be gone through
 ///   Which      the Mac's cover unless the user asked for another; a photo while it may
 ///              be shown; nothing for a meeting still being recorded
 ///   App        every turn of a meeting gets its speaker; nothing measured of a voice
@@ -1005,13 +1008,36 @@ final class YapBuild10MeetingTests: XCTestCase {
         }
     }
 
-    private func makeCoverFiles() -> (YapMeetingCoverFiles, () -> Void) {
+    private func makeCoverDirectory() -> (URL, () -> Void) {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("YapBuild10Covers-\(UUID().uuidString)", isDirectory: true)
             .appendingPathComponent(YapMeetingCoverFiles.directoryName, isDirectory: true)
-        return (YapMeetingCoverFiles(directory: directory), {
+        return (directory, {
             try? FileManager.default.removeItem(at: directory.deletingLastPathComponent())
         })
+    }
+
+    private func makeCoverFiles() -> (YapMeetingCoverFiles, () -> Void) {
+        let (directory, cleanup) = makeCoverDirectory()
+        return (YapMeetingCoverFiles(directory: directory), cleanup)
+    }
+
+    /// A value two threads may both look at.
+    private final class OSAllocatedUnfairLockBox<Value: Sendable>: @unchecked Sendable {
+        private let lock = NSLock()
+        private var value: Value
+
+        init(_ value: Value) {
+            self.value = value
+        }
+
+        func get() -> Value {
+            lock.withLock { value }
+        }
+
+        func set(_ change: (inout Value) -> Void) {
+            lock.withLock { change(&value) }
+        }
     }
 
     private func onDisk(_ files: YapMeetingCoverFiles) -> [String] {
@@ -1177,6 +1203,355 @@ final class YapBuild10MeetingTests: XCTestCase {
         XCTAssertEqual(files.count(), 0)
     }
 
+    // MARK: - Covers: More Meetings Than Room
+
+    /// Puts a cover on disk as an earlier run of the app left it.
+    private func leave(_ id: String, in files: YapMeetingCoverFiles, made: Date) throws {
+        try FileManager.default.createDirectory(at: files.directory, withIntermediateDirectories: true)
+        try Data("left \(id)".utf8).write(to: files.coverURL(for: id))
+        try Data("0:left:#000000:#111111:#222222".utf8).write(to: files.recordURL(for: id))
+        try FileManager.default.setAttributes([.modificationDate: made], ofItemAtPath: files.coverURL(for: id).path)
+    }
+
+    /// What `YapEditorialLibraryModel.resolveCovers` does, over and over as it does: the
+    /// covers that are wanted and not there are composed, and after each one the library
+    /// is gone through again. Ends when nothing is missing, or when `limit` covers have
+    /// been composed. Returns the meetings composed for, in order.
+    private func settle(
+        _ meetings: [String],
+        wanting wanted: ([String]) -> [String],
+        in files: YapMeetingCoverFiles,
+        limit: Int
+    ) async -> [String] {
+        var composed: [String] = []
+        while composed.count < limit {
+            let wanted = wanted(meetings)
+            files.keep(wanted)
+            let missing = wanted.filter { files.record(for: $0) == nil }
+            if missing.isEmpty { break }
+            for id in missing where composed.count < limit && files.record(for: id) == nil {
+                let made = await files.make(meetingID: id, signature: "s", record: "0:s:#000000:#111111:#222222") {
+                    Data("composed \(id)".utf8)
+                }
+                XCTAssertNotNil(made, id)
+                composed.append(id)
+            }
+        }
+        return composed
+    }
+
+    func testALibraryWithMoreMeetingsThanThereIsRoomForCoversSettles() async throws {
+        let (files, cleanup) = makeCoverFiles()
+        defer { cleanup() }
+        // 165 meetings, the newest first, and room for 160 covers.
+        let meetings = (0..<165).map { String(format: "iphone-%03d", $0) }
+        XCTAssertGreaterThan(meetings.count, YapMeetingCoverFiles.maxImages)
+        // The directory is full already. The five newest meetings have no cover yet,
+        // and of the others the newer the meeting the longer ago its cover was made:
+        // the covers of the newest meetings are the first that would go.
+        let longAgo = Date(timeIntervalSinceNow: -86_400)
+        for (index, id) in meetings.enumerated() where index >= 5 {
+            try leave(id, in: files, made: longAgo.addingTimeInterval(Double(index)))
+        }
+        XCTAssertEqual(files.count(), 160)
+
+        var schedule = YapMeetingCoverSchedule()
+        let first = await settle(meetings, wanting: { schedule.wanted(newestFirst: $0) }, in: files, limit: 1_000)
+        // The five that were missing, once each, and that was all.
+        XCTAssertEqual(first, Array(meetings.prefix(5)))
+        XCTAssertEqual(files.count(), YapMeetingCoverFiles.maxImages)
+        // Room was made by the covers of meetings nobody is shown first, not by the
+        // ones just composed for or about to be looked for again.
+        for id in meetings.prefix(YapMeetingCoverSchedule.newestLimit) {
+            XCTAssertNotNil(files.record(for: id), id)
+        }
+        let gone = meetings.filter { files.record(for: $0) == nil }
+        XCTAssertEqual(gone, Array(meetings[40..<45]))
+        // Gone through again, any number of times: nothing more is composed.
+        for _ in 0..<3 {
+            let again = await settle(meetings, wanting: { schedule.wanted(newestFirst: $0) }, in: files, limit: 1_000)
+            XCTAssertEqual(again, [])
+        }
+
+        // An older meeting gets its cover when its page is opened, and only then: one
+        // page opened is one cover composed at the most. (Here it is one each time:
+        // the cover that makes room is the next page's, the worst order there is.)
+        var opened: [String] = []
+        for id in meetings[40..<70] {
+            XCTAssertTrue(schedule.open(id))
+            let composed = await settle(meetings, wanting: { schedule.wanted(newestFirst: $0) }, in: files, limit: 1_000)
+            XCTAssertLessThanOrEqual(composed.count, 1, id)
+            opened += composed
+            XCTAssertNotNil(files.record(for: id), id)
+            XCTAssertEqual(files.count(), YapMeetingCoverFiles.maxImages)
+        }
+        XCTAssertEqual(opened, Array(meetings[40..<70]))
+        // The pages still in mind have theirs, and none was composed twice.
+        for id in schedule.opened {
+            XCTAssertNotNil(files.record(for: id), id)
+        }
+        // The newest still have theirs, with thirty pages opened since.
+        for id in meetings.prefix(YapMeetingCoverSchedule.newestLimit) {
+            XCTAssertNotNil(files.record(for: id), id)
+        }
+        let settled = await settle(meetings, wanting: { schedule.wanted(newestFirst: $0) }, in: files, limit: 1_000)
+        XCTAssertEqual(settled, [])
+
+        // What this replaced, for comparison: a cover for every meeting that has none.
+        // There is always one that has none, and it never ends.
+        let endless = await settle(meetings, wanting: { $0 }, in: files, limit: 250)
+        XCTAssertEqual(endless.count, 250, "a cover for every meeting settled, with more meetings than room")
+        XCTAssertGreaterThan(endless.count, Set(endless).count, "no cover was composed twice")
+    }
+
+    func testCoversAreComposedForTheNewestMeetingsAndTheOpenedOnes() {
+        // Fewer than are kept hold of, and those fewer than there is room for.
+        let most = YapMeetingCoverSchedule.newestLimit + YapMeetingCoverSchedule.openedLimit
+        XCTAssertLessThan(most, YapMeetingCoverFiles.maxKept)
+        XCTAssertLessThan(YapMeetingCoverFiles.maxKept, YapMeetingCoverFiles.maxImages)
+
+        let meetings = (0..<500).map { "m\($0)" }
+        var schedule = YapMeetingCoverSchedule()
+        XCTAssertEqual(schedule.wanted(newestFirst: meetings), Array(meetings.prefix(40)))
+        XCTAssertEqual(schedule.wanted(newestFirst: ["a", "b"]), ["a", "b"])
+        XCTAssertEqual(schedule.wanted(newestFirst: []), [])
+
+        // An opened page comes first, and is not counted twice when it is a new one.
+        XCTAssertTrue(schedule.open("m300"))
+        XCTAssertFalse(schedule.open("m300"), "opening the page that is open changes nothing")
+        XCTAssertTrue(schedule.open("m2"))
+        XCTAssertEqual(schedule.opened, ["m2", "m300"])
+        let wanted = schedule.wanted(newestFirst: meetings)
+        XCTAssertEqual(wanted.count, 41)
+        XCTAssertEqual(Array(wanted.prefix(2)), ["m2", "m300"])
+        XCTAssertEqual(Set(wanted).count, wanted.count)
+        // An Ambient moment is no candidate, and is wanted once its page is opened.
+        XCTAssertTrue(schedule.open("moment"))
+        XCTAssertTrue(schedule.wanted(newestFirst: meetings).contains("moment"))
+
+        // However many pages are opened, the last sixteen are the ones kept in mind.
+        for index in 100..<400 {
+            schedule.open("m\(index)")
+        }
+        XCTAssertEqual(schedule.opened.count, YapMeetingCoverSchedule.openedLimit)
+        XCTAssertEqual(schedule.opened.first, "m399")
+        XCTAssertFalse(schedule.opened.contains("m300"))
+        XCTAssertEqual(schedule.wanted(newestFirst: meetings).count, most)
+        // Opened again, it is the first again.
+        XCTAssertTrue(schedule.open("m390"))
+        XCTAssertEqual(schedule.opened.first, "m390")
+        XCTAssertEqual(schedule.opened.count, YapMeetingCoverSchedule.openedLimit)
+    }
+
+    func testTheCoversKeptHoldOfAreNotTheOnesThatGo() async throws {
+        let (directory, cleanup) = makeCoverDirectory()
+        defer { cleanup() }
+        let files = YapMeetingCoverFiles(directory: directory, maxImages: 3)
+        let longAgo = Date(timeIntervalSinceNow: -86_400)
+        for (index, id) in ["a", "b", "c"].enumerated() {
+            try leave(id, in: files, made: longAgo.addingTimeInterval(Double(index)))
+        }
+        // "a" is the oldest, and is kept hold of: "b" goes for the new one.
+        files.keep(["a"])
+        _ = await files.make(meetingID: "d", signature: "s", record: "0:s:#000000:#111111:#222222") { Data("d".utf8) }
+        XCTAssertEqual(onDisk(files), ["a.jpg", "a.sig", "c.jpg", "c.sig", "d.jpg", "d.sig"])
+        XCTAssertNil(files.record(for: "b"))
+        // What is named takes the place of what was named before.
+        files.keep(["d"])
+        _ = await files.make(meetingID: "e", signature: "s", record: "0:s:#000000:#111111:#222222") { Data("e".utf8) }
+        XCTAssertEqual(onDisk(files), ["c.jpg", "c.sig", "d.jpg", "d.sig", "e.jpg", "e.sig"])
+
+        // More kept hold of than there is room for: they stay, all of them, and are
+        // not composed again; everything else goes. (The app never names that many.)
+        files.keep(["c", "d", "e", "f"])
+        _ = await files.make(meetingID: "f", signature: "s", record: "0:s:#000000:#111111:#222222") { Data("f".utf8) }
+        _ = await files.make(meetingID: "g", signature: "s", record: "0:s:#000000:#111111:#222222") { Data("g".utf8) }
+        XCTAssertEqual(onDisk(files), ["c.jpg", "c.sig", "d.jpg", "d.sig", "e.jpg", "e.sig", "f.jpg", "f.sig", "g.jpg", "g.sig"])
+        _ = await files.make(meetingID: "h", signature: "s", record: "0:s:#000000:#111111:#222222") { Data("h".utf8) }
+        XCTAssertEqual(onDisk(files), ["c.jpg", "c.sig", "d.jpg", "d.sig", "e.jpg", "e.sig", "f.jpg", "f.sig", "h.jpg", "h.sig"])
+
+        // No more than `maxKept` are held on to, the first ones named.
+        let (wide, cleanupWide) = makeCoverFiles()
+        defer { cleanupWide() }
+        let many = (0..<200).map { "k\($0)" }
+        wide.keep(many)
+        for (index, id) in many.enumerated() {
+            try leave(id, in: wide, made: longAgo.addingTimeInterval(Double(index)))
+        }
+        _ = await wide.make(meetingID: "new", signature: "s", record: "0:s:#000000:#111111:#222222") { Data("new".utf8) }
+        XCTAssertEqual(wide.count(), YapMeetingCoverFiles.maxImages)
+        for id in many.prefix(YapMeetingCoverFiles.maxKept) {
+            XCTAssertNotNil(wide.record(for: id), id)
+        }
+        XCTAssertNil(wide.record(for: "k\(YapMeetingCoverFiles.maxKept)"))
+        XCTAssertNotNil(wide.record(for: "k199"))
+
+        // Anything else found in the directory is cleared out, and so is a signature
+        // with no picture.
+        try Data("x".utf8).write(to: files.directory.appendingPathComponent("notes.txt"))
+        try Data("0:s:#000000:#111111:#222222".utf8).write(to: files.recordURL(for: "orphan"))
+        _ = await files.make(meetingID: "h", signature: "s2", record: "0:s2:#000000:#111111:#222222") { Data("h2".utf8) }
+        XCTAssertFalse(onDisk(files).contains("notes.txt"))
+        XCTAssertFalse(onDisk(files).contains("orphan.sig"))
+        XCTAssertEqual(try? Data(contentsOf: files.coverURL(for: "h")), Data("h2".utf8))
+        // Nothing of a cover is left where it was written first, made or not.
+        let unique = "staged-" + UUID().uuidString
+        _ = await files.make(meetingID: unique, signature: "s", record: "0:s:#000000:#111111:#222222") { Data("u".utf8) }
+        let late = files.token(for: unique)
+        files.remove(meetingID: unique)
+        _ = await files.make(meetingID: unique, signature: "s", record: "0:s:#000000:#111111:#222222", token: late) { Data("u".utf8) }
+        let staged = try FileManager.default.contentsOfDirectory(atPath: FileManager.default.temporaryDirectory.path)
+            .filter { $0.contains(unique) }
+        XCTAssertEqual(staged, [])
+        XCTAssertFalse(onDisk(files).contains(unique + ".jpg"))
+    }
+
+    /// Stops the pruning where the test says, after it has read the directory, and
+    /// lets it go on when told to.
+    private final class ParkedScan: @unchecked Sendable {
+        private let lock = NSLock()
+        private var armed = false
+        private var parked = false
+        private let entered = DispatchSemaphore(value: 0)
+        private let released = DispatchSemaphore(value: 0)
+
+        func arm() {
+            lock.withLock { armed = true }
+        }
+
+        var isParked: Bool { lock.withLock { parked } }
+
+        /// Called by the pruning.
+        func park() {
+            let stops = lock.withLock { () -> Bool in
+                guard armed else { return false }
+                armed = false
+                parked = true
+                return true
+            }
+            guard stops else { return }
+            entered.signal()
+            released.wait()
+            lock.withLock { parked = false }
+        }
+
+        func waitUntilParked(seconds: Double) -> Bool {
+            entered.wait(timeout: .now() + seconds) == .success
+        }
+
+        func release() {
+            released.signal()
+        }
+    }
+
+    func testRemovingACoverDoesNotWaitForTheDirectoryToBeGoneThrough() async throws {
+        let (directory, cleanup) = makeCoverDirectory()
+        defer { cleanup() }
+        let scan = ParkedScan()
+        let files = YapMeetingCoverFiles(directory: directory, maxImages: 2, pruneScanned: { scan.park() })
+        for id in ["iphone-1", "iphone-2"] {
+            let made = await files.make(meetingID: id, signature: "s", record: "0:s:#000000:#111111:#222222") { Data(id.utf8) }
+            XCTAssertNotNil(made)
+        }
+        // "iphone-1" is the one that goes when a third cover is made.
+        try FileManager.default.setAttributes(
+            [.modificationDate: Date(timeIntervalSinceNow: -200)], ofItemAtPath: files.coverURL(for: "iphone-1").path
+        )
+        try FileManager.default.setAttributes(
+            [.modificationDate: Date(timeIntervalSinceNow: -100)], ofItemAtPath: files.coverURL(for: "iphone-2").path
+        )
+
+        // What the main thread does when two meetings are deleted, on a thread of its
+        // own: it waits until the directory is being gone through, removes two covers,
+        // and only then lets the going-through go on.
+        struct Outcome: Sendable {
+            var wasParked = false
+            var returnedWhileParked = false
+            var seconds = 0.0
+            var onDiskAfter: [String] = []
+        }
+        let outcome = OSAllocatedUnfairLockBox(Outcome())
+        let removed = DispatchSemaphore(value: 0)
+        let deleting = Thread {
+            let parked = scan.waitUntilParked(seconds: 20)
+            let startedAt = Date()
+            // The cover just written, and the one the pruning is about to remove.
+            files.remove(meetingID: "iphone-3")
+            files.remove(meetingID: "iphone-1")
+            let stillParked = scan.isParked
+            let listing = ((try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? []).sorted()
+            outcome.set {
+                $0.wasParked = parked
+                $0.returnedWhileParked = stillParked
+                $0.seconds = Date().timeIntervalSince(startedAt)
+                $0.onDiskAfter = listing
+            }
+            // Once for the watchdog, once for the test.
+            removed.signal()
+            removed.signal()
+            scan.release()
+        }
+        // If removing did wait for the pruning, nothing would ever let it go on: this
+        // does, so that the test fails instead of standing still.
+        let watchdog = Thread {
+            if removed.wait(timeout: .now() + 30) != .success {
+                scan.release()
+            }
+        }
+        deleting.start()
+        watchdog.start()
+
+        scan.arm()
+        let token = files.token(for: "iphone-3")
+        let made = await files.make(meetingID: "iphone-3", signature: "s", record: "0:s:#000000:#111111:#222222", token: token) {
+            Data("iphone-3".utf8)
+        }
+        XCTAssertEqual(removed.wait(timeout: .now() + 30), .success)
+        let result = outcome.get()
+        XCTAssertTrue(result.wasParked, "the directory was never gone through")
+        XCTAssertTrue(result.returnedWhileParked, "removing a cover waited for the directory to be gone through")
+        XCTAssertLessThan(result.seconds, 5)
+        // Both were gone the moment `remove` returned, with the pruning still under way.
+        XCTAssertEqual(result.onDiskAfter, ["iphone-2.jpg", "iphone-2.sig"])
+        // The cover was written, and then removed: it is not there, and the pruning
+        // that went on afterwards did not bring anything back.
+        XCTAssertEqual(made, files.coverURL(for: "iphone-3"))
+        XCTAssertFalse(files.isCurrent(token, for: "iphone-3"))
+        XCTAssertEqual(onDisk(files), ["iphone-2.jpg", "iphone-2.sig"])
+        XCTAssertNil(files.record(for: "iphone-3"))
+        XCTAssertNil(files.record(for: "iphone-1"))
+        XCTAssertEqual(files.record(for: "iphone-2"), "0:s:#000000:#111111:#222222")
+        // And a cover asked for after that is made and kept like any other.
+        let again = await files.make(meetingID: "iphone-3", signature: "s", record: "0:s:#000000:#111111:#222222") { Data("again".utf8) }
+        XCTAssertEqual(again, files.coverURL(for: "iphone-3"))
+        XCTAssertEqual(onDisk(files), ["iphone-2.jpg", "iphone-2.sig", "iphone-3.jpg", "iphone-3.sig"])
+
+        // The directory is read with nothing held, and so is the picture written: what
+        // `remove` can wait for is a rename, or one cover being removed.
+        let source = code(try source("YapCore/Sources/YapCore/YapMeetingCoverFiles.swift"))
+        let prune = block(in: source, from: "private nonisolated func prune(keeping made: String) {")
+        let firstHeld = try XCTUnwrap(prune.range(of: "disk.withLock"))
+        for unheld in ["contentsOfDirectory(", "resourceValues(", "pruneScanned?()"] {
+            let step = try XCTUnwrap(prune.range(of: unheld), unheld)
+            XCTAssertLessThan(step.lowerBound, firstHeld.lowerBound, unheld)
+        }
+        for held in prune.components(separatedBy: "disk.withLock {").dropFirst() {
+            let body = String(held[..<(held.range(of: "\n            }")?.lowerBound ?? held.endIndex)])
+            XCTAssertFalse(body.contains("contentsOfDirectory") || body.contains("for "), body)
+        }
+        let write = block(in: source, from: "private nonisolated func write(_ data: Data, record: String, name: String, token: Token) -> URL? {")
+        let stagedAt = try XCTUnwrap(write.range(of: "data.write(to: staged)"))
+        let heldAt = try XCTUnwrap(write.range(of: "disk.withLock"))
+        XCTAssertLessThan(stagedAt.lowerBound, heldAt.lowerBound)
+        XCTAssertTrue(write[heldAt.lowerBound...].contains("guard ledger.isCurrent(token, name) else { return nil }"))
+        XCTAssertTrue(write[heldAt.lowerBound...].contains("rename(staged.path, url.path)"))
+        // What is known of a cover is not read from disk under the lock a removal takes.
+        let record = block(in: source, from: "func record(_ name: String, read: () -> String?) -> String? {")
+        let read = try XCTUnwrap(record.range(of: "let found = read()"))
+        XCTAssertFalse(record[..<read.lowerBound].hasSuffix("lock.withLock {\n                "))
+        XCTAssertEqual(record.components(separatedBy: "read()").count, 2)
+    }
+
     // MARK: - The App
 
     func testEveryTurnOfAMeetingGetsItsSpeakerAndNothingOfAVoiceOutlivesTheMeeting() throws {
@@ -1250,6 +1625,20 @@ final class YapBuild10MeetingTests: XCTestCase {
         let task = try XCTUnwrap(compose.range(of: "Task { @MainActor [weak self] in"))
         XCTAssertLessThan(taken.lowerBound, task.lowerBound)
         XCTAssertTrue(compose.contains("usesGPU: usesGPU, token: token"))
+        // A cover is composed for the meetings the schedule wants one for and no
+        // others, and those are the covers kept hold of on disk: with more meetings
+        // than there is room for covers, going through them again finds none missing.
+        let resolve = block(in: library, from: "private func resolveCovers() {")
+        XCTAssertTrue(resolve.contains("let wanted = schedule.wanted(\n            newestFirst: resolved.filter { $0.cover.source == .generated && !$0.isAmbient }.map(\\.id)\n        )"))
+        XCTAssertTrue(resolve.contains("covers.keep(wanted)"))
+        XCTAssertTrue(resolve.contains("} else if isWanted.contains(entry.id) {\n                compose(cover, for: entry)"))
+        XCTAssertEqual(resolve.components(separatedBy: "compose(").count, 2, "a cover is composed in one place")
+        XCTAssertEqual(library.components(separatedBy: "compose(cover").count, 2)
+        // An older meeting gets its cover when its page is opened.
+        let prepare = block(in: library, from: "func prepareCover(for id: String) {")
+        XCTAssertTrue(prepare.contains("schedule.open(id)"))
+        XCTAssertFalse(prepare.contains("isAmbient"))
+        XCTAssertTrue(code(try source("Yap/Views/MeetingDetailView.swift")).contains("library.prepareCover(for: entry.id)"))
         let generator = code(try source("Yap/Services/YapMeetingArtworkGenerator.swift"))
         XCTAssertTrue(generator.contains("files.make(meetingID: meetingID, signature: signature, record: record, token: token)"))
         let decode = block(in: generator, from: "func image(at url: URL, signature: String, maxPixel: Int) async -> UIImage? {")

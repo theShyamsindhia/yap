@@ -2822,7 +2822,9 @@ final class YapAppModel: ObservableObject {
         // And the cover composed for it, last and at once: by now nothing lists the
         // meeting, so no cover is asked for after this, and one asked for before it
         // (while the lines above were taking the meeting apart, or still being drawn)
-        // is not written when it is done.
+        // is not written when it is done. This is the main thread: what it can wait
+        // for here is another cover being put in place, never the covers being
+        // gone through.
         YapMeetingArtworkGenerator.shared.remove(meetingID: id)
     }
 

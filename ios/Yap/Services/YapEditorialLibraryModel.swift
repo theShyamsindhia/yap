@@ -23,8 +23,9 @@ final class YapEditorialLibraryModel: ObservableObject {
     private var isPrivacyLocked = false
     /// The covers being composed right now, by meeting and recipe.
     private var composing = Set<String>()
-    /// The Ambient moments whose page was opened: they get a cover too, once it is.
-    private var openedMoments = Set<String>()
+    /// Which meetings get a cover composed for them: the newest, and the ones whose
+    /// page was opened. Never all of them.
+    private var schedule = YapMeetingCoverSchedule()
 
     func entry(_ id: String) -> YapMeetingLibraryEntry? {
         entries.first { $0.id == id }
@@ -89,6 +90,12 @@ final class YapEditorialLibraryModel: ObservableObject {
     /// iPhone yet composed. The entries are published with what there is; they are
     /// published again as each cover is finished.
     ///
+    /// A cover is composed only for the meetings the schedule wants one for: the newest
+    /// ones, and the ones whose page was opened. There is room on disk for fewer covers
+    /// than a library can have meetings, and composing one for each would never end.
+    /// The covers composed are kept hold of on disk, so none of them is found missing
+    /// on the next pass, which comes after every cover that is finished.
+    ///
     /// Privacy Lock hides the photos, so a photo chosen as a cover is not shown while it
     /// is on. It also takes the moods out of what a cover is composed from: a cover made
     /// before the lock was switched on stays up as it is, and none is composed again
@@ -98,24 +105,35 @@ final class YapEditorialLibraryModel: ObservableObject {
         for index in resolved.indices {
             let entry = resolved[index]
             let photos = isPrivacyLocked ? [] : (entry.uuid.flatMap { photosByMeeting[$0] } ?? [])
-            var cover = YapMeetingCover.resolve(entry: entry, choice: coverChoices[entry.id], photos: photos)
-            if cover.source == .generated {
-                let stored = covers.storedCover(for: entry.id)
-                // A meeting whose transcript has left the timeline has nothing to be
-                // composed from again: the cover it has is the cover it keeps.
-                let keepsStored = isPrivacyLocked || (entry.session != nil && !entry.hasTranscript)
-                if let stored, stored.variant == cover.variant, stored.signature == cover.signature || keepsStored {
-                    cover.signature = stored.signature
-                    cover.palette = stored.palette
-                    cover.localCoverURL = covers.coverURL(for: entry.id)
-                } else if entry.isAmbient, !openedMoments.contains(entry.id) {
-                    // There are a great many Ambient moments, and on the timeline each
-                    // wears a gradient: one gets a cover when its page is opened.
-                    cover = YapMeetingCover(source: .pending)
-                } else {
-                    compose(cover, for: entry)
-                }
+            resolved[index].cover = YapMeetingCover.resolve(entry: entry, choice: coverChoices[entry.id], photos: photos)
+        }
+        // There are a great many Ambient moments, and on the timeline each wears a
+        // gradient: one gets a cover when its page is opened, and not before.
+        let wanted = schedule.wanted(
+            newestFirst: resolved.filter { $0.cover.source == .generated && !$0.isAmbient }.map(\.id)
+        )
+        covers.keep(wanted)
+        let isWanted = Set(wanted)
+        for index in resolved.indices where resolved[index].cover.source == .generated {
+            let entry = resolved[index]
+            var cover = entry.cover
+            let stored = covers.storedCover(for: entry.id)
+            // A meeting whose transcript has left the timeline has nothing to be
+            // composed from again: the cover it has is the cover it keeps. So does an
+            // older meeting nobody is looking at, until its page is opened.
+            let keepsStored = isPrivacyLocked || (entry.session != nil && !entry.hasTranscript)
+                || (!entry.isAmbient && !isWanted.contains(entry.id))
+            if let stored, stored.variant == cover.variant, stored.signature == cover.signature || keepsStored {
+                cover.signature = stored.signature
+                cover.palette = stored.palette
+                cover.localCoverURL = covers.coverURL(for: entry.id)
+            } else if isWanted.contains(entry.id) {
+                compose(cover, for: entry)
+            } else if entry.isAmbient {
+                cover = YapMeetingCover(source: .pending)
             }
+            // Otherwise an older meeting with no cover here: its sleeve wears its
+            // colors until its page is opened.
             resolved[index].cover = cover
         }
         if resolved != entries {
@@ -123,10 +141,9 @@ final class YapEditorialLibraryModel: ObservableObject {
         }
     }
 
-    /// The page of an Ambient moment was opened: it gets a cover of its own.
+    /// A meeting's page was opened, or a moment's: it gets its cover now if it has none.
     func prepareCover(for id: String) {
-        guard let entry = uncovered.first(where: { $0.id == id }), entry.isAmbient,
-              openedMoments.insert(id).inserted else { return }
+        guard uncovered.contains(where: { $0.id == id }), schedule.open(id) else { return }
         resolveCovers()
     }
 

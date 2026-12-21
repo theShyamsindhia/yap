@@ -261,7 +261,7 @@ final class HardwareDeckPreviewTests: XCTestCase {
     /// and two dropped files, with the deck in `style`.
     @MainActor
     private static func ambientStore(
-        style: HardwareDeckStyle, dropTargeted: Bool = false, vaultLocked: Bool = false
+        style: HardwareDeckStyle, dropTargeted: Bool = false, vaultLocked: Bool = false, muted: Bool = false
     ) -> AppStore {
         let store = baseStore()
         let now = at(10, 52, 28)
@@ -290,8 +290,9 @@ final class HardwareDeckPreviewTests: XCTestCase {
             cues: [],
             loops: [],
             snapshot: AmbientRecordingController.Snapshot(
-                isEnabled: true, phase: .capturingEpisode(sessionId: "amb-live"), routeReason: "MacBook Pro Microphone",
-                activeEpisodeId: "amb-live", capturingStartedAt: Date().addingTimeInterval(-24)),
+                isEnabled: true, phase: muted ? .privacyMuted(until: nil) : .capturingEpisode(sessionId: "amb-live"),
+                routeReason: "MacBook Pro Microphone", activeEpisodeId: muted ? nil : "amb-live",
+                capturingStartedAt: muted ? nil : Date().addingTimeInterval(-24)),
             timeline: AmbientTimelinePreview(
                 docs: vaultLocked
                     ? ["amb-early": standup]
@@ -303,7 +304,7 @@ final class HardwareDeckPreviewTests: XCTestCase {
                 attachmentImages: ["CAM-1": webcam, "PDF-1": page, "PNG-1": sketch],
                 withheldAttachments: vaultLocked ? 3 : 0,
                 deck: AmbientDeckPreview(
-                    now: now, listeningSince: now.addingTimeInterval(-(42 * 60 + 18)), levels: levels(240, seed: 4),
+                    now: now, listeningSince: muted ? nil : now.addingTimeInterval(-(42 * 60 + 18)), levels: levels(240, seed: 4),
                     phoneName: "Raj’s iPhone", phoneTimes: [at(10, 31), at(10, 38), at(10, 47), at(10, 51, 40)],
                     isDropTargeted: dropTargeted, style: style))
         )
@@ -342,6 +343,30 @@ final class HardwareDeckPreviewTests: XCTestCase {
             let rep = try render(
                 MainWindowView(store: store), size: Self.window, dark: true,
                 name: "ambient_\(style.rawValue)_vault_locked")
+            XCTAssertGreaterThan(variety(rep), 16)
+        }
+    }
+
+    /// In a tall window the instruments grow a little and the rest is left as bare chassis.
+    @MainActor
+    func testDecksInATallWindow() throws {
+        let ambient = try render(
+            MainWindowView(store: Self.ambientStore(style: .teComposer)), size: CGSize(width: 1160, height: 1060),
+            dark: false, name: "ambient_teComposer_tall")
+        XCTAssertGreaterThan(variety(ambient), 24)
+        let meeting = try render(
+            MainWindowView(store: Self.liveMeetingStore(style: .monolith)), size: CGSize(width: 1000, height: 1060),
+            dark: true, name: "live_meeting_monolith_tall")
+        XCTAssertGreaterThan(variety(meeting), 24)
+    }
+
+    /// Muted, no lamp says it is listening and the Mute key is the one that is lit.
+    @MainActor
+    func testAmbientDeckWhileMuted() throws {
+        for style in HardwareDeckStyle.allCases {
+            let rep = try render(
+                MainWindowView(store: Self.ambientStore(style: style, muted: true)), size: Self.window,
+                dark: style != .alabaster, name: "ambient_\(style.rawValue)_muted")
             XCTAssertGreaterThan(variety(rep), 16)
         }
     }
@@ -421,10 +446,25 @@ final class HardwareDeckPreviewTests: XCTestCase {
         }
     }
 
+    /// Paused, and with nothing attached yet.
+    @MainActor
+    func testLiveMeetingWhilePausedWithNothingAttached() throws {
+        for style in HardwareDeckStyle.allCases {
+            let store = Self.liveMeetingStore(style: style)
+            store.isMeetingPaused = true
+            store.meetingSyncedMedia = []
+            store.attachments.applyPreview([], images: [:])
+            let rep = try render(
+                MainWindowView(store: store), size: CGSize(width: 900, height: 700), dark: style == .monolith,
+                name: "live_meeting_\(style.rawValue)_paused")
+            XCTAssertGreaterThan(variety(rep), 24)
+        }
+    }
+
     // MARK: Playback
 
     @MainActor
-    private static func playbackStore(style: HardwareDeckStyle) -> AppStore {
+    private static func playbackStore(style: HardwareDeckStyle, crowded: Bool = false) -> AppStore {
         let store = baseStore()
         let start = at(10, 10)
         let saved = record(
@@ -445,11 +485,11 @@ final class HardwareDeckPreviewTests: XCTestCase {
             timeline: AmbientTimelinePreview(
                 docs: ["amb-saved": roadmapDocument(id: "amb-saved", ambient: true)],
                 savedItems: [AmbientSavedItem(record: saved, moments: quotes)],
-                playback: .init(sessionId: "amb-saved", duration: 2540, currentTime: 767),
+                playback: .init(sessionId: "amb-saved", duration: 2540, currentTime: 767, bins: levels(400, seed: 9)),
                 syncedPhotos: [
                     photo("PHOTO-A", at: start.addingTimeInterval(516), session: "amb-saved"),
                     photo("PHOTO-B", at: start.addingTimeInterval(871), session: "amb-saved"),
-                ],
+                ] + (crowded ? (0..<5).map { photo("PHOTO-C\($0)", at: start.addingTimeInterval(880 + Double($0) * 20), session: "amb-saved") } : []),
                 photoImages: ["PHOTO-A": slide, "PHOTO-B": whiteboard],
                 localAttachments: [
                     attachment("CAM-A", "Camera snap", .cameraPhoto, .image, ext: "jpg", bytes: 412_000, at: start.addingTimeInterval(724), session: "amb-saved"),
@@ -476,6 +516,48 @@ final class HardwareDeckPreviewTests: XCTestCase {
         }
     }
 
+    /// Seven things attached inside two minutes: each pin clears its neighbours and their times.
+    @MainActor
+    func testPlaybackWithPinsCrowdedTogether() throws {
+        let rep = try render(
+            MainWindowView(store: Self.playbackStore(style: .monolith, crowded: true)), size: Self.window, dark: false,
+            name: "playback_monolith_crowded", settle: 1.0)
+        XCTAssertGreaterThan(variety(rep), 24)
+    }
+
+    /// A saved meeting beside its deck: one title, one player, and the lanes under them.
+    @MainActor
+    func testSavedMeetingPlaybackIsDrawn() throws {
+        for (style, dark) in [(HardwareDeckStyle.monolith, true), (.teComposer, false), (.alabaster, false)] {
+            let store = Self.baseStore()
+            var doc = Self.roadmapDocument(id: "mtg-saved", ambient: false)
+            doc.status = .completed
+            store.previewAudioState = (
+                duration: 2540, currentTime: 767, micBins: Self.levels(400, seed: 9), sysBins: Self.levels(400, seed: 3))
+            store.playbackDeckPreviewStyle = style
+            store.setPreviewMeeting(
+                doc: doc, notes: "",
+                moments: [
+                    MeetingMoment(id: "s1", timestampSeconds: 250, windowStart: 205, windowEnd: 372, speakerNames: ["You"], segmentId: "t1"),
+                    MeetingMoment(id: "s2", timestampSeconds: 1476, windowStart: 1240, windowEnd: 1466, speakerNames: ["Dev"], segmentId: "t8"),
+                ])
+            store.selectedTab = .home
+            let rep = try render(
+                MainWindowView(store: store), size: CGSize(width: 1160, height: 780), dark: dark,
+                name: "saved_meeting_\(style.rawValue)_\(dark ? "dark" : "light")", settle: 1.0)
+            XCTAssertGreaterThan(variety(rep), 24)
+        }
+    }
+
+    /// In a window too small for the deck, the slim player bar stands in for it.
+    @MainActor
+    func testPlaybackInASmallWindowKeepsThePlayerBar() throws {
+        let rep = try render(
+            MainWindowView(store: Self.playbackStore(style: .monolith)), size: CGSize(width: 680, height: 420), dark: false,
+            name: "playback_small_window", settle: 1.0)
+        XCTAssertGreaterThan(variety(rep), 16)
+    }
+
     // MARK: Quick Capture
 
     @MainActor
@@ -499,6 +581,10 @@ final class HardwareDeckPreviewTests: XCTestCase {
                 width: QuickCaptureController.panelSize.width + 80, height: QuickCaptureController.panelSize.height + 80)
             let rep = try render(view, size: size, dark: dark, name: "quick_capture_\(dark ? "dark" : "light")")
             XCTAssertGreaterThan(variety(rep), 24)
+
+            store.attachments.applyPreview([], images: [:])
+            let empty = try render(view, size: size, dark: dark, name: "quick_capture_empty_\(dark ? "dark" : "light")")
+            XCTAssertGreaterThan(variety(empty), 24)
         }
     }
 
@@ -520,7 +606,7 @@ final class HardwareDeckPreviewTests: XCTestCase {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .background(Color(nsColor: .windowBackgroundColor))
             let close = try render(
-                picker, size: CGSize(width: 660, height: 250), dark: dark,
+                picker, size: CGSize(width: 660, height: 200), dark: dark,
                 name: "settings_picker_\(dark ? "dark" : "light")", settle: 0.2)
             XCTAssertGreaterThan(variety(close), 16)
         }

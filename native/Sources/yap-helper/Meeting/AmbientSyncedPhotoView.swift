@@ -161,7 +161,7 @@ struct AmbientInlinePhotoRow: View {
             // The same three columns a turn opens with, so the picture sits under the speakers.
             Color.clear.frame(width: AmbientTurnRow.playWidth, height: 1)
             Text(timeLabel)
-                .font(.system(size: 9.5, design: .monospaced))
+                .font(.system(size: 9.5).monospacedDigit())
                 .foregroundStyle(Color.secondary.opacity(0.7))
                 .frame(width: AmbientTurnRow.timeWidth, alignment: .trailing)
                 .padding(.top, 2)
@@ -186,7 +186,7 @@ struct AmbientInlinePhotoRow: View {
                 HStack(alignment: .firstTextBaseline, spacing: 6) {
                     AmbientPhotoKindBadge(photo: photo)
                     Text(AmbientFormat.time.string(from: photo.capturedAt))
-                        .font(.system(size: 10, design: .monospaced))
+                        .font(.system(size: 10).monospacedDigit())
                         .foregroundStyle(.tertiary)
                     Spacer(minLength: 0)
                 }
@@ -260,7 +260,7 @@ struct AmbientPhotoStrip: View {
             }
             if photos.count > Self.limit {
                 Text("+\(photos.count - Self.limit)")
-                    .font(.system(size: 10, design: .monospaced))
+                    .font(.system(size: 10).monospacedDigit())
                     .foregroundStyle(.tertiary)
                     .padding(.leading, 2)
                     .accessibilityLabel("\(photos.count - Self.limit) more photos")

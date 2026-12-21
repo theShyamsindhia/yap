@@ -38,9 +38,6 @@ struct PlaybackPin: Identifiable, Equatable {
 
 /// Everything the playback inspector draws that does not change as the audio plays.
 struct PlaybackDeckContent: Equatable {
-    var kicker = "Saved conversation"
-    var title = ""
-    var subtitle = ""
     /// The length of the platter's turn, in seconds.
     var duration: Double = 1
     var arcs: [PlaybackSpeakerArc] = []
@@ -48,6 +45,13 @@ struct PlaybackDeckContent: Equatable {
     /// False when no audio was kept: the platter still shows the recording, and cannot play it.
     var hasAudio = true
     var marks = 0
+    /// Whether times read `04:10`, as on a meeting's page, or `4:10`, as in a conversation. The deck
+    /// follows the page beside it.
+    var paddedClock = false
+
+    func clock(_ seconds: Double) -> String {
+        paddedClock ? MeetingFormatting.clock(seconds) : AmbientFormat.clock(seconds)
+    }
 
     /// Speaker arcs for a transcript: each turn in its speaker's colour, neighbouring turns of
     /// one speaker joined, in seconds from `origin`.
@@ -89,9 +93,9 @@ struct PlaybackDeckActions {
     var deleteAttachment: (AmbientLocalAttachment) -> Void = { _ in }
 }
 
-/// The playback inspector beside a saved conversation or meeting: a platter that is the whole
-/// recording, its readout, and Play, Back 15s, Mark and Drop File, in the style chosen in
-/// Settings.
+/// The playback inspector beside a saved conversation or meeting, in the style chosen in Settings.
+/// The hub plays and pauses, the platter scrubs, the glass keeps the time, and the keys skip,
+/// change speed, mark and attach. The page beside it carries the title, so the deck does not.
 struct PlaybackHardwareDeck: View {
     let deck: DeckTheme
     let content: PlaybackDeckContent
@@ -105,7 +109,6 @@ struct PlaybackHardwareDeck: View {
     var privacy: AmbientLocalAttachmentPrivacy = .open
     var photoPreviewImages: [String: NSImage] = [:]
     var attachmentPreviewImages: [String: NSImage] = [:]
-    var dropTargeted = false
 
     static let skipSeconds: Double = 15
 
@@ -118,134 +121,93 @@ struct PlaybackHardwareDeck: View {
     var body: some View {
         let head = head
         VStack(spacing: 0) {
-            VStack(alignment: .leading, spacing: 5) {
-                DeckLegend(content.kicker, size: 8.5, color: deck.engrave, weight: .semibold)
-                Text(content.title)
-                    .font(.deckUI(16, .semibold))
-                    .foregroundStyle(deck.ink)
-                    .lineLimit(1)
-                Text(content.subtitle)
-                    .font(.deckUI(11.5))
-                    .foregroundStyle(deck.ink2)
-                    .lineLimit(1)
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.horizontal, 20)
-            .padding(.top, 16)
-
+            Spacer(minLength: 12)
             PlaybackScrubPlatter(
-                deck: deck, content: content, head: head, playing: playing, rate: player.playbackRate,
+                deck: deck, content: content, head: head, playing: playing, loading: isThis && player.isLoading,
                 privacy: privacy, photoPreviewImages: photoPreviewImages,
                 attachmentPreviewImages: attachmentPreviewImages, actions: actions)
-            .frame(width: 412, height: 372)
-
+            .frame(width: 412, height: 384)
+            Spacer(minLength: 12)
             readout(head: head)
-
-            Spacer(minLength: 10)
-            DeckSeam(deck: deck)
-            keys(head: head)
-                .padding(.horizontal, 20)
-                .padding(.top, 11)
-                .padding(.bottom, 13)
+            Spacer(minLength: 20).frame(maxHeight: 36)
+            keys
+                .padding(.horizontal, deck.style == .teComposer ? 16 : 20)
+                .padding(.bottom, 24)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(deck.chassis)
     }
 
-    /// `1.0×`, `1.5×`.
-    private var rateLabel: String { PlaybackScrubPlatter.rateText(player.playbackRate) }
-
     private func clockText(_ head: Double) -> String {
-        "\(DeckClock.elapsed(head)) / \(DeckClock.elapsed(content.duration))"
+        "\(content.clock(head)) / \(content.clock(content.duration))"
     }
 
-    private var jog: DeckJogDial.Actions {
-        DeckJogDial.Actions(
-            left: .init(symbol: "backward.end.fill", help: "Back 15 seconds", enabled: content.hasAudio) {
-                actions.skip(-Self.skipSeconds)
-            },
-            up: .init(symbol: "plus", help: "Playback speed", enabled: content.hasAudio, action: actions.cycleRate),
-            right: .init(symbol: "forward.end.fill", help: "Forward 15 seconds", enabled: content.hasAudio) {
-                actions.skip(Self.skipSeconds)
-            },
-            down: .init(symbol: "minus", help: "Back to the start", enabled: content.hasAudio) { actions.seek(0, true) },
-            hub: .init(
-                symbol: playing ? "pause.fill" : "play.fill", help: playing ? "Pause" : "Play",
-                enabled: content.hasAudio, action: actions.togglePlay))
-    }
+    /// `1×`, `1.25×`, `1.5×`.
+    static func rateText(_ rate: Float) -> String { String(format: "%g×", rate) }
 
-    /// The clock under the platter: a dot-matrix pill and jog dial on Alabaster, a black glass
-    /// strip with the played waveform on the other two.
+    /// The clock under the platter: a dot-matrix pill on Alabaster, black glass with the played
+    /// waveform on the other two.
     @ViewBuilder private func readout(head: Double) -> some View {
         switch deck.style {
         case .alabaster:
-            DeckPillAndDial(deck: deck, text: clockText(head), pillWidth: 206, pitch: 2.5, dial: jog)
+            DeckPill(deck: deck, text: clockText(head), pillWidth: 300)
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel("\(DeckClock.elapsed(head)) of \(DeckClock.elapsed(content.duration))")
         case .monolith, .teComposer:
-            HStack(spacing: 12) {
-                DeckOLED(radius: deck.style == .monolith ? 9 : 12) {
-                    HStack(spacing: 12) {
-                        Text(clockText(head))
-                            .font(.deckMono(13, .medium))
-                            .foregroundStyle(DeckLamp.screenInk)
-                            .lineLimit(1)
-                            .fixedSize()
-                        DeckLevelBars(
-                            levels: isThis ? player.waveformBins : [], color: DeckLamp.screenInk,
-                            played: content.duration > 0 ? head / content.duration : 0)
-                        .frame(height: 22)
-                    }
-                    .padding(.horizontal, 14)
-                    .frame(maxHeight: .infinity)
+            DeckOLED(radius: deck.style == .monolith ? 10 : 12) {
+                HStack(spacing: 14) {
+                    // Holds the width of the longest time, so the waveform does not move as it counts.
+                    DeckLegend(content.clock(content.duration), size: 13, color: .clear)
+                        .overlay(alignment: .leading) {
+                            DeckLegend(content.clock(head), size: 13, color: DeckLamp.screenInk)
+                        }
+                    DeckLevelBars(
+                        levels: isThis ? player.waveformBins : [], color: DeckLamp.screenInk,
+                        played: content.duration > 0 ? head / content.duration : 0)
+                    .frame(height: 22)
+                    DeckLegend(content.clock(content.duration), size: 13, color: DeckLamp.screenInk.opacity(0.5))
                 }
-                .frame(height: 58)
-                DeckJogDial(deck: deck, size: 62, actions: jog)
+                .padding(.horizontal, 16)
+                .frame(maxHeight: .infinity)
             }
-            .padding(.horizontal, 20)
+            .frame(height: 50)
+            .padding(.horizontal, deck.style == .teComposer ? 16 : 24)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("\(DeckClock.elapsed(head)) of \(DeckClock.elapsed(content.duration))")
         }
     }
 
-    @ViewBuilder private func keys(head: Double) -> some View {
-        let at = "At \(DeckClock.elapsed(head))"
-        let marks = content.marks == 0 ? "No marks" : "\(content.marks) \(content.marks == 1 ? "mark" : "marks")"
-        if deck.style == .monolith {
-            HStack(spacing: 0) {
-                DeckRoundKey(
-                    deck: deck, label: playing ? "Pause" : "Play", symbol: playing ? "pause.fill" : "play.fill",
-                    led: DeckLamp.orange, ledOn: playing, size: 46, help: playing ? "Pause" : "Play",
-                    enabled: content.hasAudio, action: actions.togglePlay)
-                Spacer(minLength: 0)
-                DeckRoundKey(
-                    deck: deck, label: "−15s", symbol: "gobackward.15", led: DeckLamp.amber, ledOn: false, size: 46,
-                    help: "Back 15 seconds", enabled: content.hasAudio) { actions.skip(-Self.skipSeconds) }
-                Spacer(minLength: 0)
-                DeckRoundKey(
-                    deck: deck, label: "Mark", symbol: "bookmark", led: DeckLamp.amber, ledOn: content.marks > 0,
-                    size: 46, help: "Bookmark what is under the playhead", action: actions.mark)
-                Spacer(minLength: 0)
-                DeckRoundKey(
-                    deck: deck, label: "Drop File", symbol: "tray.and.arrow.down", led: DeckLamp.green,
-                    ledOn: dropTargeted, size: 46, help: "Attach a file at the playhead. You can also drop it on the deck",
-                    action: actions.chooseFiles)
+    private var deckKeys: [DeckKey] {
+        let rate = Self.rateText(player.playbackRate)
+        return [
+            DeckKey(
+                label: "Back", spoken: "Back 15 seconds", symbol: "gobackward.15", help: "Back 15 seconds",
+                enabled: content.hasAudio) { actions.skip(-Self.skipSeconds) },
+            DeckKey(
+                label: "Forward", spoken: "Forward 15 seconds", symbol: "goforward.15", help: "Forward 15 seconds",
+                enabled: content.hasAudio) { actions.skip(Self.skipSeconds) },
+            DeckKey(
+                label: "Speed", spoken: "Playback speed, \(rate)", symbol: "speedometer", face: rate,
+                help: "Playback speed", enabled: content.hasAudio, action: actions.cycleRate),
+            DeckKey(
+                label: "Mark",
+                spoken: content.marks == 0 ? "Mark" : "Mark, \(content.marks) \(content.marks == 1 ? "mark" : "marks")",
+                symbol: "bookmark", help: "Bookmark what is under the playhead", action: actions.mark),
+            DeckKey(
+                label: "Attach", spoken: "Attach a file at the playhead", symbol: "paperclip",
+                help: "Attach a file at the playhead, or drop it on the deck", action: actions.chooseFiles),
+        ]
+    }
+
+    @ViewBuilder private var keys: some View {
+        if deck.style == .teComposer {
+            HStack(spacing: 7) {
+                ForEach(Array(deckKeys.enumerated()), id: \.offset) { _, key in
+                    DeckPad(deck: deck, key: key, height: 60)
+                }
             }
-            .padding(.horizontal, 14)
         } else {
-            HStack(alignment: .bottom, spacing: 9) {
-                DeckPad(
-                    deck: deck, label: playing ? "Pause" : "Play", symbol: playing ? "pause.fill" : "play.fill",
-                    tone: .orange, led: DeckLamp.orange, ledOn: playing, sub: rateLabel, height: 58,
-                    help: playing ? "Pause" : "Play", enabled: content.hasAudio, action: actions.togglePlay)
-                DeckPad(
-                    deck: deck, label: "−15s", symbol: "gobackward.15", led: DeckLamp.amber, ledOn: false,
-                    sub: "Back", height: 58, help: "Back 15 seconds", enabled: content.hasAudio
-                ) { actions.skip(-Self.skipSeconds) }
-                DeckPad(
-                    deck: deck, label: "Mark", symbol: "bookmark", led: DeckLamp.amber, ledOn: content.marks > 0,
-                    sub: marks, height: 58, help: "Bookmark what is under the playhead", action: actions.mark)
-                DeckPad(
-                    deck: deck, label: "Drop File", symbol: "tray.and.arrow.down", tone: deck.dark ? .ivory : .ink,
-                    led: DeckLamp.green, ledOn: dropTargeted, sub: at, height: 58,
-                    help: "Attach a file at the playhead. You can also drop it on the deck", action: actions.chooseFiles)
-            }
+            DeckRoundKeyRow(deck: deck, keys: deckKeys, size: 46)
         }
     }
 }
@@ -259,7 +221,7 @@ struct PlaybackScrubPlatter: View {
     /// The playhead, in seconds from the start of the turn.
     let head: Double
     let playing: Bool
-    let rate: Float
+    var loading = false
     var privacy: AmbientLocalAttachmentPrivacy = .open
     var photoPreviewImages: [String: NSImage] = [:]
     var attachmentPreviewImages: [String: NSImage] = [:]
@@ -272,7 +234,8 @@ struct PlaybackScrubPlatter: View {
     static let discRadius: CGFloat = 117
     static let hubRadius: CGFloat = 42
     static let pinRadius: CGFloat = 146
-    static let laneStep: CGFloat = 30
+    /// The ring a line follows from a pin's time to where the pin stands.
+    static let leaderRadius: CGFloat = 123
 
     private var shownHead: Double { dragTime ?? head }
     private var headAngle: Double { RotaryScrubMath.angle(forTime: shownHead, duration: content.duration) }
@@ -290,6 +253,8 @@ struct PlaybackScrubPlatter: View {
         let placed = RotaryScrubMath.place(content.pins.map(\.math), duration: content.duration)
         let byId = Dictionary(content.pins.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
         let headAngle = headAngle
+        let separation = RotaryScrubMath.separation(count: placed.count)
+        let pinSize = Self.pinSize(separation: separation)
         ZStack {
             Circle()
                 .fill(
@@ -326,23 +291,34 @@ struct PlaybackScrubPlatter: View {
                         radius: 90, from: from + inset, to: max(from + inset + 0.4, to - inset),
                         arc.color.opacity(arc.start <= shownHead ? 1 : 0.38), width: 4)
                 }
-                dial.arc(radius: 76, from: 0, to: 360, Color.black.opacity(0.6), width: 1)
-                dial.arc(radius: 58, from: 0, to: 360, Color.black.opacity(0.6), width: 1)
+                dial.arc(radius: 67, from: 0, to: 360, Color.black.opacity(0.6), width: 1)
                 dial.tick(headAngle, from: 44, to: 113, DeckLamp.orange, width: 2)
                 let stem = deck.dark ? Color.white : Color.black
                 for pin in placed {
-                    let reach = Self.pinRadius + CGFloat(pin.lane) * Self.laneStep - 17
-                    dial.tick(pin.degrees, from: 119, to: reach, stem.opacity(0.34), width: 1)
+                    let line = stem.opacity(0.3)
+                    // The short way round, so a pin moved across twelve o'clock leads back across it.
+                    var turn = pin.shown - pin.degrees
+                    if turn > 180 { turn -= 360 }
+                    if turn < -180 { turn += 360 }
+                    dial.tick(pin.degrees, from: 119, to: Self.leaderRadius, line, width: 1)
+                    if abs(turn) > 0.5 {
+                        dial.arc(
+                            radius: Self.leaderRadius, from: min(pin.degrees, pin.degrees + turn),
+                            to: max(pin.degrees, pin.degrees + turn), line, width: 1)
+                    }
+                    dial.tick(pin.shown, from: Self.leaderRadius, to: Self.pinRadius - pinSize / 2, line, width: 1)
                     dial.dot(pin.degrees, radius: 117, size: 3.5, stem.opacity(0.5))
                 }
             }
+            .accessibilityHidden(true)
             // The disc is the scrub surface: everything from the hub out to the rim.
             Circle()
                 .fill(Color.white.opacity(0.001))
                 .frame(width: Self.discRadius * 2, height: Self.discRadius * 2)
                 .contentShape(Circle())
                 .gesture(scrub)
-                .help(content.hasAudio ? "Drag round the platter, or click, to move the playhead" : "No audio was kept for this recording")
+                .help(content.hasAudio ? "Drag to scrub" : "No audio was kept for this recording")
+                .contextMenu { Button("Back to Start") { actions.seek(0, true) }.disabled(!content.hasAudio) }
                 .accessibilityElement()
                 .accessibilityLabel("Playback position")
                 .accessibilityValue("\(DeckClock.elapsed(shownHead)) of \(DeckClock.elapsed(content.duration))")
@@ -350,16 +326,20 @@ struct PlaybackScrubPlatter: View {
                     guard content.hasAudio else { return }
                     actions.skip(direction == .increment ? PlaybackHardwareDeck.skipSeconds : -PlaybackHardwareDeck.skipSeconds)
                 }
+                .accessibilityAction(named: "Back to start") { if content.hasAudio { actions.seek(0, true) } }
             grip(headAngle)
             hub
             ForEach(placed) { pin in
                 if let info = byId[pin.id] {
-                    let radius = Self.pinRadius + CGFloat(pin.lane) * Self.laneStep
                     pinView(info)
-                        .offset(offset(radius, pin.degrees))
-                    DeckLegend(DeckClock.elapsed(info.time), size: 7.5, color: deck.engrave, weight: .semibold)
-                        .offset(offset(Self.labelRadius(radius, pin.degrees), pin.degrees))
-                        .allowsHitTesting(false)
+                        .scaleEffect(pinSize / Self.fullPinSize)
+                        .offset(offset(Self.pinRadius, pin.shown))
+                    if separation >= Self.labelSeparation {
+                        DeckLegend(content.clock(info.time), size: 10, color: deck.engrave)
+                            .offset(offset(Self.labelRadius(pin.shown), pin.shown))
+                            .allowsHitTesting(false)
+                            .accessibilityHidden(true)
+                    }
                 }
             }
         }
@@ -370,13 +350,19 @@ struct PlaybackScrubPlatter: View {
         }
     }
 
-    /// `1.0×`, `1.25×`, `1.5×`.
-    static func rateText(_ rate: Float) -> String {
-        String(format: (rate * 10).rounded() == rate * 10 ? "%.1f×" : "%.2f×", rate)
+    static let fullPinSize: CGFloat = 32
+    /// Pins closer together than this keep their time in a tooltip: there is no room to print it.
+    static let labelSeparation: Double = 14
+
+    /// How large a pin is drawn when neighbours stand `separation` degrees apart: full size, or
+    /// smaller when a very long list has to share the rim, always with air between two.
+    static func pinSize(separation: Double) -> CGFloat {
+        let chord = 2 * pinRadius * CGFloat(sin(separation / 2 * .pi / 180))
+        return min(fullPinSize, max(6, chord - 4))
     }
 
     /// Far enough out that a label clears its pin whichever side of the dial it is on.
-    static func labelRadius(_ pinRadius: CGFloat, _ degrees: Double) -> CGFloat {
+    static func labelRadius(_ degrees: Double) -> CGFloat {
         let a = degrees * .pi / 180
         return pinRadius + 21 + 16 * CGFloat(abs(sin(a))) + 5 * CGFloat(abs(cos(a)))
     }
@@ -422,36 +408,39 @@ struct PlaybackScrubPlatter: View {
             .allowsHitTesting(false)
     }
 
+    /// The hub is the one play key.
     private var hub: some View {
         Button(action: actions.togglePlay) {
             ZStack {
                 Circle().fill(Color.black).frame(width: 84, height: 84)
                 Circle()
-                    .fill(RadialGradient(colors: [Color.white, Color(deckHex: 0xE6E6E2)], center: .center, startRadius: 6, endRadius: 38))
-                    .frame(width: 70, height: 70)
-                    .shadow(color: Color.white.opacity(0.3), radius: 10)
-                VStack(spacing: 4) {
+                    .fill(LinearGradient(colors: [Color.white, Color(deckHex: 0xE8E8E5)], startPoint: .top, endPoint: .bottom))
+                    .frame(width: 72, height: 72)
+                if loading {
+                    ProgressView().controlSize(.small).environment(\.colorScheme, .light)
+                } else if content.hasAudio {
                     Image(systemName: playing ? "pause.fill" : "play.fill")
-                        .font(.system(size: 9, weight: .bold))
-                        .foregroundStyle(DeckLamp.orange)
-                    DeckLegend(
-                        content.hasAudio ? (playing ? "Playing" : "Paused") : "No audio", size: 8,
-                        color: Color(deckHex: 0x1C1C1C), weight: .bold)
-                    Text(Self.rateText(rate))
-                        .font(.deckMono(8.5))
-                        .foregroundStyle(Color(deckHex: 0x6C6C6A))
+                        .font(.system(size: 22, weight: .medium))
+                        .foregroundStyle(playing ? DeckLamp.orange : Color(deckHex: 0x1C1C1C))
+                        .offset(x: playing ? 0 : 1.5)
                 }
             }
             .contentShape(Circle())
         }
         .buttonStyle(DeckGlyphButtonStyle())
         .disabled(!content.hasAudio)
+        .overlay {
+            // Over the dimmed hub, not dimmed with it.
+            if !content.hasAudio {
+                DeckLegend("No audio", size: 11, color: .white).allowsHitTesting(false).accessibilityHidden(true)
+            }
+        }
         .help(content.hasAudio ? (playing ? "Pause" : "Play") : "No audio was kept for this recording")
-        .accessibilityLabel(playing ? "Pause" : "Play")
+        .accessibilityLabel(content.hasAudio ? (playing ? "Pause" : "Play") : "No audio was kept for this recording")
     }
 
     @ViewBuilder private func pinView(_ pin: PlaybackPin) -> some View {
-        let time = DeckClock.elapsed(pin.time)
+        let time = content.clock(pin.time)
         switch pin.content {
         case .mark:
             Button { actions.seek(pin.time, true) } label: {
@@ -548,8 +537,7 @@ struct PlaybackDeckColumn: View {
                         PlaybackHardwareDeck(
                             deck: deck, content: content, actions: actions, player: player, clock: player.clock,
                             platterTime: platterTime, isThis: isThis, privacy: privacy,
-                            photoPreviewImages: photoPreviewImages, attachmentPreviewImages: attachmentPreviewImages,
-                            dropTargeted: dropTargeted)
+                            photoPreviewImages: photoPreviewImages, attachmentPreviewImages: attachmentPreviewImages)
                     }
                 }
                 .frame(width: style.playbackDesignSize.width * scale)
@@ -584,12 +572,6 @@ struct SavedMeetingPlaybackDeck: View {
     let onReveal: (Double) -> Void
     let onOpenPhoto: (AmbientSyncedPhoto) -> Void
 
-    private static let subtitleDate: DateFormatter = {
-        let formatter = DateFormatter()
-        formatter.dateFormat = "EEE, MMM d · h:mm a"
-        return formatter
-    }()
-
     private var isThis: Bool { audioPlayer.sessionId == doc.id }
     private var started: Date? { PageLoading.parseISO8601Date(doc.createdAt) }
 
@@ -605,15 +587,7 @@ struct SavedMeetingPlaybackDeck: View {
         var order: [String: Int] = [:]
         for seg in doc.segments where order[seg.speakerId] == nil { order[seg.speakerId] = order.count }
         var content = PlaybackDeckContent()
-        content.kicker = "Saved meeting"
-        content.title = doc.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Meeting" : doc.title
-        var parts: [String] = []
-        if let started { parts.append(Self.subtitleDate.string(from: started)) }
-        parts.append(MeetingFormatting.clock(duration))
-        if !order.isEmpty { parts.append("\(order.count) \(order.count == 1 ? "voice" : "voices")") }
-        let pinCount = moments.count + photos.count + mine.count
-        if pinCount > 0 { parts.append("\(pinCount) \(pinCount == 1 ? "pin" : "pins")") }
-        content.subtitle = parts.joined(separator: " · ")
+        content.paddedClock = true
         content.duration = duration
         content.arcs = PlaybackDeckContent.arcs(segments: doc.segments, origin: 0, duration: duration) { seg in
             MeetingSpeakerPalette.color(

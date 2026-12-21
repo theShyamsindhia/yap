@@ -116,6 +116,14 @@ public struct YapKeyboardPreferences: Codable, Equatable, Sendable {
     /// Go back from 123 to the letters after a space, Return or an apostrophe.
     public var autoReturnToLetters: Bool
 
+    // MARK: - Theme
+
+    /// What the letter keys look like. System Glass until the user picks another.
+    public var themeID: YapKeyboardThemeID
+    /// Whether that theme follows the field between its Light and its Dark, or is held to
+    /// one of them.
+    public var themeAppearance: YapKeyboardThemeAppearance
+
     // MARK: - Dictionary Reset
 
     /// Goes up by one each time "Reset Keyboard Dictionary" is used. The keyboard keeps the
@@ -126,7 +134,7 @@ public struct YapKeyboardPreferences: Codable, Equatable, Sendable {
 
     /// How many of the fields above are settings the user sees. The two that follow the
     /// dictionary reset are not.
-    public static let userConfigurableCount = 23
+    public static let userConfigurableCount = 25
 
     public init(
         autoCapitalization: Bool = true,
@@ -152,6 +160,8 @@ public struct YapKeyboardPreferences: Codable, Equatable, Sendable {
         autoListenOnKeyboardOpen: Bool = true,
         showToolbarExtras: Bool = true,
         autoReturnToLetters: Bool = true,
+        themeID: YapKeyboardThemeID = YapKeyboardThemeID.defaultTheme,
+        themeAppearance: YapKeyboardThemeAppearance = YapKeyboardThemeAppearance.defaultAppearance,
         dictionaryResetGeneration: Int = 0,
         dictionaryResetAt: Date? = nil
     ) {
@@ -178,6 +188,8 @@ public struct YapKeyboardPreferences: Codable, Equatable, Sendable {
         self.autoListenOnKeyboardOpen = autoListenOnKeyboardOpen
         self.showToolbarExtras = showToolbarExtras
         self.autoReturnToLetters = autoReturnToLetters
+        self.themeID = themeID
+        self.themeAppearance = themeAppearance
         self.dictionaryResetGeneration = dictionaryResetGeneration
         self.dictionaryResetAt = dictionaryResetAt
     }
@@ -217,6 +229,11 @@ public struct YapKeyboardPreferences: Codable, Equatable, Sendable {
         autoListenOnKeyboardOpen = flag(.autoListenOnKeyboardOpen, d.autoListenOnKeyboardOpen)
         showToolbarExtras = flag(.showToolbarExtras, d.showToolbarExtras)
         autoReturnToLetters = flag(.autoReturnToLetters, d.autoReturnToLetters)
+        // Saved before there were themes, or by a build with one this build does not have:
+        // System Glass, following the field.
+        themeID = (try? c.decodeIfPresent(YapKeyboardThemeID.self, forKey: .themeID)) ?? d.themeID
+        themeAppearance = (try? c.decodeIfPresent(YapKeyboardThemeAppearance.self, forKey: .themeAppearance))
+            ?? d.themeAppearance
         dictionaryResetGeneration = max(
             0,
             (try? c.decodeIfPresent(Int.self, forKey: .dictionaryResetGeneration)) ?? d.dictionaryResetGeneration

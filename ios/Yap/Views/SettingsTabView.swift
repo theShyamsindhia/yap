@@ -72,6 +72,8 @@ struct SettingsTabView: View {
             KeyboardSettingsView()
         case .keyboardSandbox:
             KeyboardSandboxView()
+        case .keyboardThemes:
+            KeyboardThemePickerView()
         case .vibes:
             VibesSettingsView()
         case .macSync:

@@ -41,6 +41,8 @@ final class YapBuild8SettingsTests: XCTestCase {
             XCTAssertTrue(isOn)
         }
         XCTAssertEqual(prefs.defaultDeckMode, .voice)
+        XCTAssertEqual(prefs.themeID, .systemGlass)
+        XCTAssertEqual(prefs.themeAppearance, .automatic)
         XCTAssertEqual(
             prefs.autoListenOnKeyboardOpen, YapSettings().autoListenOnKeyboardAppear,
             "the same default as the setting it took over from"
@@ -61,11 +63,14 @@ final class YapBuild8SettingsTests: XCTestCase {
             "keyboardClicks", "hapticFeedbackEnabled", "hapticKeyPress", "hapticModifiers", "hapticTrackpad",
             "keyPressCallouts", "spacebarTrackpad", "longPressAlternates", "slideChords",
             "glideTyping", "gboardGestures",
-            "defaultDeckMode", "autoListenOnKeyboardOpen", "showToolbarExtras", "autoReturnToLetters"
+            "defaultDeckMode", "autoListenOnKeyboardOpen", "showToolbarExtras", "autoReturnToLetters",
+            "themeID", "themeAppearance"
         ]
         XCTAssertEqual(settings.count, YapKeyboardPreferences.userConfigurableCount)
         XCTAssertEqual(Set(object.keys), settings.union(["dictionaryResetGeneration"]), "a nil date is left out")
         XCTAssertEqual(object["defaultDeckMode"] as? String, "voice")
+        XCTAssertEqual(object["themeID"] as? String, "systemGlass")
+        XCTAssertEqual(object["themeAppearance"] as? String, "automatic")
     }
 
     func testKeyboardPreferencesRoundTripWithEverySettingChanged() throws {
@@ -76,7 +81,8 @@ final class YapBuild8SettingsTests: XCTestCase {
             hapticTrackpad: false, keyPressCallouts: false, spacebarTrackpad: false, longPressAlternates: false,
             slideChords: false, glideTyping: false, gboardGestures: false, defaultDeckMode: .abc,
             autoListenOnKeyboardOpen: false, showToolbarExtras: false,
-            autoReturnToLetters: false, dictionaryResetGeneration: 4, dictionaryResetAt: Date(timeIntervalSince1970: 1_800_000_000)
+            autoReturnToLetters: false, themeID: .bramsOrange, themeAppearance: .light,
+            dictionaryResetGeneration: 4, dictionaryResetAt: Date(timeIntervalSince1970: 1_800_000_000)
         )
         XCTAssertFalse(changed.isAtDefaults)
         let encoder = JSONEncoder()

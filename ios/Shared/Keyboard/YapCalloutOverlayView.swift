@@ -342,6 +342,8 @@ public final class YapCalloutOverlayView: UIView {
         var string: String = ""
         var pointSize: CGFloat = -1
         var weight: UIFont.Weight = .regular
+        /// The theme's face: the system's, or its monospaced one on Blueprint.
+        var design: YapKeycapLegendDesign = .system
         var color: UIColor = .clear
         var scale: CGFloat = -1
         var frame: CGRect = .null
@@ -350,10 +352,13 @@ public final class YapCalloutOverlayView: UIView {
     private struct FontKey: Hashable {
         var pointSize: CGFloat
         var weight: UIFont.Weight
+        var design: YapKeycapLegendDesign
     }
 
     private struct CachedFont {
         let ctFont: CTFont
+        /// The size the face is really set at: a monospaced legend is a little smaller.
+        let pointSize: CGFloat
         let lineHeight: CGFloat
     }
 
@@ -634,11 +639,12 @@ public final class YapCalloutOverlayView: UIView {
         glyph.isWrapped = false
     }
 
+    /// The theme's legend font at this size, made once and kept.
     private func cachedFont(pointSize: CGFloat, weight: UIFont.Weight) -> CachedFont {
-        let key = FontKey(pointSize: pointSize, weight: weight)
+        let key = FontKey(pointSize: pointSize, weight: weight, design: palette.theme.legendDesign)
         if let existing = fontCache[key] { return existing }
-        let font = UIFont.systemFont(ofSize: pointSize, weight: weight)
-        let entry = CachedFont(ctFont: font as CTFont, lineHeight: ceil(font.lineHeight))
+        let font = palette.legendFont(ofSize: pointSize, weight: weight)
+        let entry = CachedFont(ctFont: font as CTFont, pointSize: font.pointSize, lineHeight: ceil(font.lineHeight))
         fontCache[key] = entry
         return entry
     }
@@ -652,6 +658,7 @@ public final class YapCalloutOverlayView: UIView {
         color: UIColor
     ) {
         let weight = palette.fontWeight
+        let design = palette.theme.legendDesign
         let scale = displayScale
         let font = cachedFont(pointSize: style.pointSize, weight: weight)
         let targetFrame = CGRect(
@@ -664,6 +671,7 @@ public final class YapCalloutOverlayView: UIView {
             string: string,
             pointSize: style.pointSize,
             weight: weight,
+            design: design,
             color: color,
             scale: scale,
             frame: targetFrame
@@ -671,9 +679,9 @@ public final class YapCalloutOverlayView: UIView {
         if layer.isHidden { layer.isHidden = false }
         if cache == next { return }
         if cache.scale != scale { layer.contentsScale = scale }
-        if cache.pointSize != style.pointSize || cache.weight != weight {
+        if cache.pointSize != style.pointSize || cache.weight != weight || cache.design != design {
             layer.font = font.ctFont
-            layer.fontSize = style.pointSize
+            layer.fontSize = font.pointSize
         }
         if cache.color != color { layer.foregroundColor = color.cgColor }
         if cache.string != string { layer.string = string }

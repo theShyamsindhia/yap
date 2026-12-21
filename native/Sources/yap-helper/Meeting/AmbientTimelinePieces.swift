@@ -25,6 +25,15 @@ struct AmbientTimelinePreview {
     var syncedPhotos: [AmbientSyncedPhoto] = []
     /// Thumbnails for those photos by photo id, so a preview never decodes a file either.
     var photoImages: [String: NSImage] = [:]
+    /// Files dropped, snapped or grabbed on this Mac, so a preview shows them without reading disk.
+    var localAttachments: [AmbientLocalAttachment] = []
+    /// Thumbnails for those attachments by attachment id.
+    var attachmentImages: [String: NSImage] = [:]
+    /// How many attachments the Ambient Vault is said to withhold in this preview.
+    var withheldAttachments = 0
+    /// Fixed state for the hardware deck beside the timeline. Nil hides nothing: the deck then
+    /// reads the store as the running app does.
+    var deck: AmbientDeckPreview? = nil
 }
 
 /// A request to open a moment and start playing at one transcript time (a saved quote, a scrubber tap).
@@ -1223,6 +1232,16 @@ struct AmbientDayScrubber: View {
                 .help("\(AmbientFormat.time.string(from: p.capturedAt)) · \(p.kindLabel)")
                 .accessibilityLabel("\(p.kindLabel) at \(AmbientFormat.time.string(from: p.capturedAt))")
                 .offset(x: x(p.capturedAt) - 3.5, y: Self.baselineY - 8.5)
+        case .attachment(let a):
+            // Something attached on this Mac that no moment holds: the same small dot.
+            Circle()
+                .fill(secondaryAccentColor ?? VibePalette.mood(.neutral, scheme))
+                .frame(width: 3, height: 3)
+                .frame(width: 7, height: 9)
+                .contentShape(Rectangle())
+                .help("\(AmbientFormat.time.string(from: a.capturedAt)) · \(a.kindLabel)")
+                .accessibilityLabel("\(a.kindLabel) at \(AmbientFormat.time.string(from: a.capturedAt))")
+                .offset(x: x(a.capturedAt) - 3.5, y: Self.baselineY - 8.5)
         case .quiet:
             EmptyView()
         }

@@ -172,6 +172,8 @@ enum AmbientTimelineItem: Identifiable, Equatable, Sendable {
     /// A photo from a paired iPhone that no moment holds: taken in silence, or before the
     /// episode it belongs to had committed its first slice.
     case photo(AmbientSyncedPhoto)
+    /// A file dropped on this Mac, a camera snap or a screen grab that no moment holds.
+    case attachment(AmbientLocalAttachment)
 
     var id: String {
         switch self {
@@ -180,6 +182,7 @@ enum AmbientTimelineItem: Identifiable, Equatable, Sendable {
         case .quiet(let q): return q.id
         case .meeting(let r): return "mtg-\(r.id)"
         case .photo(let p): return "p-\(p.id)"
+        case .attachment(let a): return "a-\(a.id)"
         }
     }
 
@@ -200,6 +203,7 @@ enum AmbientTimelineItem: Identifiable, Equatable, Sendable {
         case .quiet(let q): return q.start
         case .meeting(let r): return AmbientTimelineStore.meetingSpan(of: r).lowerBound
         case .photo(let p): return p.capturedAt
+        case .attachment(let a): return a.capturedAt
         }
     }
 
@@ -210,6 +214,7 @@ enum AmbientTimelineItem: Identifiable, Equatable, Sendable {
         case .quiet(let q): return q.end
         case .meeting(let r): return AmbientTimelineStore.meetingSpan(of: r).upperBound
         case .photo(let p): return p.capturedAt
+        case .attachment(let a): return a.capturedAt
         }
     }
 }
@@ -225,6 +230,8 @@ struct AmbientDayStats: Equatable, Sendable {
     /// Photos from a paired iPhone that day: those on the rail and those inside its moments,
     /// each counted once.
     var photos: Int = 0
+    /// Files dropped on this Mac, camera snaps and screen grabs that day, each counted once.
+    var attachments: Int = 0
 }
 
 enum AmbientTimelineStore {
@@ -416,12 +423,14 @@ enum AmbientTimelineStore {
         moments: [AmbientTimelineMoment],
         cues: [AmbientTimelineCue],
         photos: [AmbientSyncedPhoto] = [],
+        attachments: [AmbientLocalAttachment] = [],
         calendar: Calendar = .current
     ) -> [Date] {
         var days = Set<Date>()
         for m in moments { days.insert(calendar.startOfDay(for: m.start)) }
         for c in cues { days.insert(calendar.startOfDay(for: c.at)) }
         for p in photos { days.insert(calendar.startOfDay(for: p.capturedAt)) }
+        for a in attachments where !a.isMeetings { days.insert(calendar.startOfDay(for: a.capturedAt)) }
         return days.sorted(by: >)
     }
 
@@ -480,6 +489,7 @@ enum AmbientTimelineStore {
         cues: [AmbientTimelineCue],
         meetings: [MeetingSessionRecord] = [],
         photos: [AmbientSyncedPhoto] = [],
+        attachments: [AmbientLocalAttachment] = [],
         calendar: Calendar = .current,
         quietThreshold: TimeInterval = quietGapThreshold
     ) -> [AmbientTimelineItem] {
@@ -487,6 +497,11 @@ enum AmbientTimelineStore {
         var base: [AmbientTimelineItem] = []
         for p in standalonePhotos(on: dayStart, from: photos, moments: moments, calendar: calendar) {
             base.append(.photo(p))
+        }
+        // What was attached on this Mac that no moment holds stands on the rail the same way.
+        let attachedToday = attachments.filter { calendar.isDate($0.capturedAt, inSameDayAs: dayStart) }
+        for a in attachmentIndex(attachments: attachedToday, moments: moments).standalone {
+            base.append(.attachment(a))
         }
         for m in moments where calendar.isDate(m.start, inSameDayAs: dayStart) {
             base.append(.moment(m))
@@ -507,15 +522,19 @@ enum AmbientTimelineStore {
     /// The day's totals. `photosByMoment` (see `photoIndex`) adds the photos shown inside the
     /// day's moments to the ones standing on its rail.
     static func stats(
-        for items: [AmbientTimelineItem], photosByMoment: [String: [AmbientSyncedPhoto]] = [:]
+        for items: [AmbientTimelineItem], photosByMoment: [String: [AmbientSyncedPhoto]] = [:],
+        attachmentsByMoment: [String: [AmbientLocalAttachment]] = [:]
     ) -> AmbientDayStats {
         var s = AmbientDayStats()
         for item in items {
             switch item {
             case .photo:
                 s.photos += 1
+            case .attachment:
+                s.attachments += 1
             case .moment(let m):
                 s.photos += photosByMoment[m.id]?.count ?? 0
+                s.attachments += attachmentsByMoment[m.id]?.count ?? 0
                 s.moments += 1
                 s.speechSeconds += m.durationSeconds
                 s.openLoops += m.openLoops.count
@@ -562,7 +581,8 @@ enum AmbientTimelineStore {
         loopsURL: URL = AmbientOpenLoopStore.defaultURL,
         cuesURL: URL = cuesURL,
         mediaRoot: URL = PhoneSyncMedia.rootDirectory,
-        homeCovers: URL = PhoneSyncVibes.coversDirectory("home")
+        homeCovers: URL = PhoneSyncVibes.coversDirectory("home"),
+        attachmentsRoot: URL = AmbientLocalAttachmentStore.rootDirectory
     ) -> (loops: [AmbientOpenLoop], cues: [AmbientTimelineCue], media: PhoneSyncMediaFiles.Pruned) {
         MeetingRetentionManager.permanentlyDeleteSession(id: id, root: root)
         let loops = AmbientOpenLoopStore.prune(sessionIds: [id], in: loopsURL)
@@ -573,8 +593,11 @@ enum AmbientTimelineStore {
         environment.homeCovers = homeCovers
         // A photo with no session, taken within the slack of the moment, was shown inside it.
         // A picture that is a meeting's as well stays with its meeting and leaves Ambient.
-        let media = PhoneSyncMediaFiles.prune(
+        var media = PhoneSyncMediaFiles.prune(
             sessionIds: [id], within: span.map(photoSpan(around:)), environment: environment)
+        // What was dropped, snapped or grabbed on this Mac for the moment goes with it.
+        media.removedCount += AmbientLocalAttachmentStore.prune(
+            sessionIds: [id], within: span.map(photoSpan(around:)), root: attachmentsRoot)
         return (loops, cues, media)
     }
 }
@@ -615,7 +638,8 @@ enum AmbientOfflineForget {
         cuesURL: URL = AmbientTimelineStore.cuesURL,
         agentContextURL: URL = AmbientAgentContextBridge.recentMarkdownURL,
         mediaRoot: URL = PhoneSyncMedia.rootDirectory,
-        homeCovers: URL = PhoneSyncVibes.coversDirectory("home")
+        homeCovers: URL = PhoneSyncVibes.coversDirectory("home"),
+        attachmentsRoot: URL = AmbientLocalAttachmentStore.rootDirectory
     ) -> Int {
         AmbientAgentContextBridge.clear(at: agentContextURL)
         let records = MeetingStore.listSessions(root: root, activeSessionId: "")
@@ -635,8 +659,11 @@ enum AmbientOfflineForget {
         let since = target.cutoff
             ?? target.episodeStart?.addingTimeInterval(-AmbientTimelineStore.photoSlackSeconds)
         PhoneSyncMediaFiles.prune(sessionIds: target.ids, since: since, environment: environment)
+        AmbientLocalAttachmentStore.prune(sessionIds: target.ids, since: since, root: attachmentsRoot)
         for span in spans {
             PhoneSyncMediaFiles.prune(within: AmbientTimelineStore.photoSpan(around: span), environment: environment)
+            AmbientLocalAttachmentStore.prune(
+                within: AmbientTimelineStore.photoSpan(around: span), root: attachmentsRoot)
         }
         return target.ids.count
     }
@@ -852,6 +879,9 @@ enum AmbientTranscriptLine: Identifiable, Equatable {
     case cue(AmbientTimelineCue, time: Double)
     /// A photo a paired iPhone took during the moment, at the transcript time it was taken.
     case photo(AmbientSyncedPhoto, time: Double)
+    /// A file dropped on this Mac, a camera snap or a screen grab, at the transcript time it
+    /// was attached.
+    case attachment(AmbientLocalAttachment, time: Double)
 
     var id: String {
         switch self {
@@ -860,6 +890,7 @@ enum AmbientTranscriptLine: Identifiable, Equatable {
         case .sound(let run): return "s-\(run.id)"
         case .cue(let cue, _): return "c-\(cue.id)"
         case .photo(let photo, _): return "p-\(photo.id)"
+        case .attachment(let attachment, _): return "a-\(attachment.id)"
         }
     }
 
@@ -871,6 +902,7 @@ enum AmbientTranscriptLine: Identifiable, Equatable {
         case .sound(let run): return run.start
         case .cue(_, let time): return time
         case .photo(_, let time): return time
+        case .attachment(_, let time): return time
         }
     }
 
@@ -882,6 +914,15 @@ enum AmbientTranscriptLine: Identifiable, Equatable {
     var isPhoto: Bool {
         if case .photo = self { return true }
         return false
+    }
+
+    /// A photo from an iPhone or something attached on this Mac: a thing with a time of its
+    /// own, which can fall outside every turn.
+    var isVisual: Bool {
+        switch self {
+        case .photo, .attachment: return true
+        case .turn, .peerMuted, .sound, .cue: return false
+        }
     }
 }
 
@@ -901,7 +942,8 @@ extension AmbientTimelineStore {
         cues: [AmbientTimelineCue],
         sessionStart: Date,
         clock: AmbientMomentClock,
-        photos: [AmbientSyncedPhoto] = []
+        photos: [AmbientSyncedPhoto] = [],
+        attachments: [AmbientLocalAttachment] = []
     ) -> [AmbientTranscriptLine] {
         var lines: [AmbientTranscriptLine] = doc.segments.compactMap { seg in
             if seg.isPeerMuted {
@@ -917,6 +959,9 @@ extension AmbientTimelineStore {
         }
         lines += photos.sorted { ($0.capturedAt, $0.id) < ($1.capturedAt, $1.id) }.map { photo in
             .photo(photo, time: photoTime(for: photo, sessionStart: sessionStart, clock: clock))
+        }
+        lines += attachments.sorted { ($0.capturedAt, $0.id) < ($1.capturedAt, $1.id) }.map { attachment in
+            .attachment(attachment, time: attachmentTime(for: attachment, sessionStart: sessionStart, clock: clock))
         }
         // Stable: at equal times a note reads before the turn it was heard under.
         return lines.enumerated().sorted { a, b in
@@ -1131,20 +1176,25 @@ extension AmbientTimelineStore {
         segments: [MeetingSegment],
         photos: [AmbientSyncedPhoto],
         sessionStart: Date,
-        clock: AmbientMomentClock
+        clock: AmbientMomentClock,
+        attachments: [AmbientLocalAttachment] = []
     ) -> String {
-        var pending = photos
-            .map { (time: photoTime(for: $0, sessionStart: sessionStart, clock: clock), photo: $0) }
-            .sorted { $0.time != $1.time ? $0.time < $1.time : $0.photo.id < $1.photo.id }[...]
+        // Photos and what was attached on this Mac, each as one line at the time it has.
+        let visuals = photos.map {
+            (time: photoTime(for: $0, sessionStart: sessionStart, clock: clock), id: $0.id, line: $0.copyLine())
+        } + attachments.map {
+            (time: attachmentTime(for: $0, sessionStart: sessionStart, clock: clock), id: $0.id, line: $0.copyLine())
+        }
+        var pending = visuals.sorted { $0.time != $1.time ? $0.time < $1.time : $0.id < $1.id }[...]
         var out: [String] = []
         for seg in segments {
             while let next = pending.first, next.time < seg.start {
-                out.append(next.photo.copyLine())
+                out.append(next.line)
                 pending = pending.dropFirst()
             }
             out.append("\(doc.resolvedLabel(for: seg.speakerId)): \(seg.text)")
         }
-        out.append(contentsOf: pending.map { $0.photo.copyLine() })
+        out.append(contentsOf: pending.map(\.line))
         return out.joined(separator: "\n")
     }
 

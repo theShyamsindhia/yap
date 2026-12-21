@@ -131,6 +131,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     private let meetingHUD = MeetingHUD()
     private let speakImageController = SpeakImageController()
     private let quickRecapController = QuickRecapController()
+    /// The floating camera, screen-region and drop panel. Its camera runs only while it is open.
+    private let quickCaptureController = QuickCaptureController()
     /// On-demand ASR of audio Ambient has not committed yet; idle until Quick Catch-Up opens.
     private var quickRecapLiveTail: QuickRecapLiveTailTranscriber?
     private let editObserver = EditObserver()
@@ -506,6 +508,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         ambientController.applyConfig(config)
         ambientController.runLaunchMaintenance()
         store?.reloadSyncedMedia(ambientVaultOn: config.ambientEncryptWithSecureEnclave)
+        // What an interrupted attach or capture left half-written is cleared, off the main thread.
+        DispatchQueue.global(qos: .utility).async {
+            AmbientLocalAttachmentStore.sweep()
+            QuickCaptureScratch.sweep()
+        }
         runBackgroundDataMigrationsIfNeeded()
 
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
@@ -956,6 +963,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             self?.forgetAmbient(window)
         }
         store.onPinAmbientNow = { [weak self] in self?.pinAmbientNow() }
+        store.ambientMicLevelProvider = { [weak self] in self?.ambientController.micLevel ?? 0 }
+        store.onToggleQuickRecap = { [weak self] in self?.toggleQuickRecapFromHotkey() }
+        store.onToggleQuickCapture = { [weak self] in
+            guard let self, let store = self.store else { return }
+            self.quickCaptureController.toggle(store: store)
+        }
         store.onForgetAmbientMoment = { [weak self] id in
             self?.ambientSearch?.reset()
             self?.quickRecapLiveTail?.clearCache()
@@ -4105,6 +4118,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             }
         }
 
+        // Camera, screen region and dropped files, into the meeting being recorded or into Ambient.
+        if meetingController.isRecording || config.ambientEnabled {
+            let capture = menuItem(
+                quickCaptureController.isVisible ? "Close Quick Capture" : "Quick Capture…",
+                symbol: "camera.viewfinder", action: #selector(toggleQuickCaptureFromMenu))
+            capture.toolTip = "Snap the camera, grab part of the screen or drop files into what is being recorded"
+            menu.addItem(capture)
+        }
+
         if config.ambientEnabled {
             menu.addItem(.separator())
             let ambSnap = ambientController.snapshot
@@ -4589,7 +4611,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             let liveDraftNotes = self.store?.selectedMeetingId == doc.id ? (self.store?.selectedMeetingNotes ?? "") : ""
             // A room session stays even if this Mac heard nothing: the room's package upgrades it.
             if CollabSessionState.load(in: dir) == nil,
-               MeetingStore.isEmptySession(doc, in: dir, inMemoryNotes: liveDraftNotes) {
+               MeetingStore.isEmptySession(doc, in: dir, inMemoryNotes: liveDraftNotes),
+               !AmbientLocalAttachmentStore.hasAttachments(meetingId: doc.id) {
                 MeetingStore.discardSessionDirectory(dir)
                 self.forgetSyncedPhotos(ofMeeting: doc.id)
                 Log.info("meeting: discarded empty session \(doc.id) (0 words, no notes)")
@@ -5243,6 +5266,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         _ = startMeetingRecording(title: nil)
     }
 
+    @objc private func toggleQuickCaptureFromMenu() {
+        guard let store else { return }
+        quickCaptureController.toggle(store: store)
+    }
+
     @objc private func stopMeetingFromMenu() {
         stopMeetingRecording()
     }
@@ -5480,7 +5508,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     private func forgetSyncedPhotos(ofMeeting id: String) {
         DispatchQueue.global(qos: .utility).async { [weak self] in
             let pruned = MeetingSyncedPhotos.forgetMeeting(id: id)
-            guard pruned.changedMedia || pruned.withdrewDayCover else { return }
+            // What was dropped, snapped or grabbed on this Mac for the meeting goes with it.
+            let attachments = AmbientLocalAttachmentStore.pruneMeeting(id: id)
+            guard pruned.changedMedia || pruned.withdrewDayCover || attachments > 0 else { return }
             // A photo that went was an Ambient moment's too (a moment made a meeting, or one
             // that could not be handed over): `recent.md` stops telling of it.
             for moment in pruned.removedAmbientSessions.sorted() {
@@ -5687,6 +5717,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                     environment.root = PhoneSyncMedia.rootDirectory
                     PhoneSyncMediaFiles.moveMeetingPhotos(
                         from: Set(combined.sourceIds), to: combined.document.id, environment: environment)
+                    // So is what was dropped, snapped or grabbed on this Mac for them.
+                    AmbientLocalAttachmentStore.moveMeetings(
+                        offsets: combined.sourceOffsets, to: combined.document.id)
                 }
                 DispatchQueue.main.async {
                     guard let self else {

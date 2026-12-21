@@ -25,6 +25,10 @@ struct AmbientTimelineView: View {
 
     @ObservedObject var store: AppStore
     @ObservedObject private var navigation: AppStore.AmbientNavigationModel
+    /// Files dropped on this Mac, camera snaps and screen grabs.
+    @ObservedObject private var attachmentsModel: LocalAttachmentsModel
+    /// How long Ambient has been listening, for the deck's clock.
+    @ObservedObject private var deckSession: AmbientDeckSessionClock
     var isActiveTab: Bool = true
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -71,6 +75,15 @@ struct AmbientTimelineView: View {
     @State private var isGeneratingDayCover = false
     @State private var showDayCoverPopover = false
     @State private var lastObservedSpeechEndedAt: Date = .distantPast
+    /// The hardware look chosen in Settings: every open window follows a change at once.
+    @AppStorage(HardwareDeckStyle.storageKey) private var deckStyleRaw = HardwareDeckStyle.default.rawValue
+    /// The deck folded down to a rail by hand.
+    @AppStorage("yap.hardwareDeck.folded") private var deckFolded = false
+    /// The microphone's level, sampled only while the deck is on screen and Ambient is listening.
+    @StateObject private var levelFeed = DeckLevelFeed()
+    @State private var timelineDropTargeted = false
+    /// A row the deck's jog dial asked the stream to scroll to.
+    @State private var deckScrollTarget: String?
 
     private static let timeWidth: CGFloat = 66
     /// The node column between the time and the content. The hairline and every marker are
@@ -93,6 +106,8 @@ struct AmbientTimelineView: View {
     init(store: AppStore, isActiveTab: Bool = true) {
         _store = ObservedObject(wrappedValue: store)
         _navigation = ObservedObject(wrappedValue: store.ambientNavigation)
+        _attachmentsModel = ObservedObject(wrappedValue: store.attachments)
+        _deckSession = ObservedObject(wrappedValue: store.ambientDeckSession)
         self.isActiveTab = isActiveTab
         let state = TabActivityState()
         state.isActive = isActiveTab
@@ -141,6 +156,10 @@ struct AmbientTimelineView: View {
         var revision = ""
         /// Synced photos by the moment that holds them. Never those of a locked moment.
         var photos = AmbientPhotoIndex()
+        /// What was attached on this Mac, by the moment that holds it. Never a locked moment's.
+        var attachments = AmbientAttachmentIndex()
+        /// Today's moments, newest first, whichever day is in view: what the deck reads.
+        var todayMoments: [AmbientTimelineMoment] = []
     }
 
     private struct RowInfo {
@@ -173,6 +192,13 @@ struct AmbientTimelineView: View {
 
     private func previewImage(for photo: AmbientSyncedPhoto) -> NSImage? {
         store.ambientPreview?.photoImages[photo.id]
+    }
+
+    /// What was attached on this Mac inside `m`, oldest first. A moment that is sealed and not
+    /// unlocked shows none: not a name, not a thumbnail, not a count.
+    private func attachments(in m: AmbientTimelineMoment) -> [AmbientLocalAttachment] {
+        if m.record.isEncrypted, unlockedSession?.sessionId != m.id { return [] }
+        return page.attachments.byMoment[m.id] ?? []
     }
 
     private var days: [Date] { page.days }
@@ -231,7 +257,7 @@ struct AmbientTimelineView: View {
     }
 
     private var docsLoadKey: String {
-        "\(selectedDay.timeIntervalSince1970)|\(store.timelineRevision)|\(store.meetingsRevision)|\(isSearching ? trimmedQuery : "")|\(filter == .saved)|\(docsReloadNonce)"
+        "\(selectedDay.timeIntervalSince1970)|\(store.timelineRevision)|\(store.meetingsRevision)|\(isSearching ? trimmedQuery : "")|\(filter == .saved)|\(docsReloadNonce)|\(attachmentsModel.revision)"
     }
 
     private func lookup(_ id: String) -> AmbientTimelineMoment? {
@@ -262,13 +288,25 @@ struct AmbientTimelineView: View {
                     .id(focus.nonce)
                     .transition(.opacity)
             } else {
-                timeline
+                timelineWithDeck
                     .transition(.opacity)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .background(Color.clear)
         .background { TabVisibilityReader { active, _ in if active { shortcuts } } }
+        .background {
+            // The level is sampled only while this tab is in front, the window is on screen and
+            // Ambient is listening: an idle or hidden deck asks for nothing.
+            TabVisibilityReader { active, onScreen in
+                Color.clear
+                    .frame(width: 0, height: 0)
+                    .accessibilityHidden(true)
+                    .onChange(of: "\(active)|\(onScreen)|\(snap.isActivelyListening)|\(focus == nil)", initial: true) { _, _ in
+                        syncLevelFeed(visible: active && onScreen)
+                    }
+            }
+        }
         .background {
             TabActivityObserver(
                 onAppearActive: {
@@ -288,6 +326,7 @@ struct AmbientTimelineView: View {
                         showDayCoverPopover = false
                         lightboxPhoto = nil
                         unlockRequest = nil
+                        AttachmentQuickLook.shared.close()
                         player.stop()
                         if unlockedSession != nil {
                             expandedId = nil
@@ -376,6 +415,7 @@ struct AmbientTimelineView: View {
         .onChange(of: navigation.pendingAmbientJump) { _, _ in consumeJump() }
         .onDisappear {
             unlockRequest = nil
+            levelFeed.stop()
             store.ambientCoverBackdrop = nil
             if store.ambientPreview == nil {
                 docs = [:]
@@ -430,6 +470,9 @@ struct AmbientTimelineView: View {
             dayPalette: store.config.ambientAlbumArtEnabled ? store.ambientCoverBackdrop?.palette : nil,
             photos: photos(in: m),
             onOpenPhoto: { lightboxPhoto = $0 },
+            attachments: attachments(in: m),
+            attachmentPrivacy: attachmentsModel.privacy,
+            onDeleteAttachment: { attachmentsModel.remove($0) },
             onBack: { closeFocus() },
             onForget: { confirmForget = m }
         )
@@ -555,8 +598,192 @@ struct AmbientTimelineView: View {
                     isFinalizing: snap.pendingSlicesCount > 0, scheme: scheme, animate: !reduceMotion)
 
                 stream(items: items, proxy: proxy)
+                    .overlay {
+                        if timelineDropTargeted || deckPreview?.isDropTargeted == true {
+                            DeckDropHighlight(label: "Drop to attach at \(AmbientFormat.time.string(from: deckPreview?.now ?? Date()))")
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 8)
+                        }
+                    }
+
+                if deckStyle == .alabaster, !deckHidden {
+                    AlabasterCaptureTray(
+                        deck: DeckTheme.resolve(.alabaster, scheme: scheme), actions: deckActions,
+                        dropTargeted: timelineDropTargeted, withheld: attachmentsModel.withheld)
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 12)
+                    .padding(.top, 4)
+                }
+            }
+            // Files dropped anywhere on the timeline are attached at the time they land.
+            .onDrop(of: AttachmentDrop.types, isTargeted: $timelineDropTargeted) { providers in
+                AttachmentDrop.handle(providers) { urls in store.attachToLive(urls: urls) }
+            }
+            .onChange(of: deckScrollTarget) { _, target in
+                guard let target else { return }
+                deckScrollTarget = nil
+                withAnimation(.easeOut(duration: 0.3)) { proxy.scrollTo(target, anchor: .center) }
+            }
+            .animation(.easeOut(duration: 0.15), value: timelineDropTargeted)
+        }
+    }
+
+    // MARK: Hardware deck
+
+    private var deckPreview: AmbientDeckPreview? { store.ambientPreview?.deck }
+    private var deckStyle: HardwareDeckStyle { deckPreview?.style ?? HardwareDeckStyle.resolve(deckStyleRaw) }
+    /// An off-screen render of the timeline alone, as it was before there was a deck.
+    private var deckHidden: Bool { store.ambientPreview != nil && deckPreview == nil }
+
+    /// The deck beside the stream: at a scale that fits, or folded to a rail in a small window.
+    private var timelineWithDeck: some View {
+        GeometryReader { geo in
+            let style = deckStyle
+            let layout = DeckLayout.resolve(
+                design: style.ambientDesignSize, available: geo.size, collapsed: deckFolded && deckPreview == nil)
+            HStack(spacing: 0) {
+                if !deckHidden {
+                    AmbientHardwareDeckColumn(
+                        content: deckContent, actions: deckActions, layout: layout, style: style, feed: levelFeed,
+                        forceDropTargeted: deckPreview?.isDropTargeted == true,
+                        onCollapse: { withAnimation(.easeOut(duration: 0.18)) { deckFolded = true } },
+                        onExpand: {
+                            withAnimation(.easeOut(duration: 0.18)) { deckFolded = false }
+                            DeckWindow.grow(toFit: style.ambientDesignSize)
+                        })
+                    DeckSeam(deck: DeckTheme.resolve(style, scheme: scheme), vertical: true)
+                }
+                timeline
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             }
         }
+        .overlay(alignment: .bottomTrailing) { MeetingAttachmentNotice(attachments: attachmentsModel) }
+    }
+
+    private func syncLevelFeed(visible: Bool) {
+        if let preview = deckPreview {
+            levelFeed.applyPreview(preview.levels)
+            return
+        }
+        guard visible, focus == nil, snap.isActivelyListening, store.ambientPreview == nil,
+              let provider = store.ambientMicLevelProvider
+        else {
+            levelFeed.stop()
+            return
+        }
+        levelFeed.start(provider)
+    }
+
+    /// The conversation the deck's screen follows: the open episode, else the newest of today.
+    private var liveMoment: AmbientTimelineMoment? {
+        if let id = snap.activeEpisodeId, let match = page.todayMoments.first(where: { $0.id == id }) { return match }
+        return page.todayMoments.first
+    }
+
+    /// What the deck draws. With the Ambient Vault withholding the conversation in front, it
+    /// carries no word, no voice count and no word count of it.
+    private var deckContent: AmbientDeckContent {
+        let preview = deckPreview
+        let now = preview?.now ?? Date()
+        var content = AmbientDeckContent()
+        content.status = AmbientDeckContent.status(for: snap)
+        content.listeningSince = preview?.listeningSince ?? deckSession.listeningSince
+        content.previewNow = preview?.now
+        content.isRecordingMeeting = store.isRecordingMeeting
+        content.meetingShortcut = store.meetingHotkeyDisplay
+        content.catchUpShortcut = store.recapHotkeyDisplay
+        content.micSpans = page.todayMoments.map { $0.start...$0.end }
+        content.marksToday = page.todayMoments.reduce(0) { $0 + ($1.record.isPinned ? 1 : 0) + $1.record.momentCount }
+        content.attachmentsToday = attachmentsModel.ambient.reduce(0) {
+            $0 + (calendar.isDate($1.capturedAt, inSameDayAs: now) ? 1 : 0)
+        }
+        // The paired iPhone: its name, and when it last sent something today.
+        let phone = store.phoneSync.snapshot.devices.max { ($0.lastSyncedAt ?? 0) < ($1.lastSyncedAt ?? 0) }
+        content.phoneName = preview?.phoneName ?? phone?.deviceName
+        var phoneTimes = preview?.phoneTimes ?? syncedPhotos
+            .filter { calendar.isDate($0.capturedAt, inSameDayAs: now) }.map(\.capturedAt)
+        if preview == nil, let synced = phone?.lastSyncedAt {
+            let at = Date(timeIntervalSince1970: synced)
+            if calendar.isDate(at, inSameDayAs: now) { phoneTimes.append(at) }
+        }
+        content.phoneTimes = phoneTimes
+
+        let vaultOn = attachmentsModel.privacy.ambientVaultLocked
+        if let live = liveMoment {
+            let locked = live.record.isEncrypted && unlockedSession?.sessionId != live.id
+            // Only what was said in the last few minutes is live; an older moment is history.
+            let recent = snap.activeEpisodeId == live.id || now.timeIntervalSince(live.end) < 10 * 60
+            content.vaultLocked = locked || (vaultOn && unlockedSession == nil)
+            if !content.vaultLocked, recent, let doc = docs[live.id] {
+                let spoken = doc.segments.filter {
+                    !$0.isPeerMuted && !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                }
+                content.voices = Set(spoken.map(\.speakerId)).count
+                content.words = spoken.reduce(0) { $0 + $1.text.split(whereSeparator: \.isWhitespace).count }
+                content.lines = spoken.suffix(3).map { seg in
+                    let name = doc.resolvedLabel(for: seg.speakerId)
+                    let isYou = seg.speakerId == "YOU"
+                    return DeckTranscriptLine(
+                        id: seg.id, name: isYou ? "You" : name,
+                        color: MeetingSpeakerPalette.color(
+                            forLabel: name, fallbackIndex: 1, isYou: isYou, profiles: store.speakerProfiles),
+                        text: seg.text.trimmingCharacters(in: .whitespacesAndNewlines))
+                }
+            }
+        } else {
+            content.vaultLocked = vaultOn
+        }
+        return content
+    }
+
+    private var deckActions: AmbientDeckActions {
+        var actions = AmbientDeckActions()
+        actions.snap = { store.onToggleQuickCapture?() }
+        actions.grabScreen = { store.grabScreenRegion() }
+        actions.chooseFiles = { store.chooseFilesToAttach() }
+        actions.attach = { urls in store.attachToLive(urls: urls) }
+        actions.mark = { store.onPinAmbientNow?() }
+        actions.meeting = {
+            if store.isRecordingMeeting {
+                store.selectedTab = .home
+                store.selectMeeting(id: nil)
+                store.viewingLiveMeeting = true
+            } else {
+                store.onStartMeeting?(nil)
+            }
+        }
+        actions.catchUp = { store.onToggleQuickRecap?() }
+        actions.toggleMute = { store.onSetAmbientPrivacyMute?(!snap.isPrivacyMuted, nil) }
+        if filter == .all, !isSearching {
+            actions.earlierDay = previousDay.map { day in { stepDay(to: day) } }
+            actions.laterDay = nextDay.map { day in { stepDay(to: day) } }
+        }
+        actions.stepMoment = { delta in stepMoment(by: delta) }
+        return actions
+    }
+
+    private func stepDay(to day: Date) {
+        withAnimation(.easeOut(duration: 0.16)) {
+            selectedDay = day
+            expandedId = nil
+        }
+    }
+
+    /// Opens the moment one newer (`-1`) or one older (`+1`) than the one that is open, in the
+    /// day in view. With none open, it opens the newest.
+    private func stepMoment(by delta: Int) {
+        guard filter == .all, !isSearching else { return }
+        let moments = page.day == selectedDay ? page.dayMoments : []
+        guard !moments.isEmpty else { return }
+        let current = expandedId.flatMap { id in moments.firstIndex { $0.id == id } }
+        let next = current.map { min(moments.count - 1, max(0, $0 + delta)) } ?? 0
+        let target = moments[next]
+        if target.record.isEncrypted, unlockedSession?.sessionId != target.id {
+            unlockMoment(target)
+        } else {
+            withAnimation(.snappy(duration: 0.22)) { expandedId = target.id }
+        }
+        deckScrollTarget = "m-\(target.id)"
     }
 
     /// ⌘F opens search, ⌘D saves the open moment. No visible buttons.
@@ -569,6 +796,7 @@ struct AmbientTimelineView: View {
             }
             .keyboardShortcut("d", modifiers: .command)
             .disabled(expandedMoment == nil)
+            QuickCaptureShortcutButton(store: store)
         }
         .opacity(0)
         .accessibilityHidden(true)
@@ -1469,6 +1697,8 @@ struct AmbientTimelineView: View {
             meetingRow(rec).id(item.id)
         case .photo(let photo):
             photoRow(photo).id(item.id)
+        case .attachment(let attachment):
+            attachmentRow(attachment).id(item.id)
         }
     }
 
@@ -1535,6 +1765,9 @@ struct AmbientTimelineView: View {
             lightboxPhoto = nil
         }
         AmbientPhotoImageCache.evict(shown)
+        // What was attached on this Mac during it leaves the same way: no name, no thumbnail.
+        AmbientAttachmentThumbnailCache.evict(page.attachments.byMoment.removeValue(forKey: unlocked.sessionId) ?? [])
+        AttachmentQuickLook.shared.close()
         unlockedSession = nil
         store.lockAmbientSyncedMedia()
         docsGeneration &+= 1
@@ -1604,6 +1837,8 @@ struct AmbientTimelineView: View {
         let hidden = page.photos.byMoment.removeValue(forKey: m.id) ?? []
         if let open = lightboxPhoto, hidden.contains(where: { $0.id == open.id }) { lightboxPhoto = nil }
         AmbientPhotoImageCache.evict(hidden)
+        AmbientAttachmentThumbnailCache.evict(page.attachments.byMoment.removeValue(forKey: m.id) ?? [])
+        AttachmentQuickLook.shared.close()
         // So does a day cover made from one of them: off Home now, and not read while sealing.
         let sealing: Set<String> = [m.id]
         store.ambientMomentsWillSeal(sealing)
@@ -1626,6 +1861,7 @@ struct AmbientTimelineView: View {
         let quotes = isLocked ? [] : (quotesBySession[m.id] ?? [])
         let mood = isLocked ? nil : rowInfo[m.id]?.mood
         let momentPhotos = isLocked ? [] : photos(in: m)
+        let momentAttachments = isLocked ? [] : attachments(in: m)
         return railRow(time: AmbientFormat.time.string(from: m.start), timeColor: .primary.opacity(0.7), topPadding: 8) {
             if m.record.isEncrypted {
                 Image(systemName: isLocked ? "lock.fill" : "lock.open.fill")
@@ -1720,10 +1956,21 @@ struct AmbientTimelineView: View {
 
                 // Collapsed: the pictures taken during it, at a glance. Open, they sit in the
                 // transcript where they were taken.
-                if !expanded, !momentPhotos.isEmpty {
-                    AmbientPhotoStrip(
-                        photos: momentPhotos, previewImages: store.ambientPreview?.photoImages ?? [:]
-                    ) { lightboxPhoto = $0 }
+                if !expanded, !(momentPhotos.isEmpty && momentAttachments.isEmpty) {
+                    // The iPhone's photos, then what was attached on this Mac, in one row.
+                    HStack(spacing: 5) {
+                        if !momentPhotos.isEmpty {
+                            AmbientPhotoStrip(
+                                photos: momentPhotos, previewImages: store.ambientPreview?.photoImages ?? [:]
+                            ) { lightboxPhoto = $0 }
+                        }
+                        if !momentAttachments.isEmpty {
+                            AmbientAttachmentStrip(
+                                attachments: momentAttachments, privacy: attachmentsModel.privacy,
+                                previewImages: attachmentsModel.previewImages
+                            ) { attachmentsModel.remove($0) }
+                        }
+                    }
                     .padding(.top, 1)
                 }
 
@@ -1774,6 +2021,9 @@ struct AmbientTimelineView: View {
                             hasAudioOnDisk: unlockedSession?.sessionId == m.id || store.ambientPreview != nil || sessionsWithAudio.contains(m.id),
                             photos: momentPhotos,
                             onOpenPhoto: { lightboxPhoto = $0 },
+                            attachments: momentAttachments,
+                            attachmentPrivacy: attachmentsModel.privacy,
+                            onDeleteAttachment: { attachmentsModel.remove($0) },
                             onLockNow: {
                                 withAnimation(.snappy(duration: 0.22)) {
                                     expandedId = nil
@@ -2091,6 +2341,26 @@ struct AmbientTimelineView: View {
         }
     }
 
+    /// A file dropped on this Mac, a camera snap or a screen grab that no moment holds, on the
+    /// rail at the time it was attached. Click to Quick Look it.
+    private func attachmentRow(_ attachment: AmbientLocalAttachment) -> some View {
+        railRow(
+            time: AmbientFormat.time.string(from: attachment.capturedAt), timeColor: .secondary.opacity(0.7),
+            topPadding: 4, alignment: .center
+        ) {
+            Image(systemName: "paperclip")
+                .font(.system(size: 7.5, weight: .semibold))
+                .foregroundStyle(VibePalette.mood(.neutral, scheme))
+                .frame(width: Self.cueGlyphSize, height: Self.cueGlyphSize)
+                .background(Circle().fill(Color(nsColor: .windowBackgroundColor).opacity(0.001)))
+        } content: {
+            AmbientRailAttachmentLabel(
+                attachment: attachment, privacy: attachmentsModel.privacy,
+                previewImage: attachmentsModel.previewImages[attachment.id]
+            ) { attachmentsModel.remove(attachment) }
+        }
+    }
+
     private func quietRow(_ q: AmbientQuietGap) -> some View {
         railRow(time: "", topPadding: 2) {
             EmptyView()
@@ -2244,6 +2514,8 @@ struct AmbientTimelineView: View {
         let gone = page.photos.byMoment.removeValue(forKey: m.id) ?? []
         if let open = lightboxPhoto, gone.contains(where: { $0.id == open.id }) { lightboxPhoto = nil }
         AmbientPhotoImageCache.evict(gone)
+        AmbientAttachmentThumbnailCache.evict(page.attachments.byMoment.removeValue(forKey: m.id) ?? [])
+        AttachmentQuickLook.shared.close()
         loadedRevision = nil
         store.onForgetAmbientMoment?(m.id)
     }
@@ -2258,6 +2530,7 @@ struct AmbientTimelineView: View {
     private func loadDocs() async {
         let sessions = store.meetingSessions, loops = store.openLoops, cues = store.ambientCues
         let synced = syncedPhotos, unlockedId = unlockedSession?.sessionId
+        let attached = attachmentsModel.ambient
         let day = selectedDay, calendar = calendar, query = isSearching ? trimmedQuery : ""
         let saved = filter == .saved
         let revision = "\(store.timelineRevision)|\(store.meetingsRevision)"
@@ -2267,12 +2540,20 @@ struct AmbientTimelineView: View {
             // A sealed moment that is not unlocked shows none of its photos, anywhere below.
             let photos = AmbientTimelineStore.visiblePhotos(synced, moments: moments, unlockedSessionId: unlockedId)
             let photoIndex = AmbientTimelineStore.photoIndex(photos: photos, moments: moments)
-            var days = Set(previous?.days ?? AmbientTimelineStore.activeDays(
-                moments: moments, cues: cues, photos: photos, calendar: calendar))
-            days.insert(calendar.startOfDay(for: Date()))
+            // What was attached on this Mac follows the same rule: a locked moment shows none.
+            let attachments = AmbientTimelineStore.visibleAttachments(
+                attached, moments: moments, unlockedSessionId: unlockedId)
+            let attachmentIndex = AmbientTimelineStore.attachmentIndex(attachments: attachments, moments: moments)
+            var days = Set(AmbientTimelineStore.activeDays(
+                moments: moments, cues: cues, photos: photos, attachments: attachments, calendar: calendar))
+            let today = calendar.startOfDay(for: Date())
+            days.insert(today)
             days.insert(day)
             let items = AmbientTimelineStore.dayItems(
-                for: day, moments: moments, cues: cues, meetings: sessions, photos: photos, calendar: calendar)
+                for: day, moments: moments, cues: cues, meetings: sessions, photos: photos,
+                attachments: attachments, calendar: calendar)
+            let todayMoments = moments.filter { calendar.isDate($0.start, inSameDayAs: today) }
+                .sorted { $0.start > $1.start }
             let dayMoments = items.compactMap { item -> AmbientTimelineMoment? in
                 if case .moment(let m) = item { return m }
                 return nil
@@ -2282,8 +2563,12 @@ struct AmbientTimelineView: View {
             }
             return TimelinePage(day: day, moments: moments, days: days.sorted(by: >), items: items,
                                 search: Self.search(query, moments: moments, cues: cues, photos: photoIndex, calendar: calendar),
-                                query: query, stats: AmbientTimelineStore.stats(for: items, photosByMoment: photoIndex.byMoment),
-                                dayMoments: dayMoments, savedCount: count, revision: revision, photos: photoIndex)
+                                query: query,
+                                stats: AmbientTimelineStore.stats(
+                                    for: items, photosByMoment: photoIndex.byMoment,
+                                    attachmentsByMoment: attachmentIndex.byMoment),
+                                dayMoments: dayMoments, savedCount: count, revision: revision, photos: photoIndex,
+                                attachments: attachmentIndex, todayMoments: todayMoments)
         }
         guard !Task.isCancelled else { return }
         page = next
@@ -2301,6 +2586,8 @@ struct AmbientTimelineView: View {
             for case .cue(let cue) in items {
                 if let m = AmbientCueClip.matchingMoment(for: cue, in: next.moments) { wanted.append(m) }
             }
+            // The deck's screen follows the newest conversation of today, whichever day is in view.
+            if let newest = next.todayMoments.first { wanted.append(newest) }
             var docs = previewDocs ?? [:]
             var info: [String: RowInfo] = [:]
             var missing = Set<String>(), audio = Set(docs.keys), seen = Set<String>()

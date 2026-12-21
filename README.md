@@ -308,7 +308,7 @@ Stored in `~/.config/yap/config.json`. Change it with `yap config set <key> <val
 | `trailingSpace` | `true` | Add a space after pasted text so consecutive dictations do not run together |
 | `sounds` | `true` | Play a sound when recording starts and stops |
 | `hud` | `true` | Show the pill at the bottom of the screen |
-| `history` | `true` | Keep dictations in `~/Library/Application Support/yap/history.jsonl` |
+| `history` | `true` | Keep dictations in `~/Library/Application Support/yap/history.jsonl`, and the audio of each one for 24 hours in `dictation-audio/` beside it (no audio is kept while Ambient is on Privacy Mute or encrypted with Touch ID) |
 | `replacements` | `{}` | Fix words the model gets wrong: `yap config set replacements '{"clod code": "Claude Code"}'` |
 
 ## Models
@@ -335,7 +335,7 @@ On the same clips v2 got every technical term right (Redis, Kubernetes, PostgreS
 
 ## Privacy
 
-Audio is recorded only while you hold the hotkey (or during a hands-free take). Audio and screen context are processed on your Mac; audio is transcribed in memory and never uploaded. Transcripts stay on your Mac in `history.jsonl` unless you turn history off, and quick post-paste corrections are stored locally when edit learning is enabled. Yap has no analytics and no account.
+Audio is recorded only while you hold the hotkey (or during a hands-free take). Audio and screen context are processed on your Mac; audio is transcribed in memory and never uploaded. Transcripts stay on your Mac in `history.jsonl` unless you turn history off, along with the audio of each dictation for 24 hours (right-click a dictation in History to play it), and quick post-paste corrections are stored locally when edit learning is enabled. Yap has no analytics and no account.
 
 The Accessibility permission is used to watch the hotkey, detect focused text fields, read screen context when enabled (skipping focused secure password fields), and paste text. Screen text stays in memory unless `debug` logging is turned on. Yap does not log keystrokes. See [SECURITY.md](SECURITY.md).
 

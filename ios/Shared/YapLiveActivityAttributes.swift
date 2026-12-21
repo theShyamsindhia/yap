@@ -117,7 +117,8 @@ final class YapLiveActivityActionCenter {
         if dictationToggle != nil { return true }
         let deadline = Date().addingTimeInterval(YapIslandDictationTiming.launchWait)
         while dictationToggle == nil, Date() < deadline {
-            try? await Task.sleep(for: .milliseconds(25))
+            // Keeps its pace in an intent iOS has cancelled, instead of spinning.
+            await YapPolling.pause(0.025)
         }
         return dictationToggle != nil
     }
@@ -237,7 +238,7 @@ final class YapLiveActivityActionCenter {
         if remoteHandler == nil {
             let deadline = Date().addingTimeInterval(YapIslandDictationTiming.launchWait)
             while remoteHandler == nil, Date() < deadline {
-                try? await Task.sleep(for: .milliseconds(25))
+                await YapPolling.pause(0.025)
             }
         }
         yapLog(.island, "intent.remote_action", ["name": button.rawValue, "has_app": remoteHandler != nil])

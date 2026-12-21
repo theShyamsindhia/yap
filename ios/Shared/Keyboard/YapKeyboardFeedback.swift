@@ -73,6 +73,14 @@ public final class YapKeyboardFeedbackController {
         light.prepare()
     }
 
+    /// The Mic key has been held long enough to start push-to-talk: one medium tap, and no
+    /// click for the microphone to pick up as it opens.
+    public func holdBegan() {
+        guard settings.effectiveModifierHaptics else { return }
+        medium.impactOccurred()
+        light.prepare()
+    }
+
     /// Space became the trackpad: one medium tap, no click.
     public func trackpadActivated() {
         if settings.effectiveTrackpadHaptics { medium.impactOccurred() }

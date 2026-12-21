@@ -3,9 +3,19 @@ import YapCore
 
 /// A rounded plate with a soft shadow: the body of a callout bubble and of the alternate
 /// row. On iOS 26 and later it sits on the system glass material; with Reduce Transparency
-/// or Increase Contrast on, and on earlier systems, it is a solid fill.
+/// or Increase Contrast on, on earlier systems, and always inside a keyboard extension, it
+/// is a solid fill.
 @MainActor
 private final class YapOverlayPlateView: UIView {
+    /// Whether a plate may be glass at all in this process.
+    ///
+    /// Not in an app extension. `UIGlassEffect` brings a backdrop capture and its render
+    /// server surfaces with it, one per plate, and a keyboard has up to five plates. A
+    /// keyboard extension is ended by the system at a few tens of megabytes, and a callout
+    /// is not worth that: there it is the keycap's own solid fill, which is also what the
+    /// system keyboard's callout looks like at a glance.
+    static let allowsGlass = !YapKeyboardHost.isAppExtension
+
     /// Clipped to the plate's shape. Glyph layers go into `contentLayer`.
     private var backing: UIView
     private var isGlass = false
@@ -40,13 +50,14 @@ private final class YapOverlayPlateView: UIView {
 
     /// Restyles the plate. Glyph layers survive a change of backing.
     func apply(_ palette: YapKeyboardSurfacePalette, cornerRadius: CGFloat, displayScale: CGFloat) {
-        if palette.usesGlassPlates != isGlass {
+        let wantsGlass = palette.usesGlassPlates && Self.allowsGlass
+        if wantsGlass != isGlass {
             let glyphs = contentLayer.sublayers ?? []
             backing.removeFromSuperview()
             isGlass = false
             var replacement: UIView = UIView()
             var content = replacement.layer
-            if palette.usesGlassPlates, #available(iOS 26.0, *) {
+            if wantsGlass, #available(iOS 26.0, *) {
                 let glass = UIVisualEffectView(effect: UIGlassEffect())
                 replacement = glass
                 content = glass.contentView.layer

@@ -1,20 +1,55 @@
 import Foundation
 
-/// Which surface Yap Keyboard opens onto when it appears in a text field.
+/// Which keyboard Yap Keyboard is: chosen in Settings → Keyboard, never on the keyboard
+/// itself. Neither has a key that switches to the other.
 public enum YapKeyboardDeckMode: String, Codable, CaseIterable, Identifiable, Sendable {
-    /// The voice deck: the microphone, with the letters a tap away.
+    /// Voice-Only, the default: the dictation pad over one row of keys.
     case voice
-    /// The letters, with the microphone in the bar above them.
+    /// Native Keyboard, in beta: the letters, with push-to-talk on their own Mic key.
+    /// Stored as `abc`, the name it had when it was a deck of the voice keyboard.
     case abc
 
     public var id: String { rawValue }
 
-    public var displayTitle: String {
+    /// The mode a keyboard is in until the user chooses otherwise.
+    public static let defaultMode: YapKeyboardDeckMode = .voice
+
+    /// Still being finished: named "(Beta)" wherever it is offered.
+    public var isBeta: Bool {
+        self == .abc
+    }
+
+    /// The name without the beta mark.
+    public var baseTitle: String {
         switch self {
-        case .voice: return "Voice Deck"
-        case .abc: return "ABC Keyboard"
+        case .voice: return "Voice-Only"
+        case .abc: return "Native Keyboard"
         }
     }
+
+    /// As it is listed in Settings → Keyboard.
+    public var displayTitle: String {
+        isBeta ? "\(baseTitle) (Beta)" : baseTitle
+    }
+
+    /// The short name, for a segmented picker.
+    public var shortTitle: String {
+        switch self {
+        case .voice: return "Voice"
+        case .abc: return "Native (Beta)"
+        }
+    }
+
+    /// One line under the name in Settings → Keyboard.
+    public var summary: String {
+        switch self {
+        case .voice: return "A dictation pad with Space, Return, Delete and quick punctuation."
+        case .abc: return "A full letter keyboard. Hold its Mic key to talk; the keys stay on screen."
+        }
+    }
+
+    /// The keyboard has a key that switches to the other mode. Never: the mode is a setting.
+    public static let hasInKeyboardModeToggle = false
 }
 
 /// Everything about Yap Keyboard the user can set, kept in the shared store so the
@@ -106,7 +141,7 @@ public struct YapKeyboardPreferences: Codable, Equatable, Sendable {
         spacebarTrackpad: Bool = true,
         longPressAlternates: Bool = true,
         slideChords: Bool = true,
-        defaultDeckMode: YapKeyboardDeckMode = .voice,
+        defaultDeckMode: YapKeyboardDeckMode = YapKeyboardDeckMode.defaultMode,
         autoListenOnKeyboardOpen: Bool = true,
         showToolbarExtras: Bool = true,
         autoReturnToLetters: Bool = true,

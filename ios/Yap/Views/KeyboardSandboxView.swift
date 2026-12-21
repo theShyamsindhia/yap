@@ -3,6 +3,18 @@ import SwiftUI
 import UIKit
 import YapCore
 
+/// The two ways to try the keyboard on this page.
+enum KeyboardSandboxMode: String, CaseIterable, Identifiable {
+    /// A real text field: iOS brings up whichever keyboard is chosen, Yap Keyboard's own
+    /// extension included. What is tested is what other apps get.
+    case live = "Live Keyboard"
+    /// The keyboard drawn inside Yap, typing into a document held in memory. Works before
+    /// the keyboard has been added, and shows either mode without changing a setting.
+    case preview = "Preview"
+
+    var id: String { rawValue }
+}
+
 /// The kinds of field the sandbox can pretend to be, one per keyboard layout.
 enum KeyboardSandboxField: String, CaseIterable, Identifiable {
     case standard = "Default"
@@ -50,6 +62,50 @@ enum KeyboardSandboxField: String, CaseIterable, Identifiable {
     var enablesReturnKeyAutomatically: Bool {
         self == .search
     }
+
+    // MARK: Live Keyboard
+
+    /// The fields the live writing pad can be: the ones that change which keys iOS asks a
+    /// keyboard for. In the order they are offered.
+    static let liveFields: [KeyboardSandboxField] = [.standard, .search, .email, .url, .numbers]
+
+    /// What the real text view asks iOS for.
+    var uiKeyboardType: UIKeyboardType {
+        switch self {
+        case .standard: return .default
+        case .url: return .URL
+        case .email: return .emailAddress
+        case .search: return .webSearch
+        case .numbers: return .numberPad
+        case .decimal: return .decimalPad
+        }
+    }
+
+    var uiReturnKeyType: UIReturnKeyType {
+        switch self {
+        case .search: return .search
+        case .url: return .go
+        case .standard, .email, .numbers, .decimal: return .default
+        }
+    }
+
+    var uiAutocapitalization: UITextAutocapitalizationType {
+        switch self {
+        case .url, .email, .search: return .none
+        case .standard, .numbers, .decimal: return .sentences
+        }
+    }
+}
+
+extension YapKeyboardAppearanceMode {
+    /// The same choice, for a real text view.
+    var uiKeyboardAppearance: UIKeyboardAppearance {
+        switch self {
+        case .light: return .light
+        case .dark: return .dark
+        default: return .default
+        }
+    }
 }
 
 /// The sandbox's text field: a document held in memory, with a cursor. The keyboard types
@@ -96,13 +152,36 @@ final class KeyboardSandboxModel: ObservableObject {
     @Published var showsResultActions = false
     @Published var isQwerty = false
     @Published var drawerOpen = false
+    /// Live Keyboard or Preview.
+    @Published var mode = KeyboardSandboxMode.preview
+    /// What the live writing pad holds. A real text view owns the editing; this follows it.
+    @Published var liveText = ""
+    /// The live writing pad has the cursor, so a keyboard is up.
+    @Published var isLiveFocused = false
+    /// Which of the two keyboards the preview shows. It starts on the one chosen in
+    /// Settings → Keyboard and changes nothing there.
+    @Published var previewMode: YapKeyboardDeckMode {
+        didSet {
+            guard previewMode != oldValue else { return }
+            let showsLetters = previewMode == .abc
+            if session.isDeckActive != showsLetters {
+                session.isDeckActive = showsLetters
+            }
+        }
+    }
+    /// The preview pretends the voice bridge is cold, to show what the keys look like
+    /// before Yap has the microphone. Nothing is recorded while it is on.
+    @Published var previewsColdBridge = false
     @Published var field = KeyboardSandboxField.standard {
         didSet {
             guard field != oldValue else { return }
             // A different field is a different document: the keyboard starts clean in it.
             document.storage.documentIdentifier = field.rawValue
             session.begin(field: fieldContext)
-            session.isDeckActive = true
+            // A field type is about the letter keys: the preview shows them.
+            if mode == .preview {
+                previewMode = .abc
+            }
         }
     }
     @Published var appearance = YapKeyboardAppearanceMode.default {
@@ -125,6 +204,7 @@ final class KeyboardSandboxModel: ObservableObject {
     ///   place the keyboard extension reads it from.
     init(preferences: YapKeyboardPreferences = YapSharedStore.shared.loadKeyboardPreferences()) {
         appliedPreferences = preferences
+        previewMode = preferences.defaultDeckMode
         session = YapKeyboardTypingSession(
             bridge: document,
             settings: YapKeyboardRuntimeSettings(preferences: preferences),
@@ -150,9 +230,17 @@ final class KeyboardSandboxModel: ObservableObject {
         let previous = appliedPreferences
         appliedPreferences = preferences
         session.apply(preferences, replacing: previous)
+        // "Keyboard Mode" was changed in Settings: the preview follows it.
+        let shown: YapKeyboardDeckMode = session.isDeckActive ? .abc : .voice
+        if previewMode != shown {
+            previewMode = shown
+        }
     }
 
-    var text: String { textBefore + textAfter }
+    /// The text on screen: the live pad's in Live Keyboard, the document's in Preview.
+    var text: String {
+        mode == .live ? liveText : textBefore + textAfter
+    }
 
     var wordCount: Int {
         text.split(whereSeparator: { $0.isWhitespace || $0.isNewline }).count
@@ -221,8 +309,20 @@ final class KeyboardSandboxModel: ObservableObject {
         externalEditHappened()
     }
 
-    /// "Reset Text": the text and everything Undo remembers.
+    /// `,` `.` or `?` from the voice-only keyboard, against the word before it.
+    func insertPunctuation(_ mark: String) {
+        let edit = YapQuickPunctuation.edit(for: mark, contextBefore: document.storage.textBeforeCursor)
+        pushUndoSnapshot()
+        for _ in 0..<edit.deleteCount {
+            document.storage.deleteBackward()
+        }
+        document.storage.insertText(edit.insert)
+        externalEditHappened()
+    }
+
+    /// "Reset Text": the text and everything Undo remembers, in both modes.
     func reset() {
+        liveText = ""
         document.storage.setText("")
         undoStack = []
         canUndo = false
@@ -276,21 +376,135 @@ final class KeyboardSandboxModel: ObservableObject {
     }
 }
 
-/// Settings → Keyboard → Keyboard Sandbox: the keyboard itself, to try out without leaving
-/// Yap. It is the same keyboard that appears in other apps: the SwiftUI bar and voice deck,
-/// the UIKit multi-touch key deck over it, and the callout overlay on top
-/// (`YapKeyboardSurfaceController`), typing into a document held in memory.
+// MARK: - Live Writing Pad
+
+/// A real `UITextView`. Giving it the cursor has iOS bring up the keyboard the user has
+/// chosen, and with Yap Keyboard added that is the real extension, in its own process,
+/// exactly as it runs in any other app.
+struct KeyboardSandboxLivePad: UIViewRepresentable {
+    @Binding var text: String
+    @Binding var isFocused: Bool
+    var field: KeyboardSandboxField
+    var appearance: YapKeyboardAppearanceMode
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(self)
+    }
+
+    func makeUIView(context: Context) -> UITextView {
+        let view = UITextView()
+        view.delegate = context.coordinator
+        view.backgroundColor = .clear
+        view.font = .preferredFont(forTextStyle: .body)
+        view.adjustsFontForContentSizeCategory = true
+        view.textColor = .label
+        view.textContainerInset = UIEdgeInsets(top: 12, left: 12, bottom: 12, right: 12)
+        view.textContainer.lineFragmentPadding = 0
+        view.alwaysBounceVertical = true
+        view.keyboardDismissMode = .interactive
+        view.accessibilityIdentifier = "keyboard_sandbox_live_pad"
+        view.accessibilityLabel = "Writing pad"
+        apply(to: view)
+        return view
+    }
+
+    func updateUIView(_ view: UITextView, context: Context) {
+        context.coordinator.parent = self
+        if view.text != text {
+            view.text = text
+        }
+        if apply(to: view), view.isFirstResponder {
+            // The keyboard that is up was asked for the old field: ask again.
+            view.reloadInputViews()
+        }
+        // Outside the update pass: taking or giving up the cursor changes state.
+        if isFocused, !view.isFirstResponder {
+            DispatchQueue.main.async { view.becomeFirstResponder() }
+        } else if !isFocused, view.isFirstResponder {
+            DispatchQueue.main.async { view.resignFirstResponder() }
+        }
+    }
+
+    /// Sets what the text view asks a keyboard for. Returns whether anything changed.
+    @discardableResult
+    private func apply(to view: UITextView) -> Bool {
+        var changed = false
+        if view.keyboardType != field.uiKeyboardType {
+            view.keyboardType = field.uiKeyboardType
+            changed = true
+        }
+        if view.keyboardAppearance != appearance.uiKeyboardAppearance {
+            view.keyboardAppearance = appearance.uiKeyboardAppearance
+            changed = true
+        }
+        if view.returnKeyType != field.uiReturnKeyType {
+            view.returnKeyType = field.uiReturnKeyType
+            changed = true
+        }
+        if view.autocapitalizationType != field.uiAutocapitalization {
+            view.autocapitalizationType = field.uiAutocapitalization
+            changed = true
+        }
+        return changed
+    }
+
+    final class Coordinator: NSObject, UITextViewDelegate {
+        var parent: KeyboardSandboxLivePad
+
+        init(_ parent: KeyboardSandboxLivePad) {
+            self.parent = parent
+        }
+
+        func textViewDidChange(_ textView: UITextView) {
+            if parent.text != textView.text {
+                parent.text = textView.text
+            }
+        }
+
+        func textViewDidBeginEditing(_ textView: UITextView) {
+            if !parent.isFocused { parent.isFocused = true }
+        }
+
+        func textViewDidEndEditing(_ textView: UITextView) {
+            if parent.isFocused { parent.isFocused = false }
+        }
+    }
+}
+
+// MARK: - Sandbox
+
+/// Settings → Keyboard → Keyboard Sandbox: the keyboard, to try out without leaving Yap.
+///
+/// Two ways, switched at the top of the page:
+///
+///   Live Keyboard   a real text field. iOS brings up the keyboard the user has chosen,
+///                   which with Yap Keyboard added is the real extension. A chip says
+///                   whether it is added and has Full Access, with a way to Settings.
+///   Preview         the same keyboard drawn inside Yap: the SwiftUI bar and voice-only
+///                   keyboard, the UIKit multi-touch key deck over it, and the callout
+///                   overlay on top (`YapKeyboardSurfaceController`), typing into a document
+///                   held in memory. A picker shows either of the two keyboards.
 ///
 /// The tab bar is hidden while this is on screen, so the keyboard sits at the bottom edge
 /// the way it does in any app, with nothing stacked under it.
 struct KeyboardSandboxView: View {
     @EnvironmentObject private var model: YapAppModel
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.scenePhase) private var scenePhase
     @StateObject private var sandbox = KeyboardSandboxModel()
+    @State private var hasChosenInitialMode = false
 
     var body: some View {
         List {
-            sandboxSection
+            modeSection
+            switch sandbox.mode {
+            case .live:
+                liveSection
+                liveOptionsSection
+            case .preview:
+                sandboxSection
+                previewOptionsSection
+            }
             bridgeSection
         }
         .listStyle(.insetGrouped)
@@ -307,18 +521,43 @@ struct KeyboardSandboxView: View {
             }
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
-            keyboardPanel
+            // The drawn keyboard belongs to Preview. In Live Keyboard the bottom of the
+            // screen is the system's, for the real one.
+            if sandbox.mode == .preview {
+                keyboardPanel
+            }
         }
         .onAppear {
-            // The Mic key on the letter deck: back to voice, and listen.
-            sandbox.session.onMicTap = { startSandboxDictation(.tap) }
+            // The Mic key on the letters: push-to-talk right there, the letters still up.
+            sandbox.session.onMicTap = { voiceTapped() }
+            sandbox.session.onMicHoldBegan = { voiceHoldBegan() }
+            sandbox.session.onMicHoldEnded = { voiceHoldEnded() }
+            sandbox.session.onMicHoldCancelled = { voiceHoldEnded() }
             // Whatever was changed in Settings → Keyboard on the way here.
             sandbox.apply(model.keyboardPreferences)
+            model.refreshKeyboardSetup()
+            chooseInitialMode()
         }
         .onChange(of: model.keyboardPreferences) { _, preferences in
             sandbox.apply(preferences)
         }
+        .onChange(of: sandbox.mode) { _, mode in
+            // One keyboard at a time: the real one goes down for the preview, and a
+            // dictation into the preview has nowhere to go once it is off screen.
+            if mode == .preview {
+                sandbox.isLiveFocused = false
+            } else if model.sandboxPhase.isListening {
+                model.cancelDictation()
+            }
+        }
+        .onChange(of: scenePhase) { _, phase in
+            // Back from the Settings app: the keyboard may be added now.
+            if phase == .active {
+                model.refreshKeyboardSetup()
+            }
+        }
         .onDisappear {
+            sandbox.isLiveFocused = false
             // Leaving with the microphone open would leave a dictation with nowhere to go.
             if model.sandboxPhase.isListening {
                 model.cancelDictation()
@@ -326,7 +565,156 @@ struct KeyboardSandboxView: View {
         }
     }
 
-    // MARK: - Try It
+    /// Opens on the real keyboard once there is one to bring up, and on the preview until
+    /// then. Decided once: after that the switch is the user's.
+    private func chooseInitialMode() {
+        guard !hasChosenInitialMode else { return }
+        hasChosenInitialMode = true
+        sandbox.mode = model.keyboardSetup.isReady ? .live : .preview
+    }
+
+    // MARK: - Live Keyboard | Preview
+
+    private var modeSection: some View {
+        Section {
+            Picker("Sandbox Mode", selection: $sandbox.mode) {
+                ForEach(KeyboardSandboxMode.allCases) { mode in
+                    Text(mode.rawValue).tag(mode)
+                }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .listRowBackground(Color.clear)
+            .listRowInsets(EdgeInsets())
+            .accessibilityIdentifier("keyboard_sandbox_mode")
+        }
+        .listSectionSpacing(.compact)
+    }
+
+    // MARK: - Live Keyboard
+
+    private var liveSection: some View {
+        Section {
+            liveStatusChip
+
+            KeyboardSandboxLivePad(
+                text: $sandbox.liveText,
+                isFocused: $sandbox.isLiveFocused,
+                field: sandbox.field,
+                appearance: sandbox.appearance
+            )
+            .frame(minHeight: 168, maxHeight: 220)
+            .overlay(alignment: .topLeading) {
+                if sandbox.liveText.isEmpty {
+                    Text("Tap here to bring up the keyboard. Touch and hold the Globe key to switch to Yap.")
+                        .foregroundStyle(.tertiary)
+                        .padding(12)
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
+                }
+            }
+            .listRowInsets(EdgeInsets())
+
+            HStack(spacing: 8) {
+                Text(sandbox.wordCountLabel)
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .monospacedDigit()
+                Spacer()
+                Button("Copy") {
+                    model.copyToClipboard(sandbox.liveText)
+                }
+                .disabled(sandbox.liveText.isEmpty)
+                .accessibilityIdentifier("keyboard_sandbox_live_copy")
+                Button("Reset") {
+                    sandbox.reset()
+                }
+                .disabled(sandbox.liveText.isEmpty)
+                .accessibilityIdentifier("keyboard_sandbox_live_reset")
+                Button(sandbox.isLiveFocused ? "Hide Keyboard" : "Show Keyboard") {
+                    sandbox.isLiveFocused.toggle()
+                }
+                .buttonStyle(.borderedProminent)
+                .accessibilityIdentifier("keyboard_sandbox_live_focus")
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .font(.subheadline)
+        } footer: {
+            Text("This is a real text field, so the keyboard here is the one other apps get. Nothing typed here is kept.")
+        }
+    }
+
+    /// Whether the real keyboard can come up, and with what: added or not, Full Access or
+    /// not. Anything short of ready offers the way to Settings.
+    private var liveStatusChip: some View {
+        let setup = model.keyboardSetup
+        return HStack(spacing: 10) {
+            HStack(spacing: 6) {
+                Image(systemName: setup.isReady ? "checkmark.circle.fill" : "exclamationmark.circle.fill")
+                    .foregroundStyle(setup.isReady ? YapTheme.success : YapTheme.warning)
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(Self.keyboardStatus(setup))
+                        .font(.subheadline.weight(.semibold))
+                    Text(Self.fullAccessStatus(setup))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .accessibilityElement(children: .combine)
+            .accessibilityIdentifier("keyboard_sandbox_live_status")
+
+            Spacer(minLength: 0)
+
+            if !setup.isReady {
+                Button {
+                    if let url = URL(string: UIApplication.openSettingsURLString) {
+                        UIApplication.shared.open(url)
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Text("Settings")
+                        Image(systemName: "arrow.up.forward")
+                            .font(.caption2.weight(.bold))
+                    }
+                    .font(.subheadline.weight(.medium))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .accessibilityLabel("Open Settings")
+                .accessibilityIdentifier("keyboard_sandbox_live_settings")
+            }
+        }
+    }
+
+    private static func keyboardStatus(_ setup: YapKeyboardSetupState) -> String {
+        switch setup {
+        case .notAdded: return "Yap Keyboard Isn’t Added"
+        case .needsFullAccess, .ready: return "Yap Keyboard Is Added"
+        }
+    }
+
+    private static func fullAccessStatus(_ setup: YapKeyboardSetupState) -> String {
+        switch setup {
+        case .notAdded: return "Settings → Keyboards → turn on Yap Keyboard"
+        case .needsFullAccess: return "Full Access is off: voice needs it"
+        case .ready: return "Full Access is on"
+        }
+    }
+
+    private var liveOptionsSection: some View {
+        Section {
+            fieldSwitcher(KeyboardSandboxField.liveFields)
+            appearancePicker
+        } header: {
+            Text("Field")
+        } footer: {
+            Text("Each field type asks the keyboard for different keys, and the appearance for a light or a dark one, as an app would.")
+        }
+    }
+
+    // MARK: - Preview
 
     private var sandboxSection: some View {
         Section {
@@ -334,8 +722,12 @@ struct KeyboardSandboxView: View {
                 // Read-only on purpose: the system keyboard would cover the one being tried out.
                 Group {
                     if sandbox.text.isEmpty {
-                        Text("Type on the keys, hold the mic and talk, or tap it for hands-free.")
-                            .foregroundStyle(.tertiary)
+                        Text(
+                            sandbox.previewMode == .abc
+                                ? "Type on the keys. Hold the Mic key to talk, or tap it for hands-free."
+                                : "Hold the pad and talk, or tap it for hands-free."
+                        )
+                        .foregroundStyle(.tertiary)
                     } else {
                         // The cursor is drawn in, so the space bar's trackpad can be seen
                         // moving it.
@@ -347,7 +739,7 @@ struct KeyboardSandboxView: View {
                 .font(.body)
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .frame(minHeight: 96, maxHeight: 168)
+            .frame(minHeight: 72, maxHeight: 132)
             .accessibilityElement(children: .ignore)
             .accessibilityLabel("Sandbox text")
             .accessibilityValue(sandbox.text)
@@ -376,39 +768,62 @@ struct KeyboardSandboxView: View {
                 }
                 .font(.subheadline)
             }
-
-            fieldSwitcher
-
-            Picker("Keyboard Appearance", selection: $sandbox.appearance) {
-                Text("Auto").tag(YapKeyboardAppearanceMode.default)
-                Text("Light").tag(YapKeyboardAppearanceMode.light)
-                Text("Dark").tag(YapKeyboardAppearanceMode.dark)
-            }
-            .pickerStyle(.segmented)
-            .accessibilityIdentifier("keyboard_sandbox_appearance")
-        } footer: {
-            Text("This is the same keyboard that appears in other apps. Pick a field type to see the keys an app would get for it. Nothing typed here is kept.")
         }
     }
 
-    /// One pill per kind of field: each brings up the letter keys laid out for it.
+    private var previewOptionsSection: some View {
+        Section {
+            // Either keyboard, without changing which one other apps get.
+            Picker("Keyboard", selection: $sandbox.previewMode) {
+                ForEach(YapKeyboardDeckMode.allCases) { mode in
+                    Text(mode.shortTitle).tag(mode)
+                }
+            }
+            .pickerStyle(.segmented)
+            .accessibilityIdentifier("keyboard_sandbox_preview_mode")
+
+            Picker("Voice Bridge", selection: $sandbox.previewsColdBridge) {
+                Text("Mic Ready").tag(false)
+                Text("Needs Wake").tag(true)
+            }
+            .pickerStyle(.segmented)
+            .accessibilityIdentifier("keyboard_sandbox_preview_bridge")
+
+            if sandbox.previewMode == .abc {
+                fieldSwitcher(KeyboardSandboxField.allCases)
+            }
+            appearancePicker
+        } header: {
+            Text("Preview")
+        } footer: {
+            Text("Voice is the default keyboard; Native is in beta. Which one other apps get is set in Settings → Keyboard. Needs Wake shows the keys as they are before Yap has the microphone.")
+        }
+    }
+
+    private var appearancePicker: some View {
+        Picker("Keyboard Appearance", selection: $sandbox.appearance) {
+            Text("Auto").tag(YapKeyboardAppearanceMode.default)
+            Text("Light").tag(YapKeyboardAppearanceMode.light)
+            Text("Dark").tag(YapKeyboardAppearanceMode.dark)
+        }
+        .pickerStyle(.segmented)
+        .accessibilityIdentifier("keyboard_sandbox_appearance")
+    }
+
+    /// One pill per kind of field: each asks the keyboard for the keys an app would.
     ///
-    /// Six pills are wider than an iPhone, so the strip scrolls. It runs the full width of
-    /// its row and rests 20 pt in from each side, in line with the rows round it: a pill
-    /// that is scrolled away slides under the row's own edge instead of being cut off
+    /// The pills can be wider than an iPhone, so the strip scrolls. It runs the full width
+    /// of its row and rests 20 pt in from each side, in line with the rows round it: a
+    /// pill that is scrolled away slides under the row's own edge instead of being cut off
     /// part-way across it.
-    private var fieldSwitcher: some View {
+    private func fieldSwitcher(_ fields: [KeyboardSandboxField]) -> some View {
         ScrollViewReader { proxy in
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
-                    ForEach(KeyboardSandboxField.allCases) { field in
+                    ForEach(fields) { field in
                         let isOn = sandbox.field == field
                         Button {
-                            if isOn {
-                                sandbox.session.isDeckActive = true
-                            } else {
-                                sandbox.field = field
-                            }
+                            sandbox.field = field
                         } label: {
                             // The chosen pill is the label color with the background color
                             // on it, like the app's primary button: the app's tint is the
@@ -464,6 +879,10 @@ struct KeyboardSandboxView: View {
             }
             .accessibilityElement(children: .combine)
             .accessibilityIdentifier("keyboard_sandbox_bridge_status")
+        } footer: {
+            if sandbox.mode == .live {
+                Text("With the bridge on, hold the Mic key and talk. Off, one tap on it opens Yap to wake the microphone, and you come straight back.")
+            }
         }
     }
 
@@ -474,10 +893,10 @@ struct KeyboardSandboxView: View {
         return "On until \(until.formatted(date: .omitted, time: .shortened))"
     }
 
-    // MARK: - Live Keyboard
+    // MARK: - The Drawn Keyboard
 
-    /// The whole keyboard, stacked as it is in the extension: SwiftUI bar and voice deck,
-    /// the UIKit key deck over it, and the callout overlay on top.
+    /// The whole keyboard, stacked as it is in the extension: SwiftUI bar and voice-only
+    /// keyboard, the UIKit key deck over it, and the callout overlay on top.
     private var keyboardPanel: some View {
         let palette = YapKeyboardPalette.resolve(sandbox.scheme(fallback: colorScheme))
         return YapKeyboardSurfaceRepresentable(session: sandbox.session) {
@@ -494,9 +913,19 @@ struct KeyboardSandboxView: View {
         .background(palette.backdrop.ignoresSafeArea(edges: .bottom))
     }
 
+    /// What the voice key is doing in the preview: the real dictation's phase, or a cold
+    /// bridge when that is what is being looked at.
+    private var previewPhase: YapKeyboardVoicePhase {
+        let live = model.sandboxPhase
+        if sandbox.previewsColdBridge, !live.isBusy {
+            return .needsWake
+        }
+        return live
+    }
+
     private var keyboardChrome: some View {
         YapKeyboardView(
-            phase: model.sandboxPhase,
+            phase: previewPhase,
             liveText: model.livePartialText,
             audioLevel: model.audioLevel,
             note: sandbox.note,
@@ -510,25 +939,9 @@ struct KeyboardSandboxView: View {
             paintsBackdrop: false,
             typing: sandbox.session,
             actions: YapKeyboardActions(
-                onVoiceTap: {
-                    if model.sandboxPhase.isListening {
-                        model.stopDictation()
-                    } else {
-                        startSandboxDictation(.tap)
-                    }
-                },
-                onVoiceHoldBegan: {
-                    if model.sandboxPhase.isListening {
-                        model.stopDictation()
-                    } else {
-                        startSandboxDictation(.hold)
-                    }
-                },
-                onVoiceHoldEnded: {
-                    if model.sandboxPhase == .listening(hold: true) {
-                        model.stopDictation()
-                    }
-                },
+                onVoiceTap: { voiceTapped() },
+                onVoiceHoldBegan: { voiceHoldBegan() },
+                onVoiceHoldEnded: { voiceHoldEnded() },
                 onVoiceCancel: {
                     if model.sandboxPhase.isListening {
                         model.cancelDictation()
@@ -564,6 +977,10 @@ struct KeyboardSandboxView: View {
                     }
                 },
                 onCatchUpWindowChange: { model.setCatchUpWindow($0) },
+                onInsertPunctuation: {
+                    sandbox.showsResultActions = false
+                    sandbox.insertPunctuation($0)
+                },
                 onNextKeyboard: nil,
                 onLayoutChange: { isQwerty, drawerOpen in
                     withAnimation(.snappy(duration: 0.2)) {
@@ -573,6 +990,42 @@ struct KeyboardSandboxView: View {
                 }
             )
         )
+    }
+
+    // MARK: - Voice Key
+
+    /// The pad, or the Mic key on the letters: what a press means is `YapMicKeyGesture`'s
+    /// to say, the same as in the extension. Only how it is carried out differs: the
+    /// sandbox dictates in this process, with no bridge to cross.
+    private func voiceTapped() {
+        perform(YapMicKeyGesture.tap(in: previewPhase))
+    }
+
+    private func voiceHoldBegan() {
+        perform(YapMicKeyGesture.holdBegan(in: previewPhase))
+    }
+
+    private func voiceHoldEnded() {
+        let phase = model.sandboxPhase
+        perform(YapMicKeyGesture.holdEnded(in: phase, startedByHold: phase == .listening(hold: true)))
+    }
+
+    private func perform(_ action: YapMicKeyGesture.Action) {
+        switch action {
+        case .startHold:
+            startSandboxDictation(.hold)
+        case .startHandsFree:
+            startSandboxDictation(.tap)
+        case .finish:
+            model.stopDictation()
+        case .cancel:
+            model.cancelDictation()
+        case .wakeHost:
+            // In another app this is where the keyboard opens Yap. Here Yap is in front.
+            sandbox.flash("Opens Yap to wake the mic")
+        case .openSettings, .none:
+            break
+        }
     }
 
     private func startSandboxDictation(_ trigger: YapDictationTrigger) {

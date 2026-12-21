@@ -29,6 +29,30 @@ public final class YapUITextCheckerAdapter: YapSpellChecking, @unchecked Sendabl
 
     private let gate = DispatchSemaphore(value: 1)
     private let cacheLock = NSLock()
+    private var enabled = true
+
+    /// Off for the voice-only keyboard: no `UITextChecker` is made, and every question is
+    /// answered "nothing to say". The checker and its dictionaries cost a keyboard
+    /// extension 15 to 25 MB it has no use for when there are no letters to check.
+    public var isEnabled: Bool {
+        get {
+            cacheLock.lock()
+            defer { cacheLock.unlock() }
+            return enabled
+        }
+        set {
+            cacheLock.lock()
+            enabled = newValue
+            cacheLock.unlock()
+        }
+    }
+
+    /// A `UITextChecker` exists right now.
+    public var hasLoadedChecker: Bool {
+        guard gate.wait(timeout: .now() + 0.005) == .success else { return true }
+        defer { gate.signal() }
+        return checker != nil
+    }
     private var checker: UITextChecker?
     private var answers: [String: Answer] = [:]
     private var order: [String] = []
@@ -102,9 +126,12 @@ public final class YapUITextCheckerAdapter: YapSpellChecking, @unchecked Sendabl
         _ body: (UITextChecker, String) -> T,
         forLanguage language: () -> String
     ) -> T? {
+        guard isEnabled else { return nil }
         let deadline: DispatchTime = Thread.isMainThread ? .now() + mainThreadBudget : .distantFuture
         guard gate.wait(timeout: deadline) == .success else { return nil }
         defer { gate.signal() }
+        // Switched off while this caller was waiting its turn.
+        guard isEnabled else { return nil }
         let checker = self.checker ?? UITextChecker()
         self.checker = checker
         return body(checker, resolve(language()))

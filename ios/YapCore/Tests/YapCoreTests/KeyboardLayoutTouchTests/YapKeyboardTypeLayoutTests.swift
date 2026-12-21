@@ -281,7 +281,13 @@ final class YapKeyboardTypeLayoutTests: XCTestCase {
         XCTAssertGreaterThan(plain.required(.layerToggle).visualFrame.width, globe.required(.layerToggle).visualFrame.width)
         XCTAssertGreaterThan(plain.required(.space).visualFrame.width, both.required(.space).visualFrame.width)
         // `123` and Globe together take what `123` took alone, so Space does not move.
-        XCTAssertEqual(globe.required(.space).visualFrame, plain.required(.space).visualFrame)
+        // To a rounding error: the gap between keys is a third of a point, not a whole one.
+        let spaceBesideGlobe = globe.required(.space).visualFrame
+        let spaceAlone = plain.required(.space).visualFrame
+        XCTAssertEqual(spaceBesideGlobe.minX, spaceAlone.minX, accuracy: 0.0001)
+        XCTAssertEqual(spaceBesideGlobe.maxX, spaceAlone.maxX, accuracy: 0.0001)
+        XCTAssertEqual(spaceBesideGlobe.minY, spaceAlone.minY)
+        XCTAssertEqual(spaceBesideGlobe.height, spaceAlone.height)
         XCTAssertEqual(globe.required(.globe).role, .globe)
         XCTAssertEqual(both.required(.mic).role, .mic)
     }

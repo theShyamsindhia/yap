@@ -35,6 +35,21 @@ enum KeyboardSandboxField: String, CaseIterable, Identifiable {
         case .decimal: return .decimalPad
         }
     }
+
+    /// What a field of this kind asks of the keyboard. An address, an email and a search
+    /// start in lowercase, as they do in Safari and Mail; the others say nothing and get
+    /// sentences.
+    var autocapitalizationKind: YapAutocapitalizationKind? {
+        switch self {
+        case .url, .email, .search: return YapAutocapitalizationKind.none
+        case .standard, .numbers, .decimal: return nil
+        }
+    }
+
+    /// A search field keeps Search off until there is something to search for.
+    var enablesReturnKeyAutomatically: Bool {
+        self == .search
+    }
 }
 
 /// The sandbox's text field: a document held in memory, with a cursor. The keyboard types
@@ -143,11 +158,21 @@ final class KeyboardSandboxModel: ObservableObject {
         text.split(whereSeparator: { $0.isWhitespace || $0.isNewline }).count
     }
 
+    /// "1 word", "2 words".
+    var wordCountLabel: String {
+        let count = wordCount
+        return count == 1 ? "1 word" : "\(count) words"
+    }
+
     private var fieldContext: YapKeyboardFieldContext {
         YapKeyboardFieldContext(
             keyboardType: field.keyboardType,
             appearance: appearance,
-            traits: YapTextFieldTraits(keyboardKind: field.keyboardKind),
+            traits: YapTextFieldTraits(
+                keyboardKind: field.keyboardKind,
+                autocapitalizationKind: field.autocapitalizationKind,
+                enablesReturnKeyAutomatically: field.enablesReturnKeyAutomatically
+            ),
             showsGlobe: false,
             showsMic: true
         )
@@ -330,7 +355,7 @@ struct KeyboardSandboxView: View {
 
             if !sandbox.text.isEmpty {
                 HStack {
-                    Text("\(sandbox.wordCount) words")
+                    Text(sandbox.wordCountLabel)
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                         .monospacedDigit()
@@ -367,32 +392,56 @@ struct KeyboardSandboxView: View {
     }
 
     /// One pill per kind of field: each brings up the letter keys laid out for it.
+    ///
+    /// Six pills are wider than an iPhone, so the strip scrolls. It runs the full width of
+    /// its row and rests 20 pt in from each side, in line with the rows round it: a pill
+    /// that is scrolled away slides under the row's own edge instead of being cut off
+    /// part-way across it.
     private var fieldSwitcher: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) {
-                ForEach(KeyboardSandboxField.allCases) { field in
-                    let isOn = sandbox.field == field
-                    Button {
-                        if isOn {
-                            sandbox.session.isDeckActive = true
-                        } else {
-                            sandbox.field = field
+        ScrollViewReader { proxy in
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(KeyboardSandboxField.allCases) { field in
+                        let isOn = sandbox.field == field
+                        Button {
+                            if isOn {
+                                sandbox.session.isDeckActive = true
+                            } else {
+                                sandbox.field = field
+                            }
+                        } label: {
+                            // The chosen pill is the label color with the background color
+                            // on it, like the app's primary button: the app's tint is the
+                            // label color too, so white on the tint vanishes in Dark.
+                            Text(field.rawValue)
+                                .font(.subheadline.weight(isOn ? .semibold : .regular))
+                                .foregroundStyle(isOn ? Color(uiColor: .systemBackground) : Color.primary)
+                                .lineLimit(1)
+                                .fixedSize()
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 6)
+                                .background(
+                                    isOn ? Color(uiColor: .label) : Color(uiColor: .tertiarySystemFill),
+                                    in: Capsule()
+                                )
+                                .contentShape(Capsule())
                         }
-                    } label: {
-                        Text(field.rawValue)
-                            .font(.subheadline.weight(isOn ? .semibold : .regular))
-                            .foregroundStyle(isOn ? Color.white : Color.primary)
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 6)
-                            .background(isOn ? Color.accentColor : Color(uiColor: .tertiarySystemFill), in: Capsule())
+                        .buttonStyle(.plain)
+                        .id(field)
+                        .accessibilityAddTraits(isOn ? .isSelected : [])
+                        .accessibilityIdentifier("keyboard_sandbox_field_\(field.rawValue.lowercased())")
                     }
-                    .buttonStyle(.plain)
-                    .accessibilityAddTraits(isOn ? .isSelected : [])
-                    .accessibilityIdentifier("keyboard_sandbox_field_\(field.rawValue.lowercased())")
+                }
+            }
+            .contentMargins(.horizontal, 20, for: .scrollContent)
+            .onChange(of: sandbox.field) { _, field in
+                // A pill chosen at the edge comes fully into view.
+                withAnimation(.snappy(duration: 0.25)) {
+                    proxy.scrollTo(field, anchor: .center)
                 }
             }
         }
-        .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 0))
+        .listRowInsets(EdgeInsets(top: 6, leading: 0, bottom: 6, trailing: 0))
     }
 
     /// Whether dictating from the keyboard in another app would work right now.
@@ -436,7 +485,9 @@ struct KeyboardSandboxView: View {
         }
         .frame(height: sandbox.keyboardHeight)
         .padding(.horizontal, 3)
-        .padding(.top, 6)
+        // 2 pt over the bar: with its 42 pt and the 6 pt under it, the top row of keys
+        // starts 50 pt down, as it does under the system's QuickType bar on iOS 27.
+        .padding(.top, 2)
         .padding(.bottom, 4)
         // The keyboard's own backdrop, edge to edge and down under the home indicator, the
         // way a keyboard sits in any app. The tab bar is hidden on this page.

@@ -450,6 +450,10 @@ public struct YapKeyboardMetrics: Equatable, Sendable {
         self.bottomReserve = bottomReserve
     }
 
+    /// Space between two letter keys of a standard portrait deck: 20 px at 3x, which is
+    /// what the system keyboard leaves on iOS 27. A letter key is then 98 to 99 px wide.
+    public static let standardPortraitKeyGap: CGFloat = 20.0 / 3.0
+
     /// The measurements for a deck `availableWidth` wide.
     public static func resolve(availableWidth: CGFloat, isCompactLandscape: Bool) -> YapKeyboardMetrics {
         if isCompactLandscape {
@@ -467,8 +471,8 @@ public struct YapKeyboardMetrics: Equatable, Sendable {
         if availableWidth < 428 {
             return YapKeyboardMetrics(
                 widthClass: .standardPortrait, accessoryBarHeight: 42, topReserve: 6, keyHeight: 43,
-                rowGap: 11, keyGap: 7, sideGutter: availableWidth < 400 ? 3.5 : 4, widenedGutter: 14,
-                bottomReserve: 4
+                rowGap: 11, keyGap: standardPortraitKeyGap, sideGutter: availableWidth < 400 ? 3.5 : 4,
+                widenedGutter: 14, bottomReserve: 4
             )
         }
         return YapKeyboardMetrics(

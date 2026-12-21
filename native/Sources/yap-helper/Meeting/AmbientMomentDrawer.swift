@@ -33,6 +33,11 @@ struct AmbientMomentDrawer: View {
     var photos: [AmbientSyncedPhoto] = []
     /// Opens one of those photos large.
     var onOpenPhoto: (AmbientSyncedPhoto) -> Void = { _ in }
+    /// Files dropped on this Mac, camera snaps and screen grabs attached during this moment.
+    /// Empty for a moment that is locked.
+    var attachments: [AmbientLocalAttachment] = []
+    var attachmentPrivacy: AmbientLocalAttachmentPrivacy = .open
+    var onDeleteAttachment: (AmbientLocalAttachment) -> Void = { _ in }
     let onLockNow: (() -> Void)?
     let onLockWithTouchID: (() -> Void)?
     let onForget: () -> Void
@@ -71,7 +76,14 @@ struct AmbientMomentDrawer: View {
     private var directory: URL { URL(fileURLWithPath: moment.record.directoryPath, isDirectory: true) }
 
     private var derivedKey: String {
-        "\(moment.id)|\(revision)|\(doc == nil ? 0 : 1)|\(cues.count)|\(allCues.count)|\(quotes.count)|\(profiles.count)|\(scheme == .dark ? "d" : "l")|\(Self.photoKey(photos))"
+        "\(moment.id)|\(revision)|\(doc == nil ? 0 : 1)|\(cues.count)|\(allCues.count)|\(quotes.count)|\(profiles.count)|\(scheme == .dark ? "d" : "l")|\(Self.photoKey(photos))|\(Self.attachmentKey(attachments))"
+    }
+
+    /// Changes when something is attached or removed.
+    static func attachmentKey(_ attachments: [AmbientLocalAttachment]) -> String {
+        var hasher = Hasher()
+        for attachment in attachments { hasher.combine(attachment.id) }
+        return "\(attachments.count).\(hasher.finalize())"
     }
 
     /// Changes when a photo arrives, leaves or is edited (an edit arrives under a new id).
@@ -95,10 +107,10 @@ struct AmbientMomentDrawer: View {
         guard let doc else { cache = nil; return }
         let key = derivedKey
         let moment = moment, cues = cues, allCues = allCues, quotes = quotes, revision = revision
-        let photos = photos
+        let photos = photos, attachments = attachments
         let result = await PageLoading.run {
             Self.makeDerived(doc: doc, key: key, moment: moment, cues: cues, allCues: allCues,
-                             quotes: quotes, revision: revision, photos: photos)
+                             quotes: quotes, revision: revision, photos: photos, attachments: attachments)
         }
         guard !Task.isCancelled else { return }
         var ready = result
@@ -114,12 +126,13 @@ struct AmbientMomentDrawer: View {
     nonisolated private static func makeDerived(
         doc: MeetingTranscriptDocument, key: String, moment: AmbientTimelineMoment,
         cues: [AmbientTimelineCue], allCues: [AmbientTimelineCue], quotes: [MeetingMoment], revision: Int,
-        photos: [AmbientSyncedPhoto] = []
+        photos: [AmbientSyncedPhoto] = [], attachments: [AmbientLocalAttachment] = []
     ) -> Derived {
         let clock = AmbientMomentClock(doc: doc, fallbackDuration: moment.durationSeconds)
         let runs = AmbientTimelineStore.soundRuns(for: doc, sessionStart: moment.start, cues: allCues)
         let lines = AmbientTimelineStore.transcriptLines(
-            doc: doc, runs: runs, cues: cues, sessionStart: moment.start, clock: clock, photos: photos)
+            doc: doc, runs: runs, cues: cues, sessionStart: moment.start, clock: clock, photos: photos,
+            attachments: attachments)
         let speakerList = AmbientSpeakerInfo.list(for: doc)
         let tagged = doc.segments.reduce(0) { $0 + ($1.moodEmotion == nil ? 0 : 1) }
         return Derived(
@@ -384,6 +397,15 @@ struct AmbientMomentDrawer: View {
                         onOpen: { onOpenPhoto(photo) }
                     )
                     .id("photo-\(moment.id)-\(photo.id)")
+                case .attachment(let attachment, let time):
+                    AmbientInlineAttachmentRow(
+                        attachment: attachment,
+                        timeLabel: AmbientFormat.clock(clock.display(time)),
+                        privacy: attachmentPrivacy,
+                        previewImage: store.attachments.previewImages[attachment.id],
+                        onDelete: { onDeleteAttachment(attachment) }
+                    )
+                    .id("attachment-\(moment.id)-\(attachment.id)")
                 }
             }
             if !showAllTurns, derived.turnCount > Self.turnLimit {

@@ -11,6 +11,8 @@ extension MeetingStore {
         let moments: [MeetingMoment]
         let sourceIds: [String]
         let usedCustomTitle: Bool
+        /// Where each source begins on the combined meeting's clock, by its id.
+        var sourceOffsets: [String: Double] = [:]
     }
 
     /// Combines 2 or more completed meetings chronologically into a single longer meeting.
@@ -538,7 +540,9 @@ extension MeetingStore {
                 notes: combinedNotes,
                 moments: mergedMoments,
                 sourceIds: parts.map(\.id),
-                usedCustomTitle: usedCustomTitle
+                usedCustomTitle: usedCustomTitle,
+                sourceOffsets: Dictionary(
+                    zip(parts.map(\.id), partOffsets), uniquingKeysWith: { first, _ in first })
             )
         } catch {
             discardSessionDirectory(destDir)

@@ -428,16 +428,44 @@ final class AppStore: ObservableObject {
         }
     }
 
+    /// The Ambient Vault switch as the app last gave it. This store's own copy of the config can
+    /// be behind (a config reloaded from disk never reaches it), and a vault that was locked must
+    /// stay locked for every later read.
+    private var ambientVaultSwitch: Bool?
+    /// Ambient moments being sealed this instant, and whether every unsealed one is.
+    private var sealingAmbientSessions: Set<String> = []
+    private var sealingEveryAmbientSession = 0
+    /// Test hook: where Home's covers, and the sessions that may seal them, are read from.
+    /// Always nil in the running app.
+    var homeCoverRoots: (covers: URL, meetings: URL)?
+
+    /// Whether the Ambient Vault is locked. `told` is the switch as the caller has just set it.
+    private func ambientVaultIsLocked(_ told: Bool? = nil) -> Bool {
+        if let told { ambientVaultSwitch = told }
+        return (ambientVaultSwitch ?? config.ambientEncryptWithSecureEnclave) && AmbientVault.isHardwareAvailable
+    }
+
+    /// What the Ambient Vault keeps off Home and History right now.
+    func homeCoverVault() -> HomeCoverVault {
+        HomeCoverVault(
+            ambientVaultLocked: ambientVaultIsLocked() || sealingEveryAmbientSession > 0,
+            sealingSessionIds: sealingAmbientSessions,
+            meetingsRoot: homeCoverRoots?.meetings ?? MeetingStore.rootDirectory)
+    }
+
     /// Reads ONLY an already-cached Home cover from disk (or preview override) — zero GPU work.
     /// Before 150 words / when no cover exists for today, clears the backdrop so Home stays 100% clean.
+    /// A cover the Ambient Vault withholds is never read: the day shows another, or none.
     func refreshCachedHomeCover(now: Date = Date(), calendar: Calendar = .current) {
         homeCoverTask?.cancel()
         let preview = previewHomeCoverURL
         let manifest = previewHomeCoverManifest
+        let vault = homeCoverVault()
+        let directory = homeCoverRoots?.covers
         homeCoverTask = Task { @MainActor [weak self] in
             let result = await PageLoading.run {
                 DaySleeve.load(dayKey: HomeDayCoverEvolution.dayKey(for: now, calendar: calendar),
-                               preview: preview, manifest: manifest)
+                               preview: preview, manifest: manifest, vault: vault, directory: directory)
             }
             guard !Task.isCancelled, let self else { return }
             self.homeCoverManifest = result?.manifest
@@ -448,6 +476,45 @@ final class AppStore: ObservableObject {
                                     scrimStyle: .horizon, blurStyle: .progressiveHome)
             }
         }
+    }
+
+    /// The Ambient Vault was switched, or Ambient moments were sealed or opened: Home's cover is
+    /// held to the vault as it is now. A cover that may no longer be shown (a photo from an
+    /// Ambient moment, once the vault is locked or that moment sealed) leaves this instant, before
+    /// anything is read from disk and before a read already under way can bring it back. Then
+    /// the day's cover is read again: another one, or none. History's day covers follow.
+    func recheckHomeCoverAgainstVault(ambientVaultOn: Bool? = nil) {
+        _ = ambientVaultIsLocked(ambientVaultOn)
+        homeCoverTask?.cancel()
+        withholdHomeCoverNow()
+        homeCoverRevision &+= 1
+        refreshCachedHomeCover()
+    }
+
+    /// Ambient moments are about to be sealed: `ids`, or every unsealed one when nil. A cover
+    /// that is a photo from one of them leaves this instant, and is not read again while the
+    /// seal is being written. `ambientMomentsDidSeal` follows, whether sealing worked or not.
+    func ambientMomentsWillSeal(_ ids: Set<String>?) {
+        if let ids { sealingAmbientSessions.formUnion(ids) } else { sealingEveryAmbientSession += 1 }
+        homeCoverTask?.cancel()
+        withholdHomeCoverNow()
+        homeCoverRevision &+= 1
+        refreshCachedHomeCover()
+    }
+
+    /// The sealing `ambientMomentsWillSeal` announced is over: covers are read from disk as it is.
+    func ambientMomentsDidSeal(_ ids: Set<String>?) {
+        if let ids { sealingAmbientSessions.subtract(ids) } else { sealingEveryAmbientSession = max(0, sealingEveryAmbientSession - 1) }
+        recheckHomeCoverAgainstVault()
+    }
+
+    /// Clears the cover on screen when the vault, as it is now, withholds any version of it.
+    /// On the main thread and without waiting: the sealed check is one `lstat` per Ambient photo.
+    private func withholdHomeCoverNow() {
+        guard homeCoverVault().withholdsAny(in: homeCoverManifest) else { return }
+        homeCoverManifest = nil
+        homeCoverImage = nil
+        homeCoverBackdrop = nil
     }
 
     /// Computes today's dictation word volume, last-60-minute pace, and peak hour for Home cover prompts & captions.
@@ -530,7 +597,7 @@ final class AppStore: ObservableObject {
         guard !TestDataGuard.refusesToTouch(root) else { return }
         // `ambientVaultOn` is the switch as the caller has just set it, when this store's own
         // copy of the config may not have caught up yet.
-        let locked = (ambientVaultOn ?? config.ambientEncryptWithSecureEnclave) && AmbientVault.isHardwareAvailable
+        let locked = ambientVaultIsLocked(ambientVaultOn)
         let unlocked = ambientMediaUnlockedSessionId
         if locked {
             // The vault is on: everything but the unlocked moment's photos leaves this instant.
@@ -553,6 +620,11 @@ final class AppStore: ObservableObject {
     func lockAmbientSyncedMedia() {
         guard let id = ambientMediaUnlockedSessionId else { return }
         ambientMediaUnlockedSessionId = nil
+        // Home never shows a sealed moment's photo as its cover, unlocked or not. Held to that
+        // again here, so nothing of the moment outlives its lock.
+        if homeCoverManifest?.versions.contains(where: { $0.fromAmbient == true && $0.ambientSessionId == id }) == true {
+            recheckHomeCoverAgainstVault()
+        }
         ambientMediaLoadGeneration &+= 1
         let kept = ambientSyncedMedia.filter { $0.sessionId != id }
         if kept.count != ambientSyncedMedia.count { ambientSyncedMedia = kept }
@@ -583,7 +655,7 @@ final class AppStore: ObservableObject {
         let generation = meetingMediaLoadGeneration
         // A test that named no folder of its own never reads this Mac's real photos.
         guard !TestDataGuard.refusesToTouch(root) else { return }
-        let locked = (ambientVaultOn ?? config.ambientEncryptWithSecureEnclave) && AmbientVault.isHardwareAvailable
+        let locked = ambientVaultIsLocked(ambientVaultOn)
         if locked {
             // The vault is on: what is Ambient's leaves this instant, before anything is read.
             let kept = meetingSyncedMedia.filter {
@@ -5407,11 +5479,18 @@ private struct DaySleeve: Sendable {
     let asset: CoverAsset
     let manifest: HomeDayCoverManifest?
 
-    static func load(dayKey: String, preview: URL?, manifest: HomeDayCoverManifest? = nil) -> Self? {
+    /// The day's cover as it may be shown: `vault` withholds a photo from an Ambient moment
+    /// while the Ambient Vault is locked or that moment is sealed, and the manifest returned
+    /// lists nothing that is withheld.
+    static func load(
+        dayKey: String, preview: URL?, manifest: HomeDayCoverManifest? = nil, vault: HomeCoverVault,
+        directory: URL? = nil
+    ) -> Self? {
         if let preview, let asset = CoverAsset.load(preview) {
             return Self(url: preview, asset: asset, manifest: manifest)
         }
-        guard let cached = HomeDayCoverEvolution.cachedCover(forDayKey: dayKey),
+        guard let cached = HomeDayCoverEvolution.cachedCover(
+            forDayKey: dayKey, directory: directory ?? LocalImageGenerator.homeCoversDirectory, vault: vault),
               let asset = CoverAsset.load(cached.url) else { return nil }
         return Self(url: cached.url, asset: asset, manifest: cached.manifest)
     }
@@ -5511,10 +5590,23 @@ private struct HistoryDaySectionHeader: View {
         .padding(.top, isFirst ? 2 : 12)
         .padding(.bottom, 4)
         .background(Surface.windowTint(scheme))
+        .onChange(of: store.homeCoverRevision) { _, _ in
+            // The Ambient Vault was locked, or a moment sealed: a day whose cover (or one of its
+            // versions) is now withheld stops showing it this instant, before it is read again.
+            guard store.homeCoverVault().withholdsAny(in: sleeve?.manifest) else { return }
+            showCoverPopover = false
+            selectedVersion = nil
+            versionImage = nil
+            sleeve = nil
+        }
         .task(id: "\(day.dayKey ?? "")|\(store.homeCoverRevision)") {
             guard let key = day.dayKey else { sleeve = nil; return }
             let preview = store.previewHistoryDayCovers[key]
-            let loaded = await PageLoading.run { DaySleeve.load(dayKey: key, preview: preview) }
+            let vault = store.homeCoverVault()
+            let directory = store.homeCoverRoots?.covers
+            let loaded = await PageLoading.run {
+                DaySleeve.load(dayKey: key, preview: preview, vault: vault, directory: directory)
+            }
             guard !Task.isCancelled else { return }
             selectedVersion = nil
             versionImage = nil
@@ -8253,6 +8345,8 @@ private struct AmbientVaultSettingsRow: View {
     private func encryptExisting() {
         busy = true
         statusMessage = nil
+        // A day cover that is a photo from one of them leaves Home before the first is sealed.
+        store.ambientMomentsWillSeal(nil)
         Task.detached(priority: .userInitiated) {
             do {
                 let count = try AmbientVault.encryptAllPlaintextAmbientSessions()
@@ -8263,12 +8357,17 @@ private struct AmbientVaultSettingsRow: View {
                         : "Locked \(count) Ambient moment\(count == 1 ? "" : "s") with Secure Enclave."
                     store.meetingsRevision &+= 1
                     store.reloadMeetings()
+                    store.ambientMomentsDidSeal(nil)
+                    store.reloadSyncedMedia()
                 }
             } catch {
                 let msg = error.localizedDescription
                 await MainActor.run {
                     busy = false
                     statusMessage = msg
+                    // Some may have been sealed before it failed.
+                    store.ambientMomentsDidSeal(nil)
+                    store.reloadSyncedMedia()
                 }
             }
         }
@@ -8287,6 +8386,9 @@ private struct AmbientVaultSettingsRow: View {
                         : "Decrypted \(count) Ambient moment\(count == 1 ? "" : "s")."
                     store.meetingsRevision &+= 1
                     store.reloadMeetings()
+                    // What was sealed may be shown again: photos, and a day cover made from one.
+                    store.recheckHomeCoverAgainstVault()
+                    store.reloadSyncedMedia()
                 }
             } catch let err as AmbientVaultError where err == .authenticationCanceled {
                 await MainActor.run {

@@ -53,11 +53,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
 
     private var config = Config.load() {
         // Read off the main thread by `POST /v1/media`, at the moment a photo is written.
-        didSet { ambientVaultSwitch.set(config.ambientEncryptWithSecureEnclave) }
+        didSet {
+            ambientVaultSwitch.set(config.ambientEncryptWithSecureEnclave)
+            tellAgentContextOfAmbientVault()
+        }
     }
     /// The Ambient Vault switch as it is right now, for threads that cannot ask the main one.
     /// On until the config has been read, so nothing Ambient is taken before then.
     private let ambientVaultSwitch = PhoneSyncLiveFlag(true)
+
+    /// `recent.md` is held to the vault switch as this app has it, the moment it changes: while
+    /// the vault is on nothing is written for an agent to read, and what was written before it
+    /// (turns, and photos' captions and text) is removed. The Ambient controller has its own
+    /// copy of the settings and is not told of this switch at once.
+    private func tellAgentContextOfAmbientVault() {
+        AmbientAgentContextBridge.setAmbientVaultOn(
+            config.ambientEncryptWithSecureEnclave && AmbientVault.isHardwareAvailable)
+    }
     private var state = DaemonState()
     private let recorder = Recorder()
     private let speaker = Speaker()
@@ -490,6 +502,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         setupStoreAndWindow()
         setupHooksAndPanels()
         setupUpdater()
+        tellAgentContextOfAmbientVault()
         ambientController.applyConfig(config)
         ambientController.runLaunchMaintenance()
         store?.reloadSyncedMedia(ambientVaultOn: config.ambientEncryptWithSecureEnclave)
@@ -1389,7 +1402,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             ambientController.applyConfig(normalized)
         }
         if previous.ambientEncryptWithSecureEnclave != normalized.ambientEncryptWithSecureEnclave {
-            // The Ambient Vault was switched: its photos leave the timeline, or come back.
+            // The Ambient Vault was switched: its photos leave the timeline, or come back, and
+            // so does a Home or History day cover that is a photo from an Ambient moment. The
+            // cover on screen is cleared before this returns, not when a read from disk ends.
+            store?.recheckHomeCoverAgainstVault(ambientVaultOn: normalized.ambientEncryptWithSecureEnclave)
             store?.reloadSyncedMedia(ambientVaultOn: normalized.ambientEncryptWithSecureEnclave)
         }
 
@@ -2076,13 +2092,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                     guard let self else { return }
                     self.store?.reloadSyncedMedia()
                     // Ambient's, whether it is kept with Ambient or with a meeting as well.
-                    guard PhoneSyncMediaFiles.isAmbientCapture(record),
-                          self.config.ambientAgentContext, !self.config.ambientEncryptWithSecureEnclave
-                    else { return }
-                    // The controller refuses when it is muted, sealed, or has no open episode
-                    // that this photo belongs to. `recent.md` is written from the folder as it
-                    // is now, so a photo that was taken back is no longer in it.
-                    self.ambientController.refreshAgentContextForSyncedMedia(sessionId: record.ambientSession)
+                    // Asked whatever the settings say now: a photo that was taken back must leave
+                    // `recent.md` even if Agent Context or the vault was switched since it was
+                    // written. The controller writes the file again from the folder as it is
+                    // (only while it may), removes it when nothing is left to tell, and removes
+                    // one it can no longer write again (the photo's episode has closed) rather
+                    // than leave a photo that is gone in it.
+                    guard PhoneSyncMediaFiles.isAmbientCapture(record) else { return }
+                    self.ambientController.refreshAgentContextForSyncedMedia(record)
                 }
             }
             return environment
@@ -5469,6 +5486,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         DispatchQueue.global(qos: .utility).async { [weak self] in
             let pruned = MeetingSyncedPhotos.forgetMeeting(id: id)
             guard pruned.changedMedia || pruned.withdrewDayCover else { return }
+            // A photo that went was an Ambient moment's too (a moment made a meeting, or one
+            // that could not be handed over): `recent.md` stops telling of it.
+            for moment in pruned.removedAmbientSessions.sorted() {
+                self?.ambientController.refreshAgentContextForRemovedMedia(ofSession: moment)
+            }
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.store?.reloadSyncedMedia()

@@ -153,19 +153,23 @@ final class AmbientRecordingController: @unchecked Sendable {
         var mediaRoot: URL
         /// Home's day covers, where a cover made from a forgotten photo is withdrawn.
         var homeCoversDir: URL
+        /// `recent.md`, the rolling context coding agents read. A test names its own.
+        var agentContextURL: URL
 
         init(
             meetingsRoot: URL = MeetingStore.rootDirectory,
             cuesURL: URL = AmbientTimelineStore.cuesURL,
             loopsURL: URL = AmbientOpenLoopStore.defaultURL,
             mediaRoot: URL = PhoneSyncMedia.rootDirectory,
-            homeCoversDir: URL = PhoneSyncVibes.coversDirectory("home")
+            homeCoversDir: URL = PhoneSyncVibes.coversDirectory("home"),
+            agentContextURL: URL = AmbientAgentContextBridge.recentMarkdownURL
         ) {
             self.meetingsRoot = meetingsRoot
             self.cuesURL = cuesURL
             self.loopsURL = loopsURL
             self.mediaRoot = mediaRoot
             self.homeCoversDir = homeCoversDir
+            self.agentContextURL = agentContextURL
         }
 
         /// What `PhoneSyncMediaFiles` needs to remove a photo and the day cover made from it.
@@ -616,7 +620,7 @@ final class AmbientRecordingController: @unchecked Sendable {
             config = newConfig
             isEnabled = newConfig.ambientEnabled && !newConfig.paused
             if !newConfig.ambientAgentContext || !isEnabled {
-                AmbientAgentContextBridge.clear()
+                AmbientAgentContextBridge.clear(at: storage.agentContextURL)
             }
             if !newConfig.ambientRoomAlerts || !isEnabled {
                 roomAwareness.reset()
@@ -1053,7 +1057,7 @@ final class AmbientRecordingController: @unchecked Sendable {
                 lastSealedSessionId = nil
                 lastSealedAt = nil
             }
-            AmbientAgentContextBridge.clear()
+            AmbientAgentContextBridge.clear(at: storage.agentContextURL)
             publishSnapshotLocked()
             let loopsCb = onOpenLoopsUpdated
             let cuesCb = onCuesUpdated
@@ -1068,7 +1072,7 @@ final class AmbientRecordingController: @unchecked Sendable {
                     loopsURL: storage.loopsURL, cuesURL: storage.cuesURL,
                     mediaRoot: storage.mediaRoot, homeCovers: storage.homeCoversDir)
                 // A commit that was already on this queue may have rewritten recent.md.
-                AmbientAgentContextBridge.clear()
+                AmbientAgentContextBridge.clear(at: storage.agentContextURL)
                 Log.info("ambient: forgot moment \(id) (\(result.cues.count) cue(s), \(result.loops.count) open loop(s) remain)")
                 let receipt = ForgetReceipt(
                     sessionIds: [id], loopIds: Array(loopsBefore.subtracting(result.loops.map(\.id))),
@@ -1110,7 +1114,7 @@ final class AmbientRecordingController: @unchecked Sendable {
                 teardownCaptureLocked(flushOpenSlice: true)
                 roomAwareness.reset()
                 screenCollector.clear()
-                AmbientAgentContextBridge.clear()
+                AmbientAgentContextBridge.clear(at: storage.agentContextURL)
             } else {
                 privacyMuteUntil = nil
                 if isEnabled && !pausedForManualMeeting && !isSleeping {
@@ -1130,7 +1134,7 @@ final class AmbientRecordingController: @unchecked Sendable {
                 teardownCaptureLocked(flushOpenSlice: true)
                 roomAwareness.reset()
                 screenCollector.clear()
-                AmbientAgentContextBridge.clear()
+                AmbientAgentContextBridge.clear(at: storage.agentContextURL)
             } else if isEnabled && !privacyMuted && !isSleeping {
                 applyCurrentRouteLocked()
             }
@@ -1181,7 +1185,7 @@ final class AmbientRecordingController: @unchecked Sendable {
             stateMachine.breakEpisode()
             roomAwareness.reset()
             recentIdleSoundCues.removeAll()
-            AmbientAgentContextBridge.clear()
+            AmbientAgentContextBridge.clear(at: storage.agentContextURL)
             scratchMic16.removeAll()
             scratchSys16.removeAll()
             _ = micRing.drain(into: &scratchDrain)
@@ -1281,7 +1285,7 @@ final class AmbientRecordingController: @unchecked Sendable {
                     media = media.merging(more)
                 }
                 // A commit that was already queued here may have rewritten recent.md.
-                AmbientAgentContextBridge.clear()
+                AmbientAgentContextBridge.clear(at: storage.agentContextURL)
                 Log.info("ambient: privacy forget (\(window.rawValue)) permanently scrubbed \(scrubbedCount) episode(s)")
                 DispatchQueue.main.async {
                     loopsCb?(updatedLoops)
@@ -1654,7 +1658,7 @@ final class AmbientRecordingController: @unchecked Sendable {
                 }
 
                 if finalErased > 0 {
-                    AmbientAgentContextBridge.clear()
+                    AmbientAgentContextBridge.clear(at: storage.agentContextURL)
                 }
                 var prunedLoops: [AmbientOpenLoop]? = nil
                 var prunedCues: [AmbientTimelineCue]? = nil
@@ -1881,7 +1885,7 @@ final class AmbientRecordingController: @unchecked Sendable {
             }
         }
         if config.ambientAgentContext {
-            ioQueue.async { AmbientAgentContextBridge.expireIfStale() }
+            ioQueue.async { [url = storage.agentContextURL] in AmbientAgentContextBridge.expireIfStale(at: url) }
         }
         mutedPeerRegistry.pruneExpired()
         // Check direct AUHAL health (every 10 s; recover only if 3 consecutive ticks = 30 s with 0 callbacks).
@@ -2020,7 +2024,7 @@ final class AmbientRecordingController: @unchecked Sendable {
         if agentContextCheckTicks >= 120 {
             agentContextCheckTicks = 0
             if config.ambientAgentContext {
-                ioQueue.async { AmbientAgentContextBridge.expireIfStale() }
+                ioQueue.async { [url = storage.agentContextURL] in AmbientAgentContextBridge.expireIfStale(at: url) }
             }
         }
     }
@@ -3468,7 +3472,7 @@ final class AmbientRecordingController: @unchecked Sendable {
             // `agentContext` is never set for a vault-sealed episode, so these are never sealed.
             AmbientAgentContextBridge.updateRecentContext(
                 from: doc, photos: syncedPhotosIO(sessionId: plan.sessionId, since: plan.episodeCreatedAt),
-                shouldWrite: { [self] in !isForgotten(token) })
+                to: storage.agentContextURL, shouldWrite: { [self] in !isForgotten(token) })
         }
         let cb = onEpisodeUpdated
         let sid = plan.sessionId
@@ -3488,25 +3492,53 @@ final class AmbientRecordingController: @unchecked Sendable {
         ).filter { $0.sessionId == sessionId }.sorted { $0.capturedAt < $1.capturedAt }
     }
 
-    /// A photo from a paired iPhone was just kept: `recent.md` is written again with it, when
-    /// Agent Context is on and the open episode it belongs to is neither muted nor sealed.
+    /// A photo from a paired iPhone was kept, replaced by a newer version, or taken back:
+    /// `recent.md` does not go on telling of it as it was.
+    ///
+    /// - It is the open episode's (or no episode's), and that episode may be written from (Agent
+    ///   Context on, not muted, not sealed, not standing aside): the file is written again from
+    ///   the folder as it is now, or removed when nothing of the episode is left to tell.
+    /// - Otherwise (its episode has closed, another is open, or nothing may be written now) and
+    ///   the photo is gone: the file is removed if it was written for that photo's session and
+    ///   tells of a photo. One that is still kept is only missing from the file, which stays.
     ///
     /// Asked here, not of a copy of the episode taken elsewhere: the write is refused under the
-    /// bridge's lock once the episode has been forgotten, exactly as a commit's is.
-    func refreshAgentContextForSyncedMedia(sessionId: String?) {
+    /// bridge's lock once the episode has been forgotten, exactly as a commit's is, and while
+    /// the app says the Ambient Vault is on (`AmbientAgentContextBridge.setAmbientVaultOn`).
+    func refreshAgentContextForSyncedMedia(_ record: PhoneSyncMediaRecord) {
+        let root = storage.mediaRoot
+        refreshAgentContext(photosOf: record.ambientSession, stillKept: { PhoneSyncMediaFiles.isKept(record, in: root) })
+    }
+
+    /// Photos kept with the Ambient moment `sessionId` are gone (their meeting was deleted).
+    func refreshAgentContextForRemovedMedia(ofSession sessionId: String) {
+        refreshAgentContext(photosOf: sessionId, stillKept: { false })
+    }
+
+    private func refreshAgentContext(photosOf sessionId: String?, stillKept: @escaping @Sendable () -> Bool) {
         workQueue.async { [self] in
             let sealed = config.ambientEncryptWithSecureEnclave && vaultBackend.isAvailable
-            guard isEnabled, config.ambientAgentContext, !privacyMuted, !sealed, !pausedForManualMeeting,
-                  let ep = activeEpisode, !isForgotten(ep.token), let doc = buildSnapshotLocked(ep),
-                  sessionId == nil || sessionId == doc.id
-            else { return }
-            let token = ep.token
-            let start = ep.createdAt
-            ioQueue.async { [self] in
-                guard !isForgotten(token) else { return }
-                AmbientAgentContextBridge.updateRecentContext(
-                    from: doc, photos: syncedPhotosIO(sessionId: doc.id, since: start),
-                    shouldWrite: { [self] in !self.isForgotten(token) })
+            if isEnabled, config.ambientAgentContext, !privacyMuted, !sealed, !pausedForManualMeeting,
+               let ep = activeEpisode, !isForgotten(ep.token), let doc = buildSnapshotLocked(ep),
+               sessionId == nil || sessionId == doc.id
+            {
+                let token = ep.token
+                let start = ep.createdAt
+                ioQueue.async { [self] in
+                    guard !isForgotten(token) else { return }
+                    AmbientAgentContextBridge.updateRecentContext(
+                        from: doc, photos: syncedPhotosIO(sessionId: doc.id, since: start),
+                        to: storage.agentContextURL, shouldWrite: { [self] in !self.isForgotten(token) })
+                }
+                return
+            }
+            // A photo with no moment is in no `recent.md`.
+            guard let sessionId else { return }
+            // Behind the commits already waiting, so one of them cannot write the photo back.
+            let url = storage.agentContextURL
+            ioQueue.async {
+                guard !stillKept() else { return }
+                AmbientAgentContextBridge.clear(ifTellingOfPhotosOf: sessionId, at: url)
             }
         }
     }

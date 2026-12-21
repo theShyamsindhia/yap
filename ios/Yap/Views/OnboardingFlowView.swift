@@ -713,7 +713,7 @@ private struct OnboardingMacStep: View {
                     OnboardingDivider()
                 }
                 HStack(spacing: 12) {
-                    OnboardingSymbol(name: YapMacSymbol.name(for: mac))
+                    OnboardingSymbol(name: mac.resolvedIconSymbolName)
                     VStack(alignment: .leading, spacing: 2) {
                         Text(mac.macName)
                             .font(.body.weight(.medium))
@@ -762,7 +762,7 @@ private struct OnboardingMacStep: View {
                             connect(to: mac.endpoint)
                         } label: {
                             HStack(spacing: 12) {
-                                OnboardingSymbol(name: YapMacSymbol.name(forName: mac.name))
+                                OnboardingSymbol(name: YapDeviceIconCatalog.inferredSymbolName(forName: mac.name))
                                 Text(mac.name)
                                     .font(.body.weight(.medium))
                                     .foregroundStyle(YapTheme.textPrimary)

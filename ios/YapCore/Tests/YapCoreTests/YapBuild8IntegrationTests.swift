@@ -1042,12 +1042,14 @@ final class YapBuild8IntegrationTests: XCTestCase {
         XCTAssertTrue(state.contains("let locked = store.loadPrivacyLockEnabled()"))
         XCTAssertTrue(state.contains("YapLiveActivityContent.remoteMac("))
 
-        // The widget draws the computer's activity apart from this iPhone's, with a
-        // computer and its name on it, and its buttons are that intent.
+        // The widget draws the computer's activity apart from this iPhone's, with that
+        // computer's symbol on it (and its name, on the Lock Screen), and its buttons are
+        // that intent.
         let widget = code(try source("YapLiveActivity/YapLiveActivityWidget.swift"))
         XCTAssertTrue(widget.contains("if context.attributes.isRemoteMac {\n                    YapRemoteLockScreenView("))
-        XCTAssertTrue(widget.contains("Image(systemName: \"laptopcomputer\")"))
-        XCTAssertTrue(widget.contains("YapRemoteBadge(name: remote.remoteDisplayName)"))
+        XCTAssertTrue(widget.contains("remote?.resolvedRemoteIconSymbolName(current: state.remoteIconSymbolName)"))
+        XCTAssertTrue(widget.contains("YapRemoteBadge(symbolName: remoteSymbol, name: remote.remoteDisplayName, showsName: false)"))
+        XCTAssertTrue(widget.contains("name: identity.remoteDisplayName"))
         let button = block(in: widget, from: "private struct YapRemoteButton<Label: View>: View {")
         XCTAssertTrue(button.contains("intent: YapRemoteSessionControlIntent("))
         XCTAssertTrue(button.contains("computer: identity.remoteMacId ?? \"\","))

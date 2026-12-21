@@ -30,6 +30,9 @@ struct YapLiveActivityAttributes: ActivityAttributes {
     var remoteMacName: String? = nil
     /// One id for one session on one computer (`YapRemoteMacSession.id`).
     var remoteSessionId: String? = nil
+    /// The symbol the computer went by when the activity was started. The state carries
+    /// the one it goes by now, and that one is drawn (`YapLiveActivityIdentity`).
+    var remoteIconSymbolName: String? = nil
 
     /// This iPhone's own session.
     init(launchId: String) {
@@ -45,6 +48,7 @@ struct YapLiveActivityAttributes: ActivityAttributes {
         remoteMacId = identity.remoteMacId
         remoteMacName = identity.remoteMacName
         remoteSessionId = identity.remoteSessionId
+        remoteIconSymbolName = identity.remoteIconSymbolName
     }
 
     var identity: YapLiveActivityIdentity {
@@ -53,7 +57,8 @@ struct YapLiveActivityAttributes: ActivityAttributes {
             isRemoteMac: isRemoteMac,
             remoteMacId: remoteMacId,
             remoteMacName: remoteMacName,
-            remoteSessionId: remoteSessionId
+            remoteSessionId: remoteSessionId,
+            remoteIconSymbolName: remoteIconSymbolName
         )
     }
 

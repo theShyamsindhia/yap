@@ -80,7 +80,7 @@ struct RemoteMacSessionBanner: View {
                 .onAppear { isPulsing = true }
                 .accessibilityHidden(true)
 
-            Image(systemName: YapMacSymbol.name(forName: session.macName))
+            Image(systemName: session.resolvedIconSymbolName)
                 .foregroundStyle(.secondary)
                 .accessibilityHidden(true)
 

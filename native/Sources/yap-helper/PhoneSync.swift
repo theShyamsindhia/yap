@@ -337,6 +337,84 @@ struct YapSyncError: Codable, Equatable, Sendable {
     var error: String
 }
 
+/// `POST /v1/telemetry`: how much memory and CPU Yap took on a paired iPhone, how warm the
+/// iPhone was and what its battery did. Numbers and the name of an activity, never anything
+/// that was said. See `PhoneResourceTelemetryStore`, which keeps them.
+enum PhoneSyncTelemetry {
+    static let path = "/v1/telemetry"
+    /// The largest body the endpoint takes. An iPhone sends 400 samples at a time, about 30 KB.
+    static let maxBodyBytes = 512 * 1024
+    /// The most samples one request may add. More than that are not looked at.
+    static let maxSamples = 2_000
+    static let versionLength = 32
+}
+
+/// `POST /v1/telemetry` body.
+struct PhoneSyncTelemetryRequest: Decodable, Equatable, Sendable {
+    var deviceId: String
+    var deviceName: String
+    var appVersion: String
+    var osVersion: String
+    var samples: [PhoneSyncTelemetrySample]
+
+    private enum CodingKeys: String, CodingKey {
+        case deviceId, deviceName, appVersion, osVersion, samples
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        deviceId = (try? c.decodeIfPresent(String.self, forKey: .deviceId)) ?? ""
+        deviceName = (try? c.decodeIfPresent(String.self, forKey: .deviceName)) ?? ""
+        appVersion = (try? c.decodeIfPresent(String.self, forKey: .appVersion)) ?? ""
+        osVersion = (try? c.decodeIfPresent(String.self, forKey: .osVersion)) ?? ""
+        // `samples` has to be a list. An entry in it that is not a sample is dropped on its own.
+        samples = try c.decode([PhoneSyncLossy<PhoneSyncTelemetrySample>].self, forKey: .samples).compactMap(\.element)
+    }
+}
+
+/// One sample as an iPhone sent it. Nothing here is trusted yet: a field of the wrong kind
+/// reads as missing, and `PhoneResourceSample` decides whether what is left is a sample.
+struct PhoneSyncTelemetrySample: Decodable, Equatable, Sendable {
+    var t: Double?
+    var m: Double?
+    var c: Double?
+    var a: String?
+    var th: Int?
+    var bl: Int?
+    var bs: String?
+    var lp: Bool?
+    var bg: Bool?
+
+    private enum CodingKeys: String, CodingKey {
+        case t, m, c, a, th, bl, bs, lp, bg
+    }
+
+    init(from decoder: Decoder) throws {
+        let k = try decoder.container(keyedBy: CodingKeys.self)
+        t = (try? k.decodeIfPresent(Double.self, forKey: .t)) ?? nil
+        m = (try? k.decodeIfPresent(Double.self, forKey: .m)) ?? nil
+        c = (try? k.decodeIfPresent(Double.self, forKey: .c)) ?? nil
+        a = (try? k.decodeIfPresent(String.self, forKey: .a)) ?? nil
+        th = (try? k.decodeIfPresent(Int.self, forKey: .th)) ?? nil
+        bl = (try? k.decodeIfPresent(Int.self, forKey: .bl)) ?? nil
+        bs = (try? k.decodeIfPresent(String.self, forKey: .bs)) ?? nil
+        lp = (try? k.decodeIfPresent(Bool.self, forKey: .lp)) ?? nil
+        bg = (try? k.decodeIfPresent(Bool.self, forKey: .bg)) ?? nil
+    }
+
+    func validated(now: Date) -> PhoneResourceSample? {
+        PhoneResourceSample(
+            epoch: t, memoryMB: m, cpuPercent: c, activity: a, thermalState: th, batteryLevel: bl,
+            batteryState: bs, lowPowerMode: lp, isBackgrounded: bg, now: now)
+    }
+}
+
+/// `POST /v1/telemetry` reply: how many of the samples this Mac now holds.
+struct PhoneSyncTelemetryResponse: Codable, Equatable, Sendable {
+    var ok: Bool
+    var accepted: Int
+}
+
 /// `POST /v1/paste` body: one Action Button dictation to type into this Mac.
 struct PhoneSyncPasteRequest: Codable, Equatable, Sendable {
     var id: String
@@ -1694,7 +1772,7 @@ struct PhoneSyncHTTPAccumulator {
                 return .refusal(response)
             case .tooLarge(let request, let limit):
                 oversized = request
-                return .failure(status: 413, message: "Request body is larger than \(limit / (1024 * 1024)) MB")
+                return .failure(status: 413, message: Self.tooLargeMessage(limit: limit))
             case .success(let request, let contentLength):
                 head = Head(
                     request: request, bodyStart: terminator.upperBound - buffer.startIndex,
@@ -1708,6 +1786,13 @@ struct PhoneSyncHTTPAccumulator {
         let start = buffer.startIndex + head.bodyStart
         request.body = buffer.subdata(in: start..<(start + head.contentLength))
         return .request(request)
+    }
+
+    /// What a 413 says. A limit under a megabyte is given in KB: "0 MB" tells nobody anything.
+    static func tooLargeMessage(limit: Int) -> String {
+        limit >= 1024 * 1024
+            ? "Request body is larger than \(limit / (1024 * 1024)) MB"
+            : "Request body is larger than \(limit / 1024) KB"
     }
 
     private enum HeadResult {
@@ -1858,6 +1943,9 @@ final class PhoneSyncEngine: @unchecked Sendable {
         var compute = PhoneSyncComputeHost()
         /// The meeting or Ambient session on this Mac, for an iPhone to watch and steer.
         var remote = PhoneSyncRemoteHost()
+        /// A paired iPhone's resource samples were just kept, so Settings → Resources can
+        /// show them.
+        var phoneTelemetryReceived: @MainActor (PhoneResourceDeviceInfo) -> Void = { _ in }
     }
 
     let pairing: PhoneSyncPairing
@@ -1870,6 +1958,8 @@ final class PhoneSyncEngine: @unchecked Sendable {
     let host: Host
     private let stateURL: URL
     private let diagnosticLog: PhoneSyncDiagnosticLog
+    /// Resource samples paired iPhones send to `POST /v1/telemetry`.
+    let telemetry: PhoneResourceTelemetryStore
     /// Main thread only.
     private var state: PhoneSyncState?
     /// Pastes already typed, oldest first, with the app each went into. Main thread only.
@@ -1887,12 +1977,14 @@ final class PhoneSyncEngine: @unchecked Sendable {
         devices: PhoneSyncDeviceStore = PhoneSyncDeviceStore(),
         stateURL: URL = Paths.support.appendingPathComponent("phone-sync-state.json"),
         pairing: PhoneSyncPairing? = nil,
-        diagnosticLog: PhoneSyncDiagnosticLog = PhoneSyncDiagnosticLog()
+        diagnosticLog: PhoneSyncDiagnosticLog = PhoneSyncDiagnosticLog(),
+        telemetry: PhoneResourceTelemetryStore = PhoneResourceTelemetryStore()
     ) {
         self.host = host
         self.devices = devices
         self.stateURL = stateURL
         self.diagnosticLog = diagnosticLog
+        self.telemetry = telemetry
         self.pairing = pairing ?? PhoneSyncPairing(now: host.now)
         streams = PhoneSyncStreamStore(now: host.now)
     }
@@ -1937,6 +2029,20 @@ final class PhoneSyncEngine: @unchecked Sendable {
             }
             return .json(200, PhoneSyncLogsResponse(
                 written: keepDiagnosticLogs(body.lines, deviceName: body.deviceName, device: device)))
+        case PhoneSyncTelemetry.path:
+            guard request.method == "POST" else { return .error(405, "Method not allowed", headers: ["Allow": "POST"]) }
+            guard let device = authenticate(request) else {
+                return .error(401, "Unauthorized", headers: ["WWW-Authenticate": "Bearer"])
+            }
+            // The socket holds a request to this before any of its body is read. Here once
+            // more, for whoever hands the engine a request of its own making.
+            guard request.body.count <= PhoneSyncTelemetry.maxBodyBytes else {
+                return .error(413, PhoneSyncHTTPAccumulator.tooLargeMessage(limit: PhoneSyncTelemetry.maxBodyBytes))
+            }
+            guard let body = try? JSONDecoder().decode(PhoneSyncTelemetryRequest.self, from: request.body) else {
+                return .error(400, "Invalid JSON body")
+            }
+            return await keepTelemetry(body, device: device)
         case PhoneSyncMedia.path:
             return await media.respond(to: request, device: authenticate(request), now: host.now())
         case "/v1/paste":
@@ -2047,6 +2153,38 @@ final class PhoneSyncEngine: @unchecked Sendable {
     /// The Tailscale address to report, and only ever a bare `100.64.0.0/10` address.
     private static func tailscaleHost(_ connection: PhoneSyncConnectionInfo) -> String? {
         connection.tailscaleHost.flatMap { PhoneSyncNetwork.isTailscaleIPv4($0) ? $0 : nil }
+    }
+
+    /// Keeps an iPhone's resource samples under `telemetry/iphone/<deviceId>`.
+    ///
+    /// The folder is named after the iPhone this Mac paired with, the one the bearer token
+    /// belongs to, never after what the body says: one iPhone cannot file samples as another.
+    /// An identifier that could not safely name a folder is refused outright, the body's as
+    /// much as the paired one, and nothing is written anywhere for it. A sample that cannot
+    /// be one is dropped on its own; the rest of the batch is kept.
+    private func keepTelemetry(_ body: PhoneSyncTelemetryRequest, device: PhoneSyncDevice) async -> PhoneSyncHTTPResponse {
+        // As it was sent, with nothing trimmed off: an identifier with a line break in it is
+        // not one this Mac tidies up, it is one it refuses.
+        guard body.deviceId.isEmpty || PhoneResourceTelemetryStore.safeDeviceID(body.deviceId) != nil,
+              let deviceId = PhoneResourceTelemetryStore.safeDeviceID(device.deviceId)
+        else { return .error(400, "Invalid device id") }
+        let now = host.now()
+        let samples = body.samples.prefix(PhoneSyncTelemetry.maxSamples).compactMap { $0.validated(now: now) }
+        let given = PhoneSyncText.clean(body.deviceName, limit: PhoneSyncLimits.deviceName)
+        let info = PhoneResourceDeviceInfo(
+            deviceId: deviceId,
+            deviceName: given.isEmpty ? device.deviceName : given,
+            appVersion: PhoneSyncText.clean(body.appVersion, limit: PhoneSyncTelemetry.versionLength),
+            osVersion: PhoneSyncText.clean(body.osVersion, limit: PhoneSyncTelemetry.versionLength),
+            lastReceivedAt: now)
+        guard let kept = telemetry.ingest(samples, from: info, now: now) else {
+            return .error(500, "Could not store telemetry")
+        }
+        if kept.stored > 0 {
+            Log.info("phone sync: kept \(kept.stored) iPhone resource samples")
+            await MainActor.run { host.phoneTelemetryReceived(info) }
+        }
+        return .json(200, PhoneSyncTelemetryResponse(ok: true, accepted: kept.accepted))
     }
 
     /// Adds an iPhone's diagnostic lines to `iphone.log`, under the name it gave or the one it
@@ -2258,6 +2396,9 @@ final class PhoneSyncEngine: @unchecked Sendable {
         case PhoneSyncMedia.path: larger = PhoneSyncMedia.maxBodyBytes
         case PhoneSyncComputeRoute.streamChunk:
             return min(PhoneSyncProtocol.maxStreamChunkBodyBytes, PhoneSyncProtocol.maxBodyBytes)
+        // Resource samples are small. Nobody gets more than half a megabyte for them.
+        case PhoneSyncTelemetry.path:
+            return min(PhoneSyncTelemetry.maxBodyBytes, PhoneSyncProtocol.maxBodyBytes)
         default: return PhoneSyncProtocol.maxBodyBytes
         }
         guard head.method == "POST", head.headers["origin"] == nil, authenticate(head) != nil
@@ -2285,7 +2426,7 @@ final class PhoneSyncEngine: @unchecked Sendable {
     /// The endpoints `respond` answers only for a paired iPhone.
     static func needsPairedDevice(_ path: String) -> Bool {
         switch path {
-        case "/v1/sync", "/v1/logs", "/v1/paste", "/v1/vibes", PhoneSyncMedia.path,
+        case "/v1/sync", "/v1/logs", "/v1/paste", "/v1/vibes", PhoneSyncMedia.path, PhoneSyncTelemetry.path,
              PhoneSyncComputeRoute.capabilities, PhoneSyncComputeRoute.transcribe, PhoneSyncComputeRoute.polish,
              PhoneSyncComputeRoute.streamChunk, PhoneSyncComputeRoute.streamFinish, PhoneSyncComputeRoute.streamCancel,
              PhoneSyncRemoteRoute.status, PhoneSyncRemoteRoute.action:

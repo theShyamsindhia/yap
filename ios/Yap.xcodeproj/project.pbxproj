@@ -21,6 +21,9 @@
 		D9B1A2000000000000000006 /* QuickCatchUpSheetView.swift in Sources */ = {isa = PBXBuildFile; fileRef = D9B1A1000000000000000006 /* QuickCatchUpSheetView.swift */; };
 		D9B1A2000000000000000007 /* YapEditorialLibraryModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = D9B1A1000000000000000007 /* YapEditorialLibraryModel.swift */; };
 		DA10A2000000000000000001 /* YapMobileDiarizer.swift in Sources */ = {isa = PBXBuildFile; fileRef = DA10A1000000000000000001 /* YapMobileDiarizer.swift */; };
+		DB10A2000000000000000001 /* YapResourceMonitor.swift in Sources */ = {isa = PBXBuildFile; fileRef = DB10A1000000000000000001 /* YapResourceMonitor.swift */; };
+		DB10A2000000000000000002 /* ResourceUsageSection.swift in Sources */ = {isa = PBXBuildFile; fileRef = DB10A1000000000000000002 /* ResourceUsageSection.swift */; };
+		DB10A2000000000000000003 /* YapResourceTelemetryTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = DB10A1000000000000000003 /* YapResourceTelemetryTests.swift */; };
 		DA10A2000000000000000002 /* YapMeetingArtworkGenerator.swift in Sources */ = {isa = PBXBuildFile; fileRef = DA10A1000000000000000002 /* YapMeetingArtworkGenerator.swift */; };
 		DA10A2000000000000000003 /* YapMeetingCoverRenderer.swift in Sources */ = {isa = PBXBuildFile; fileRef = DA10A1000000000000000003 /* YapMeetingCoverRenderer.swift */; };
 		D9B1A2000000000000000008 /* YapBuild9MeetingsAmbientTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = D9B1A1000000000000000008 /* YapBuild9MeetingsAmbientTests.swift */; };
@@ -236,6 +239,9 @@
 		D9B1A1000000000000000006 /* QuickCatchUpSheetView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "QuickCatchUpSheetView.swift"; path = "Yap/Views/QuickCatchUpSheetView.swift"; sourceTree = "<group>"; };
 		D9B1A1000000000000000007 /* YapEditorialLibraryModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapEditorialLibraryModel.swift"; path = "Yap/Services/YapEditorialLibraryModel.swift"; sourceTree = "<group>"; };
 		DA10A1000000000000000001 /* YapMobileDiarizer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapMobileDiarizer.swift"; path = "Yap/Services/YapMobileDiarizer.swift"; sourceTree = "<group>"; };
+		DB10A1000000000000000001 /* YapResourceMonitor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapResourceMonitor.swift"; path = "Yap/Services/YapResourceMonitor.swift"; sourceTree = "<group>"; };
+		DB10A1000000000000000002 /* ResourceUsageSection.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "ResourceUsageSection.swift"; path = "Yap/Views/ResourceUsageSection.swift"; sourceTree = "<group>"; };
+		DB10A1000000000000000003 /* YapResourceTelemetryTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapResourceTelemetryTests.swift"; path = "YapCore/Tests/YapCoreTests/YapResourceTelemetryTests.swift"; sourceTree = "<group>"; };
 		DA10A1000000000000000002 /* YapMeetingArtworkGenerator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapMeetingArtworkGenerator.swift"; path = "Yap/Services/YapMeetingArtworkGenerator.swift"; sourceTree = "<group>"; };
 		DA10A1000000000000000003 /* YapMeetingCoverRenderer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapMeetingCoverRenderer.swift"; path = "Yap/Services/YapMeetingCoverRenderer.swift"; sourceTree = "<group>"; };
 		D9B1A1000000000000000008 /* YapBuild9MeetingsAmbientTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapBuild9MeetingsAmbientTests.swift"; path = "YapCore/Tests/YapCoreTests/YapBuild9MeetingsAmbientTests.swift"; sourceTree = "<group>"; };
@@ -445,6 +451,8 @@
 				D9B1A1000000000000000006 /* QuickCatchUpSheetView.swift */,
 				D9B1A1000000000000000007 /* YapEditorialLibraryModel.swift */,
 				DA10A1000000000000000001 /* YapMobileDiarizer.swift */,
+				DB10A1000000000000000001 /* YapResourceMonitor.swift */,
+				DB10A1000000000000000002 /* ResourceUsageSection.swift */,
 				DA10A1000000000000000002 /* YapMeetingArtworkGenerator.swift */,
 				DA10A1000000000000000003 /* YapMeetingCoverRenderer.swift */,
 				15B407CED48E7338643B8C1C /* KeyboardSandboxView.swift */,
@@ -606,6 +614,7 @@
 				D286BB8EBBFD12E22D1D492B /* YapBuild8IntegrationTests.swift */,
 				D9B1A1000000000000000008 /* YapBuild9MeetingsAmbientTests.swift */,
 				DA10A1000000000000000004 /* YapBuild10MeetingTests.swift */,
+				DB10A1000000000000000003 /* YapResourceTelemetryTests.swift */,
 				546EB2783F3CB250D4FACCEE /* YapBuild8SettingsTests.swift */,
 				D9A100000000000000000004 /* YapBuild9KeyboardCameraTests.swift */,
 				DAA100000000000000000001 /* YapBuild10KeyboardLayoutTests.swift */,
@@ -875,6 +884,8 @@
 				D9B1A2000000000000000006 /* QuickCatchUpSheetView.swift in Sources */,
 				D9B1A2000000000000000007 /* YapEditorialLibraryModel.swift in Sources */,
 				DA10A2000000000000000001 /* YapMobileDiarizer.swift in Sources */,
+				DB10A2000000000000000001 /* YapResourceMonitor.swift in Sources */,
+				DB10A2000000000000000002 /* ResourceUsageSection.swift in Sources */,
 				DA10A2000000000000000002 /* YapMeetingArtworkGenerator.swift in Sources */,
 				DA10A2000000000000000003 /* YapMeetingCoverRenderer.swift in Sources */,
 				BE9691A724AF88D18A2EBC23 /* KeyboardSandboxView.swift in Sources */,
@@ -985,6 +996,7 @@
 				AE002E1C94C3B3B3426D856A /* YapBuild8IntegrationTests.swift in Sources */,
 				D9B1A2000000000000000008 /* YapBuild9MeetingsAmbientTests.swift in Sources */,
 				DA10A2000000000000000004 /* YapBuild10MeetingTests.swift in Sources */,
+				DB10A2000000000000000003 /* YapResourceTelemetryTests.swift in Sources */,
 				D6123EB8DFF9DC6041A7FC31 /* YapRemoteMacAndChangelogTests.swift in Sources */,
 				F2990637D1B2700CB88768E6 /* YapAdaptiveHitboxEngineTests.swift in Sources */,
 				B681CC0879F31115D37131E2 /* YapKeyLayoutGeometryTests.swift in Sources */,

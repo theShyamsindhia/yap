@@ -177,7 +177,7 @@ struct MacSyncView: View {
             ))
             .accessibilityIdentifier("mac_sync_diagnostic_logs")
         } footer: {
-            Text("Sends diagnostic events (no transcripts) to ~/Library/Logs/yap/iphone.log on your Mac.")
+            Text("Sends diagnostic events (no transcripts) to ~/Library/Logs/yap/iphone.log on your Mac, and Yap’s memory, CPU, thermal and battery readings to Settings → Resources there.")
         }
 
         Section {

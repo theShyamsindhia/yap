@@ -741,6 +741,47 @@ final class WindowPreviewTests: XCTestCase {
                 store.resourcePreviewNow = refNow
                 store.resourcePreviewMonitor = ResourceUsageMonitor.preview(samples: previewSamples, now: refNow)
             }),
+            ("settings-resources-iphone", CGSize(width: 680, height: 600), { store in
+                store.selectedTab = .settings
+                store.selectedSettingsCategory = .resources
+                let todayStart = Calendar.current.startOfDay(for: Date())
+                let refNow = todayStart.addingTimeInterval(18 * 3600 + 30 * 60)
+                // A day on a paired iPhone: idle, a dictation, a recorded meeting whose
+                // speakers are then told apart, Ambient Listening, and a photo read.
+                var phoneSamples: [PhoneResourceSample] = []
+                var t = todayStart.addingTimeInterval(8 * 3600)
+                var battery = 96.0
+                while t <= refNow {
+                    let mins = Int(t.timeIntervalSince(todayStart) / 60)
+                    let charging = (760...800).contains(mins)
+                    battery = charging ? min(100, battery + 0.9) : max(5, battery - 0.055)
+                    var memory = 142 + Double((mins % 17) - 8) * 0.9
+                    var cpu = 1.2 + Double(mins % 5) * 0.3
+                    var activity = ResourceActivityTag.idle
+                    var thermal = PhoneResourceThermalState.nominal
+                    switch mins {
+                    case 550...556: (memory, cpu, activity) = (318, 96, .dictation)
+                    case 660...705: (memory, cpu, activity, thermal) = (402, 62, .meeting, .fair)
+                    case 706...712: (memory, cpu, activity, thermal) = (586, 214, .diarization, .serious)
+                    case 880...960: (memory, cpu, activity, thermal) = (236, 28, .ambient, .fair)
+                    case 1020...1023: (memory, cpu, activity) = (364, 142, .ocr)
+                    default: break
+                    }
+                    phoneSamples.append(PhoneResourceSample(
+                        timestamp: t, memoryMB: memory, cpuPercent: cpu, activity: activity, thermalState: thermal,
+                        batteryLevel: Int(battery.rounded()), batteryState: charging ? .charging : .unplugged,
+                        lowPowerMode: false, isBackgrounded: activity == .ambient))
+                    t = t.addingTimeInterval(60)
+                }
+                let device = PhoneResourceDeviceInfo(
+                    deviceId: "0F2A6C1E-7B3D-4C5E-9A6F-1D2E3B4C5A6F", deviceName: "Raj’s iPhone",
+                    appVersion: "0.1.87 (10)", osVersion: "iOS 27.3", lastReceivedAt: refNow.addingTimeInterval(-140))
+                store.resourcePreviewNow = refNow
+                store.resourcePreviewMonitor = ResourceUsageMonitor.preview(samples: [], now: refNow)
+                store.resourcePreviewPhoneMonitor = PhoneResourceTelemetryMonitor.preview(
+                    timelines: [PhoneResourceTimeline(device: device, samples: phoneSamples)])
+                store.resourcePreviewDeviceID = device.deviceId
+            }),
             ("speaker-profiles-voice-id", CGSize(width: 780, height: 560), { store in
                 store.setPreviewSpeakerProfiles([
                     SpeakerVoiceprintStore.Entry(id: "me", name: "Alex", samples: [

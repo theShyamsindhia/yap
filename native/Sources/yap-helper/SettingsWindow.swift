@@ -507,6 +507,10 @@ final class AppStore: ObservableObject {
     /// Test/preview hook: deterministic resource timeline monitor & reference clock for Settings → Resources.
     var resourcePreviewMonitor: ResourceUsageMonitor?
     var resourcePreviewNow: Date?
+    /// Test/preview hook: paired iPhones' resource telemetry for Settings → Resources, and the
+    /// iPhone the card opens on. Always nil in the running app.
+    var resourcePreviewPhoneMonitor: PhoneResourceTelemetryMonitor?
+    var resourcePreviewDeviceID: String?
     /// Save / unsave a whole ambient moment (protects its audio from eviction). Serialized with
     /// open-episode slice commits by `AmbientRecordingController`. Bumps `meetingsRevision`.
     var onToggleAmbientSaved: ((_ sessionId: String, _ saved: Bool) -> Void)?
@@ -5628,7 +5632,7 @@ private struct SettingsView: View {
         SearchEntry(id: "ambient-agents", sectionID: "ambient", title: "Share rolling 15m context with coding agents", keywords: "agent context recent.md coding agents claude codex share rolling 15 minutes", category: .ambient),
         SearchEntry(id: "meetings-nearby", sectionID: "nearby", title: "Nearby Yappers & Voice ID sync", keywords: "nearby yappers collab collaborative multi-mic multi mic voice id voiceprint sync trusted mac pairing code local network bonjour other macs auto-sync speakers shared rooms", category: .meetings),
         SearchEntry(id: "ai-skills", sectionID: "ai", title: "Coding agents & Yap Skill", keywords: "ai skill agents claude code codex cursor antigravity opencode gemini copilot windsurf cline roo goose kiro droid symlink global install custom", category: .ai),
-        SearchEntry(id: "resources-timeline", sectionID: "resources", title: "Today’s resource usage timeline", keywords: "resources memory ram cpu usage timeline performance activity footprint peak idle compute history midnight today clear", category: .resources),
+        SearchEntry(id: "resources-timeline", sectionID: "resources", title: "Today’s resource usage timeline", keywords: "resources memory ram cpu usage timeline performance activity footprint peak idle compute history midnight today clear iphone thermal battery telemetry device", category: .resources),
         SearchEntry(id: "general-stats", sectionID: "homeHeader", title: "Home stats header style", keywords: "stats summary header layout timeline figures cadence sentence waveform heatmap rhythm telemetry chapters tokens appearance home ribbon", category: .general),
         SearchEntry(id: "vibes-layout", sectionID: "vibesLayout", title: "Voice Vibes layout style", keywords: "vibes mood emotion layout style almanac portrait field instrument journal poster orbit spotlight appearance", category: .vibes),
         SearchEntry(id: "vibes-mood", sectionID: "vibesMood", title: "Mood analysis & rescan", keywords: "vibes mood model sensevoice emotion download rescan scan meetings analysis retag", category: .vibes),
@@ -6671,8 +6675,12 @@ private struct SettingsView: View {
     private var resourceTimelineSection: some View {
         ResourceTimelineSection(
             monitor: store.resourcePreviewMonitor ?? ResourceUsageMonitor.shared,
+            // A preview never reads this Mac's real iPhone telemetry.
+            phoneMonitor: store.resourcePreviewPhoneMonitor
+                ?? (store.resourcePreviewMonitor != nil ? .preview(timelines: []) : .shared),
             referenceNow: store.resourcePreviewNow,
-            isPreview: store.resourcePreviewMonitor != nil
+            isPreview: store.resourcePreviewMonitor != nil,
+            initialDeviceID: store.resourcePreviewDeviceID
         )
     }
 

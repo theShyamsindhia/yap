@@ -247,12 +247,8 @@ final class YapVisualMediaSync {
         // The pairing this pass belongs to: a Mac that stops being the primary is not
         // asked for another photo.
         let pairing = planner.pairingGeneration
-        let background = UIApplication.shared.beginBackgroundTask(withName: "YapMediaDelete")
-        defer {
-            if background != .invalid {
-                UIApplication.shared.endBackgroundTask(background)
-            }
-        }
+        let background = YapBackgroundHold(name: "YapMediaDelete")
+        defer { background.end() }
         // The lock, the switch and the upload under way are looked at again before every
         // request: any of them may have changed while the last one was out.
         while !Task.isCancelled, planner.isCurrent(pairing) {

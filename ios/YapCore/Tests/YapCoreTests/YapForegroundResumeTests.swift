@@ -855,9 +855,10 @@ final class YapForegroundResumeTests: XCTestCase {
         }
         XCTAssertEqual(begun, 3, "the dictation's result, a job's grace period, and `YapBackgroundHold`")
 
-        // A sync and a photo upload hold their background time through the one that does.
+        // A sync, a photo upload and a photo take-back hold their background time through the one that does.
         XCTAssertTrue(try code("Yap/Services/YapSyncManager.swift").contains("YapBackgroundHold(name: \"YapSync\")"))
         XCTAssertTrue(try code("Yap/Services/YapVisualMediaSync.swift").contains("YapBackgroundHold(name: \"YapMediaSync\")"))
+        XCTAssertTrue(try code("Yap/Services/YapVisualMediaSync.swift").contains("YapBackgroundHold(name: \"YapMediaDelete\")"))
     }
 
     /// Every wait that polls ends when its task is cancelled: none of them drops what the

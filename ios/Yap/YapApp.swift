@@ -1,4 +1,5 @@
 import SwiftUI
+import YapCore
 
 @main
 struct YapApp: App {
@@ -11,21 +12,62 @@ struct YapApp: App {
         // The Action Button can launch Yap in the background, with no window: the model
         // has to exist before the intent's `perform()` asks it to start recording.
         YapIntentRouter.shared.attach(YapAppModel.shared)
+        // Photos taken in the locked camera while Yap was not running are waiting in the
+        // folders the system kept for it. They come in from the first moment Yap runs.
+        if #available(iOS 18.0, *) {
+            YapLockedCaptureImporter.shared.start()
+        }
     }
 
     var body: some Scene {
         WindowGroup {
             YapRootView()
+                // "Mic Ready", across the top, when Yap Keyboard sent the user here to
+                // wake the microphone. Over every page, so no page has to know about it.
+                .yapKeyboardWakeBanner()
                 .environmentObject(model)
                 .environmentObject(model.sync)
                 .onOpenURL { url in
                     model.handleIncomingURL(url)
+                }
+                .onContinueUserActivity(YapLockedCameraHandoff.activityType) { _ in
+                    // "Open Yap" in the locked camera: carry on in Yap's own camera, with
+                    // what was already taken brought in.
+                    YapLockedCameraHandoff.continueInApp()
                 }
         }
         .onChange(of: scenePhase) { _, phase in
             if phase == .active {
                 model.sceneDidBecomeActive()
             }
+            if phase == .background {
+                // The last moment before the phone may be locked: tell the locked camera
+                // what to open on, and which meeting its photos belong to.
+                YapLockedCameraHandoff.publishContext(meetingId: model.activeMeeting?.id)
+            }
         }
+    }
+}
+
+/// The app's side of the locked camera, for a deployment target that predates it.
+@MainActor
+enum YapLockedCameraHandoff {
+    /// The activity the locked camera hands over with. By its value, never by the
+    /// framework's constant: see `YapLockedCameraHandoffActivity`.
+    static var activityType: String {
+        YapLockedCameraHandoffActivity.type
+    }
+
+    static func continueInApp() {
+        YapVisualCaptureService.shared.openCamera(from: .lockedCamera)
+        guard #available(iOS 18.0, *) else { return }
+        Task {
+            await YapLockedCaptureImporter.shared.importPending()
+        }
+    }
+
+    static func publishContext(meetingId: UUID?) {
+        guard #available(iOS 18.0, *) else { return }
+        YapLockedCaptureImporter.shared.publishContext(meetingId: meetingId)
     }
 }

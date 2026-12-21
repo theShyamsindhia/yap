@@ -234,6 +234,31 @@ struct RemoteMacSessionBanner: View {
     }
 }
 
+/// A paired Mac's session as a card on the canvas, above the Ambient timeline and above
+/// the Meetings library. Shown only while a paired Mac says it is listening or recording.
+struct YapRemoteMacSessionCard: View {
+    let session: YapRemoteMacSession
+
+    @EnvironmentObject private var model: YapAppModel
+
+    var body: some View {
+        RemoteMacSessionBanner(
+            session: session,
+            privacyLockEnabled: model.settings.privacyLockEnabled,
+            mirrorState: model.remoteMacMirrorState,
+            transport: model.remoteMacTransport,
+            pendingButton: model.remoteMacPendingButton,
+            // The sample session of a debug build has no Mac to send anything to.
+            onButton: model.canControlRemoteMac ? { model.sendRemoteMacButton($0) } : nil,
+            onShowLiveActivity: model.canControlRemoteMac ? { model.showRemoteMacLiveActivity() } : nil
+        )
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .yapEditorialCard()
+    }
+}
+
 /// A pill's symbol and word, closer together than a list row's label puts them.
 private struct YapCompactPillLabelStyle: LabelStyle {
     func makeBody(configuration: Configuration) -> some View {

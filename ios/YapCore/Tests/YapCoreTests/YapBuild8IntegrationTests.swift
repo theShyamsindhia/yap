@@ -463,9 +463,13 @@ final class YapBuild8IntegrationTests: XCTestCase {
         XCTAssertTrue(keyboard.contains("settings: YapKeyboardRuntimeSettings(preferences: viewModel.keyboardPreferences),"))
         XCTAssertFalse(keyboard.contains("settings: YapKeyboardRuntimeSettings(),"), "Apple's defaults, whatever Settings says")
         XCTAssertTrue(keyboard.contains("observe(.keyboardPreferencesChanged) { $0.reloadKeyboardPreferences() }"))
-        XCTAssertTrue(keyboard.contains("self.keyboardPreferences = store.loadKeyboardPreferences()"))
+        // Built with the settings it has just read, so they are not decoded twice.
+        XCTAssertTrue(keyboard.contains(
+            "self.keyboardPreferences = store.loadKeyboardPreferences(fallbackSettings: loadedSettings)"
+        ))
         let appear = block(in: keyboard, from: "func keyboardWillAppear() {")
-        XCTAssertTrue(appear.contains("reloadKeyboardPreferences()"))
+        // Not a second time within a moment of being built: `launchFreshness`.
+        XCTAssertTrue(appear.contains("reloadKeyboardPreferences(minimumInterval: Self.launchFreshness)"))
         let textChanged = block(in: keyboard, from: "override func textDidChange(_ textInput: UITextInput?) {")
         XCTAssertTrue(textChanged.contains("viewModel.reloadKeyboardPreferences(minimumInterval: Self.preferencesReloadInterval)"))
         let willAppear = block(in: keyboard, from: "override func viewWillAppear(_ animated: Bool) {")
@@ -1222,14 +1226,19 @@ final class YapBuild8IntegrationTests: XCTestCase {
         XCTAssertTrue(follow.contains(".sink { [weak self] ids in\n                self?.followRemoteMacSessions(isPaired: !ids.isEmpty)"))
         XCTAssertTrue(model.contains("if isPaired ?? sync.isPaired {\n            remoteMac.start()"))
 
-        // The card is at the top of the Ambient tab, with its controls.
+        // The card is above the Ambient timeline and above the Meetings library, with its
+        // controls.
         let tab = code(try source("Yap/Views/AmbientTabView.swift"))
-        let list = block(in: tab, from: "private var timelineList: some View {")
-        XCTAssertTrue(list.contains("List {\n            remoteSessionSection\n            captureSection"))
-        XCTAssertTrue(tab.contains("RemoteMacSessionBanner("))
-        XCTAssertTrue(tab.contains("privacyLockEnabled: model.settings.privacyLockEnabled,"))
-        XCTAssertTrue(tab.contains("onShowLiveActivity: model.canControlRemoteMac ? { model.showRemoteMacLiveActivity() } : nil"))
+        let page = block(in: tab, from: "private func timelinePage(scroller: ScrollViewProxy) -> some View {")
+        let card = try XCTUnwrap(page.range(of: "YapRemoteMacSessionCard(session: remote)"))
+        let scrubber = try XCTUnwrap(page.range(of: "AmbientDayScrubber("))
+        XCTAssertLessThan(card.lowerBound, scrubber.lowerBound)
+        XCTAssertTrue(code(try source("Yap/Views/MeetingsTabView.swift")).contains("YapRemoteMacSessionCard(session: remote)"))
         let banner = code(try source("Yap/Views/RemoteMacSessionBanner.swift"))
+        let wrapped = block(in: banner, from: "struct YapRemoteMacSessionCard: View {")
+        XCTAssertTrue(wrapped.contains("RemoteMacSessionBanner("))
+        XCTAssertTrue(wrapped.contains("privacyLockEnabled: model.settings.privacyLockEnabled,"))
+        XCTAssertTrue(wrapped.contains("onShowLiveActivity: model.canControlRemoteMac ? { model.showRemoteMacLiveActivity() } : nil"))
         XCTAssertTrue(banner.contains("YapRemoteMacActivityButton.row(for: session.status.mode, isPaused: isPaused, showingCatchUp: false)"))
         XCTAssertTrue(banner.contains("Label(\"Show Live Activity\", systemImage:"))
         XCTAssertTrue(banner.contains("Label(\"Hidden by Privacy Lock\", systemImage: \"lock.fill\")"))
@@ -2177,7 +2186,7 @@ final class YapBuild8IntegrationTests: XCTestCase {
 
     // MARK: - The Build
 
-    func testEveryTargetIsVersion0187Build8() throws {
+    func testEveryTargetIsVersion0187Build9() throws {
         let project = try source("Yap.xcodeproj/project.pbxproj")
         func values(of key: String) -> [String] {
             project.components(separatedBy: .newlines)
@@ -2185,10 +2194,35 @@ final class YapBuild8IntegrationTests: XCTestCase {
                 .filter { $0.hasPrefix("\(key) = ") }
                 .map { String($0.dropFirst(key.count + 3).dropLast()) }
         }
-        // Yap, Yap Keyboard, the widget extension and the tests, Debug and Release.
-        XCTAssertEqual(values(of: "MARKETING_VERSION"), Array(repeating: "0.1.87", count: 8))
-        XCTAssertEqual(values(of: "CURRENT_PROJECT_VERSION"), Array(repeating: "8", count: 8))
-        XCTAssertEqual(YapChangelog.latest?.label, "0.1.87 (8)")
+        // Yap, Yap Keyboard, the widget extension, the tests and, since Build 9, the locked
+        // camera extension, Debug and Release.
+        XCTAssertEqual(values(of: "MARKETING_VERSION"), Array(repeating: "0.1.87", count: 10))
+        XCTAssertEqual(values(of: "CURRENT_PROJECT_VERSION"), Array(repeating: "9", count: 10))
+        XCTAssertEqual(YapChangelog.latest?.label, "0.1.87 (9)")
+
+        // Each target by its name, Debug and Release: none is left a build behind.
+        for target in ["Yap", "YapKeyboard", "YapLiveActivity", "YapLockedCameraCapture", "YapCoreTests"] {
+            let opening = "/* Build configuration list for PBXNativeTarget \"\(target)\" */ = {"
+            let list = try XCTUnwrap(project.range(of: opening), target)
+            let end = try XCTUnwrap(project.range(of: "};", range: list.upperBound..<project.endIndex), target)
+            let ids = project[list.upperBound..<end.lowerBound].components(separatedBy: .newlines)
+                .map { $0.trimmingCharacters(in: .whitespaces) }
+                .filter { $0.hasSuffix("/* Debug */,") || $0.hasSuffix("/* Release */,") }
+                .map { String($0.prefix(24)) }
+            XCTAssertEqual(ids.count, 2, target)
+            for id in ids {
+                let start = try XCTUnwrap(
+                    project.range(of: "\t\t\(id) /* Debug */ = {") ?? project.range(of: "\t\t\(id) /* Release */ = {"),
+                    "\(target) \(id)"
+                )
+                let close = try XCTUnwrap(project.range(of: "\n\t\t};", range: start.upperBound..<project.endIndex))
+                let settings = String(project[start.upperBound..<close.lowerBound])
+                XCTAssertTrue(settings.contains("isa = XCBuildConfiguration;"), "\(target) \(id)")
+                XCTAssertTrue(settings.contains("MARKETING_VERSION = 0.1.87;"), "\(target) \(id)")
+                XCTAssertTrue(settings.contains("CURRENT_PROJECT_VERSION = 9;"), "\(target) \(id)")
+            }
+        }
+        XCTAssertFalse(project.contains("CURRENT_PROJECT_VERSION = 8;"))
     }
 
     func testEveryNewFileIsInTheTargetItBelongsTo() throws {
@@ -2282,12 +2316,14 @@ final class YapBuild8IntegrationTests: XCTestCase {
         XCTAssertTrue(link.contains("showUnreadDot: hasUnread"))
         XCTAssertTrue(link.contains("hasUnread = tracker.hasUnread(runningVersion: runningVersion, build: runningBuild)"))
 
-        // Ambient first, and the keyboard is a page of Settings, not a tab.
+        // Ambient first, then Meetings, and the keyboard is a page of Settings, not a tab.
+        // Dictation is the second half of the Meetings tab.
         let root = code(try source("Yap/Views/YapRootView.swift"))
-        let tags = [".tag(YapTab.ambient)", ".tag(YapTab.dictate)", ".tag(YapTab.vibes)", ".tag(YapTab.settings)"]
+        let tags = [".tag(YapTab.ambient)", ".tag(YapTab.meetings)", ".tag(YapTab.vibes)", ".tag(YapTab.settings)"]
         let positions = try tags.map { try XCTUnwrap(root.range(of: $0)).lowerBound }
         XCTAssertEqual(positions, positions.sorted())
         XCTAssertFalse(root.contains("YapTab.keyboard"))
+        XCTAssertFalse(root.contains("YapTab.dictate"))
         let model = code(try source("Yap/Services/YapDictationBridge.swift"))
         XCTAssertTrue(model.contains("case \"keyboard\":\n            openSettings(.keyboard)"))
 
@@ -2303,19 +2339,23 @@ final class YapBuild8IntegrationTests: XCTestCase {
                 $0.components(separatedBy: "\"").first
             }
         }
-        XCTAssertEqual(names("controls"), ["Yap Dictate", "Yap Meeting", "Yap Ambient", "Yap Snap"])
+        // Build 9 took "Yap" off the front of each: the system lists them under Yap already.
+        XCTAssertEqual(names("controls"), ["Dictate", "Record Meeting", "Ambient", "Snap Whiteboard"])
         XCTAssertEqual(names("widgets"), [
             "Yap Launchpad", "Quick Catch-Up", "Recent Dictations", "Today\u{2019}s Vibe", "Voice Rhythm",
             "Visual Notes", "Compute & Sync"
         ])
         XCTAssertEqual(names("shortcuts"), [
-            "Dictate & Copy", "Dictation Screen", "Quick Catch-Up", "Toggle Ambient Listening",
-            "Toggle Meeting Notes", "Snap Whiteboard"
+            "Quick Dictate", "Dictate in App", "Catch Up", "Ambient Listening", "Record Meeting", "Snap Whiteboard"
         ])
 
         // They are the ones the extension and the app really declare.
+        let controlFiles = [
+            "Dictate": "YapDictateControl", "Record Meeting": "YapMeetingControl",
+            "Ambient": "YapAmbientControl", "Snap Whiteboard": "YapCameraControl"
+        ]
         for control in names("controls") {
-            let file = "YapLiveActivity/\(control.replacingOccurrences(of: " ", with: "").replacingOccurrences(of: "Snap", with: "Camera"))Control.swift"
+            let file = "YapLiveActivity/\(try XCTUnwrap(controlFiles[control], control)).swift"
             XCTAssertTrue(code(try source(file)).contains(".displayName(\"\(control)\")"), control)
         }
         let widgetFolder = ios.appendingPathComponent("YapLiveActivity/Widgets")
@@ -2330,7 +2370,7 @@ final class YapBuild8IntegrationTests: XCTestCase {
         let shortcuts = code(try source("Yap/Intents/YapActionButtonIntents.swift"))
         XCTAssertEqual(shortcuts.components(separatedBy: "AppShortcut(\n").count - 1, 6)
         let shared = code(try source("Shared/YapLiveActivityAttributes.swift"))
-        XCTAssertTrue(shared.contains("static let title: LocalizedStringResource = \"Toggle Ambient Listening\""))
-        XCTAssertTrue(shared.contains("static let title: LocalizedStringResource = \"Toggle Meeting Notes\""))
+        XCTAssertTrue(shared.contains("static let title: LocalizedStringResource = \"Ambient Listening\""))
+        XCTAssertTrue(shared.contains("static let title: LocalizedStringResource = \"Record Meeting\""))
     }
 }

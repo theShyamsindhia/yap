@@ -5,7 +5,7 @@ import YapCore
 /// Settings → Shortcuts, Controls & Widgets: every way to start Yap without opening it, and
 /// how to set each one up.
 ///
-///   Action Button            assigning Yap Dictate, and a way to try it
+///   Action Button            assigning Dictate, and a way to try it
 ///   Controls                 the four controls Yap adds to the Lock Screen and Control Center
 ///   Widgets                  the seven widgets Yap adds to the Home Screen and the Lock Screen
 ///   Shortcuts                the six actions Yap gives the Shortcuts app
@@ -29,10 +29,10 @@ struct ShortcutsWidgetsGuideView: View {
     /// The controls in the Lock Screen's and Control Center's galleries, by the names they
     /// have there.
     static let controls: [Entry] = [
-        Entry(name: "Yap Dictate", systemImage: "mic.fill", detail: "Dictate in a Live Activity without opening Yap"),
-        Entry(name: "Yap Meeting", systemImage: "record.circle", detail: "Record a meeting in the background"),
-        Entry(name: "Yap Ambient", systemImage: "waveform.circle", detail: "Turn Ambient Listening on or off in the background"),
-        Entry(name: "Yap Snap", systemImage: "camera.viewfinder", detail: "Snap a quick note: a whiteboard, slide or moment")
+        Entry(name: "Dictate", systemImage: "mic.fill", detail: "Dictate in a Live Activity without opening Yap"),
+        Entry(name: "Record Meeting", systemImage: "record.circle", detail: "Record a meeting in the background"),
+        Entry(name: "Ambient", systemImage: "waveform.circle", detail: "Turn Ambient Listening on or off in the background"),
+        Entry(name: "Snap Whiteboard", systemImage: "camera.viewfinder", detail: "Snap a quick note: a whiteboard, slide or moment")
     ]
 
     /// The widgets in the widget gallery, in the order it lists them.
@@ -46,14 +46,14 @@ struct ShortcutsWidgetsGuideView: View {
         Entry(name: "Compute & Sync", systemImage: "bolt.fill", detail: "Paired computers, where voice is processed, and sync")
     ]
 
-    /// The actions in the Shortcuts app. The two that start and stop a session go by the
-    /// names they have in a shortcut's own list of actions.
+    /// The actions in the Shortcuts app, by the names they have there. The system lists
+    /// them under Yap, so none of them says Yap again.
     static let shortcuts: [Entry] = [
-        Entry(name: "Dictate & Copy", systemImage: "waveform", detail: "Dictate from anywhere; the text is copied"),
-        Entry(name: "Dictation Screen", systemImage: "mic.fill", detail: "Open Yap ready to dictate"),
-        Entry(name: "Quick Catch-Up", systemImage: "sparkles", detail: "Sum up the last few minutes"),
-        Entry(name: "Toggle Ambient Listening", systemImage: "waveform.circle", detail: "Start, stop or toggle Ambient Listening in the background"),
-        Entry(name: "Toggle Meeting Notes", systemImage: "record.circle", detail: "Start, stop or toggle a meeting recording in the background"),
+        Entry(name: "Quick Dictate", systemImage: "waveform", detail: "Dictate from anywhere; the text is copied"),
+        Entry(name: "Dictate in App", systemImage: "mic.fill", detail: "Open Yap ready to dictate"),
+        Entry(name: "Catch Up", systemImage: "sparkles", detail: "Sum up the last few minutes"),
+        Entry(name: "Ambient Listening", systemImage: "waveform.circle", detail: "Start, stop or toggle Ambient Listening in the background"),
+        Entry(name: "Record Meeting", systemImage: "record.circle", detail: "Start, stop or toggle a meeting recording in the background"),
         Entry(name: "Snap Whiteboard", systemImage: "camera", detail: "Open Yap’s camera")
     ]
 
@@ -83,7 +83,7 @@ struct ShortcutsWidgetsGuideView: View {
 
             YapGuideStep(number: 1, text: "Open Settings → Action Button")
             YapGuideStep(number: 2, text: "Swipe to Controls, then tap Choose a Control")
-            YapGuideStep(number: 3, text: "Search for Yap and pick Yap Dictate")
+            YapGuideStep(number: 3, text: "Search for Yap and pick Dictate")
 
             NavigationLink(value: YapSettingsRoute.dictation) {
                 LabeledContent {
@@ -96,7 +96,7 @@ struct ShortcutsWidgetsGuideView: View {
         } header: {
             Text("Action Button")
         } footer: {
-            Text("Yap Meeting can be assigned the same way. Prefer Shortcuts? Swipe to Shortcut instead and pick Yap → Dictate & Copy.")
+            Text("Record Meeting can be assigned the same way. Prefer Shortcuts? Swipe to Shortcut instead and pick Yap → Quick Dictate.")
         }
     }
 

@@ -1,0 +1,100 @@
+import Foundation
+import LockedCameraCapture
+import YapCore
+
+/// Brings the photos taken in Yap's locked camera into Yap.
+///
+/// The locked camera (`YapLockedCameraCapture`, a separate extension) runs while the
+/// iPhone is locked and can only write into a folder the system lends it. iOS hands those
+/// folders to the app once it runs: all of them when it starts, and each new one as it
+/// appears. Every photo in one goes through `YapVisualCaptureService.capture`, the same
+/// door a photo from Yap's own camera uses, so its text is read, it joins the meeting that
+/// was being recorded when it was taken, and it syncs like the rest. A folder is handed
+/// back to the system once everything in it is in.
+///
+/// The order of that work, and the rule that one folder is never imported twice at once,
+/// are `YapLockedCaptureIntake`'s, in YapCore, where they are tested. This class gives it
+/// the disk, the photo store and the system.
+@available(iOS 18.0, *)
+@MainActor
+final class YapLockedCaptureImporter {
+    static let shared = YapLockedCaptureImporter()
+
+    private var listening: Task<Void, Never>?
+    /// The last context sent to the locked camera, so the next is sent after it.
+    private var publishing: Task<Void, Never>?
+
+    private lazy var intake = YapLockedCaptureIntake(
+        listing: { directory in
+            (try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? []
+        },
+        take: { url, file in
+            let data = await Task.detached(priority: .utility) { try? Data(contentsOf: url) }.value
+            guard let data else { return false }
+            // Through the same door as a photo from Yap's own camera, at the time it was
+            // taken and for the meeting it was taken in: that meeting may have ended since.
+            return await YapVisualCaptureService.shared.capture(
+                photoData: data, kind: file.kind, capturedAt: file.capturedAt, meetingId: file.meetingId
+            ) != nil
+        },
+        remove: { url in
+            try? FileManager.default.removeItem(at: url)
+        },
+        handBack: { directory in
+            // Everything Yap could read is in: the folder goes back to the system.
+            try? await LockedCameraCaptureManager.shared.invalidateSessionContent(at: directory)
+        },
+        report: { pass in
+            yapLog(.app, "locked_camera.imported", ["photos": pass.imported, "failed": pass.failed, "files": pass.files])
+        }
+    )
+
+    private init() {}
+
+    /// Starts following the system's list of session folders. Safe to call more than once.
+    func start() {
+        guard listening == nil else { return }
+        listening = Task { [weak self] in
+            for await update in LockedCameraCaptureManager.shared.sessionContentUpdates {
+                guard let self else { return }
+                switch update {
+                case .initial(let urls):
+                    for url in urls {
+                        await self.importSession(at: url)
+                    }
+                case .added(let url):
+                    await self.importSession(at: url)
+                case .removed:
+                    break
+                @unknown default:
+                    break
+                }
+            }
+        }
+    }
+
+    /// Tells the locked camera what to open on the next time it is used, and whose its
+    /// photos are: a whiteboard for the meeting being recorded, a moment otherwise. Written
+    /// when a meeting starts or ends and as Yap leaves the screen, which is the last chance
+    /// before the phone is locked.
+    func publishContext(meetingId: UUID?) {
+        let context = YapCameraCaptureContext(activeMeetingId: meetingId)
+        // One after the other: a meeting that ended must not be overwritten by the write
+        // that said it had started.
+        publishing = Task { [previous = publishing] in
+            await previous?.value
+            try? await YapCaptureVisualNoteIntent.updateAppContext(context)
+        }
+    }
+
+    /// The locked camera handed over to Yap ("Open Yap"): take in what it has, now.
+    func importPending() async {
+        for url in LockedCameraCaptureManager.shared.sessionContentURLs {
+            await importSession(at: url)
+        }
+    }
+
+    private func importSession(at directory: URL) async {
+        await intake.importSession(at: directory)
+    }
+}

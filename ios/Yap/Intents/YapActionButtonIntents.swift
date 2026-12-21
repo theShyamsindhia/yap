@@ -6,7 +6,7 @@ import YapCore
 /// forward first, so by the time `perform()` runs the app model can take the microphone.
 ///
 /// `YapQuickDictateIntent`, the one that records from the Dynamic Island without opening
-/// Yap, lives in `Shared/YapLiveActivityAttributes.swift`: the Yap Dictate control in the
+/// Yap, lives in `Shared/YapLiveActivityAttributes.swift`: the Dictate control in the
 /// widget extension needs it too. So do `YapToggleAmbientIntent` and
 /// `YapToggleMeetingIntent`, which never open Yap either.
 @MainActor
@@ -56,12 +56,16 @@ final class YapIntentRouter {
     }
 }
 
-/// "Open Yap Dictation Screen": the same dictation, for anyone who would rather see Yap's
-/// full-screen listening sheet than the Dynamic Island.
+/// "Dictate in App": the same dictation, for anyone who would rather see Yap's full-screen
+/// listening sheet than the Dynamic Island.
+///
+/// The names here are short and say what the action does. The system lists every one of
+/// them under Yap already, so none repeats the app's name, and none names a product or
+/// feature of the platform (ITMS-90626).
 struct YapOpenDictationScreenIntent: AppIntent {
-    static let title: LocalizedStringResource = "Open Yap Dictation Screen"
+    static let title: LocalizedStringResource = "Dictate in App"
     static let description = IntentDescription(
-        "Opens Yap and starts listening on its dictation screen. The cleaned-up text is copied, saved to history, and pasted on your paired computer when it's in reach.",
+        "Opens the app and starts listening on its dictation screen. The cleaned-up text is copied, saved to history, and pasted on your paired computer when it's in reach.",
         categoryName: "Dictation"
     )
     static let openAppWhenRun: Bool = true
@@ -90,11 +94,11 @@ enum YapCatchUpWindowOption: Int, AppEnum {
     }
 }
 
-/// "Yap Quick Catch-Up": opens the summary of what was just said.
+/// "Catch Up": opens the summary of what was just said.
 struct YapQuickCatchUpIntent: AppIntent {
-    static let title: LocalizedStringResource = "Yap Quick Catch-Up"
+    static let title: LocalizedStringResource = "Catch Up"
     static let description = IntentDescription(
-        "Shows a short summary of the last few minutes of conversation captured by Yap.",
+        "Shows a short summary of the last few minutes of conversation that was captured.",
         categoryName: "Catch-Up"
     )
     static let openAppWhenRun: Bool = true
@@ -120,29 +124,29 @@ struct YapAppShortcuts: AppShortcutsProvider {
         AppShortcut(
             intent: YapQuickDictateIntent(),
             phrases: [
-                "Dictate with \(.applicationName)",
                 "Quick Dictate with \(.applicationName)",
+                "Dictate with \(.applicationName)",
                 "Dictate and copy with \(.applicationName)"
             ],
-            shortTitle: "Dictate & Copy",
+            shortTitle: "Quick Dictate",
             systemImageName: "waveform"
         )
         AppShortcut(
             intent: YapOpenDictationScreenIntent(),
             phrases: [
-                "Open \(.applicationName) dictation screen",
+                "Dictate in \(.applicationName)",
                 "Open \(.applicationName) dictation"
             ],
-            shortTitle: "Dictation Screen",
+            shortTitle: "Dictate in App",
             systemImageName: "mic.fill"
         )
         AppShortcut(
             intent: YapQuickCatchUpIntent(),
             phrases: [
-                "\(.applicationName) Quick Catch-Up",
+                "Catch Up with \(.applicationName)",
                 "Catch me up with \(.applicationName)"
             ],
-            shortTitle: "Quick Catch-Up",
+            shortTitle: "Catch Up",
             systemImageName: "sparkles"
         )
         // Both run in the background with only a Live Activity showing. The phrases
@@ -160,17 +164,17 @@ struct YapAppShortcuts: AppShortcutsProvider {
         AppShortcut(
             intent: YapToggleMeetingIntent(),
             phrases: [
-                "\(\.$action) Meeting Notes with \(.applicationName)",
-                "\(\.$action) \(.applicationName) Meeting Notes",
-                "Meeting Notes with \(.applicationName)"
+                "\(\.$action) Meeting Recording with \(.applicationName)",
+                "\(\.$action) \(.applicationName) Meeting Recording",
+                "Record Meeting with \(.applicationName)"
             ],
-            shortTitle: "Meeting Notes",
+            shortTitle: "Record Meeting",
             systemImageName: "record.circle"
         )
         AppShortcut(
             intent: YapCaptureVisualNoteIntent(),
             phrases: [
-                "Capture a visual note with \(.applicationName)",
+                "Snap Whiteboard with \(.applicationName)",
                 "Snap a whiteboard with \(.applicationName)",
                 "Open \(.applicationName) camera"
             ],

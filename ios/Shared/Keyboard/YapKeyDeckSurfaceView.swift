@@ -115,6 +115,7 @@ public final class YapKeyDeckSurfaceView: UIView {
         var isUppercase: Bool
         var layer: YapKeyboardLayer
         var returnKey: YapReturnKeyState
+        var voicePhase: YapKeyboardVoicePhase
     }
     /// How deep `apply` is nested: a key typed inside it comes back through `absorb`,
     /// which may have effects of its own. The deck is drawn once, when the outermost ends.
@@ -151,6 +152,8 @@ public final class YapKeyDeckSurfaceView: UIView {
         session.onResult = { [weak self] result, now in self?.absorb(result, now: now) }
         session.onFieldChange = { [weak self] documentChanged in self?.fieldDidChange(documentChanged: documentChanged) }
         session.onHitboxContextChange = { [weak self] in self?.syncHitboxContext() }
+        // The Mic keycap is drawn for what the voice key is doing: warm, cold or live.
+        session.onVoicePhaseChange = { [weak self] in self?.voicePhaseDidChange() }
 
         registerForTraitChanges(
             [UITraitUserInterfaceStyle.self, UITraitDisplayScale.self, UITraitVerticalSizeClass.self]
@@ -235,7 +238,8 @@ public final class YapKeyDeckSurfaceView: UIView {
             isShiftHeld: arbiter.isShiftHeld,
             isUppercase: arbiter.isUppercase,
             layer: snapshot.layer,
-            returnKey: snapshot.returnKey
+            returnKey: snapshot.returnKey,
+            voicePhase: session.voicePhase
         )
         guard needsRender || state != drawn else { return }
         needsRender = false
@@ -247,7 +251,8 @@ public final class YapKeyDeckSurfaceView: UIView {
             isShiftHeld: arbiter.isShiftHeld,
             isUppercase: arbiter.isUppercase,
             pressed: Set(pressedKeys.values),
-            displayScale: max(traitCollection.displayScale, 1)
+            displayScale: max(traitCollection.displayScale, 1),
+            voicePhase: session.voicePhase
         ))
         if let globe = snapshot.key(.globe) {
             globeControl.frame = globe.hitFrame
@@ -445,6 +450,13 @@ public final class YapKeyDeckSurfaceView: UIView {
                 break
             case .micTap:
                 session.micTapped()
+            case .micHoldBegan:
+                // Push-to-talk on the letter deck: the keys stay where they are.
+                session.micHoldBegan()
+            case .micHoldEnded:
+                session.micHoldEnded()
+            case .micHoldCancelled:
+                session.micHoldCancelled()
             }
         }
         applyDepth -= 1
@@ -528,6 +540,17 @@ public final class YapKeyDeckSurfaceView: UIView {
 
     private func syncHitboxContext() {
         arbiter.hitboxContext = session.hitboxContext
+    }
+
+    /// The voice key went from warm to cold, started listening or finished: the Mic keycap
+    /// is redrawn. Nothing moves, so no finger is dropped.
+    private func voicePhaseDidChange() {
+        guard !isHidden, window != nil else {
+            needsRender = true
+            return
+        }
+        guard applyDepth == 0 else { return }
+        renderIfNeeded()
     }
 
     /// Tells the arbiter how Shift stands, so letters, callouts and alternates show the
@@ -682,7 +705,10 @@ public final class YapKeyDeckSurfaceView: UIView {
                 element.keyID = key.id
                 element.deck = self
                 element.accessibilityFrameInContainerSpace = key.visualFrame
-                element.accessibilityLabel = Self.accessibilityLabel(for: key, uppercase: arbiter.isUppercase)
+                // The Mic key says what a press does right now: dictate here, or open Yap.
+                element.accessibilityLabel = key.role == .mic
+                    ? session.voicePhase.micKey.accessibilityLabel
+                    : Self.accessibilityLabel(for: key, uppercase: arbiter.isUppercase)
                 element.accessibilityIdentifier = "yap_key_\(key.id.rawValue)"
                 element.accessibilityTraits = key.isEnabled ? .keyboardKey : [.keyboardKey, .notEnabled]
                 return element

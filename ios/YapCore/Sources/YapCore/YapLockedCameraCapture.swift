@@ -1,0 +1,346 @@
+import Foundation
+
+// What Yap's app and its locked camera extension agree on. The extension runs while the
+// phone is locked: it cannot reach the shared container or the network, so everything it
+// has to say goes through two narrow channels. The capture intent's app context carries
+// what the camera should open on and which meeting is being recorded, and the names of the
+// files it leaves in its session folder carry what each photo is and whose it is.
+
+/// What the camera opens on. Shared between the capture intent in the app and the locked
+/// camera extension: the app writes it, the extension reads it before it shows a frame.
+public struct YapCameraCaptureContext: Codable, Equatable, Sendable {
+    /// The kind of photo the shutter takes first.
+    public var preferredKind: YapVisualMomentKind
+    /// A meeting was being recorded when the context was written: photos belong to it.
+    public var isMeetingActive: Bool
+    /// Which meeting that was. The locked camera writes it into the name of every photo it
+    /// takes, so the photo is still that meeting's when Yap brings it in, which may be
+    /// after the meeting has ended. `nil` with no meeting, or from a build that did not
+    /// say.
+    public var meetingId: UUID?
+
+    public init(
+        preferredKind: YapVisualMomentKind = .whiteboard,
+        isMeetingActive: Bool = false,
+        meetingId: UUID? = nil
+    ) {
+        self.preferredKind = preferredKind
+        self.isMeetingActive = isMeetingActive
+        self.meetingId = meetingId
+    }
+
+    /// What the app tells the locked camera: a whiteboard for the meeting being recorded,
+    /// a moment when there is none.
+    public init(activeMeetingId: UUID?) {
+        self.init(
+            preferredKind: activeMeetingId != nil ? .whiteboard : .ambientPhoto,
+            isMeetingActive: activeMeetingId != nil,
+            meetingId: activeMeetingId
+        )
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try? decoder.container(keyedBy: CodingKeys.self)
+        // None written, or not a string: a whiteboard, the camera's first mode. A kind from
+        // a newer build reads as a photo, which is `YapVisualMomentKind`'s own rule.
+        preferredKind = (try? container?.decodeIfPresent(YapVisualMomentKind.self, forKey: .preferredKind)) ?? .whiteboard
+        isMeetingActive = (try? container?.decodeIfPresent(Bool.self, forKey: .isMeetingActive)) ?? false
+        // None written, by an older build, or not a UUID: no meeting to name.
+        meetingId = try? container?.decodeIfPresent(UUID.self, forKey: .meetingId)
+    }
+
+    /// The kinds the locked camera offers. A day's cover is chosen in Yap, with the day in
+    /// front of the user, so it is not one of them.
+    public static let lockedKinds: [YapVisualMomentKind] = [.whiteboard, .slide, .ambientPhoto]
+
+    /// The kind the locked camera starts on: the preferred one when it is offered there.
+    public var lockedKind: YapVisualMomentKind {
+        Self.lockedKinds.contains(preferredKind) ? preferredKind : .whiteboard
+    }
+}
+
+/// A photo the locked camera left for Yap to pick up, as its file name says it.
+///
+/// `yap-snap_<kind>_<milliseconds since 1970>_<uuid>.jpg`, and for a photo taken while a
+/// meeting was being recorded, `yap-snap_<kind>_<milliseconds>_<uuid>_<meeting uuid>.jpg`.
+/// The name is all there is: the extension writes no index and no sidecar, so a session
+/// folder is read with a directory listing and nothing else, and a photo and the meeting
+/// it belongs to are written in one atomic step.
+public struct YapLockedCaptureFile: Equatable, Sendable {
+    public static let prefix = "yap-snap"
+    public static let fileExtension = "jpg"
+
+    public var kind: YapVisualMomentKind
+    public var capturedAt: Date
+    public var id: UUID
+    /// The meeting that was being recorded when the photo was taken, as the locked camera
+    /// was told it (`YapCameraCaptureContext.meetingId`). `nil` when there was none.
+    public var meetingId: UUID?
+
+    public init(
+        kind: YapVisualMomentKind,
+        capturedAt: Date = Date(),
+        id: UUID = UUID(),
+        meetingId: UUID? = nil
+    ) {
+        self.kind = kind
+        self.capturedAt = capturedAt
+        self.id = id
+        self.meetingId = meetingId
+    }
+
+    public var fileName: String {
+        let milliseconds = Int64((capturedAt.timeIntervalSince1970 * 1000).rounded())
+        let meeting = meetingId.map { "_\($0.uuidString)" } ?? ""
+        return "\(Self.prefix)_\(kind.rawValue)_\(milliseconds)_\(id.uuidString)\(meeting).\(Self.fileExtension)"
+    }
+
+    /// Reads a name written by `fileName`. `nil` for anything else in the folder.
+    public init?(fileName: String) {
+        let url = URL(fileURLWithPath: fileName)
+        guard url.pathExtension.lowercased() == Self.fileExtension else { return nil }
+        let parts = url.deletingPathExtension().lastPathComponent.components(separatedBy: "_")
+        guard parts.count == 4 || parts.count == 5, parts[0] == Self.prefix,
+              let kind = YapVisualMomentKind(rawValue: parts[1]),
+              let milliseconds = Int64(parts[2]), milliseconds > 0,
+              let id = UUID(uuidString: parts[3]) else { return nil }
+        if parts.count == 5 {
+            // A fifth part is a meeting or the name is not one of Yap's.
+            guard let meetingId = UUID(uuidString: parts[4]) else { return nil }
+            self.meetingId = meetingId
+        } else {
+            self.meetingId = nil
+        }
+        self.kind = kind
+        self.capturedAt = Date(timeIntervalSince1970: TimeInterval(milliseconds) / 1000)
+        self.id = id
+    }
+
+    /// The photos in a session folder, oldest first. Files that are not Yap's are skipped.
+    public static func photos(inDirectoryListing names: [String]) -> [YapLockedCaptureFile] {
+        names.compactMap(YapLockedCaptureFile.init(fileName:))
+            .sorted { $0.capturedAt != $1.capturedAt ? $0.capturedAt < $1.capturedAt : $0.id.uuidString < $1.id.uuidString }
+    }
+}
+
+/// Which meeting a photo is filed under.
+public enum YapCaptureAttribution {
+    /// - Parameters:
+    ///   - recorded: the meeting the photo itself names: the one being recorded when it
+    ///     was taken. A photo from the locked camera carries it in its file name.
+    ///   - active: the meeting being recorded now, as the photo is stored.
+    ///
+    /// The photo's own meeting wins, whatever is being recorded now and when nothing is:
+    /// a photo taken in a meeting is brought in the next time Yap runs, which is often
+    /// after that meeting has ended and sometimes during the next one. Only a photo that
+    /// names no meeting goes to the one being recorded.
+    public static func meetingId(recorded: UUID?, active: UUID?) -> UUID? {
+        recorded ?? active
+    }
+}
+
+/// The activity the locked camera hands over to Yap with ("Open Yap").
+public enum YapLockedCameraHandoffActivity {
+    /// The value of `NSUserActivityTypeLockedCameraCapture`, spelled out.
+    ///
+    /// The app must not name that constant. Its header gives it no availability, so a
+    /// reference to it is a strong one, and a single strong reference makes the linker
+    /// load `LockedCameraCapture.framework` unconditionally: on iOS 17, where the
+    /// framework does not exist, Yap would not launch. Everything else the app uses from
+    /// the framework is marked iOS 18 and is weakly linked. The locked camera extension,
+    /// which only runs on iOS 18, uses the constant itself.
+    ///
+    /// Checked against the iOS 27.3 SDK: the constant's value is its own name.
+    public static let type = "NSUserActivityTypeLockedCameraCapture"
+}
+
+/// Which locked-camera photos Yap has already taken in, so one is never imported twice.
+///
+/// A session folder is announced when the app starts and again as files are added, and
+/// the app may be asked to continue a capture while an import is still under way. Every
+/// path that finds a photo asks here first.
+public struct YapLockedCaptureLedger: Equatable, Sendable {
+    public private(set) var claimed: Set<UUID> = []
+
+    public init() {}
+
+    /// Marks `file` as being imported. `false` when it already was.
+    public mutating func claim(_ file: YapLockedCaptureFile) -> Bool {
+        claimed.insert(file.id).inserted
+    }
+
+    /// The import failed and the file is still there: it may be tried again.
+    public mutating func release(_ file: YapLockedCaptureFile) {
+        claimed.remove(file.id)
+    }
+}
+
+/// Which session folders are being imported, so one is never read by two imports at once
+/// and never handed back to the system under one that is still reading it.
+///
+/// The system announces a folder when Yap starts and again as it changes, and "Open Yap"
+/// asks for every folder there is. Any of those can arrive while an earlier import of the
+/// same folder is waiting on the disk. The later one must not go through the folder
+/// itself: every photo in it is already claimed, it would find nothing to do, count no
+/// failures, and hand the folder back while the first is still reading a file in it. So it
+/// only leaves word here, and the import that is under way looks at the folder again
+/// before it decides anything.
+public struct YapLockedCaptureSessionGate: Equatable, Sendable {
+    /// The folders being imported, by key. `true`: asked for again since the import last
+    /// looked.
+    private var importing: [String: Bool] = [:]
+
+    public init() {}
+
+    /// One folder, however its URL is spelled: with a trailing slash or without, through
+    /// `.`, `..` or a symlink. An import takes the key once and uses it throughout, so the
+    /// folder being deleted under it changes nothing.
+    public static func key(for directory: URL) -> String {
+        var path = directory.resolvingSymlinksInPath().standardizedFileURL.path
+        while path.count > 1, path.hasSuffix("/") {
+            path.removeLast()
+        }
+        return path
+    }
+
+    /// `true`: the caller imports the folder, and must call `end` when it is done.
+    /// `false`: an import of it is under way and has been told to look again.
+    public mutating func begin(_ key: String) -> Bool {
+        guard importing[key] == nil else {
+            importing[key] = true
+            return false
+        }
+        importing[key] = false
+        return true
+    }
+
+    /// Whether the folder was asked for again since the import began or last asked this.
+    /// Asking takes the request: the caller goes through the folder once more.
+    public mutating func takeRequest(_ key: String) -> Bool {
+        guard importing[key] == true else { return false }
+        importing[key] = false
+        return true
+    }
+
+    public mutating func end(_ key: String) {
+        importing[key] = nil
+    }
+
+    public func isImporting(_ key: String) -> Bool {
+        importing[key] != nil
+    }
+}
+
+/// Takes in the photos of the locked camera's session folders, one folder at a time.
+///
+/// What it does to a photo and to a folder is handed to it, so the order it does them in
+/// can be tested without a camera: the app reads the file and stores the photo (`take`),
+/// deletes the file, and gives the folder back to the system (`handBack`), which deletes
+/// what is left in it.
+///
+/// A folder is handed back only when every photo in it is in: the last pass through it
+/// had no failure, nothing new has appeared in it since, and nobody asked for it again
+/// meanwhile. One with a photo that would not import is kept for the next launch.
+@MainActor
+public final class YapLockedCaptureIntake {
+    /// One reading of a folder.
+    public struct Pass: Equatable, Sendable {
+        /// Everything in the folder, Yap's photos or not.
+        public var files = 0
+        public var imported = 0
+        public var failed = 0
+
+        public init(files: Int = 0, imported: Int = 0, failed: Int = 0) {
+            self.files = files
+            self.imported = imported
+            self.failed = failed
+        }
+    }
+
+    private let listing: @MainActor (URL) -> [String]
+    private let take: @MainActor (URL, YapLockedCaptureFile) async -> Bool
+    private let remove: @MainActor (URL) -> Void
+    private let handBack: @MainActor (URL) async -> Void
+    private let report: @MainActor (Pass) -> Void
+
+    private var ledger = YapLockedCaptureLedger()
+    private var gate = YapLockedCaptureSessionGate()
+
+    /// - Parameters:
+    ///   - listing: the names of the files in a folder; none when it cannot be read.
+    ///   - take: reads one photo and stores it. `false` when either failed.
+    ///   - remove: deletes a photo that is in.
+    ///   - handBack: gives the folder back to the system.
+    ///   - report: called after each pass that found anything in the folder.
+    public init(
+        listing: @escaping @MainActor (URL) -> [String],
+        take: @escaping @MainActor (URL, YapLockedCaptureFile) async -> Bool,
+        remove: @escaping @MainActor (URL) -> Void,
+        handBack: @escaping @MainActor (URL) async -> Void,
+        report: @escaping @MainActor (Pass) -> Void = { _ in }
+    ) {
+        self.listing = listing
+        self.take = take
+        self.remove = remove
+        self.handBack = handBack
+        self.report = report
+    }
+
+    /// Whether `directory` is being imported right now.
+    public func isImporting(_ directory: URL) -> Bool {
+        gate.isImporting(YapLockedCaptureSessionGate.key(for: directory))
+    }
+
+    /// Imports what is in `directory`. While an import of the same folder is under way
+    /// this returns at once, and that import goes through the folder again.
+    public func importSession(at directory: URL) async {
+        let key = YapLockedCaptureSessionGate.key(for: directory)
+        guard gate.begin(key) else { return }
+        // Whether there has been anything in the folder since it was last handed back. An
+        // empty folder is left alone.
+        var found = false
+        var again = true
+        while again {
+            let pass = await importOnce(at: directory)
+            found = found || pass.files > 0
+            // Asked for again while that pass was reading: look again before deciding.
+            if gate.takeRequest(key) { continue }
+            if found, pass.failed == 0 {
+                // A photo written since the folder was listed goes in first.
+                if hasUnclaimedPhoto(in: directory) { continue }
+                await handBack(directory)
+                found = false
+            }
+            // Asked for while it was being handed back. Nothing runs between a "no" here
+            // and `end`, so no request is lost.
+            again = gate.takeRequest(key)
+        }
+        gate.end(key)
+    }
+
+    private func hasUnclaimedPhoto(in directory: URL) -> Bool {
+        YapLockedCaptureFile.photos(inDirectoryListing: listing(directory)).contains { !ledger.claimed.contains($0.id) }
+    }
+
+    private func importOnce(at directory: URL) async -> Pass {
+        let names = listing(directory)
+        let files = YapLockedCaptureFile.photos(inDirectoryListing: names)
+        var pass = Pass(files: names.count)
+        for file in files {
+            // Already in, with a file that would not delete.
+            guard ledger.claim(file) else { continue }
+            let url = directory.appendingPathComponent(file.fileName)
+            guard await take(url, file) else {
+                pass.failed += 1
+                ledger.release(file)
+                continue
+            }
+            pass.imported += 1
+            remove(url)
+        }
+        if !names.isEmpty {
+            report(pass)
+        }
+        return pass
+    }
+}

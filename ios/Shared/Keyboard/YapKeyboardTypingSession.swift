@@ -82,10 +82,12 @@ public final class YapKeyboardTypingSession: ObservableObject {
     @Published public private(set) var quickType = YapQuickTypeBarState.empty
     @Published public private(set) var policy: YapKeyboardPrivacyPolicy
     @Published public private(set) var field: YapKeyboardFieldContext
-    /// The letter keys are showing, not the voice deck.
+    /// The letter keys are showing: Native Keyboard, not the voice-only one. Follows
+    /// Settings → Keyboard; nothing on the keyboard itself changes it.
     @Published public var isDeckActive: Bool {
         didSet {
             guard isDeckActive != oldValue else { return }
+            syncSpellChecker()
             // The bar is only worked out while the letter keys are up.
             requestedGeneration = nil
             refreshQuickType()
@@ -95,6 +97,14 @@ public final class YapKeyboardTypingSession: ObservableObject {
     @Published public private(set) var barHeight: CGFloat = 42
     /// Width of the keyboard, from the deck's own bounds.
     @Published public private(set) var surfaceWidth: CGFloat = 0
+    /// What the voice key is doing, for the Mic keycap on the letter deck. Not published:
+    /// the bar is handed the phase by its host, and only the deck needs telling here.
+    public var voicePhase: YapKeyboardVoicePhase = .needsWake {
+        didSet {
+            guard voicePhase != oldValue else { return }
+            onVoicePhaseChange?()
+        }
+    }
     @Published public var settings: YapKeyboardRuntimeSettings {
         didSet {
             guard settings != oldValue else { return }
@@ -109,8 +119,14 @@ public final class YapKeyboardTypingSession: ObservableObject {
     public let coordinator: YapTypingSessionCoordinator
     private let checker: YapUITextCheckerAdapter
 
-    /// The Mic key on the deck was tapped. The deck has already gone back to voice.
+    /// The Mic key on the letter deck was tapped. The letters stay where they are.
     public var onMicTap: (() -> Void)?
+    /// The Mic key has been held: push-to-talk begins, inline.
+    public var onMicHoldBegan: (() -> Void)?
+    /// The finger holding the Mic key lifted: finish and insert.
+    public var onMicHoldEnded: (() -> Void)?
+    /// The finger holding the Mic key was taken away without lifting.
+    public var onMicHoldCancelled: (() -> Void)?
     /// A key changed the text. The host hides anything that belonged to the old text.
     public var onLocalEdit: (() -> Void)?
 
@@ -118,6 +134,7 @@ public final class YapKeyboardTypingSession: ObservableObject {
     var onResult: ((YapTypingResult, TimeInterval) -> Void)?
     var onFieldChange: ((_ documentChanged: Bool) -> Void)?
     var onHitboxContextChange: (() -> Void)?
+    var onVoicePhaseChange: (() -> Void)?
 
     // MARK: QuickType plumbing
 
@@ -128,14 +145,23 @@ public final class YapKeyboardTypingSession: ObservableObject {
     private var wordState = YapHitboxWordState.unknown
     private var lastDocumentID: String?
     private var retryScheduled = false
+    /// What the deck last measured, waiting for the turn of the run loop it is published on.
+    private var pendingSurface: (barHeight: CGFloat, width: CGFloat)?
+    private var surfacePublishScheduled = false
 
+    /// - Parameter deferInitialSessionSync: `true` in the keyboard extension, which builds
+    ///   the session in `viewDidLoad`, before the app in front has finished connecting.
+    ///   Nothing is asked of the text field then; the first `begin(field:)` starts on it.
     public init(
         bridge: any YapTextInputBridge,
         settings: YapKeyboardRuntimeSettings = .default,
         field: YapKeyboardFieldContext = YapKeyboardFieldContext(),
-        language: String = "en_US"
+        language: String = "en_US",
+        deferInitialSessionSync: Bool = false
     ) {
         let checker = YapUITextCheckerAdapter()
+        // Voice-only never spell checks: the system's checker is not even made for it.
+        checker.isEnabled = settings.defaultToABC
         self.bridge = bridge
         self.checker = checker
         self.settings = settings
@@ -151,7 +177,7 @@ public final class YapKeyboardTypingSession: ObservableObject {
             now: Self.now()
         )
         self.policy = coordinator.policy
-        self.lastDocumentID = bridge.documentIdentifier
+        self.lastDocumentID = deferInitialSessionSync ? nil : bridge.documentIdentifier
         coordinator.quickTypeMode = .deferred
         coordinator.isDoubleSpacePeriodEnabled = settings.doubleSpacePeriod
     }
@@ -185,10 +211,29 @@ public final class YapKeyboardTypingSession: ObservableObject {
         )
     }
 
-    /// The deck measured itself.
+    /// The deck measured itself, inside its own `layoutSubviews`.
+    ///
+    /// Nothing is published from in there. SwiftUI answers a `@Published` change by
+    /// invalidating the bar's layout, and doing that from within the layout pass that
+    /// measured it re-enters UIKit's layout: an exception in a host app, and the end of the
+    /// process in a keyboard extension. So the measurement is kept, and published on the
+    /// next turn of the run loop, once, and only when it differs from what is shown.
     func surfaceDidLayout(barHeight: CGFloat, width: CGFloat) {
-        if self.barHeight != barHeight { self.barHeight = barHeight }
-        if surfaceWidth != width { surfaceWidth = width }
+        guard self.barHeight != barHeight || surfaceWidth != width else {
+            pendingSurface = nil
+            return
+        }
+        pendingSurface = (barHeight, width)
+        guard !surfacePublishScheduled else { return }
+        surfacePublishScheduled = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.surfacePublishScheduled = false
+            guard let measured = self.pendingSurface else { return }
+            self.pendingSurface = nil
+            if self.barHeight != measured.barHeight { self.barHeight = measured.barHeight }
+            if self.surfaceWidth != measured.width { self.surfaceWidth = measured.width }
+        }
     }
 
     // MARK: Keys
@@ -259,10 +304,23 @@ public final class YapKeyboardTypingSession: ObservableObject {
         finish(coordinator.handleTrackpadEnded(now: now), now: now)
     }
 
-    /// The Mic key: back to the voice deck, and start listening.
+    /// The Mic key was tapped. The letters stay up: dictation is inline.
     func micTapped() {
-        isDeckActive = false
         onMicTap?()
+    }
+
+    /// The Mic key has been held long enough: push-to-talk, with the letters still up.
+    func micHoldBegan() {
+        feedback.holdBegan()
+        onMicHoldBegan?()
+    }
+
+    func micHoldEnded() {
+        onMicHoldEnded?()
+    }
+
+    func micHoldCancelled() {
+        onMicHoldCancelled?()
     }
 
     // MARK: Bar
@@ -379,6 +437,20 @@ public final class YapKeyboardTypingSession: ObservableObject {
         }
         if !settings.autoCapitalization { traits.autocapitalizationKind = YapAutocapitalizationKind.none }
         return traits
+    }
+
+    /// The system spell checker is only for the letter keys. Voice-only never asks it
+    /// anything, and lets go of one that was made while the letters were up.
+    private func syncSpellChecker() {
+        checker.isEnabled = isDeckActive
+        if !isDeckActive {
+            checker.releaseChecker()
+        }
+    }
+
+    /// The system spell checker is loaded. Only ever true while the letter keys are up.
+    public var hasLoadedSpellChecker: Bool {
+        checker.hasLoadedChecker
     }
 
     private func applySettings() {

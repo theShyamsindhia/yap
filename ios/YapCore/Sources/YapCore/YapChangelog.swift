@@ -210,6 +210,49 @@ public enum YapChangelog {
     public static let entries: [YapChangelogEntry] = [
         YapChangelogEntry(
             version: "0.1.87",
+            build: 9,
+            date: "2026-12-20",
+            headline: "Meetings and Ambient rebuilt on the Mac’s design, a keyboard that stays put, and Yap’s camera on the Lock Screen.",
+            highlights: [
+                YapChangelogHighlight(
+                    "Meetings and Ambient, Redesigned",
+                    "Both tabs are rebuilt on the editorial design of Yap for Mac. Every meeting and every day has a cover sleeve and a mood ribbon, the Ambient day runs down a time rail with a day scrubber above it, and Catch-Up opens as a sheet.",
+                    category: .design
+                ),
+                YapChangelogHighlight(
+                    "A New Tab Bar",
+                    "Ambient, Meetings, Vibes and Settings. Dictation is the second half of the Meetings tab: switch between Meetings and Dictation at its top.",
+                    category: .app
+                ),
+                YapChangelogHighlight(
+                    "Live Meeting Workspace",
+                    "A meeting being recorded has a page of its own, with the transcript, notes you can timestamp, bookmarks and Snap. Notes are saved the moment you stop, and Privacy Lock hides them along with the transcript.",
+                    category: .meetings
+                ),
+                YapChangelogHighlight(
+                    "Yap Keyboard Stays Put",
+                    "Yap Keyboard no longer bounces back to the system keyboard as it opens.",
+                    category: .keyboard
+                ),
+                YapChangelogHighlight(
+                    "Voice-Only and Native Keyboard",
+                    "Yap Keyboard is two keyboards now. Voice-Only, upgraded, is the default. Native Keyboard (Beta) is the full letter layout with hold-to-talk on its Mic key and an indicator while the microphone wakes. Choose one in Settings → Keyboard, where the sandbox switches between the Live Keyboard and a Preview of both.",
+                    category: .keyboard
+                ),
+                YapChangelogHighlight(
+                    "Camera on the Lock Screen",
+                    "Yap’s camera can open from the Lock Screen and from Camera Control, without unlocking your iPhone. Pick Yap in Settings → Camera → Camera Control.",
+                    category: .capture
+                ),
+                YapChangelogHighlight(
+                    "Cleaner Shortcut and Control Names",
+                    "In Shortcuts and Control Center, Yap’s actions are named for what they do: Dictate, Record Meeting, Ambient and Snap Whiteboard.",
+                    category: .shortcuts
+                )
+            ]
+        ),
+        YapChangelogEntry(
+            version: "0.1.87",
             build: 8,
             date: "2026-12-20",
             headline: "A full keyboard, widgets, your Mac’s sessions on your iPhone, and dictation that streams to your Mac.",

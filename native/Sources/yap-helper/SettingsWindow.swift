@@ -2350,6 +2350,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
 
     func windowWillClose(_ notification: Notification) {
         onVisibilityChange(false)
+        DictationAudioPlayer.shared.stop()
         // Release SwiftUI hosting tree, layers, transcript, and image caches while Yap runs in the menu bar.
         if let closing = window {
             closing.delegate = nil
@@ -5544,10 +5545,7 @@ private struct HistoryRow: View {
                 Button("Copy What Was Heard") { copy(raw) }
             }
             if hasRecentAudio {
-                // The clip may have expired since the row was drawn; say so rather than do nothing.
-                Button("Play Recording") {
-                    if !DictationAudioPlayer.play(file: item.entry.audioFile) { NSSound.beep() }
-                }
+                DictationRecordingButton(file: item.entry.audioFile)
             }
             Divider()
             Button("Delete", role: .destructive) { onDelete() }
@@ -5565,6 +5563,19 @@ private struct HistoryRow: View {
     private var hasRecentAudio: Bool {
         guard item.entry.audioFile != nil, let date = item.entry.date else { return false }
         return Date().timeIntervalSince(date) < DictationAudioStore.retentionSeconds
+    }
+}
+
+/// Plays a dictation's recording from its History row, and stops it when chosen again.
+private struct DictationRecordingButton: View {
+    let file: String?
+    @ObservedObject private var playback = DictationAudioPlayer.shared
+
+    var body: some View {
+        Button(file != nil && playback.playingFile == file ? "Stop Playing" : "Play Recording") {
+            // The clip may have expired since the row was drawn; say so rather than do nothing.
+            if !playback.toggle(file: file) { NSSound.beep() }
+        }
     }
 }
 
@@ -6770,7 +6781,7 @@ private struct SettingsView: View {
             Toggle("Play sounds", isOn: binding(\.sounds))
             Toggle(isOn: binding(\.history)) {
                 Text("Keep a history")
-                Text("Saved on this Mac only. The recording of each dictation is kept for a day.")
+                Text("Saved on this Mac only. The recording of each dictation is kept for a day, except while Ambient is on Privacy Mute or encrypted with Touch ID.")
             }
         }
     }

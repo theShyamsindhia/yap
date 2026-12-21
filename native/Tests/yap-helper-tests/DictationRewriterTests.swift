@@ -409,3 +409,160 @@ final class DictationRewriterTests: XCTestCase {
         )
     }
 }
+
+// MARK: - Paraphrase and hallucination guard (dictation history audit)
+
+extension DictationRewriterTests {
+    /// The two fragments below are quoted from replayed dictations; the sentences around them stand in
+    /// for the rest of each take, which the model passed through untouched.
+    private static let ttsInput =
+        "Okay, I was testing the narration feature again this morning on the new build with the longer "
+        + "articles from my reading list. Also seems like the text-to-speech quality, it's not it seems to be "
+        + "reading out verbatim instead of like actually rewording it for speech. Can you check the narration "
+        + "prompt and the voice engine settings before the next release?"
+    private static let ttsHallucination =
+        "Okay, I was testing the narration feature again this morning on the new build with the longer "
+        + "articles from my reading list. Also seems like the text-to-speech quality has gotten worse. It's not "
+        + "reading out clearly anymore. Can you check the narration prompt and the voice engine settings "
+        + "before the next release?"
+
+    private static let emptyStateInput =
+        "Let's redo the empty state on the meeting detail page so that we have like a real because right now "
+        + "it just looks very shit. Think about what the user sees first and where the button goes. "
+        + "What happens, all of that."
+    private static let emptyStateHallucination =
+        "Let's redo the empty state on the meeting detail page. We need a real fix because right now "
+        + "it just looks very shit. Think about what the user sees first and where the button goes. "
+        + "What happens when the user clicks this?"
+
+    private func assertRejected(
+        _ input: String, _ output: String, file: StaticString = #filePath, line: UInt = #line
+    ) {
+        if case .accept = DictationRewriter.validate(input: input, output: output) {
+            XCTFail("Expected the rewrite to be rejected", file: file, line: line)
+        }
+    }
+
+    func testRejectsInventedWordingInPlaceOfWhatWasSaid() {
+        // Invented "gotten worse", "clearly", "anymore"; dropped "verbatim" and "rewording".
+        assertRejected(Self.ttsInput, Self.ttsHallucination)
+        // The same edit on the two sentences alone.
+        assertRejected(
+            "Also seems like the text-to-speech quality, it's not it seems to be reading out verbatim instead "
+                + "of like actually rewording it for speech.",
+            "Also seems like the text-to-speech quality has gotten worse. It's not reading out clearly anymore.")
+    }
+
+    func testRejectsAnInventedClauseEvenWhenItsWordsWereSaidElsewhere() {
+        // "when the user clicks this?" was never said; "the user" was, two sentences earlier.
+        XCTAssertEqual(
+            DictationRewriter.validate(input: Self.emptyStateInput, output: Self.emptyStateHallucination),
+            .reject("invented_phrase:user clicks"))
+        assertRejected("What happens, all of that.", "What happens when the user clicks this?")
+    }
+
+    func testRejectedRewritesFallBackToTheInputUntouched() {
+        // `polish` pastes whatever `guarded` returns.
+        for (input, output) in [
+            (Self.ttsInput, Self.ttsHallucination), (Self.emptyStateInput, Self.emptyStateHallucination),
+        ] {
+            let outcome = DictationRewriter.guarded(response: output, for: input)
+            XCTAssertNotEqual(outcome.verdict, .accept)
+            XCTAssertEqual(outcome.text, input)
+        }
+    }
+
+    func testNovelWordBudgetNoLongerGrowsWithTheLengthOfTheTake() {
+        // One invented word in each of three sentences. The old budget was a fifth of the take's content
+        // words, so a take this long had room for all three.
+        let input =
+            "I pushed the branch with the sync changes last night and the tests are passing on my machine. "
+            + "The build on the server is still failing because of the signing step. "
+            + "We should look at the certificate before the release goes out on Friday."
+        let output =
+            "I pushed the branch with the sync changes last night and the tests are passing reliably on my machine. "
+            + "The build on the server is still failing because of the broken signing step. "
+            + "We should look at the expired certificate before the release goes out on Friday."
+        XCTAssertEqual(DictationRewriter.validate(input: input, output: output), .reject("novel_word:reliably"))
+    }
+
+    func testRejectsDroppingAClauseOfContent() {
+        let input =
+            "The export keeps the speaker labels and the timestamps, and the summary lists every decision with "
+            + "its owner, and the audio stays on this Mac unless you share the meeting."
+        let output = "The export keeps the speaker labels and the timestamps, and the audio stays on this Mac."
+        assertRejected(input, output)
+    }
+
+    func testAcceptsPunctuationCapitalizationAndParagraphs() {
+        XCTAssertEqual(
+            DictationRewriter.validate(
+                input: "can you open a PR for this and run the tests before merging",
+                output: "Can you open a PR for this and run the tests before merging?", formattingRaw: true),
+            .accept)
+        XCTAssertEqual(DictationRewriter.validate(input: Self.ttsInput, output: Self.ttsInput), .accept)
+        XCTAssertEqual(
+            DictationRewriter.validate(
+                input: "we shipped the sync fix yesterday the next thing is the keyboard extension "
+                    + "it still needs the new entitlement",
+                output: "We shipped the sync fix yesterday.\n\nThe next thing is the keyboard extension. "
+                    + "It still needs the new entitlement.",
+                formattingRaw: true),
+            .accept)
+    }
+
+    func testAcceptsFillerRemoval() {
+        XCTAssertEqual(
+            DictationRewriter.validate(
+                input: "um so I think we should like you know ship the release tomorrow basically",
+                output: "I think we should ship the release tomorrow.", formattingRaw: true),
+            .accept)
+        XCTAssertEqual(
+            DictationRewriter.validate(
+                input: "It's kind of slow, I mean, the search takes like five seconds to, uh, show anything.",
+                output: "It's slow, the search takes five seconds to show anything."),
+            .accept)
+    }
+
+    func testAcceptsContractionAndCasualFormNormalization() {
+        for (input, output) in [
+            ("I do not think we are going to make the deadline this week.",
+             "I don't think we're going to make the deadline this week."),
+            ("I don't think we're gonna make the deadline this week.",
+             "I do not think we are going to make the deadline this week."),
+            ("I wanna check whether it's working before we let them know.",
+             "I want to check whether it is working before we let them know."),
+            ("We cannot ship it because it won't pass review.", "We can't ship it because it will not pass review."),
+        ] {
+            XCTAssertEqual(DictationRewriter.validate(input: input, output: output), .accept, output)
+        }
+    }
+
+    func testAcceptsStutterAndRestartCleanup() {
+        XCTAssertEqual(
+            DictationRewriter.validate(
+                input: "I I think we we should ship the the release on on Friday",
+                output: "I think we should ship the release on Friday.", formattingRaw: true),
+            .accept)
+        XCTAssertEqual(
+            DictationRewriter.validate(
+                input: "We waited for two minutes and then it started it just started spinning again.",
+                output: "We waited for two minutes and then it just started spinning again."),
+            .accept)
+        // An inflection or a split compound is the same word, not a new one.
+        XCTAssertEqual(
+            DictationRewriter.validate(
+                input: "This kind of bug need to be fixed in the data base layer before we add more work flows.",
+                output: "This kind of bug needs to be fixed in the database layer before we add more workflows."),
+            .accept)
+    }
+
+    func testAcceptsALearnedHintAlongsideOtherCleanup() {
+        XCTAssertEqual(
+            DictationRewriter.validate(
+                input: "um can you push the fix to broad before the demo and then tell the team",
+                output: "Can you push the fix to prod before the demo and then tell the team?",
+                formattingRaw: true, hints: [(heard: "broad", intended: "prod")]),
+            .accept)
+    }
+}

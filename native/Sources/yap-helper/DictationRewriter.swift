@@ -1,4 +1,5 @@
 import Foundation
+import NaturalLanguage
 
 /// App-aware tone hint inferred from the frontmost macOS application's bundle identifier.
 enum DictationStyle: String, Sendable, Equatable {
@@ -228,15 +229,23 @@ enum DictationRewriter {
             return text
         }
 
-        let cleaned = stripDelimiters(rawResponse, original: trimmed)
-        let verdict = validate(input: trimmed, output: cleaned, formattingRaw: formattingRaw, hints: usableHints)
-        switch verdict {
-        case .accept:
-            return cleaned
-        case .reject(let reason):
+        let outcome = guarded(response: rawResponse, for: text, formattingRaw: formattingRaw, hints: usableHints)
+        if case .reject(let reason) = outcome.verdict {
             Log.info("dictation rewriter: rejected edit (\(logsRejectedWords ? reason : rejectionCode(reason))); keeping baseline text")
-            return text
         }
+        return outcome.text
+    }
+
+    /// What a model response is worth: the response itself, delimiters stripped, when it passes
+    /// `validate`, and otherwise `text` exactly as it was given.
+    static func guarded(
+        response: String, for text: String, formattingRaw: Bool = false,
+        hints: [(heard: String, intended: String)] = []
+    ) -> (text: String, verdict: Verdict) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleaned = stripDelimiters(response, original: trimmed)
+        let verdict = validate(input: trimmed, output: cleaned, formattingRaw: formattingRaw, hints: hints)
+        return (verdict == .accept ? cleaned : text, verdict)
     }
 
     /// The rule that turned an edit down, without the word it tripped on: `dropped_number:42`
@@ -494,7 +503,35 @@ enum DictationRewriter {
 
         let repair = analyzeSelfCorrection(lowIn: lowIn, lowOut: lowOut)
 
-        let ratio = Double(outWords.count) / Double(inWords.count)
+        // An "I mean" that carries meaning anywhere in the take ("I told I mean now", "I mean, when are
+        // you doing?") is held to the rule the neural cleanup follows: it stays, unless it was the cue of
+        // a spoken self-correction that the output resolved.
+        if !repair.hasConsumedSelfCorrection {
+            let spoken = trimmedIn.split(whereSeparator: \.isWhitespace).map(String.init)
+            let bare: (String) -> String = { $0.lowercased().trimmingCharacters(in: .punctuationCharacters) }
+            var required = 0
+            for index in spoken.indices.dropLast()
+            where bare(spoken[index]) == "i" && bare(spoken[index + 1]) == "mean"
+                && DisfluencyCleaner.shouldPreserveFillerPair(words: spoken, at: index)
+            {
+                required += 1
+            }
+            if required > 0, count("i mean", in: lowOut) + count("i meant", in: lowOut) < required {
+                return .reject("dropped_meaningful_i_mean")
+            }
+        }
+
+        // Compare what was said, not how it was written: "don't" is "do not", "gonna" is "going to", and
+        // "data base" is "database". Everything below reads these word lists.
+        let rawInCanon = canonicalWords(lowIn)
+        let outSentences = canonicalSentences(lowOut)
+        let rawOutCanon = outSentences.flatMap { $0 }
+        guard !rawInCanon.isEmpty, !rawOutCanon.isEmpty else { return .reject("no_words") }
+        let inCanon = mergingCompounds(rawInCanon, foundIn: Set(rawOutCanon))
+        let outCanonSentences = outSentences.map { mergingCompounds($0, foundIn: Set(rawInCanon)) }
+        let outCanon = outCanonSentences.flatMap { $0 }
+
+        let ratio = Double(outCanon.count) / Double(inCanon.count)
         if inWords.count >= minimumPolishWords {
             let minRatio = repair.hasConsumedSelfCorrection ? 0.35 : (formattingRaw ? 0.55 : 0.60)
             let maxRatio = formattingRaw ? 1.30 : 1.25
@@ -503,7 +540,7 @@ enum DictationRewriter {
             }
         } else {
             let minShortRatio = repair.hasConsumedSelfCorrection ? 0.35 : 0.50
-            if ratio < minShortRatio || outWords.count > inWords.count + 2 {
+            if ratio < minShortRatio || outCanon.count > inCanon.count + 2 {
                 return .reject(String(format: "short_len_ratio:%.2f", ratio))
             }
         }
@@ -574,50 +611,291 @@ enum DictationRewriter {
             }
         }
 
-        // Keep paraphrasing strictly bounded: avoid hallucinating novel content words or dropping core words.
-        let inContent = Set(inWords.filter { $0.count > 2 && !stopwords.contains($0) })
+        // Keep paraphrasing strictly bounded: the output may leave words out (fillers, stutters, restarts)
+        // and respell them, but every content word in it must be one the speaker said, where they said it.
+        let isContent: (String) -> Bool = { $0.count > 2 && !stopwords.contains($0) }
+        let inContent = Set(inCanon.filter(isContent))
             .subtracting(hintedHeard)
             .subtracting(repair.retractedContentWords)
-        let outContent = Set(outWords.filter { $0.count > 2 && !stopwords.contains($0) })
+        let outContent = Set(outCanon.filter(isContent))
             .subtracting(hintedIntended)
 
         // A content word swapped for a sound-alike ("broad" → "prod") is the model re-hearing the audio, which it
         // cannot do. Only an exact learned hint may make that swap.
         let droppedIn = inContent.filter { !outContent.contains($0) && !lowOut.contains($0) }
-        for added in outContent where !inContent.contains(added) {
+        for added in outContent.sorted() where !inContent.contains(added) {
             let addedSound = Vocabulary.soundKey(added)
             guard addedSound.count >= 2 else { continue }
-            if let dropped = droppedIn.first(where: { Vocabulary.soundKey($0) == addedSound && $0.prefix(4) != added.prefix(4) }) {
+            if let dropped = droppedIn.sorted().first(where: {
+                Vocabulary.soundKey($0) == addedSound && $0.prefix(4) != added.prefix(4)
+            }) {
                 return .reject("unhinted_swap:\(dropped)>\(added)")
             }
         }
 
-        let novel = outContent.filter { ow in
-            let prefix = ow.prefix(4)
-            return !inContent.contains { $0.prefix(4) == prefix }
+        let inWordSet = Set(inCanon)
+        let inStems = Set(inCanon.map(stem))
+        let outStems = Set(outCanon.map(stem))
+        let inHasNumber = inCanon.contains(where: isNumberToken)
+
+        // An invented clause: two or more content words in a row, in one sentence, that the speaker did not
+        // say at that point. The words themselves may have been said elsewhere in the take ("What happens,
+        // all of that." → "What happens when the user clicks this?"), which is why this reads the order.
+        let inSequence = inCanon.filter { isContent($0) && !hintedHeard.contains($0) }.map(stem)
+        var outSequence: [(word: String, sentence: Int)] = []
+        for (sentence, words) in outCanonSentences.enumerated() {
+            for word in words where isContent(word) && !hintedIntended.contains(word) {
+                outSequence.append((word, sentence))
+            }
         }
-        let maxNovel = max(1, Int(Double(inContent.count) * 0.20))
-        if novel.count > maxNovel {
-            return .reject("too_many_novel:\(novel.count)>\(maxNovel)")
+        let said = alignedToInput(inSequence, outSequence.map { stem($0.word) })
+        var run: [String] = []
+        var runSentence = -1
+        for (index, entry) in outSequence.enumerated() {
+            if said[index] || isNumberToken(entry.word) {
+                run = []
+                continue
+            }
+            if entry.sentence != runSentence { run = [] }
+            runSentence = entry.sentence
+            run.append(entry.word)
+            if run.count >= 2 { return .reject("invented_phrase:\(run.joined(separator: " "))") }
         }
 
-        if inContent.count >= 4 {
-            let kept = inContent.filter { iw in
-                let prefix = iw.prefix(4)
-                if outContent.contains(where: { $0.prefix(4) == prefix }) {
-                    return true
-                }
-                if let digitForm = spokenNumberToDigit[iw], outWords.contains(digitForm) {
-                    return true
-                }
-                return false
+        // A word that was never said. One the input has in another form ("need" → "needs", "ship" →
+        // "shipped", "data base" → "database", "fifteen" → "15") is the same word.
+        var inLemmas: Set<String>?
+        var respelled = 0
+        var seenNovel = Set<String>()
+        for word in outCanon where outContent.contains(word) && seenNovel.insert(word).inserted {
+            if inWordSet.contains(word) || inStems.contains(stem(word)) { continue }
+            if isNumberToken(word) {
+                // Digits written for a spoken number, or the reverse.
+                if inHasNumber { continue }
+                return .reject("novel_word:\(word)")
             }
-            if Double(kept.count) / Double(inContent.count) < 0.72 {
-                return .reject("dropped_content:\(kept.count)/\(inContent.count)")
+            if inLemmas == nil { inLemmas = lemmas(in: lowIn) }
+            if let lemma = lemmas(in: word).first, inLemmas?.contains(lemma) == true || inWordSet.contains(lemma) {
+                continue
+            }
+            // The same word spelled better ("superbase" → "Supabase", "seperate" → "separate"): it takes
+            // the place of a close spelling that is gone from the output.
+            let key = Array(word.utf8)
+            let isRespelling = respellingSources(inCanon).contains { source in
+                source.first == word.first && !outStems.contains(stem(source))
+                    && Vocabulary.similarity(Array(source.utf8), key) >= 0.6
+            }
+            guard isRespelling else { return .reject("novel_word:\(word)") }
+            respelled += 1
+        }
+        let maxRespelled = 1 + inContent.count / 40
+        if respelled > maxRespelled {
+            return .reject("too_many_novel:\(respelled)>\(maxRespelled)")
+        }
+
+        // Words left out. Fillers, spoken punctuation and number words written as digits are expected to
+        // go; anything else is content.
+        let substantive = inContent.filter {
+            !droppableWords.contains($0) && !(isNumberToken($0) && spokenNumberToDigit[$0] != nil)
+        }
+        let isKept: (String) -> Bool = { word in
+            if outContent.contains(word) || outStems.contains(stem(word)) { return true }
+            let prefix = word.prefix(4)
+            if outContent.contains(where: { $0.prefix(4) == prefix }) { return true }
+            if let digitForm = spokenNumberToDigit[word], outWords.contains(digitForm) { return true }
+            return false
+        }
+        // A dropped clause: three content words in a row that are gone altogether
+        // ("reading out verbatim instead of like actually rewording it" → "reading out clearly").
+        var gone: [String] = []
+        for word in inCanon where isContent(word) && !hintedHeard.contains(word) {
+            if droppableWords.contains(word) || isNumberToken(word) || repair.retractedContentWords.contains(word) {
+                continue
+            }
+            if isKept(word) {
+                gone = []
+                continue
+            }
+            gone.append(word)
+            if gone.count >= 3 { return .reject("dropped_phrase:\(gone.joined(separator: " "))") }
+        }
+        if substantive.count >= 4 {
+            let kept = substantive.filter(isKept)
+            if Double(kept.count) / Double(substantive.count) < 0.72 {
+                return .reject("dropped_content:\(kept.count)/\(substantive.count)")
             }
         }
 
         return .accept
+    }
+
+    // MARK: - Comparing words
+
+    /// Casual and contracted forms, written out, so that normalising them is never mistaken for a change
+    /// of wording. Regular contractions ("don't", "we're", "it'll") are expanded by rule.
+    private static let writtenOutForms: [String: [String]] = [
+        "gonna": ["going", "to"], "wanna": ["want", "to"], "gotta": ["got", "to"], "hafta": ["have", "to"],
+        "tryna": ["trying", "to"], "kinda": ["kind", "of"], "sorta": ["sort", "of"], "outta": ["out", "of"],
+        "lemme": ["let", "me"], "gimme": ["give", "me"], "dunno": ["do", "not", "know"],
+        "coulda": ["could", "have"], "shoulda": ["should", "have"], "woulda": ["would", "have"],
+        "cannot": ["can", "not"], "can't": ["can", "not"], "won't": ["will", "not"], "shan't": ["shall", "not"],
+        "ain't": ["is", "not"], "let's": ["let", "us"], "y'all": ["you", "all"],
+        "ok": ["okay"], "cuz": ["because"], "til": ["until"], "thru": ["through"], "tho": ["though"],
+        "yeah": ["yes"], "yep": ["yes"], "yup": ["yes"], "nope": ["no"], "alright": ["all", "right"],
+        "etc": ["et", "cetera"], "vs": ["versus"],
+    ]
+    private static let contractionTails: [(suffix: String, word: String)] = [
+        ("n't", "not"), ("'re", "are"), ("'ve", "have"), ("'ll", "will"), ("'d", "would"), ("'m", "am"), ("'s", "is"),
+    ]
+
+    /// Words whose absence from the output is cleanup, not lost content: fillers and hedges, and the
+    /// spoken punctuation and layout commands a formatter turns into marks.
+    private static let droppableWords: Set<String> = [
+        "know", "mean", "kind", "sort", "guess", "okay", "yes", "right", "literally", "honestly", "anyway",
+        "anyways", "whatever", "sorry", "wait", "hmm", "erm", "umm", "uhh",
+        "comma", "period", "colon", "semicolon", "question", "mark", "exclamation", "point", "new", "line",
+        "newline", "paragraph", "quote", "unquote", "dash", "hyphen", "slash", "dot", "bullet", "open", "close",
+        "paren", "parenthesis", "parentheses", "bracket", "full", "stop",
+    ]
+
+    /// Lowercased words with contractions and casual forms written out.
+    static func canonicalWords(_ text: String) -> [String] {
+        var out: [String] = []
+        for word in extractWords(text.replacingOccurrences(of: "’", with: "'")) {
+            let trimmed = word.trimmingCharacters(in: CharacterSet(charactersIn: "'"))
+            guard !trimmed.isEmpty else { continue }
+            if let written = writtenOutForms[trimmed] {
+                out.append(contentsOf: written)
+            } else if let tail = contractionTails.first(where: { trimmed.hasSuffix($0.suffix) }),
+                trimmed.count > tail.suffix.count
+            {
+                out.append(String(trimmed.dropLast(tail.suffix.count)))
+                out.append(tail.word)
+            } else {
+                out.append(trimmed)
+            }
+        }
+        return out
+    }
+
+    private static let sentenceBreak = try! NSRegularExpression(pattern: #"[.!?]+(?=\s|$)|\n+"#)
+
+    /// `canonicalWords` for each sentence of `text`.
+    private static func canonicalSentences(_ text: String) -> [[String]] {
+        let range = NSRange(text.startIndex..<text.endIndex, in: text)
+        let marked = sentenceBreak.stringByReplacingMatches(in: text, range: range, withTemplate: "\u{1}")
+        return marked.split(separator: "\u{1}").map { canonicalWords(String($0)) }.filter { !$0.isEmpty }
+    }
+
+    /// Joins runs of two to four words that the other text writes as one ("data base" with "database"
+    /// there, "u s a" with "usa"), so a compound written closed or open is the same word on both sides.
+    private static func mergingCompounds(_ words: [String], foundIn other: Set<String>) -> [String] {
+        guard words.count >= 2 else { return words }
+        var out: [String] = []
+        var index = 0
+        while index < words.count {
+            var merged = false
+            for length in stride(from: min(4, words.count - index), through: 2, by: -1) {
+                let joined = words[index..<(index + length)].joined()
+                if joined.count >= 3, other.contains(joined) {
+                    out.append(joined)
+                    index += length
+                    merged = true
+                    break
+                }
+            }
+            if !merged {
+                out.append(words[index])
+                index += 1
+            }
+        }
+        return out
+    }
+
+    /// A light stem, so an inflection is not read as a new word: "needs" and "need", "shipped" and
+    /// "ship", "making" and "make", "rewording" and "reword". Deliberately narrower than a shared prefix:
+    /// "content" and "control" stay apart.
+    static func stem(_ word: String) -> String {
+        guard word.count > 3, word.allSatisfy(\.isLetter) else { return word }
+        var stem = word
+        let hasVowel: (String) -> Bool = { $0.contains(where: { "aeiouy".contains($0) }) }
+        if stem.hasSuffix("ies"), stem.count > 4 {
+            stem = String(stem.dropLast(3)) + "y"
+        } else if stem.hasSuffix("sses") {
+            stem = String(stem.dropLast(2))
+        } else if stem.hasSuffix("s"), !stem.hasSuffix("ss"), !stem.hasSuffix("us"), !stem.hasSuffix("is") {
+            stem = String(stem.dropLast())
+        }
+        if stem.hasSuffix("ied"), stem.count > 4 {
+            stem = String(stem.dropLast(3)) + "y"
+        } else {
+            for (suffix, minimum) in [
+                ("ation", 3), ("ment", 3), ("ness", 3), ("ing", 3), ("ion", 3), ("ed", 3), ("ly", 4), ("er", 4), ("en", 4),
+            ] where stem.hasSuffix(suffix) {
+                let rest = String(stem.dropLast(suffix.count))
+                if rest.count >= minimum, hasVowel(rest) { stem = rest }
+                break
+            }
+        }
+        if stem.count > 3, stem.hasSuffix("e") { stem = String(stem.dropLast()) }
+        if stem.count > 3, let last = stem.last, !"aeiou".contains(last), stem.dropLast().last == last {
+            stem = String(stem.dropLast())
+        }
+        return stem
+    }
+
+    /// Dictionary forms of the words in `text` ("went" → "go", "given" → "give"), for the irregular
+    /// inflections `stem` cannot see.
+    private static func lemmas(in text: String) -> Set<String> {
+        var found = Set<String>()
+        let tagger = NLTagger(tagSchemes: [.lemma])
+        tagger.string = text
+        tagger.enumerateTags(
+            in: text.startIndex..<text.endIndex, unit: .word, scheme: .lemma,
+            options: [.omitWhitespace, .omitPunctuation]
+        ) { tag, _ in
+            if let lemma = tag?.rawValue.lowercased(), !lemma.isEmpty { found.insert(lemma) }
+            return true
+        }
+        return found
+    }
+
+    /// What a respelled word may stand in for: each input word, and each pair said next to each other
+    /// ("super base" for "Supabase").
+    private static func respellingSources(_ words: [String]) -> [String] {
+        var sources = words.filter { $0.count >= 4 }
+        for index in words.indices.dropLast() {
+            let joined = words[index] + words[index + 1]
+            if joined.count >= 5 { sources.append(joined) }
+        }
+        return sources
+    }
+
+    /// For each output word, whether it sits in the longest run of words the output shares with the
+    /// input in the same order. A cleanup only deletes, so all of its words do.
+    private static func alignedToInput(_ input: [String], _ output: [String]) -> [Bool] {
+        var aligned = [Bool](repeating: false, count: output.count)
+        guard !input.isEmpty, !output.isEmpty else { return aligned }
+        let n = input.count, m = output.count
+        var table = [[Int]](repeating: [Int](repeating: 0, count: m + 1), count: n + 1)
+        for i in stride(from: n - 1, through: 0, by: -1) {
+            for j in stride(from: m - 1, through: 0, by: -1) {
+                table[i][j] = input[i] == output[j] ? table[i + 1][j + 1] + 1 : max(table[i + 1][j], table[i][j + 1])
+            }
+        }
+        var i = 0, j = 0
+        while i < n, j < m {
+            if input[i] == output[j] {
+                aligned[j] = true
+                i += 1
+                j += 1
+            } else if table[i + 1][j] >= table[i][j + 1] {
+                i += 1
+            } else {
+                j += 1
+            }
+        }
+        return aligned
     }
 
     private static func isNumberToken(_ token: String) -> Bool {

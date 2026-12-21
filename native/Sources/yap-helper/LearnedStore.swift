@@ -122,6 +122,58 @@ struct LearnedEntry: Codable, Equatable, Identifiable, Sendable {
         case .confusion: return 2
         }
     }
+
+    // MARK: - Global rules must not be keyed on ordinary words
+
+    /// Short everyday words that turn up in most dictations. `Vocabulary.isEveryday` knows them too, but
+    /// it reads the system word list, and a rule learned or loaded while that list was unavailable must
+    /// still never rewrite these everywhere.
+    static let commonHeardWords: Set<String> = [
+        "file", "files", "time", "times", "know", "line", "lines", "code", "name", "names", "text", "call",
+        "send", "work", "works", "list", "view", "mode", "data", "test", "tests", "play", "stop", "open", "save",
+        "show", "make", "take", "need", "want", "look", "find", "give", "tell", "keep", "help", "move", "turn",
+        "start", "close", "check", "change", "write", "read", "run", "set", "get", "got", "put", "add", "new",
+        "old", "good", "bad", "big", "back", "next", "last", "first", "same", "more", "less", "page", "part",
+        "place", "point", "thing", "things", "way", "day", "week", "year", "note", "notes", "word", "words",
+        "type", "kind", "side", "case", "form", "plan", "key", "main", "long", "short", "right", "left", "true",
+        "false", "yes", "okay", "done", "said", "say", "see", "think", "feel", "try", "use", "used", "user",
+        "build", "push", "pull", "fix", "bug", "app", "site", "link", "post", "mail", "chat", "team", "task",
+    ]
+
+    static func isOrdinaryWord(_ word: String) -> Bool {
+        let key = EditDiff.matchKey(word)
+        return EditDiff.stopWords.contains(key) || commonHeardWords.contains(key) || Vocabulary.isEveryday(key)
+    }
+
+    /// True for a Class A entry that would rewrite ordinary English everywhere it is said: `file → fal`
+    /// turning "What is the file name?" into "What is the fal name?". Such an entry reaches the store
+    /// when it was classified by an older build, or on a device or at a moment without the word list.
+    ///
+    /// Respacing or recasing the same letters ("super base" → "Supabase", "git hub" → "GitHub") changes
+    /// no word and stays global, unless the heard words are nothing but sentence glue: "to do" → "TODO"
+    /// would rewrite "I need to do this". Anything the user pinned with "Always" stays global too.
+    var hijacksOrdinaryWords: Bool {
+        guard kind.isClassA, !userPromoted else { return false }
+        let heardWords = EditDiff.tokens(in: heard).map(\.text)
+        guard !heardWords.isEmpty, heardWords.allSatisfy(Self.isOrdinaryWord) else { return false }
+        if Vocabulary.isFunctionWordRun(heardWords) { return true }
+        guard EditDiff.normalizedBytes(heard) != EditDiff.normalizedBytes(intended) else { return false }
+        let intendedWords = EditDiff.tokens(in: intended).map(\.text)
+        return EditDiff.classify(removed: heardWords, inserted: intendedWords) != .spelling
+    }
+
+    /// The kind this entry may be used as: its own, unless that would make ordinary words a global
+    /// replacement, in which case the contextual kind that only applies where the context supports it.
+    var safeKind: LearnedKind {
+        guard hijacksOrdinaryWords else { return kind }
+        let heardWords = EditDiff.tokens(in: heard).map(\.text)
+        let intendedWords = EditDiff.tokens(in: intended).map(\.text)
+        if let classified = EditDiff.classify(removed: heardWords, inserted: intendedWords), classified.isContextual {
+            return classified
+        }
+        // As `EditDiff.classify` reads it: a term's own casing ("TODO", "GitHub") makes it a term.
+        return intendedWords.allSatisfy(EditDiff.isEverydayIntended) ? .confusion : .termFromWord
+    }
 }
 
 /// Persisted edit-learning state (`learned.json`, schema v2). Learned entries live only here and are never
@@ -183,6 +235,13 @@ struct LearnedStore: Codable, Equatable {
         guard let data = try? Data(contentsOf: url),
             var decoded = try? JSONDecoder.learned.decode(LearnedStore.self, from: data)
         else { return LearnedStore() }
+        // Heal global rules keyed on ordinary words before anything is built from them, so Settings and a
+        // paired iPhone see the kind this Mac now applies. Loading never writes: the repair reaches the
+        // file with the app's next save, and is made again on every load until then.
+        let healed = decoded.demoteRulesThatHijackOrdinaryWords()
+        if healed > 0 {
+            Log.info("learned: \(healed) global rule(s) that replaced an everyday word now apply in context only")
+        }
         // Re-evaluate pending entries so rules made eligible by an upgrade (e.g. 1-sighting
         // `.termFromWord` entries like `yes → Yash`) activate immediately on launch.
         for i in decoded.entries.indices where decoded.entries[i].status == .pending {
@@ -191,6 +250,22 @@ struct LearnedStore: Codable, Equatable {
             }
         }
         return decoded
+    }
+
+    /// Turns every auto-learned Class A entry that would rewrite ordinary words everywhere into its
+    /// contextual kind (see `LearnedEntry.hijacksOrdinaryWords`), and re-checks whether it is still
+    /// trusted under that kind. Pinned ("Always") and forgotten entries are left alone. Returns how many changed.
+    @discardableResult
+    mutating func demoteRulesThatHijackOrdinaryWords() -> Int {
+        var changed = 0
+        for index in entries.indices where entries[index].status != .muted && entries[index].hijacksOrdinaryWords {
+            entries[index].kind = entries[index].safeKind
+            if entries[index].status == .active, !isEligible(entries[index], userVocabulary: []) {
+                entries[index].status = .pending
+            }
+            changed += 1
+        }
+        return changed
     }
 
     func encoded() -> Data? {
@@ -253,6 +328,7 @@ struct LearnedStore: Codable, Equatable {
             guard entries[index].status != .muted else { return nil }
             var entry = entries[index]
             let previousContexts = entry.contexts
+            entry.kind = entry.safeKind
             entry.count += 1
             entry.lastSeen = now
             entry.contexts.append(context)
@@ -268,6 +344,8 @@ struct LearnedStore: Codable, Equatable {
         var entry = LearnedEntry(
             heard: correction.wrong, intended: correction.right, kind: correction.kind, count: 1,
             contexts: [context], firstSeen: now, lastSeen: now)
+        // Whatever the correction was classified as, ordinary heard words never become a global rule.
+        entry.kind = entry.safeKind
         let eligible = isEligible(entry, userVocabulary: userVocabulary, newContext: context, previous: [])
         entry.status = eligible ? .active : .pending
         entries.append(entry)
@@ -558,9 +636,12 @@ struct LearnedRules: Sendable {
         var specs: [VocabTermSpec] = []
         var triggers: [String: [String]] = [:]
         var aliases: [String: String] = [:]
-        for entry in entries where entry.status != .muted {
+        for var entry in entries where entry.status != .muted {
             let heardWords = EditDiff.tokens(in: entry.heard).map(\.key)
             guard let first = heardWords.first, !entry.intended.isEmpty else { continue }
+            // The last line of defence for entries that did not come through `LearnedStore.load` or
+            // `record` (a paired iPhone, an edit): ordinary heard words are never applied everywhere.
+            entry.kind = entry.safeKind
             let isActive = entry.status == .active
             // Pending Class A entries do nothing yet; pending Class B entries are watched for keeps.
             if !isActive && entry.kind.isClassA { continue }

@@ -975,7 +975,7 @@ private struct OnboardingTriggersStep: View {
                 }
             }
 
-            Text("Dictate and Record Meeting are also in Control Center, with Snap Whiteboard for the camera. The big microphone on the Dictate tab is always there.")
+            Text("Dictate and Record Meeting are also in Control Center, with Snap Whiteboard for the camera. The big microphone is always there too: open the Meetings tab and switch to Dictation at the top.")
                 .font(.footnote)
                 .foregroundStyle(.secondary)
                 .padding(.horizontal, 16)

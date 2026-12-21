@@ -121,7 +121,7 @@ private struct VibesScreen: View {
         case .day(let date):
             VibeDayDetailView(vibes: vibes, date: date)
         case .meeting(let id):
-            VibeMeetingDetailView(vibes: vibes, id: id)
+            MeetingDetailView(meetingID: id)
         case .allDays:
             VibeAllDaysView(vibes: vibes)
         case .allMeetings:

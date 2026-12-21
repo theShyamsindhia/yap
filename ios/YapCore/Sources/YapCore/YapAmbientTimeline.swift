@@ -1,0 +1,486 @@
+import Foundation
+
+// The Ambient tab's timeline. Turns are not shown one by one: the ones said in one stretch
+// are a moment, with a headline, the people in it, its mood and what was left open. A
+// recorded meeting is one row that leads to the meeting, a photo is one row, and a long
+// silence between two of them is said out loud: nothing was saved in it.
+//
+// The grouping is the one Vibes uses (`LocalVibes.moments`), so a moment here is a moment
+// there: turns without a session id that are less than ten minutes apart.
+
+// MARK: - What Was Meant
+
+/// What a sentence is, beyond what it says.
+public enum YapTurnIntent: String, CaseIterable, Sendable {
+    case decision
+    case action
+    case question
+
+    public var label: String {
+        switch self {
+        case .decision: return "Decision"
+        case .action: return "Action"
+        case .question: return "Open Question"
+        }
+    }
+}
+
+/// Reads a decision, something to do, or a question off a turn: from the tags Yap gave it,
+/// and from a short list of phrases for the turns it did not tag.
+public enum YapTurnIntentReader {
+    private static let actionPhrases = [
+        "i will ", "i'll ", "i’ll ", "we need to ", "i need to ", "need to send", "next step", "action item",
+        "follow up", "follow-up", "to-do", "todo", "remind me", "let me send", "let me check", "can you send",
+        "could you send", "please send", "by monday", "by tuesday", "by wednesday", "by thursday", "by friday",
+        "by tomorrow", "by end of", "by eod",
+    ]
+    private static let decisionPhrases = [
+        "we decided", "decided to", "let's go with", "let’s go with", "we'll go with", "we’ll go with",
+        "we're going with", "we’re going with", "agreed", "final decision", "let's lock", "let’s lock",
+        "settled on", "signed off", "approved",
+    ]
+
+    public static func intents(of turn: YapTranscriptTurn) -> Set<YapTurnIntent> {
+        intents(text: turn.text, tags: turn.soundTags)
+    }
+
+    public static func intents(text: String, tags: [YapSoundTag] = []) -> Set<YapTurnIntent> {
+        var found = Set<YapTurnIntent>()
+        if tags.contains(.decision) { found.insert(.decision) }
+        if tags.contains(.actionItem) { found.insert(.action) }
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if tags.contains(.question) || trimmed.hasSuffix("?") { found.insert(.question) }
+        // A question is not also a promise: "Can you send it by Friday?" is still open.
+        guard !found.contains(.question) else { return found }
+        let lower = " " + trimmed.lowercased()
+        if !found.contains(.action), actionPhrases.contains(where: lower.contains) { found.insert(.action) }
+        if !found.contains(.decision), decisionPhrases.contains(where: lower.contains) { found.insert(.decision) }
+        return found
+    }
+
+    /// The first sentence of `text`, at most `limit` characters, with what makes it a note
+    /// instead of a quote taken off the front ("Next step: ", "Action item - ").
+    public static func line(_ text: String, limit: Int = 120) -> String {
+        var flat = text.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        for prefix in ["Next step:", "Action item:", "Action:", "Decision:", "Todo:", "To-do:"] {
+            if flat.lowercased().hasPrefix(prefix.lowercased()) {
+                flat = String(flat.dropFirst(prefix.count)).trimmingCharacters(in: .whitespaces)
+                break
+            }
+        }
+        if let first = flat.first, first.isLowercase {
+            flat = first.uppercased() + flat.dropFirst()
+        }
+        return flat.count > limit ? String(flat.prefix(limit - 1)).trimmingCharacters(in: .whitespaces) + "…" : flat
+    }
+}
+
+// MARK: - Timeline Items
+
+/// A run of Ambient turns that belong together.
+public struct YapAmbientEpisode: Identifiable, Equatable, Sendable {
+    /// Stable while the episode grows: named after its first turn.
+    public var id: String
+    /// Oldest first.
+    public var turns: [YapTranscriptTurn]
+    public var start: Date
+    public var end: Date
+    /// In the order they first spoke.
+    public var speakers: [String]
+    public var wordCount: Int
+    public var dominantMood: YapVibeMood?
+    public var headline: String
+    /// What else was said, for the two lines under the headline. Empty for a single turn.
+    public var preview: String
+    /// Things to do, and a question nobody answered.
+    public var openLoops: [String]
+    public var decisions: [String]
+    /// The moments marked while it was being said.
+    public var bookmarks: [YapMomentBookmark]
+
+    public var durationSeconds: Double {
+        max(0, end.timeIntervalSince(start))
+    }
+
+    /// "4m · 3 speakers · Maya, You".
+    public var metaLine: String {
+        var parts = [YapEditorialFormat.compactDuration(durationSeconds)]
+        if speakers.count > 1 {
+            parts.append(YapEditorialFormat.count(speakers.count, "speaker"))
+        }
+        if let names = YapEditorialFormat.namedSpeakers(speakers) {
+            parts.append(names)
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    /// Everything said, a line a turn, for Copy and Share.
+    public var shareableText: String {
+        turns.map { "\($0.speaker): \($0.text)" }.joined(separator: "\n")
+    }
+}
+
+/// A meeting that was recorded on this iPhone, where it sits in the day.
+public struct YapAmbientMeetingMarker: Identifiable, Equatable, Sendable {
+    /// The meeting's id in the library: `iphone-<uuid>`.
+    public var id: String
+    public var title: String
+    public var start: Date
+    public var end: Date
+    public var turnCount: Int
+    public var isRecording: Bool
+
+    public var durationSeconds: Double {
+        max(0, end.timeIntervalSince(start))
+    }
+}
+
+/// A stretch in which nothing was saved.
+public struct YapAmbientQuietGap: Identifiable, Equatable, Sendable {
+    public var start: Date
+    public var end: Date
+
+    public var id: String {
+        "quiet-\(Int(start.timeIntervalSince1970))"
+    }
+
+    public var durationSeconds: Double {
+        max(0, end.timeIntervalSince(start))
+    }
+
+    /// "42m quiet · nothing saved".
+    public var label: String {
+        "\(YapEditorialFormat.compactDuration(durationSeconds)) quiet · nothing saved"
+    }
+}
+
+public enum YapAmbientTimelineItem: Identifiable, Equatable, Sendable {
+    case episode(YapAmbientEpisode)
+    case meeting(YapAmbientMeetingMarker)
+    case visual(YapVisualMoment)
+    /// A mark with nothing said around it.
+    case bookmark(YapMomentBookmark)
+    case quiet(YapAmbientQuietGap)
+
+    public var id: String {
+        switch self {
+        case .episode(let episode): return episode.id
+        case .meeting(let meeting): return "meeting-" + meeting.id
+        case .visual(let moment): return "visual-" + moment.id.uuidString
+        case .bookmark(let bookmark): return "mark-" + bookmark.id.uuidString
+        case .quiet(let gap): return gap.id
+        }
+    }
+
+    public var start: Date {
+        switch self {
+        case .episode(let episode): return episode.start
+        case .meeting(let meeting): return meeting.start
+        case .visual(let moment): return moment.capturedAt
+        case .bookmark(let bookmark): return bookmark.timestamp
+        case .quiet(let gap): return gap.start
+        }
+    }
+
+    public var end: Date {
+        switch self {
+        case .episode(let episode): return episode.end
+        case .meeting(let meeting): return meeting.end
+        case .visual(let moment): return moment.capturedAt
+        case .bookmark(let bookmark): return bookmark.timestamp
+        case .quiet(let gap): return gap.end
+        }
+    }
+
+    public var isQuiet: Bool {
+        if case .quiet = self { return true }
+        return false
+    }
+}
+
+/// One day of the timeline.
+public struct YapAmbientDay: Identifiable, Equatable, Sendable {
+    /// `yyyy-MM-dd`.
+    public var key: String
+    /// Newest first, quiet gaps between them.
+    public var items: [YapAmbientTimelineItem]
+
+    public var id: String { key }
+
+    public init(key: String, items: [YapAmbientTimelineItem]) {
+        self.key = key
+        self.items = items
+    }
+
+    public var episodes: [YapAmbientEpisode] {
+        items.compactMap { item in
+            if case .episode(let episode) = item { return episode }
+            return nil
+        }
+    }
+
+    public var momentCount: Int { episodes.count }
+
+    public var visualCount: Int {
+        items.reduce(0) { count, item in
+            if case .visual = item { return count + 1 }
+            return count
+        }
+    }
+
+    /// Moments with a mark in them, and marks standing alone.
+    public var bookmarkedCount: Int {
+        items.reduce(0) { count, item in
+            switch item {
+            case .episode(let episode): return count + (episode.bookmarks.isEmpty ? 0 : 1)
+            case .bookmark: return count + 1
+            default: return count
+            }
+        }
+    }
+
+    /// How long people were talking, all moments together.
+    public var spokenSeconds: Double {
+        episodes.reduce(0) { $0 + $1.durationSeconds }
+    }
+
+    /// Everyone heard that day, each once.
+    public var people: [String] {
+        var seen = Set<String>()
+        var people: [String] = []
+        for episode in episodes.reversed() {
+            for speaker in episode.speakers where seen.insert(YapSpeakerPalette.normalized(speaker)).inserted {
+                people.append(speaker)
+            }
+        }
+        return people
+    }
+
+    /// "6 moments · 14m · 3 people". Empty for a day with nothing in it.
+    public var statsLine: String {
+        var parts: [String] = []
+        if momentCount > 0 {
+            parts.append(YapEditorialFormat.count(momentCount, "moment"))
+            parts.append(YapEditorialFormat.compactDuration(spokenSeconds))
+            if people.count > 1 {
+                parts.append(YapEditorialFormat.count(people.count, "person", "people"))
+            }
+        }
+        let meetings = items.reduce(0) { count, item in
+            if case .meeting = item { return count + 1 }
+            return count
+        }
+        if meetings > 0 { parts.append(YapEditorialFormat.count(meetings, "meeting")) }
+        if visualCount > 0 { parts.append(YapEditorialFormat.count(visualCount, "photo")) }
+        return parts.joined(separator: " · ")
+    }
+
+    public var isEmpty: Bool {
+        items.isEmpty
+    }
+}
+
+// MARK: - Building It
+
+public enum YapAmbientTimeline {
+    /// Two things further apart than this have a quiet row between them.
+    public static let quietGap: TimeInterval = 15 * 60
+    /// A mark made this close to a moment belongs to it.
+    public static let bookmarkSlack: TimeInterval = 90
+    public static let headlineLength = 72
+    public static let previewLength = 220
+    public static let openLoopLimit = 3
+
+    /// Every day that has something in it, newest first.
+    ///
+    /// - Parameters:
+    ///   - sessions: the meetings recorded on this iPhone, for their titles.
+    ///   - recordingMeeting: the meeting being recorded right now, so its row says so.
+    public static func days(
+        turns: [YapTranscriptTurn],
+        bookmarks: [YapMomentBookmark] = [],
+        visualMoments: [YapVisualMoment] = [],
+        sessions: [YapMeetingSession] = [],
+        recordingMeeting: UUID? = nil,
+        calendar: Calendar = .current
+    ) -> [YapAmbientDay] {
+        var byDay: [String: [YapAmbientTimelineItem]] = [:]
+        func add(_ item: YapAmbientTimelineItem) {
+            byDay[YapVibesDates.dayKey(for: item.start, calendar: calendar), default: []].append(item)
+        }
+
+        let titles = Dictionary(sessions.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        var episodes: [YapAmbientEpisode] = []
+        for moment in LocalVibes.moments(in: turns) {
+            guard let first = moment.turns.first, let last = moment.turns.last else { continue }
+            if moment.isAmbient {
+                episodes.append(episode(of: moment.turns))
+            } else {
+                let session = moment.sessionId.flatMap { titles[$0] }
+                let name = session?.title.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                add(.meeting(YapAmbientMeetingMarker(
+                    id: YapMeetingLibrary.localID(moment.sessionId ?? first.id),
+                    title: name.isEmpty ? "Meeting" : name,
+                    start: session?.startedAt ?? first.timestamp,
+                    end: session?.endedAt ?? last.timestamp,
+                    turnCount: moment.turns.count,
+                    isRecording: moment.sessionId != nil && moment.sessionId == recordingMeeting
+                )))
+            }
+        }
+
+        // A mark goes to the moment it was made in, or the one nearest to it within reach.
+        var loose: [YapMomentBookmark] = []
+        for bookmark in bookmarks where bookmark.source == .ambient {
+            let reach = episodes.enumerated().compactMap { index, episode -> (Int, TimeInterval)? in
+                let from = episode.start.addingTimeInterval(-bookmarkSlack)
+                let until = episode.end.addingTimeInterval(bookmarkSlack)
+                guard bookmark.timestamp >= from, bookmark.timestamp <= until else { return nil }
+                let middle = episode.start.addingTimeInterval(episode.durationSeconds / 2)
+                return (index, abs(bookmark.timestamp.timeIntervalSince(middle)))
+            }
+            if let nearest = reach.min(by: { $0.1 < $1.1 }) {
+                episodes[nearest.0].bookmarks.append(bookmark)
+            } else {
+                loose.append(bookmark)
+            }
+        }
+        episodes.forEach { add(.episode($0)) }
+        loose.forEach { add(.bookmark($0)) }
+        visualMoments.forEach { add(.visual($0)) }
+
+        return byDay.keys.sorted(by: >).map { key in
+            YapAmbientDay(key: key, items: withQuietGaps(byDay[key] ?? []))
+        }
+    }
+
+    /// One moment from the turns of one stretch, oldest first.
+    public static func episode(of turns: [YapTranscriptTurn]) -> YapAmbientEpisode {
+        let sorted = turns.sorted { $0.timestamp < $1.timestamp }
+        let first = sorted.first
+        let start = first?.timestamp ?? Date(timeIntervalSince1970: 0)
+        let lastWords = sorted.last.map { YapLocalVibesBuilder.wordCount($0.text) } ?? 0
+        // The last turn takes as long as its words do: a moment of one sentence is not 0s.
+        let end = (sorted.last?.timestamp ?? start)
+            .addingTimeInterval(Double(lastWords) / YapLocalVibesBuilder.wordsPerSecond)
+
+        var speakers: [String] = []
+        var seen = Set<String>()
+        var moods = MoodTally()
+        var words = 0
+        for turn in sorted {
+            if seen.insert(YapSpeakerPalette.normalized(turn.speaker)).inserted { speakers.append(turn.speaker) }
+            if let tag = turn.moodTag { moods.add(YapVibeMood(tag)) }
+            words += YapLocalVibesBuilder.wordCount(turn.text)
+        }
+
+        var openLoops: [String] = []
+        var decisions: [String] = []
+        for (index, turn) in sorted.enumerated() {
+            let intents = YapTurnIntentReader.intents(of: turn)
+            if intents.contains(.action) {
+                openLoops.append(YapTurnIntentReader.line(turn.text))
+            } else if intents.contains(.question), index == sorted.count - 1 {
+                // Asked last, so nobody answered it here.
+                openLoops.append(YapTurnIntentReader.line(turn.text))
+            }
+            if intents.contains(.decision) {
+                decisions.append(YapTurnIntentReader.line(turn.text))
+            }
+        }
+
+        let lead = headlineTurn(in: sorted)
+        let rest = sorted.filter { $0.id != lead?.id }.map(\.text).joined(separator: " ")
+        return YapAmbientEpisode(
+            id: "episode-" + (first?.id.uuidString.lowercased() ?? "empty"),
+            turns: sorted,
+            start: start,
+            end: end,
+            speakers: speakers,
+            wordCount: words,
+            dominantMood: moods.dominant,
+            headline: lead.map { YapTurnIntentReader.line($0.text, limit: headlineLength) } ?? "",
+            preview: YapLocalVibesBuilder.line(rest, limit: previewLength),
+            openLoops: Array(openLoops.prefix(openLoopLimit)),
+            decisions: Array(decisions.prefix(openLoopLimit)),
+            bookmarks: []
+        )
+    }
+
+    /// The turn a moment is named after: the first decision or key point in it, or else the
+    /// first thing said that is a sentence and not an "okay".
+    private static func headlineTurn(in turns: [YapTranscriptTurn]) -> YapTranscriptTurn? {
+        if let tagged = turns.first(where: { turn in
+            turn.soundTags.contains { $0 == .decision || $0 == .focus }
+        }) {
+            return tagged
+        }
+        return turns.first { YapLocalVibesBuilder.wordCount($0.text) >= 4 } ?? turns.first
+    }
+
+    /// Newest first, with a quiet row wherever two neighbours are more than `quietGap` apart.
+    static func withQuietGaps(_ items: [YapAmbientTimelineItem]) -> [YapAmbientTimelineItem] {
+        let sorted = items.sorted { $0.start != $1.start ? $0.start > $1.start : $0.id < $1.id }
+        var out: [YapAmbientTimelineItem] = []
+        for (index, item) in sorted.enumerated() {
+            out.append(item)
+            guard index + 1 < sorted.count else { continue }
+            let older = sorted[index + 1]
+            if item.start.timeIntervalSince(older.end) >= quietGap {
+                out.append(.quiet(YapAmbientQuietGap(start: older.end, end: item.start)))
+            }
+        }
+        return out
+    }
+
+    /// What the day's filter shows. Quiet rows only make sense in the whole day.
+    public static func filtered(_ items: [YapAmbientTimelineItem], by filter: YapAmbientFilter) -> [YapAmbientTimelineItem] {
+        switch filter {
+        case .all:
+            return items
+        case .bookmarked:
+            return items.filter { item in
+                switch item {
+                case .episode(let episode): return !episode.bookmarks.isEmpty
+                case .bookmark: return true
+                default: return false
+                }
+            }
+        case .visuals:
+            return items.filter { item in
+                if case .visual = item { return true }
+                return false
+            }
+        }
+    }
+
+    /// Moments, meetings and photos whose words contain `query`. Nothing is matched under
+    /// an empty query: the caller shows the day as it is.
+    public static func search(_ items: [YapAmbientTimelineItem], for query: String) -> [YapAmbientTimelineItem] {
+        let needle = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !needle.isEmpty else { return items }
+        func has(_ text: String?) -> Bool {
+            text?.range(of: needle, options: [.caseInsensitive, .diacriticInsensitive]) != nil
+        }
+        return items.filter { item in
+            switch item {
+            case .episode(let episode):
+                return has(episode.headline) || episode.turns.contains { has($0.text) || has($0.speaker) }
+            case .meeting(let meeting):
+                return has(meeting.title)
+            case .visual(let moment):
+                return has(moment.caption) || has(moment.ocrText) || has(moment.kind.displayLabel)
+            case .bookmark, .quiet:
+                return false
+            }
+        }
+    }
+}
+
+public enum YapAmbientFilter: String, CaseIterable, Identifiable, Sendable {
+    case all = "All"
+    case bookmarked = "Bookmarked"
+    case visuals = "Visuals"
+
+    public var id: String { rawValue }
+}

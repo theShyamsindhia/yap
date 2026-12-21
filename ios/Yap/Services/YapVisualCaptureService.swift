@@ -177,6 +177,7 @@ final class YapVisualCaptureService: ObservableObject {
 
     enum CameraSource: String {
         case ambientTab = "ambient_tab"
+        case meetingsTab = "meetings_tab"
         case intent
         case link
         /// "Open Yap" in the locked camera.

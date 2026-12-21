@@ -892,9 +892,15 @@ final class YapBuild9KeyboardCameraTests: XCTestCase {
         let model = code(try source("Yap/Services/YapDictationBridge.swift"))
         let incoming = block(in: model, from: "func handleIncomingURL(_ url: URL) {")
         let wakeCheck = try XCTUnwrap(incoming.range(of: "if YapKeyboardWakeLink.request(from: url) == .wakeOnly {"))
-        let tabSwitch = try XCTUnwrap(incoming.range(of: "selectedTab = .dictate"))
-        // Before the tab is switched: a wake leaves the user where they were.
+        // Dictation is the second half of the Meetings tab since the two Build 9 branches
+        // were put together.
+        let tabSwitch = try XCTUnwrap(incoming.range(of: "showMeetingsTab(.dictation)"))
+        // Before the tab is switched: a wake leaves the user where they were, on the
+        // page they were on.
         XCTAssertLessThan(wakeCheck.lowerBound, tabSwitch.lowerBound)
+        XCTAssertTrue(incoming.contains(
+            "handleKeyboardWake()\n                break\n            }\n            showMeetingsTab(.dictation)"
+        ))
         XCTAssertTrue(incoming.contains("handleKeyboardWake()\n                break"))
         XCTAssertEqual(count(of: "handleKeyboardWake", in: model), 1)
         // The older link still records in Yap.

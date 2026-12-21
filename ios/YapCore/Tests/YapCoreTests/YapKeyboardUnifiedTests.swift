@@ -13,6 +13,8 @@ import XCTest
 ///   - The four settings the branches added sit side by side, and someone who saved
 ///     their preferences before any of them existed gets all four as they were meant.
 ///   - The trail of a gliding finger wears the theme's accent, and is seen on its keys.
+///   - The cache the keycaps' symbols are kept in lets go of the one asked for longest
+///     ago, holds no more than it was made for, and does neither by searching.
 final class YapKeyboardUnifiedTests: XCTestCase {
     private func makeCoordinator(
         _ bridge: RecordingTextBridge, traits: YapTextFieldTraits = YapTextFieldTraits()
@@ -397,5 +399,162 @@ final class YapKeyboardUnifiedTests: XCTestCase {
                 XCTAssertTrue(variant.surface.isSculpted, theme.rawValue)
             }
         }
+    }
+
+    // MARK: - The Recency Cache
+
+    /// A value asked for again outlives one that was kept after it and never asked for:
+    /// what goes is whatever was asked for longest ago, not whatever was kept first.
+    func testTheRecencyCacheLetsGoOfWhatWasAskedForLongestAgo() {
+        var cache = YapRecencyCache<String, Int>(capacity: 3)
+        XCTAssertNil(cache.insert(1, forKey: "shift"))
+        XCTAssertNil(cache.insert(2, forKey: "delete"))
+        XCTAssertNil(cache.insert(3, forKey: "globe"))
+        XCTAssertEqual(cache.keysOldestFirst, ["shift", "delete", "globe"])
+
+        // The oldest is asked for: the newer "delete", never asked for, is now the one to go.
+        XCTAssertEqual(cache.value(forKey: "shift"), 1)
+        XCTAssertEqual(cache.keysOldestFirst, ["delete", "globe", "shift"])
+        XCTAssertEqual(cache.insert(4, forKey: "mic"), "delete")
+        XCTAssertTrue(cache.contains("shift"))
+        XCTAssertFalse(cache.contains("delete"))
+        XCTAssertNil(cache.value(forKey: "delete"))
+        XCTAssertEqual(cache.keysOldestFirst, ["globe", "shift", "mic"])
+
+        // Asking whether something is held changes nothing, nor does asking for the
+        // newest, nor for something that is not held.
+        XCTAssertTrue(cache.contains("globe"))
+        XCTAssertEqual(cache.value(forKey: "mic"), 4)
+        XCTAssertNil(cache.value(forKey: "return"))
+        XCTAssertEqual(cache.keysOldestFirst, ["globe", "shift", "mic"])
+
+        // One in the middle is asked for, then two are kept: the two never asked for go,
+        // in the order they were last asked for.
+        XCTAssertEqual(cache.value(forKey: "shift"), 1)
+        XCTAssertEqual(cache.keysOldestFirst, ["globe", "mic", "shift"])
+        XCTAssertEqual(cache.insert(5, forKey: "return"), "globe")
+        XCTAssertEqual(cache.insert(6, forKey: "capslock"), "mic")
+        XCTAssertEqual(cache.keysOldestFirst, ["shift", "return", "capslock"])
+
+        // Keeping a new value for a key that is held replaces it, lets nothing go, and
+        // counts as asking for it.
+        XCTAssertNil(cache.insert(10, forKey: "shift"))
+        XCTAssertEqual(cache.count, 3)
+        XCTAssertEqual(cache.keysOldestFirst, ["return", "capslock", "shift"])
+        XCTAssertEqual(cache.value(forKey: "shift"), 10)
+        XCTAssertEqual(cache.insert(7, forKey: "globe"), "return")
+        XCTAssertEqual(cache.value(forKey: "capslock"), 6)
+        XCTAssertEqual(cache.value(forKey: "globe"), 7)
+    }
+
+    /// The cache never holds more than it was made for, however much is kept in it, and
+    /// is empty and as good as new once everything is let go.
+    func testTheRecencyCacheHoldsNoMoreThanItWasMadeFor() {
+        var cache = YapRecencyCache<Int, String>(capacity: 32)
+        XCTAssertEqual(cache.capacity, 32)
+        XCTAssertTrue(cache.isEmpty)
+        for key in 0..<32 {
+            XCTAssertNil(cache.insert("\(key)", forKey: key), "there was room for \(key)")
+            XCTAssertEqual(cache.count, key + 1)
+        }
+        // Full: each new value takes the place of the oldest, one for one.
+        for key in 32..<500 {
+            XCTAssertEqual(cache.insert("\(key)", forKey: key), key - 32)
+            XCTAssertEqual(cache.count, 32)
+        }
+        XCTAssertEqual(cache.keysOldestFirst, Array(468..<500))
+        for key in 468..<500 { XCTAssertEqual(cache.value(forKey: key), "\(key)") }
+        XCTAssertFalse(cache.contains(467))
+
+        cache.removeAll()
+        XCTAssertTrue(cache.isEmpty)
+        XCTAssertEqual(cache.count, 0)
+        XCTAssertEqual(cache.keysOldestFirst, [])
+        XCTAssertNil(cache.value(forKey: 499))
+        XCTAssertNil(cache.insert("again", forKey: 499))
+        XCTAssertEqual(cache.value(forKey: 499), "again")
+        XCTAssertEqual(cache.keysOldestFirst, [499])
+
+        // A cache made for nothing, or less, still holds one.
+        for capacity in [0, -4, 1] {
+            var one = YapRecencyCache<String, Int>(capacity: capacity)
+            XCTAssertEqual(one.capacity, 1)
+            XCTAssertNil(one.insert(1, forKey: "a"))
+            XCTAssertEqual(one.value(forKey: "a"), 1)
+            XCTAssertEqual(one.insert(2, forKey: "b"), "a")
+            XCTAssertEqual(one.count, 1)
+            XCTAssertEqual(one.keysOldestFirst, ["b"])
+        }
+    }
+
+    /// Thousands of asks and keeps in an order of no pattern, checked at every step
+    /// against the plain way of doing it: an array kept in order by searching it.
+    func testTheRecencyCacheAgreesWithAnArrayKeptInOrder() {
+        for capacity in [1, 2, 5, 32] {
+            var cache = YapRecencyCache<Int, Int>(capacity: capacity)
+            var plain: [(key: Int, value: Int)] = []
+            // A fixed sequence, so a failure is the same failure every run.
+            var state: UInt64 = 0x9E37_79B9_7F4A_7C15 &+ UInt64(capacity)
+            func next() -> Int {
+                state = state &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407
+                return Int(state >> 33)
+            }
+            for step in 0..<4_000 {
+                let key = next() % (capacity * 2 + 1)
+                switch next() % 16 {
+                case 0..<9:
+                    let held = plain.firstIndex { $0.key == key }
+                    let expected = held.map { plain[$0].value }
+                    if let held { plain.append(plain.remove(at: held)) }
+                    XCTAssertEqual(cache.value(forKey: key), expected, "capacity \(capacity), step \(step)")
+                case 9..<15:
+                    var expected: Int?
+                    if let held = plain.firstIndex(where: { $0.key == key }) {
+                        plain.remove(at: held)
+                    } else if plain.count == capacity {
+                        expected = plain.removeFirst().key
+                    }
+                    plain.append((key, step))
+                    XCTAssertEqual(cache.insert(step, forKey: key), expected, "capacity \(capacity), step \(step)")
+                default:
+                    if next() % 40 == 0 {
+                        plain.removeAll()
+                        cache.removeAll()
+                    }
+                }
+                XCTAssertLessThanOrEqual(cache.count, capacity)
+                XCTAssertEqual(cache.keysOldestFirst, plain.map(\.key), "capacity \(capacity), step \(step)")
+            }
+        }
+    }
+
+    /// A value that is held costs the same to ask for however many are: a full cache of
+    /// 4,096 is asked for its oldest value a hundred thousand times, each of which moves
+    /// it past every other. Searching for it would be hundreds of millions of steps.
+    func testAskingAFullRecencyCacheIsNoSlowerThanAskingASmallOne() {
+        func seconds(capacity: Int) -> Double {
+            var cache = YapRecencyCache<Int, Int>(capacity: capacity)
+            for key in 0..<capacity { cache.insert(key, forKey: key) }
+            var sum = 0
+            let start = Date()
+            for ask in 0..<100_000 {
+                // Always the oldest: the far end of an array kept in order.
+                sum &+= cache.value(forKey: ask % capacity) ?? -1
+            }
+            let elapsed = Date().timeIntervalSince(start)
+            XCTAssertEqual(cache.count, capacity)
+            XCTAssertGreaterThanOrEqual(sum, 0)
+            return elapsed
+        }
+        let small = (0..<5).map { _ in seconds(capacity: 8) }.min()!
+        let large = (0..<5).map { _ in seconds(capacity: 4_096) }.min()!
+        print(String(
+            format: "Recency cache: 100,000 asks of the oldest value, %.2f ms held among 8, %.2f ms among 4,096",
+            small * 1_000, large * 1_000
+        ))
+        // Five hundred times the values and the same work for each ask. An ask that
+        // searched would be hundreds of times slower; the allowance is for a larger
+        // table missing the processor's cache, and for a busy machine.
+        XCTAssertLessThan(large, max(small * 12, 0.05))
     }
 }

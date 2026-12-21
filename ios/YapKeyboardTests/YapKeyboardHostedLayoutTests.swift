@@ -1527,6 +1527,63 @@ final class YapKeyboardHostedLayoutTests: XCTestCase {
         overlay.cancelTrail()
     }
 
+    /// The masks the keycaps' symbols are drawn into: never more than the cache is made
+    /// for, and the one that goes is the one asked for longest ago. A mask that is asked
+    /// for again is never drawn again while it is held.
+    func testTheSymbolCacheKeepsWhatWasJustAskedForAndNoMoreThanItsLimit() throws {
+        let cache = YapKeycapSymbolCache()
+        let limit = YapKeycapSymbolCache.maxEntries
+        // One symbol at a size of its own each time is a mask of its own each time.
+        func ask(_ size: Int) -> CGImage? {
+            cache.mask(named: "shift.fill", pointSize: CGFloat(10 + size), weight: .regular, scale: 2)
+        }
+
+        var first: [CGImage] = []
+        for size in 0..<limit { first.append(try XCTUnwrap(ask(size))) }
+        XCTAssertEqual(cache.count, limit)
+        XCTAssertEqual(cache.drawCount, limit)
+
+        // Every one is held: asked for again, the same image and nothing drawn. The
+        // order they are asked in is the order they will go in: 3 first, 0 last.
+        for size in [3, 2, 1, 0] { XCTAssertTrue(try XCTUnwrap(ask(size)) === first[size]) }
+        XCTAssertEqual(cache.drawCount, limit)
+
+        // Four more than there is room for. The four oldest go, which are 4 through 7,
+        // drawn after 0 through 3 and not asked for since.
+        for size in limit..<(limit + 4) { XCTAssertNotNil(ask(size)) }
+        XCTAssertEqual(cache.count, limit)
+        XCTAssertEqual(cache.drawCount, limit + 4)
+        for size in [0, 1, 2, 3] { XCTAssertTrue(try XCTUnwrap(ask(size)) === first[size], "\(size) was let go") }
+        XCTAssertEqual(cache.drawCount, limit + 4, "a mask that was just asked for was drawn again")
+        for size in 8..<limit { XCTAssertTrue(try XCTUnwrap(ask(size)) === first[size], "\(size) was let go") }
+        XCTAssertEqual(cache.drawCount, limit + 4)
+
+        // 4 is gone, and is drawn again when it is asked for; it takes the oldest's place.
+        XCTAssertFalse(try XCTUnwrap(ask(4)) === first[4])
+        XCTAssertEqual(cache.drawCount, limit + 5)
+        XCTAssertEqual(cache.count, limit)
+
+        // A symbol there is no such thing as is not kept, and nothing goes to make room.
+        XCTAssertNil(cache.mask(named: "yap.no.such.symbol", pointSize: 20, weight: .regular, scale: 2))
+        XCTAssertEqual(cache.count, limit)
+        XCTAssertEqual(cache.drawCount, limit + 5)
+
+        // A long session across many looks: far more masks than the limit, never more held.
+        for size in 100..<400 {
+            XCTAssertNotNil(ask(size))
+            XCTAssertLessThanOrEqual(cache.count, limit)
+        }
+        XCTAssertEqual(cache.count, limit)
+
+        // Memory is short: everything goes, and the next ask draws.
+        let drawn = cache.drawCount
+        cache.purge()
+        XCTAssertEqual(cache.count, 0)
+        XCTAssertNotNil(ask(399))
+        XCTAssertEqual(cache.drawCount, drawn + 1)
+        XCTAssertEqual(cache.count, 1)
+    }
+
     /// System Glass, held to the appearance the system's glass is not in, brings a
     /// backdrop of its own and solid keys: white let through at 16% is no dark key on a
     /// light sheet. Everywhere else it is the measured glass, with thirteen themes of

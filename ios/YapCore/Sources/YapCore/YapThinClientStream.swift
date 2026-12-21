@@ -191,8 +191,10 @@ public actor YapThinClientStream {
     public private(set) var state: State = .streaming
     /// The words the Mac has so far.
     public private(set) var liveText = ""
-    /// What each piece of an Ambient or meeting stream said, by the piece's number. By number
-    /// so that a piece answered twice counts once.
+    /// What each piece of an Ambient or meeting stream said, by the number the Mac's answer
+    /// names (`answer.seq`), not the number of the piece that was just sent: the answer says
+    /// whose words they are. A piece answered twice, also in reply to a later piece, counts
+    /// once.
     private var pieceTexts: [Int: String] = [:]
     /// Pieces the Mac took.
     public private(set) var acceptedChunkCount = 0
@@ -279,7 +281,7 @@ public actor YapThinClientStream {
                 // Cancelled or failed while this piece was on its way: its answer is not wanted.
                 guard state == .streaming || state == .finishing else { break }
                 acceptedChunkCount += 1
-                note(answer, seq: chunk.seq)
+                note(answer)
             } catch {
                 await fail(YapMacComputeAPI.failure(for: error))
                 break
@@ -288,8 +290,8 @@ public actor YapThinClientStream {
         sender = nil
     }
 
-    /// Keeps what the Mac said about the piece numbered `seq`.
-    private func note(_ answer: YapComputeStreamChunkResponse, seq: Int) {
+    /// Keeps what the Mac said, under the piece its answer names.
+    private func note(_ answer: YapComputeStreamChunkResponse) {
         guard !mode.gathers else {
             // A dictation: the take so far, read again. The newest reading stands.
             let words = answer.liveText
@@ -303,7 +305,9 @@ public actor YapThinClientStream {
         // words that are here.
         let said = (answer.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         guard !said.isEmpty else { return }
-        pieceTexts[seq] = said
+        // Under the answer's own `seq`: a Mac that answers a later piece with an earlier
+        // piece's answer again has said those words once, not twice.
+        pieceTexts[answer.seq] = said
         liveText = pieceTranscript
     }
 

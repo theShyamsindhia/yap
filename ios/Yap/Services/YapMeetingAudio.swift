@@ -215,6 +215,8 @@ final class YapMeetingAudioRecorder: @unchecked Sendable {
         // The file is only complete once the writer has let go of it.
         file = nil
         saveTimeline()
+        // It could not be protected, and is gone.
+        guard fileMeeting != nil else { return }
         let seconds = timeline.duration
         fileMeeting = nil
         timeline = YapMeetingAudioTimeline()
@@ -230,6 +232,12 @@ final class YapMeetingAudioRecorder: @unchecked Sendable {
         guard let meeting = fileMeeting else { return }
         do {
             try Self.store?.saveTimeline(timeline, for: meeting)
+        } catch is YapMeetingAudioStore.ProtectionError {
+            // The store has deleted the meeting's audio. Nothing more of it is written.
+            file = nil
+            fileMeeting = nil
+            timeline = YapMeetingAudioTimeline()
+            yapLog(.app, "meeting.audio_failed", ["stage": "protection"])
         } catch {
             yapLog(.app, "meeting.audio_failed", ["stage": "timeline", "code": YapDiagnosticLog.code(for: error)])
         }

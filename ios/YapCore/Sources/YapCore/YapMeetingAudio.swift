@@ -93,18 +93,61 @@ public struct YapMeetingAudioTimeline: Codable, Equatable, Sendable {
     }
 }
 
+/// How a file is put under data protection, and how it is looked up whether it is. The
+/// store asks this and not the disk itself, so that a disk that refuses can be tested.
+struct YapFileProtector: Sendable {
+    /// Puts the file at a URL in `YapMeetingAudioStore.protection`.
+    var protect: @Sendable (URL) throws -> Void
+    /// Whether the file at a URL is in that class or a stricter one. Not when the disk
+    /// does not say.
+    var isProtected: @Sendable (URL) -> Bool
+
+    static let disk = YapFileProtector(
+        protect: { url in
+            try FileManager.default.setAttributes(
+                [.protectionKey: YapMeetingAudioStore.protection], ofItemAtPath: url.path
+            )
+        },
+        isProtected: { url in
+            if let type = (try? FileManager.default.attributesOfItem(atPath: url.path))?[.protectionKey] as? FileProtectionType {
+                return [.complete, .completeUnlessOpen, .completeUntilFirstUserAuthentication].contains(type)
+            }
+            // A Simulator only answers this way. A fresh URL: one that has been asked
+            // keeps its answer.
+            let values = try? URL(fileURLWithPath: url.path).resourceValues(forKeys: [.fileProtectionKey])
+            guard let type = values?.fileProtection else { return false }
+            return [.complete, .completeUnlessOpen, .completeUntilFirstUserAuthentication].contains(type)
+        }
+    )
+}
+
 /// The folder meetings' audio is kept in: what each file is called, how it is protected on
 /// disk, and how it goes.
+///
+/// A meeting's audio is kept protected or not at all: when either of its files cannot be
+/// put under `protection`, both are deleted.
 public struct YapMeetingAudioStore: Sendable {
+    /// A file of a meeting could not be protected, and the meeting's audio and timeline
+    /// have been deleted.
+    public struct ProtectionError: Error, Equatable, Sendable {
+        public init() {}
+    }
+
     /// Encrypted until the iPhone is unlocked for the first time after it starts. Nothing
     /// stricter: a meeting goes on being recorded with the iPhone locked, and a file under
     /// `.complete` cannot be written then.
     public static let protection = FileProtectionType.completeUntilFirstUserAuthentication
 
     public let directory: URL
+    private let protector: YapFileProtector
 
     public init(directory: URL) {
+        self.init(directory: directory, protector: .disk)
+    }
+
+    init(directory: URL, protector: YapFileProtector) {
         self.directory = directory
+        self.protector = protector
     }
 
     public func audioURL(for meeting: UUID) -> URL {
@@ -122,7 +165,7 @@ public struct YapMeetingAudioStore: Sendable {
             at: directory, withIntermediateDirectories: true, attributes: [.protectionKey: Self.protection]
         )
         // It may have been there already, without.
-        try Self.protect(directory)
+        try protector.protect(directory)
         var values = URLResourceValues()
         values.isExcludedFromBackup = true
         var folder = directory
@@ -130,23 +173,30 @@ public struct YapMeetingAudioStore: Sendable {
     }
 
     /// Protects a meeting's audio file. Called as soon as the file is there, before
-    /// anything is written to it.
+    /// anything is written to it. Throws `ProtectionError` when it cannot be, with the
+    /// meeting's files deleted.
     public func protectAudio(for meeting: UUID) throws {
-        try Self.protect(audioURL(for: meeting))
+        try protect(audioURL(for: meeting), of: meeting)
     }
 
+    /// Writes a meeting's timeline, protected from its first byte. Throws `ProtectionError`
+    /// when it cannot be, with the meeting's files deleted. Any other error is a write that
+    /// failed, on a full disk say: what was there before is still there, and protected.
     public func saveTimeline(_ timeline: YapMeetingAudioTimeline, for meeting: UUID) throws {
         let url = timelineURL(for: meeting)
         try JSONEncoder().encode(timeline).write(
             to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication]
         )
-        try Self.protect(url)
+        try protect(url, of: meeting)
     }
 
-    /// A meeting's audio and when each stretch of it was recorded. `nil` when none was kept.
+    /// A meeting's audio and when each stretch of it was recorded. `nil` when none was kept,
+    /// and when it was kept by an older Yap without protection and cannot be given it now:
+    /// it is deleted then.
     public func stored(for meeting: UUID) -> (url: URL, timeline: YapMeetingAudioTimeline)? {
         let url = audioURL(for: meeting)
-        guard FileManager.default.fileExists(atPath: url.path),
+        guard protectExisting(meeting),
+              FileManager.default.fileExists(atPath: url.path),
               let data = try? Data(contentsOf: timelineURL(for: meeting)),
               let timeline = try? JSONDecoder().decode(YapMeetingAudioTimeline.self, from: data),
               !timeline.isEmpty else { return nil }
@@ -160,8 +210,8 @@ public struct YapMeetingAudioStore: Sendable {
         }
     }
 
-    /// Deletes what `YapMeetingAudioFiles.evictions` says goes. Returns how many meetings
-    /// lost their audio.
+    /// Deletes what `YapMeetingAudioFiles.evictions` says goes, and what is left without
+    /// protection and cannot be given it. Returns how many meetings lost their audio.
     @discardableResult
     public func prune(meetings: Set<UUID>, recording: UUID?, budget: Int = YapMeetingAudioFiles.byteBudget) -> Int {
         let keys: Set<URLResourceKey> = [.fileSizeKey, .contentModificationDateKey]
@@ -181,11 +231,33 @@ public struct YapMeetingAudioStore: Sendable {
             stored: Array(stored.values), meetings: meetings, recording: recording, budget: budget
         )
         gone.forEach(remove)
-        return gone.count
+        // The one being recorded was protected when its file was made, and is being written.
+        let unprotected = Set(stored.keys).subtracting(gone).filter { $0 != recording && !protectExisting($0) }
+        return gone.count + unprotected.count
     }
 
-    private static func protect(_ url: URL) throws {
-        try FileManager.default.setAttributes([.protectionKey: protection], ofItemAtPath: url.path)
+    /// Protects a file of `meeting`, and looks that it is: a disk can take the class and
+    /// not keep it. Otherwise the meeting's files go.
+    private func protect(_ url: URL, of meeting: UUID) throws {
+        try? protector.protect(url)
+        guard protector.isProtected(url) else {
+            remove(meeting: meeting)
+            throw ProtectionError()
+        }
+    }
+
+    /// Protects those of a meeting's files that are there and are not protected. One in a
+    /// stricter class is left in it. `false` when one could not be, and they are gone.
+    private func protectExisting(_ meeting: UUID) -> Bool {
+        for url in [audioURL(for: meeting), timelineURL(for: meeting)]
+        where FileManager.default.fileExists(atPath: url.path) && !protector.isProtected(url) {
+            do {
+                try protect(url, of: meeting)
+            } catch {
+                return false
+            }
+        }
+        return true
     }
 }
 

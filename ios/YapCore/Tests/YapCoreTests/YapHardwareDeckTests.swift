@@ -425,6 +425,58 @@ final class YapHardwareDeckTests: XCTestCase {
         XCTAssertEqual(YapPlaybackTimeline(duration: .nan, turns: [(offset: .nan, words: 0)]).starts, [0])
     }
 
+    func testTimesTooLargeToAddUpDoNotBreakTheTimeline() {
+        let huge = Double.greatestFiniteMagnitude
+        let longest = YapPlaybackTimeline.longest
+        func check(_ timeline: YapPlaybackTimeline, line: UInt = #line) {
+            XCTAssertTrue(timeline.span.isFinite && timeline.span >= 0 && timeline.span <= longest, line: line)
+            for turn in timeline.turns {
+                XCTAssertTrue(turn.start.isFinite && turn.end.isFinite && turn.start >= 0, line: line)
+                XCTAssertGreaterThanOrEqual(turn.end, turn.start, line: line)
+            }
+            for buckets in [1, 7, 120] {
+                let density = timeline.density(buckets: buckets)
+                XCTAssertEqual(density.count, buckets, line: line)
+                XCTAssertTrue(density.allSatisfy { $0 >= 0 && $0 <= 1 }, line: line)
+            }
+        }
+        let values = [huge, -huge, .infinity, -.infinity, .nan, 0, 12, .leastNonzeroMagnitude, longest]
+        for duration in values {
+            for offset in values {
+                for next in values {
+                    check(YapPlaybackTimeline(
+                        duration: duration, turns: [(offset: offset, words: 5), (offset: next, words: .max)], others: [offset]
+                    ))
+                }
+            }
+        }
+        // A broken date does not take the words of the rest with it.
+        let late = YapPlaybackTimeline(duration: 60, turns: [(offset: 0, words: 5), (offset: huge, words: 5)])
+        XCTAssertEqual(late.starts, [0, longest])
+        XCTAssertEqual(late.density(buckets: 4), [1, 0, 0, 1])
+        XCTAssertEqual(YapPlaybackTimeline(duration: huge, turns: [], others: [huge]).span, longest)
+
+        // `span` and `turns` can be set to anything after it is made.
+        for span in values {
+            for start in values {
+                for end in values {
+                    var timeline = YapPlaybackTimeline(duration: 10, turns: [])
+                    timeline.span = span
+                    timeline.turns = [.init(start: start, end: end, words: 3), .init(start: 0, end: huge, words: .max)]
+                    for buckets in [1, 120] {
+                        XCTAssertTrue(timeline.density(buckets: buckets).allSatisfy { $0 >= 0 && $0 <= 1 })
+                    }
+                }
+            }
+        }
+        // The clocks beside it say these times as well.
+        for value in values {
+            XCTAssertFalse(YapCameraReadout.clock(value).contains("-"))
+            XCTAssertFalse(YapEditorialFormat.clock(value).contains("-"))
+        }
+        XCTAssertEqual(YapCameraReadout.clock(huge), YapCameraReadout.clock(longest))
+    }
+
     // MARK: - Levels
 
     func testLevelHistoryKeepsTheNewest() {
@@ -871,6 +923,167 @@ final class YapHardwareDeckTests: XCTestCase {
         let used = try XCTUnwrap(recorder.range(of: "file = created"))
         XCTAssertLessThan(made.lowerBound, protected.lowerBound)
         XCTAssertLessThan(protected.lowerBound, used.lowerBound)
+    }
+
+    /// A disk whose files are only protected once they have been put under protection, and
+    /// which refuses it for some of them.
+    private final class StubbornDisk: @unchecked Sendable {
+        private let lock = NSLock()
+        private var protected: Set<String> = []
+        private var refused: Set<String> = []
+        /// Refuses by saying nothing: the class is taken, and is not kept.
+        private var isSilent = false
+
+        var protector: YapFileProtector {
+            YapFileProtector(
+                protect: { url in
+                    try self.lock.withLock {
+                        if self.refused.contains(url.lastPathComponent) {
+                            if self.isSilent { return }
+                            throw CocoaError(.fileWriteNoPermission)
+                        }
+                        self.protected.insert(url.lastPathComponent)
+                    }
+                },
+                isProtected: { url in
+                    self.lock.withLock { self.protected.contains(url.lastPathComponent) }
+                }
+            )
+        }
+
+        func refuse(_ url: URL, silently: Bool = false) {
+            lock.withLock {
+                refused.insert(url.lastPathComponent)
+                protected.remove(url.lastPathComponent)
+                isSilent = silently
+            }
+        }
+
+        /// As an older Yap left it.
+        func forget(_ url: URL) {
+            _ = lock.withLock { protected.remove(url.lastPathComponent) }
+        }
+    }
+
+    private func makeStubbornStore() -> (YapMeetingAudioStore, StubbornDisk, () -> Void) {
+        let (plain, cleanUp) = makeAudioStore()
+        let disk = StubbornDisk()
+        return (YapMeetingAudioStore(directory: plain.directory, protector: disk.protector), disk, cleanUp)
+    }
+
+    private func files(of meeting: UUID, in store: YapMeetingAudioStore) -> [Bool] {
+        [store.audioURL(for: meeting), store.timelineURL(for: meeting)].map {
+            FileManager.default.fileExists(atPath: $0.path)
+        }
+    }
+
+    func testATimelineThatCannotBeProtectedGoesWithItsAudio() throws {
+        for silently in [false, true] {
+            let (store, disk, cleanUp) = makeStubbornStore()
+            defer { cleanUp() }
+            let meeting = UUID(), other = UUID()
+            try keepAudio(of: meeting, in: store)
+            try keepAudio(of: other, in: store)
+
+            disk.refuse(store.timelineURL(for: meeting), silently: silently)
+            XCTAssertThrowsError(try store.saveTimeline(tenSeconds, for: meeting)) {
+                XCTAssertTrue($0 is YapMeetingAudioStore.ProtectionError)
+            }
+            XCTAssertEqual(files(of: meeting, in: store), [false, false])
+            XCTAssertNil(store.stored(for: meeting))
+            XCTAssertEqual(files(of: other, in: store), [true, true])
+
+            // The same for the audio itself.
+            disk.refuse(store.audioURL(for: other), silently: silently)
+            XCTAssertThrowsError(try store.protectAudio(for: other))
+            XCTAssertEqual(files(of: other, in: store), [false, false])
+        }
+        // The recorder then lets go of the file, and writes no more of that meeting.
+        let recorder = try source("Yap/Services/YapMeetingAudio.swift")
+        XCTAssertTrue(recorder.contains("""
+                } catch is YapMeetingAudioStore.ProtectionError {
+                    // The store has deleted the meeting's audio. Nothing more of it is written.
+                    file = nil
+                    fileMeeting = nil
+        """))
+    }
+
+    func testATimelineThatCannotBeWrittenLeavesTheAudioThatIsThere() throws {
+        let (store, cleanUp) = makeAudioStore()
+        defer { cleanUp() }
+        let meeting = UUID()
+        try keepAudio(of: meeting, in: store)
+        try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: store.directory.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: store.directory.path) }
+        XCTAssertThrowsError(try store.saveTimeline(YapMeetingAudioTimeline(), for: meeting)) {
+            XCTAssertFalse($0 is YapMeetingAudioStore.ProtectionError)
+        }
+        XCTAssertEqual(store.stored(for: meeting)?.timeline, tenSeconds)
+    }
+
+    func testAudioKeptWithoutProtectionIsGivenItWhenItIsLookedUp() throws {
+        let (store, disk, cleanUp) = makeStubbornStore()
+        defer { cleanUp() }
+        let lookedUp = UUID(), pruned = UUID()
+        for meeting in [lookedUp, pruned] {
+            try keepAudio(of: meeting, in: store)
+            disk.forget(store.audioURL(for: meeting))
+            disk.forget(store.timelineURL(for: meeting))
+        }
+        let isProtected = disk.protector.isProtected
+        XCTAssertFalse(isProtected(store.audioURL(for: lookedUp)))
+
+        XCTAssertEqual(store.stored(for: lookedUp)?.timeline, tenSeconds)
+        XCTAssertTrue(isProtected(store.audioURL(for: lookedUp)))
+        XCTAssertTrue(isProtected(store.timelineURL(for: lookedUp)))
+        XCTAssertFalse(isProtected(store.audioURL(for: pruned)))
+
+        // And all of them when the app starts, without any being opened.
+        XCTAssertEqual(store.prune(meetings: [lookedUp, pruned], recording: nil), 0)
+        XCTAssertTrue(isProtected(store.audioURL(for: pruned)))
+        XCTAssertTrue(isProtected(store.timelineURL(for: pruned)))
+        XCTAssertEqual(files(of: pruned, in: store), [true, true])
+    }
+
+    func testAudioKeptWithoutProtectionThatCannotBeGivenItIsDeleted() throws {
+        for silently in [false, true] {
+            for refusesAudio in [true, false] {
+                let (store, disk, cleanUp) = makeStubbornStore()
+                defer { cleanUp() }
+                let lookedUp = UUID(), pruned = UUID(), recording = UUID(), fine = UUID()
+                for meeting in [lookedUp, pruned, recording, fine] {
+                    try keepAudio(of: meeting, in: store)
+                }
+                for meeting in [lookedUp, pruned, recording] {
+                    disk.refuse(
+                        refusesAudio ? store.audioURL(for: meeting) : store.timelineURL(for: meeting), silently: silently
+                    )
+                }
+                XCTAssertNil(store.stored(for: lookedUp))
+                XCTAssertEqual(files(of: lookedUp, in: store), [false, false])
+
+                XCTAssertEqual(store.prune(meetings: [pruned, recording, fine], recording: recording), 1)
+                XCTAssertEqual(files(of: pruned, in: store), [false, false])
+                // The one being recorded is the recorder's to end.
+                XCTAssertEqual(files(of: recording, in: store), [true, true])
+                XCTAssertNotNil(store.stored(for: fine))
+            }
+        }
+    }
+
+    func testAFileInAStricterClassIsLeftInIt() throws {
+        let (store, cleanUp) = makeAudioStore()
+        defer { cleanUp() }
+        let meeting = UUID()
+        try store.prepareDirectory()
+        try XCTSkipIf(try protection(of: store.directory) == nil, "this Mac's disk has no protection classes")
+        try keepAudio(of: meeting, in: store)
+        let audio = store.audioURL(for: meeting)
+        try FileManager.default.setAttributes([.protectionKey: FileProtectionType.complete], ofItemAtPath: audio.path)
+        XCTAssertNotNil(store.stored(for: meeting))
+        XCTAssertEqual(try protection(of: audio), .complete)
+        // A file that is not there is not protected.
+        XCTAssertFalse(YapFileProtector.disk.isProtected(store.audioURL(for: UUID())))
     }
 
     func testDeletingAMeetingAndClearingEverythingTakeTheAudioAndTheTimeline() throws {

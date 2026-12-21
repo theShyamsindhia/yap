@@ -333,7 +333,7 @@ public enum YapEditorialFormat {
 
     /// "0:50", "24:10", "1:02:30".
     public static func clock(_ seconds: Double) -> String {
-        let whole = Int(max(0, seconds).rounded(.down))
+        let whole = Int(min(max(seconds.isFinite ? seconds : 0, 0), YapPlaybackTimeline.longest).rounded(.down))
         let hours = whole / 3600
         let minutes = (whole % 3600) / 60
         let rest = whole % 60

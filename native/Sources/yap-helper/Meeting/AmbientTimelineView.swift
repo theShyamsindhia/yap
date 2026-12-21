@@ -58,6 +58,8 @@ struct AmbientTimelineView: View {
     private var unlockingId: String? { unlockRequest?.sessionID }
     @State private var unlockErrorId: String?
     @State private var unlockErrorMessage: String?
+    /// The synced photo open large, as a sheet over the page.
+    @State private var lightboxPhoto: AmbientSyncedPhoto?
     /// Adaptive 3-stop palette extracted from the selected day's `512×512` cover art.
     @State private var activeDayCoverDayKey: String? = nil
     @State private var activeDayPalette: CoverColorPalette? = nil
@@ -125,7 +127,7 @@ struct AmbientTimelineView: View {
     private var snap: AmbientRecordingController.Snapshot { store.ambientSnapshot }
     private var player: MeetingAudioPlayer { playback.player }
 
-    private typealias DayGroup = (day: Date, items: [AmbientTimelineItem])
+    typealias DayGroup = (day: Date, items: [AmbientTimelineItem])
     private struct TimelinePage {
         var day = Date.distantPast
         var moments: [AmbientTimelineMoment] = []
@@ -137,6 +139,8 @@ struct AmbientTimelineView: View {
         var dayMoments: [AmbientTimelineMoment] = []
         var savedCount = 0
         var revision = ""
+        /// Synced photos by the moment that holds them. Never those of a locked moment.
+        var photos = AmbientPhotoIndex()
     }
 
     private struct RowInfo {
@@ -155,6 +159,22 @@ struct AmbientTimelineView: View {
     private var trimmedQuery: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
     private var isSearching: Bool { searchOpen && !trimmedQuery.isEmpty }
 
+    /// Photos from a paired iPhone: a preview's own, else what the store read from `SyncedMedia`.
+    private var syncedPhotos: [AmbientSyncedPhoto] {
+        store.ambientPreview?.syncedPhotos ?? store.ambientSyncedMedia
+    }
+
+    /// The photos shown inside `m`, oldest first. A moment that is sealed and not unlocked
+    /// shows none: not in its strip, not in its count, not in its drawer.
+    private func photos(in m: AmbientTimelineMoment) -> [AmbientSyncedPhoto] {
+        if m.record.isEncrypted, unlockedSession?.sessionId != m.id { return [] }
+        return page.photos.byMoment[m.id] ?? []
+    }
+
+    private func previewImage(for photo: AmbientSyncedPhoto) -> NSImage? {
+        store.ambientPreview?.photoImages[photo.id]
+    }
+
     private var days: [Date] { page.days }
     private var dayItems: [AmbientTimelineItem] { selectedDay == page.day ? page.items : [] }
 
@@ -164,20 +184,27 @@ struct AmbientTimelineView: View {
     /// Search runs across every day, grouped by day, without quiet notes or meeting markers.
     private var searchGroups: [DayGroup] { page.search }
 
-    nonisolated private static func search(_ q: String, moments: [AmbientTimelineMoment],
-                                           cues: [AmbientTimelineCue], calendar: Calendar) -> [DayGroup] {
+    /// `photos` holds only what may be shown: a locked moment's photos are not in it, so a
+    /// search never finds a moment by a picture it is not allowed to show.
+    nonisolated static func search(_ q: String, moments: [AmbientTimelineMoment],
+                                   cues: [AmbientTimelineCue], photos: AmbientPhotoIndex = AmbientPhotoIndex(),
+                                   calendar: Calendar) -> [DayGroup] {
         guard !q.isEmpty else { return [] }
         let lower = q.lowercased()
         var items: [AmbientTimelineItem] = []
         for m in moments {
             if Task.isCancelled { return [] }
             if MeetingStore.searchMatch(query: q, in: m.record) != nil
-                || m.openLoops.contains(where: { $0.text.lowercased().contains(lower) }) {
+                || m.openLoops.contains(where: { $0.text.lowercased().contains(lower) })
+                || (photos.byMoment[m.id]?.contains(where: { $0.matches(lower) }) ?? false) {
                 items.append(.moment(m))
             }
         }
         for c in cues where c.title.lowercased().contains(lower) || c.detail.lowercased().contains(lower) {
             items.append(.cue(c))
+        }
+        for p in photos.standalone where p.matches(lower) {
+            items.append(.photo(p))
         }
         let grouped = Dictionary(grouping: items) { calendar.startOfDay(for: $0.start) }
         return grouped.keys.sorted(by: >).map { day in
@@ -259,6 +286,7 @@ struct AmbientTimelineView: View {
                     } else {
                         searchFocused = false
                         showDayCoverPopover = false
+                        lightboxPhoto = nil
                         unlockRequest = nil
                         player.stop()
                         if unlockedSession != nil {
@@ -369,7 +397,16 @@ struct AmbientTimelineView: View {
             Button("Forget Permanently", role: .destructive) { forget(moment) }
             Button("Cancel", role: .cancel) {}
         } message: { _ in
-            Text("Deletes its audio, transcript, open loops and room cues from this Mac. This can’t be undone.")
+            Text("Deletes its audio, transcript, photos, open loops and room cues from this Mac. This can’t be undone.")
+        }
+        .sheet(item: $lightboxPhoto) { photo in
+            AmbientPhotoLightboxView(photo: photo, previewImage: previewImage(for: photo)) { lightboxPhoto = nil }
+        }
+        .onChange(of: store.ambientSyncedMedia) { _, photos in
+            // A photo that was forgotten, or belongs to a moment locked again, closes if open.
+            if let open = lightboxPhoto, store.ambientPreview == nil, !photos.contains(where: { $0.id == open.id }) {
+                lightboxPhoto = nil
+            }
         }
     }
 
@@ -391,6 +428,8 @@ struct AmbientTimelineView: View {
             previewPlayback: store.ambientPreview?.playback,
             unlockedSession: unlockedSession?.sessionId == m.id ? unlockedSession : nil,
             dayPalette: store.config.ambientAlbumArtEnabled ? store.ambientCoverBackdrop?.palette : nil,
+            photos: photos(in: m),
+            onOpenPhoto: { lightboxPhoto = $0 },
             onBack: { closeFocus() },
             onForget: { confirmForget = m }
         )
@@ -1428,6 +1467,8 @@ struct AmbientTimelineView: View {
             quietRow(q).id(item.id)
         case .meeting(let rec):
             meetingRow(rec).id(item.id)
+        case .photo(let photo):
+            photoRow(photo).id(item.id)
         }
     }
 
@@ -1487,8 +1528,18 @@ struct AmbientTimelineView: View {
         if player.sessionId == unlocked.sessionId { player.reset() }
         docs[unlocked.sessionId] = nil
         rowInfo[unlocked.sessionId] = nil
+        // Its photos go with it, this instant: out of the page, out of the lightbox, out of the
+        // decoded-picture cache, and out of the store before anything is read from disk again.
+        let shown = page.photos.byMoment.removeValue(forKey: unlocked.sessionId) ?? []
+        if let open = lightboxPhoto, open.sessionId == unlocked.sessionId || shown.contains(where: { $0.id == open.id }) {
+            lightboxPhoto = nil
+        }
+        AmbientPhotoImageCache.evict(shown)
         unlockedSession = nil
+        store.lockAmbientSyncedMedia()
         docsGeneration &+= 1
+        // The page is worked out again with nothing unlocked.
+        docsReloadNonce &+= 1
     }
 
     /// Prompts Touch ID via the Mac's Secure Enclave to decrypt ONE Ambient moment for this single view.
@@ -1513,6 +1564,9 @@ struct AmbientTimelineView: View {
                     docs[m.id] = session.doc
                     rowInfo[m.id] = info
                     docsGeneration &+= 1
+                    // Its photos are read for this one unlocked moment, and for no other.
+                    store.reloadAmbientSyncedMedia(unlockedSessionId: m.id)
+                    docsReloadNonce &+= 1
                     withAnimation(.snappy(duration: 0.22)) {
                         expandedId = m.id
                         if let t = openFocusedAt {
@@ -1546,11 +1600,17 @@ struct AmbientTimelineView: View {
         if focus?.sessionId == m.id { focus = nil }
         docs[m.id] = nil
         rowInfo[m.id] = nil
+        // Its photos leave the page with its words, before the seal is even written.
+        let hidden = page.photos.byMoment.removeValue(forKey: m.id) ?? []
+        if let open = lightboxPhoto, hidden.contains(where: { $0.id == open.id }) { lightboxPhoto = nil }
+        AmbientPhotoImageCache.evict(hidden)
         Task.detached(priority: .userInitiated) {
             _ = try? AmbientVault.sealSession(in: dir, doc: existingDoc)
             await MainActor.run {
                 store.meetingsRevision &+= 1
                 store.reloadMeetings()
+                // Sealed now: the photos kept with it are no longer read.
+                store.reloadAmbientSyncedMedia()
             }
         }
     }
@@ -1561,6 +1621,7 @@ struct AmbientTimelineView: View {
         let doc = isLocked ? nil : docs[m.id]
         let quotes = isLocked ? [] : (quotesBySession[m.id] ?? [])
         let mood = isLocked ? nil : rowInfo[m.id]?.mood
+        let momentPhotos = isLocked ? [] : photos(in: m)
         return railRow(time: AmbientFormat.time.string(from: m.start), timeColor: .primary.opacity(0.7), topPadding: 8) {
             if m.record.isEncrypted {
                 Image(systemName: isLocked ? "lock.fill" : "lock.open.fill")
@@ -1622,7 +1683,7 @@ struct AmbientTimelineView: View {
                                 }
                             }
                         } else {
-                            metaLine(m, doc: doc, quotes: quotes)
+                            metaLine(m, doc: doc, quotes: quotes, photoCount: momentPhotos.count)
                         }
                     }
                     Button { toggle(m) } label: {
@@ -1652,6 +1713,15 @@ struct AmbientTimelineView: View {
                 }
                 .contentShape(Rectangle())
                 .onTapGesture { toggle(m) }
+
+                // Collapsed: the pictures taken during it, at a glance. Open, they sit in the
+                // transcript where they were taken.
+                if !expanded, !momentPhotos.isEmpty {
+                    AmbientPhotoStrip(
+                        photos: momentPhotos, previewImages: store.ambientPreview?.photoImages ?? [:]
+                    ) { lightboxPhoto = $0 }
+                    .padding(.top, 1)
+                }
 
                 if let loop = m.openLoops.first {
                     Button { openFocus(m, at: loop.timestampSeconds) } label: {
@@ -1698,6 +1768,8 @@ struct AmbientTimelineView: View {
                             previewPlayback: store.ambientPreview?.playback,
                             unlockedSession: unlockedSession?.sessionId == m.id ? unlockedSession : nil,
                             hasAudioOnDisk: unlockedSession?.sessionId == m.id || store.ambientPreview != nil || sessionsWithAudio.contains(m.id),
+                            photos: momentPhotos,
+                            onOpenPhoto: { lightboxPhoto = $0 },
                             onLockNow: {
                                 withAnimation(.snappy(duration: 0.22)) {
                                     expandedId = nil
@@ -1740,7 +1812,9 @@ struct AmbientTimelineView: View {
     /// `4m · 3 speakers · Pooja, Speaker 3, You · 2 quotes` plus up to three quiet sound glyphs
     /// (`4 speakers · Raj, Bishal +2` past three). Unnamed speakers and unsure `Mayank ?`
     /// guesses are dotted-underlined and open the naming popover.
-    private func metaLine(_ m: AmbientTimelineMoment, doc: MeetingTranscriptDocument?, quotes: [MeetingMoment]) -> some View {
+    private func metaLine(
+        _ m: AmbientTimelineMoment, doc: MeetingTranscriptDocument?, quotes: [MeetingMoment], photoCount: Int = 0
+    ) -> some View {
         let font = Font.system(size: 10, design: .monospaced)
         let speakers = doc == nil ? [] : (rowInfo[m.id]?.speakers ?? [])
         let summary = AmbientSpeakerSummary.plan(speakers)
@@ -1780,6 +1854,9 @@ struct AmbientTimelineView: View {
                 Text(" · \(quoteCount) quote\(quoteCount == 1 ? "" : "s")")
             } else {
                 Text(" · \(m.record.wordCount) words")
+            }
+            if photoCount > 0 {
+                Text(" · \(photoCount) photo\(photoCount == 1 ? "" : "s")")
             }
             if doc != nil, let mutedSuffix = rowInfo[m.id]?.muted {
                 Text(" · \(mutedSuffix)")
@@ -1993,6 +2070,23 @@ struct AmbientTimelineView: View {
         }
     }
 
+    /// A photo no moment holds, on the rail at the time it was taken: a quiet camera mark, the
+    /// picture, what kind it is and a line about it. Click to open it large.
+    private func photoRow(_ photo: AmbientSyncedPhoto) -> some View {
+        railRow(
+            time: AmbientFormat.time.string(from: photo.capturedAt), timeColor: .secondary.opacity(0.7),
+            topPadding: 4, alignment: .center
+        ) {
+            Image(systemName: "camera.fill")
+                .font(.system(size: 7.5, weight: .semibold))
+                .foregroundStyle(VibePalette.mood(.neutral, scheme))
+                .frame(width: Self.cueGlyphSize, height: Self.cueGlyphSize)
+                .background(Circle().fill(Color(nsColor: .windowBackgroundColor).opacity(0.001)))
+        } content: {
+            AmbientRailPhotoLabel(photo: photo, previewImage: previewImage(for: photo)) { lightboxPhoto = photo }
+        }
+    }
+
     private func quietRow(_ q: AmbientQuietGap) -> some View {
         railRow(time: "", topPadding: 2) {
             EmptyView()
@@ -2143,6 +2237,9 @@ struct AmbientTimelineView: View {
         rowInfo[m.id] = nil
         savedItems.removeAll { $0.id == m.id }
         quotesBySession[m.id] = nil
+        let gone = page.photos.byMoment.removeValue(forKey: m.id) ?? []
+        if let open = lightboxPhoto, gone.contains(where: { $0.id == open.id }) { lightboxPhoto = nil }
+        AmbientPhotoImageCache.evict(gone)
         loadedRevision = nil
         store.onForgetAmbientMoment?(m.id)
     }
@@ -2156,16 +2253,22 @@ struct AmbientTimelineView: View {
 
     private func loadDocs() async {
         let sessions = store.meetingSessions, loops = store.openLoops, cues = store.ambientCues
+        let synced = syncedPhotos, unlockedId = unlockedSession?.sessionId
         let day = selectedDay, calendar = calendar, query = isSearching ? trimmedQuery : ""
         let saved = filter == .saved
         let revision = "\(store.timelineRevision)|\(store.meetingsRevision)"
         let previous = page.revision == revision ? page : nil
         let next = await PageLoading.run {
             let moments = previous?.moments ?? AmbientTimelineStore.moments(from: sessions, loops: loops)
-            var days = Set(previous?.days ?? AmbientTimelineStore.activeDays(moments: moments, cues: cues, calendar: calendar))
+            // A sealed moment that is not unlocked shows none of its photos, anywhere below.
+            let photos = AmbientTimelineStore.visiblePhotos(synced, moments: moments, unlockedSessionId: unlockedId)
+            let photoIndex = AmbientTimelineStore.photoIndex(photos: photos, moments: moments)
+            var days = Set(previous?.days ?? AmbientTimelineStore.activeDays(
+                moments: moments, cues: cues, photos: photos, calendar: calendar))
             days.insert(calendar.startOfDay(for: Date()))
             days.insert(day)
-            let items = AmbientTimelineStore.dayItems(for: day, moments: moments, cues: cues, meetings: sessions, calendar: calendar)
+            let items = AmbientTimelineStore.dayItems(
+                for: day, moments: moments, cues: cues, meetings: sessions, photos: photos, calendar: calendar)
             let dayMoments = items.compactMap { item -> AmbientTimelineMoment? in
                 if case .moment(let m) = item { return m }
                 return nil
@@ -2174,9 +2277,9 @@ struct AmbientTimelineView: View {
                 $0 + ($1.record.isPinned ? 1 : 0) + $1.record.momentCount
             }
             return TimelinePage(day: day, moments: moments, days: days.sorted(by: >), items: items,
-                                search: Self.search(query, moments: moments, cues: cues, calendar: calendar),
-                                query: query, stats: AmbientTimelineStore.stats(for: items),
-                                dayMoments: dayMoments, savedCount: count, revision: revision)
+                                search: Self.search(query, moments: moments, cues: cues, photos: photoIndex, calendar: calendar),
+                                query: query, stats: AmbientTimelineStore.stats(for: items, photosByMoment: photoIndex.byMoment),
+                                dayMoments: dayMoments, savedCount: count, revision: revision, photos: photoIndex)
         }
         guard !Task.isCancelled else { return }
         page = next
@@ -2256,6 +2359,7 @@ struct AmbientTimelineView: View {
         var parts = ["\(s.moments) moment\(s.moments == 1 ? "" : "s")"]
         if s.speechSeconds > 0 { parts.append("\(AmbientFormat.duration(s.speechSeconds)) speech") }
         if s.cues > 0 { parts.append("\(s.cues) cue\(s.cues == 1 ? "" : "s")") }
+        if s.photos > 0 { parts.append("\(s.photos) photo\(s.photos == 1 ? "" : "s")") }
         return parts.joined(separator: " · ")
     }
 

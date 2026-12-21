@@ -492,6 +492,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         setupUpdater()
         ambientController.applyConfig(config)
         ambientController.runLaunchMaintenance()
+        store?.reloadAmbientSyncedMedia(ambientVaultOn: config.ambientEncryptWithSecureEnclave)
         runBackgroundDataMigrationsIfNeeded()
 
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
@@ -947,6 +948,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             self?.quickRecapLiveTail?.clearCache()
             self?.ambientController.forgetSession(id: id) { [weak self] _ in
                 self?.store?.reloadMeetings()
+                self?.store?.reloadAmbientSyncedMedia()
             }
         }
         store.onEnforceStoragePolicy = { [weak self] in
@@ -1385,6 +1387,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             || previous.paused != normalized.paused
         {
             ambientController.applyConfig(normalized)
+        }
+        if previous.ambientEncryptWithSecureEnclave != normalized.ambientEncryptWithSecureEnclave {
+            // The Ambient Vault was switched: its photos leave the timeline, or come back.
+            store?.reloadAmbientSyncedMedia(ambientVaultOn: normalized.ambientEncryptWithSecureEnclave)
         }
 
         if previous.hotkeys != normalized.hotkeys
@@ -2030,7 +2036,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         // its own queue, immediately before a photo is looked up and again before it is recorded
         // as kept: what was true when the request arrived may not be by then.
         let live: @Sendable () -> PhoneSyncMediaEnvironment.Live = {
-            PhoneSyncMediaEnvironment.Live.read(meeting: meeting, vaultSwitch: vaultSwitch) {
+            PhoneSyncMediaEnvironment.Live.read(meeting: meeting, vaultSwitch: vaultSwitch, episode: {
                 let liveAmbient = ambient.liveRecapInput()
                 var episode: PhoneSyncMediaEnvironment.Session?
                 if let document = liveAmbient.activeDocument,
@@ -2038,8 +2044,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                 {
                     episode = .init(id: document.id, startedAt: started)
                 }
-                return (liveAmbient.isVaultLocked, episode)
-            }
+                // An episode still on its first slice has no identifier, only a start.
+                return PhoneSyncMediaEnvironment.Live.Episode(
+                    vaultLocked: liveAmbient.isVaultLocked, session: episode,
+                    draftStartedAt: liveAmbient.activeDraftStartedAt)
+            })
         }
         service.engine.media.environment = { [weak self] in
             var environment = PhoneSyncMediaEnvironment()
@@ -2048,11 +2057,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             environment.ambientVaultLocked = now.ambientVaultLocked
             environment.activeMeeting = now.activeMeeting
             environment.liveAmbient = now.liveAmbient
+            environment.liveAmbientDraftStartedAt = now.liveAmbientDraftStartedAt
             environment.live = live
             environment.dayCoverChanged = { [weak self] _ in
                 DispatchQueue.main.async {
                     self?.store?.homeCoverRevision += 1
                     self?.store?.refreshCachedHomeCover()
+                }
+            }
+            // A photo was kept: Ambient shows it at once, and an agent reading `recent.md` sees
+            // it beside what is being said. Only its kind and where it belongs are read here.
+            environment.mediaChanged = { [weak self] record in
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    self.store?.reloadAmbientSyncedMedia()
+                    guard record.attachedTo == PhoneSyncMediaAttachment.ambient.rawValue,
+                          record.kind != PhoneSyncMediaKind.dayCover.rawValue,
+                          self.config.ambientAgentContext, !self.config.ambientEncryptWithSecureEnclave
+                    else { return }
+                    // The controller refuses when it is muted, sealed, or has no open episode
+                    // that this photo belongs to.
+                    self.ambientController.refreshAgentContextForSyncedMedia(sessionId: record.sessionId)
                 }
             }
             return environment
@@ -4831,6 +4856,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                 }
             }
         }
+        // A first slice's photos were given their session, or Forget removed some.
+        ambientController.onMediaUpdated = { [weak self] in
+            DispatchQueue.main.async { self?.store?.reloadAmbientSyncedMedia() }
+        }
+        ambientController.onDayCoverWithdrawn = { [weak self] in
+            DispatchQueue.main.async {
+                self?.store?.homeCoverRevision += 1
+                self?.store?.refreshCachedHomeCover()
+            }
+        }
         ambientController.onEpisodeEarlyTitle = { [weak self] doc in
             DispatchQueue.main.async {
                 guard let self, MeetingTitleGenerator.isAvailable else { return }
@@ -4900,6 +4935,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         ambientController.forget(window) { [weak self] count in
             guard let self else { return }
             self.store?.reloadMeetings()
+            self.store?.reloadAmbientSyncedMedia()
             if self.config.hud && self.phase.isIdle && !self.speaker.isSpeaking {
                 let detail = count == 0
                     ? "Cleared in-memory buffer"

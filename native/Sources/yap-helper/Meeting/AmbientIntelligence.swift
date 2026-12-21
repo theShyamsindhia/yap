@@ -1320,11 +1320,22 @@ enum AmbientAgentContextBridge {
     /// Serializes writes against `clear()` so a Forget can never be undone by a late write.
     private static let lock = NSLock()
 
+    /// How much of what was read in one photo `recent.md` is given.
+    static let photoTextLimit = 400
+    /// How many photos one `recent.md` holds: the newest ones.
+    static let photoLimit = 12
+
     /// Writes a clean, bounded Markdown rolling transcript of the last `windowMinutes` (default 15m)
     /// of ambient speech when the user has explicitly opted into Agent Context.
     /// `shouldWrite` is re-checked under the lock right before writing (e.g. "not forgotten").
+    ///
+    /// `photos` are the photos a paired iPhone sent for this same session. Those taken in the
+    /// window are set among the turns in the order things happened, each on one line: its
+    /// caption, then what the iPhone read in it, cleaned and cut short. Whatever was written on
+    /// a whiteboard is somebody else's words; it is never more than one bounded line here.
     static func updateRecentContext(
         from doc: MeetingTranscriptDocument,
+        photos: [AmbientSyncedPhoto] = [],
         windowMinutes: Double = 15,
         now: Date = Date(),
         to url: URL = recentMarkdownURL,
@@ -1341,21 +1352,36 @@ enum AmbientAgentContextBridge {
             let segDate = baseDate.addingTimeInterval(seg.end)
             return segDate >= cutoff
         }
-        guard !recentSegments.isEmpty else { return }
+        // Only this session's photos, and only those taken in the window.
+        let recentPhotos = photos
+            .filter { $0.sessionId == doc.id && $0.capturedAt >= cutoff && $0.capturedAt <= now.addingTimeInterval(30) }
+            .sorted { $0.capturedAt != $1.capturedAt ? $0.capturedAt < $1.capturedAt : $0.id < $1.id }
+            .suffix(photoLimit)
+        guard !recentSegments.isEmpty || !recentPhotos.isEmpty else { return }
 
         let timeFmt = DateFormatter()
         timeFmt.dateFormat = "h:mm a"
+
+        // Turns first at equal times, in the order they were given.
+        var entries: [(at: Date, order: Int, line: String)] = []
+        for seg in recentSegments.suffix(60) {
+            let speaker = doc.resolvedLabel(for: seg.speakerId)
+            let at = baseDate.addingTimeInterval(seg.start)
+            entries.append((
+                at, entries.count,
+                "- **\(speaker)** (\(timeFmt.string(from: at))): \(seg.text.trimmingCharacters(in: .whitespacesAndNewlines))"))
+        }
+        for photo in recentPhotos {
+            entries.append((photo.capturedAt, entries.count, photoLine(photo, timeFormatter: timeFmt)))
+        }
+        entries.sort { $0.at != $1.at ? $0.at < $1.at : $0.order < $1.order }
 
         var lines: [String] = []
         lines.append("# Recent Ambient Context (Last \(Int(windowMinutes)) min · Local Only)")
         lines.append("")
         lines.append("_Updated \(timeFmt.string(from: now)) · Session: \(doc.title) (`\(doc.id)`)_")
         lines.append("")
-        for seg in recentSegments.suffix(60) {
-            let speaker = doc.resolvedLabel(for: seg.speakerId)
-            let stamp = timeFmt.string(from: baseDate.addingTimeInterval(seg.start))
-            lines.append("- **\(speaker)** (\(stamp)): \(seg.text.trimmingCharacters(in: .whitespacesAndNewlines))")
-        }
+        lines.append(contentsOf: entries.map(\.line))
         lines.append("")
 
         lock.lock()
@@ -1363,6 +1389,15 @@ enum AmbientAgentContextBridge {
         guard shouldWrite() else { return }
         try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         try? lines.joined(separator: "\n").write(to: url, atomically: true, encoding: .utf8)
+    }
+
+    /// `- **[Photo]** (2:00 PM): caption — what was read`, on one line and bounded.
+    static func photoLine(_ photo: AmbientSyncedPhoto, timeFormatter: DateFormatter) -> String {
+        let caption = QuickRecapSummarizer.untrustedText(photo.caption ?? "", maxChars: photoTextLimit)
+        let read = QuickRecapSummarizer.untrustedText(photo.ocrText ?? "", maxChars: photoTextLimit)
+        let said = [caption, read].filter { !$0.isEmpty }.joined(separator: " — ")
+        let head = "- **[\(photo.kindLabel)]** (\(timeFormatter.string(from: photo.capturedAt)))"
+        return said.isEmpty ? head : "\(head): \(said)"
     }
 
     /// Immediately scrubs `~/.yap/ambient/recent.md` whenever Privacy Mute, Forget, or opt-out is triggered.

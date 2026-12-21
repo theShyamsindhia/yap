@@ -148,15 +148,33 @@ final class AmbientRecordingController: @unchecked Sendable {
         var meetingsRoot: URL
         var cuesURL: URL
         var loopsURL: URL
+        /// Photos a paired iPhone sent (`SyncedMedia`): a first slice's photos are given their
+        /// session here, and Forget removes them from here.
+        var mediaRoot: URL
+        /// Home's day covers, where a cover made from a forgotten photo is withdrawn.
+        var homeCoversDir: URL
 
         init(
             meetingsRoot: URL = MeetingStore.rootDirectory,
             cuesURL: URL = AmbientTimelineStore.cuesURL,
-            loopsURL: URL = AmbientOpenLoopStore.defaultURL
+            loopsURL: URL = AmbientOpenLoopStore.defaultURL,
+            mediaRoot: URL = PhoneSyncMedia.rootDirectory,
+            homeCoversDir: URL = PhoneSyncVibes.coversDirectory("home")
         ) {
             self.meetingsRoot = meetingsRoot
             self.cuesURL = cuesURL
             self.loopsURL = loopsURL
+            self.mediaRoot = mediaRoot
+            self.homeCoversDir = homeCoversDir
+        }
+
+        /// What `PhoneSyncMediaFiles` needs to remove a photo and the day cover made from it.
+        var mediaEnvironment: PhoneSyncMediaEnvironment {
+            var environment = PhoneSyncMediaEnvironment()
+            environment.root = mediaRoot
+            environment.meetingsRoot = meetingsRoot
+            environment.homeCovers = homeCoversDir
+            return environment
         }
     }
 
@@ -260,6 +278,8 @@ final class AmbientRecordingController: @unchecked Sendable {
         /// Discarded in `releaseEpisodeIO` the moment the episode closes.
         var vaultDEK: SymmetricKey?
         var lastEncryptedDoc: MeetingTranscriptDocument?
+        /// The first slice's photos from a paired iPhone have been given this episode's session.
+        var mediaBackfilled = false
     }
 
     /// One ambient episode (a conversation bounded by >= 4 min quiet, Mute, Sleep, or a meeting).
@@ -344,6 +364,9 @@ final class AmbientRecordingController: @unchecked Sendable {
         let extraAlertNames: [String]
         let requestEarlyTitle: Bool
         let encryptWithVault: Bool
+        /// This commit is the one that gave the episode its session identifier.
+        var isFirstMaterializedCommit = false
+        var episodeCreatedAt = Date.distantPast
     }
 
     private var episodes: [UUID: EpisodeState] = [:]
@@ -482,6 +505,11 @@ final class AmbientRecordingController: @unchecked Sendable {
     /// completion detector can check if newly spoken turns resolved any earlier open loops.
     var onOpenLoopsDocumentIngested: ((MeetingTranscriptDocument) -> Void)?
     var onCuesUpdated: (([AmbientTimelineCue]) -> Void)?
+    /// Photos from a paired iPhone changed on disk: a first slice's photos were given their
+    /// session, or Forget removed some. Main thread.
+    var onMediaUpdated: (() -> Void)?
+    /// Forget withdrew a photo that was the cover a day showed. Main thread.
+    var onDayCoverWithdrawn: (() -> Void)?
 
     private let snapshotLock = NSLock()
     private var currentSnapshot = Snapshot()
@@ -527,18 +555,28 @@ final class AmbientRecordingController: @unchecked Sendable {
         guard underTest else { return storage }
         let touchesReal = [storage.meetingsRoot, storage.cuesURL, storage.loopsURL]
             .contains { TestDataGuard.refusesToTouch($0, underTest: true) }
-        guard touchesReal else { return storage }
+        // Photos and day covers are redirected the same way. They are only ever read or removed
+        // here, so their sandbox is a path that need not exist: nothing is made and nothing said.
+        let touchesRealMedia = [storage.mediaRoot, storage.homeCoversDir]
+            .contains { TestDataGuard.refusesToTouch($0, underTest: true) }
+        guard touchesReal || touchesRealMedia else { return storage }
         let sandbox = FileManager.default.temporaryDirectory
             .appendingPathComponent("yap-ambient-test-sandbox-\(UUID().uuidString.prefix(8))", isDirectory: true)
-        try? FileManager.default.createDirectory(at: sandbox, withIntermediateDirectories: true)
-        Log.info("ambient: XCTest storage redirected away from the real support folder → \(sandbox.path)")
+        if touchesReal {
+            try? FileManager.default.createDirectory(at: sandbox, withIntermediateDirectories: true)
+            Log.info("ambient: XCTest storage redirected away from the real support folder → \(sandbox.path)")
+        }
         return Storage(
             meetingsRoot: TestDataGuard.refusesToTouch(storage.meetingsRoot, underTest: true)
                 ? sandbox.appendingPathComponent("Meetings", isDirectory: true) : storage.meetingsRoot,
             cuesURL: TestDataGuard.refusesToTouch(storage.cuesURL, underTest: true)
                 ? sandbox.appendingPathComponent("cues.json") : storage.cuesURL,
             loopsURL: TestDataGuard.refusesToTouch(storage.loopsURL, underTest: true)
-                ? sandbox.appendingPathComponent("loops.json") : storage.loopsURL)
+                ? sandbox.appendingPathComponent("loops.json") : storage.loopsURL,
+            mediaRoot: TestDataGuard.refusesToTouch(storage.mediaRoot, underTest: true)
+                ? sandbox.appendingPathComponent("SyncedMedia", isDirectory: true) : storage.mediaRoot,
+            homeCoversDir: TestDataGuard.refusesToTouch(storage.homeCoversDir, underTest: true)
+                ? sandbox.appendingPathComponent("home/covers", isDirectory: true) : storage.homeCoversDir)
     }
 
     deinit {
@@ -1020,21 +1058,27 @@ final class AmbientRecordingController: @unchecked Sendable {
             let loopsCb = onOpenLoopsUpdated
             let cuesCb = onCuesUpdated
             let forgottenCb = onForgotten
+            let mediaCb = onMediaUpdated
+            let coverCb = onDayCoverWithdrawn
             ioQueue.async { [self] in
                 for ep in doomed { releaseEpisodeIO(ep) }
                 let loopsBefore = Set(AmbientOpenLoopStore.load(from: storage.loopsURL).map(\.id))
                 let result = AmbientTimelineStore.forgetMoment(
                     id: id, span: span, root: storage.meetingsRoot,
-                    loopsURL: storage.loopsURL, cuesURL: storage.cuesURL)
+                    loopsURL: storage.loopsURL, cuesURL: storage.cuesURL,
+                    mediaRoot: storage.mediaRoot, homeCovers: storage.homeCoversDir)
                 // A commit that was already on this queue may have rewritten recent.md.
                 AmbientAgentContextBridge.clear()
                 Log.info("ambient: forgot moment \(id) (\(result.cues.count) cue(s), \(result.loops.count) open loop(s) remain)")
                 let receipt = ForgetReceipt(
                     sessionIds: [id], loopIds: Array(loopsBefore.subtracting(result.loops.map(\.id))),
                     window: "moment", at: Date())
+                let media = result.media
                 DispatchQueue.main.async {
                     loopsCb?(result.loops)
                     cuesCb?(result.cues)
+                    if media.removedCount > 0 { mediaCb?() }
+                    if media.withdrewDayCover { coverCb?() }
                     forgottenCb?(receipt)
                     completion?(true)
                 }
@@ -1201,10 +1245,23 @@ final class AmbientRecordingController: @unchecked Sendable {
             let loopsCb = onOpenLoopsUpdated
             let cuesCb = onCuesUpdated
             let forgottenCb = onForgotten
+            let mediaCb = onMediaUpdated
+            let coverCb = onDayCoverWithdrawn
             let scrubbedCount = idsToScrub.count
             let cueSince = cutoff ?? episodeStart
+            // A photo taken up to a minute before an episode began is kept as that episode's
+            // (`PhoneSyncMediaTarget.resolve`), so "this episode" reaches that far back for photos.
+            let mediaSince = cutoff ?? episodeStart?.addingTimeInterval(-AmbientTimelineStore.photoSlackSeconds)
+            // An episode that reaches into the window began before it: a photo taken in its
+            // first minutes, and never given its session, is still its photo.
+            let doomedSpans = doomed.map { $0.createdAt...max($0.createdAt, $0.endDate) }
             ioQueue.async { [self] in
                 for ep in doomed { releaseEpisodeIO(ep) }
+                var mediaSpans = doomedSpans
+                if !idsToScrub.isEmpty {
+                    mediaSpans += MeetingStore.listSessions(root: storage.meetingsRoot, activeSessionId: "")
+                        .filter { idsToScrub.contains($0.id) }.map(AmbientTimelineStore.span(of:))
+                }
                 for id in idsToScrub {
                     MeetingRetentionManager.permanentlyDeleteSession(id: id, root: storage.meetingsRoot)
                 }
@@ -1215,12 +1272,22 @@ final class AmbientRecordingController: @unchecked Sendable {
                     window: window.rawValue, at: Date())
                 let updatedCues = AmbientTimelineStore.pruneCues(
                     sessionIds: idsToScrub, since: cueSince, in: storage.cuesURL)
+                // Photos a paired iPhone sent for those episodes, or in that time, go with them.
+                var media = PhoneSyncMediaFiles.prune(
+                    sessionIds: idsToScrub, since: mediaSince, environment: storage.mediaEnvironment)
+                for span in mediaSpans {
+                    let more = PhoneSyncMediaFiles.prune(
+                        within: AmbientTimelineStore.photoSpan(around: span), environment: storage.mediaEnvironment)
+                    media = (media.removedCount + more.removedCount, media.withdrewDayCover || more.withdrewDayCover)
+                }
                 // A commit that was already queued here may have rewritten recent.md.
                 AmbientAgentContextBridge.clear()
                 Log.info("ambient: privacy forget (\(window.rawValue)) permanently scrubbed \(scrubbedCount) episode(s)")
                 DispatchQueue.main.async {
                     loopsCb?(updatedLoops)
                     cuesCb?(updatedCues)
+                    if media.removedCount > 0 { mediaCb?() }
+                    if media.withdrewDayCover { coverCb?() }
                     forgottenCb?(receipt)
                     completion?(scrubbedCount)
                 }
@@ -1466,6 +1533,8 @@ final class AmbientRecordingController: @unchecked Sendable {
             let updatedCb = onEpisodeUpdated
             let loopsCb = onOpenLoopsUpdated
             let cuesCb = onCuesUpdated
+            let mediaCb = onMediaUpdated
+            let coverCb = onDayCoverWithdrawn
             let vaultBackend = self.vaultBackend
 
             // 2. Apply open episode I/O updates + scan recent closed episodes on ioQueue.
@@ -1589,9 +1658,13 @@ final class AmbientRecordingController: @unchecked Sendable {
                 }
                 var prunedLoops: [AmbientOpenLoop]? = nil
                 var prunedCues: [AmbientTimelineCue]? = nil
+                var prunedMedia = (removedCount: 0, withdrewDayCover: false)
                 if !deletedIds.isEmpty {
                     prunedLoops = AmbientOpenLoopStore.prune(sessionIds: deletedIds, since: nil, in: storage.loopsURL)
                     prunedCues = AmbientTimelineStore.pruneCues(sessionIds: deletedIds, since: nil, in: storage.cuesURL)
+                    // An episode erased whole takes the photos kept with it.
+                    prunedMedia = PhoneSyncMediaFiles.prune(
+                        sessionIds: Set(deletedIds), environment: storage.mediaEnvironment)
                 }
 
                 Log.info("ambient: retroactive peer erase (\(Int(clampedSeconds)) s) removed \(finalErased) segment(s)")
@@ -1599,9 +1672,12 @@ final class AmbientRecordingController: @unchecked Sendable {
                 let notifyIds = Array(Set(touchedIds))
                 let loopsOut = prunedLoops
                 let cuesOut = prunedCues
+                let mediaOut = prunedMedia
                 DispatchQueue.main.async {
                     if let loopsOut { loopsCb?(loopsOut) }
                     if let cuesOut { cuesCb?(cuesOut) }
+                    if mediaOut.removedCount > 0 { mediaCb?() }
+                    if mediaOut.withdrewDayCover { coverCb?() }
                     for sid in notifyIds { updatedCb?(sid) }
                     completion(resultCount)
                 }
@@ -2748,7 +2824,9 @@ final class AmbientRecordingController: @unchecked Sendable {
         guard !isForgotten(job.episodeToken), let ep = episodes[job.episodeToken] else {
             return nil
         }
+        var isFirstMaterializedCommit = false
         if ep.sessionId == nil {
+            isFirstMaterializedCommit = true
             let id = UUID().uuidString.lowercased()
             ep.sessionId = id
             ep.dir = MeetingStore.sessionDirectory(id: id, root: storage.meetingsRoot)
@@ -2828,7 +2906,9 @@ final class AmbientRecordingController: @unchecked Sendable {
             agentContext: config.ambientAgentContext && !encrypt,
             extraAlertNames: names,
             requestEarlyTitle: requestEarlyTitle && !encrypt,
-            encryptWithVault: encrypt
+            encryptWithVault: encrypt,
+            isFirstMaterializedCommit: isFirstMaterializedCommit,
+            episodeCreatedAt: ep.createdAt
         )
     }
 
@@ -2854,11 +2934,14 @@ final class AmbientRecordingController: @unchecked Sendable {
                 )
             }
             let doc = activeEpisode.flatMap { buildSnapshotLocked($0) }
+            // An open episode with no identifier yet: its first slice is still being heard.
+            let draftStart = activeEpisode.flatMap { $0.sessionId == nil ? $0.createdAt : nil }
             return LiveAmbientRecapInput(
                 isEnabled: isEnabled,
                 isVaultLocked: false,
                 hasActiveLockedEpisode: false,
-                activeDocument: doc
+                activeDocument: doc,
+                activeDraftStartedAt: draftStart
             )
         }
         if DispatchQueue.getSpecific(key: Self.workQueueKey) != nil {
@@ -3318,6 +3401,23 @@ final class AmbientRecordingController: @unchecked Sendable {
         }
         guard io.materialized, fm.fileExists(atPath: plan.dir.path) else { return .forgotten }
 
+        // Photos a paired iPhone sent while this episode had no identifier (its first slice was
+        // still being heard) were kept with Ambient and no session. They are this episode's.
+        // Once per episode, on the commit that gave it its identifier, or the first one after
+        // it whose folder could be made. Never for a vault-sealed episode: no Ambient photo is
+        // taken while the vault is on, and none is tied to a sealed session here.
+        if !plan.encryptWithVault, plan.isFirstMaterializedCommit || !io.mediaBackfilled {
+            io.mediaBackfilled = true
+            let span = plan.episodeCreatedAt.addingTimeInterval(-AmbientTimelineStore.photoSlackSeconds)
+                ... Date().addingTimeInterval(10)
+            if PhoneSyncMediaFiles.assignSessionId(
+                plan.sessionId, toUnattachedAmbientIn: span, root: storage.mediaRoot, homeCovers: storage.homeCoversDir) > 0
+            {
+                let mediaCb = onMediaUpdated
+                DispatchQueue.main.async { mediaCb?() }
+            }
+        }
+
         let (doc, enrolled, voiceIdMerges) = persistMergedIO(plan.persist, io: io)
         io.pendingVoiceIdMerges = voiceIdMerges
         spoolSliceIO(io, slice: job.slice, dir: plan.dir)
@@ -3364,7 +3464,10 @@ final class AmbientRecordingController: @unchecked Sendable {
             }
         }
         if plan.agentContext {
-            AmbientAgentContextBridge.updateRecentContext(from: doc, shouldWrite: { [self] in !isForgotten(token) })
+            // `agentContext` is never set for a vault-sealed episode, so these are never sealed.
+            AmbientAgentContextBridge.updateRecentContext(
+                from: doc, photos: syncedPhotosIO(sessionId: plan.sessionId, since: plan.episodeCreatedAt),
+                shouldWrite: { [self] in !isForgotten(token) })
         }
         let cb = onEpisodeUpdated
         let sid = plan.sessionId
@@ -3374,6 +3477,37 @@ final class AmbientRecordingController: @unchecked Sendable {
             titleCb?(doc)
         }
         return .committed(sessionId: plan.sessionId)
+    }
+
+    /// ioQueue: the photos a paired iPhone sent for one open, unsealed episode, oldest first.
+    private func syncedPhotosIO(sessionId: String, since start: Date) -> [AmbientSyncedPhoto] {
+        let span = start.addingTimeInterval(-AmbientTimelineStore.photoSlackSeconds)...Date().addingTimeInterval(10)
+        return AmbientTimelineStore.loadSyncedPhotos(
+            root: storage.mediaRoot, meetingsRoot: storage.meetingsRoot, ambientVaultLocked: false, within: span
+        ).filter { $0.sessionId == sessionId }.sorted { $0.capturedAt < $1.capturedAt }
+    }
+
+    /// A photo from a paired iPhone was just kept: `recent.md` is written again with it, when
+    /// Agent Context is on and the open episode it belongs to is neither muted nor sealed.
+    ///
+    /// Asked here, not of a copy of the episode taken elsewhere: the write is refused under the
+    /// bridge's lock once the episode has been forgotten, exactly as a commit's is.
+    func refreshAgentContextForSyncedMedia(sessionId: String?) {
+        workQueue.async { [self] in
+            let sealed = config.ambientEncryptWithSecureEnclave && vaultBackend.isAvailable
+            guard isEnabled, config.ambientAgentContext, !privacyMuted, !sealed, !pausedForManualMeeting,
+                  let ep = activeEpisode, !isForgotten(ep.token), let doc = buildSnapshotLocked(ep),
+                  sessionId == nil || sessionId == doc.id
+            else { return }
+            let token = ep.token
+            let start = ep.createdAt
+            ioQueue.async { [self] in
+                guard !isForgotten(token) else { return }
+                AmbientAgentContextBridge.updateRecentContext(
+                    from: doc, photos: syncedPhotosIO(sessionId: doc.id, since: start),
+                    shouldWrite: { [self] in !self.isForgotten(token) })
+            }
+        }
     }
 
     /// ioQueue: append one slice to the cumulative spool (padding silence, skipping the overlap),

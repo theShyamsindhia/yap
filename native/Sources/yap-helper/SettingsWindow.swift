@@ -499,6 +499,66 @@ final class AppStore: ObservableObject {
     @Published var ambientCues: [AmbientTimelineCue] = AmbientTimelineStore.loadCues() {
         didSet { timelineRevision &+= 1 }
     }
+    /// Photos, whiteboards and slides a paired iPhone took for Ambient (`SyncedMedia`), newest
+    /// first. Never those of a sealed moment, unless it is the one unlocked right now.
+    @Published var ambientSyncedMedia: [AmbientSyncedPhoto] = [] {
+        didSet { timelineRevision &+= 1 }
+    }
+    /// The one sealed Ambient moment unlocked with Touch ID right now, whose photos may be read.
+    private(set) var ambientMediaUnlockedSessionId: String?
+    private var ambientMediaLoadGeneration = 0
+
+    /// Reads the synced photos again, off the main thread, and publishes them only when they
+    /// changed. Nothing is read while the Ambient Vault is on. `unlockedSessionId` names the
+    /// sealed moment the user has just unlocked; it stays the unlocked one for later reloads
+    /// until `lockAmbientSyncedMedia()`.
+    func reloadAmbientSyncedMedia(
+        unlockedSessionId: String? = nil,
+        ambientVaultOn: Bool? = nil,
+        root: URL = PhoneSyncMedia.rootDirectory,
+        meetingsRoot: URL = MeetingStore.rootDirectory
+    ) {
+        if let unlockedSessionId { ambientMediaUnlockedSessionId = unlockedSessionId }
+        ambientMediaLoadGeneration &+= 1
+        let generation = ambientMediaLoadGeneration
+        if let preview = ambientPreview {
+            // Previews never read disk.
+            if ambientSyncedMedia != preview.syncedPhotos { ambientSyncedMedia = preview.syncedPhotos }
+            return
+        }
+        // A test that named no folder of its own never reads this Mac's real photos.
+        guard !TestDataGuard.refusesToTouch(root) else { return }
+        // `ambientVaultOn` is the switch as the caller has just set it, when this store's own
+        // copy of the config may not have caught up yet.
+        let locked = (ambientVaultOn ?? config.ambientEncryptWithSecureEnclave) && AmbientVault.isHardwareAvailable
+        let unlocked = ambientMediaUnlockedSessionId
+        if locked {
+            // The vault is on: everything but the unlocked moment's photos leaves this instant.
+            let kept = ambientSyncedMedia.filter { unlocked != nil && $0.sessionId == unlocked }
+            if kept.count != ambientSyncedMedia.count { ambientSyncedMedia = kept }
+        }
+        Task.detached(priority: .utility) { [weak self] in
+            let photos = AmbientTimelineStore.loadSyncedPhotos(
+                root: root, meetingsRoot: meetingsRoot, ambientVaultLocked: locked, unlockedSessionId: unlocked)
+            await MainActor.run { [weak self] in
+                // A reload asked for since (a lock, a Forget) is the one that counts.
+                guard let self, self.ambientMediaLoadGeneration == generation else { return }
+                if self.ambientSyncedMedia != photos { self.ambientSyncedMedia = photos }
+            }
+        }
+    }
+
+    /// The unlocked moment was locked again: its photos leave this instant, before anything is
+    /// read from disk, and a read already under way is not allowed to bring them back.
+    func lockAmbientSyncedMedia() {
+        guard let id = ambientMediaUnlockedSessionId else { return }
+        ambientMediaUnlockedSessionId = nil
+        ambientMediaLoadGeneration &+= 1
+        let kept = ambientSyncedMedia.filter { $0.sessionId != id }
+        if kept.count != ambientSyncedMedia.count { ambientSyncedMedia = kept }
+        reloadAmbientSyncedMedia()
+    }
+
     var onPinAmbientNow: (() -> Void)?
     var onForgetAmbientMoment: ((String) -> Void)?
     /// Test/preview hook: transcripts, saved items and view state for the Ambient Timeline, so
@@ -1610,6 +1670,7 @@ final class AppStore: ObservableObject {
         openLoops = loops
         ambientSnapshot = snapshot
         ambientPreview = timeline
+        ambientSyncedMedia = timeline?.syncedPhotos ?? []
     }
 
     /// Populates an in-memory meeting document for deterministic UI preview tests.

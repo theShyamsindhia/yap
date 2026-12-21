@@ -50,6 +50,8 @@ final class YapVisualCaptureService: ObservableObject {
     /// allowed to. All of them are called off when Privacy Lock comes on.
     private let photoSaves: YapPhotoSaveGate
     private var photoSaveTasks: [YapPhotoSaveGate.Ticket: Task<Void, Never>] = [:]
+    /// Which copy to Photos is which photo's, while it is under way: Undo calls it off.
+    private var photoSaveTickets: [UUID: YapPhotoSaveGate.Ticket] = [:]
 
     /// A voice caption is a short note: it ends by itself after a pause, and at the latest
     /// after this long.
@@ -200,14 +202,55 @@ final class YapVisualCaptureService: ObservableObject {
         isCameraPresented = true
     }
 
-    /// What the camera opens on: a whiteboard while a meeting is being recorded, a moment
-    /// otherwise.
+    /// What the camera opens on: a whiteboard while a meeting is being recorded, on this
+    /// iPhone or on a paired Mac, and a moment otherwise.
+    ///
+    /// A whiteboard taken during the Mac's meeting is filed with that meeting there, and
+    /// the Mac takes it with its Ambient Vault locked too: the vault holds an Ambient
+    /// photo, not what was written down for a meeting.
     var defaultKind: YapVisualMomentKind {
-        app?.activeMeeting != nil ? .whiteboard : .ambientPhoto
+        (app?.activeMeeting != nil || app?.remoteMacSession?.status.mode == .meeting) ? .whiteboard : .ambientPhoto
     }
 
     var isMeetingActive: Bool {
         app?.activeMeeting != nil
+    }
+
+    // MARK: - Where a Photo Goes
+
+    /// What is being recorded right now, here and on the Mac. The Mac is named whenever it
+    /// has a session to show.
+    private var recordingContext: YapCaptureDestination {
+        guard let app else { return YapCaptureDestination() }
+        let remote = app.remoteMacSession
+        return YapCaptureDestination(
+            localMeetingTitle: app.activeMeeting?.title,
+            isLocalAmbient: app.isAmbientListening,
+            remoteMacMode: remote?.status.mode,
+            remoteMacTitle: remote?.macName
+        )
+    }
+
+    /// Where a photo taken now ends up, which is the same as `recordingContext` except
+    /// for the Mac: it is named only when the photo will go there. Photos go to the
+    /// Primary Sync Mac alone, and to no Mac while Privacy Lock is on or "Sync Visual
+    /// Captures to Paired Mac" is off.
+    var captureDestination: YapCaptureDestination {
+        var destination = recordingContext
+        guard let app, let remote = app.remoteMacSession,
+              !app.settings.privacyLockEnabled, app.settings.syncVisualMediaToMac,
+              remote.macID == app.sync.state.primaryMac?.id else {
+            destination.remoteMacMode = nil
+            destination.remoteMacTitle = nil
+            return destination
+        }
+        return destination
+    }
+
+    /// `Meeting & Mac Ambient`, `Ambient & Mac Meeting`, `Meeting`: the line under "Saved"
+    /// for a photo of `kind` taken now. `nil` when nothing is being recorded anywhere.
+    func captureDestinationLabel(for kind: YapVisualMomentKind) -> String? {
+        captureDestination.label(for: kind)
     }
 
     // MARK: - Capture
@@ -275,6 +318,7 @@ final class YapVisualCaptureService: ObservableObject {
         // was given a ticket for one as it was taken. The ticket is asked again at every
         // step of the save, and is no good any more if Privacy Lock came on meanwhile.
         if let photoSave {
+            photoSaveTickets[moment.id] = photoSave
             saveToPhotos(jpegData: photo.jpegData, kind: kind, ticket: photoSave)
         }
 
@@ -282,9 +326,33 @@ final class YapVisualCaptureService: ObservableObject {
         if kind.readsText, app?.settings.visualCaptureAutoOCR ?? true {
             readText(of: moment, jpegData: photo.jpegData)
         } else {
-            mediaSync.uploadPendingSoon(reason: .afterCapture)
+            mediaSync.uploadPendingSoon(after: Self.uploadDelayAfterCapture, reason: .afterCapture)
         }
         return moment
+    }
+
+    /// How long a new photo waits before it goes to the Mac: long enough for an Undo right
+    /// after the shutter to keep it from being sent at all, and short enough that it is
+    /// on the Mac by the time anyone looks there.
+    static let uploadDelayAfterCapture: TimeInterval = YapCaptureUndo.uploadDelay
+
+    // MARK: - Undo
+
+    /// Takes back the photo that was just taken, from "Undo" in the camera.
+    ///
+    /// A caption being dictated for it is dropped, and so is its copy to Photos when that
+    /// has not been made yet. The photo is deleted here like any other, which takes it
+    /// back from the Mac too when it has gone there or is on its way (`delete`). Within
+    /// the wait before an upload nothing was sent, and nothing is asked of the Mac.
+    func undoCapture(_ moment: YapVisualMoment) {
+        if let ticket = photoSaveTickets.removeValue(forKey: moment.id) {
+            // The gate no longer knows the ticket: the save stops at its next step, and
+            // makes no request to the Photos library.
+            photoSaves.finish(ticket)
+            photoSaveTasks.removeValue(forKey: ticket)?.cancel()
+        }
+        delete(moment)
+        yapLog(.app, "camera.undone", ["kind": moment.kind.rawValue])
     }
 
     // MARK: - Save Snaps to Photos
@@ -330,6 +398,7 @@ final class YapVisualCaptureService: ObservableObject {
             task.cancel()
         }
         photoSaveTasks.removeAll()
+        photoSaveTickets.removeAll()
         if cancelled > 0 {
             yapLog(.app, "camera.photos_save_cancelled", ["count": cancelled])
         }
@@ -349,6 +418,7 @@ final class YapVisualCaptureService: ObservableObject {
 
     private func photoSaveEnded(_ ticket: YapPhotoSaveGate.Ticket) {
         photoSaveTasks[ticket] = nil
+        photoSaveTickets = photoSaveTickets.filter { $0.value != ticket }
     }
 
     /// The save itself. Privacy Lock can come on during either of its two waits, so the
@@ -406,10 +476,12 @@ final class YapVisualCaptureService: ObservableObject {
                 "ocr_chars": text?.count ?? 0,
                 "ms": Int(Date().timeIntervalSince(startedAt) * 1000)
             ])
+            // Undone while it was being read: there is nothing left to add the text to.
+            guard self.moment(moment.id) != nil else { return }
             if let text {
                 self.change(moment.id) { $0.ocrText = text }
             }
-            self.mediaSync.uploadPendingSoon(reason: .afterCapture)
+            self.mediaSync.uploadPendingSoon(after: Self.uploadDelayAfterCapture, reason: .afterCapture)
         }
     }
 
@@ -434,11 +506,16 @@ final class YapVisualCaptureService: ObservableObject {
         mediaSync.uploadPendingSoon(reason: .afterEdit)
     }
 
+    /// Deletes a photo from this iPhone, and from the Mac when the Mac may have it.
     func delete(_ moment: YapVisualMoment) {
         if captioningID == moment.id {
             cancelVoiceCaption()
         }
+        // The record as it is now, not as the caller last saw it: whether the Mac saved
+        // it, and under which id, may have changed since.
+        let current = store.loadVisualMoments().first { $0.id == moment.id } ?? moment
         store.deleteVisualMoment(id: moment.id)
+        mediaSync.deleteRemote(moment: current)
         images.forget(filename: moment.imageFilename)
         readingIDs.remove(moment.id)
         reload()

@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 import YapCore
 
 /// The meeting being recorded, as a place to work in while it runs.
@@ -6,6 +7,7 @@ import YapCore
 ///   Header       the clock, the microphone's level, Pause and Stop
 ///   Title        tap it to change it; under it, where the audio goes
 ///   Transcript | Notes
+///   Photos       the ones snapped in this meeting, in a row, as soon as they are taken
 ///   Action bar   + 12:34 (a timestamp into the notes), Bookmark, Snap
 ///
 /// Stop saves the meeting and puts its page where this one was. What is in the notes
@@ -37,6 +39,8 @@ struct LiveMeetingView: View {
     /// The meeting this page is for (`activeMeeting?.id` when it was opened), kept so its
     /// notes are saved to it and its saved page can be opened once it has stopped.
     @State private var meetingID: UUID?
+    /// The photo opened from the strip.
+    @State private var viewingPhoto: YapVisualMoment?
 
     private var isPrivacyLocked: Bool {
         model.settings.privacyLockEnabled
@@ -103,6 +107,8 @@ struct LiveMeetingView: View {
 
             YapHairline(faint: true)
 
+            photoStrip(for: meeting)
+
             switch tab {
             case .transcript:
                 transcript(turns, start: meeting.startedAt)
@@ -111,6 +117,10 @@ struct LiveMeetingView: View {
             }
         }
         .yapEditorialCanvas()
+        .sheet(item: $viewingPhoto) { moment in
+            YapVisualMomentDetailView(momentID: moment.id)
+                .environmentObject(model)
+        }
         .safeAreaInset(edge: .bottom, spacing: 0) {
             actionBar(marks: marks)
         }
@@ -142,6 +152,51 @@ struct LiveMeetingView: View {
             // Also when the meeting has just stopped: it is saved by its id, not by being
             // the one that is recorded.
             flushNotes()
+        }
+    }
+
+    // MARK: - Photos
+
+    /// The photos snapped in this meeting, newest first, between the tabs and what they
+    /// show. A photo is here the moment it is taken, as it is in the Ambient timeline.
+    /// Nothing at all before the first one, and nothing while Privacy Lock is on: a
+    /// whiteboard is as much what was said in the meeting as its transcript is.
+    @ViewBuilder
+    private func photoStrip(for meeting: YapMeetingSession) -> some View {
+        let photos = isPrivacyLocked ? [] : visual.moments.filter { $0.meetingId == meeting.id }
+        if !photos.isEmpty {
+            VStack(spacing: 0) {
+                HStack(spacing: 12) {
+                    Label(photos.count == 1 ? "1 photo" : "\(photos.count) photos", systemImage: "camera")
+                        .font(.yap(12, .medium, relativeTo: .caption1, limit: 1.2))
+                        .foregroundStyle(.secondary)
+                        .fixedSize()
+                        .accessibilityIdentifier("live_meeting_photo_count")
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach(photos) { moment in
+                                Button {
+                                    viewingPhoto = moment
+                                } label: {
+                                    YapLiveMeetingPhotoThumbnail(moment: moment)
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel("\(moment.kind.displayLabel), \(moment.capturedAt.formatted(date: .omitted, time: .shortened))")
+                                .accessibilityHint("Shows the photo")
+                                .accessibilityIdentifier("live_meeting_photo")
+                            }
+                        }
+                        .padding(.trailing, YapEditorialPalette.margin)
+                    }
+                }
+                .padding(.leading, YapEditorialPalette.margin)
+                .padding(.vertical, 8)
+
+                YapHairline(faint: true)
+            }
+            .transition(.opacity)
+            .accessibilityElement(children: .contain)
+            .accessibilityIdentifier("live_meeting_photo_strip")
         }
     }
 
@@ -466,5 +521,48 @@ struct LiveMeetingView: View {
         .padding(.bottom, 8)
         .background(.bar)
         .overlay(alignment: .top) { YapHairline() }
+    }
+}
+
+/// A photo in the live meeting's strip: 56 by 44 points, the shape of a whiteboard.
+private struct YapLiveMeetingPhotoThumbnail: View {
+    let moment: YapVisualMoment
+
+    @State private var image: UIImage?
+
+    init(moment: YapVisualMoment) {
+        self.moment = moment
+        _image = State(initialValue: YapVisualImageLoader.shared.memoryImage(
+            filename: moment.imageFilename, maxPixel: YapVisualThumbnail.pixelSize
+        ))
+    }
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
+        VibePaletteGradient(palette: moment.displayPalette)
+            .overlay {
+                if let image {
+                    Image(uiImage: image)
+                        .resizable()
+                        .scaledToFill()
+                        .transition(.opacity)
+                }
+            }
+            .frame(width: 56, height: 44)
+            .clipShape(shape)
+            .overlay {
+                shape.strokeBorder(Color.primary.opacity(0.1), lineWidth: 0.5)
+            }
+            .contentShape(shape)
+            .task(id: moment.imageFilename) {
+                // The size every small photo in Yap is decoded at, so it is decoded once.
+                let loaded = await YapVisualImageLoader.shared.image(
+                    filename: moment.imageFilename, maxPixel: YapVisualThumbnail.pixelSize
+                )
+                guard !Task.isCancelled, loaded !== image else { return }
+                withAnimation(.easeInOut(duration: 0.2)) {
+                    image = loaded
+                }
+            }
     }
 }

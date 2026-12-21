@@ -14,7 +14,8 @@ import ImageIO
 //   Text        read off the photo on this iPhone (Apple Vision, in the `YapVision` target)
 //   Catch-Up    a photo's text and voice caption join Quick Catch-Up (`YapVisualCatchUp`)
 //   Vibes       a photo chosen as the day's cover becomes that day's album art
-//   Mac         `POST /v1/media`, `Authorization: Bearer <token>` (`YapVisualMediaClient`)
+//   Mac         `POST /v1/media`, `Authorization: Bearer <token>` (`YapVisualMediaClient`);
+//               `DELETE /v1/media/<id>` takes one back after Undo or Delete
 //
 // With Privacy Lock on, nothing that was written in a photo or said about it is shown: not
 // in Catch-Up, and not as a day's cover when the photo has writing in it or is an Ambient
@@ -1778,6 +1779,60 @@ public enum YapMediaUploadLog {
     }
 }
 
+/// Taking a photo back from the Mac: after Undo in the camera, or Delete anywhere.
+public enum YapVisualMediaRemoval {
+    /// Whether the Mac may be asked at all. Nothing about a photo leaves this iPhone while
+    /// Privacy Lock is on or "Sync Visual Captures to Paired Mac" is off, the fact that
+    /// one was deleted included.
+    public static func isAllowed(privacyLockEnabled: Bool, mediaSyncEnabled: Bool) -> Bool {
+        !privacyLockEnabled && mediaSyncEnabled
+    }
+
+    /// Whether the Mac may have a copy of `moment`: it saved this version, it saved an
+    /// earlier one (what it said about that is still on the record), or an upload was
+    /// started and how it ended is not known for certain.
+    ///
+    /// - Parameter wasSent: an upload of this moment was started since Yap launched.
+    public static func macMayHave(_ moment: YapVisualMoment, wasSent: Bool) -> Bool {
+        moment.isSyncedToMac || moment.macReceipt != nil || wasSent
+    }
+
+    /// The ids to take back, in the order they are asked for: the version that was sent,
+    /// then the moment's own when that is another id.
+    public static func ids(for moment: YapVisualMoment) -> [UUID] {
+        moment.uploadId == moment.id ? [moment.id] : [moment.uploadId, moment.id]
+    }
+}
+
+/// How asking the Mac to drop a photo ended (`DELETE /v1/media/<id>`).
+public enum YapMediaDeleteOutcome: Equatable, Sendable {
+    /// `200` or `204`: the Mac had it and removed it.
+    case removed
+    /// `404`: the Mac has nothing under that id. A Mac from before photos could be taken
+    /// back answers the same way, for a path it does not know, so this does not prove
+    /// that a copy it made earlier is gone.
+    case notFound
+    /// Any other status: `405`, a token it refuses, a Mac that is busy. Its copy stays.
+    case refused(status: Int)
+    /// No address answered, or what answered was not an answer.
+    case unreachable
+
+    /// Nothing is left to take back: removed, or not there.
+    public var isGone: Bool {
+        self == .removed || self == .notFound
+    }
+
+    /// For the diagnostic log.
+    public var diagnosticName: String {
+        switch self {
+        case .removed: return "removed"
+        case .notFound: return "not_found"
+        case .refused(let status): return "http_\(status)"
+        case .unreachable: return "unreachable"
+        }
+    }
+}
+
 /// Sends photos to the paired Mac.
 public struct YapVisualMediaClient: Sendable {
     private let transport: YapSyncTransport
@@ -1926,5 +1981,70 @@ public struct YapVisualMediaClient: Sendable {
             return YapMediaUploadResult(.transientFailure(reason: YapPrivateCoverError.diagnosticReason))
         }
         return await upload(request, candidates: candidates, token: token)
+    }
+
+    // MARK: Taking a Photo Back
+
+    /// A removal is a few bytes each way: it does not get the time a photo does.
+    static let deleteTimeout: TimeInterval = 8
+
+    /// `DELETE /v1/media/<id>`: the Mac drops the photo it keeps under `id`, which is
+    /// either the id of one version of a moment (`YapVisualMoment.uploadId`) or the
+    /// moment's own.
+    public static func deleteRequest(token: String, id: UUID) -> YapHTTPRequest {
+        YapHTTPRequest(
+            method: "DELETE",
+            path: "/v1/media/\(YapSyncID.string(from: id))",
+            headers: ["Authorization": "Bearer \(token)"]
+        )
+    }
+
+    /// What an answer to `DELETE /v1/media/<id>` means.
+    public static func deleteOutcome(for response: YapHTTPResponse) -> YapMediaDeleteOutcome {
+        switch response.status {
+        case 200..<300: return .removed
+        case 404: return .notFound
+        default: return .refused(status: response.status)
+        }
+    }
+
+    /// Whether an answer to `DELETE /v1/media/<id>` means the Mac does not have the
+    /// photo: it removed it (`200`, `204`), or has nothing under that id (`404`). Anything
+    /// else (`405`, a token it refuses, a Mac that is busy) leaves the photo where it was.
+    public static func isDeleted(_ response: YapHTTPResponse) -> Bool {
+        deleteOutcome(for: response).isGone
+    }
+
+    /// Takes a photo back from the Mac, after Undo or Delete on this iPhone. Each address
+    /// is tried in turn, and the first one that answers decides. Nothing is thrown and
+    /// nothing is tried again: a Mac out of reach keeps its copy.
+    public func deleteOutcome(id: UUID, candidates: [YapSyncEndpoint], token: String) async -> YapMediaDeleteOutcome {
+        guard !token.isEmpty else { return .unreachable }
+        let request = Self.deleteRequest(token: token, id: id)
+        for candidate in candidates {
+            do {
+                let response = try await transport.send(
+                    request, to: candidate, timeout: min(timeout, Self.deleteTimeout)
+                )
+                return Self.deleteOutcome(for: response)
+            } catch let error as YapPeerSyncError {
+                switch error {
+                case .unreachable, .timedOut, .invalidEndpoint:
+                    continue
+                default:
+                    // It answered, with something that was not an answer.
+                    return .unreachable
+                }
+            } catch {
+                return .unreachable
+            }
+        }
+        return .unreachable
+    }
+
+    /// The same, as yes or no: whether the Mac is known to have nothing under `id` any
+    /// more (`200`, `204`, `404`). `false` for a Mac out of reach and for every refusal.
+    public func delete(id: UUID, candidates: [YapSyncEndpoint], token: String) async -> Bool {
+        await deleteOutcome(id: id, candidates: candidates, token: token).isGone
     }
 }

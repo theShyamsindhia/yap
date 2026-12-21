@@ -58,6 +58,18 @@ final class Recorder {
         let heard: Bool
         /// True once enough initial frames have been observed to estimate the ambient noise floor.
         let noiseFloorReady: Bool
+        /// Uptime at which the newest buffer reached the recorder; nil before the first one.
+        /// Everything above describes the audio delivered by then, not the audio spoken by now.
+        var lastBufferUptime: TimeInterval? = nil
+
+        /// Whether the newest buffer arrived within `maxAge` of `now`. Audio newer than that
+        /// buffer is in no field above, so a speaker who stopped and a buffer that has not
+        /// arrived look the same. `maxAge` bounds how much of the take a decision that it is
+        /// over may be blind to. An unknown arrival time is never current.
+        func isCurrent(at now: TimeInterval, maxAge: TimeInterval) -> Bool {
+            guard let lastBufferUptime else { return false }
+            return now - lastBufferUptime <= maxAge + 1e-6
+        }
     }
 
     /// Ambient noise floor and peak RMS observed during the current take (used to compute a
@@ -69,6 +81,8 @@ final class Recorder {
     private var ingestedSeconds: Double = 0
     /// Sample-accurate end time (seconds) of the latest window above `acceptanceThreshold`.
     private var loudEndSeconds: Double = 0
+    /// Uptime at which the newest buffer was ingested in this take (0 before the first).
+    private var lastBufferUptime: TimeInterval = 0
     /// VAD integrates RMS over ~20 ms windows whatever the capture buffer size, so a 64-frame AUHAL
     /// callback behaves like the 1024-frame tap: clicks don't count as speech, and per-window peaks
     /// (which set the relative threshold) stay comparable.
@@ -94,7 +108,10 @@ final class Recorder {
         return min(0.012, max(0.004, floorEstimate * 2.0))
     }
 
-    init() {
+    /// `attachToAudioSystem: false` gives tests a recorder that takes audio from `ingestMono`
+    /// alone: it restores no device buffer size and watches no input device.
+    init(attachToAudioSystem: Bool = true) {
+        guard attachToAudioSystem else { return }
         LowLatencyAudioUnit.recoverAfterCrashIfNeeded()
         // A prepared engine is bound to the input device it was built for.
         var address = AudioObjectPropertyAddress(
@@ -154,7 +171,8 @@ final class Recorder {
             totalSeconds: ingestedSeconds,
             loudEndSeconds: loudEndSeconds,
             heard: heardSpeech,
-            noiseFloorReady: observedFrames >= 2 && noiseFloorRMS.isFinite)
+            noiseFloorReady: observedFrames >= 2 && noiseFloorRMS.isFinite,
+            lastBufferUptime: lastBufferUptime > 0 ? lastBufferUptime : nil)
     }
 
     /// Non-destructive snapshot of audio captured so far plus its exact end time (seconds),
@@ -302,6 +320,7 @@ final class Recorder {
         observedFrames = 0
         ingestedSeconds = 0
         loudEndSeconds = 0
+        lastBufferUptime = 0
         vadSumSq = 0
         vadCount = 0
         recordingEndHostTime = nil
@@ -492,7 +511,8 @@ final class Recorder {
         ingestMono(mono, sampleRate: buffer.format.sampleRate)
     }
 
-    private func ingestMono(_ mono: [Float], sampleRate rate: Double) {
+    /// Internal, not private, so tests can feed a take without a microphone.
+    func ingestMono(_ mono: [Float], sampleRate rate: Double) {
         guard !mono.isEmpty else { return }
         var rms: Float = 0
         mono.withUnsafeBufferPointer { ptr in
@@ -502,6 +522,7 @@ final class Recorder {
         lock.lock()
         samples.append(contentsOf: mono)
         ingestedSeconds += Double(mono.count) / max(1, rate)
+        lastBufferUptime = ProcessInfo.processInfo.systemUptime
         // Speech sits around 0.02–0.2 RMS; map that onto a usable 0...1 meter.
         currentLevel = min(1, rms * 8)
         let activeNoiseFloor = noiseFloorRMS

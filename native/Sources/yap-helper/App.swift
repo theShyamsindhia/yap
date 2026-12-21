@@ -46,6 +46,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     static let speculateRefreshInterval: TimeInterval = 0.06
     /// Maximum un-examined trailing silence allowed at key-up for `SpeculationBox.canAccept`.
     static let maxSpeculationUncoveredSeconds: TimeInterval = 0.10
+    /// How much older than the capture latency the recorder's newest buffer may be and still
+    /// stand for the present. Audio after that buffer is unseen: an instant hit would drop it,
+    /// and the tail would end before it lands. About one 1024-frame buffer of scheduling
+    /// slack, so capture that delivers on time is never held back.
+    static let captureStalenessSlack: TimeInterval = 0.02
     /// Pressing a hotkey again this soon after a quick tap of it starts a hands-free take.
     private static let doubleTapWindow: TimeInterval = 0.4
     /// A forgotten hands-free take stops on its own after this long.
@@ -252,6 +257,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         Speaker.configureLylaLogging(environment: ProcessInfo.processInfo.environment, enabled: config.lylaEnabled)
         Log.info("Yap starting (pid \(state.pid))")
         ResourceUsageMonitor.shared.start()
+        DictationAudioStore.startRetention()
         installMainMenu()
         installSignalHandlers()
         // Writing to a hook that already exited must never take the daemon down.
@@ -1324,11 +1330,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         collab.apply(config: config, discoveryAllowed: introduced)
     }
 
+    /// Whether a dictation made now leaves its audio on disk (`DictationAudioStore`).
+    private var keepsDictationClips: Bool {
+        DictationAudioStore.keepsClips(
+            history: config.history, privacyMuted: ambientController.snapshot.isPrivacyMuted,
+            vaultEncrypts: config.ambientEncryptWithSecureEnclave)
+    }
+
     private func applyConfig(_ next: Config, persist: Bool = true) {
         let previous = config
+        let keptDictationClips = keepsDictationClips
         var normalized = next
         normalized.hotkeys = normalized.hotkeys
         config = normalized
+        // Turning history off, or the vault on, also drops a clip that is still being encoded.
+        DictationAudioStore.retentionChanged(from: keptDictationClips, to: keepsDictationClips)
         if previous.paused != normalized.paused || previous.ambientEnabled != normalized.ambientEnabled
             || previous.hooksEnabled != normalized.hooksEnabled
             || previous.screenContext != normalized.screenContext || previous.ambientExcludedApps != normalized.ambientExcludedApps {
@@ -2819,7 +2835,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                     self.speculation.storePolish(
                         take: takeID, loudEnd: loudEndAtSpec, coveredEnd: actualCoveredEnd,
                         raw: completedKey.raw, text: entry.output.text,
-                        ms: asrElapsedMs + entry.elapsedMs, trace: entry.output.trace,
+                        ms: asrElapsedMs + entry.elapsedMs, asrMs: asrElapsedMs, trace: entry.output.trace,
                         screenVersion: completedKey.screenVersion, acoustic: completedKey.acoustic)
                     let postTimeline = self.recorder.captureTimeline
                     // Pre-arm clipboard as soon as polish finishes and speech hasn't resumed (even
@@ -2895,7 +2911,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             return
         }
         let now = Date()
-        if now >= earliest, let silence = recorder.silenceDuration, silence >= Self.adaptiveSilenceThreshold {
+        if now >= earliest,
+           Self.tailMayEndEarly(
+               silence: recorder.silenceDuration, timeline: recorder.captureTimeline,
+               now: ProcessInfo.processInfo.systemUptime, maxCaptureAge: maxCaptureAge)
+        {
             completion(nil)
             return
         }
@@ -2911,6 +2931,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             guard let self else { return }
             self.waitForAdaptiveTail(earliest: earliest, deadline: deadline, liveTranscript: liveTranscript, completion: completion)
         }
+    }
+
+    /// The oldest the recorder's newest buffer may be for its timeline to stand for the present.
+    private var maxCaptureAge: TimeInterval { recorder.captureLatencySeconds + Self.captureStalenessSlack }
+
+    /// Whether the tail after release may end before its deadline. `silence` counts from the
+    /// last loud buffer to arrive, so a buffer that has not arrived looks the same as a speaker
+    /// who stopped; only current capture can tell them apart.
+    static func tailMayEndEarly(
+        silence: TimeInterval?, timeline: Recorder.CaptureTimeline, now: TimeInterval, maxCaptureAge: TimeInterval
+    ) -> Bool {
+        guard let silence, silence >= adaptiveSilenceThreshold else { return false }
+        return timeline.isCurrent(at: now, maxAge: maxCaptureAge)
     }
 
     private func cancelRecording() {
@@ -2943,6 +2976,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             return false
         }()
         let silenceAtKeyUpMs = recorder.silenceDuration.map { $0 * 1000.0 }
+        let captureLagMs = recorder.captureTimeline.lastBufferUptime.map {
+            max(0, ProcessInfo.processInfo.systemUptime - $0) * 1000.0
+        }
         let lowLatencyAudio = recorder.isLowLatencyActive
         handsFreeLimitWork?.cancel()
         handsFreeLimitWork = nil
@@ -2988,18 +3024,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         // - live "Type as you speak" is not active (which reconciles against already-typed text).
         if !liveSessionActive, Transcriber.labSpeculate, contextMatchesKeyDown, let takeID = capturedStreamTakeID {
             let timeline = recorder.captureTimeline
+            // A recorder that is behind falls through to the join below, which waits for it.
             if let spec = speculation.result(take: takeID),
                 spec.screenVersion == currentScreenSnap.version,
-                SpeculationBox.canAccept(
+                SpeculationBox.canDeliver(
                     spec: spec, take: takeID, timeline: timeline,
                     stopSilenceSeconds: requiredStopSilence,
-                    maxUncoveredSeconds: Self.maxSpeculationUncoveredSeconds)
+                    maxUncoveredSeconds: Self.maxSpeculationUncoveredSeconds,
+                    now: ProcessInfo.processInfo.systemUptime, maxCaptureAge: maxCaptureAge)
             {
                 speculation.seal(take: takeID)
                 deliverSpeculation(
                     spec, takeID: takeID, keyUpAt: keyUpAt, targetFocus: resolveTargetFocus(),
                     streamTranscriber: capturedStreamTranscriber, joined: false,
                     modelID: activeModelID, silenceAtKeyUpMs: silenceAtKeyUpMs,
+                    captureLagMs: captureLagMs, timeline: timeline,
                     handsFree: wasHandsFree, lowLatencyAudio: lowLatencyAudio)
                 return
             }
@@ -3028,9 +3067,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             // finalizer joins that exact polish key (or takes its cached result) and
             // computes the same focus-safe live suffix patch as a full decode.
             let liveTranscript = { [self] () -> Transcriber.Transcript? in
+                let timeline = recorder.captureTimeline
                 guard liveSessionActive, contextMatchesKeyDown, let id = capturedStreamTakeID,
+                      timeline.isCurrent(at: ProcessInfo.processInfo.systemUptime, maxAge: maxCaptureAge),
                       let transcript = speculation.coveredTranscript(
-                        take: id, timeline: recorder.captureTimeline, screenVersion: screenVocabBox.snapshot().version,
+                        take: id, timeline: timeline, screenVersion: screenVocabBox.snapshot().version,
                         stopSilenceSeconds: requiredStopSilence, maxUncoveredSeconds: Self.maxSpeculationUncoveredSeconds),
                       currentFrontBundleID == NSWorkspace.shared.frontmostApplication?.bundleIdentifier
                 else { return nil }
@@ -3078,6 +3119,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                         let started: Date
                         let asrMs: Double
                         var moodAudioSamples: [Float]? = nil
+                        var clipAudio = DictationAudioStore.Audio.segments(rawSegments)
                         if let reusable {
                             started = Date()
                             transcript = reusable
@@ -3106,6 +3148,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                             if MeetingEmotionAnalyzer.isModelCached && audioSeconds >= 0.8 {
                                 moodAudioSamples = samples
                             }
+                            clipAudio = .samples16k(samples)
                             try await loadTask?.value
                             started = Date()
                             transcript = try await fallbackTranscriber.transcribe(samples, plan: screen?.plan, names: self.dictationNames)
@@ -3190,6 +3233,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                             asrMs: asrMs,
                             formatMs: formatMs,
                             silenceAtKeyUpMs: silenceAtKeyUpMs,
+                            captureLagMs: captureLagMs,
                             handsFree: wasHandsFree,
                             lowLatencyAudio: lowLatencyAudio)
 
@@ -3272,6 +3316,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                             screen: screen, audioForMood: moodAudioSamples,
                             rawSegmentsForMood: moodAudioSamples == nil && audioSeconds >= 0.8 &&
                                 MeetingEmotionAnalyzer.isModelCached ? rawSegments : nil,
+                            clipAudio: { [clipAudio] in clipAudio },
                             preDelivered: preDeliveredLive)
                     } catch is CancellationError {
                         self.liveTyper.cancel()
@@ -3318,16 +3363,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                         let screenVer = self.screenVocabBox.snapshot().version
                         if let spec = self.speculation.result(take: takeID),
                             spec.screenVersion == screenVer,
-                            SpeculationBox.canAccept(
+                            SpeculationBox.canDeliver(
                                 spec: spec, take: takeID, timeline: curTimeline,
                                 stopSilenceSeconds: requiredStopSilence,
-                                maxUncoveredSeconds: Self.maxSpeculationUncoveredSeconds)
+                                maxUncoveredSeconds: Self.maxSpeculationUncoveredSeconds,
+                                now: ProcessInfo.processInfo.systemUptime, maxCaptureAge: self.maxCaptureAge)
                         {
                             self.speculation.seal(take: takeID)
                             self.deliverSpeculation(
                                 spec, takeID: takeID, keyUpAt: keyUpAt, targetFocus: targetFocus,
                                 streamTranscriber: capturedStreamTranscriber, joined: true,
                                 modelID: activeModelID, silenceAtKeyUpMs: silenceAtKeyUpMs,
+                                captureLagMs: captureLagMs, timeline: curTimeline,
                                 handsFree: wasHandsFree, lowLatencyAudio: lowLatencyAudio)
                             return
                         }
@@ -3348,7 +3395,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     private func deliverSpeculation(
         _ spec: SpeculationBox.Result, takeID: UInt64, keyUpAt: Date, targetFocus: Inserter.FocusSnapshot?,
         streamTranscriber: Transcriber?, joined: Bool, modelID: String,
-        silenceAtKeyUpMs: Double?, handsFree: Bool, lowLatencyAudio: Bool
+        silenceAtKeyUpMs: Double?, captureLagMs: Double?, timeline: Recorder.CaptureTimeline,
+        handsFree: Bool, lowLatencyAudio: Bool
     ) {
         if liveTyper.isListeningOrActive {
             liveTyper.cancel()
@@ -3357,22 +3405,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         let audioSeconds = recorder.recordedSeconds
         let capturedScreen = screenVocabulary
         screenVocabulary = nil
-        let telemetry = HistoryTelemetry(
-            model: modelID,
-            path: joined ? "speculative_join" : "speculative_hit",
-            tailMs: 0,
-            asrMs: 0,
-            formatMs: 0,
-            speculateMs: Double(spec.ms),
-            silenceAtKeyUpMs: silenceAtKeyUpMs,
-            handsFree: handsFree,
-            lowLatencyAudio: lowLatencyAudio)
+        let telemetry = SpeculationBox.telemetry(
+            for: spec, timeline: timeline, joined: joined, model: modelID,
+            silenceAtKeyUpMs: silenceAtKeyUpMs, captureLagMs: captureLagMs,
+            handsFree: handsFree, lowLatencyAudio: lowLatencyAudio)
         let shouldTagMood = MeetingEmotionAnalyzer.isModelCached && audioSeconds >= 0.8
         deliver(
             spec.text, raw: spec.raw, audioSeconds: audioSeconds, transcribeMs: 0,
             keyUpAt: keyUpAt, targetFocus: targetFocus, telemetry: telemetry, trace: spec.trace,
             screen: capturedScreen,
-            lazyRawSegmentsForMood: shouldTagMood ? { [weak self] in self?.recorder.snapshotRaw().segments } : nil)
+            lazyRawSegmentsForMood: shouldTagMood ? { [weak self] in self?.recorder.snapshotRaw().segments } : nil,
+            // Read before `discard()` below; the snapshot shares the recorder's buffers, no copy.
+            clipAudio: { [weak self] in (self?.recorder.snapshotRaw().segments).map { .segments($0) } })
 
         // Log, tear down capture, and retire the live stream strictly AFTER Cmd+V has been posted!
         let readyMs = Self.milliseconds(since: keyUpAt)
@@ -3471,6 +3515,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         screen: ScreenVocabulary? = nil, audioForMood: [Float]? = nil,
         rawSegmentsForMood: [(samples: [Float], sampleRate: Double)]? = nil,
         lazyRawSegmentsForMood: (() -> [(samples: [Float], sampleRate: Double)]?)? = nil,
+        clipAudio: (() -> DictationAudioStore.Audio?)? = nil,
         preDelivered: PreDeliveredLive? = nil
     ) {
         // Return commits whatever was on screen. Never target a fresh composer, even
@@ -3579,17 +3624,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                 format: "%d chars from %.1f s of audio in %d ms (%.1f ms from key-up, insert %.1f ms, %@) → %@%@",
                 text.count, audioSeconds, transcribeMs, keyUpTotalMs, insertMs,
                 telemetry.path ?? "unknown", delivery.rawValue, sent ? ", sent" : ""))
-        var historyTimestamp: String? = nil
-        if config.history {
-            var enriched = telemetry
-            enriched.keyUpMs = keyUpTotalMs
-            enriched.insertMs = insertMs
-            enriched.appBundleID = sendBundleID
-            enriched.sent = sent
-            historyTimestamp = History.append(
-                text: text, raw: raw, audioSeconds: audioSeconds, transcribeMs: Double(transcribeMs),
-                delivery: delivery.rawValue, telemetry: enriched, rawBeforePolish: trace.polishedFrom)
-        }
+        var enriched = telemetry
+        enriched.keyUpMs = keyUpTotalMs
+        enriched.insertMs = insertMs
+        enriched.appBundleID = sendBundleID
+        enriched.sent = sent
+        // The text is already pasted; the clip is only named here and encoded in the background.
+        // Under Ambient's Privacy Mute, or with Ambient encrypted, no plain audio is kept.
+        let historyTimestamp = History.record(
+            keepsHistory: config.history,
+            text: text, raw: raw, audioSeconds: audioSeconds, transcribeMs: Double(transcribeMs),
+            delivery: delivery.rawValue, telemetry: enriched, rawBeforePolish: trace.polishedFrom,
+            audio: keepsDictationClips ? clipAudio : nil)
         // Tag dictation mood & optional Voice ID speaker verification asynchronously off the hot path.
         // `dictation.analyzed` fires from the same detached task, after the tags land.
         let analyzedHook = hookEngine.wantsEvent(.dictationAnalyzed, historyEnabled: config.history)
@@ -4810,6 +4856,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                 guard let self else { return }
                 if !snapshot.isActivelyListening || snapshot.isDeferredByThermalOrBattery {
                     self.ambientSearch?.reset()
+                }
+                // Privacy Mute coming on also drops a dictation clip that is still being encoded.
+                if snapshot.isPrivacyMuted, self.store?.ambientSnapshot.isPrivacyMuted != true {
+                    DictationAudioStore.cancelPending()
                 }
                 if self.store?.ambientSnapshot != snapshot {
                     self.store?.ambientSnapshot = snapshot
@@ -6949,7 +6999,10 @@ final class SpeculationBox: @unchecked Sendable {
         var coveredEndSeconds: Double
         let raw: String
         let text: String
+        /// Recognition plus formatting, both done before key-up.
         let ms: Int
+        /// The recognition part of `ms`.
+        var asrMs: Int = 0
         var trace = DictationTrace.none
         var screenVersion: Int = 0
     }
@@ -6987,6 +7040,43 @@ final class SpeculationBox: @unchecked Sendable {
         spec.take == take && !spec.text.isEmpty && coversSpeech(
             through: spec.coveredEndSeconds, timeline: timeline,
             stopSilenceSeconds: stopSilenceSeconds, maxUncoveredSeconds: maxUncoveredSeconds)
+    }
+
+    /// What a key-up may paste: `canAccept`, on a recorder whose newest buffer is at most
+    /// `maxCaptureAge` old. `canAccept` alone proves the speculation covers every buffer
+    /// delivered so far; speech after the newest buffer has not moved `loudEndSeconds` yet,
+    /// and a hit discards the recorder.
+    static func canDeliver(
+        spec: Result, take: UInt64, timeline: Recorder.CaptureTimeline,
+        stopSilenceSeconds: Double, maxUncoveredSeconds: Double,
+        now: TimeInterval, maxCaptureAge: TimeInterval
+    ) -> Bool {
+        timeline.isCurrent(at: now, maxAge: maxCaptureAge) && canAccept(
+            spec: spec, take: take, timeline: timeline,
+            stopSilenceSeconds: stopSilenceSeconds, maxUncoveredSeconds: maxUncoveredSeconds)
+    }
+
+    /// The history record of a delivered speculation. `tailMs`, `asrMs` and `formatMs` are what
+    /// key-up waited for, which is nothing; the work itself happened earlier and is recorded as
+    /// `speculateMs` with its recognition share in `speculateAsrMs`. `speculateUncoveredMs` is
+    /// the captured audio the recognizer never heard, which only the loudness gate called silence.
+    static func telemetry(
+        for spec: Result, timeline: Recorder.CaptureTimeline, joined: Bool, model: String,
+        silenceAtKeyUpMs: Double?, captureLagMs: Double?, handsFree: Bool, lowLatencyAudio: Bool
+    ) -> HistoryTelemetry {
+        HistoryTelemetry(
+            model: model,
+            path: joined ? "speculative_join" : "speculative_hit",
+            tailMs: 0,
+            asrMs: 0,
+            formatMs: 0,
+            speculateMs: Double(spec.ms),
+            speculateAsrMs: Double(spec.asrMs),
+            speculateUncoveredMs: max(0, timeline.totalSeconds - spec.coveredEndSeconds) * 1000.0,
+            silenceAtKeyUpMs: silenceAtKeyUpMs,
+            captureLagMs: captureLagMs,
+            handsFree: handsFree,
+            lowLatencyAudio: lowLatencyAudio)
     }
 
     private static func coversSpeech(
@@ -7074,7 +7164,7 @@ final class SpeculationBox: @unchecked Sendable {
     /// LLM was running.
     func storePolish(
         take: UInt64, loudEnd: Double, coveredEnd: Double, raw: String, text: String, ms: Int,
-        trace: DictationTrace = .none, screenVersion: Int = 0, acoustic: [String: Float] = [:]
+        asrMs: Int = 0, trace: DictationTrace = .none, screenVersion: Int = 0, acoustic: [String: Float] = [:]
     ) {
         lock.lock(); defer { lock.unlock() }
         if let cur = latestASR, cur.take == take {
@@ -7084,11 +7174,11 @@ final class SpeculationBox: @unchecked Sendable {
             let effectiveCovered = max(coveredEnd, cur.coveredEnd)
             latest = Result(
                 take: take, loudEndAtSpec: loudEnd, coveredEndSeconds: effectiveCovered, raw: raw,
-                text: text, ms: ms, trace: trace, screenVersion: screenVersion)
+                text: text, ms: ms, asrMs: asrMs, trace: trace, screenVersion: screenVersion)
         } else {
             latest = Result(
                 take: take, loudEndAtSpec: loudEnd, coveredEndSeconds: coveredEnd, raw: raw,
-                text: text, ms: ms, trace: trace, screenVersion: screenVersion)
+                text: text, ms: ms, asrMs: asrMs, trace: trace, screenVersion: screenVersion)
         }
         if let p = pending, p.take == take, p.coveredEnd <= coveredEnd + 1e-6 {
             pending = nil

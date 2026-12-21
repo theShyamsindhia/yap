@@ -64,8 +64,8 @@ public final class YapKeyboardSurfaceController: UIViewController {
 
         view.addSubview(deck)
         view.addSubview(overlay)
-        for layer in [hosting.view, deck, overlay] as [UIView] {
-            layer.frame = view.bounds
+        for layer in layers {
+            fit(layer, to: view.bounds)
             layer.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         }
 
@@ -76,6 +76,43 @@ public final class YapKeyboardSurfaceController: UIViewController {
             .sink { [weak self] isActive in
                 self?.setDeckActive(isActive)
             }
+    }
+
+    /// The three layers, bottom to top.
+    private var layers: [UIView] {
+        [hosting.view, deck, overlay]
+    }
+
+    /// Every layer is exactly this view's bounds after every layout pass.
+    ///
+    /// The autoresizing masks already keep them there while the view is resized. This
+    /// does not rely on that: a keyboard is laid out more than once before its host has
+    /// given it its width, and a layer left at a stale size shows as a keyboard with no
+    /// keys. Sizes and centers, not constraints: nothing here can then be at odds with the
+    /// height the keyboard asks its host for.
+    public override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        let bounds = view.bounds
+        for layer in layers {
+            fit(layer, to: bounds)
+        }
+    }
+
+    /// Gives `layer` the size of `bounds` and puts it in the middle of them.
+    ///
+    /// Through its own `bounds` and `center`, never its `frame`. A frame is the box around
+    /// a view after its transform, and UIKit leaves it undefined under any transform but
+    /// the identity: setting one on a layer that is scaled gives the layer a size that is
+    /// not the one asked for, and the keys are then laid out for a width the keyboard
+    /// does not have. The size and the center mean the same under every transform.
+    private func fit(_ layer: UIView, to bounds: CGRect) {
+        if layer.bounds.size != bounds.size {
+            layer.bounds.size = bounds.size
+        }
+        let center = CGPoint(x: bounds.midX, y: bounds.midY)
+        if layer.center != center {
+            layer.center = center
+        }
     }
 
     private func setDeckActive(_ isActive: Bool) {

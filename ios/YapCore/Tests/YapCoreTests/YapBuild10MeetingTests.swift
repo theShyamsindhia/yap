@@ -1394,7 +1394,9 @@ final class YapBuild10MeetingTests: XCTestCase {
         XCTAssertFalse(onDisk(files).contains("notes.txt"))
         XCTAssertFalse(onDisk(files).contains("orphan.sig"))
         XCTAssertEqual(try? Data(contentsOf: files.coverURL(for: "h")), Data("h2".utf8))
-        // Nothing of a cover is left where it was written first, made or not.
+        // Nothing of a cover is left under the name it was written under first, made or
+        // not: not next to the covers, and not in the temporary directory, where it is
+        // no longer written at all.
         let unique = "staged-" + UUID().uuidString
         _ = await files.make(meetingID: unique, signature: "s", record: "0:s:#000000:#111111:#222222") { Data("u".utf8) }
         let late = files.token(for: unique)
@@ -1403,7 +1405,108 @@ final class YapBuild10MeetingTests: XCTestCase {
         let staged = try FileManager.default.contentsOfDirectory(atPath: FileManager.default.temporaryDirectory.path)
             .filter { $0.contains(unique) }
         XCTAssertEqual(staged, [])
-        XCTAssertFalse(onDisk(files).contains(unique + ".jpg"))
+        XCTAssertEqual(onDisk(files).filter { $0.contains(unique) }, [])
+        XCTAssertEqual(onDisk(files).filter { $0.hasSuffix(".part") }, [])
+
+        // A picture left on its way in by a run that ended first is cleared out. One
+        // that is on its way in now is not.
+        let left = files.directory.appendingPathComponent("gone-\(UUID().uuidString).part")
+        let arriving = files.directory.appendingPathComponent("coming-\(UUID().uuidString).part")
+        for file in [left, arriving] {
+            try Data("half".utf8).write(to: file)
+        }
+        try FileManager.default.setAttributes(
+            [.modificationDate: Date(timeIntervalSinceNow: -2 * YapMeetingCoverFiles.stagedLifetime)], ofItemAtPath: left.path
+        )
+        _ = await files.make(meetingID: "h", signature: "s3", record: "0:s3:#000000:#111111:#222222") { Data("h3".utf8) }
+        XCTAssertFalse(onDisk(files).contains(left.lastPathComponent))
+        XCTAssertTrue(onDisk(files).contains(arriving.lastPathComponent))
+        // And it is not counted as a cover.
+        XCTAssertEqual(files.count(), onDisk(files).filter { $0.hasSuffix(".jpg") }.count)
+    }
+
+    func testAPictureThatCannotBePutInPlaceIsNoCoverAndIsNotWrittenAnotherWay() async throws {
+        let (directory, cleanup) = makeCoverDirectory()
+        defer { cleanup() }
+        // Where each picture was when it was to be put in place, and whether it may be.
+        let asked = OSAllocatedUnfairLockBox<[(from: String, to: String)]>([])
+        let fails = OSAllocatedUnfairLockBox(false)
+        let files = YapMeetingCoverFiles(directory: directory, place: { from, to in
+            asked.set { $0.append((from, to)) }
+            return fails.get() ? -1 : rename(from, to)
+        })
+        let first = await files.make(meetingID: "iphone-a", signature: "s1", record: "0:s1:#000000:#111111:#222222") { Data("first".utf8) }
+        XCTAssertEqual(first, files.coverURL(for: "iphone-a"))
+        // Written next to where it goes, on the same volume, and complete by then.
+        let placed = try XCTUnwrap(asked.get().first)
+        XCTAssertEqual(placed.to, files.coverURL(for: "iphone-a").path)
+        XCTAssertEqual(URL(fileURLWithPath: placed.from).deletingLastPathComponent().standardizedFileURL.path,
+                       directory.standardizedFileURL.path)
+        XCTAssertTrue(placed.from.hasSuffix(".part"))
+        XCTAssertEqual(onDisk(files), ["iphone-a.jpg", "iphone-a.sig"])
+
+        // The next one cannot be put in place. There is no other way in: the cover that
+        // was there is still the cover, and nothing of the new picture stays.
+        fails.set { $0 = true }
+        let second = await files.make(meetingID: "iphone-a", signature: "s2", record: "0:s2:#000000:#111111:#222222") { Data("second".utf8) }
+        XCTAssertNil(second)
+        XCTAssertEqual(asked.get().count, 2)
+        XCTAssertEqual(onDisk(files), ["iphone-a.jpg", "iphone-a.sig"])
+        XCTAssertEqual(try? Data(contentsOf: files.coverURL(for: "iphone-a")), Data("first".utf8))
+        XCTAssertEqual(files.record(for: "iphone-a"), "0:s1:#000000:#111111:#222222")
+        // A meeting with no cover yet has none after it, either.
+        let other = await files.make(meetingID: "iphone-b", signature: "s1", record: "0:s1:#000000:#111111:#222222") { Data("b".utf8) }
+        XCTAssertNil(other)
+        XCTAssertEqual(onDisk(files), ["iphone-a.jpg", "iphone-a.sig"])
+        XCTAssertNil(files.record(for: "iphone-b"))
+        let pending = await files.pendingCount()
+        XCTAssertEqual(pending, 0)
+
+        // A picture in place whose line could not be written is taken away again: it
+        // would be told by the line of the picture before it.
+        fails.set { $0 = false }
+        let line = files.recordURL(for: "iphone-c")
+        try FileManager.default.createDirectory(at: line.appendingPathComponent("in the way"), withIntermediateDirectories: true)
+        let unsigned = await files.make(meetingID: "iphone-c", signature: "s1", record: "0:s1:#000000:#111111:#222222") { Data("c".utf8) }
+        XCTAssertNil(unsigned)
+        XCTAssertEqual(onDisk(files), ["iphone-a.jpg", "iphone-a.sig"])
+        XCTAssertNil(files.record(for: "iphone-c"))
+        fails.set { $0 = true }
+
+        // Nor when the picture cannot be written at all: the directory's place is taken
+        // by a file.
+        let (blocked, cleanupBlocked) = makeCoverDirectory()
+        defer { cleanupBlocked() }
+        try FileManager.default.createDirectory(at: blocked.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("not a directory".utf8).write(to: blocked)
+        let reached = OSAllocatedUnfairLockBox(0)
+        let nowhere = YapMeetingCoverFiles(directory: blocked, place: { from, to in
+            reached.set { $0 += 1 }
+            return rename(from, to)
+        })
+        let none = await nowhere.make(meetingID: "iphone-a", signature: "s1", record: "0:s1:#000000:#111111:#222222") { Data("a".utf8) }
+        XCTAssertNil(none)
+        XCTAssertEqual(reached.get(), 0)
+        XCTAssertEqual(try? Data(contentsOf: blocked), Data("not a directory".utf8))
+
+        // Once it can be put in place again, it is.
+        fails.set { $0 = false }
+        let third = await files.make(meetingID: "iphone-a", signature: "s2", record: "0:s2:#000000:#111111:#222222") { Data("third".utf8) }
+        XCTAssertEqual(third, files.coverURL(for: "iphone-a"))
+        XCTAssertEqual(try? Data(contentsOf: files.coverURL(for: "iphone-a")), Data("third".utf8))
+        XCTAssertEqual(files.record(for: "iphone-a"), "0:s2:#000000:#111111:#222222")
+        XCTAssertEqual(onDisk(files), ["iphone-a.jpg", "iphone-a.sig"])
+
+        // The picture's bytes are written before `disk` is taken and never after, and
+        // under a name in the covers' own directory.
+        let source = code(try source("YapCore/Sources/YapCore/YapMeetingCoverFiles.swift"))
+        let write = block(in: source, from: "private nonisolated func write(_ data: Data, record: String, name: String, token: Token) -> URL? {")
+        let heldAt = try XCTUnwrap(write.range(of: "disk.withLock"))
+        XCTAssertEqual(write.components(separatedBy: "data.write(").count, 2)
+        XCTAssertTrue(write[..<heldAt.lowerBound].contains("try data.write(to: staged)"))
+        XCTAssertFalse(write[heldAt.lowerBound...].contains("data.write("))
+        XCTAssertTrue(write.contains("let staged = directory.appendingPathComponent("))
+        XCTAssertFalse(source.contains("temporaryDirectory"))
     }
 
     /// Stops the pruning where the test says, after it has read the directory, and
@@ -1544,7 +1647,7 @@ final class YapBuild10MeetingTests: XCTestCase {
         let heldAt = try XCTUnwrap(write.range(of: "disk.withLock"))
         XCTAssertLessThan(stagedAt.lowerBound, heldAt.lowerBound)
         XCTAssertTrue(write[heldAt.lowerBound...].contains("guard ledger.isCurrent(token, name) else { return nil }"))
-        XCTAssertTrue(write[heldAt.lowerBound...].contains("rename(staged.path, url.path)"))
+        XCTAssertTrue(write[heldAt.lowerBound...].contains("guard place(staged.path, url.path) == 0 else { return nil }"))
         // What is known of a cover is not read from disk under the lock a removal takes.
         let record = block(in: source, from: "func record(_ name: String, read: () -> String?) -> String? {")
         let read = try XCTUnwrap(record.range(of: "let found = read()"))

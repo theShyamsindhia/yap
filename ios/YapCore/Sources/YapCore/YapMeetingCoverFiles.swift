@@ -20,8 +20,10 @@ import Foundation
 /// A cover asked for after a removal has a new token, and is drawn and kept.
 ///
 /// `remove` is called on the main thread, so what it can wait for is small: a look at a
-/// token and a rename, or the removal of one cover. The picture is written out of the
-/// way before that, and the directory is gone through with nothing held at all.
+/// token and a rename, or the removal of one cover. The picture is written under another
+/// name before that, in the same directory, and is never written while a removal could
+/// be waiting: if it cannot be put in place with a rename there is no cover. The
+/// directory is gone through with nothing held at all.
 ///
 /// The directory is kept under `maxImages` covers and `maxBytes`. The covers named to
 /// `keep` are never the ones that go: whoever composes covers unasked names the ones it
@@ -34,6 +36,12 @@ public actor YapMeetingCoverFiles {
     /// How many covers `keep` holds on to at most: half of what there is room for, so
     /// there is always something else to remove.
     public static let maxKept = maxImages / 2
+    /// What a picture is called until it is put in place: `<meeting>-<uuid>.part`, next
+    /// to where it goes, so putting it there never crosses a volume.
+    static let stagedExtension = "part"
+    /// How long a picture can be on its way in. One found older than this was left by a
+    /// run that ended before it got there, and is cleared out.
+    static let stagedLifetime: TimeInterval = 600
 
     public nonisolated let directory: URL
     private nonisolated let imageLimit: Int
@@ -45,6 +53,8 @@ public actor YapMeetingCoverFiles {
     /// For the tests: called when the directory has been read and before anything is
     /// removed from it.
     private nonisolated let pruneScanned: (@Sendable () -> Void)?
+    /// Puts a written picture in place: `rename`, except in the tests. Zero when it did.
+    private nonisolated let place: @Sendable (String, String) -> Int32
     private var flights: [String: Flight] = [:]
     /// The cover being drawn, or the last one that was. One at a time, in the order they
     /// were asked for: a list of forty meetings is not forty megapixel canvases at once,
@@ -155,14 +165,23 @@ public actor YapMeetingCoverFiles {
         imageLimit = Self.maxImages
         byteLimit = Self.maxBytes
         pruneScanned = nil
+        place = { rename($0, $1) }
     }
 
-    /// For the tests: a directory with less room, and a look at the pruning.
-    init(directory: URL, maxImages: Int, maxBytes: Int = YapMeetingCoverFiles.maxBytes, pruneScanned: (@Sendable () -> Void)? = nil) {
+    /// For the tests: a directory with less room, a look at the pruning, and a picture
+    /// that cannot be put in place.
+    init(
+        directory: URL,
+        maxImages: Int = YapMeetingCoverFiles.maxImages,
+        maxBytes: Int = YapMeetingCoverFiles.maxBytes,
+        pruneScanned: (@Sendable () -> Void)? = nil,
+        place: (@Sendable (String, String) -> Int32)? = nil
+    ) {
         self.directory = directory
         imageLimit = max(1, maxImages)
         byteLimit = max(1, maxBytes)
         self.pruneScanned = pruneScanned
+        self.place = place ?? { rename($0, $1) }
     }
 
     // MARK: - Names
@@ -294,28 +313,36 @@ public actor YapMeetingCoverFiles {
     private nonisolated func write(_ data: Data, record: String, name: String, token: Token) -> URL? {
         guard ledger.isCurrent(token, name) else { return nil }
         let fileManager = FileManager.default
-        // The picture is the large part, and is written somewhere else first: putting
-        // it in place is then a rename, which is all `remove` can find itself behind.
-        let staged = fileManager.temporaryDirectory
-            .appendingPathComponent("yap-cover-\(name)-\(UUID().uuidString).jpg", isDirectory: false)
-        let isStaged = (try? data.write(to: staged)) != nil
-        defer {
-            if isStaged { try? fileManager.removeItem(at: staged) }
+        // The picture is the large part, and is written under another name first, in the
+        // directory it is for: putting it in place is then a rename within one volume,
+        // which is all `remove` can find itself behind. A picture that cannot be written
+        // there, or cannot be put in place, is no cover. It is never written with `disk`
+        // held.
+        let staged = directory.appendingPathComponent(
+            "\(name)-\(UUID().uuidString).\(Self.stagedExtension)", isDirectory: false
+        )
+        // Whatever comes of it: in place it is no longer under this name.
+        defer { try? fileManager.removeItem(at: staged) }
+        do {
+            try fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
+            try data.write(to: staged)
+        } catch {
+            return nil
         }
         return disk.withLock {
             guard ledger.isCurrent(token, name) else { return nil }
             let url = directory.appendingPathComponent(name + ".jpg", isDirectory: false)
+            let line = directory.appendingPathComponent(name + ".sig", isDirectory: false)
+            // Over the cover that was there, in one step. If that fails, the cover that
+            // was there is still the cover.
+            guard place(staged.path, url.path) == 0 else { return nil }
             do {
-                try fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
-                // Over the cover that was there, in one step. Staged on another volume,
-                // or not at all: written where it goes.
-                if !isStaged || rename(staged.path, url.path) != 0 {
-                    try data.write(to: url, options: .atomic)
-                }
-                try Data(record.utf8).write(
-                    to: directory.appendingPathComponent(name + ".sig", isDirectory: false), options: .atomic
-                )
+                try Data(record.utf8).write(to: line, options: .atomic)
             } catch {
+                // The new picture next to the old one's line would be told wrong.
+                try? fileManager.removeItem(at: url)
+                try? fileManager.removeItem(at: line)
+                ledger.forgetRecord(name)
                 return nil
             }
             ledger.setRecord(record, name, under: token)
@@ -398,6 +425,12 @@ public actor YapMeetingCoverFiles {
             case "sig":
                 // A signature with no picture says nothing. Looked at again when it goes.
                 strays.append(file)
+            case Self.stagedExtension:
+                // A picture on its way in, unless it has been for too long.
+                let written = (try? file.resourceValues(forKeys: Set(keys)))?.contentModificationDate ?? .distantPast
+                if written < Date(timeIntervalSinceNow: -Self.stagedLifetime) {
+                    strays.append(file)
+                }
             default:
                 // Nothing but covers belongs here.
                 strays.append(file)

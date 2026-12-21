@@ -8,10 +8,12 @@ import Foundation
 /// this iPhone listens. The photo is kept with what this iPhone is recording, and goes to
 /// the Mac, which files it with what the Mac is recording.
 ///
-/// Nothing here knows whether a photo can reach the Mac at all. Whoever asks leaves the
-/// Mac out (`remoteMacMode: nil`) when photos stay on this iPhone: Privacy Lock, "Sync
-/// Visual Captures to Paired Mac" off, or a session on a Mac that is not the one photos
-/// go to.
+/// The Mac is part of it only when a photo taken now really goes to what the Mac is
+/// recording. `effectiveRemoteSession` decides that, once, for everything the camera says
+/// and does about the Mac: the pill at the top, the line under "Saved", and whether the
+/// camera opens on Whiteboard. Make a destination from a session with
+/// `init(localMeetingTitle:isLocalAmbient:remoteSession:)` and the answer cannot differ
+/// between them.
 public struct YapCaptureDestination: Equatable, Sendable {
     /// The title of the meeting being recorded on this iPhone. `nil` when there is none; an
     /// empty title is a meeting all the same.
@@ -33,6 +35,47 @@ public struct YapCaptureDestination: Equatable, Sendable {
         self.isLocalAmbient = isLocalAmbient
         self.remoteMacMode = remoteMacMode
         self.remoteMacTitle = remoteMacTitle
+    }
+
+    /// What is being recorded here, and on the Mac when `remoteSession` is one that
+    /// counts. Pass what `effectiveRemoteSession` returned, never a session as it was
+    /// found.
+    public init(localMeetingTitle: String?, isLocalAmbient: Bool, remoteSession: YapRemoteMacSession?) {
+        self.init(
+            localMeetingTitle: localMeetingTitle,
+            isLocalAmbient: isLocalAmbient,
+            remoteMacMode: remoteSession?.status.mode,
+            remoteMacTitle: remoteSession?.macName
+        )
+    }
+
+    /// The Mac's session, when a photo taken now goes to it, and `nil` otherwise. All of
+    /// these must hold:
+    ///
+    /// - the Mac is recording something (a meeting or Ambient, not idle),
+    /// - that is what it said just now: a session remembered from before a poll that
+    ///   failed (`isStale`) may be over,
+    /// - the Mac is the Primary Sync Mac, the only one photos go to,
+    /// - Privacy Lock is off, and
+    /// - "Sync Visual Captures to Paired Mac" is on.
+    ///
+    /// The one place this is decided. The pill at the top of the camera, the line under
+    /// "Saved" and the mode the camera opens on all go by it, so the camera never names a
+    /// Mac a photo will not reach, and never opens on Whiteboard for a meeting that may
+    /// have ended.
+    public static func effectiveRemoteSession(
+        _ session: YapRemoteMacSession?,
+        primaryMacID: UUID?,
+        privacyLockEnabled: Bool,
+        mediaSyncEnabled: Bool
+    ) -> YapRemoteMacSession? {
+        guard let session,
+              session.status.mode.isActive,
+              !session.isStale,
+              let primaryMacID, session.macID == primaryMacID,
+              !privacyLockEnabled,
+              mediaSyncEnabled else { return nil }
+        return session
     }
 
     public var hasLocalMeeting: Bool {

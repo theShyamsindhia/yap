@@ -14,9 +14,12 @@ import YapCore
 /// goes once the lock is off.
 ///
 /// A photo that is undone or deleted here is taken back from the Mac as well (`DELETE
-/// /v1/media/<id>`, `deleteRemote`), when the Mac may have it. One that is deleted while it
-/// is on its way is taken back as soon as that upload has ended. A Mac out of reach, or one
-/// from before photos could be taken back, keeps its copy: this is asked once.
+/// /v1/media/<id>`, `deleteRemote`), when the Mac may have it. The deletion is written down
+/// at once, whatever Privacy Lock and the photo sync switch say and also while the photo is
+/// still on its way, and stays on disk until the Mac has said the photo is gone
+/// (`YapVisualMediaRemovalQueue`). The Mac is asked as soon as it may be: straight away,
+/// when the upload has ended, when the lock comes off or the switch goes back on, and after
+/// every sync that went through (`takeBackPending`).
 ///
 /// Which photos go and when one is tried again is decided by `YapVisualUploadPlanner`. This
 /// class keeps its own client and reads the pairing from the store and the Keychain, so it
@@ -56,14 +59,18 @@ final class YapVisualMediaSync {
     private var running: Task<Void, Never>?
     private var isUploading = false
     private var uploadAgainWhenDone = false
-    /// The photo being sent right now.
+    /// The photo being sent right now. One deleted meanwhile is not asked for until this
+    /// upload has ended: asked before, the Mac would save the photo after having removed it.
     private(set) var inFlightUploadMomentID: UUID?
-    /// Photos an upload was started for since Yap launched. An upload that broke off may
-    /// have reached the Mac all the same.
-    private var sentMomentIDs = Set<UUID>()
-    /// Photos deleted here while they were on their way. Taken back once that upload ends:
-    /// asked for before it, the Mac would save the photo after having removed it.
-    private var removedWhileInFlight: [UUID: YapVisualMoment] = [:]
+    /// The Macs an upload of each photo was started for since Yap launched. An upload that
+    /// broke off may have reached the Mac all the same.
+    private var sentTo: [UUID: Set<UUID>] = [:]
+    /// The pass that is asking the Mac to drop photos now.
+    private var removalPass: Task<Void, Never>?
+    private var takeBackAgainWhenDone = false
+    /// The Mac refused a removal: it is not asked again before this.
+    private var removalsHeldUntil: Date?
+    private var removalRefusals = 0
 
     init(
         store: YapSharedStore,
@@ -78,6 +85,11 @@ final class YapVisualMediaSync {
     /// Sends what is pending a moment from now. Calls in quick succession share one pass:
     /// a photo that is captioned right after it was taken goes once, with its caption.
     func uploadPendingSoon(after delay: TimeInterval = 4, reason: Reason) {
+        if reason != .retry {
+            // Whatever lets photos go lets the ones that were deleted be taken back: a sync
+            // that went through, the lock coming off. Nothing is sent when none is waiting.
+            takeBackPending()
+        }
         // The planner takes in a sync that went through before it looks at Privacy Lock:
         // the Mac took the token, lock or no lock, and photos go as soon as it is off.
         guard planner.admit(
@@ -114,6 +126,8 @@ final class YapVisualMediaSync {
         scheduled = nil
         running?.cancel()
         uploadAgainWhenDone = false
+        // What is still to be taken back stays written down and goes once the lock is off.
+        removalPass?.cancel()
     }
 
     /// The Primary Sync Mac is another one than it was, or there is none any more, or there
@@ -132,72 +146,146 @@ final class YapVisualMediaSync {
             running?.cancel()
             uploadAgainWhenDone = false
         }
+        if old != new {
+            // What waits is kept by Mac. The pass that was asking the last primary stops,
+            // and the one that is the primary now is asked for what waits for it.
+            removalPass?.cancel()
+            removalsHeldUntil = nil
+            removalRefusals = 0
+            takeBackPending()
+        }
         return sentElsewhere
     }
 
     // MARK: - Taking a Photo Back
 
     /// `moment` was undone or deleted on this iPhone: the Mac's copy goes too, when it may
-    /// have one. Not while Privacy Lock is on or photos are not synced, and never for a
-    /// photo that was not sent: Undo within the wait before an upload costs no request.
+    /// have one.
+    ///
+    /// That it is to be taken back is written down here and now, on disk, whatever Privacy
+    /// Lock and "Sync Visual Captures to Paired Mac" say and whether or not the photo is
+    /// still on its way. Whether the Mac may be asked is decided when it is asked
+    /// (`takeBackPending`), so a lock or a switch that changes in between loses nothing.
+    /// Never for a photo that was not sent: Undo within the wait before an upload costs
+    /// no request.
     func deleteRemote(moment: YapVisualMoment) {
         let isInFlight = inFlightUploadMomentID == moment.id
-        guard YapVisualMediaRemoval.isAllowed(
-            privacyLockEnabled: isPrivacyLockEnabled(),
-            mediaSyncEnabled: isMediaSyncEnabled()
-        ) else {
-            // An upload still under way is not waited for either.
-            removedWhileInFlight[moment.id] = nil
+        // The record is gone, so no upload of it starts after this one.
+        var macs = sentTo.removeValue(forKey: moment.id) ?? []
+        guard isInFlight || YapVisualMediaRemoval.macMayHave(moment, wasSent: !macs.isEmpty) else {
             return
         }
-        guard isInFlight || YapVisualMediaRemoval.macMayHave(moment, wasSent: sentMomentIDs.contains(moment.id)) else {
+        if moment.isSyncedToMac || moment.macReceipt != nil,
+           let primary = store.loadSyncState().primaryMac?.id {
+            // What a photo's record says of the Mac is said of the Primary Sync Mac.
+            macs.insert(primary)
+        }
+        guard !macs.isEmpty else { return }
+        let waiting = store.updatePendingMediaRemovals { queue -> Int in
+            for mac in macs.sorted(by: { $0.uuidString < $1.uuidString }) {
+                queue.record(moment, macID: mac)
+            }
+            return queue.entries.count
+        }
+        // The kind and why it waits, when it does. Never a caption, text or file name.
+        yapLog(.sync, "media.delete_queued", [
+            "kind": moment.kind.rawValue,
+            "in_flight": isInFlight,
+            "locked": isPrivacyLockEnabled(),
+            "sync_on": isMediaSyncEnabled(),
+            "waiting": waiting
+        ])
+        takeBackPending()
+    }
+
+    /// Asks the Primary Sync Mac to drop the photos that were deleted here and that it may
+    /// still have. Nothing is sent when none is waiting, under Privacy Lock, with photo
+    /// sync off, or for a photo whose upload is still running; those wait for the next
+    /// call. Called after a deletion, when an upload of a deleted photo has ended, with
+    /// everything that sends photos (`uploadPendingSoon`), when the photo sync switch goes
+    /// back on, and once when Yap starts.
+    func takeBackPending() {
+        guard removalPass == nil else {
+            // A pass is asking now. It is followed by one more.
+            takeBackAgainWhenDone = true
             return
         }
-        if isInFlight {
-            // The pass asks for it the moment this upload is over.
-            removedWhileInFlight[moment.id] = moment
-            return
-        }
-        let pairing = planner.pairingGeneration
-        Task { @MainActor [weak self] in
-            await self?.sendDelete(of: moment, ids: YapVisualMediaRemoval.ids(for: moment), startedUnder: pairing)
+        takeBackAgainWhenDone = false
+        removalPass = Task { @MainActor [weak self] in
+            await self?.takeBackWhatIsWaiting()
+            guard let self else { return }
+            self.removalPass = nil
+            if self.takeBackAgainWhenDone {
+                self.takeBackPending()
+            }
         }
     }
 
-    /// Asks the Primary Sync Mac to drop its copy of `moment`: the version that was sent,
-    /// and the moment itself (`ids`). Once, with nothing kept for later.
-    private func sendDelete(of moment: YapVisualMoment, ids: [UUID], startedUnder pairing: Int) async {
-        // The lock may have come on, or the Mac been unpaired, since this was asked for.
-        guard planner.isCurrent(pairing), YapVisualMediaRemoval.isAllowed(
-            privacyLockEnabled: isPrivacyLockEnabled(),
-            mediaSyncEnabled: isMediaSyncEnabled()
-        ) else { return }
-        guard let mac = store.loadSyncState().primaryMacAccess(
+    /// One pass: the photo that has waited longest first, one id at a time, each kept
+    /// until the Mac has answered `2xx` or `404` for it.
+    private func takeBackWhatIsWaiting() async {
+        guard !store.loadPendingMediaRemovals().isEmpty else { return }
+        let state = store.loadSyncState()
+        // A Mac that is no longer paired cannot be asked, and what waited for it goes.
+        let forgotten = store.updatePendingMediaRemovals { queue in
+            queue.prune(pairedMacIDs: Set(state.macs.map(\.id)))
+        }
+        if forgotten > 0 {
+            yapLog(.sync, "media.delete_forgotten", ["count": forgotten])
+        }
+        if let held = removalsHeldUntil, Date() < held { return }
+        guard let mac = state.primaryMacAccess(
             tokens: tokens,
             extra: YapSyncEndpoint.parse(extraHost())
         ) else { return }
+        guard store.loadPendingMediaRemovals().next(
+            primaryMacID: mac.macID,
+            privacyLockEnabled: isPrivacyLockEnabled(),
+            mediaSyncEnabled: isMediaSyncEnabled(),
+            inFlightMomentID: inFlightUploadMomentID
+        ) != nil else { return }
+        // The pairing this pass belongs to: a Mac that stops being the primary is not
+        // asked for another photo.
+        let pairing = planner.pairingGeneration
         let background = UIApplication.shared.beginBackgroundTask(withName: "YapMediaDelete")
         defer {
             if background != .invalid {
                 UIApplication.shared.endBackgroundTask(background)
             }
         }
-        var outcomes: [YapMediaDeleteOutcome] = []
-        for id in ids {
-            guard !isPrivacyLockEnabled() else { return }
-            let outcome = await client.deleteOutcome(id: id, candidates: mac.candidates, token: mac.token)
-            outcomes.append(outcome)
-            // Out of reach under one id is out of reach under the next.
-            if outcome == .unreachable { break }
+        // The lock, the switch and the upload under way are looked at again before every
+        // request: any of them may have changed while the last one was out.
+        while !Task.isCancelled, planner.isCurrent(pairing) {
+            guard let attempt = await client.takeBackNext(
+                from: store,
+                mac: mac,
+                privacyLockEnabled: isPrivacyLockEnabled(),
+                mediaSyncEnabled: isMediaSyncEnabled(),
+                inFlightMomentID: inFlightUploadMomentID
+            ) else { return }
+            // The kind and what the Mac answered. Never a caption, text or file name. A Mac
+            // from before photos could be taken back answers `not_found` and keeps its copy.
+            yapLog(.sync, "media.delete", [
+                "kind": attempt.removal.kind,
+                "removed": attempt.outcome == .removed,
+                "outcome": attempt.outcome.diagnosticName,
+                "ids_left": attempt.idsLeft,
+                "waiting": attempt.photosLeft
+            ])
+            switch attempt.outcome {
+            case .removed, .notFound:
+                removalRefusals = 0
+                removalsHeldUntil = nil
+            case .refused:
+                removalRefusals += 1
+                removalsHeldUntil = Date().addingTimeInterval(
+                    YapVisualMediaRemovalQueue.refusalDelay(after: removalRefusals)
+                )
+            case .unreachable:
+                break
+            }
+            if attempt.step == .stop { return }
         }
-        sentMomentIDs.remove(moment.id)
-        // The kind and what the Mac answered. Never a caption, text or file name. A Mac
-        // from before photos could be taken back answers `not_found` and keeps its copy.
-        yapLog(.sync, "media.delete", [
-            "kind": moment.kind.rawValue,
-            "removed": outcomes.contains(.removed),
-            "outcome": outcomes.map(\.diagnosticName).joined(separator: ",")
-        ])
     }
 
     /// Sends every pending photo that is due, oldest first, and marks the ones the Mac saved.
@@ -258,7 +346,7 @@ final class YapVisualMediaSync {
             }
             let startedAt = Date()
             inFlightUploadMomentID = moment.id
-            sentMomentIDs.insert(moment.id)
+            sentTo[moment.id, default: []].insert(mac.macID)
             // Through the store: a private photo that becomes a cover has its day written
             // down before it is sent, and is not sent when that could not be done.
             let result = await client.upload(
@@ -270,18 +358,12 @@ final class YapVisualMediaSync {
             )
             inFlightUploadMomentID = nil
             let outcome = result.outcome
-            if let removed = removedWhileInFlight.removeValue(forKey: moment.id) {
-                // Undone or deleted while it was on its way: the Mac may have saved it just
-                // now, and lets go of it again. The version that went, and the one deleted
-                // if it was changed in between.
-                var ids = YapVisualMediaRemoval.ids(for: moment)
-                for id in YapVisualMediaRemoval.ids(for: removed) where !ids.contains(id) {
-                    ids.append(id)
-                }
-                // On its own, so the photos behind this one are not kept waiting.
-                Task { @MainActor [weak self] in
-                    await self?.sendDelete(of: removed, ids: ids, startedUnder: pairing)
-                }
+            // Undone or deleted while it was on its way: the Mac may have saved it just now.
+            // The version that went joins what was written down at the deletion, before
+            // anything is asked about the lock, the switch or the pairing, and the Mac is
+            // asked now, or as soon as it may be.
+            if store.updatePendingMediaRemovals({ $0.uploadEnded(for: moment, macID: mac.macID) }) {
+                takeBackPending()
             }
             guard planner.isCurrent(pairing) else {
                 // Unpaired meanwhile. Whatever that Mac answered, it is not the Mac's to say.

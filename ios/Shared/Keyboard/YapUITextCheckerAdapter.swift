@@ -58,13 +58,17 @@ public final class YapUITextCheckerAdapter: YapSpellChecking, @unchecked Sendabl
     private var answers: [String: Answer] = [:]
     private var order: [String] = []
     private var resolvedLanguages: [String: String] = [:]
+    /// Monotonic generation bumped on `forget()` so an in-flight background lookup cannot
+    /// repopulate `answers` after a secure-field or disappear wipe.
+    private var cacheGeneration: UInt64 = 0
 
     public init() {}
 
     // MARK: YapSpellChecking
 
     public func isMisspelled(_ word: String, language: String) -> Bool {
-        if let cached = cached(word)?.isMisspelled { return cached }
+        let (cachedAnswer, generation) = cachedWithGeneration(word)
+        if let cached = cachedAnswer?.isMisspelled { return cached }
         let result: Bool? = withChecker { checker, resolved in
             let range = NSRange(location: 0, length: (word as NSString).length)
             let found = checker.rangeOfMisspelledWord(
@@ -73,29 +77,31 @@ public final class YapUITextCheckerAdapter: YapSpellChecking, @unchecked Sendabl
             return found.location != NSNotFound
         } forLanguage: { language }
         guard let result else { return false }
-        remember(word) { $0.isMisspelled = result }
+        remember(word, expectedGeneration: generation) { $0.isMisspelled = result }
         return result
     }
 
     public func guesses(forWord word: String, language: String) -> [String] {
-        if let cached = cached(word)?.guesses { return cached }
+        let (cachedAnswer, generation) = cachedWithGeneration(word)
+        if let cached = cachedAnswer?.guesses { return cached }
         let result: [String]? = withChecker { checker, resolved in
             let range = NSRange(location: 0, length: (word as NSString).length)
             return checker.guesses(forWordRange: range, in: word, language: resolved) ?? []
         } forLanguage: { language }
         guard let result else { return [] }
-        remember(word) { $0.guesses = result }
+        remember(word, expectedGeneration: generation) { $0.guesses = result }
         return result
     }
 
     public func completions(forPartialWord partial: String, language: String) -> [String] {
-        if let cached = cached(partial)?.completions { return cached }
+        let (cachedAnswer, generation) = cachedWithGeneration(partial)
+        if let cached = cachedAnswer?.completions { return cached }
         let result: [String]? = withChecker { checker, resolved in
             let range = NSRange(location: 0, length: (partial as NSString).length)
             return checker.completions(forPartialWordRange: range, in: partial, language: resolved) ?? []
         } forLanguage: { language }
         guard let result else { return [] }
-        remember(partial) { $0.completions = result }
+        remember(partial, expectedGeneration: generation) { $0.completions = result }
         return result
     }
 
@@ -108,9 +114,10 @@ public final class YapUITextCheckerAdapter: YapSpellChecking, @unchecked Sendabl
 
     // MARK: Memory
 
-    /// Forgets every remembered answer. Call when the keyboard goes away.
+    /// Forgets every remembered answer. Call when the keyboard goes away or enters a secure field.
     public func forget() {
         cacheLock.lock()
+        cacheGeneration &+= 1
         answers.removeAll()
         order.removeAll()
         cacheLock.unlock()
@@ -179,15 +186,20 @@ public final class YapUITextCheckerAdapter: YapSpellChecking, @unchecked Sendabl
         return resolved
     }
 
-    private func cached(_ word: String) -> Answer? {
+    private func cachedWithGeneration(_ word: String) -> (Answer?, UInt64) {
         cacheLock.lock()
         defer { cacheLock.unlock() }
-        return answers[word]
+        return (answers[word], cacheGeneration)
     }
 
-    private func remember(_ word: String, _ update: (inout Answer) -> Void) {
+    private func remember(
+        _ word: String,
+        expectedGeneration: UInt64,
+        _ update: (inout Answer) -> Void
+    ) {
         cacheLock.lock()
         defer { cacheLock.unlock() }
+        guard cacheGeneration == expectedGeneration else { return }
         var answer = answers[word] ?? Answer()
         update(&answer)
         if answers[word] == nil {

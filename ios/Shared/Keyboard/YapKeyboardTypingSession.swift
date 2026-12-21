@@ -385,7 +385,9 @@ public final class YapKeyboardTypingSession: ObservableObject {
     /// the first Space or punctuation press never stalls the main thread on cold init.
     /// Does nothing when the voice-only keyboard is active.
     public func prewarmSpellChecker() {
-        guard isDeckActive, settings.checkSpelling || settings.autoCorrection || settings.predictiveBar else {
+        guard isDeckActive,
+              !coordinator.traits.isSecureTextEntry,
+              settings.checkSpelling || settings.autoCorrection || settings.predictiveBar else {
             return
         }
         let checker = self.checker
@@ -490,6 +492,10 @@ public final class YapKeyboardTypingSession: ObservableObject {
         if fieldChanged { field = newField }
 
         let traits = Self.effectiveTraits(newField.traits, settings: settings)
+        if traits.isSecureTextEntry {
+            newestGeneration.invalidate()
+            checker.forget()
+        }
         let result: YapTypingResult
         if documentChanged {
             result = coordinator.handleDocumentChanged(traits: traits, now: now)

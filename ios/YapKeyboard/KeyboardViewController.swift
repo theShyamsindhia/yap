@@ -59,6 +59,11 @@ final class KeyboardExtensionViewModel: ObservableObject {
     private var preferencesReloadInFlight = false
     private var settingsReloadInFlight = false
     private var warmthCheckInFlight = false
+    /// Monotonic main-actor generation counters so an older queued `ioQueue` read can
+    /// never overwrite a newer synchronous notification read or local write.
+    private var settingsGeneration: UInt64 = 0
+    private var keyboardPreferencesGeneration: UInt64 = 0
+    private var idlePhaseGeneration: UInt64 = 0
     private var activeRequest: YapKeyboardPendingRequest?
     private var lastHandledFinalId: UUID?
     private var undo = YapKeyboardUndoStack()
@@ -224,6 +229,7 @@ final class KeyboardExtensionViewModel: ObservableObject {
         if minimumInterval > 0 {
             guard !settingsReloadInFlight else { return }
             settingsReloadInFlight = true
+            let generation = settingsGeneration
             let store = self.store
             ioQueue.async { [weak self] in
                 let loaded = store.loadSettings()
@@ -231,12 +237,14 @@ final class KeyboardExtensionViewModel: ObservableObject {
                     MainActor.assumeIsolated {
                         guard let self else { return }
                         self.settingsReloadInFlight = false
+                        guard self.settingsGeneration == generation else { return }
                         if loaded != self.settings { self.settings = loaded }
                     }
                 }
             }
             return
         }
+        settingsGeneration &+= 1
         let loaded = store.loadSettings()
         if loaded != settings { settings = loaded }
     }
@@ -379,6 +387,7 @@ final class KeyboardExtensionViewModel: ObservableObject {
             // Periodic check from `textDidChange` / `keyboardWillAppear`: keep disk I/O off the main thread.
             guard !preferencesReloadInFlight else { return }
             preferencesReloadInFlight = true
+            let generation = keyboardPreferencesGeneration
             let store = self.store
             ioQueue.async { [weak self] in
                 let loaded = store.loadKeyboardPreferences()
@@ -386,6 +395,7 @@ final class KeyboardExtensionViewModel: ObservableObject {
                     MainActor.assumeIsolated {
                         guard let self else { return }
                         self.preferencesReloadInFlight = false
+                        guard self.keyboardPreferencesGeneration == generation else { return }
                         guard loaded != self.keyboardPreferences else { return }
                         let previous = self.keyboardPreferences
                         self.keyboardPreferences = loaded
@@ -396,6 +406,7 @@ final class KeyboardExtensionViewModel: ObservableObject {
             }
             return
         }
+        keyboardPreferencesGeneration &+= 1
         let loaded = store.loadKeyboardPreferences()
         guard loaded != keyboardPreferences else { return }
         let previous = keyboardPreferences
@@ -706,6 +717,7 @@ final class KeyboardExtensionViewModel: ObservableObject {
     /// With no dictation in flight, the voice key shows whether a tap dictates in place
     /// (bridge warm) or first has to open Yap (bridge cold).
     private func refreshIdlePhase() {
+        idlePhaseGeneration &+= 1
         guard activeRequest == nil else { return }
         let next: YapKeyboardVoicePhase
         if !hasFullAccess {
@@ -730,6 +742,7 @@ final class KeyboardExtensionViewModel: ObservableObject {
         }
         guard !warmthCheckInFlight else { return }
         warmthCheckInFlight = true
+        let generation = idlePhaseGeneration
         let store = self.store
         ioQueue.async { [weak self] in
             let warm = store.isBridgeWarm()
@@ -737,6 +750,7 @@ final class KeyboardExtensionViewModel: ObservableObject {
                 MainActor.assumeIsolated {
                     guard let self else { return }
                     self.warmthCheckInFlight = false
+                    guard self.idlePhaseGeneration == generation else { return }
                     guard self.isVisible, self.activeRequest == nil, self.hasFullAccess else { return }
                     let next: YapKeyboardVoicePhase = warm ? .ready : .needsWake
                     if self.phase != next { self.phase = next }
@@ -925,6 +939,8 @@ final class KeyboardExtensionViewModel: ObservableObject {
         guard fresh.defaultCatchUpWindow != window else { return }
         fresh.defaultCatchUpWindow = window
         store.saveSettings(fresh)
+        settingsGeneration &+= 1
+        settingsLoadedAt = Date()
         settings = fresh
     }
 

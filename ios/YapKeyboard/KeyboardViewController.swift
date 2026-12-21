@@ -7,7 +7,9 @@ import YapCore
 /// store and Darwin notifications, and never waits on it without a deadline.
 @MainActor
 final class KeyboardExtensionViewModel: ObservableObject {
-    @Published var phase: YapKeyboardVoicePhase = .needsWake
+    @Published var phase: YapKeyboardVoicePhase = .needsWake {
+        didSet { idlePhaseGeneration &+= 1 }
+    }
     @Published var liveText: String = ""
     @Published var audioLevel: Double = 0
     @Published var note: String?
@@ -18,7 +20,9 @@ final class KeyboardExtensionViewModel: ObservableObject {
     /// A finished dictation that is waiting for Insert or Discard, because the cursor may
     /// no longer be where it was asked for.
     @Published private(set) var pendingText: String?
-    @Published var settings: YapSettings
+    @Published var settings: YapSettings {
+        didSet { settingsGeneration &+= 1 }
+    }
     /// Settings → Keyboard, as Yap last saved it. Read from the shared store when the
     /// keyboard is built, when it appears, as the field changes, and the moment Yap says a
     /// switch was flipped (`keyboardPreferencesChanged`).
@@ -229,6 +233,7 @@ final class KeyboardExtensionViewModel: ObservableObject {
         if minimumInterval > 0 {
             guard !settingsReloadInFlight else { return }
             settingsReloadInFlight = true
+            settingsGeneration &+= 1
             let generation = settingsGeneration
             let store = self.store
             ioQueue.async { [weak self] in
@@ -387,6 +392,7 @@ final class KeyboardExtensionViewModel: ObservableObject {
             // Periodic check from `textDidChange` / `keyboardWillAppear`: keep disk I/O off the main thread.
             guard !preferencesReloadInFlight else { return }
             preferencesReloadInFlight = true
+            keyboardPreferencesGeneration &+= 1
             let generation = keyboardPreferencesGeneration
             let store = self.store
             ioQueue.async { [weak self] in
@@ -737,11 +743,13 @@ final class KeyboardExtensionViewModel: ObservableObject {
     private func refreshIdlePhaseAsync() {
         guard isVisible, activeRequest == nil else { return }
         if !hasFullAccess {
+            idlePhaseGeneration &+= 1
             if phase != .needsFullAccess { phase = .needsFullAccess }
             return
         }
         guard !warmthCheckInFlight else { return }
         warmthCheckInFlight = true
+        idlePhaseGeneration &+= 1
         let generation = idlePhaseGeneration
         let store = self.store
         ioQueue.async { [weak self] in
@@ -935,12 +943,15 @@ final class KeyboardExtensionViewModel: ObservableObject {
     func setCatchUpWindow(_ window: YapCatchUpWindow) {
         guard hasFullAccess else { return }
         // Read again first, so nothing Yap saved in the meantime is overwritten.
-        var fresh = store.loadSettings()
-        guard fresh.defaultCatchUpWindow != window else { return }
-        fresh.defaultCatchUpWindow = window
-        store.saveSettings(fresh)
         settingsGeneration &+= 1
         settingsLoadedAt = Date()
+        var fresh = store.loadSettings()
+        guard fresh.defaultCatchUpWindow != window else {
+            if fresh != settings { settings = fresh }
+            return
+        }
+        fresh.defaultCatchUpWindow = window
+        store.saveSettings(fresh)
         settings = fresh
     }
 

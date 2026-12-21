@@ -2392,7 +2392,9 @@ final class YapAppModel: ObservableObject {
             // With every word in, the speakers are gone over once more, and what was
             // measured of their voices is thrown away.
             await self.settleSpeakers(ofMeeting: meeting.id)
-            self.finishMeetingRecording(meeting, recorded: recorded, announces: announces, drained: drained)
+            // Deleted while its last words were on their way: nothing is announced as saved.
+            let kept = self.meetings.contains { $0.id == meeting.id }
+            self.finishMeetingRecording(meeting, recorded: recorded, announces: announces && kept, drained: drained)
         }
         meetingStopTask = saving
         return saving
@@ -2464,6 +2466,10 @@ final class YapAppModel: ObservableObject {
     /// again next to all the others, fragments of one voice are joined, and the turns
     /// get the speakers that come out of it. Then everything measured of the voices is
     /// forgotten: nothing of it is ever written to disk.
+    ///
+    /// The looking takes a moment and is done off the main thread, and the user can do
+    /// two things in that moment. Name a speaker: the name stays. Delete the meeting:
+    /// nothing more is written for it.
     private func settleSpeakers(ofMeeting id: UUID) async {
         defer {
             speakerSessions[id] = nil
@@ -2475,15 +2481,17 @@ final class YapAppModel: ObservableObject {
             }
         }
         guard let session = speakerSessions[id], session.hasVoiceprints else { return }
-        let current = Dictionary(
-            turns.filter { $0.sessionId == id }.map { ($0.id, $0.speaker) },
-            uniquingKeysWith: { first, _ in first }
-        )
         // Arithmetic on a few hundred short lists of numbers; still not the main thread's.
-        let labels = await Task.detached(priority: .userInitiated) {
-            session.refinedLabels(current: current)
+        // Only which turn sounded like which voice comes back from it. What the speakers
+        // are called is not looked at yet: it can change while this is away.
+        let assignments = await Task.detached(priority: .userInitiated) {
+            session.refinedAssignments()
         }.value
-        let changed = store.relabelSpeakers(labels)
+        // Deleted meanwhile: its speakers went with it, and nothing is written for it.
+        guard speakerSessions[id] != nil, meetings.contains(where: { $0.id == id }) else { return }
+        // Named meanwhile: the names are read from the store here, in the step that
+        // writes them, so "Raj" given a moment ago is Raj and not "Speaker 2" again.
+        let changed = store.settleSpeakers(assignments, inSession: id)
         if changed > 0 {
             turns = store.loadTurns()
             recapEngine.clearCache()
@@ -2794,16 +2802,16 @@ final class YapAppModel: ObservableObject {
         guard let uuid = YapMeetingLibrary.sessionID(fromLocalID: id), activeMeeting?.id != uuid else { return }
         meetings.removeAll { $0.id == uuid }
         store.saveMeetings(meetings)
-        // What its voices sounded like, if it was only just stopped, and its cover: the
-        // one the user picked, and the file composed for it.
+        // What its voices sounded like, if it was only just stopped: with this gone,
+        // the speakers still being worked out for it are never written down.
         speakerSessions[uuid] = nil
         if identifyingSpeakersMeetingID == uuid {
             identifyingSpeakersMeetingID = nil
         }
+        // The cover the user picked for it.
         meetingAnnotations = store.setMeetingCover(id: id, nil)
         Task.detached(priority: .utility) {
             await YapMobileDiarizer.shared.end(meeting: uuid)
-            await YapMeetingArtworkGenerator.shared.remove(meetingID: id)
         }
         for bookmark in bookmarks where bookmark.sessionId == uuid {
             store.deleteBookmark(id: bookmark.id)
@@ -2811,6 +2819,11 @@ final class YapAppModel: ObservableObject {
         bookmarks = store.loadBookmarks()
         YapWidgetReloader.shared.note(.bookmarksChanged)
         deleteTurns(turns.filter { $0.sessionId == uuid })
+        // And the cover composed for it, last and at once: by now nothing lists the
+        // meeting, so no cover is asked for after this, and one asked for before it
+        // (while the lines above were taking the meeting apart, or still being drawn)
+        // is not written when it is done.
+        YapMeetingArtworkGenerator.shared.remove(meetingID: id)
     }
 
     /// Marks a moment that has already passed: "Bookmark" on an Ambient moment's drawer.
@@ -2947,6 +2960,9 @@ final class YapAppModel: ObservableObject {
         // The last words of an Ambient session arrive just after it was stopped.
         let isAmbient = isAmbientListening || (ambientEndedAt.map { saidAt <= $0 } ?? false)
         guard meetingId != nil || isAmbient else { return }
+        // Words of a meeting that was deleted while they were being transcribed go with
+        // it: they are not written down under a meeting that is no longer there.
+        if let meetingId, !meetings.contains(where: { $0.id == meetingId }) { return }
 
         // In a meeting the speakers are told apart by their voices. Ambient Listening
         // does not: it has no beginning and no end to go over them in.

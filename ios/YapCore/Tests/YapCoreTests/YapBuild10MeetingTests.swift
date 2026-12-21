@@ -6,10 +6,14 @@ import XCTest
 ///   Speakers   voiceprints are grouped as they arrive and gone over when the meeting
 ///              stops; a speaker can be given a name, and the name is still there after a
 ///              relaunch
+///   Meanwhile  a speaker named while the stopped meeting is still being gone over keeps
+///              the name; a meeting deleted in that time has nothing written for it
 ///   Voices     the model-free fingerprint tells a low voice from a high one and finds
 ///              nothing in noise
 ///   Covers     the same meeting always gets the same cover; six taps of "New Cover" show
 ///              six compositions; a cover is fills, glows and paths and nothing else
+///   Deleted    a cover being drawn when its meeting is deleted is never written, and
+///              neither is one asked for before the deletion
 ///   Which      the Mac's cover unless the user asked for another; a photo while it may
 ///              be shown; nothing for a meeting still being recorded
 ///   App        every turn of a meeting gets its speaker; nothing measured of a voice
@@ -346,12 +350,133 @@ final class YapBuild10MeetingTests: XCTestCase {
             vibes: [], turns: reopened(store).loadTurns()
         ).first
         XCTAssertEqual(entry?.speakers, ["Raj"])
+    }
 
-        // What a meeting's speakers come to when it stops is written the same way.
-        let turns = store.loadTurns()
-        XCTAssertEqual(store.relabelSpeakers([turns[0].id: "Speaker 1", turns[1].id: "Raj", turns[3].id: "Speaker 2"]), 2)
-        XCTAssertEqual(Array(speakers(reopened(store)).prefix(4)), ["Speaker 1", "Raj", "Raj", "Speaker 2"])
-        XCTAssertEqual(store.relabelSpeakers([:]), 0)
+    // MARK: - Speakers: Named Or Deleted While Being Gone Over
+
+    /// A meeting of three voices as the app has it when it stops: its turns in the
+    /// store under the names they got as they were said, and the session that heard them.
+    private func recordedMeeting(
+        in store: YapSharedStore, session meeting: UUID, voices order: [Int]
+    ) -> (session: YapMeetingSpeakerSession, turns: [YapTranscriptTurn]) {
+        var session = YapMeetingSpeakerSession(meetingID: meeting)
+        var turns: [YapTranscriptTurn] = []
+        for (take, person) in order.enumerated() {
+            let id = UUID()
+            let name = session.speaker(for: embedding(person: person, take: take), turnID: id)
+            turns.append(YapTranscriptTurn(
+                id: id, speaker: name, text: "Turn \(take).", timestamp: noon.addingTimeInterval(Double(take) * 10),
+                source: .meeting, sessionId: meeting
+            ))
+        }
+        store.saveTurns(store.loadTurns() + turns)
+        return (session, turns)
+    }
+
+    private func names(_ store: YapSharedStore, in meeting: UUID) -> [String] {
+        store.loadTurns().filter { $0.sessionId == meeting }.map(\.speaker)
+    }
+
+    func testASpeakerNamedWhileTheMeetingIsBeingGoneOverKeepsTheName() {
+        let (store, cleanup) = makeStore()
+        defer { cleanup() }
+        let meeting = UUID()
+        let id = YapMeetingLibrary.localID(meeting)
+        var (session, turns) = recordedMeeting(in: store, session: meeting, voices: [0, 1, 2, 0, 1, 2, 2])
+        XCTAssertEqual(names(store, in: meeting), ["Speaker 1", "Speaker 2", "Speaker 3", "Speaker 1", "Speaker 2", "Speaker 3", "Speaker 3"])
+
+        // The second voice was named while the meeting was still being recorded.
+        session.rename(from: "Speaker 2", to: "Raj")
+        XCTAssertEqual(store.renameSpeaker(inMeetingID: id, from: "Speaker 2", to: "Raj"), 2)
+
+        // The meeting stops. What the app did until now: note what everybody is called...
+        let noted = Dictionary(uniqueKeysWithValues: store.loadTurns().map { ($0.id, $0.speaker) })
+        // ...and go over the voices, away from the main thread, which takes a moment.
+        let assignments = session.refinedAssignments()
+        XCTAssertEqual(assignments.map(\.speaker), [0, 1, 2, 0, 1, 2, 2])
+
+        // In that moment the user names the third voice.
+        session.rename(from: "Speaker 3", to: "Maya")
+        XCTAssertEqual(store.renameSpeaker(inMeetingID: id, from: "Speaker 3", to: "Maya"), 3)
+
+        // The names worked out from what was noted are out of date: they call the third
+        // voice "Speaker 2", the number left over once Raj has a name, and writing them
+        // down is what used to take "Maya" away again.
+        let stale = YapMeetingSpeakerSession.labels(for: assignments, current: noted)
+        XCTAssertEqual(stale, [turns[2].id: "Speaker 2", turns[5].id: "Speaker 2", turns[6].id: "Speaker 2"])
+
+        // Read when they are written, the names are the ones there are now.
+        XCTAssertEqual(store.settleSpeakers(assignments, inSession: meeting), 0)
+        let kept = ["Speaker 1", "Raj", "Maya", "Speaker 1", "Raj", "Maya", "Maya"]
+        XCTAssertEqual(names(store, in: meeting), kept)
+        XCTAssertEqual(names(reopened(store), in: meeting), kept)
+        // Done again it is the same.
+        XCTAssertEqual(store.settleSpeakers(assignments, inSession: meeting), 0)
+        XCTAssertEqual(names(reopened(store), in: meeting), kept)
+    }
+
+    func testAVoiceHeardAsTwoIsJoinedRoundTheNameGivenMeanwhile() {
+        let (store, cleanup) = makeStore()
+        defer { cleanup() }
+        let meeting = UUID()
+        let id = YapMeetingLibrary.localID(meeting)
+        // The first voice, the second, and one turn that was put down under the wrong
+        // one of them as it was said.
+        let (session, turns) = recordedMeeting(in: store, session: meeting, voices: [0, 1, 0, 1, 0])
+        var stored = store.loadTurns()
+        stored[4].speaker = "Speaker 2"
+        store.saveTurns(stored)
+
+        let assignments = session.refinedAssignments()
+        XCTAssertEqual(assignments.map(\.speaker), [0, 1, 0, 1, 0])
+        // Named while that was being worked out: "Speaker 2", three turns of it.
+        XCTAssertEqual(store.renameSpeaker(inMeetingID: id, from: "Speaker 2", to: "Raj"), 3)
+
+        // The turn that was the first voice's all along goes back to them; the name
+        // stays with the voice that has most of it.
+        XCTAssertEqual(store.settleSpeakers(assignments, inSession: meeting), 1)
+        XCTAssertEqual(names(reopened(store), in: meeting), ["Speaker 1", "Raj", "Speaker 1", "Raj", "Speaker 1"])
+        XCTAssertEqual(store.loadTurns().map(\.id), turns.map(\.id))
+
+        // Two voices the user gave one name to, to make them one person, stay one person.
+        let both = UUID()
+        let (pair, _) = recordedMeeting(in: store, session: both, voices: [3, 4, 3, 4])
+        let heard = pair.refinedAssignments()
+        XCTAssertEqual(store.renameSpeaker(inMeetingID: YapMeetingLibrary.localID(both), from: "Speaker 1", to: "Asha"), 2)
+        XCTAssertEqual(store.renameSpeaker(inMeetingID: YapMeetingLibrary.localID(both), from: "Speaker 2", to: "Asha"), 2)
+        XCTAssertEqual(store.settleSpeakers(heard, inSession: both), 0)
+        XCTAssertEqual(names(reopened(store), in: both), ["Asha", "Asha", "Asha", "Asha"])
+    }
+
+    func testAMeetingDeletedWhileItIsBeingGoneOverHasNothingWrittenForIt() {
+        let (store, cleanup) = makeStore()
+        defer { cleanup() }
+        let meeting = UUID()
+        let other = UUID()
+        let (session, turns) = recordedMeeting(in: store, session: meeting, voices: [0, 1, 2, 0, 1, 2])
+        let (_, others) = recordedMeeting(in: store, session: other, voices: [5, 6, 5])
+        let assignments = session.refinedAssignments()
+        XCTAssertFalse(assignments.isEmpty)
+
+        // Deleted while its voices were being gone over.
+        store.deleteTurns(ids: turns.map(\.id))
+        let before = store.loadTurns()
+        XCTAssertEqual(before.map(\.id), others.map(\.id))
+
+        XCTAssertEqual(store.settleSpeakers(assignments, inSession: meeting), 0)
+        XCTAssertEqual(store.loadTurns(), before)
+        XCTAssertTrue(names(reopened(store), in: meeting).isEmpty)
+        XCTAssertEqual(names(reopened(store), in: other), ["Speaker 1", "Speaker 2", "Speaker 1"])
+
+        // What was worked out for one meeting never names a turn of another, even one
+        // it has the id of.
+        let foreign = others.enumerated().map { YapMobileSpeakerClusterer.Assignment(turnID: $1.id, speaker: 2 - $0) }
+        XCTAssertEqual(store.settleSpeakers(foreign, inSession: meeting), 0)
+        XCTAssertEqual(YapMeetingSpeakers.settling(before, foreign, inSession: meeting).changed, 0)
+        XCTAssertEqual(store.loadTurns(), before)
+        // Nothing heard, nothing written.
+        XCTAssertEqual(store.settleSpeakers([], inSession: other), 0)
+        XCTAssertEqual(store.loadTurns(), before)
     }
 
     func testTalkShareIsEachSpeakersPartOfTheWordsInTheOrderTheySpoke() {
@@ -844,6 +969,214 @@ final class YapBuild10MeetingTests: XCTestCase {
         XCTAssertEqual(Set(covers.compactMap(\.signature)).count, meetings.count)
     }
 
+    // MARK: - Covers: Deleted While Being Drawn
+
+    /// A drawing that takes as long as the test says, and does not stop for anything:
+    /// the worst a renderer can be. What keeps its cover out is not that it was asked
+    /// to stop.
+    private final class SlowDrawing: @unchecked Sendable {
+        private let entered = AsyncStream<Void>.makeStream()
+        private let released = AsyncStream<Void>.makeStream()
+        private let lock = NSLock()
+        private var runs = 0
+        let bytes: Data
+
+        init(_ text: String) {
+            bytes = Data(text.utf8)
+        }
+
+        var timesDrawn: Int { lock.withLock { runs } }
+
+        func draw() async -> Data? {
+            lock.withLock { runs += 1 }
+            entered.continuation.yield()
+            let released = self.released.stream
+            // Not this task's child: cancelling the drawing does not end the wait.
+            await Task.detached { for await _ in released { break } }.value
+            return bytes
+        }
+
+        func hasBegun() async {
+            for await _ in entered.stream { break }
+        }
+
+        func finish() {
+            released.continuation.yield()
+        }
+    }
+
+    private func makeCoverFiles() -> (YapMeetingCoverFiles, () -> Void) {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("YapBuild10Covers-\(UUID().uuidString)", isDirectory: true)
+            .appendingPathComponent(YapMeetingCoverFiles.directoryName, isDirectory: true)
+        return (YapMeetingCoverFiles(directory: directory), {
+            try? FileManager.default.removeItem(at: directory.deletingLastPathComponent())
+        })
+    }
+
+    private func onDisk(_ files: YapMeetingCoverFiles) -> [String] {
+        ((try? FileManager.default.contentsOfDirectory(atPath: files.directory.path)) ?? []).sorted()
+    }
+
+    func testACoverIsWrittenAsTwoFilesAndOneDrawingIsShared() async {
+        let (files, cleanup) = makeCoverFiles()
+        defer { cleanup() }
+        XCTAssertNil(files.record(for: "iphone-a"))
+        let drawing = SlowDrawing("picture a")
+        async let first = files.make(meetingID: "iphone-a", signature: "s1", record: "0:s1:#000000:#111111:#222222") { await drawing.draw() }
+        await drawing.hasBegun()
+        // Asked for again while it is being drawn: the same drawing.
+        async let second = files.make(meetingID: "iphone-a", signature: "s1", record: "0:s1:#000000:#111111:#222222") { await drawing.draw() }
+        while await files.pendingCount() != 1 { await Task.yield() }
+        drawing.finish()
+        let urls = await [first, second]
+        XCTAssertEqual(urls, [files.coverURL(for: "iphone-a"), files.coverURL(for: "iphone-a")])
+        XCTAssertEqual(drawing.timesDrawn, 1)
+        XCTAssertEqual(onDisk(files), ["iphone-a.jpg", "iphone-a.sig"])
+        XCTAssertEqual(try? Data(contentsOf: files.coverURL(for: "iphone-a")), drawing.bytes)
+        XCTAssertEqual(files.record(for: "iphone-a"), "0:s1:#000000:#111111:#222222")
+        XCTAssertEqual(files.count(), 1)
+        let pending = await files.pendingCount()
+        XCTAssertEqual(pending, 0)
+
+        // A drawing that comes to nothing writes nothing.
+        let failed = await files.make(meetingID: "iphone-b", signature: "s1", record: "0:s1:#000000:#111111:#222222") { nil }
+        XCTAssertNil(failed)
+        XCTAssertEqual(onDisk(files), ["iphone-a.jpg", "iphone-a.sig"])
+
+        // No id becomes a path, and a file name is its own file name.
+        for id in ["iphone-a", "../../etc/passwd", "a b", "", String(repeating: "x", count: 200)] {
+            let name = YapMeetingCoverFiles.fileName(for: id)
+            XCTAssertFalse(name.contains("/") || name.contains(".") || name.isEmpty, id)
+            XCTAssertEqual(YapMeetingCoverFiles.fileName(for: name), name, id)
+        }
+    }
+
+    func testACoverBeingDrawnWhenItsMeetingIsDeletedIsNeverWritten() async {
+        let (files, cleanup) = makeCoverFiles()
+        defer { cleanup() }
+        // A neighbour's cover, already there, which nothing of this may touch.
+        let kept = await files.make(meetingID: "iphone-kept", signature: "s", record: "0:s:#000000:#111111:#222222") { Data("kept".utf8) }
+        XCTAssertNotNil(kept)
+
+        let drawing = SlowDrawing("picture of a deleted meeting")
+        let token = files.token(for: "iphone-gone")
+        async let made = files.make(meetingID: "iphone-gone", signature: "s1", record: "0:s1:#000000:#111111:#222222", token: token) {
+            await drawing.draw()
+        }
+        // It is in the middle of being drawn...
+        await drawing.hasBegun()
+        XCTAssertTrue(files.isCurrent(token, for: "iphone-gone"))
+        // ...when the meeting is deleted. That is done by the time this returns.
+        files.remove(meetingID: "iphone-gone")
+        XCTAssertFalse(files.isCurrent(token, for: "iphone-gone"))
+        XCTAssertEqual(onDisk(files), ["iphone-kept.jpg", "iphone-kept.sig"])
+
+        // The drawing finishes afterwards, with a picture in hand.
+        drawing.finish()
+        let url = await made
+        XCTAssertNil(url, "a cover for a deleted meeting was handed back")
+        XCTAssertEqual(drawing.timesDrawn, 1)
+        // Neither file is there, nothing says the meeting has a cover, and a copy of it
+        // read into memory meanwhile is not kept.
+        XCTAssertEqual(onDisk(files), ["iphone-kept.jpg", "iphone-kept.sig"])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: files.coverURL(for: "iphone-gone").path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: files.recordURL(for: "iphone-gone").path))
+        XCTAssertNil(files.record(for: "iphone-gone"))
+        var cached = false
+        XCTAssertFalse(files.ifCurrent(token, for: "iphone-gone") { cached = true })
+        XCTAssertFalse(cached)
+        XCTAssertEqual(files.record(for: "iphone-kept"), "0:s:#000000:#111111:#222222")
+        // Nothing is left waiting, and nothing turns up later.
+        while await files.pendingCount() != 0 { await Task.yield() }
+        XCTAssertEqual(onDisk(files), ["iphone-kept.jpg", "iphone-kept.sig"])
+    }
+
+    func testACoverDecidedOnBeforeItsMeetingWasDeletedIsNotDrawnAfterIt() async {
+        let (files, cleanup) = makeCoverFiles()
+        defer { cleanup() }
+        // The list decides a meeting needs a cover...
+        let decided = files.token(for: "iphone-gone")
+        // ...the meeting is deleted before the drawing is even asked for...
+        files.remove(meetingID: "iphone-gone")
+        // ...and the asking arrives late.
+        let late = SlowDrawing("late")
+        late.finish()
+        let url = await files.make(meetingID: "iphone-gone", signature: "s1", record: "0:s1:#000000:#111111:#222222", token: decided) {
+            await late.draw()
+        }
+        XCTAssertNil(url)
+        XCTAssertEqual(late.timesDrawn, 0)
+        XCTAssertEqual(onDisk(files), [])
+
+        // One that is waiting its turn behind another when its meeting goes is not
+        // drawn either.
+        let ahead = SlowDrawing("ahead")
+        let waiting = SlowDrawing("waiting")
+        waiting.finish()
+        async let first = files.make(meetingID: "iphone-ahead", signature: "s", record: "0:s:#000000:#111111:#222222") { await ahead.draw() }
+        await ahead.hasBegun()
+        async let second = files.make(meetingID: "iphone-waiting", signature: "s", record: "0:s:#000000:#111111:#222222") { await waiting.draw() }
+        while await files.pendingCount() != 2 { await Task.yield() }
+        files.remove(meetingID: "iphone-waiting")
+        ahead.finish()
+        let urls = await [first, second]
+        XCTAssertEqual(urls, [files.coverURL(for: "iphone-ahead"), nil])
+        XCTAssertEqual(waiting.timesDrawn, 0)
+        XCTAssertEqual(onDisk(files), ["iphone-ahead.jpg", "iphone-ahead.sig"])
+    }
+
+    func testACoverAskedForAfterTheDeletionIsKeptAndTheOldDrawingDoesNotReplaceIt() async {
+        let (files, cleanup) = makeCoverFiles()
+        defer { cleanup() }
+        // The same id again (a sample meeting loaded a second time), and the same picture
+        // asked for: the drawing begun before the deletion is not the one it shares.
+        let old = SlowDrawing("old picture")
+        async let before = files.make(meetingID: "sample-standup", signature: "s1", record: "0:s1:#000000:#111111:#222222") { await old.draw() }
+        await old.hasBegun()
+        files.remove(meetingID: "sample-standup")
+
+        let new = SlowDrawing("new picture")
+        new.finish()
+        async let after = files.make(meetingID: "sample-standup", signature: "s1", record: "0:s1:#AAAAAA:#BBBBBB:#CCCCCC") { await new.draw() }
+        while await files.pendingCount() == 0 { await Task.yield() }
+        // The old drawing is done only now, after the new one was asked for.
+        old.finish()
+        let urls = await [before, after]
+        XCTAssertEqual(urls, [nil, files.coverURL(for: "sample-standup")])
+        XCTAssertEqual(new.timesDrawn, 1)
+        XCTAssertEqual(try? Data(contentsOf: files.coverURL(for: "sample-standup")), new.bytes)
+        XCTAssertEqual(files.record(for: "sample-standup"), "0:s1:#AAAAAA:#BBBBBB:#CCCCCC")
+        XCTAssertEqual(onDisk(files), ["sample-standup.jpg", "sample-standup.sig"])
+
+        // "New Cover" twice in a row: the one asked for last is the one that stays.
+        let slow = SlowDrawing("variant 1")
+        let quick = SlowDrawing("variant 2")
+        quick.finish()
+        async let one = files.make(meetingID: "sample-standup", signature: "s2", record: "1:s2:#000000:#111111:#222222") { await slow.draw() }
+        await slow.hasBegun()
+        async let two = files.make(meetingID: "sample-standup", signature: "s3", record: "2:s3:#000000:#111111:#222222") { await quick.draw() }
+        while await files.pendingCount() != 2 { await Task.yield() }
+        slow.finish()
+        _ = await [one, two]
+        XCTAssertEqual(try? Data(contentsOf: files.coverURL(for: "sample-standup")), quick.bytes)
+        XCTAssertEqual(files.record(for: "sample-standup"), "2:s3:#000000:#111111:#222222")
+
+        // Every cover removed at once, with one being drawn: none comes back.
+        let last = SlowDrawing("last")
+        let token = files.token(for: "iphone-last")
+        async let lost = files.make(meetingID: "iphone-last", signature: "s", record: "0:s:#000000:#111111:#222222", token: token) { await last.draw() }
+        await last.hasBegun()
+        files.removeAll()
+        XCTAssertFalse(files.isCurrent(token, for: "iphone-last"))
+        XCTAssertNil(files.record(for: "sample-standup"))
+        last.finish()
+        let gone = await lost
+        XCTAssertNil(gone)
+        XCTAssertEqual(onDisk(files), [])
+        XCTAssertEqual(files.count(), 0)
+    }
+
     // MARK: - The App
 
     func testEveryTurnOfAMeetingGetsItsSpeakerAndNothingOfAVoiceOutlivesTheMeeting() throws {
@@ -853,6 +1186,11 @@ final class YapBuild10MeetingTests: XCTestCase {
         let captured = block(in: model, from: "private func appendCapturedTurn(")
         XCTAssertTrue(captured.contains("speakerName(for: acoustics.voiceprint, meeting: $0, turnID: turnID)"))
         XCTAssertTrue(captured.contains("?? YapSpeakerLabel.unknown"))
+        // The last words of a meeting deleted before they were transcribed are not
+        // written down after it, and it is not announced as saved.
+        let dropped = try XCTUnwrap(captured.range(of: "if let meetingId, !meetings.contains(where: { $0.id == meetingId }) { return }"))
+        XCTAssertLessThan(dropped.lowerBound, try XCTUnwrap(captured.range(of: "recordTurn(")).lowerBound)
+        XCTAssertTrue(model.contains("announces: announces && kept"))
         // A turn that came to nothing is not counted as somebody's voice.
         XCTAssertTrue(captured.contains("speakerSessions[meetingId]?.remove(turnID: turnID)"))
 
@@ -873,15 +1211,54 @@ final class YapBuild10MeetingTests: XCTestCase {
         XCTAssertTrue(cleanup.contains("speakerSessions[id] = nil"))
         XCTAssertTrue(cleanup.contains("identifyingSpeakersMeetingID = nil"))
         XCTAssertTrue(cleanup.contains("YapMobileDiarizer.shared.end(meeting: id)"))
-        XCTAssertTrue(settle.contains("store.relabelSpeakers(labels)"))
+        // Going over the voices is done away from the main thread, and nothing a
+        // speaker is called is read before it: only which turn was which voice comes
+        // back. The names are read in the store, in the step that writes them...
+        XCTAssertFalse(settle.contains("refinedLabels("))
+        XCTAssertFalse(model.contains("relabelSpeakers"))
+        let away = try XCTUnwrap(settle.range(of: "session.refinedAssignments()"))
+        XCTAssertFalse(settle[..<away.lowerBound].contains("$0.speaker"), "names are noted before the wait")
+        let written = try XCTUnwrap(settle.range(of: "store.settleSpeakers(assignments, inSession: id)"))
+        // ...and not at all for a meeting that was deleted while it was away.
+        let still = try XCTUnwrap(settle.range(of: "guard speakerSessions[id] != nil, meetings.contains(where: { $0.id == id }) else { return }"))
+        XCTAssertLessThan(away.lowerBound, still.lowerBound)
+        XCTAssertLessThan(still.lowerBound, written.lowerBound)
+        let speakers = code(try source("YapCore/Sources/YapCore/YapMobileSpeakerClusterer.swift"))
+        XCTAssertFalse(speakers.contains("func relabelSpeakers"))
+        XCTAssertFalse(speakers.contains("func relabeling"))
         XCTAssertTrue(settle.contains("meetings[index].speakerEngine = session.engine"))
 
         // Deleting a meeting takes its voices, the cover picked for it and the cover made.
         let delete = block(in: model, from: "func deleteMeeting(id: String) {")
         XCTAssertTrue(delete.contains("speakerSessions[uuid] = nil"))
         XCTAssertTrue(delete.contains("store.setMeetingCover(id: id, nil)"))
-        XCTAssertTrue(delete.contains("YapMeetingArtworkGenerator.shared.remove(meetingID: id)"))
         XCTAssertTrue(delete.contains("YapMobileDiarizer.shared.end(meeting: uuid)"))
+        // The cover goes at once, not when a task gets round to it, and after the
+        // meeting has left every list: nothing asks for its cover again after that.
+        let removed = try XCTUnwrap(delete.range(of: "\n        YapMeetingArtworkGenerator.shared.remove(meetingID: id)"))
+        XCTAssertFalse(delete.contains("await YapMeetingArtworkGenerator"))
+        for earlier in ["meetings.removeAll { $0.id == uuid }", "store.setMeetingCover(id: id, nil)", "deleteTurns(turns.filter { $0.sessionId == uuid })"] {
+            let step = try XCTUnwrap(delete.range(of: earlier), earlier)
+            XCTAssertLessThan(step.lowerBound, removed.lowerBound, earlier)
+        }
+
+        // A cover is asked for under the token taken when it was decided on, while the
+        // meeting was still listed; and a decoded copy is kept only under one too.
+        let library = code(try source("Yap/Services/YapEditorialLibraryModel.swift"))
+        let compose = block(in: library, from: "private func compose(_ cover: YapMeetingCover, for entry: YapMeetingLibraryEntry) {")
+        let taken = try XCTUnwrap(compose.range(of: "let token = covers.token(for: entry.id)"))
+        let task = try XCTUnwrap(compose.range(of: "Task { @MainActor [weak self] in"))
+        XCTAssertLessThan(taken.lowerBound, task.lowerBound)
+        XCTAssertTrue(compose.contains("usesGPU: usesGPU, token: token"))
+        let generator = code(try source("Yap/Services/YapMeetingArtworkGenerator.swift"))
+        XCTAssertTrue(generator.contains("files.make(meetingID: meetingID, signature: signature, record: record, token: token)"))
+        let decode = block(in: generator, from: "func image(at url: URL, signature: String, maxPixel: Int) async -> UIImage? {")
+        XCTAssertTrue(decode.contains("let token = files.token(for: name)"))
+        XCTAssertTrue(decode.contains("files.ifCurrent(token, for: name) {\n                decoded.setImage(image, key)"))
+        // Nothing but `YapMeetingCoverFiles` writes a cover.
+        for writes in [".write(to:", "createDirectory", "createFile"] {
+            XCTAssertFalse(generator.contains(writes), writes)
+        }
 
         // A rename reaches the store, and the meeting still going on.
         let rename = block(in: model, from: "func renameSpeaker(inMeetingID id: String, from old: String, to new: String) {")
@@ -1029,7 +1406,7 @@ final class YapBuild10MeetingTests: XCTestCase {
         }
         // What the extensions do compile from YapCore stays free of what they may not
         // link: the new files there import Foundation and nothing else.
-        for file in ["YapMobileSpeakerClusterer.swift", "YapVoiceFingerprint.swift", "YapMeetingCoverArt.swift"] {
+        for file in ["YapMobileSpeakerClusterer.swift", "YapVoiceFingerprint.swift", "YapMeetingCoverArt.swift", "YapMeetingCoverFiles.swift"] {
             let imports = code(try source("YapCore/Sources/YapCore/\(file)"))
                 .components(separatedBy: .newlines)
                 .filter { $0.hasPrefix("import ") || $0.hasPrefix("@preconcurrency import ") }

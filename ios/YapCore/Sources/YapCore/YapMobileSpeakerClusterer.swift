@@ -444,21 +444,43 @@ public struct YapMeetingSpeakerSession: Sendable {
         clusterer?.remove(turnID: turnID)
     }
 
+    /// The slow half of going over a meeting when it stops: which turn sounded like
+    /// which voice, now that all of them are known. Nothing in it is a name, so nothing
+    /// the user does while it is being worked out can make it out of date.
+    public func refinedAssignments() -> [YapMobileSpeakerClusterer.Assignment] {
+        clusterer?.refined() ?? []
+    }
+
     /// The names the turns should have now that the meeting is over, by turn. Only the
     /// turns whose name changes are returned.
+    ///
+    /// `current` is read at one moment and the result written at another only if nothing
+    /// can rename a speaker in between. Where something can (the app, where this takes a
+    /// while off the main thread), `refinedAssignments()` is what is carried across, and
+    /// the names are read when they are written: `YapSharedStore.settleSpeakers`.
     ///
     /// - Parameter current: what each turn is called now, which is where a name the
     ///   user gave is read from: a speaker most of whose words are under "Raj" stays Raj.
     public func refinedLabels(current: [UUID: String]) -> [UUID: String] {
-        guard let clusterer else { return [:] }
-        let assignments = clusterer.refined()
+        Self.labels(for: refinedAssignments(), current: current)
+    }
+
+    /// The quick half: what each turn should be called, given which voice it was and
+    /// what the turns are called now. Only the turns whose name changes are returned,
+    /// and never one that `current` does not have.
+    public static func labels(
+        for assignments: [YapMobileSpeakerClusterer.Assignment], current: [UUID: String]
+    ) -> [UUID: String] {
         guard !assignments.isEmpty else { return [:] }
         let count = (assignments.map(\.speaker).max() ?? 0) + 1
 
         // The names the user gave, and how many turns of each speaker carry them.
         var support: [Int: [String: Int]] = [:]
+        var named: [Int: Int] = [:]
         for assignment in assignments {
-            guard let name = current[assignment.turnID], !YapSpeakerLabel.isGenerated(name) else { continue }
+            guard let name = current[assignment.turnID] else { continue }
+            named[assignment.speaker, default: 0] += 1
+            guard !YapSpeakerLabel.isGenerated(name) else { continue }
             support[assignment.speaker, default: [:]][name, default: 0] += 1
         }
         var given: [Int: String] = [:]
@@ -467,7 +489,15 @@ public struct YapMeetingSpeakerSession: Sendable {
             .flatMap { speaker, names in names.map { (speaker: speaker, name: $0.key, turns: $0.value) } }
             .sorted { $0.turns != $1.turns ? $0.turns > $1.turns : ($0.speaker, $0.name) < ($1.speaker, $1.name) }
         for claim in claims where given[claim.speaker] == nil {
-            guard taken.insert(YapSpeakerPalette.normalized(claim.name)).inserted else { continue }
+            let key = YapSpeakerPalette.normalized(claim.name)
+            if taken.contains(key) {
+                // A name somebody has already. Two voices under one name is what the user
+                // asked for when most of this one's turns carry it too: they gave both
+                // the name, to make them one person. One turn of it among many is a turn
+                // that was heard as the wrong voice, and does not bring the name along.
+                guard claim.turns * 2 > (named[claim.speaker] ?? 0) else { continue }
+            }
+            taken.insert(key)
             given[claim.speaker] = claim.name
         }
 
@@ -559,20 +589,34 @@ public enum YapMeetingSpeakers {
         return (renamed, changed)
     }
 
-    /// The turns with the names in `labels`, by turn. Returns how many were changed.
-    public static func relabeling(
-        _ turns: [YapTranscriptTurn], _ labels: [UUID: String]
+    /// The turns of one meeting with the speakers worked out when it stopped. What the
+    /// speakers are called is read from `turns` as they are handed in, so a name given
+    /// since the working out began is the name that is kept. A meeting with no turns
+    /// here (it was deleted meanwhile) comes back untouched, as does every other
+    /// meeting's turn.
+    ///
+    /// - Returns: the turns, and how many were changed.
+    public static func settling(
+        _ turns: [YapTranscriptTurn],
+        _ assignments: [YapMobileSpeakerClusterer.Assignment],
+        inSession session: UUID
     ) -> (turns: [YapTranscriptTurn], changed: Int) {
+        let current = Dictionary(
+            turns.filter { $0.sessionId == session }.map { ($0.id, $0.speaker) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        guard !current.isEmpty else { return (turns, 0) }
+        let labels = YapMeetingSpeakerSession.labels(for: assignments, current: current)
         guard !labels.isEmpty else { return (turns, 0) }
         var changed = 0
-        let relabeled = turns.map { turn -> YapTranscriptTurn in
-            guard let label = labels[turn.id], turn.speaker != label else { return turn }
+        let settled = turns.map { turn -> YapTranscriptTurn in
+            guard turn.sessionId == session, let label = labels[turn.id], turn.speaker != label else { return turn }
             var next = turn
             next.speaker = label
             changed += 1
             return next
         }
-        return (relabeled, changed)
+        return (settled, changed)
     }
 }
 
@@ -587,10 +631,16 @@ public extension YapSharedStore {
         return result.changed
     }
 
-    /// Gives turns the speakers worked out when their meeting stopped.
+    /// Gives a meeting's turns the speakers worked out when it stopped. The names are
+    /// read from the turns as they are stored now and written in the same step, so a
+    /// speaker named while the working out was going on keeps the name; a meeting that
+    /// was deleted meanwhile has no turns, and nothing is written for it.
+    ///
+    /// There is no way to store names that were worked out earlier: they may be out of
+    /// date by the time they get here.
     @discardableResult
-    func relabelSpeakers(_ labels: [UUID: String]) -> Int {
-        let result = YapMeetingSpeakers.relabeling(loadTurns(), labels)
+    func settleSpeakers(_ assignments: [YapMobileSpeakerClusterer.Assignment], inSession session: UUID) -> Int {
+        let result = YapMeetingSpeakers.settling(loadTurns(), assignments, inSession: session)
         if result.changed > 0 { saveTurns(result.turns) }
         return result.changed
     }

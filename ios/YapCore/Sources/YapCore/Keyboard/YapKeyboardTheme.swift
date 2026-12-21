@@ -1,0 +1,659 @@
+import Foundation
+
+// The looks Yap Keyboard's letter keys can wear, as plain values: which themes there are,
+// what each one's Light and Dark are made of, and the few rules that are about legends and
+// not colors (Blank's missing letters, Analog Orange's corner numerals). Nothing here
+// draws: the UIKit deck turns a `YapKeyboardThemeVariant` into layers, and Settings draws
+// its swatches from the same values.
+
+// MARK: - Which Theme
+
+/// The themes Settings → Keyboard → Theme offers, in the order it lists them.
+///
+/// Stored by raw value in `YapKeyboardPreferences`. A value a build does not know, or none
+/// at all, reads as `.systemGlass`.
+public enum YapKeyboardThemeID: String, CaseIterable, Codable, Identifiable, Sendable {
+    /// The system keyboard's own flat keys over its material. The default.
+    case systemGlass
+    /// Cushioned porcelain keycaps with a cobalt Return.
+    case porcelainSculpt
+    /// Physical PBT caps in a black chassis, with a vermilion Space and Delete.
+    case bramsOrange
+    /// Keycaps with no letters on them, for people who do not look.
+    case blank
+    /// Putty and charcoal, with one signal-orange key.
+    case atelierBraun
+    /// The two-tone electrostatic deck: off-white letters, stone-grey modifiers.
+    case hhkbClassic
+    /// A camera body: black or chrome, hairline chamfers, a red Return.
+    case leicaNoctilux
+    /// Yap's own paper and ink, with its caret-orange Return.
+    case editorialPaper
+    /// Sage, matcha and cream.
+    case matchaBotanical
+    /// Frost and fjord blue.
+    case nordicSlate
+    /// Stoneware: sand, earth and a terracotta Return.
+    case kyotoClay
+    /// A drafting table: hairline caps and monospaced legends.
+    case draftsmanMono
+    /// Smoked graphite and brass.
+    case graphiteBrass
+    /// Black, white and one vermilion key.
+    case swissGrid
+
+    public var id: String { rawValue }
+
+    /// The theme a keyboard wears until the user picks another.
+    public static let defaultTheme: YapKeyboardThemeID = .systemGlass
+
+    /// The name in Settings.
+    public var displayName: String {
+        switch self {
+        case .systemGlass: return "System Glass"
+        case .porcelainSculpt: return "Porcelain"
+        case .bramsOrange: return "Analog Orange"
+        case .blank: return "Blank"
+        case .atelierBraun: return "Atelier"
+        case .hhkbClassic: return "Classic Topre"
+        case .leicaNoctilux: return "Noctilux"
+        case .editorialPaper: return "Editorial Paper"
+        case .matchaBotanical: return "Botanical"
+        case .nordicSlate: return "Nordic Slate"
+        case .kyotoClay: return "Kyoto Clay"
+        case .draftsmanMono: return "Blueprint"
+        case .graphiteBrass: return "Obsidian Brass"
+        case .swissGrid: return "Swiss Grid"
+        }
+    }
+
+    /// One line under the name.
+    public var summary: String {
+        switch self {
+        case .systemGlass: return "The system’s own keys"
+        case .porcelainSculpt: return "Cushioned, cobalt Return"
+        case .bramsOrange: return "Vermilion Space & Delete"
+        case .blank: return "No letters at all"
+        case .atelierBraun: return "Putty, charcoal, orange"
+        case .hhkbClassic: return "Two-tone electrostatic"
+        case .leicaNoctilux: return "Camera body, red Return"
+        case .editorialPaper: return "Yap’s paper and ink"
+        case .matchaBotanical: return "Sage, matcha and cream"
+        case .nordicSlate: return "Frost and fjord blue"
+        case .kyotoClay: return "Stoneware and terracotta"
+        case .draftsmanMono: return "Hairlines, mono legends"
+        case .graphiteBrass: return "Graphite, brass legends"
+        case .swissGrid: return "Black, white, one red"
+        }
+    }
+}
+
+/// Whether a theme follows the field and the system between its Light and its Dark, or is
+/// held to one of them.
+public enum YapKeyboardThemeAppearance: String, CaseIterable, Codable, Identifiable, Sendable {
+    /// Light or dark as the field asks, and as the system is when the field says nothing.
+    case automatic
+    case light
+    case dark
+
+    public var id: String { rawValue }
+
+    public static let defaultAppearance: YapKeyboardThemeAppearance = .automatic
+
+    /// The name on the segmented control.
+    public var shortTitle: String {
+        switch self {
+        case .automatic: return "Auto"
+        case .light: return "Light"
+        case .dark: return "Dark"
+        }
+    }
+
+    /// Whether the keyboard is drawn dark.
+    ///
+    /// - Parameters:
+    ///   - field: the field's `keyboardAppearance`. It decides in `.automatic` and is
+    ///     overruled by `.light` and `.dark`: a theme held to one of them stays there.
+    ///   - fallbackIsDark: the system's own scheme, for a field that says nothing.
+    public func isDark(field: YapKeyboardAppearanceMode, fallbackIsDark: Bool) -> Bool {
+        switch self {
+        case .automatic: return field.isDark(fallbackIsDark: fallbackIsDark)
+        case .light: return false
+        case .dark: return true
+        }
+    }
+}
+
+// MARK: - Colors
+
+/// A color as four numbers, so a theme can be compared, hashed and tested with no UIKit.
+public struct YapThemeColor: Hashable, Sendable {
+    public var red: Double
+    public var green: Double
+    public var blue: Double
+    public var alpha: Double
+
+    public init(red: Double, green: Double, blue: Double, alpha: Double = 1) {
+        self.red = red
+        self.green = green
+        self.blue = blue
+        self.alpha = alpha
+    }
+
+    /// `0xRRGGBB`.
+    public init(_ hex: UInt32, alpha: Double = 1) {
+        self.init(
+            red: Double((hex >> 16) & 0xFF) / 255,
+            green: Double((hex >> 8) & 0xFF) / 255,
+            blue: Double(hex & 0xFF) / 255,
+            alpha: alpha
+        )
+    }
+
+    public static let white = YapThemeColor(0xFFFFFF)
+    public static let black = YapThemeColor(0x000000)
+
+    public func opacity(_ alpha: Double) -> YapThemeColor {
+        YapThemeColor(red: red, green: green, blue: blue, alpha: alpha)
+    }
+
+    /// This color with `amount` of `other` stirred in, 0 to 1. Alpha stays this color's.
+    public func mixed(with other: YapThemeColor, _ amount: Double) -> YapThemeColor {
+        let t = min(max(amount, 0), 1)
+        return YapThemeColor(
+            red: red + (other.red - red) * t,
+            green: green + (other.green - green) * t,
+            blue: blue + (other.blue - blue) * t,
+            alpha: alpha
+        )
+    }
+
+    public func lightened(_ amount: Double) -> YapThemeColor { mixed(with: .white, amount) }
+    public func darkened(_ amount: Double) -> YapThemeColor { mixed(with: .black, amount) }
+
+    /// WCAG relative luminance, 0 (black) to 1 (white). Alpha is not counted.
+    public var luminance: Double {
+        func channel(_ value: Double) -> Double {
+            value <= 0.03928 ? value / 12.92 : pow((value + 0.055) / 1.055, 2.4)
+        }
+        return 0.2126 * channel(red) + 0.7152 * channel(green) + 0.0722 * channel(blue)
+    }
+
+    /// WCAG contrast ratio against `other`, 1 to 21.
+    public func contrast(against other: YapThemeColor) -> Double {
+        let lighter = max(luminance, other.luminance)
+        let darker = min(luminance, other.luminance)
+        return (lighter + 0.05) / (darker + 0.05)
+    }
+}
+
+/// One kind of keycap: what it is filled with, at rest and under a finger, and the color
+/// of what is printed on it.
+public struct YapKeycapFinish: Hashable, Sendable {
+    public var fill: YapThemeColor
+    public var pressedFill: YapThemeColor
+    public var legend: YapThemeColor
+
+    public init(fill: YapThemeColor, pressedFill: YapThemeColor? = nil, legend: YapThemeColor) {
+        self.fill = fill
+        // A pressed cap moves toward its legend: darker on a light cap, lighter on a dark one.
+        self.pressedFill = pressedFill ?? (fill.luminance > 0.32 ? fill.darkened(0.13) : fill.lightened(0.14))
+        self.legend = legend
+    }
+
+    public init(_ fill: UInt32, legend: UInt32) {
+        self.init(fill: YapThemeColor(fill), legend: YapThemeColor(legend))
+    }
+}
+
+// MARK: - How a Keycap Is Made
+
+/// How a theme's keycaps are built up.
+public enum YapKeycapSurfaceStyle: String, CaseIterable, Sendable {
+    /// One flat translucent fill over the system's material: the system keyboard's own.
+    case flatGlass
+    /// A cushion: a raised rim, a soft dish inside it and a crisp lip underneath.
+    case sculptedBevel
+    /// A physical keycap seen from above: side walls round a flat top, deepest at the front.
+    case pbtDish
+    /// A flat cap with a hairline round it and a thin chamfer of light along the top.
+    case hairline
+
+    /// Drawn once into a small stretchable image, not as a layer's own fill.
+    public var isSculpted: Bool {
+        self != .flatGlass
+    }
+}
+
+/// The typeface the legends are set in.
+public enum YapKeycapLegendDesign: String, Sendable {
+    case system
+    case monospaced
+}
+
+/// The four kinds of keycap a theme draws differently, plus Shift while it is on.
+public enum YapKeycapRoleStyle: String, CaseIterable, Sendable {
+    /// Letters, numbers and punctuation.
+    case alpha
+    /// Shift, 123, Globe, the microphone, and a plain Return on a theme that does not
+    /// accent it.
+    case modifier
+    /// Return, where the theme accents it or the field has named it (Go, Search, Send).
+    case action
+    case space
+    case delete
+    /// Shift while it is on, and Caps Lock.
+    case activeModifier
+}
+
+// MARK: - One Theme, Light or Dark
+
+/// Everything about one theme in one of its two appearances.
+public struct YapKeyboardThemeVariant: Hashable, Sendable {
+    public var themeID: YapKeyboardThemeID
+    public var isDark: Bool
+    public var surface: YapKeycapSurfaceStyle
+
+    /// What the keys sit in. Nil on System Glass, which sits on the system's own material.
+    public var tray: YapThemeColor?
+    /// Text and icons drawn straight on the tray: the QuickType bar, the voice keyboard's
+    /// captions.
+    public var trayInk: YapThemeColor
+
+    public var alpha: YapKeycapFinish
+    public var modifier: YapKeycapFinish
+    public var action: YapKeycapFinish
+    public var space: YapKeycapFinish
+    public var delete: YapKeycapFinish
+    public var activeModifier: YapKeycapFinish
+
+    /// A plain Return is the accent too, not only Go and Search.
+    public var accentsPlainReturn: Bool
+    /// The line round a hairline cap.
+    public var stroke: YapThemeColor?
+    /// The one color that is not a neutral: the selected alternate, Shift's lamp.
+    public var accent: YapThemeColor
+
+    public var legendDesign: YapKeycapLegendDesign
+    /// Legends a step heavier than the system's regular.
+    public var usesMediumLegends: Bool
+    public var cornerRadius: Double
+
+    /// Letters are printed as capitals whatever Shift is doing, as on a real keycap. Shift
+    /// itself still shows its state.
+    public var printsCapitals: Bool
+    /// Letter keys carry no legend at all.
+    public var hidesLetterLegends: Bool
+    /// The letters that carry a homing mark instead.
+    public var homingKeys: [String]
+    /// How strongly the symbols on Shift, Delete, 123, Return, Globe and the microphone
+    /// are printed, 0 to 1.
+    public var functionLegendOpacity: Double
+    /// The top letter row carries `1` to `0` in its corners.
+    public var showsTopRowNumerals: Bool
+    /// Shift carries a small lamp that lights while it is on.
+    public var showsShiftLamp: Bool
+
+    /// The finish of one kind of keycap.
+    public func finish(_ role: YapKeycapRoleStyle) -> YapKeycapFinish {
+        switch role {
+        case .alpha: return alpha
+        case .modifier: return modifier
+        case .action: return action
+        case .space: return space
+        case .delete: return delete
+        case .activeModifier: return activeModifier
+        }
+    }
+
+    /// The tray reads as dark, whatever the variant is called: text on it is light, and
+    /// the bar's controls are drawn for a dark scheme. Analog Orange's Light sits in a
+    /// black chassis.
+    public var trayIsDark: Bool {
+        guard let tray else { return isDark }
+        return tray.luminance < 0.24
+    }
+
+    /// The tray as it is painted over the system's keyboard material: opaque when the
+    /// user has asked for less transparency or more contrast, and a breath short of it
+    /// otherwise so the material's light still reaches the edges.
+    public func trayFill(opaque: Bool) -> YapThemeColor? {
+        guard let tray else { return nil }
+        return opaque ? tray.opacity(1) : tray.opacity(0.94)
+    }
+
+    // MARK: Legends
+
+    /// Whether a typing key's legend is printed.
+    ///
+    /// Only Blank leaves any out, and only the letters: numbers, punctuation and the keys
+    /// of the `123` and `#+=` layers keep theirs, so a password can still be typed.
+    public func showsLegend(forCharacterLabel label: String) -> Bool {
+        guard hidesLetterLegends else { return true }
+        return !(label.count == 1 && label.first?.isLetter == true)
+    }
+
+    /// Whether the key that types `output` carries a homing mark.
+    public func isHomingKey(output: String?) -> Bool {
+        guard let output else { return false }
+        return homingKeys.contains(output.lowercased())
+    }
+
+    /// The numeral in the corner of the key that types `output`: `q` is `1`, `p` is `0`.
+    /// Nil for every other key, and on a theme without them.
+    public func cornerNumeral(forOutput output: String?) -> String? {
+        guard showsTopRowNumerals, let output else { return nil }
+        return YapKeyboardTheme.topRowNumerals[output.lowercased()]
+    }
+
+    /// The legend a letter key prints for `label`, the layout's own.
+    public func printedLegend(for label: String) -> String {
+        guard printsCapitals, label.count == 1, label.first?.isLetter == true else { return label }
+        return label.uppercased()
+    }
+
+    /// How strongly a function key's symbol is printed. Full strength with Increase
+    /// Contrast on, whatever the theme asks for.
+    public func functionLegendOpacity(increaseContrast: Bool) -> Double {
+        increaseContrast ? 1 : functionLegendOpacity
+    }
+}
+
+// MARK: - The Themes
+
+/// The fourteen themes, each in Light and in Dark.
+public enum YapKeyboardTheme {
+    /// The top letter row of a QWERTY deck, and the numeral over each letter.
+    public static let topRowNumerals: [String: String] = [
+        "q": "1", "w": "2", "e": "3", "r": "4", "t": "5",
+        "y": "6", "u": "7", "i": "8", "o": "9", "p": "0"
+    ]
+
+    /// `id` as it is drawn in Light or in Dark.
+    public static func variant(_ id: YapKeyboardThemeID, isDark: Bool) -> YapKeyboardThemeVariant {
+        isDark ? dark(id) : light(id)
+    }
+
+    /// `id` as the keyboard draws it now.
+    public static func variant(
+        _ id: YapKeyboardThemeID,
+        appearance: YapKeyboardThemeAppearance,
+        field: YapKeyboardAppearanceMode = .default,
+        fallbackIsDark: Bool
+    ) -> YapKeyboardThemeVariant {
+        variant(id, isDark: appearance.isDark(field: field, fallbackIsDark: fallbackIsDark))
+    }
+
+    // MARK: Building
+
+    private static func make(
+        _ id: YapKeyboardThemeID,
+        isDark: Bool,
+        surface: YapKeycapSurfaceStyle,
+        tray: UInt32?,
+        trayInk: UInt32,
+        alpha: YapKeycapFinish,
+        modifier: YapKeycapFinish,
+        action: YapKeycapFinish,
+        space: YapKeycapFinish? = nil,
+        delete: YapKeycapFinish? = nil,
+        accentsPlainReturn: Bool = true,
+        stroke: YapThemeColor? = nil,
+        accent: UInt32? = nil,
+        legendDesign: YapKeycapLegendDesign = .system,
+        usesMediumLegends: Bool = false,
+        cornerRadius: Double = 7,
+        printsCapitals: Bool = false,
+        hidesLetterLegends: Bool = false,
+        homingKeys: [String] = [],
+        functionLegendOpacity: Double = 1,
+        showsTopRowNumerals: Bool = false,
+        showsShiftLamp: Bool = false
+    ) -> YapKeyboardThemeVariant {
+        YapKeyboardThemeVariant(
+            themeID: id,
+            isDark: isDark,
+            surface: surface,
+            tray: tray.map { YapThemeColor($0) },
+            trayInk: YapThemeColor(trayInk),
+            alpha: alpha,
+            modifier: modifier,
+            action: action,
+            space: space ?? alpha,
+            delete: delete ?? modifier,
+            activeModifier: activeModifier(alpha: alpha, modifier: modifier),
+            accentsPlainReturn: accentsPlainReturn,
+            stroke: stroke,
+            accent: accent.map { YapThemeColor($0) } ?? action.fill,
+            legendDesign: legendDesign,
+            usesMediumLegends: usesMediumLegends,
+            cornerRadius: cornerRadius,
+            printsCapitals: printsCapitals,
+            hidesLetterLegends: hidesLetterLegends,
+            homingKeys: homingKeys,
+            functionLegendOpacity: functionLegendOpacity,
+            showsTopRowNumerals: showsTopRowNumerals,
+            showsShiftLamp: showsShiftLamp
+        )
+    }
+
+    /// Shift while it is on: the letter cap's two colors, whichever way round stands out
+    /// more from Shift at rest. Where the modifiers are dark it is a letter cap; where
+    /// they are the letters' own color it is the letter cap turned inside out.
+    private static func activeModifier(alpha: YapKeycapFinish, modifier: YapKeycapFinish) -> YapKeycapFinish {
+        let paper = alpha.fill.opacity(1)
+        let ink = alpha.legend.opacity(1)
+        let inkStandsOut = ink.contrast(against: modifier.fill) > paper.contrast(against: modifier.fill)
+        return inkStandsOut
+            ? YapKeycapFinish(fill: ink, pressedFill: ink, legend: paper)
+            : YapKeycapFinish(fill: paper, pressedFill: paper, legend: ink)
+    }
+
+    private static func cap(_ fill: UInt32, _ legend: UInt32) -> YapKeycapFinish {
+        YapKeycapFinish(fill, legend: legend)
+    }
+
+    private static func line(_ hex: UInt32, _ alpha: Double) -> YapThemeColor {
+        YapThemeColor(hex, alpha: alpha)
+    }
+
+    // MARK: Light
+
+    private static func light(_ id: YapKeyboardThemeID) -> YapKeyboardThemeVariant {
+        switch id {
+        case .systemGlass:
+            // The deck resolves these itself, for the system it runs on. These are what a
+            // swatch shows.
+            return make(
+                id, isDark: false, surface: .flatGlass, tray: nil, trayInk: 0x000000,
+                alpha: cap(0xFFFFFF, 0x000000), modifier: cap(0xFFFFFF, 0x000000),
+                action: cap(0x007AFF, 0xFFFFFF), accentsPlainReturn: false
+            )
+        case .porcelainSculpt:
+            return make(
+                id, isDark: false, surface: .sculptedBevel, tray: 0xDDE1E6, trayInk: 0x2E3238,
+                alpha: cap(0xFAFBFC, 0x3A3D43), modifier: cap(0xF4F5F7, 0x4E535B),
+                action: cap(0x1F82F2, 0xFFFFFF), cornerRadius: 8
+            )
+        case .bramsOrange:
+            return make(
+                id, isDark: false, surface: .pbtDish, tray: 0x161617, trayInk: 0xECEBE7,
+                alpha: cap(0xEDECE8, 0x5C5C5E), modifier: cap(0x3A3A3D, 0xF2F1EE),
+                action: cap(0xF0792B, 0x471B03),
+                space: cap(0xF0792B, 0x471B03), delete: cap(0xF0792B, 0x471B03),
+                accentsPlainReturn: false, accent: 0xF0792B, cornerRadius: 7.5,
+                printsCapitals: true, showsTopRowNumerals: true, showsShiftLamp: true
+            )
+        case .blank:
+            return make(
+                id, isDark: false, surface: .pbtDish, tray: 0xD6D1C7, trayInk: 0x4F4A41,
+                alpha: cap(0xEFEBE2, 0x5A554B), modifier: cap(0xE3DED3, 0x5A554B),
+                action: cap(0x6B665B, 0xF4F1EA), accentsPlainReturn: false, cornerRadius: 7.5,
+                hidesLetterLegends: true, homingKeys: ["f", "j"], functionLegendOpacity: 0.35
+            )
+        case .atelierBraun:
+            return make(
+                id, isDark: false, surface: .sculptedBevel, tray: 0xCEC8BC, trayInk: 0x2B2A27,
+                alpha: cap(0xEEE9DE, 0x2B2A27), modifier: cap(0x6A665E, 0xF6F2E8),
+                action: cap(0xE8651A, 0x2A1203), usesMediumLegends: true, cornerRadius: 6.5,
+                printsCapitals: true
+            )
+        case .hhkbClassic:
+            return make(
+                id, isDark: false, surface: .pbtDish, tray: 0xCBC8C0, trayInk: 0x3B3A37,
+                alpha: cap(0xEBE7DC, 0x3B3A37), modifier: cap(0xA9ABA9, 0x2A2B2C),
+                action: cap(0x5C5F60, 0xF2F1EC), accentsPlainReturn: false, cornerRadius: 6.5,
+                printsCapitals: true
+            )
+        case .leicaNoctilux:
+            return make(
+                id, isDark: false, surface: .hairline, tray: 0xC8CBCF, trayInk: 0x17181A,
+                alpha: cap(0xEAECEF, 0x17181A), modifier: cap(0xD6D9DD, 0x17181A),
+                action: cap(0xE2001A, 0xFFFFFF), stroke: line(0x8E939A, 0.75), cornerRadius: 6
+            )
+        case .editorialPaper:
+            return make(
+                id, isDark: false, surface: .hairline, tray: 0xF1ECE2, trayInk: 0x2A2622,
+                alpha: cap(0xFBF8F1, 0x2A2622), modifier: cap(0xECE6DA, 0x2A2622),
+                action: cap(0xFF6B2C, 0x2A1608), stroke: line(0x2A2622, 0.24), accent: 0xFF6B2C
+            )
+        case .matchaBotanical:
+            return make(
+                id, isDark: false, surface: .sculptedBevel, tray: 0xD3D9C9, trayInk: 0x2F4A3A,
+                alpha: cap(0xF4F0E3, 0x2F4A3A), modifier: cap(0xB9C7A9, 0x25402F),
+                action: cap(0x4F7050, 0xF8F5EA)
+            )
+        case .nordicSlate:
+            return make(
+                id, isDark: false, surface: .hairline, tray: 0xD3DAE2, trayInk: 0x1F3044,
+                alpha: cap(0xF5F8FB, 0x1F3044), modifier: cap(0xC3D0DD, 0x1F3044),
+                action: cap(0x3F6688, 0xFFFFFF), stroke: line(0x1F3044, 0.16)
+            )
+        case .kyotoClay:
+            return make(
+                id, isDark: false, surface: .sculptedBevel, tray: 0xD7CAB8, trayInk: 0x4A3A2E,
+                alpha: cap(0xEFE6D8, 0x4A3A2E), modifier: cap(0xCDBBA3, 0x43342A),
+                action: cap(0xB5532F, 0xFFF4E8), cornerRadius: 8
+            )
+        case .draftsmanMono:
+            return make(
+                id, isDark: false, surface: .hairline, tray: 0xDFE3E6, trayInk: 0x1B4AA8,
+                alpha: cap(0xF4F5F1, 0x1B4AA8), modifier: cap(0xE6EAEE, 0x1B4AA8),
+                action: cap(0x1B4AA8, 0xF4F5F1), stroke: line(0x1B4AA8, 0.46),
+                legendDesign: .monospaced, cornerRadius: 4
+            )
+        case .graphiteBrass:
+            return make(
+                id, isDark: false, surface: .hairline, tray: 0xD8CFBF, trayInk: 0x5A431D,
+                alpha: cap(0xF1EADC, 0x6B5126), modifier: cap(0xBFA777, 0x3B2B10),
+                action: cap(0x8A6B34, 0xFBF5E8), stroke: line(0x8A6B34, 0.42)
+            )
+        case .swissGrid:
+            return make(
+                id, isDark: false, surface: .hairline, tray: 0xF1F1F1, trayInk: 0x0A0A0A,
+                alpha: cap(0xFFFFFF, 0x0A0A0A), modifier: cap(0x0A0A0A, 0xFFFFFF),
+                action: cap(0xE63312, 0xFFFFFF), stroke: line(0x0A0A0A, 1),
+                usesMediumLegends: true, cornerRadius: 3
+            )
+        }
+    }
+
+    // MARK: Dark
+
+    private static func dark(_ id: YapKeyboardThemeID) -> YapKeyboardThemeVariant {
+        switch id {
+        case .systemGlass:
+            return make(
+                id, isDark: true, surface: .flatGlass, tray: nil, trayInk: 0xFFFFFF,
+                alpha: cap(0x444444, 0xFFFFFF), modifier: cap(0x444444, 0xFFFFFF),
+                action: cap(0x0A84FF, 0xFFFFFF), accentsPlainReturn: false
+            )
+        case .porcelainSculpt:
+            return make(
+                id, isDark: true, surface: .sculptedBevel, tray: 0x111316, trayInk: 0xE8EBF0,
+                alpha: cap(0x2B2E34, 0xE8EBF0), modifier: cap(0x22252A, 0xC5CAD3),
+                action: cap(0x2A6FE8, 0xFFFFFF), cornerRadius: 8
+            )
+        case .bramsOrange:
+            return make(
+                id, isDark: true, surface: .pbtDish, tray: 0x070708, trayInk: 0xE6E4DF,
+                alpha: cap(0x3C3D41, 0xE6E4DF), modifier: cap(0x1D1E20, 0xCFCFCF),
+                action: cap(0xD9591C, 0x2B0E00),
+                space: cap(0xD9591C, 0x2B0E00), delete: cap(0xD9591C, 0x2B0E00),
+                accentsPlainReturn: false, accent: 0xD9591C, cornerRadius: 7.5,
+                printsCapitals: true, showsTopRowNumerals: true, showsShiftLamp: true
+            )
+        case .blank:
+            return make(
+                id, isDark: true, surface: .pbtDish, tray: 0x0A0A0B, trayInk: 0xB9B6AE,
+                alpha: cap(0x242426, 0xB9B6AE), modifier: cap(0x1B1B1D, 0xB9B6AE),
+                action: cap(0xB9B6AE, 0x1A1A1C), accentsPlainReturn: false, cornerRadius: 7.5,
+                hidesLetterLegends: true, homingKeys: ["f", "j"], functionLegendOpacity: 0.35
+            )
+        case .atelierBraun:
+            return make(
+                id, isDark: true, surface: .sculptedBevel, tray: 0x141312, trayInk: 0xEDE8DD,
+                alpha: cap(0x2F2D2A, 0xEDE8DD), modifier: cap(0x47443F, 0xEDE8DD),
+                action: cap(0xE8651A, 0x1F0D02), usesMediumLegends: true, cornerRadius: 6.5,
+                printsCapitals: true
+            )
+        case .hhkbClassic:
+            return make(
+                id, isDark: true, surface: .pbtDish, tray: 0x0E0F11, trayInk: 0xB8B8B4,
+                alpha: cap(0x303134, 0xC2C2BE), modifier: cap(0x1F2226, 0xA9ADB3),
+                action: cap(0x4A5058, 0xEDEDED), accentsPlainReturn: false, cornerRadius: 6.5,
+                printsCapitals: true
+            )
+        case .leicaNoctilux:
+            return make(
+                id, isDark: true, surface: .hairline, tray: 0x0A0A0B, trayInk: 0xF0F0F0,
+                alpha: cap(0x1D1E20, 0xF0F0F0), modifier: cap(0x141516, 0xD0D0D0),
+                action: cap(0xE2001A, 0xFFFFFF), stroke: line(0x4A4C50, 0.9), cornerRadius: 6
+            )
+        case .editorialPaper:
+            return make(
+                id, isDark: true, surface: .hairline, tray: 0x161412, trayInk: 0xEFE9DD,
+                alpha: cap(0x27241F, 0xEFE9DD), modifier: cap(0x1D1B18, 0xD9D2C5),
+                action: cap(0xFF6B2C, 0x1F0F04), stroke: line(0xEFE9DD, 0.2), accent: 0xFF6B2C
+            )
+        case .matchaBotanical:
+            return make(
+                id, isDark: true, surface: .sculptedBevel, tray: 0x111916, trayInk: 0xEFE8D6,
+                alpha: cap(0x26342F, 0xEFE8D6), modifier: cap(0x35493C, 0xEFE8D6),
+                action: cap(0xA9C08F, 0x17241C)
+            )
+        case .nordicSlate:
+            return make(
+                id, isDark: true, surface: .hairline, tray: 0x0D131A, trayInk: 0xEAF2F8,
+                alpha: cap(0x2A3643, 0xEAF2F8), modifier: cap(0x1B2530, 0xC9D6E2),
+                action: cap(0x8FB4D6, 0x0E1A26), stroke: line(0xEAF2F8, 0.13)
+            )
+        case .kyotoClay:
+            return make(
+                id, isDark: true, surface: .sculptedBevel, tray: 0x16110E, trayInk: 0xEBDFCF,
+                alpha: cap(0x332923, 0xEBDFCF), modifier: cap(0x46372D, 0xEBDFCF),
+                action: cap(0xC8623A, 0x1E0D05), cornerRadius: 8
+            )
+        case .draftsmanMono:
+            return make(
+                id, isDark: true, surface: .hairline, tray: 0x11161B, trayInk: 0xF0DFB8,
+                alpha: cap(0x1E262E, 0xF0DFB8), modifier: cap(0x161F26, 0xD9C79E),
+                action: cap(0xE9B45A, 0x1A1408), stroke: line(0xF0DFB8, 0.32),
+                legendDesign: .monospaced, cornerRadius: 4
+            )
+        case .graphiteBrass:
+            return make(
+                id, isDark: true, surface: .hairline, tray: 0x0C0C0D, trayInk: 0xD8BE8A,
+                alpha: cap(0x222325, 0xD8BE8A), modifier: cap(0x18181A, 0xC4A66B),
+                action: cap(0xC9A35E, 0x17130A), stroke: line(0xC4A66B, 0.4)
+            )
+        case .swissGrid:
+            return make(
+                id, isDark: true, surface: .hairline, tray: 0x000000, trayInk: 0xFFFFFF,
+                alpha: cap(0x141414, 0xFFFFFF), modifier: cap(0x2C2C2C, 0xFFFFFF),
+                action: cap(0xE63312, 0xFFFFFF), stroke: line(0xFFFFFF, 0.55),
+                usesMediumLegends: true, cornerRadius: 3
+            )
+        }
+    }
+}

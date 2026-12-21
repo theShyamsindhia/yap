@@ -336,12 +336,12 @@ public final class YapCalloutOverlayView: UIView {
         in frame: CGRect,
         color: UIColor
     ) {
-        let font = UIFont.systemFont(ofSize: style.pointSize, weight: palette.fontWeight)
+        let font = palette.legendFont(ofSize: style.pointSize)
         let lineHeight = ceil(font.lineHeight)
         layer.isHidden = false
         layer.contentsScale = displayScale
         layer.font = font as CTFont
-        layer.fontSize = style.pointSize
+        layer.fontSize = font.pointSize
         layer.foregroundColor = color.cgColor
         if (layer.string as? String) != string {
             layer.string = string

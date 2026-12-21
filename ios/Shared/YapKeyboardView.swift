@@ -50,6 +50,19 @@ public enum YapKeyboardMetrics {
     }
 }
 
+/// One keycap's own colors on the voice-only keyboard, where a theme sets a key apart.
+public struct YapKeycapTone: Equatable {
+    public var fill: Color
+    public var pressedFill: Color
+    public var label: Color
+
+    public init(_ finish: YapKeycapFinish) {
+        fill = Color(uiColor: UIColor(finish.fill))
+        pressedFill = Color(uiColor: UIColor(finish.pressedFill))
+        label = Color(uiColor: UIColor(finish.legend))
+    }
+}
+
 /// Keycap colors. On iOS 26 and later the system keyboard draws every key in one flat
 /// color with no drop shadow; earlier systems use lighter character keys, darker
 /// function keys and a 1 px bottom shadow. Both are reproduced here.
@@ -60,8 +73,20 @@ public struct YapKeyboardPalette {
     public var functionKeyPressed: Color
     public var keyShadow: Color
     public var backdrop: Color
+    /// Text and icons drawn straight on the keyboard's backdrop: the bar, the drawers.
     public var label: Color
     public var secondaryLabel: Color
+    /// What is printed on a key: the same as `label` on the system's own look, and the
+    /// theme's legend color on a themed one, whose keys and tray may be far apart.
+    public var keyLabel: Color
+    public var keySecondaryLabel: Color
+    public var functionKeyLabel: Color
+    /// Space, Delete and Return where a theme gives them a cap of their own: Analog
+    /// Orange's vermilion Space and Delete, Porcelain's cobalt Return. Nil for a key that
+    /// is a plain letter or function cap, which is every one of them on System Glass.
+    public var spaceTone: YapKeycapTone? = nil
+    public var deleteTone: YapKeycapTone? = nil
+    public var returnTone: YapKeycapTone? = nil
     public var divider: Color
     /// A QuickType candidate. A step quieter than a key's label, as the system's are.
     public var candidateLabel: Color
@@ -97,6 +122,9 @@ public struct YapKeyboardPalette {
                 backdrop: dark ? gray(0x20) : rgb(0xE2, 0xE3, 0xE8),
                 label: dark ? .white : .black,
                 secondaryLabel: dark ? Color.white.opacity(0.6) : Color.black.opacity(0.62),
+                keyLabel: dark ? .white : .black,
+                keySecondaryLabel: dark ? Color.white.opacity(0.6) : Color.black.opacity(0.62),
+                functionKeyLabel: dark ? .white : .black,
                 divider: dark ? Color.white.opacity(0.14) : Color.black.opacity(0.14),
                 candidateLabel: candidateLabel,
                 activeCandidateFill: activeCandidateFill,
@@ -114,12 +142,48 @@ public struct YapKeyboardPalette {
             backdrop: dark ? rgb(0x1C, 0x1C, 0x1E) : Color(uiColor: .systemGray5),
             label: dark ? .white : .black,
             secondaryLabel: dark ? Color.white.opacity(0.6) : Color.black.opacity(0.6),
+            keyLabel: dark ? .white : .black,
+            keySecondaryLabel: dark ? Color.white.opacity(0.6) : Color.black.opacity(0.6),
+            functionKeyLabel: dark ? .white : .black,
             divider: dark ? Color.white.opacity(0.16) : Color.black.opacity(0.16),
             candidateLabel: candidateLabel,
             activeCandidateFill: activeCandidateFill,
             activeCandidateLabel: activeCandidateLabel,
             cornerRadius: 5,
             showsBarHairline: true
+        )
+    }
+
+    /// The bar and the voice keyboard in a theme's colors: its tray behind them, its
+    /// letter cap for the keys and the pad, its modifier cap for Delete and Return, and
+    /// its ink for everything written on the tray. System Glass is the system's own look.
+    public static func resolve(_ variant: YapKeyboardThemeVariant) -> YapKeyboardPalette {
+        guard variant.themeID != .systemGlass, let tray = variant.tray else {
+            return resolve(variant.isDark ? .dark : .light)
+        }
+        let ink = Color(uiColor: UIColor(variant.trayInk))
+        let keyInk = Color(uiColor: UIColor(variant.alpha.legend))
+        return YapKeyboardPalette(
+            key: Color(uiColor: UIColor(variant.alpha.fill)),
+            keyPressed: Color(uiColor: UIColor(variant.alpha.pressedFill)),
+            functionKey: Color(uiColor: UIColor(variant.modifier.fill)),
+            functionKeyPressed: Color(uiColor: UIColor(variant.modifier.pressedFill)),
+            keyShadow: Color.black.opacity(variant.trayIsDark ? 0.5 : 0.18),
+            backdrop: Color(uiColor: UIColor(tray)),
+            label: ink,
+            secondaryLabel: ink.opacity(0.64),
+            keyLabel: keyInk,
+            keySecondaryLabel: keyInk.opacity(0.66),
+            functionKeyLabel: Color(uiColor: UIColor(variant.modifier.legend)),
+            spaceTone: variant.space == variant.alpha ? nil : YapKeycapTone(variant.space),
+            deleteTone: variant.delete == variant.modifier ? nil : YapKeycapTone(variant.delete),
+            returnTone: variant.accentsPlainReturn ? YapKeycapTone(variant.action) : nil,
+            divider: ink.opacity(0.16),
+            candidateLabel: ink.opacity(0.72),
+            activeCandidateFill: Color(uiColor: UIColor(variant.alpha.fill)),
+            activeCandidateLabel: keyInk,
+            cornerRadius: CGFloat(variant.cornerRadius),
+            showsBarHairline: false
         )
     }
 }
@@ -213,7 +277,7 @@ private struct YapKeyStyle: ButtonStyle {
 
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
-            .foregroundStyle(palette.label)
+            .foregroundStyle(isFunction ? palette.functionKeyLabel : palette.keyLabel)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(YapKeycapShape(palette: palette, isFunction: isFunction, isPressed: configuration.isPressed))
             .padding(insets)
@@ -226,8 +290,13 @@ private struct YapKeycapShape: View {
     var isFunction: Bool = false
     var isPressed: Bool = false
     var cornerRadius: CGFloat? = nil
+    /// A cap of the key's own, in place of the letter or function one.
+    var tone: YapKeycapTone? = nil
 
     private var fill: Color {
+        if let tone {
+            return isPressed ? tone.pressedFill : tone.fill
+        }
         if isFunction {
             return isPressed ? palette.functionKeyPressed : palette.functionKey
         }
@@ -250,6 +319,7 @@ private struct YapRepeatingKey<Label: View>: View {
 
     let palette: YapKeyboardPalette
     var isFunction: Bool = true
+    var tone: YapKeycapTone? = nil
     var insets: EdgeInsets
     let action: () -> Void
     var acceleratedAction: (() -> Void)? = nil
@@ -262,9 +332,9 @@ private struct YapRepeatingKey<Label: View>: View {
 
     var body: some View {
         label()
-            .foregroundStyle(palette.label)
+            .foregroundStyle(tone?.label ?? (isFunction ? palette.functionKeyLabel : palette.keyLabel))
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(YapKeycapShape(palette: palette, isFunction: isFunction, isPressed: isDown))
+            .background(YapKeycapShape(palette: palette, isFunction: isFunction, isPressed: isDown, tone: tone))
             .padding(insets)
             .contentShape(Rectangle())
             .gesture(
@@ -308,6 +378,7 @@ private struct YapRepeatingKey<Label: View>: View {
 private struct YapMomentaryKey<Label: View>: View {
     let palette: YapKeyboardPalette
     var isFunction: Bool = false
+    var tone: YapKeycapTone? = nil
     var insets: EdgeInsets
     /// Touch-down: the click and the haptic.
     var onDown: () -> Void = {}
@@ -323,9 +394,9 @@ private struct YapMomentaryKey<Label: View>: View {
 
     var body: some View {
         label()
-            .foregroundStyle(palette.label)
+            .foregroundStyle(tone?.label ?? (isFunction ? palette.functionKeyLabel : palette.keyLabel))
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(YapKeycapShape(palette: palette, isFunction: isFunction, isPressed: isDown && isInside))
+            .background(YapKeycapShape(palette: palette, isFunction: isFunction, isPressed: isDown && isInside, tone: tone))
             .padding(insets)
             .contentShape(Rectangle())
             .onGeometryChange(for: CGSize.self) { $0.size } action: { size = $0 }
@@ -500,12 +571,20 @@ public struct YapKeyboardView: View {
 
     /// Light or dark as the field asked. Its `keyboardAppearance` wins; the app's own
     /// color scheme only decides when the field says `.default`.
+    ///
+    /// A theme held to Light or Dark in Settings overrules both, and a theme whose tray is
+    /// dark in its Light (Analog Orange's black chassis) has its bar drawn for a dark one.
     private var resolvedScheme: ColorScheme {
-        typing.field.appearance.isDark(fallbackIsDark: colorScheme == .dark) ? .dark : .light
+        themeVariant.trayIsDark ? .dark : .light
+    }
+
+    /// The theme chosen in Settings → Keyboard → Theme, in the Light or Dark it is in now.
+    private var themeVariant: YapKeyboardThemeVariant {
+        typing.settings.themeVariant(field: typing.field.appearance, fallbackIsDark: colorScheme == .dark)
     }
 
     private var palette: YapKeyboardPalette {
-        YapKeyboardPalette.resolve(resolvedScheme)
+        YapKeyboardPalette.resolve(themeVariant)
     }
 
     /// Under the letter keys the bar is as tall as the key layout reserves for it.
@@ -849,7 +928,7 @@ public struct YapKeyboardView: View {
                 .frame(width: 12, height: 12)
             Text(phase.statusTitle)
                 .font(.system(size: 13, weight: .semibold))
-                .foregroundStyle(palette.label)
+                .foregroundStyle(palette.keyLabel)
                 .lineLimit(1)
                 .fixedSize()
         }
@@ -1170,7 +1249,7 @@ public struct YapKeyboardView: View {
                 } label: {
                     Text("Insert")
                         .font(.system(size: 15, weight: .semibold))
-                        .foregroundStyle(palette.label)
+                        .foregroundStyle(palette.keyLabel)
                         .padding(.horizontal, 14)
                         .frame(height: 30)
                         .background(YapKeycapShape(palette: palette, cornerRadius: 8))
@@ -1264,7 +1343,7 @@ public struct YapKeyboardView: View {
                 } label: {
                     Text(snippet.label)
                         .font(.system(size: 15))
-                        .foregroundStyle(palette.label)
+                        .foregroundStyle(palette.keyLabel)
                         .lineLimit(1)
                         .padding(.horizontal, 14)
                         .frame(height: 36)
@@ -1324,13 +1403,13 @@ public struct YapKeyboardView: View {
             }
 
             YapMomentaryKey(
-                palette: palette, insets: cellInsets,
+                palette: palette, tone: palette.spaceTone, insets: cellInsets,
                 onDown: { typing.feedback.keyDown(.space) },
                 action: { actions.onInsertText(" ") }
             ) {
                 Text("space")
                     .font(.system(size: 16))
-                    .foregroundStyle(palette.secondaryLabel)
+                    .foregroundStyle(palette.spaceTone?.label.opacity(0.8) ?? palette.keySecondaryLabel)
             }
             .accessibilityLabel("Space")
             .accessibilityIdentifier("yap_keyboard_space")
@@ -1339,6 +1418,7 @@ public struct YapKeyboardView: View {
             // goes on to whole words, as on the system keyboard.
             YapRepeatingKey(
                 palette: palette,
+                tone: palette.deleteTone,
                 insets: cellInsets,
                 action: actions.onDeleteBackward,
                 acceleratedAction: actions.onDeleteWord,
@@ -1352,7 +1432,7 @@ public struct YapKeyboardView: View {
             .accessibilityIdentifier("yap_keyboard_backspace")
 
             YapMomentaryKey(
-                palette: palette, isFunction: true, insets: cellInsets,
+                palette: palette, isFunction: true, tone: palette.returnTone, insets: cellInsets,
                 onDown: { typing.feedback.keyDown(.modifier) },
                 action: actions.onNewLine
             ) {
@@ -1516,12 +1596,12 @@ public struct YapKeyboardView: View {
         let side: CGFloat = isCompact ? 34 : 50
         return ZStack {
             Circle()
-                .fill(palette.label.opacity(resolvedScheme == .dark ? 0.10 : 0.06))
+                .fill(palette.keyLabel.opacity(resolvedScheme == .dark ? 0.10 : 0.06))
             Circle()
                 .strokeBorder(palette.divider, lineWidth: 1 / max(displayScale, 1))
             Image(systemName: symbol)
                 .font(.system(size: isCompact ? 16 : 22, weight: .medium))
-                .foregroundStyle(palette.label)
+                .foregroundStyle(palette.keyLabel)
         }
         .frame(width: side, height: side)
         .overlay(alignment: .topTrailing) {
@@ -1568,7 +1648,7 @@ public struct YapKeyboardView: View {
                 // How far this bar is from the microphone, 0 at the well and 1 at the edge.
                 let distance = Double(mirrored ? count - 1 - index : index) / Double(max(count - 1, 1))
                 Capsule()
-                    .fill(palette.label.opacity(0.22 - 0.15 * distance))
+                    .fill(palette.keyLabel.opacity(0.22 - 0.15 * distance))
                     .frame(width: 3, height: height)
             }
         }
@@ -1581,13 +1661,13 @@ public struct YapKeyboardView: View {
             if let title {
                 Text(title)
                     .font(.system(size: 16, weight: .semibold))
-                    .foregroundStyle(palette.label)
+                    .foregroundStyle(palette.keyLabel)
                     .lineLimit(1)
                     .minimumScaleFactor(0.8)
             }
             Text(caption)
                 .font(.system(size: 13, weight: title == nil ? .medium : .regular))
-                .foregroundStyle(palette.secondaryLabel)
+                .foregroundStyle(palette.keySecondaryLabel)
                 .lineLimit(1)
                 .minimumScaleFactor(0.7)
         }
@@ -1596,10 +1676,10 @@ public struct YapKeyboardView: View {
     private func padProgress(caption: String) -> some View {
         VStack(spacing: isCompact ? 4 : 10) {
             ProgressView()
-                .tint(palette.label)
+                .tint(palette.keyLabel)
             Text(caption)
                 .font(.system(size: 13, weight: .medium))
-                .foregroundStyle(palette.secondaryLabel)
+                .foregroundStyle(palette.keySecondaryLabel)
         }
     }
 
@@ -1619,7 +1699,7 @@ public struct YapKeyboardView: View {
                 // The end of what has been heard: the newest words are the ones watched.
                 Text(liveText.isEmpty ? "Listening…" : YapLiveTranscriptTail.tail(of: liveText))
                     .font(.system(size: 15))
-                    .foregroundStyle(liveText.isEmpty ? palette.secondaryLabel : palette.label)
+                    .foregroundStyle(liveText.isEmpty ? palette.keySecondaryLabel : palette.keyLabel)
                     .lineLimit(2)
                     .truncationMode(.head)
                     .multilineTextAlignment(.center)
@@ -1630,7 +1710,7 @@ public struct YapKeyboardView: View {
                 YapLiveDot(size: 6)
                 Text(hold ? "Release to insert" : "Tap to finish")
                     .font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(palette.secondaryLabel)
+                    .foregroundStyle(palette.keySecondaryLabel)
             }
         }
     }

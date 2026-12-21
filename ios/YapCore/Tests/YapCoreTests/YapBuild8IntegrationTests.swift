@@ -148,7 +148,7 @@ final class YapBuild8IntegrationTests: XCTestCase {
         )
     }
 
-    // MARK: - Keyboard: All 21 Settings Reach the Keys
+    // MARK: - Keyboard: All 23 Settings Reach the Keys
 
     /// One row per setting on Settings → Keyboard: how it is changed, and the one field of
     /// the keyboard's runtime settings that has to move with it, and with nothing else.
@@ -179,17 +179,20 @@ final class YapBuild8IntegrationTests: XCTestCase {
         ("defaultDeckMode", { $0.defaultDeckMode = .abc }, [\Runtime.defaultToABC]),
         ("autoListenOnKeyboardOpen", { $0.autoListenOnKeyboardOpen = false }, [\Runtime.autoListenOnOpen]),
         ("showToolbarExtras", { $0.showToolbarExtras = false }, [\Runtime.showToolbarExtras]),
-        ("autoReturnToLetters", { $0.autoReturnToLetters = false }, [\Runtime.autoReturnToLetters])
+        ("autoReturnToLetters", { $0.autoReturnToLetters = false }, [\Runtime.autoReturnToLetters]),
+        // The theme and whether it follows Light and Dark: two settings, two fields.
+        ("themeID", { $0.themeID = .porcelainSculpt }, [\Runtime.themeID]),
+        ("themeAppearance", { $0.themeAppearance = .dark }, [\Runtime.themeAppearance])
     ]
 
-    /// Every stored field of the runtime settings, 21 of them, to see which a change moved.
+    /// Every stored field of the runtime settings, 23 of them, to see which a change moved.
     private static let runtimeFields: [PartialKeyPath<YapKeyboardRuntimeSettings>] = [
         \Runtime.autoCapitalization, \Runtime.autoCorrection, \Runtime.checkSpelling, \Runtime.predictiveBar,
         \Runtime.enableCapsLock, \Runtime.smartPunctuation, \Runtime.doubleSpacePeriod, \Runtime.adaptiveHitboxes,
         \Runtime.keyboardClicks, \Runtime.hapticFeedbackEnabled, \Runtime.keyPressHaptics, \Runtime.modifierHaptics,
         \Runtime.trackpadHaptics, \Runtime.keyCallouts, \Runtime.spacebarTrackpad, \Runtime.longPressAlternates,
         \Runtime.slideChords, \Runtime.autoReturnToLetters, \Runtime.defaultToABC, \Runtime.autoListenOnOpen,
-        \Runtime.showToolbarExtras
+        \Runtime.showToolbarExtras, \Runtime.themeID, \Runtime.themeAppearance
     ]
 
     /// The names of the fields `YapKeyboardRuntimeSettings` really stores, as the runtime
@@ -199,7 +202,7 @@ final class YapBuild8IntegrationTests: XCTestCase {
         "smartPunctuation", "doubleSpacePeriod", "adaptiveHitboxes", "keyboardClicks", "hapticFeedbackEnabled",
         "keyPressHaptics", "modifierHaptics", "trackpadHaptics", "keyCallouts", "spacebarTrackpad",
         "longPressAlternates", "slideChords", "autoReturnToLetters", "defaultToABC", "autoListenOnOpen",
-        "showToolbarExtras"
+        "showToolbarExtras", "themeID", "themeAppearance"
     ]
 
     private func moved(
@@ -207,7 +210,8 @@ final class YapBuild8IntegrationTests: XCTestCase {
         to after: YapKeyboardRuntimeSettings
     ) -> Set<PartialKeyPath<YapKeyboardRuntimeSettings>> {
         Set(Self.runtimeFields.filter { field in
-            (before[keyPath: field] as? Bool) != (after[keyPath: field] as? Bool)
+            // Switches, and the two choices that are not: the theme and its appearance.
+            (before[keyPath: field] as? AnyHashable) != (after[keyPath: field] as? AnyHashable)
         })
     }
 
@@ -218,10 +222,10 @@ final class YapBuild8IntegrationTests: XCTestCase {
         XCTAssertFalse(YapKeyboardRuntimeSettings.default.defaultToABC)
     }
 
-    func testEachOfThe21KeyboardSettingsMovesItsOwnRuntimeField() throws {
+    func testEachOfThe23KeyboardSettingsMovesItsOwnRuntimeField() throws {
         XCTAssertEqual(Self.keyboardSettings.count, YapKeyboardPreferences.userConfigurableCount)
-        XCTAssertEqual(Self.keyboardSettings.count, 21)
-        XCTAssertEqual(Set(Self.keyboardSettings.map(\.name)).count, 21)
+        XCTAssertEqual(Self.keyboardSettings.count, 23)
+        XCTAssertEqual(Set(Self.keyboardSettings.map(\.name)).count, 23)
 
         // The names are the keys the preferences are saved under: none is missing here.
         let data = try JSONEncoder().encode(YapKeyboardPreferences.default)
@@ -237,25 +241,25 @@ final class YapBuild8IntegrationTests: XCTestCase {
             XCTAssertEqual(moved(from: defaults, to: runtime), Set(setting.moved), setting.name)
         }
 
-        // Between them the 21 settings reach every field the keyboard reads.
+        // Between them the 23 settings reach every field the keyboard reads.
         XCTAssertEqual(Set(Self.keyboardSettings.flatMap(\.moved)), Set(Self.runtimeFields))
     }
 
-    func testTheRuntimeSettingsStore21FieldsOneForEachSetting() {
-        // What the struct stores, read off it and not off a list kept here: 21, no more.
+    func testTheRuntimeSettingsStore23FieldsOneForEachSetting() {
+        // What the struct stores, read off it and not off a list kept here: 23, no more.
         let stored = Mirror(reflecting: YapKeyboardRuntimeSettings.default).children.compactMap(\.label)
-        XCTAssertEqual(stored.count, 21)
+        XCTAssertEqual(stored.count, 23)
         XCTAssertEqual(stored.count, YapKeyboardPreferences.userConfigurableCount)
         XCTAssertEqual(stored, Self.storedRuntimeFieldNames)
-        XCTAssertEqual(Self.runtimeFields.count, 21)
-        XCTAssertEqual(Set(Self.runtimeFields).count, 21)
+        XCTAssertEqual(Self.runtimeFields.count, 23)
+        XCTAssertEqual(Set(Self.runtimeFields).count, 23)
 
         // One setting, one field: every row names exactly one, and no two the same.
         XCTAssertTrue(Self.keyboardSettings.allSatisfy { $0.moved.count == 1 })
-        XCTAssertEqual(Set(Self.keyboardSettings.flatMap(\.moved)).count, 21)
+        XCTAssertEqual(Set(Self.keyboardSettings.flatMap(\.moved)).count, 23)
 
         // And each on its own, from a start where every other setting is already changed:
-        // putting one back moves its field back and leaves the other twenty where they are.
+        // putting one back moves its field back and leaves the other twenty-two where they are.
         var everyChange = YapKeyboardPreferences.default
         for setting in Self.keyboardSettings {
             setting.change(&everyChange)
@@ -285,7 +289,7 @@ final class YapBuild8IntegrationTests: XCTestCase {
                 keyboardClicks: false, hapticFeedbackEnabled: false, keyPressHaptics: false, modifierHaptics: false,
                 trackpadHaptics: false, keyCallouts: false, spacebarTrackpad: false, longPressAlternates: false,
                 slideChords: false, autoReturnToLetters: false, defaultToABC: true, autoListenOnOpen: false,
-                showToolbarExtras: false
+                showToolbarExtras: false, themeID: .porcelainSculpt, themeAppearance: .dark
             )
         )
     }
@@ -2251,7 +2255,7 @@ final class YapBuild8IntegrationTests: XCTestCase {
         // The key deck is in the app (for the sandbox) and the keyboard, and nowhere else.
         let deck = try FileManager.default.contentsOfDirectory(atPath: ios.appendingPathComponent("Shared/Keyboard").path)
             .filter { $0.hasSuffix(".swift") }
-        XCTAssertEqual(deck.count, 8)
+        XCTAssertEqual(deck.count, 9)
         for file in deck + ["YapKeyboardView.swift"] {
             XCTAssertTrue(app.contains(file), file)
             XCTAssertTrue(keyboard.contains(file), file)
@@ -2283,6 +2287,7 @@ final class YapBuild8IntegrationTests: XCTestCase {
         for file in [
             "YapChangelogView.swift", "YapWidgetReloader.swift", "YapRemoteMacSessionService.swift",
             "RemoteMacSessionBanner.swift", "KeyboardSettingsView.swift", "KeyboardSandboxView.swift",
+            "KeyboardThemePickerView.swift",
             "OnboardingFlowView.swift", "ShortcutsWidgetsGuideView.swift"
         ] {
             XCTAssertTrue(app.contains(file), file)

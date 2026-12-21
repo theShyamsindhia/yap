@@ -38,6 +38,8 @@ enum YapSettingsRoute: String, Hashable, CaseIterable {
     case keyboard
     /// The full-screen keyboard to try out. Reached through `keyboard`.
     case keyboardSandbox = "keyboard-sandbox"
+    /// The keyboard's themes. Reached through `keyboard`.
+    case keyboardThemes = "keyboard-themes"
     case vibes
     case macSync = "mac-sync"
     case compute
@@ -47,7 +49,10 @@ enum YapSettingsRoute: String, Hashable, CaseIterable {
 
     /// The pages on the way to this one, ending with it.
     var path: [YapSettingsRoute] {
-        self == .keyboardSandbox ? [.keyboard, .keyboardSandbox] : [self]
+        switch self {
+        case .keyboardSandbox, .keyboardThemes: return [.keyboard, self]
+        default: return [self]
+        }
     }
 
     /// `yap://settings/<name>`. A few other spellings are taken too.
@@ -56,6 +61,7 @@ enum YapSettingsRoute: String, Hashable, CaseIterable {
         case "meetings", "ambient-meetings": self = .ambient
         case "dictate": self = .dictation
         case "sandbox", "keyboard_sandbox": self = .keyboardSandbox
+        case "themes", "keyboard_themes", "keyboard-theme": self = .keyboardThemes
         case "sync", "macsync", "mac_sync": self = .macSync
         case "speech-models", "storage": self = .models
         case "widgets", "controls", "action-button": self = .shortcuts

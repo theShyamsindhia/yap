@@ -17,6 +17,13 @@ let package = Package(
         .library(
             name: "YapVision",
             targets: ["YapVision"]
+        ),
+        // Yap's own resource usage: the samples, the store and the upload to a paired Mac.
+        // Linked by the Yap app only. The keyboard, the Live Activity and the Lock Screen
+        // camera never sample or upload, and carry none of this.
+        .library(
+            name: "YapTelemetry",
+            targets: ["YapTelemetry"]
         )
     ],
     targets: [
@@ -29,9 +36,14 @@ let package = Package(
             dependencies: ["YapCore"],
             swiftSettings: [.swiftLanguageMode(.v5)]
         ),
+        .target(
+            name: "YapTelemetry",
+            dependencies: ["YapCore"],
+            swiftSettings: [.swiftLanguageMode(.v5)]
+        ),
         .testTarget(
             name: "YapCoreTests",
-            dependencies: ["YapCore", "YapVision"],
+            dependencies: ["YapCore", "YapVision", "YapTelemetry"],
             swiftSettings: [.swiftLanguageMode(.v5)]
         )
     ]

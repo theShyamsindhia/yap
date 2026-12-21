@@ -4,6 +4,7 @@ import SwiftUI
 import UIKit
 import WidgetKit
 import YapCore
+import YapTelemetry
 
 /// The four tabs, in tab bar order: Ambient, Meetings, Vibes, Settings. Yap opens on
 /// Ambient. Dictation, which used to be a tab of its own (raw value `0`), is the second
@@ -365,6 +366,8 @@ final class YapAppModel: ObservableObject {
     private var widgetComputerIDs: Set<UUID> = []
     /// Whether the widgets were last told the keyboard voice bridge is warm.
     private var widgetBridgeIsWarm = false
+    /// What Yap is doing, for the resource monitor to name its samples with.
+    private var resourceActivityObservation: AnyCancellable?
 
     init(store: YapSharedStore = .shared) {
         self.store = store
@@ -456,6 +459,7 @@ final class YapAppModel: ObservableObject {
         YapVisualCaptureService.shared.attach(to: self)
         library.attach(to: self)
         setupWidgetReloads()
+        setupResourceMonitor()
 
         let info = Bundle.main.infoDictionary
         yapLog(.app, "launch", [
@@ -480,6 +484,52 @@ final class YapAppModel: ObservableObject {
         for (token, name) in observerTokens {
             YapDarwinNotifier.shared.removeObserver(token, for: name)
         }
+    }
+
+    // MARK: - Resource Usage
+
+    /// Starts measuring what Yap costs this iPhone, and tells the monitor what Yap is doing
+    /// whenever that changes: the one activity that outranks the others going on at the time
+    /// (`YapResourceActivityState`). A recording starting or stopping gets a sample of its
+    /// own, and the monitor hands what it measured to `sync` to send to the paired Mac.
+    private func setupResourceMonitor() {
+        let monitor = YapResourceMonitor.shared
+        monitor.flush = { [weak self] reason in
+            await self?.sync.flushResourceTelemetry(reason: reason)
+        }
+        let visual = YapVisualCaptureService.shared
+        // A dictation is one from the first word to the last of its clean-up.
+        let dictating = $isDictating.combineLatest($isPolishingDictation) { $0 || $1 }.removeDuplicates()
+        let recording = Publishers.CombineLatest4(
+            dictating,
+            $isAmbientListening.removeDuplicates(),
+            $activeMeeting.map { $0 != nil }.removeDuplicates(),
+            $identifyingSpeakersMeetingID.map { $0 != nil }.removeDuplicates()
+        )
+        let other = Publishers.CombineLatest4(
+            visual.$readingIDs.map { !$0.isEmpty }.removeDuplicates(),
+            visual.$isCameraPresented.removeDuplicates(),
+            sync.$activity.map { $0 == .syncing }.removeDuplicates(),
+            speechService.$isSpeakingCatchUp.removeDuplicates()
+        )
+        resourceActivityObservation = recording.combineLatest(other)
+            .map { recording, other in
+                YapResourceActivityState(
+                    isDictating: recording.0,
+                    isAmbientListening: recording.1,
+                    isRecordingMeeting: recording.2,
+                    isIdentifyingSpeakers: recording.3,
+                    isReadingText: other.0,
+                    isCameraOpen: other.1,
+                    isSyncing: other.2,
+                    isReadingAloud: other.3
+                ).tag
+            }
+            .removeDuplicates()
+            .sink { tag in
+                monitor.setActivity(tag)
+            }
+        monitor.start()
     }
 
     // MARK: - App Lifecycle

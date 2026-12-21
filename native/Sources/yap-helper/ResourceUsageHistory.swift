@@ -12,6 +12,13 @@ enum ResourceActivityTag: String, Codable, CaseIterable, Sendable, Hashable {
     case mlxLLM
     case imageGen
     case readAloud
+    // What only a paired iPhone reports (`PhoneResourceTelemetryStore`). This Mac never tags
+    // a sample of its own with one of these.
+    case diarization
+    case ocr
+    case camera
+    case sync
+    case playback
 
     var displayName: String {
         switch self {
@@ -22,6 +29,11 @@ enum ResourceActivityTag: String, Codable, CaseIterable, Sendable, Hashable {
         case .mlxLLM: return "MLX Polish"
         case .imageGen: return "FLUX Cover"
         case .readAloud: return "Read Aloud"
+        case .diarization: return "Identifying Speakers"
+        case .ocr: return "Reading Text"
+        case .camera: return "Camera"
+        case .sync: return "Mac Sync"
+        case .playback: return "Read Aloud"
         }
     }
 
@@ -34,6 +46,21 @@ enum ResourceActivityTag: String, Codable, CaseIterable, Sendable, Hashable {
         case .mlxLLM: return "MLX"
         case .imageGen: return "FLUX"
         case .readAloud: return "Read Aloud"
+        case .diarization: return "Speakers"
+        case .ocr: return "OCR"
+        case .camera: return "Camera"
+        case .sync: return "Sync"
+        case .playback: return "Read Aloud"
+        }
+    }
+
+    /// What the activity is called when it is a paired iPhone's: there a meeting is being
+    /// recorded, not finalized, and Ambient is the listening itself.
+    var phoneDisplayName: String {
+        switch self {
+        case .meeting: return "Meeting Recording"
+        case .ambient: return "Ambient Listening"
+        default: return displayName
         }
     }
 
@@ -47,6 +74,11 @@ enum ResourceActivityTag: String, Codable, CaseIterable, Sendable, Hashable {
         case .mlxLLM: return 4
         case .meeting: return 5
         case .imageGen: return 6
+        case .sync: return 1
+        case .playback: return 2
+        case .camera: return 3
+        case .ocr: return 4
+        case .diarization: return 6
         }
     }
 }
@@ -248,6 +280,24 @@ enum ResourceUsageFormatting {
         let hours = totalMinutes / 60
         let mins = totalMinutes % 60
         return mins == 0 ? "\(hours)h" : "\(hours)h \(mins)m"
+    }
+
+    /// An iPhone's battery in a few words: "3.2%/h · 82%" on battery once a rate is known,
+    /// "Charging · 82%" on the charger, the level alone before that, and a dash when the
+    /// iPhone has said nothing.
+    static func battery(_ extras: PhoneResourceExtras) -> String {
+        var parts: [String] = []
+        if let drain = extras.batteryDrainPerHour {
+            parts.append(drain < 10 ? String(format: "%.1f%%/h", drain) : "\(Int(drain.rounded()))%/h")
+        } else if extras.currentBatteryState == .charging {
+            parts.append("Charging")
+        } else if extras.currentBatteryState == .full {
+            parts.append("Full")
+        }
+        if let level = extras.currentBatteryLevel {
+            parts.append("\(level)%")
+        }
+        return parts.isEmpty ? "—" : parts.joined(separator: " · ")
     }
 }
 
@@ -761,5 +811,701 @@ final class ResourceUsageMonitor: ObservableObject, @unchecked Sendable {
             self.summary = summary
             self.lastUpdated = now
         }
+    }
+}
+
+// MARK: - iPhone Resource Telemetry (synced from a paired iPhone)
+
+/// `ProcessInfo.ThermalState` on the iPhone, by its number.
+enum PhoneResourceThermalState: Int, Codable, Sendable, Comparable, CaseIterable {
+    case nominal = 0
+    case fair = 1
+    case serious = 2
+    case critical = 3
+
+    static func < (lhs: PhoneResourceThermalState, rhs: PhoneResourceThermalState) -> Bool {
+        lhs.rawValue < rhs.rawValue
+    }
+
+    var displayName: String {
+        switch self {
+        case .nominal: return "Nominal"
+        case .fair: return "Fair"
+        case .serious: return "Serious"
+        case .critical: return "Critical"
+        }
+    }
+}
+
+enum PhoneResourceBatteryState: String, Codable, Sendable, CaseIterable {
+    case unknown
+    case unplugged
+    case charging
+    case full
+}
+
+/// One measurement of Yap on a paired iPhone, as that iPhone took it.
+///
+/// A line of `telemetry/iphone/<deviceId>/resources-yyyy-MM-dd.jsonl`. `t`, `m`, `c` and `a`
+/// mean what they mean in this Mac's own files. The rest only an iPhone has: `th` thermal
+/// state (0 nominal to 3 critical), `bl` battery level (0 to 100), `bs` battery state, `lp`
+/// Low Power Mode, `bg` Yap in the background. Each of those is left out when not known.
+struct PhoneResourceSample: Codable, Equatable, Sendable, Identifiable {
+    /// Nothing an iPhone sends is from before this: 2020-01-01.
+    static let earliestEpoch: TimeInterval = 1_577_836_800
+    /// An iPhone's clock may run this far ahead of this Mac's.
+    static let maxClockSkewSeconds: TimeInterval = 10 * 60
+    /// More memory than any iPhone has.
+    static let maxMemoryMB: Double = 64 * 1024
+    /// More CPU than any iPhone has cores for.
+    static let maxCPUPercent: Double = 6_400
+
+    let timestamp: Date
+    let memoryMB: Double
+    let cpuPercent: Double
+    let activity: ResourceActivityTag
+    let thermalState: PhoneResourceThermalState?
+    let batteryLevel: Int?
+    let batteryState: PhoneResourceBatteryState?
+    let lowPowerMode: Bool?
+    let isBackgrounded: Bool?
+
+    var id: TimeInterval { timestamp.timeIntervalSince1970 }
+
+    /// The sample's time in tenths of a second, as finely as it is written. Two samples of
+    /// one iPhone with the same value are the same sample.
+    var tenths: Int64 { Self.tenths(timestamp.timeIntervalSince1970) }
+
+    static func tenths(_ epoch: TimeInterval) -> Int64 {
+        let scaled = (epoch * 10).rounded()
+        guard scaled.isFinite, abs(scaled) < 9e17 else { return 0 }
+        return Int64(scaled)
+    }
+
+    /// The part this Mac's own timeline draws.
+    var resourceSample: ResourceSample {
+        ResourceSample(timestamp: timestamp, memoryMB: memoryMB, cpuPercent: cpuPercent, activity: activity)
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case t, m, c, a, th, bl, bs, lp, bg
+    }
+
+    init(
+        timestamp: Date, memoryMB: Double, cpuPercent: Double, activity: ResourceActivityTag,
+        thermalState: PhoneResourceThermalState? = nil, batteryLevel: Int? = nil,
+        batteryState: PhoneResourceBatteryState? = nil, lowPowerMode: Bool? = nil, isBackgrounded: Bool? = nil
+    ) {
+        self.timestamp = timestamp
+        self.memoryMB = memoryMB
+        self.cpuPercent = cpuPercent
+        self.activity = activity
+        self.thermalState = thermalState
+        self.batteryLevel = batteryLevel
+        self.batteryState = batteryState
+        self.lowPowerMode = lowPowerMode
+        self.isBackgrounded = isBackgrounded
+    }
+
+    /// A sample as it came over the network, or nil when it cannot be one: a number that is
+    /// not finite, memory or CPU below zero or beyond any iPhone, a time before 2020, well
+    /// ahead of `now`, or older than this Mac keeps. What is merely unknown (an activity a
+    /// later build names, a thermal state out of range) is not a reason to lose the numbers.
+    init?(
+        epoch: Double?, memoryMB: Double?, cpuPercent: Double?, activity: String?, thermalState: Int?,
+        batteryLevel: Int?, batteryState: String?, lowPowerMode: Bool?, isBackgrounded: Bool?,
+        now: Date, retentionDays: Int = PhoneResourceTelemetryStore.defaultRetentionDays
+    ) {
+        guard let epoch, let memoryMB, let cpuPercent,
+              epoch.isFinite, memoryMB.isFinite, cpuPercent.isFinite,
+              memoryMB >= 0, memoryMB <= Self.maxMemoryMB,
+              cpuPercent >= 0, cpuPercent <= Self.maxCPUPercent,
+              epoch >= Self.earliestEpoch,
+              epoch <= now.timeIntervalSince1970 + Self.maxClockSkewSeconds,
+              epoch >= now.timeIntervalSince1970 - TimeInterval(max(1, retentionDays) + 1) * 86_400
+        else { return nil }
+        self.init(
+            timestamp: Date(timeIntervalSince1970: Double(Self.tenths(epoch)) / 10),
+            memoryMB: (memoryMB * 10).rounded() / 10,
+            cpuPercent: (cpuPercent * 10).rounded() / 10,
+            activity: activity.flatMap(ResourceActivityTag.init(rawValue:)) ?? .idle,
+            thermalState: thermalState.flatMap(PhoneResourceThermalState.init(rawValue:)),
+            batteryLevel: batteryLevel.flatMap { (0...100).contains($0) ? $0 : nil },
+            batteryState: batteryState.flatMap(PhoneResourceBatteryState.init(rawValue:)),
+            lowPowerMode: lowPowerMode,
+            isBackgrounded: isBackgrounded)
+    }
+
+    /// A line of a file this Mac wrote. Held to the same numbers as one from the network,
+    /// apart from its age, so a line somebody edited cannot put a NaN on the timeline.
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let epoch = try c.decode(Double.self, forKey: .t)
+        let memory = try c.decode(Double.self, forKey: .m)
+        let cpu = try c.decode(Double.self, forKey: .c)
+        guard epoch.isFinite, epoch >= Self.earliestEpoch, memory.isFinite, memory >= 0, cpu.isFinite, cpu >= 0 else {
+            throw DecodingError.dataCorruptedError(forKey: .t, in: c, debugDescription: "Not a sample")
+        }
+        self.init(
+            timestamp: Date(timeIntervalSince1970: epoch),
+            memoryMB: memory,
+            cpuPercent: cpu,
+            activity: ((try? c.decodeIfPresent(String.self, forKey: .a)) ?? nil)
+                .flatMap(ResourceActivityTag.init(rawValue:)) ?? .idle,
+            thermalState: ((try? c.decodeIfPresent(Int.self, forKey: .th)) ?? nil)
+                .flatMap(PhoneResourceThermalState.init(rawValue:)),
+            batteryLevel: ((try? c.decodeIfPresent(Int.self, forKey: .bl)) ?? nil)
+                .flatMap { (0...100).contains($0) ? $0 : nil },
+            batteryState: ((try? c.decodeIfPresent(String.self, forKey: .bs)) ?? nil)
+                .flatMap(PhoneResourceBatteryState.init(rawValue:)),
+            lowPowerMode: (try? c.decodeIfPresent(Bool.self, forKey: .lp)) ?? nil,
+            isBackgrounded: (try? c.decodeIfPresent(Bool.self, forKey: .bg)) ?? nil)
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(Double(tenths) / 10, forKey: .t)
+        try c.encode((memoryMB * 10).rounded() / 10, forKey: .m)
+        try c.encode((cpuPercent * 10).rounded() / 10, forKey: .c)
+        try c.encode(activity, forKey: .a)
+        try c.encodeIfPresent(thermalState, forKey: .th)
+        try c.encodeIfPresent(batteryLevel, forKey: .bl)
+        try c.encodeIfPresent(batteryState, forKey: .bs)
+        try c.encodeIfPresent(lowPowerMode, forKey: .lp)
+        try c.encodeIfPresent(isBackgrounded, forKey: .bg)
+    }
+}
+
+/// `device.json` next to an iPhone's samples: which iPhone they are from, which Yap and iOS
+/// took them, and when it last sent some.
+///
+/// What the iPhone is called is not here and is never written beside the samples: that is
+/// its owner's name as often as not ("Raj’s iPhone"), and this folder is measurements.
+/// Settings → Resources names an iPhone from this Mac's list of paired iPhones instead
+/// (`PhoneResourceTelemetryMonitor.displayName`).
+struct PhoneResourceDeviceInfo: Codable, Equatable, Identifiable, Sendable {
+    var deviceId: String
+    var appVersion: String
+    var osVersion: String
+    var lastReceivedAt: Date
+
+    var id: String { deviceId }
+}
+
+/// What only an iPhone's samples say: how warm it got and what its battery did.
+struct PhoneResourceExtras: Equatable, Sendable {
+    /// Two battery readings further apart than this say nothing about what was used: the
+    /// iPhone was asleep, or Yap was not running.
+    static let maxBatteryGapSeconds: TimeInterval = 120
+    /// Less time on battery than this is too little to work a rate out from.
+    static let minBatteryObservedSeconds: TimeInterval = 300
+
+    let peakThermalState: PhoneResourceThermalState?
+    let currentThermalState: PhoneResourceThermalState?
+    /// Percent of battery an hour while on battery and being sampled: the whole iPhone's,
+    /// not Yap's alone. Nil until five minutes of that have been seen.
+    let batteryDrainPerHour: Double?
+    let currentBatteryLevel: Int?
+    let currentBatteryState: PhoneResourceBatteryState?
+    let lowPowerMode: Bool?
+
+    static let empty = PhoneResourceExtras(
+        peakThermalState: nil, currentThermalState: nil, batteryDrainPerHour: nil, currentBatteryLevel: nil,
+        currentBatteryState: nil, lowPowerMode: nil)
+
+    static func compute(from samples: [PhoneResourceSample]) -> PhoneResourceExtras {
+        guard !samples.isEmpty else { return .empty }
+        let ordered = samples.sorted { $0.timestamp < $1.timestamp }
+        var peakThermal: PhoneResourceThermalState?
+        var currentThermal: PhoneResourceThermalState?
+        var level: Int?
+        var battery: PhoneResourceBatteryState?
+        var lowPower: Bool?
+        for sample in ordered {
+            if let thermal = sample.thermalState {
+                peakThermal = max(peakThermal ?? thermal, thermal)
+                currentThermal = thermal
+            }
+            if let value = sample.batteryLevel { level = value }
+            if let value = sample.batteryState { battery = value }
+            if let value = sample.lowPowerMode { lowPower = value }
+        }
+        var drained = 0.0
+        var onBatterySeconds: TimeInterval = 0
+        for index in ordered.indices.dropFirst() {
+            let previous = ordered[index - 1]
+            let sample = ordered[index]
+            let delta = sample.timestamp.timeIntervalSince(previous.timestamp)
+            // Only between two readings on battery, close enough together that Yap ran the
+            // whole time. Time on the charger and time asleep count as neither.
+            guard delta > 0, delta <= maxBatteryGapSeconds,
+                  previous.batteryState == .unplugged, sample.batteryState == .unplugged,
+                  let before = previous.batteryLevel, let after = sample.batteryLevel
+            else { continue }
+            onBatterySeconds += delta
+            drained += Double(before - after)
+        }
+        var drainPerHour: Double?
+        if onBatterySeconds >= minBatteryObservedSeconds {
+            drainPerHour = max(0, drained) / (onBatterySeconds / 3600)
+        }
+        return PhoneResourceExtras(
+            peakThermalState: peakThermal, currentThermalState: currentThermal, batteryDrainPerHour: drainPerHour,
+            currentBatteryLevel: level, currentBatteryState: battery, lowPowerMode: lowPower)
+    }
+}
+
+/// Resource samples paired iPhones sent to `POST /v1/telemetry`, kept as
+/// `~/Library/Application Support/yap/telemetry/iphone/<deviceId>/resources-yyyy-MM-dd.jsonl`
+/// with a `device.json` beside them. A week of days is kept for each iPhone.
+///
+/// - A device identifier names a folder, so only letters, digits and hyphens get to be one.
+/// - A sample already on file (the same tenth of a second) is not written again, so an
+///   iPhone that sends a batch twice leaves one copy.
+/// - New lines of a day go in with one `write` on an append-only descriptor: all of them or
+///   none, never through a symlink, in a file that is private from the moment it exists.
+/// - Under XCTest it refuses to read or write the real support folder.
+final class PhoneResourceTelemetryStore: @unchecked Sendable {
+    static let defaultRetentionDays = 7
+    static let filePrefix = "resources-"
+    static let deviceFileName = "device.json"
+    /// A day's file never grows past this. Sampled every 10 seconds round the clock, a day
+    /// is about 0.7 MB.
+    static let maxDayFileBytes = 4 * 1024 * 1024
+    static let maxDeviceIDLength = 64
+
+    static var defaultRoot: URL {
+        Paths.telemetry.appendingPathComponent("iphone", isDirectory: true)
+    }
+
+    struct IngestResult: Equatable, Sendable {
+        /// Samples this Mac now holds: the new ones and the ones it already had.
+        var accepted: Int
+        /// Lines actually added.
+        var stored: Int
+    }
+
+    let root: URL
+    let calendar: Calendar
+    private let underTest: Bool
+    private let lock = NSLock()
+    private let decoder = JSONDecoder()
+    private let encoder = JSONEncoder()
+
+    init(
+        root: URL = PhoneResourceTelemetryStore.defaultRoot, calendar: Calendar = .current,
+        underTest: Bool = TestDataGuard.isRunningUnderXCTest
+    ) {
+        self.root = root
+        self.calendar = calendar
+        self.underTest = underTest
+    }
+
+    /// True for a store a test made without a folder of its own: it would be reading and
+    /// writing this Mac's real telemetry, and does neither.
+    var refusesStorage: Bool {
+        TestDataGuard.refusesToTouch(root, underTest: underTest)
+    }
+
+    /// `raw` as a folder name, or nil when it cannot safely be one: 1 to 64 letters, digits
+    /// and hyphens, starting with a letter or digit. No dot, slash or space ever gets through,
+    /// so nothing an iPhone calls itself can reach outside `telemetry/iphone`. Uppercase, as
+    /// `UUID().uuidString` writes it, so one iPhone is one folder whatever the file system.
+    static func safeDeviceID(_ raw: String) -> String? {
+        let bytes = Array(raw.utf8)
+        guard !bytes.isEmpty, bytes.count <= maxDeviceIDLength, bytes[0] != 0x2D else { return nil }
+        for byte in bytes {
+            let isDigit = byte >= 0x30 && byte <= 0x39
+            let isLetter = (byte >= 0x41 && byte <= 0x5A) || (byte >= 0x61 && byte <= 0x7A)
+            guard isDigit || isLetter || byte == 0x2D else { return nil }
+        }
+        return raw.uppercased()
+    }
+
+    func directory(forDevice deviceId: String) -> URL? {
+        Self.safeDeviceID(deviceId).map { root.appendingPathComponent($0, isDirectory: true) }
+    }
+
+    // MARK: Days
+
+    func dayKey(for date: Date) -> String {
+        let parts = calendar.dateComponents([.year, .month, .day], from: date)
+        return String(format: "%04d-%02d-%02d", parts.year ?? 1970, parts.month ?? 1, parts.day ?? 1)
+    }
+
+    func fileURL(deviceId: String, day: Date) -> URL? {
+        directory(forDevice: deviceId)?.appendingPathComponent("\(Self.filePrefix)\(dayKey(for: day)).jsonl")
+    }
+
+    /// The start of the day a file is for, or nil when its name is not a day file's.
+    private func day(ofFile url: URL) -> Date? {
+        guard url.pathExtension == "jsonl" else { return nil }
+        let stem = url.deletingPathExtension().lastPathComponent
+        guard stem.hasPrefix(Self.filePrefix) else { return nil }
+        let key = String(stem.dropFirst(Self.filePrefix.count))
+        guard PhoneSyncMedia.isDateKey(key) else { return nil }
+        var components = DateComponents()
+        components.calendar = calendar
+        components.timeZone = calendar.timeZone
+        components.year = Int(key.prefix(4))
+        components.month = Int(key.dropFirst(5).prefix(2))
+        components.day = Int(key.suffix(2))
+        return calendar.date(from: components)
+    }
+
+    // MARK: Writing
+
+    /// Keeps `samples` from `device` and notes when they came. Nil when nothing could be
+    /// kept at all: an unsafe identifier, a folder that is not this store's own, a disk that
+    /// would not take the write. The iPhone is then told so, and sends them again later.
+    func ingest(_ samples: [PhoneResourceSample], from device: PhoneResourceDeviceInfo, now: Date = Date()) -> IngestResult? {
+        guard !refusesStorage, let directory = directory(forDevice: device.deviceId) else { return nil }
+        lock.lock()
+        defer { lock.unlock() }
+        let fm = FileManager.default
+        do {
+            try fm.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        } catch {
+            return nil
+        }
+        // A folder somebody replaced with a link to somewhere else is not written through.
+        let resolvedRoot = root.standardizedFileURL.resolvingSymlinksInPath().path
+        let resolved = directory.standardizedFileURL.resolvingSymlinksInPath().path
+        guard resolved.hasPrefix(resolvedRoot + "/") else { return nil }
+
+        var byDay: [String: [PhoneResourceSample]] = [:]
+        for sample in samples {
+            byDay[dayKey(for: sample.timestamp), default: []].append(sample)
+        }
+        var result = IngestResult(accepted: 0, stored: 0)
+        for (key, daySamples) in byDay.sorted(by: { $0.key < $1.key }) {
+            let url = directory.appendingPathComponent("\(Self.filePrefix)\(key).jsonl")
+            let existing = (try? Data(contentsOf: url)) ?? Data()
+            var seen = tenthsOnFile(existing)
+            var lines = Data()
+            // A file that was cut off mid-line gets its line ended first.
+            if let last = existing.last, last != 0x0A { lines.append(0x0A) }
+            var added = 0
+            var held = 0
+            for sample in daySamples.sorted(by: { $0.timestamp < $1.timestamp }) {
+                guard seen.insert(sample.tenths).inserted else {
+                    held += 1
+                    continue
+                }
+                guard var line = try? encoder.encode(sample) else { continue }
+                line.append(0x0A)
+                // A full day's file takes no more: what is over is dropped, not an error.
+                guard existing.count + lines.count + line.count <= Self.maxDayFileBytes else { break }
+                lines.append(line)
+                added += 1
+            }
+            if added > 0 {
+                guard Self.append(lines, to: url) else { return nil }
+            }
+            result.stored += added
+            result.accepted += added + held
+        }
+
+        var info = device
+        info.deviceId = directory.lastPathComponent
+        info.lastReceivedAt = now
+        writeDeviceInfo(info, in: directory)
+        pruneLocked(directory: directory, now: now)
+        return result
+    }
+
+    /// The tenths of a second already in a day's file.
+    private func tenthsOnFile(_ data: Data) -> Set<Int64> {
+        struct Stamp: Decodable {
+            var t: Double
+        }
+        var seen = Set<Int64>()
+        for line in data.split(separator: 0x0A, omittingEmptySubsequences: true) {
+            guard let stamp = try? decoder.decode(Stamp.self, from: Data(line)) else { continue }
+            seen.insert(PhoneResourceSample.tenths(stamp.t))
+        }
+        return seen
+    }
+
+    /// One `write` on an append-only descriptor: all of `data` or none of it. Never through
+    /// a symlink, and private from the moment the file exists.
+    private static func append(_ data: Data, to url: URL) -> Bool {
+        let descriptor = open(url.path, O_WRONLY | O_APPEND | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard descriptor >= 0 else { return false }
+        defer { close(descriptor) }
+        var info = stat()
+        guard fstat(descriptor, &info) == 0, info.st_mode & S_IFMT == S_IFREG, fchmod(descriptor, 0o600) == 0 else {
+            return false
+        }
+        let written = data.withUnsafeBytes { write(descriptor, $0.baseAddress, $0.count) }
+        return written == data.count
+    }
+
+    private func writeDeviceInfo(_ info: PhoneResourceDeviceInfo, in directory: URL) {
+        let writer = JSONEncoder()
+        writer.outputFormatting = [.prettyPrinted, .sortedKeys]
+        writer.dateEncodingStrategy = .iso8601
+        guard let data = try? writer.encode(info) else { return }
+        PhoneSyncFiles.writePrivate(data, to: directory.appendingPathComponent(Self.deviceFileName))
+    }
+
+    // MARK: Reading
+
+    /// The iPhones that have sent samples, the one heard from last first.
+    func devices() -> [PhoneResourceDeviceInfo] {
+        guard !refusesStorage else { return [] }
+        lock.lock()
+        defer { lock.unlock() }
+        return deviceDirectories().compactMap(readDeviceInfo).sorted { $0.lastReceivedAt > $1.lastReceivedAt }
+    }
+
+    func deviceInfo(deviceId: String) -> PhoneResourceDeviceInfo? {
+        guard !refusesStorage, let directory = directory(forDevice: deviceId) else { return nil }
+        lock.lock()
+        defer { lock.unlock() }
+        return readDeviceInfo(in: directory)
+    }
+
+    private func deviceDirectories() -> [URL] {
+        let items = (try? FileManager.default.contentsOfDirectory(
+            at: root, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles])) ?? []
+        return items.filter { url in
+            Self.safeDeviceID(url.lastPathComponent) == url.lastPathComponent
+                && (try? url.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey]))
+                    .map { $0.isDirectory == true && $0.isSymbolicLink != true } == true
+        }
+    }
+
+    private func readDeviceInfo(in directory: URL) -> PhoneResourceDeviceInfo? {
+        let url = directory.appendingPathComponent(Self.deviceFileName)
+        guard let size = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize, size <= 16 * 1024,
+              let data = try? Data(contentsOf: url)
+        else { return nil }
+        let reader = JSONDecoder()
+        reader.dateDecodingStrategy = .iso8601
+        guard var info = try? reader.decode(PhoneResourceDeviceInfo.self, from: data) else { return nil }
+        // The folder says which iPhone this is, whatever the file inside it claims.
+        info.deviceId = directory.lastPathComponent
+        return info
+    }
+
+    /// One iPhone's samples of the day `now` is in, oldest first. A line that is not a
+    /// sample is skipped.
+    func loadTodaySamples(deviceId: String, now: Date = Date()) -> [PhoneResourceSample] {
+        let start = calendar.startOfDay(for: now)
+        let latest = now.addingTimeInterval(PhoneResourceSample.maxClockSkewSeconds)
+        return loadSamples(deviceId: deviceId, day: now).filter { $0.timestamp >= start && $0.timestamp <= latest }
+    }
+
+    /// One iPhone's samples in the file of the day `day` is in, oldest first.
+    func loadSamples(deviceId: String, day: Date) -> [PhoneResourceSample] {
+        guard !refusesStorage, let url = fileURL(deviceId: deviceId, day: day) else { return [] }
+        lock.lock()
+        defer { lock.unlock() }
+        guard let data = try? Data(contentsOf: url), !data.isEmpty else { return [] }
+        var samples: [PhoneResourceSample] = []
+        var seen = Set<Int64>()
+        for line in data.split(separator: 0x0A, omittingEmptySubsequences: true) {
+            guard let sample = try? decoder.decode(PhoneResourceSample.self, from: Data(line)),
+                  seen.insert(sample.tenths).inserted
+            else { continue }
+            samples.append(sample)
+        }
+        return samples.sorted { $0.timestamp < $1.timestamp }
+    }
+
+    // MARK: Retention
+
+    /// Deletes every iPhone's day files from more than `retentionDays` days before today,
+    /// and the folder of an iPhone that has nothing left and has not been heard from since.
+    /// Returns how many day files went.
+    @discardableResult
+    func pruneOldFiles(retentionDays: Int = PhoneResourceTelemetryStore.defaultRetentionDays, now: Date = Date()) -> Int {
+        guard !refusesStorage else { return 0 }
+        lock.lock()
+        defer { lock.unlock() }
+        var removed = 0
+        for directory in deviceDirectories() {
+            removed += pruneLocked(directory: directory, retentionDays: retentionDays, now: now)
+        }
+        return removed
+    }
+
+    @discardableResult
+    private func pruneLocked(
+        directory: URL, retentionDays: Int = PhoneResourceTelemetryStore.defaultRetentionDays, now: Date
+    ) -> Int {
+        let fm = FileManager.default
+        let today = calendar.startOfDay(for: now)
+        guard let cutoff = calendar.date(byAdding: .day, value: -max(1, retentionDays), to: today) else { return 0 }
+        let items = (try? fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)) ?? []
+        var removed = 0
+        var kept = 0
+        for url in items {
+            guard let fileDay = day(ofFile: url) else { continue }
+            if fileDay < cutoff, (try? fm.removeItem(at: url)) != nil {
+                removed += 1
+            } else {
+                kept += 1
+            }
+        }
+        if kept == 0, let info = readDeviceInfo(in: directory), info.lastReceivedAt < cutoff {
+            try? fm.removeItem(at: directory)
+        }
+        return removed
+    }
+
+    /// Deletes one iPhone's samples. `device.json` stays, so Settings still lists the iPhone
+    /// and what it sends next has somewhere to go.
+    func clear(deviceId: String) {
+        guard !refusesStorage, let directory = directory(forDevice: deviceId) else { return }
+        lock.lock()
+        defer { lock.unlock() }
+        let items = (try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)) ?? []
+        for url in items where day(ofFile: url) != nil {
+            try? FileManager.default.removeItem(at: url)
+        }
+    }
+}
+
+/// One paired iPhone's day, ready for Settings → Resources to draw.
+struct PhoneResourceTimeline: Equatable, Identifiable, Sendable {
+    var device: PhoneResourceDeviceInfo
+    var samples: [ResourceSample]
+    var summary: ResourceUsageSummary
+    var extras: PhoneResourceExtras
+
+    var id: String { device.deviceId }
+
+    init(device: PhoneResourceDeviceInfo, samples: [PhoneResourceSample]) {
+        let ordered = samples.sorted { $0.timestamp < $1.timestamp }
+        self.device = device
+        self.samples = ordered.map(\.resourceSample)
+        self.summary = ResourceUsageSummary.compute(from: self.samples)
+        self.extras = PhoneResourceExtras.compute(from: ordered)
+    }
+}
+
+/// What Settings → Resources knows of the paired iPhones. It reads the files when the page
+/// comes on screen and again when an iPhone sends more while the page is showing; with the
+/// page closed, telemetry arriving costs it nothing beyond remembering that it did.
+final class PhoneResourceTelemetryMonitor: ObservableObject, @unchecked Sendable {
+    static let shared = PhoneResourceTelemetryMonitor()
+
+    /// What an iPhone is called once it is no longer paired with this Mac.
+    static let unpairedName = "iPhone"
+
+    /// Every iPhone that has sent samples, the one heard from last first. Empty until one has.
+    @Published private(set) var timelines: [PhoneResourceTimeline] = []
+    /// What each paired iPhone is called, by the folder its samples are in. Taken from this
+    /// Mac's list of paired iPhones and held in memory only: no name is kept with the samples.
+    @Published private(set) var pairedNames: [String: String] = [:]
+
+    private let store: PhoneResourceTelemetryStore
+    private let queue = DispatchQueue(label: "yap.resource.telemetry.iphone", qos: .utility)
+
+    // Accessed only on `queue`.
+    private var uiObserverCount = 0
+    private var isPreviewMode = false
+    private var didPrune = false
+
+    init(store: PhoneResourceTelemetryStore = PhoneResourceTelemetryStore()) {
+        self.store = store
+    }
+
+    /// The iPhones paired with this Mac right now, as iPhone Sync lists them. Main thread.
+    func setPairedPhones(_ devices: [PhoneSyncDevice]) {
+        setPairedNames(Self.names(of: devices))
+    }
+
+    /// As above, from names already worked out with `names(of:)`. Main thread.
+    func setPairedNames(_ names: [String: String]) {
+        guard names != pairedNames else { return }
+        pairedNames = names
+    }
+
+    /// What each of `devices` is called, by the folder its samples go in.
+    static func names(of devices: [PhoneSyncDevice]) -> [String: String] {
+        var names: [String: String] = [:]
+        for device in devices {
+            guard let folder = PhoneResourceTelemetryStore.safeDeviceID(device.deviceId) else { continue }
+            let name = PhoneSyncText.clean(device.deviceName, limit: PhoneSyncLimits.deviceName)
+            if !name.isEmpty { names[folder] = name }
+        }
+        return names
+    }
+
+    /// What to call the iPhone whose samples are in `deviceId`: the name it is paired
+    /// under, or just "iPhone" once it is not paired with this Mac any more.
+    func displayName(forDevice deviceId: String) -> String {
+        pairedNames[deviceId] ?? Self.unpairedName
+    }
+
+    /// Settings → Resources came on screen.
+    func beginUIObserving() {
+        queue.async { [weak self] in
+            guard let self, !self.isPreviewMode else { return }
+            self.uiObserverCount += 1
+            self.reloadOnQueue()
+        }
+    }
+
+    func endUIObserving() {
+        queue.async { [weak self] in
+            guard let self, !self.isPreviewMode else { return }
+            self.uiObserverCount = max(0, self.uiObserverCount - 1)
+        }
+    }
+
+    /// A paired iPhone just sent samples. Any thread.
+    func telemetryArrived() {
+        queue.async { [weak self] in
+            guard let self, !self.isPreviewMode, self.uiObserverCount > 0 else { return }
+            self.reloadOnQueue()
+        }
+    }
+
+    /// Reads the files again now, whether or not the page is showing.
+    func reload() {
+        queue.async { [weak self] in
+            guard let self, !self.isPreviewMode else { return }
+            self.reloadOnQueue()
+        }
+    }
+
+    /// Deletes one iPhone's samples from this Mac.
+    func clearHistory(deviceId: String) {
+        queue.async { [weak self] in
+            guard let self, !self.isPreviewMode else { return }
+            self.store.clear(deviceId: deviceId)
+            self.reloadOnQueue()
+        }
+    }
+
+    private func reloadOnQueue() {
+        let now = Date()
+        if !didPrune {
+            didPrune = true
+            store.pruneOldFiles(now: now)
+        }
+        let loaded = store.devices().map { device in
+            PhoneResourceTimeline(device: device, samples: store.loadTodaySamples(deviceId: device.deviceId, now: now))
+        }
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.timelines != loaded else { return }
+            self.timelines = loaded
+        }
+    }
+
+    /// Test/preview helper: a monitor that shows `timelines` and never reads a file.
+    @MainActor
+    static func preview(
+        timelines: [PhoneResourceTimeline], paired: [PhoneSyncDevice] = []
+    ) -> PhoneResourceTelemetryMonitor {
+        let monitor = PhoneResourceTelemetryMonitor()
+        monitor.queue.sync { monitor.isPreviewMode = true }
+        monitor.timelines = timelines
+        monitor.setPairedPhones(paired)
+        return monitor
     }
 }

@@ -3,10 +3,16 @@ import Foundation
 /// A small cache that holds no more than `capacity` values and, when it is full, lets go
 /// of the one asked for longest ago.
 ///
-/// Every operation takes the same time however many values are held: one dictionary
-/// lookup and a few integers written. Nothing is searched and nothing is shifted. The
-/// keyboard asks its caches for something on every key it draws, so a hit must not cost
-/// more as the cache fills.
+/// The cache's ordinary work takes the same time however many values are held, which is
+/// O(1): asking for a value (`value(forKey:)`), keeping one (`insert(_:forKey:)`), moving
+/// the value that was asked for to the newest place, and letting go of the oldest to make
+/// room. Each is one dictionary lookup and a few integers written. Nothing is searched
+/// and nothing is shifted. The keyboard asks its caches for something on every key it
+/// draws, so a hit must not cost more as the cache fills.
+///
+/// `removeAll()` is not one of these. It is an eager purge that releases every stored
+/// value and the memory they were kept in at once, so it is O(n) in the values held. It
+/// is for letting everything go, as on a memory warning, not for the drawing path.
 ///
 /// The order is a doubly linked list threaded through one array: each node names the
 /// node asked for just before it and just after it by its place in the array. The array

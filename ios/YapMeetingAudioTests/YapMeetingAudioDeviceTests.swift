@@ -1,6 +1,6 @@
 import AVFoundation
 import XCTest
-import YapCore
+@testable import YapCore
 
 /// The real recorder and the real player, on a Simulator: a meeting's audio written with
 /// `AVAudioFile`, how the files are protected, played with `AVAudioPlayer`, stopped by
@@ -27,7 +27,8 @@ final class YapMeetingAudioDeviceTests: XCTestCase {
     }
 
     /// A tone, handed over in buffers as the microphone's audio is.
-    private func feed(_ meeting: UUID, seconds: Double) {
+    private func feed(_ meeting: UUID, seconds: Double, to other: YapMeetingAudioRecorder? = nil) {
+        let recorder = other ?? recorder
         let samples = (0..<Int(YapMeetingAudioFiles.sampleRate / 10)).map { index in
             Float(sin(2 * .pi * 220 * Double(index) / YapMeetingAudioFiles.sampleRate) * 0.1)
         }
@@ -138,5 +139,94 @@ final class YapMeetingAudioDeviceTests: XCTestCase {
         let stored = try XCTUnwrap(YapMeetingAudioRecorder.stored(for: live))
         XCTAssertEqual(stored.timeline.duration, 1, accuracy: 0.05)
         XCTAssertEqual(try AVAudioPlayer(contentsOf: stored.url).duration, 1, accuracy: 0.2)
+    }
+
+    // MARK: A Disk That Refuses
+
+    /// A recorder whose disk keeps no protection on the files `refuses` says, in a folder
+    /// of its own.
+    private func recorder(
+        refusing refuses: @escaping @Sendable (URL) -> Bool
+    ) throws -> (recorder: YapMeetingAudioRecorder, store: YapMeetingAudioStore) {
+        let home = try XCTUnwrap(ProcessInfo.processInfo.environment["YAP_MEETING_AUDIO_TESTS_HOME"])
+        let directory = URL(fileURLWithPath: home).appendingPathComponent(UUID().uuidString, isDirectory: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: directory) }
+        let store = YapMeetingAudioStore(
+            directory: directory,
+            protector: YapFileProtector(protect: { _ in }, isProtected: { !refuses($0) })
+        )
+        return (YapMeetingAudioRecorder(store: { store }), store)
+    }
+
+    /// `meeting` is not being recorded: nothing says so, nothing more of it is written, and
+    /// a file of it that turns up is pruned as any other.
+    private func assertGivenUp(
+        _ meeting: UUID, by recorder: YapMeetingAudioRecorder, _ store: YapMeetingAudioStore, line: UInt = #line
+    ) throws {
+        XCTAssertNil(recorder.recordingMeeting, line: line)
+        feed(meeting, seconds: 16, to: recorder)
+        recorder.waitForFiles()
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: store.directory.path), [], line: line)
+        try Data([1]).write(to: store.audioURL(for: meeting))
+        recorder.prune(meetings: [])
+        recorder.waitForFiles()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: store.audioURL(for: meeting).path), line: line)
+    }
+
+    func testAMeetingWhoseAudioFileCannotBeProtectedIsNoLongerRecorded() throws {
+        let (recorder, store) = try recorder(refusing: { $0.pathExtension == "m4a" })
+        let meeting = UUID()
+        recorder.begin(meeting: meeting)
+        recorder.waitForFiles()
+        try assertGivenUp(meeting, by: recorder, store)
+    }
+
+    func testAMeetingWhoseTimelineCannotBeProtectedIsNoLongerRecorded() throws {
+        let (recorder, store) = try recorder(refusing: { $0.pathExtension == "json" })
+        let meeting = UUID()
+        recorder.begin(meeting: meeting)
+        feed(meeting, seconds: 14, to: recorder)
+        recorder.waitForFiles()
+        XCTAssertEqual(recorder.recordingMeeting, meeting, "no timeline has been written yet")
+        // The first is after fifteen seconds.
+        feed(meeting, seconds: 2, to: recorder)
+        recorder.waitForFiles()
+        try assertGivenUp(meeting, by: recorder, store)
+    }
+
+    func testClearingDoesNotTakeUpAgainAMeetingThatCannotBeProtected() throws {
+        let (recorder, store) = try recorder(refusing: { $0.pathExtension == "json" })
+        let meeting = UUID()
+        recorder.begin(meeting: meeting)
+        feed(meeting, seconds: 2, to: recorder)
+        recorder.removeAll()
+        recorder.waitForFiles()
+        try assertGivenUp(meeting, by: recorder, store)
+    }
+
+    func testAMeetingThatHasBegunSinceIsStillRecorded() throws {
+        let first = UUID()
+        let second = UUID()
+        let refusing = DispatchSemaphore(value: 0)
+        let begun = DispatchSemaphore(value: 0)
+        let (recorder, store) = try recorder(refusing: { url in
+            guard url.lastPathComponent == YapMeetingAudioFiles.audioFilename(for: first) else { return false }
+            // The second meeting begins while the first is being refused.
+            refusing.signal()
+            begun.wait()
+            return true
+        })
+        recorder.begin(meeting: first)
+        refusing.wait()
+        recorder.begin(meeting: second)
+        begun.signal()
+        recorder.waitForFiles()
+        XCTAssertEqual(recorder.recordingMeeting, second)
+        feed(second, seconds: 1, to: recorder)
+        recorder.end(meeting: second)
+        recorder.waitForFiles()
+        XCTAssertNil(recorder.recordingMeeting)
+        XCTAssertNil(store.stored(for: first))
+        XCTAssertEqual(try XCTUnwrap(store.stored(for: second)).timeline.duration, 1, accuracy: 0.05)
     }
 }

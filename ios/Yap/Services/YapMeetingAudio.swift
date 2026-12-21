@@ -30,7 +30,9 @@ final class YapMeetingAudioRecorder: @unchecked Sendable {
 
     private let queue = DispatchQueue(label: "com.yap-dictate.ios.meeting-audio", qos: .utility)
     private let lock = NSLock()
-    /// The meeting whose audio is being kept. Read on the audio thread.
+    private let store: @Sendable () -> YapMeetingAudioStore?
+    /// The meeting whose audio is being kept. Read on the audio thread. Not one whose
+    /// audio could not be: it is given up as soon as that is known.
     private var recording: UUID?
     // Everything below is only touched on `queue`.
     private var file: AVAudioFile?
@@ -43,6 +45,11 @@ final class YapMeetingAudioRecorder: @unchecked Sendable {
         channels: 1,
         interleaved: false
     )
+
+    /// - Parameter store: the app's own, unless a test brings one.
+    init(store: @escaping @Sendable () -> YapMeetingAudioStore? = { YapMeetingAudioRecorder.store }) {
+        self.store = store
+    }
 
     /// Where the audio is kept. `nil` when the app has no Application Support directory.
     static var store: YapMeetingAudioStore? {
@@ -78,14 +85,19 @@ final class YapMeetingAudioRecorder: @unchecked Sendable {
     /// The meeting has stopped: what is still on its way to the file is written, and the
     /// file is closed. Nothing delivered after this is kept.
     func end(meeting: UUID) {
-        lock.lock()
-        if recording == meeting {
-            recording = nil
-        }
-        lock.unlock()
+        giveUp(meeting)
         queue.async { [self] in
             guard fileMeeting == meeting else { return }
             closeFile()
+        }
+    }
+
+    /// `meeting` is no longer being recorded. Another that has begun since still is.
+    private func giveUp(_ meeting: UUID) {
+        lock.lock()
+        defer { lock.unlock() }
+        if recording == meeting {
+            recording = nil
         }
     }
 
@@ -105,16 +117,12 @@ final class YapMeetingAudioRecorder: @unchecked Sendable {
 
     /// Deletes the audio of one meeting.
     func remove(meeting: UUID) {
-        lock.lock()
-        if recording == meeting {
-            recording = nil
-        }
-        lock.unlock()
+        giveUp(meeting)
         queue.async { [self] in
             if fileMeeting == meeting {
                 closeFile()
             }
-            Self.store?.remove(meeting: meeting)
+            store()?.remove(meeting: meeting)
         }
     }
 
@@ -123,9 +131,9 @@ final class YapMeetingAudioRecorder: @unchecked Sendable {
     func removeAll() {
         queue.async { [self] in
             let current = fileMeeting
-            closeFile()
-            Self.store?.prune(meetings: [], recording: nil, budget: 0)
-            if let current {
+            let isProtected = closeFile()
+            store()?.prune(meetings: [], recording: nil, budget: 0)
+            if let current, isProtected {
                 open(current)
             }
         }
@@ -140,8 +148,8 @@ final class YapMeetingAudioRecorder: @unchecked Sendable {
     /// left fits (`YapMeetingAudioFiles.evictions`).
     func prune(meetings: Set<UUID>, budget: Int = YapMeetingAudioFiles.byteBudget) {
         let current = recordingMeeting
-        queue.async {
-            let gone = Self.store?.prune(meetings: meetings, recording: current, budget: budget) ?? 0
+        queue.async { [self] in
+            let gone = store()?.prune(meetings: meetings, recording: current, budget: budget) ?? 0
             if gone > 0 {
                 yapLog(.app, "meeting.audio_pruned", ["count": gone])
             }
@@ -151,7 +159,10 @@ final class YapMeetingAudioRecorder: @unchecked Sendable {
     // MARK: On the Queue
 
     private func open(_ meeting: UUID) {
-        guard let store = Self.store, let format else { return }
+        guard let store = store(), let format else {
+            giveUp(meeting)
+            return
+        }
         do {
             try store.prepareDirectory()
             store.remove(meeting: meeting)
@@ -177,6 +188,7 @@ final class YapMeetingAudioRecorder: @unchecked Sendable {
             store.remove(meeting: meeting)
             file = nil
             fileMeeting = nil
+            giveUp(meeting)
             yapLog(.app, "meeting.audio_failed", ["stage": "open", "code": YapDiagnosticLog.code(for: error)])
         }
     }
@@ -207,36 +219,39 @@ final class YapMeetingAudioRecorder: @unchecked Sendable {
         }
     }
 
-    private func closeFile() {
-        guard let meeting = fileMeeting else { return }
+    /// `false` when the meeting's audio could not be protected, and is gone.
+    @discardableResult
+    private func closeFile() -> Bool {
+        guard let meeting = fileMeeting else { return true }
         if #available(iOS 18.0, *) {
             file?.close()
         }
         // The file is only complete once the writer has let go of it.
         file = nil
         saveTimeline()
-        // It could not be protected, and is gone.
-        guard fileMeeting != nil else { return }
+        guard fileMeeting != nil else { return false }
         let seconds = timeline.duration
         fileMeeting = nil
         timeline = YapMeetingAudioTimeline()
         if seconds <= 0 {
             // Nothing was recorded: a meeting stopped at once, or one that was all pause.
-            Self.store?.remove(meeting: meeting)
+            store()?.remove(meeting: meeting)
         }
         yapLog(.app, "meeting.audio_kept", ["seconds": Int(seconds)])
+        return true
     }
 
     private func saveTimeline() {
         unsavedSeconds = 0
         guard let meeting = fileMeeting else { return }
         do {
-            try Self.store?.saveTimeline(timeline, for: meeting)
+            try store()?.saveTimeline(timeline, for: meeting)
         } catch is YapMeetingAudioStore.ProtectionError {
             // The store has deleted the meeting's audio. Nothing more of it is written.
             file = nil
             fileMeeting = nil
             timeline = YapMeetingAudioTimeline()
+            giveUp(meeting)
             yapLog(.app, "meeting.audio_failed", ["stage": "protection"])
         } catch {
             yapLog(.app, "meeting.audio_failed", ["stage": "timeline", "code": YapDiagnosticLog.code(for: error)])

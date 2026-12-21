@@ -278,6 +278,14 @@ public struct YapSmartPunctuationEngine: Equatable, Sendable {
         firstManualSpace = nil
     }
 
+    /// A plain letter was typed. What `edit(forCharacter:…)` does for one, without looking
+    /// at the text before it: a letter is never changed, and it ends a run of spaces or
+    /// hyphens.
+    public mutating func noteLetter() {
+        firstManualSpace = nil
+        suppressesNextDashConversion = false
+    }
+
     /// Something else happened: a Backspace, a suggestion, a cursor move. A pending first
     /// space no longer counts.
     public mutating func noteUnrelatedAction() {

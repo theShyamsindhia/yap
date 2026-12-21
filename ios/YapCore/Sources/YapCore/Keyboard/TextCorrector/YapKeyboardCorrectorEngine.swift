@@ -38,6 +38,12 @@ public struct YapQuickTypeCandidate: Equatable, Hashable, Sendable {
         case textReplacement
         case learnedTerm
         case nextWord
+        /// A word a swipe could have been. The one that went in is marked
+        /// `willAutoApply`; a tap on another puts it in that one's place.
+        case glide
+        /// The Undo pill after a swipe left from Delete: `text` is everything the swipe
+        /// took out, and a tap puts it back.
+        case restoreDeleted
     }
 
     /// What tapping the candidate puts in the text.
@@ -82,6 +88,17 @@ public struct YapQuickTypeBarState: Equatable, Sendable {
 
     public var isEmpty: Bool {
         slots.allSatisfy { $0 == nil }
+    }
+
+    /// A bar the typing engine put up by itself, not one worked out from the text: a
+    /// swiped word's alternates, or the Undo pill after a Delete swipe.
+    public var isPinned: Bool {
+        slots.contains { $0?.kind == .glide || $0?.kind == .restoreDeleted }
+    }
+
+    /// The Undo pill, when that is what the bar is showing.
+    public var restoreCandidate: YapQuickTypeCandidate? {
+        slots.compactMap { $0 }.first { $0.kind == .restoreDeleted }
     }
 
     public static let empty = YapQuickTypeBarState()
@@ -337,21 +354,54 @@ public enum YapKeyboardEditDistance {
 /// applies it after checking the shadow buffer. It holds no large lexicon, no embedding and
 /// no model. Its sources are the injected spell checker, the supplementary lexicon, Yap's
 /// learned corrections (read-only), and two small static tables.
+/// The corrector's vocabulary: the supplementary lexicon and Yap's learned corrections,
+/// keyed the way the corrector looks them up.
+///
+/// Built once when either source changes and never changed afterwards, so one instance is
+/// shared by the corrector on the main thread and by every copy of it the QuickType queue
+/// is handed: a copy of the corrector is one reference, however many names it knows.
+final class YapCorrectorTables: Sendable {
+    /// Lowercased shortcut to expansion ("omw" to "On my way!").
+    let textReplacements: [String: String]
+    /// Lowercased name to the name as the user's contacts write it.
+    let lexiconTerms: [String: String]
+    /// Lowercased intended term to the term as Yap learned it.
+    let learnedTerms: [String: String]
+    /// Lowercased heard word to the term it stands for, offered but never forced.
+    let learnedRewrites: [String: String]
+
+    static let empty = YapCorrectorTables(
+        textReplacements: [:], lexiconTerms: [:], learnedTerms: [:], learnedRewrites: [:]
+    )
+
+    init(
+        textReplacements: [String: String],
+        lexiconTerms: [String: String],
+        learnedTerms: [String: String],
+        learnedRewrites: [String: String]
+    ) {
+        self.textReplacements = textReplacements
+        self.lexiconTerms = lexiconTerms
+        self.learnedTerms = learnedTerms
+        self.learnedRewrites = learnedRewrites
+    }
+}
+
 public struct YapKeyboardCorrectorEngine {
     public var spellChecker: any YapSpellChecking
     public var language: String
 
-    /// Lowercased shortcut to expansion ("omw" to "On my way!").
-    private var textReplacements: [String: String] = [:]
-    /// Lowercased name to the name as the user's contacts write it.
-    private var lexiconTerms: [String: String] = [:]
-    /// Lowercased intended term to the term as Yap learned it.
-    private var learnedTerms: [String: String] = [:]
-    /// Lowercased heard word to the term it stands for, offered but never forced.
-    private var learnedRewrites: [String: String] = [:]
+    /// Everything the corrector knows that does not change from key to key. Replaced whole
+    /// when a source changes, never edited in place.
+    private var tables = YapCorrectorTables.empty
     /// Words the user restored after a correction. Never corrected again this session.
     public private(set) var sessionSuppressed: Set<String> = []
     private var recentlyAccepted: [String] = []
+
+    private var textReplacements: [String: String] { tables.textReplacements }
+    private var lexiconTerms: [String: String] { tables.lexiconTerms }
+    private var learnedTerms: [String: String] { tables.learnedTerms }
+    private var learnedRewrites: [String: String] { tables.learnedRewrites }
 
     public init(
         spellChecker: any YapSpellChecking,
@@ -369,8 +419,8 @@ public struct YapKeyboardCorrectorEngine {
 
     /// Replaces the supplementary lexicon: contact names and text replacements.
     public mutating func updateSupplementaryLexicon(_ entries: [YapSupplementaryLexiconEntry]) {
-        textReplacements = [:]
-        lexiconTerms = [:]
+        var textReplacements: [String: String] = [:]
+        var lexiconTerms: [String: String] = [:]
         for entry in entries {
             let input = entry.userInput.trimmingCharacters(in: .whitespacesAndNewlines)
             let output = entry.documentText.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -384,13 +434,19 @@ public struct YapKeyboardCorrectorEngine {
                 textReplacements[Self.normalized(input)] = output
             }
         }
+        tables = YapCorrectorTables(
+            textReplacements: textReplacements,
+            lexiconTerms: lexiconTerms,
+            learnedTerms: tables.learnedTerms,
+            learnedRewrites: tables.learnedRewrites
+        )
     }
 
     /// Replaces Yap's learned corrections. They are only read: the terms the user means are
     /// protected from correction and keep their capitals. Nothing is learned or stored here.
     public mutating func updateLearnedCorrections(_ corrections: [YapLearnedCorrection]) {
-        learnedTerms = [:]
-        learnedRewrites = [:]
+        var learnedTerms: [String: String] = [:]
+        var learnedRewrites: [String: String] = [:]
         for correction in corrections where correction.isUsable {
             let intended = correction.intended.trimmingCharacters(in: .whitespacesAndNewlines)
             let heard = correction.heard.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -405,6 +461,23 @@ public struct YapKeyboardCorrectorEngine {
                 learnedRewrites[Self.normalized(heard)] = intendedWords[0]
             }
         }
+        tables = YapCorrectorTables(
+            textReplacements: tables.textReplacements,
+            lexiconTerms: tables.lexiconTerms,
+            learnedTerms: learnedTerms,
+            learnedRewrites: learnedRewrites
+        )
+    }
+
+    /// The names and terms the user's own vocabulary adds to the dictionary, each as it is
+    /// written: contact names and the words Yap has learned. For the glide decoder.
+    public var vocabularyTerms: [String] {
+        Array(tables.lexiconTerms.values) + Array(tables.learnedTerms.values)
+    }
+
+    /// Whether the QuickType queue's copy and this one share one set of tables.
+    func sharesTables(with other: YapKeyboardCorrectorEngine) -> Bool {
+        tables === other.tables
     }
 
     // MARK: Session

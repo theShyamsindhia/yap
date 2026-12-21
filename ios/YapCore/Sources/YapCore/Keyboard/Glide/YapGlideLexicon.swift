@@ -1,0 +1,150 @@
+import Foundation
+
+/// The words a glide can be read as, packed so the decoder can go through them without
+/// touching a `String`.
+///
+/// A word is kept three ways: as it is typed (`I'm`), as the keys its path runs over
+/// (`i`, `m`: letters only, without case, and with a doubled letter counted once, since a
+/// finger does not leave a key to press it again), and as how common it is. Words are
+/// filed by first and last key, which is all the decoder needs to find the few hundred a
+/// path could be out of several thousand.
+///
+/// Never changed once made, so one instance serves the main thread and anything else
+/// that reads it. The English list is about 46 KB of source and under 300 KB in memory.
+public final class YapGlideLexicon: @unchecked Sendable {
+    /// The rank given to a word of the user's own: a contact's name, a learned term. Common
+    /// for this user, whatever it is in the language.
+    public static let userWordRank = 500
+    /// The longest word that is kept. Nothing longer is ever glided.
+    public static let maximumKeys = 24
+
+    /// The words as they are typed.
+    public let words: [String]
+    /// Every word's keys, `0` for `a` to `25` for `z`, one after another.
+    let keys: [UInt8]
+    /// Where each word's keys start in `keys`. One more entry than there are words.
+    let keyStart: [Int32]
+    /// What being uncommon costs each word: zero for the commonest, a few units at most.
+    let prior: [Float]
+    /// The words that start on one key and end on another, by `first * 26 + last`:
+    /// `bucketItems[bucketStart[b]..<bucketStart[b + 1]]`, commonest first.
+    let bucketStart: [Int32]
+    let bucketItems: [Int32]
+
+    public var count: Int { words.count }
+
+    /// - Parameter entries: words as they are typed, with the rank each has: 0 for the
+    ///   commonest. A word with a digit, or with a letter that is on no key, is left out,
+    ///   and so is one that is a single key: neither can be glided.
+    public init(entries: [(word: String, rank: Int)]) {
+        var words: [String] = []
+        var keys: [UInt8] = []
+        var keyStart: [Int32] = [0]
+        var prior: [Float] = []
+        var bucketOf: [Int32] = []
+        var seen = Set<String>()
+        words.reserveCapacity(entries.count)
+        keys.reserveCapacity(entries.count * 6)
+        keyStart.reserveCapacity(entries.count + 1)
+
+        for entry in entries {
+            guard let path = Self.keyPath(of: entry.word), path.count >= 2 else { continue }
+            guard seen.insert(entry.word.lowercased()).inserted else { continue }
+            words.append(entry.word)
+            keys.append(contentsOf: path)
+            keyStart.append(Int32(keys.count))
+            prior.append(Self.priorCost(rank: entry.rank))
+            bucketOf.append(Int32(path[0]) * 26 + Int32(path[path.count - 1]))
+        }
+
+        // A counting sort into the 676 buckets, which keeps each one in the order given.
+        var start = [Int32](repeating: 0, count: 26 * 26 + 1)
+        for bucket in bucketOf { start[Int(bucket) + 1] += 1 }
+        for index in 1..<start.count { start[index] += start[index - 1] }
+        var cursor = start
+        var items = [Int32](repeating: 0, count: words.count)
+        for (word, bucket) in bucketOf.enumerated() {
+            items[Int(cursor[Int(bucket)])] = Int32(word)
+            cursor[Int(bucket)] += 1
+        }
+
+        self.words = words
+        self.keys = keys
+        self.keyStart = keyStart
+        self.prior = prior
+        bucketStart = start
+        bucketItems = items
+    }
+
+    /// Words of the user's own, all at one rank.
+    public convenience init(userWords: [String], rank: Int = YapGlideLexicon.userWordRank) {
+        self.init(entries: userWords.map { ($0, rank) })
+    }
+
+    /// Common English, parsed from `YapGlideWordList` the first time it is asked for.
+    public static let english = YapGlideLexicon(entries: parse(YapGlideWordList.source))
+
+    /// Whether `word` is in the lexicon, whatever its case.
+    public func contains(_ word: String) -> Bool {
+        guard let path = Self.keyPath(of: word), path.count >= 2 else { return false }
+        let bucket = Int(path[0]) * 26 + Int(path[path.count - 1])
+        let lowered = word.lowercased()
+        for item in bucketItems[Int(bucketStart[bucket])..<Int(bucketStart[bucket + 1])]
+        where words[Int(item)].lowercased() == lowered {
+            return true
+        }
+        return false
+    }
+
+    // MARK: Parsing and keys
+
+    /// Reads the tiers of `YapGlideWordList.source`: a `#rank` line, then its words. Under
+    /// `#0` each word's rank is its place in the list.
+    static func parse(_ source: String) -> [(word: String, rank: Int)] {
+        var entries: [(word: String, rank: Int)] = []
+        entries.reserveCapacity(YapGlideWordList.wordCount)
+        var tierRank = 0
+        for piece in source.split(whereSeparator: { $0 == " " || $0 == "\n" }) {
+            if piece.first == "#" {
+                tierRank = Int(piece.dropFirst()) ?? tierRank
+                continue
+            }
+            entries.append((String(piece), tierRank == 0 ? entries.count : tierRank))
+        }
+        return entries
+    }
+
+    /// What being at `rank` costs a word against the commonest one, in the decoder's units.
+    /// It grows with the logarithm of the rank, as word frequencies fall.
+    static func priorCost(rank: Int) -> Float {
+        let rank = Double(max(rank, 0))
+        return Float(log((rank + 40) / 40))
+    }
+
+    /// The keys a finger passes over to glide `word`: its letters, folded to `a`–`z`, with
+    /// a repeated letter counted once. `nil` for a word that is not all letters,
+    /// apostrophes and hyphens, or that is too long.
+    static func keyPath(of word: String) -> [UInt8]? {
+        var folded = Substring(word)
+        var holder = ""
+        if !word.utf8.allSatisfy({ $0 < 128 }) {
+            holder = word.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: nil)
+            folded = Substring(holder)
+        }
+        var path: [UInt8] = []
+        path.reserveCapacity(folded.utf8.count)
+        for scalar in folded.unicodeScalars {
+            let key: UInt8
+            switch scalar.value {
+            case 97...122: key = UInt8(scalar.value - 97)
+            case 65...90: key = UInt8(scalar.value - 65)
+            // An apostrophe, straight or curly, and a hyphen are on no letter key.
+            case 39, 45, 0x2019: continue
+            default: return nil
+            }
+            if path.last != key { path.append(key) }
+        }
+        guard path.count <= maximumKeys else { return nil }
+        return path
+    }
+}

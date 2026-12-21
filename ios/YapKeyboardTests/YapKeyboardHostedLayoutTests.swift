@@ -205,6 +205,178 @@ final class YapKeyboardHostedLayoutTests: XCTestCase {
         XCTAssertEqual(host.askedHeight, YapKeyboardMetrics.voiceDeckHeight)
     }
 
+    /// The root paints nothing the eye can see behind the keys, catches every touch, and
+    /// still clicks.
+    ///
+    /// It stays a `.keyboard` input view. On an iPhone 16 Pro on iOS 27 the glass sheet
+    /// behind Yap's keys and behind the system keyboard's measured the same to the pixel,
+    /// so the style lays nothing over the system's glass; what the root must not do is
+    /// paint a color of its own there.
+    ///
+    /// Nor may it be perfectly clear. A keyboard extension is not sent a touch that lands
+    /// where it has drawn nothing: with a clear root, in the iOS 27.3 Simulator, a tap in
+    /// the 6.7 pt between two keycaps or the 11 pt between two rows typed nothing at all.
+    func testTheRootIsClearAndStillPlaysInputClicks() throws {
+        for mode in [YapKeyboardDeckMode.voice, .abc] {
+            save(mode)
+            let host = makeHost()
+            host.layOut(width: 402)
+            let root = try XCTUnwrap(host.root as? YapAudibleInputView)
+            XCTAssertEqual(root.inputViewStyle, .keyboard)
+            XCTAssertFalse(root.isOpaque)
+            let fill = try XCTUnwrap(root.backgroundColor).cgColor.alpha
+            XCTAssertGreaterThan(fill, 0, "a touch between two keys has to be delivered")
+            // Under half a step of an 8-bit channel: no pixel is changed by it.
+            XCTAssertLessThan(fill * 255, 0.5)
+            XCTAssertEqual(root.backgroundColor, YapKeyboardSurfacePalette.touchCatchingClear)
+            // What `UIDevice.playInputClick()` asks of the input view before it sounds.
+            XCTAssertTrue(root.enableInputClicksWhenVisible)
+            XCTAssertTrue((root as UIView) is UIInputViewAudioFeedback)
+            XCTAssertTrue(root.allowsSelfSizing)
+            // Nor does anything between the root and the keys paint one.
+            let surface = try XCTUnwrap(host.surface)
+            XCTAssertEqual(surface.view.backgroundColor?.cgColor.alpha ?? 0, 0)
+            XCTAssertEqual(surface.deck.backgroundColor?.cgColor.alpha ?? 0, 0)
+            XCTAssertFalse(surface.deck.isOpaque)
+            XCTAssertEqual(surface.overlay.backgroundColor?.cgColor.alpha ?? 0, 0)
+        }
+    }
+
+    /// What each input view style brings with it, for the record: printed, not asserted,
+    /// since it is the system's to change. Neither paints over a clear root.
+    func testWhatEachInputViewStyleAddsOfItsOwn() {
+        for (name, style) in [("keyboard", UIInputView.Style.keyboard), ("default", .default)] {
+            let view = YapAudibleInputView(frame: CGRect(x: 0, y: 0, width: 402, height: 237), inputViewStyle: style)
+            view.backgroundColor = .clear
+            view.isOpaque = false
+            view.layoutIfNeeded()
+            let subviews = view.subviews.map { String(describing: type(of: $0)) }
+            let sublayers = (view.layer.sublayers ?? []).map { String(describing: type(of: $0)) }
+            print("UIInputView style .\(name): layer \(type(of: view.layer)), subviews \(subviews), sublayers \(sublayers), "
+                + "background alpha \(view.backgroundColor?.cgColor.alpha ?? 0), clicks \(view.enableInputClicksWhenVisible)")
+            XCTAssertEqual(view.backgroundColor?.cgColor.alpha ?? 0, 0, name)
+        }
+    }
+
+    // MARK: - Glass
+
+    private func alpha(_ color: UIColor) -> CGFloat {
+        var white: CGFloat = 0
+        var alpha: CGFloat = 0
+        color.getWhite(&white, alpha: &alpha)
+        return alpha
+    }
+
+    private func white(_ color: UIColor) -> CGFloat {
+        var white: CGFloat = 0
+        var alpha: CGFloat = 0
+        color.getWhite(&white, alpha: &alpha)
+        return white
+    }
+
+    /// Over the system's glass the keys are filled as the system keyboard's are.
+    ///
+    /// Measured on an iPhone 16 Pro on iOS 27 in Dark Mode: the glass under the keys is
+    /// `RGB(32, 32, 32)` and a system key on it `RGB(68, 68, 68)`. Yap's read 86.
+    func testKeysOverTheSystemsGlassAreAsTranslucentAsTheSystems() {
+        let dark = YapKeyboardSurfacePalette.resolve(
+            appearance: .dark, fallbackIsDark: true, overSystemBackdrop: true,
+            accessibility: YapKeyboardAccessibility(), isGlassEra: true
+        )
+        XCTAssertEqual(alpha(dark.keyFill), 0.16, accuracy: 0.001)
+        XCTAssertEqual(white(dark.keyFill), 1, accuracy: 0.001)
+        // What that fill reads as over the sheet: the system key's own gray.
+        let overSheet = 32 + alpha(dark.keyFill) * (255 - 32)
+        XCTAssertEqual(overSheet, 68, accuracy: 0.5)
+        XCTAssertEqual(32 + 0.24 * (255 - 32), 86, accuracy: 0.6, "what it was, and read")
+        XCTAssertEqual(dark.functionFill, dark.keyFill, "one fill for every key")
+        // A pressed key is brighter glass, not a solid slab.
+        XCTAssertEqual(alpha(dark.keyPressedFill), 0.30, accuracy: 0.001)
+        XCTAssertEqual(dark.functionPressedFill, dark.keyPressedFill)
+
+        let light = YapKeyboardSurfacePalette.resolve(
+            appearance: .light, fallbackIsDark: false, overSystemBackdrop: true,
+            accessibility: YapKeyboardAccessibility(), isGlassEra: true
+        )
+        XCTAssertEqual(alpha(light.keyFill), 0.78, accuracy: 0.001)
+        XCTAssertEqual(white(light.keyFill), 1, accuracy: 0.001)
+        XCTAssertEqual(alpha(light.keyPressedFill), 0.72, accuracy: 0.001)
+        XCTAssertEqual(white(light.keyPressedFill), 0.76, accuracy: 0.001)
+        XCTAssertEqual(light.functionFill, light.keyFill)
+
+        // The candidate that will be applied sits in tinted glass too.
+        XCTAssertEqual(alpha(YapKeyboardSurfacePalette.quickTypeActiveFill(isDark: true, translucent: true)), 0.16, accuracy: 0.001)
+        XCTAssertEqual(alpha(YapKeyboardSurfacePalette.quickTypeActiveFill(isDark: false, translucent: true)), 0.08, accuracy: 0.001)
+        XCTAssertEqual(white(YapKeyboardSurfacePalette.quickTypeActiveFill(isDark: false, translucent: true)), 0, accuracy: 0.001)
+
+        XCTAssertEqual(dark.cornerRadius, 8.5)
+        XCTAssertEqual(YapKeyboardSurfacePalette.glassEraKeycapCornerRadius, 8.5)
+        XCTAssertEqual(dark.keyShadowOpacity, 0)
+        XCTAssertNil(dark.keyStroke)
+    }
+
+    /// Solid everywhere transparency is not wanted or there is no glass to show.
+    func testKeysAreSolidInTheSandboxAndForAnyoneWhoAsksForLessTransparency() {
+        let asks: [(String, Bool, YapKeyboardAccessibility)] = [
+            ("sandbox", false, YapKeyboardAccessibility()),
+            ("reduce transparency", true, YapKeyboardAccessibility(reduceTransparency: true)),
+            ("increase contrast", true, YapKeyboardAccessibility(increaseContrast: true))
+        ]
+        for (name, overSystem, accessibility) in asks {
+            for isDark in [true, false] {
+                let palette = YapKeyboardSurfacePalette.resolve(
+                    appearance: isDark ? .dark : .light, fallbackIsDark: isDark,
+                    overSystemBackdrop: overSystem, accessibility: accessibility, isGlassEra: true
+                )
+                XCTAssertEqual(alpha(palette.keyFill), 1, "\(name), dark \(isDark)")
+                XCTAssertEqual(alpha(palette.keyPressedFill), 1, "\(name), dark \(isDark)")
+                XCTAssertEqual(alpha(palette.functionFill), 1, "\(name), dark \(isDark)")
+                XCTAssertFalse(palette.usesGlassPlates, name)
+                XCTAssertEqual(alpha(palette.sandboxBackdrop), 1)
+            }
+        }
+        XCTAssertNotNil(YapKeyboardSurfacePalette.resolve(
+            appearance: .dark, fallbackIsDark: true, overSystemBackdrop: true,
+            accessibility: YapKeyboardAccessibility(increaseContrast: true), isGlassEra: true
+        ).keyStroke)
+        XCTAssertEqual(alpha(YapKeyboardSurfacePalette.quickTypeActiveFill(isDark: true)), 1)
+        XCTAssertEqual(alpha(YapKeyboardSurfacePalette.quickTypeActiveFill(isDark: false)), 1)
+        // Before iOS 26 nothing is glass.
+        let older = YapKeyboardSurfacePalette.resolve(
+            appearance: .dark, fallbackIsDark: true, overSystemBackdrop: true,
+            accessibility: YapKeyboardAccessibility(), isGlassEra: false
+        )
+        XCTAssertEqual(alpha(older.keyFill), 1)
+        XCTAssertEqual(older.cornerRadius, 5)
+    }
+
+    /// The letters ask for the system keyboard's height.
+    ///
+    /// On an iPhone 16 Pro on iOS 27 Yap's sheet came up 21 pt further than the system's.
+    /// At 236 pt the two sheets are the same height: 328 pt from the bottom of the screen
+    /// to the rim, measured with the real extension in the iOS 27.3 Simulator.
+    func testNativeKeyboardAsksForTheSystemKeyboardsHeight() throws {
+        save(.abc)
+        let host = makeHost()
+        host.layOut(width: 402)
+        XCTAssertEqual(host.askedHeight, 236)
+        XCTAssertEqual(host.askedHeight, 42 + 6 + 205 + 4 - 21)
+        // The whole of it takes touches, the gaps between the keycaps included.
+        XCTAssertTrue(host.root.point(inside: CGPoint(x: 60.7, y: 100), with: nil))
+        try assertFillsHost(host, width: 402, height: 236)
+        let deck = try XCTUnwrap(host.surface).deck
+        assertShowsEveryKey(deck, width: 402)
+        // The bottom row reaches the keyboard's own bottom edge, and the bar is 30 pt.
+        let space = try XCTUnwrap(deck.snapshot.key(.space))
+        XCTAssertEqual(space.visualFrame.maxY, host.root.bounds.height, accuracy: 0.001)
+        XCTAssertEqual(deck.snapshot.accessoryBarFrame.height, 30)
+        XCTAssertEqual(try XCTUnwrap(deck.snapshot.key(typing: "q")).visualFrame.minY, 31)
+        // The keys' touch plane starts a little inside the bar: a thumb that lands just
+        // over the top row types, and does not tap a suggestion.
+        XCTAssertTrue(deck.point(inside: CGPoint(x: 100, y: 26), with: nil))
+        XCTAssertFalse(deck.point(inside: CGPoint(x: 100, y: 25), with: nil))
+    }
+
     func testTheKeyboardReadsAndWritesTheStoreItIsMadeOn() throws {
         save(.abc)
         // Saved where the test said, and nowhere under an App Group.

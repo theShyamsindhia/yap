@@ -37,6 +37,9 @@ final class KeyboardExtensionViewModel: ObservableObject {
     var insertText: ((String) -> Bool)?
     /// Which document the cursor is in right now, and the text in front of it.
     var currentAnchor: (() -> YapDocumentAnchor)?
+    /// Only which document the cursor is in. Asked for every key that is typed, where
+    /// the whole anchor, with the text before the cursor and its hash, would be wasted.
+    var currentDocumentID: (() -> String?)?
     /// The text in front of the cursor, as the app hands it to the keyboard.
     var contextBeforeInput: (() -> String?)?
     /// The keyboard preferences are not what they were: the typing session takes them.
@@ -741,7 +744,9 @@ final class KeyboardExtensionViewModel: ObservableObject {
     /// The keyboard inserted `text` at the cursor.
     func recordInsertion(_ text: String) {
         undo.record(text)
-        canUndo = undo.canUndo
+        // Published only when it changes. This runs for every key: saying "still true"
+        // would have SwiftUI work the whole bar out again between one letter and the next.
+        if canUndo != undo.canUndo { canUndo = undo.canUndo }
         ownEditHappened()
         // Check that the app took the text as it was given (a field with a length limit,
         // or one that rewrites what is typed, may not have).
@@ -774,8 +779,9 @@ final class KeyboardExtensionViewModel: ObservableObject {
         scheduleUndoCheck()
         // A different field: say so at once, so an Action Button dictation is not aimed
         // at the one the cursor just left.
-        if isOnScreen, presenceTimer != nil, currentAnchor?().documentID != presenceDocumentID {
-            stampPresence()
+        if isOnScreen, presenceTimer != nil {
+            let documentID = currentDocumentID?() ?? currentAnchor?().documentID
+            if documentID != presenceDocumentID { stampPresence() }
         }
     }
 
@@ -995,6 +1001,11 @@ final class KeyboardViewController: UIInputViewController {
     /// `viewDidLoad`. The host reads that and sizes itself, and so the root's frame, to it.
     override func loadView() {
         super.loadView()
+        // `.keyboard`, as before. On an iPhone 16 Pro on iOS 27 the glass sheet behind
+        // Yap's keys and behind the system keyboard's read the same to the pixel,
+        // `RGB(32, 32, 32)` with the same rim: this style puts nothing of its own over the
+        // system's glass. What made Yap look more solid was the keys' own fill
+        // (`YapKeyboardSurfacePalette.GlassKeyFill`), not the view they sit in.
         let root = YapAudibleInputView(frame: .zero, inputViewStyle: .keyboard)
         // Let the height constraint size the keyboard instead of the system default, which
         // is what clipped the top and bottom rows before.
@@ -1002,7 +1013,9 @@ final class KeyboardViewController: UIInputViewController {
         // What the host sets as well. Said here so that the root follows whatever it is
         // put in from the first frame it is given, whichever host that is.
         root.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-        root.backgroundColor = .clear
+        // Nothing of Yap's is painted behind the keys: the system's glass is the backdrop.
+        root.backgroundColor = YapKeyboardSurfacePalette.touchCatchingClear
+        root.isOpaque = false
         // A callout over the top row of keys reaches above the keyboard's own bounds.
         root.clipsToBounds = false
         inputView = root
@@ -1041,6 +1054,10 @@ final class KeyboardViewController: UIInputViewController {
                     autocapitalizationType: (proxy.autocapitalizationType ?? .sentences).rawValue
                 )
             )
+        }
+        viewModel.currentDocumentID = { [weak self] in
+            guard let self else { return nil }
+            return YapSafeDocumentIdentifier.readString(from: self.textDocumentProxy)
         }
         viewModel.contextBeforeInput = { [weak self] in
             self?.textDocumentProxy.documentContextBeforeInput
@@ -1224,7 +1241,11 @@ final class KeyboardViewController: UIInputViewController {
 
     override func textDidChange(_ textInput: UITextInput?) {
         super.textDidChange(textInput)
-        viewModel.needsInputModeSwitchKey = needsInputModeSwitchKey
+        // This runs after every key. Nothing here is published unless it has changed.
+        let needsSwitchKey = needsInputModeSwitchKey
+        if viewModel.needsInputModeSwitchKey != needsSwitchKey {
+            viewModel.needsInputModeSwitchKey = needsSwitchKey
+        }
         viewModel.documentChanged()
         // A change made in Yap while its notification could not be delivered (the keyboard
         // was suspended) is picked up here. At most once a second: this runs for every key.

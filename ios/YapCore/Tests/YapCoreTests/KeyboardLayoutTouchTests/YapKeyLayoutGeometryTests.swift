@@ -42,8 +42,11 @@ final class YapKeyLayoutGeometryTests: XCTestCase {
     func testStandardPortraitUsesTheMeasuredGeometry() {
         let snapshot = layout(390)
         XCTAssertEqual(snapshot.metrics.widthClass, .standardPortrait)
-        XCTAssertEqual(snapshot.metrics.accessoryBarHeight, 42)
-        XCTAssertEqual(snapshot.metrics.topReserve, 6)
+        // The bar and the space under it, as measured against the system keyboard's sheet
+        // on an iPhone 16 Pro on iOS 27: 31 pt between the view's top and the top row.
+        XCTAssertEqual(snapshot.metrics.accessoryBarHeight, 30)
+        XCTAssertEqual(snapshot.metrics.topReserve, 1)
+        XCTAssertEqual(snapshot.metrics.bottomReserve, 0, "the bottom row reaches the view's edge")
         XCTAssertEqual(snapshot.metrics.keyHeight, 43)
         XCTAssertEqual(snapshot.metrics.rowGap, 11)
         // 20 px at 3x between letters, as the system keyboard has on iOS 27.
@@ -51,16 +54,57 @@ final class YapKeyLayoutGeometryTests: XCTestCase {
         XCTAssertEqual(snapshot.metrics.keyGap, YapKeyboardMetrics.standardPortraitKeyGap)
         XCTAssertEqual(snapshot.metrics.rowsHeight, 205)
 
-        // Row 0 starts 48 pt down, right under the bar and its reserve.
+        // Row 0 starts 31 pt down, right under the bar and its reserve.
         let q = snapshot.typing("q")
-        XCTAssertEqual(q.visualFrame.minY, 48)
+        XCTAssertEqual(q.visualFrame.minY, 31)
         XCTAssertEqual(q.visualFrame.height, 43)
         XCTAssertEqual(q.visualFrame.width, 32.3, accuracy: 0.001)
         XCTAssertEqual(snapshot.typing("w").visualFrame.minX - q.visualFrame.maxX, 20.0 / 3.0, accuracy: 0.001)
         XCTAssertEqual(snapshot.typing("a").visualFrame.minY - q.visualFrame.maxY, 11, accuracy: 0.001)
-        XCTAssertEqual(snapshot.accessoryBarFrame, CGRect(x: 0, y: 0, width: 390, height: 42))
-        XCTAssertEqual(snapshot.deckTop, 42)
+        XCTAssertEqual(snapshot.accessoryBarFrame, CGRect(x: 0, y: 0, width: 390, height: 30))
+        XCTAssertEqual(snapshot.deckTop, 30)
         XCTAssertEqual(snapshot.size.height, snapshot.metrics.naturalHeight)
+    }
+
+    /// The whole keyboard, against the system's. On an iPhone 16 Pro on iOS 27 Yap's glass
+    /// sheet came up 21 pt further than the system keyboard's, with the same four rows in
+    /// it. All 21 pt are taken back: 17 pt over the top row, and the 4 pt Yap left under
+    /// the bottom one.
+    func testTheKeyboardIsAsTallAsTheSystems() {
+        let metrics = YapKeyboardMetrics.resolve(availableWidth: 402, isCompactLandscape: false)
+        XCTAssertEqual(metrics.naturalHeight, 236)
+        XCTAssertEqual(YapKeyLayoutEngine.preferredHeight(availableWidth: 402, isCompactLandscape: false), 236)
+        // What it was before, and how far over the system's that was.
+        let before: CGFloat = 42 + 6 + 205 + 4
+        let overTheSystems: CGFloat = 21
+        XCTAssertEqual(before - metrics.naturalHeight, overTheSystems)
+
+        let snapshot = layout(402)
+        // Nothing under the bottom row, and its touch area still ends at the view's edge.
+        let space = snapshot.required(.space)
+        XCTAssertEqual(space.visualFrame.maxY, snapshot.size.height, accuracy: 0.001)
+        XCTAssertEqual(space.hitFrame.maxY, snapshot.size.height, accuracy: 0.001)
+        // The space under the bar is the top row's, and so are the bar's last few points:
+        // a touch there types the key below it.
+        let q = snapshot.typing("q")
+        XCTAssertEqual(q.hitFrame.minY, snapshot.accessoryBarFrame.maxY, accuracy: 0.001)
+        XCTAssertEqual(q.visualFrame.minY - q.hitFrame.minY, 1, accuracy: 0.001)
+        XCTAssertEqual(snapshot.touchTop, snapshot.deckTop - YapKeyboardMetrics.portraitTopRowReach)
+        XCTAssertEqual(q.visualFrame.minY - snapshot.touchTop, 5, accuracy: 0.001)
+        XCTAssertEqual(snapshot.hitKey(at: CGPoint(x: q.visualFrame.midX, y: snapshot.touchTop))?.id, q.id)
+
+        // Every portrait width has the same bar; only phones that may have a Home button
+        // keep a few points under the bottom row. Landscape is as it was.
+        for width in yapPortraitWidths {
+            let metrics = YapKeyboardMetrics.resolve(availableWidth: width, isCompactLandscape: false)
+            XCTAssertEqual(metrics.accessoryBarHeight, YapKeyboardMetrics.portraitAccessoryBarHeight, "\(width)")
+            XCTAssertEqual(metrics.topReserve, YapKeyboardMetrics.portraitTopReserve, "\(width)")
+            XCTAssertEqual(metrics.bottomReserve, width <= 380 ? 3 : 0, "\(width)")
+        }
+        let landscape = YapKeyLayoutEngine.layout(YapKeyLayoutRequest(availableWidth: 844, isCompactLandscape: true))
+        let landscapeHeight: CGFloat = 32 + 3 + 4 * 34 + 3 * 7 + 3
+        XCTAssertEqual(landscape.metrics.naturalHeight, landscapeHeight)
+        XCTAssertEqual(landscape.touchTop, landscape.deckTop)
     }
 
     func testLetterKeysAreAsWideAsTheSystemsOnAStandardPhone() {
@@ -86,19 +130,19 @@ final class YapKeyLayoutGeometryTests: XCTestCase {
         for width in [CGFloat(320), 375, 380] {
             let metrics = YapKeyboardMetrics.resolve(availableWidth: width, isCompactLandscape: false)
             XCTAssertEqual(metrics.widthClass, .compactPortrait, "\(width)")
-            XCTAssertEqual([metrics.accessoryBarHeight, metrics.topReserve, metrics.keyHeight, metrics.rowGap, metrics.keyGap, metrics.sideGutter], [38, 4, 42, 11, 6, 3])
+            XCTAssertEqual([metrics.accessoryBarHeight, metrics.topReserve, metrics.keyHeight, metrics.rowGap, metrics.keyGap, metrics.sideGutter], [30, 1, 42, 11, 6, 3])
         }
         for width in [CGFloat(381), 390, 402, 427] {
             let metrics = YapKeyboardMetrics.resolve(availableWidth: width, isCompactLandscape: false)
             XCTAssertEqual(metrics.widthClass, .standardPortrait, "\(width)")
-            XCTAssertEqual([metrics.accessoryBarHeight, metrics.topReserve, metrics.keyHeight, metrics.rowGap], [42, 6, 43, 11])
+            XCTAssertEqual([metrics.accessoryBarHeight, metrics.topReserve, metrics.keyHeight, metrics.rowGap], [30, 1, 43, 11])
             XCTAssertEqual(metrics.keyGap, 20.0 / 3.0, accuracy: 0.0001, "\(width)")
             XCTAssertTrue((3.5...4).contains(metrics.sideGutter))
         }
         for width in [CGFloat(428), 430, 440] {
             let metrics = YapKeyboardMetrics.resolve(availableWidth: width, isCompactLandscape: false)
             XCTAssertEqual(metrics.widthClass, .largePortrait, "\(width)")
-            XCTAssertEqual([metrics.accessoryBarHeight, metrics.topReserve, metrics.keyHeight, metrics.rowGap, metrics.keyGap, metrics.sideGutter], [42, 6, 45, 12, 7, 4])
+            XCTAssertEqual([metrics.accessoryBarHeight, metrics.topReserve, metrics.keyHeight, metrics.rowGap, metrics.keyGap, metrics.sideGutter], [30, 1, 45, 12, 7, 4])
         }
         let landscape = YapKeyboardMetrics.resolve(availableWidth: 844, isCompactLandscape: true)
         XCTAssertEqual(landscape.widthClass, .compactLandscape)
@@ -273,8 +317,8 @@ final class YapKeyLayoutGeometryTests: XCTestCase {
         XCTAssertEqual(q.hitFrame.maxY, q.visualFrame.maxY + 5.5, accuracy: 0.001)
         XCTAssertEqual(a.hitFrame.minY, a.visualFrame.minY - 5.5, accuracy: 0.001)
         // The reserve above the top row is part of the top row.
-        XCTAssertEqual(q.hitFrame.minY, 42)
-        XCTAssertEqual(snapshot.hitKey(at: CGPoint(x: q.visualFrame.midX, y: 43))?.id, q.id)
+        XCTAssertEqual(q.hitFrame.minY, 30)
+        XCTAssertEqual(snapshot.hitKey(at: CGPoint(x: q.visualFrame.midX, y: 31))?.id, q.id)
     }
 
     func testKeycapsNeverOverlap() {
@@ -347,7 +391,7 @@ final class YapKeyLayoutGeometryTests: XCTestCase {
         XCTAssertTrue(snapshot.isCollapsed)
         XCTAssertTrue(snapshot.keys.isEmpty)
         XCTAssertNil(snapshot.hitKey(at: CGPoint(x: 100, y: 60)))
-        XCTAssertEqual(snapshot.accessoryBarFrame.height, 42)
+        XCTAssertEqual(snapshot.accessoryBarFrame.height, 30)
         XCTAssertEqual(snapshot.deckFrame.height, 0)
     }
 

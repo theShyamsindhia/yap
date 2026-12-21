@@ -1006,6 +1006,15 @@ final class YapHardwareDeckTests: XCTestCase {
                     file = nil
                     fileMeeting = nil
         """))
+        // Nor is the meeting still said to be recorded, by either of the two that find out.
+        // `YapMeetingAudioDeviceTests` does it with a disk that refuses.
+        XCTAssertTrue(block(in: recorder, from: "    private func open(_ meeting: UUID) {").contains("""
+                    fileMeeting = nil
+                    giveUp(meeting)
+        """))
+        XCTAssertTrue(block(in: recorder, from: "    private func saveTimeline() {").contains("giveUp(meeting)"))
+        XCTAssertTrue(block(in: recorder, from: "    private func giveUp(_ meeting: UUID) {")
+            .contains("if recording == meeting {"))
     }
 
     func testATimelineThatCannotBeWrittenLeavesTheAudioThatIsThere() throws {

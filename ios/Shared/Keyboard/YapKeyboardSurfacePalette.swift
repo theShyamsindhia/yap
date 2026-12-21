@@ -611,7 +611,7 @@ final class YapKeycapSymbolCache {
     /// phases across a long session never grows extension memory unboundedly. The mask
     /// that goes is the one asked for longest ago, so everything the renderer has just
     /// warmed for the deck that is up is still here when a key asks for it.
-    private static let maxEntries = 32
+    static let maxEntries = 32
 
     private struct Key: Hashable {
         var name: String
@@ -620,23 +620,19 @@ final class YapKeycapSymbolCache {
         var scale: CGFloat
     }
 
-    private var images: [Key: CGImage] = [:]
-    private var order: [Key] = []
+    /// A key that is drawn asks for its mask here, so a mask that is held costs one
+    /// lookup however many are: `YapRecencyCache` searches and shifts nothing.
+    private var images = YapRecencyCache<Key, CGImage>(capacity: YapKeycapSymbolCache.maxEntries)
     /// How many masks have ever been drawn. It only goes up, for a test to see that a
     /// tap on Shift drew none.
     private(set) var drawCount = 0
+    /// How many masks are held. Never more than `maxEntries`.
+    var count: Int { images.count }
 
     func mask(named name: String, pointSize: CGFloat, weight: UIFont.Weight, scale: CGFloat) -> CGImage? {
         let key = Key(name: name, pointSize: pointSize, weight: weight, scale: scale)
-        if let cached = images[key] {
-            // Asked for again: the last to go. Nothing is moved while there is room for
-            // every mask, which is always but for a long session across many looks.
-            if images.count >= Self.maxEntries, order.last != key, let index = order.firstIndex(of: key) {
-                order.remove(at: index)
-                order.append(key)
-            }
-            return cached
-        }
+        // Asked for again: the last to go.
+        if let cached = images.value(forKey: key) { return cached }
         let configuration = UIImage.SymbolConfiguration(pointSize: pointSize, weight: Self.symbolWeight(weight))
         guard let symbol = UIImage(systemName: name, withConfiguration: configuration) else { return nil }
         let format = UIGraphicsImageRendererFormat()
@@ -648,19 +644,14 @@ final class YapKeycapSymbolCache {
             symbol.withTintColor(.black, renderingMode: .alwaysOriginal).draw(at: .zero)
         }
         guard let image = rendered.cgImage else { return nil }
-        if images.count >= Self.maxEntries, !order.isEmpty {
-            let evicted = order.removeFirst()
-            images.removeValue(forKey: evicted)
-        }
-        images[key] = image
-        order.append(key)
+        // When every place is taken, this one takes the mask asked for longest ago.
+        images.insert(image, forKey: key)
         drawCount += 1
         return image
     }
 
     func purge() {
         images.removeAll()
-        order.removeAll()
     }
 
     private static func symbolWeight(_ weight: UIFont.Weight) -> UIImage.SymbolWeight {

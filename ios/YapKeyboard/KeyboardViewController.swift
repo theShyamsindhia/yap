@@ -936,18 +936,27 @@ final class KeyboardViewController: UIInputViewController {
     /// `UIInputView` replaced by ours, through `inputView`, the one property UIKit documents
     /// for that, which moves `view` along with it.
     ///
-    /// The root is laid out by constraints and nothing else. A view made in code has
-    /// `translatesAutoresizingMaskIntoConstraints` on, and for a view with a zero frame
-    /// that means required constraints pinning it at zero by zero. Against those the
-    /// keyboard's own height constraint, at priority 999, loses, and the keyboard is given
-    /// no height: iOS shows nothing for a moment and then puts the system keyboard back.
+    /// The root keeps `translatesAutoresizingMaskIntoConstraints` on, the way the view
+    /// from `super.loadView()` has it. The keyboard's host adds no constraints of its own
+    /// to the root: it gives it a frame and a width-and-height autoresizing mask, and that
+    /// frame is the only thing that says how wide the keyboard is and where it starts.
+    /// With the flag off Auto Layout does not look at the frame. All it then knows about
+    /// the root is the keyboard's height constraint, so the root is laid out at its full
+    /// height and zero wide: the voice keyboard was centred on the screen's left edge with
+    /// only its right half showing, and Native Keyboard, laid out for no width, had no
+    /// keys at all (Build 9).
+    ///
+    /// The height is the keyboard's own: `allowsSelfSizing`, and the one constraint made in
+    /// `viewDidLoad`. The host reads that and sizes itself, and so the root's frame, to it.
     override func loadView() {
         super.loadView()
         let root = YapAudibleInputView(frame: .zero, inputViewStyle: .keyboard)
-        root.translatesAutoresizingMaskIntoConstraints = false
         // Let the height constraint size the keyboard instead of the system default, which
         // is what clipped the top and bottom rows before.
         root.allowsSelfSizing = true
+        // What the host sets as well. Said here so that the root follows whatever it is
+        // put in from the first frame it is given, whichever host that is.
+        root.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         root.backgroundColor = .clear
         // A callout over the top row of keys reaches above the keyboard's own bounds.
         root.clipsToBounds = false
@@ -1080,6 +1089,14 @@ final class KeyboardViewController: UIInputViewController {
                 guard let self else { return }
                 self.lexiconsLoaded = false
                 if isActive, self.viewModel.isVisible { self.loadLexicons() }
+                // The height follows the mode from here as well as from the bar's
+                // `onLayoutChange`: SwiftUI reports a change only while the bar is on
+                // screen, and a keyboard left at the other mode's height is cut short
+                // or has a gap under it.
+                if self.isQwerty != isActive {
+                    self.isQwerty = isActive
+                    self.updateHeight(animated: self.viewModel.isVisible)
+                }
             }
 
         // SwiftUI bar and voice deck, the UIKit key deck, and the callout overlay on top.

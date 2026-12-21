@@ -283,9 +283,14 @@ final class YapBuild9KeyboardCameraTests: XCTestCase {
         let assigns = try XCTUnwrap(loadView.range(of: "inputView = root"))
         XCTAssertLessThan(callsSuper.lowerBound, makesRoot.lowerBound)
         XCTAssertLessThan(makesRoot.lowerBound, assigns.lowerBound)
-        // Laid out by constraints only: no autoresizing constraints to pin it at zero
-        // height against the keyboard's own, and it sizes itself.
-        XCTAssertTrue(loadView.contains("root.translatesAutoresizingMaskIntoConstraints = false"))
+        // It sizes itself, and its width is its host's: the frame the host gives it, which
+        // Auto Layout reads only while the root's autoresizing mask is still translated
+        // into constraints. Build 9 turned that off here and shipped a keyboard zero wide
+        // (`YapBuild10KeyboardLayoutTests`, and `ios/YapKeyboardTests` for the real thing).
+        XCTAssertFalse(loadView.contains("translatesAutoresizingMaskIntoConstraints"))
+        XCTAssertFalse(controller.contains("root.translatesAutoresizingMaskIntoConstraints = false"))
+        XCTAssertFalse(controller.contains("rootInputView.translatesAutoresizingMaskIntoConstraints = false"))
+        XCTAssertTrue(loadView.contains("root.autoresizingMask = [.flexibleWidth, .flexibleHeight]"))
         XCTAssertTrue(loadView.contains("root.allowsSelfSizing = true"))
         // `view` is not assigned by hand: `inputView` moves it.
         XCTAssertFalse(loadView.contains("view = rootInputView"))

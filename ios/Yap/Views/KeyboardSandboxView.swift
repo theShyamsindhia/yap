@@ -615,30 +615,47 @@ struct KeyboardSandboxView: View {
             }
             .listRowInsets(EdgeInsets())
 
-            HStack(spacing: 8) {
-                Text(sandbox.wordCountLabel)
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-                    .monospacedDigit()
-                Spacer()
+            HStack(spacing: 6) {
+                // The one thing in the row that gives way when it is short of room. The
+                // buttons are measured first (`layoutPriority`) and this has what is left:
+                // "116 words" where that fits, smaller where that fits, and otherwise
+                // the number alone.
+                ViewThatFits(in: .horizontal) {
+                    Text(sandbox.wordCountLabel)
+                    Text(sandbox.wordCountLabel).font(.caption2)
+                    Text(verbatim: "\(sandbox.wordCount)")
+                }
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+                .monospacedDigit()
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(sandbox.wordCountLabel)
+                // Last of all, so the count is offered the whole of what is left.
+                Spacer(minLength: 0)
+                    .layoutPriority(-1)
                 Button("Copy") {
                     model.copyToClipboard(sandbox.liveText)
                 }
                 .disabled(sandbox.liveText.isEmpty)
                 .accessibilityIdentifier("keyboard_sandbox_live_copy")
+                .layoutPriority(1)
                 Button("Reset") {
                     sandbox.reset()
                 }
                 .disabled(sandbox.liveText.isEmpty)
                 .accessibilityIdentifier("keyboard_sandbox_live_reset")
+                .layoutPriority(1)
                 // The row's one primary action, in the label color like `YapPrimaryButtonStyle`.
                 // Not `.borderedProminent`: Settings is tinted with the label color, which
                 // is white in Dark, and a prominent button there is white text on white.
                 Button {
                     sandbox.isLiveFocused.toggle()
                 } label: {
+                    // As wide as its words: the row offered it less, with room to spare
+                    // beside it, and "Hide Keyboard" broke onto two lines in its pill.
                     Text(sandbox.isLiveFocused ? "Hide Keyboard" : "Show Keyboard")
                         .font(.subheadline.weight(.semibold))
+                        .fixedSize(horizontal: true, vertical: false)
                         .foregroundStyle(Color(uiColor: .systemBackground))
                         .padding(.horizontal, 12)
                         .padding(.vertical, 6)
@@ -647,10 +664,13 @@ struct KeyboardSandboxView: View {
                 }
                 .buttonStyle(.plain)
                 .accessibilityIdentifier("keyboard_sandbox_live_focus")
+                .layoutPriority(1)
             }
             .buttonStyle(.bordered)
             .controlSize(.small)
             .font(.subheadline)
+            // One line each, the count and the three buttons.
+            .lineLimit(1)
         } footer: {
             Text("This is a real text field, so the keyboard here is the one other apps get. Nothing typed here is kept.")
         }

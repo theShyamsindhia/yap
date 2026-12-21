@@ -64,7 +64,7 @@ public final class YapKeyboardSurfaceController: UIViewController {
 
         view.addSubview(deck)
         view.addSubview(overlay)
-        for layer in [hosting.view, deck, overlay] as [UIView] {
+        for layer in layers {
             layer.frame = view.bounds
             layer.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         }
@@ -76,6 +76,26 @@ public final class YapKeyboardSurfaceController: UIViewController {
             .sink { [weak self] isActive in
                 self?.setDeckActive(isActive)
             }
+    }
+
+    /// The three layers, bottom to top.
+    private var layers: [UIView] {
+        [hosting.view, deck, overlay]
+    }
+
+    /// Every layer is exactly this view's bounds after every layout pass.
+    ///
+    /// The autoresizing masks already keep them there while the view is resized. This
+    /// does not rely on that: a keyboard is laid out more than once before its host has
+    /// given it its width, and a layer left at a stale size shows as a keyboard with no
+    /// keys. Frames, not constraints: nothing here can then be at odds with the height the
+    /// keyboard asks its host for.
+    public override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        let bounds = view.bounds
+        for layer in layers where layer.frame != bounds {
+            layer.frame = bounds
+        }
     }
 
     private func setDeckActive(_ isActive: Bool) {

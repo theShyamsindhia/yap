@@ -274,8 +274,38 @@ public final class YapTypingSessionCoordinator {
     }
 
     private var touchDeleted: TouchDeleted?
-    /// What the last plain delete removed, as far as the shadow knew it.
+    /// What the plain delete of the action in hand removed, as far as the shadow knew it.
+    /// Never kept past the action: `finish` lets it go.
     private var lastRemoved: String?
+
+    /// Lets go of every piece of the user's text that is kept to be given back: the word
+    /// a glide typed and its alternates, what a Delete swipe has taken and its Undo pill,
+    /// and what the Delete key took out as it came down.
+    ///
+    /// Every way a session ends comes through here (another document, a field that
+    /// became secure or restricted, the keyboard going away, short memory), so nothing
+    /// typed or deleted in one field can be offered, or sit in memory, in the next.
+    private func forgetRememberedText() {
+        glide = nil
+        sweep = nil
+        sweepUndo = nil
+        touchDeleted = nil
+        lastRemoved = nil
+    }
+
+    /// The user's text this is holding to give back, piece by piece. For the tests, which
+    /// ask that it is empty once a session has ended. What the shadow buffer holds is not
+    /// counted: `shadowEngine` answers for that.
+    var rememberedText: [String] {
+        var held: [String] = []
+        if let glide { held += [glide.inserted] + glide.candidates }
+        if let sweep { held += sweep.chunks + [sweep.seed].compactMap { $0 } }
+        if let sweepUndo { held.append(sweepUndo.text) }
+        if let touchDeleted { held.append(touchDeleted.text) }
+        if let lastRemoved { held.append(lastRemoved) }
+        held += [trackpadBefore, trackpadAfter].compactMap { $0 }
+        return held.filter { !$0.isEmpty }
+    }
     private var reconcilesSinceLocalEdit = 0
     private var trackpadBefore: String?
     /// `trackpadBefore` is only the end of the text before the cursor: the host showed a
@@ -1256,9 +1286,13 @@ public final class YapTypingSessionCoordinator {
         quickType = policy.allowsPredictions && policy.allowsShadowBuffer ? .empty : .suppressed
         if wasShadowed != policy.allowsShadowBuffer {
             // The field became secure or restricted, or stopped being so: start clean.
+            // Whatever was held to be given back (a swiped word, swept words, the Undo
+            // pill) goes with the old session, a swipe still under a finger too.
             beginSession(now: now, resetCorrector: false)
             return finish([.wiped])
         }
+        // Any other change is a new generation: `finish` lets go of the swiped word, the
+        // Undo pill and the Delete key's last character, none of which stands any longer.
         return finish([])
     }
 
@@ -1278,10 +1312,7 @@ public final class YapTypingSessionCoordinator {
         beginAction()
         hostAgreedAtLastLook = false
         selection = .unknown
-        glide = nil
-        sweep = nil
-        sweepUndo = nil
-        touchDeleted = nil
+        forgetRememberedText()
         shadowEngine.wipe()
         editGeneration &+= 1
         corrector.resetSession()
@@ -1301,10 +1332,7 @@ public final class YapTypingSessionCoordinator {
 
     private func beginSession(now: TimeInterval, resetCorrector: Bool) {
         editGeneration &+= 1
-        glide = nil
-        sweep = nil
-        sweepUndo = nil
-        touchDeleted = nil
+        forgetRememberedText()
         shadowEngine.beginDocument(id: hostDocumentID(), enabled: policy.allowsShadowBuffer)
         punctuation.reset()
         backspace.end()
@@ -1513,6 +1541,9 @@ public final class YapTypingSessionCoordinator {
         // A record that no longer stands is let go, so nothing typed outlives its use.
         if glide != nil, currentGlide() == nil { glide = nil }
         if sweepUndo != nil, currentSweepUndo() == nil { sweepUndo = nil }
+        if let touchDeleted, touchDeleted.generation != editGeneration { self.touchDeleted = nil }
+        // Only the Backspace that made it reads it, and it has by now.
+        lastRemoved = nil
         let pinned = pinnedBar()
         var bar: YapQuickTypeBarState?
         if quickTypeMode == .inline {

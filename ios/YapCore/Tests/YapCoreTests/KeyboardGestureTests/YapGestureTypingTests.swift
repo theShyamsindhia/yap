@@ -611,3 +611,210 @@ final class YapGestureTypingTests: XCTestCase {
         XCTAssertFalse(rig.bar.slots.contains { $0?.kind == .glide })
     }
 }
+
+// MARK: - Nothing held past its session
+
+extension YapGestureTypingTests {
+    private static let secureField = YapTextFieldTraits(isSecureTextEntry: true)
+
+    /// Every state in which the typing engine is holding some of the user's text to give
+    /// back, each named, with the text it must be holding.
+    private func rigsHoldingText() -> [(name: String, rig: YapGestureRig, held: String)] {
+        // The Undo pill after a Delete swipe.
+        let pill = YapGestureRig(text: "one two three")
+        pill.down(1, key: .delete, time: 0)
+        pill.slide(1, key: .delete, byX: -40, time: 0.1)
+        pill.up(1, time: 0.2)
+        XCTAssertEqual(pill.bar.restoreCandidate?.text, "two three")
+
+        // A Delete swipe with the finger still down.
+        let sweeping = YapGestureRig(text: "one two three")
+        sweeping.down(1, key: .delete, time: 0)
+        sweeping.slide(1, key: .delete, byX: -40, time: 0.1)
+        XCTAssertEqual(sweeping.text, "one ")
+
+        // One tap on Delete: the character it took, which a swipe would give back.
+        let deleted = YapGestureRig(text: "hunter2")
+        deleted.tap(1, key: .delete, time: 0)
+        XCTAssertEqual(deleted.text, "hunter")
+
+        // Delete held until its repeat ran, the finger still down.
+        let held = YapGestureRig(text: "correct horse")
+        held.down(1, key: .delete, time: 0)
+        held.tick(0.9)
+        XCTAssertLessThan(held.text.count, "correct hors".count)
+
+        // A swiped word, with the others the bar offers for it.
+        let glided = YapGestureRig(text: "see")
+        glided.coordinator.handleGlide(candidates: ["there", "three", "tree"], now: 1)
+        glided.coordinator.handleHostCallback(now: 1.01)
+        XCTAssertEqual(glided.text, "see there")
+
+        return [
+            ("the Undo pill", pill, "two three"),
+            ("a swipe in hand", sweeping, "two "),
+            ("a tap on Delete", deleted, "2"),
+            ("a held Delete", held, String("correct horse".dropFirst(held.text.count))),
+            ("a swiped word", glided, " there")
+        ]
+    }
+
+    /// What the bar is offering to put into the text that came out of it or was swiped
+    /// into it: the Undo pill, a swiped word's alternates. Read before a session ends, to
+    /// be tapped after it, as a finger already on its way to the bar would.
+    private func offers(of rig: YapGestureRig) -> [YapQuickTypeCandidate] {
+        rig.bar.slots.compactMap { $0 }.filter { $0.kind == .restoreDeleted || $0.kind == .glide }
+    }
+
+    /// Taps each of `offers`, which are from a session that has ended. None does anything.
+    private func assertNoLongerHonoured(
+        _ offers: [YapQuickTypeCandidate], by rig: YapGestureRig, _ name: String, time: TimeInterval,
+        file: StaticString = #filePath, line: UInt = #line
+    ) {
+        let before = rig.text
+        for offer in offers {
+            let result = rig.coordinator.handleSuggestionTap(offer, now: time)
+            XCTAssertTrue(result.contains(.ignored), "\(name): \(offer.text)", file: file, line: line)
+            rig.coordinator.handleHostCallback(now: time)
+        }
+        XCTAssertEqual(rig.text, before, name, file: file, line: line)
+    }
+
+    private func assertHoldsNothing(
+        _ rig: YapGestureRig, _ name: String, file: StaticString = #filePath, line: UInt = #line
+    ) {
+        XCTAssertEqual(rig.coordinator.rememberedText, [], name, file: file, line: line)
+        XCTAssertNil(rig.coordinator.pinnedQuickType, name, file: file, line: line)
+        XCTAssertNil(rig.bar.restoreCandidate, name, file: file, line: line)
+        XCTAssertFalse(rig.bar.isPinned, name, file: file, line: line)
+    }
+
+    func testTheStatesTheseTestsStartFromDoHoldText() {
+        var offered = 0
+        for (name, rig, held) in rigsHoldingText() {
+            XCTAssertTrue(rig.coordinator.rememberedText.contains(held), "\(name): \(rig.coordinator.rememberedText)")
+            offered += offers(of: rig).count
+        }
+        XCTAssertEqual(offered, 4, "the pill, and the three words of the swipe")
+    }
+
+    func testNothingSweptDeletedOrSwipedIsHeldOnceTheFieldIsSecure() {
+        for (name, rig, _) in rigsHoldingText() {
+            let before = rig.text
+            let stale = offers(of: rig)
+            // The same document, now a password field: `textDidChange` with new traits.
+            let result = rig.coordinator.handleTraitsChanged(Self.secureField, now: 5)
+            XCTAssertTrue(result.contains(.wiped), name)
+            assertHoldsNothing(rig, name)
+            XCTAssertEqual(rig.coordinator.shadowEngine.shadow.tail, "", name)
+            rig.coordinator.handleHostCallback(now: 5.01)
+            assertHoldsNothing(rig, name)
+
+            // Nothing on the bar gives anything back, and a finger still on Delete can
+            // neither sweep on nor slide anything back in.
+            XCTAssertTrue(rig.bar.isSuppressed, name)
+            XCTAssertTrue(rig.tapBar(slot: 1, time: 5.1).contains(.ignored), name)
+            assertNoLongerHonoured(stale, by: rig, name, time: 5.15)
+            XCTAssertTrue(rig.coordinator.handleBackspaceSweepRestore(now: 5.2).contains(.ignored), name)
+            XCTAssertTrue(rig.coordinator.handleBackspaceSweepDelete(now: 5.3).contains(.ignored), name)
+            rig.coordinator.handleBackspaceSweepEnded(now: 5.4)
+            rig.coordinator.handleBackspaceUp(now: 5.5)
+            XCTAssertEqual(rig.text, before, name)
+            assertHoldsNothing(rig, name)
+
+            // What is typed and deleted in the password field is not kept either.
+            rig.coordinator.handleCharacter("x", now: 6)
+            rig.coordinator.handleBackspaceDown(now: 6.1)
+            rig.coordinator.handleBackspaceUp(now: 6.2)
+            rig.coordinator.handleHostCallback(now: 6.3)
+            XCTAssertEqual(rig.text, before, name)
+            assertHoldsNothing(rig, name)
+
+            // Back in an ordinary field, nothing from before comes back.
+            rig.coordinator.handleTraitsChanged(YapTextFieldTraits(), now: 7)
+            rig.coordinator.handleHostCallback(now: 7.01)
+            assertHoldsNothing(rig, name)
+            assertNoLongerHonoured(stale, by: rig, name, time: 7.1)
+            XCTAssertEqual(rig.text, before, name)
+        }
+    }
+
+    func testNothingIsHeldOnceTheKeyboardHasGone() {
+        for (name, rig, _) in rigsHoldingText() {
+            let before = rig.text
+            let stale = offers(of: rig)
+            XCTAssertTrue(rig.coordinator.handleDisappear().contains(.wiped), name)
+            assertHoldsNothing(rig, name)
+            XCTAssertEqual(rig.coordinator.shadowEngine.shadow.tail, "", name)
+            // The keyboard comes back on the same field: nothing is offered.
+            rig.coordinator.handleDocumentChanged(traits: YapTextFieldTraits(), now: 9)
+            assertHoldsNothing(rig, name)
+            assertNoLongerHonoured(stale, by: rig, name, time: 9.1)
+            XCTAssertEqual(rig.text, before, name)
+        }
+    }
+
+    func testNothingIsHeldInAnotherFieldHoweverItIsNoticed() {
+        // Told of the new field by the host.
+        for (name, rig, _) in rigsHoldingText() {
+            rig.coordinator.handleDocumentChanged(traits: Self.secureField, now: 5)
+            assertHoldsNothing(rig, name)
+        }
+        // Found out from the document's identifier, when the host calls back.
+        for (name, rig, _) in rigsHoldingText() {
+            rig.bridge.documentIdentifier = "another-document"
+            XCTAssertTrue(rig.coordinator.handleHostCallback(now: 5).contains(.wiped), name)
+            assertHoldsNothing(rig, name)
+        }
+        // Found out by the next tap, before the host has said anything: a tap on what
+        // the bar was offering puts nothing of the old field into the new one.
+        for (name, rig, _) in rigsHoldingText() {
+            let stale = offers(of: rig)
+            rig.bridge.documentIdentifier = "another-document"
+            if stale.isEmpty {
+                rig.coordinator.handleSpace(now: 5)
+            } else {
+                let before = rig.text
+                XCTAssertTrue(rig.coordinator.handleSuggestionTap(stale[stale.count - 1], now: 5).contains(.ignored), name)
+                XCTAssertEqual(rig.text, before, name)
+            }
+            assertHoldsNothing(rig, name)
+        }
+    }
+
+    func testATraitThatLeavesTheFieldOrdinaryStillRetiresWhatWasOffered() {
+        for (name, rig, _) in rigsHoldingText() where name != "a swipe in hand" {
+            var traits = YapTextFieldTraits()
+            traits.autocorrectionEnabled = false
+            XCTAssertFalse(rig.coordinator.handleTraitsChanged(traits, now: 5).contains(.wiped), name)
+            assertHoldsNothing(rig, name)
+        }
+    }
+
+    func testWhatDeleteTookIsHeldOnlyWhileASwipeCouldGiveItBack() {
+        let rig = YapGestureRig(text: "hello")
+        rig.down(1, key: .delete, time: 0)
+        XCTAssertEqual(rig.coordinator.rememberedText, ["o"], "one copy: the swipe's seed")
+        rig.up(1, time: 0.05)
+        // The next edit of any kind retires it.
+        rig.tap(1, "p", time: 1)
+        XCTAssertEqual(rig.text, "hellp")
+        XCTAssertEqual(rig.coordinator.rememberedText, [])
+
+        // A swiped word that Delete took back whole is held the same way, and no longer.
+        let glided = YapGestureRig(text: "see")
+        glided.coordinator.handleGlide(candidates: ["there", "three"], now: 1)
+        glided.coordinator.handleHostCallback(now: 1.01)
+        glided.tap(1, key: .delete, time: 2)
+        XCTAssertEqual(glided.text, "see")
+        XCTAssertEqual(glided.coordinator.rememberedText, [" there"])
+        glided.tap(1, key: .space, time: 3)
+        XCTAssertEqual(glided.coordinator.rememberedText, [])
+
+        // And the cursor moving, by a tap in the field.
+        let moved = YapGestureRig(text: "hello")
+        moved.tap(1, key: .delete, time: 0)
+        moved.coordinator.handleCursorMoved(now: 1)
+        XCTAssertEqual(moved.coordinator.rememberedText, [])
+    }
+}

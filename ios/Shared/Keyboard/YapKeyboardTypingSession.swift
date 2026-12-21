@@ -88,6 +88,7 @@ public final class YapKeyboardTypingSession: ObservableObject {
         didSet {
             guard isDeckActive != oldValue else { return }
             syncSpellChecker()
+            syncGlideMemory()
             // The bar is only worked out while the letter keys are up.
             requestedGeneration = nil
             refreshQuickType()
@@ -345,12 +346,41 @@ public final class YapKeyboardTypingSession: ObservableObject {
         return result.contains(.glideInserted)
     }
 
-    /// Parses the word list ahead of the first glide, off the main thread. A few
-    /// milliseconds, once for the life of the keyboard.
+    /// Parses the word list ahead of the first glide, off the main thread: a few
+    /// milliseconds, each time the keyboard comes up where words can be glided. Not
+    /// carried out if the list was let go in the meantime.
     func warmGlide() {
-        guard settings.glideTyping, isDeckActive else { return }
-        DispatchQueue.global(qos: .utility).async {
-            _ = YapGlideLexicon.english
+        guard allowsGlide, isDeckActive else { return }
+        let epoch = YapGlideLexicon.cacheEpoch
+        DispatchQueue.global(qos: .userInitiated).async {
+            YapGlideLexicon.warmEnglish(ifNotPurgedSince: epoch)
+        }
+    }
+
+    /// A finger has started to glide. With no decoder in hand (the first glide, or the
+    /// first since the word list was let go) the list is read now, off the main thread.
+    func glideBegan() {
+        if glideDecoder == nil { warmGlide() }
+    }
+
+    /// Lets the glide decoder go: the user's own names and terms it was made with, and
+    /// the parsed word list behind it. Both are made again by the next glide.
+    func releaseGlide() {
+        glideDecoder = nil
+        YapGlideLexicon.purgeCache()
+    }
+
+    /// Whether a decoder is being kept. For the tests.
+    var holdsGlideDecoder: Bool { glideDecoder != nil }
+
+    /// The word list is only kept where a word can be glided. In a secure or restricted
+    /// field, with Slide to Type off, or on the voice-only keyboard, it is let go, and it
+    /// is read again when that changes back.
+    private func syncGlideMemory() {
+        if allowsGlide, isDeckActive {
+            if glideDecoder == nil, !YapGlideLexicon.isEnglishCached { warmGlide() }
+        } else if glideDecoder != nil || YapGlideLexicon.isEnglishCached {
+            releaseGlide()
         }
     }
 
@@ -441,14 +471,15 @@ public final class YapKeyboardTypingSession: ObservableObject {
         requestedGeneration = nil
         displayedGeneration = nil
         wordState = .unknown
-        glideDecoder = nil
+        releaseGlide()
         let result = coordinator.handleDisappear()
         checker.forget()
         if !quickType.isEmpty || quickType.isSuppressed { quickType = .empty }
         onResult?(result, Self.now())
     }
 
-    /// Memory is short: forget what was typed and let the spell checker go.
+    /// Memory is short: forget what was typed, and let the spell checker, the glide
+    /// decoder and its word list go. The list is parsed again by the next glide.
     public func handleMemoryWarning() {
         end()
         checker.releaseChecker()
@@ -481,6 +512,8 @@ public final class YapKeyboardTypingSession: ObservableObject {
     public func forgetLearning() {
         end()
         update(field: field, forceNewDocument: true)
+        // The keyboard is still up: `end` let the word list go, and it is wanted again.
+        syncGlideMemory()
     }
 
     public func updateSupplementaryLexicon(_ entries: [YapSupplementaryLexiconEntry]) {
@@ -540,6 +573,8 @@ public final class YapKeyboardTypingSession: ObservableObject {
         onFieldChange?(false)
         requestedGeneration = nil
         finish(result, now: now, isLocalEdit: false)
+        // Slide to Type may have been switched off, or on.
+        syncGlideMemory()
     }
 
     private func update(field newField: YapKeyboardFieldContext, forceNewDocument: Bool) {
@@ -572,6 +607,9 @@ public final class YapKeyboardTypingSession: ObservableObject {
     private func finish(_ result: YapTypingResult, now: TimeInterval, isLocalEdit: Bool = true) -> YapTypingResult {
         if policy != coordinator.policy {
             policy = coordinator.policy
+            // A field that became secure or restricted keeps no word list; one that
+            // stopped being so reads it again.
+            syncGlideMemory()
         }
         refreshQuickType()
         if isLocalEdit, result.events.contains(where: Self.changesText) {

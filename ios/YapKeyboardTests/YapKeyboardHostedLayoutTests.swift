@@ -397,6 +397,102 @@ final class YapKeyboardHostedLayoutTests: XCTestCase {
         XCTAssertEqual(host.askedHeight, YapKeyboardMetrics.voiceDeckHeight)
     }
 
+    // MARK: - Slide to Type's Word List
+
+    /// The parsed word list and the decoder made with it are only kept where a word can
+    /// be glided: short memory, a password field, Slide to Type switched off, the
+    /// voice-only keyboard and the keyboard going away each let them go, and the next
+    /// glide reads the list again.
+    func testTheGlideWordListIsLetGoWhereverNothingIsGlidedAndReadAgainByTheNextGlide() throws {
+        YapGlideLexicon.purgeCache()
+        var settings = YapKeyboardRuntimeSettings.default
+        settings.defaultToABC = true
+        let bridge = YapInMemoryTextBridge(text: "")
+        let session = YapKeyboardTypingSession(bridge: bridge, settings: settings)
+        let prose = YapKeyboardFieldContext()
+        let password = YapKeyboardFieldContext(traits: YapTextFieldTraits(isSecureTextEntry: true))
+        session.begin(field: prose)
+
+        let snapshot = YapTouchArbiter(layout: YapKeyLayoutRequest(availableWidth: 402)).snapshot
+        let geometry = try XCTUnwrap(YapGlideKeyboardGeometry(snapshot: snapshot))
+        func glide(_ word: String) -> Bool {
+            session.glide(points: geometry.idealPath(for: word), snapshot: snapshot, now: YapKeyboardTypingSession.now())
+        }
+        func assertLetGo(_ what: String, line: UInt = #line) {
+            XCTAssertFalse(session.holdsGlideDecoder, what, line: line)
+            XCTAssertFalse(YapGlideLexicon.isEnglishCached, what, line: line)
+        }
+        func assertReadAgain(_ what: String, line: UInt = #line) {
+            wait { YapGlideLexicon.isEnglishCached }
+            XCTAssertTrue(YapGlideLexicon.isEnglishCached, what, line: line)
+        }
+
+        // Nothing is read until it is wanted.
+        assertLetGo("before the first glide")
+        XCTAssertTrue(glide("hello"))
+        XCTAssertEqual(bridge.text.lowercased(), "hello")
+        XCTAssertTrue(session.holdsGlideDecoder)
+        XCTAssertTrue(YapGlideLexicon.isEnglishCached)
+
+        // Short memory: the list and the decoder go, and what was typed is forgotten.
+        weak var list: YapGlideLexicon?
+        list = YapGlideLexicon.english
+        XCTAssertNotNil(list)
+        session.handleMemoryWarning()
+        assertLetGo("short memory")
+        XCTAssertNil(list, "freed, not only forgotten")
+        XCTAssertEqual(session.coordinator.shadowEngine.shadow.tail, "")
+        // The keyboard is still up. A finger starts to glide: the list is read while it
+        // travels, and the word is typed when it lifts.
+        session.glideBegan()
+        XCTAssertTrue(glide("world"))
+        XCTAssertEqual(bridge.text.lowercased(), "hello world")
+        XCTAssertTrue(session.holdsGlideDecoder)
+        XCTAssertTrue(YapGlideLexicon.isEnglishCached)
+
+        // A warm-up still waiting its turn when memory runs short does not undo it.
+        session.warmGlide()
+        session.handleMemoryWarning()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.3))
+        assertLetGo("a warm-up overtaken by short memory")
+
+        // The field becomes a password field: nothing is glided there, and nothing kept.
+        XCTAssertTrue(glide("thanks"))
+        session.hostDidChange(field: password)
+        assertLetGo("a password field")
+        let typed = bridge.text
+        XCTAssertFalse(session.allowsGlide)
+        XCTAssertFalse(glide("apple"))
+        session.glideBegan()
+        session.warmGlide()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.3))
+        XCTAssertEqual(bridge.text, typed)
+        assertLetGo("still a password field")
+        XCTAssertEqual(session.coordinator.shadowEngine.shadow.tail, "")
+        // An ordinary field again: the list is read ahead of the first glide.
+        session.hostDidChange(field: prose)
+        assertReadAgain("out of the password field")
+
+        // Slide to Type switched off in Settings, and on again.
+        session.settings.glideTyping = false
+        assertLetGo("Slide to Type off")
+        session.settings.glideTyping = true
+        assertReadAgain("Slide to Type on")
+
+        // The voice-only keyboard has no letters to glide over.
+        session.isDeckActive = false
+        assertLetGo("voice-only")
+        session.isDeckActive = true
+        assertReadAgain("the letters again")
+
+        // The keyboard goes away.
+        XCTAssertTrue(glide("quick"))
+        XCTAssertTrue(session.holdsGlideDecoder)
+        session.end()
+        assertLetGo("the keyboard gone")
+        XCTAssertEqual(session.coordinator.shadowEngine.shadow.tail, "")
+    }
+
     // MARK: - Voice-Only
 
     func testTheVoiceKeyboardFillsTheHostFromNoWidthAtAll() throws {

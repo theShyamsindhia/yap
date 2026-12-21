@@ -10,7 +10,8 @@ import Foundation
 /// path could be out of several thousand.
 ///
 /// Never changed once made, so one instance serves the main thread and anything else
-/// that reads it. The English list is about 46 KB of source and under 300 KB in memory.
+/// that reads it. The English list is about 46 KB of source and under 300 KB in memory,
+/// and is only in memory while it is wanted: see `purgeCache()`.
 public final class YapGlideLexicon: @unchecked Sendable {
     /// The rank given to a word of the user's own: a contact's name, a learned term. Common
     /// for this user, whatever it is in the language.
@@ -81,8 +82,73 @@ public final class YapGlideLexicon: @unchecked Sendable {
         self.init(entries: userWords.map { ($0, rank) })
     }
 
-    /// Common English, parsed from `YapGlideWordList` the first time it is asked for.
-    public static let english = YapGlideLexicon(entries: parse(YapGlideWordList.source))
+    // MARK: The English list
+
+    /// The parsed English list, while it is kept. The source it is parsed from is a
+    /// literal in the binary; what is kept here is on the heap and can be let go.
+    private final class Cache: @unchecked Sendable {
+        let lock = NSLock()
+        var lexicon: YapGlideLexicon?
+        /// Goes up with every purge, so a warm-up asked for before one is not carried out
+        /// after it.
+        var epoch: UInt64 = 0
+    }
+
+    private static let cache = Cache()
+
+    /// Common English, parsed from `YapGlideWordList` the first time it is asked for and
+    /// again the first time after `purgeCache()`: a few milliseconds.
+    ///
+    /// Whoever asks holds what they are given for as long as they keep it. A decoder made
+    /// before a purge goes on reading the list it was made with.
+    public static var english: YapGlideLexicon {
+        cache.lock.lock()
+        defer { cache.lock.unlock() }
+        if let lexicon = cache.lexicon { return lexicon }
+        let lexicon = YapGlideLexicon(entries: parse(YapGlideWordList.source))
+        cache.lexicon = lexicon
+        return lexicon
+    }
+
+    /// Lets the parsed English list go: when memory is short, when the keyboard goes
+    /// away, and in a field where nothing is glided. It is freed once the last decoder
+    /// made with it is gone, and parsed again by the next `english`.
+    public static func purgeCache() {
+        cache.lock.lock()
+        cache.lexicon = nil
+        cache.epoch &+= 1
+        cache.lock.unlock()
+    }
+
+    /// Whether the parsed English list is in memory on the cache's account.
+    public static var isEnglishCached: Bool {
+        cache.lock.lock()
+        defer { cache.lock.unlock() }
+        return cache.lexicon != nil
+    }
+
+    /// What to hand `warmEnglish(ifNotPurgedSince:)`: read when the warm-up is asked for.
+    public static var cacheEpoch: UInt64 {
+        cache.lock.lock()
+        defer { cache.lock.unlock() }
+        return cache.epoch
+    }
+
+    /// Parses the English list ahead of its first use, for a caller on another thread.
+    /// Does nothing if the cache was purged after `epoch` was read: whoever purged it no
+    /// longer wants it, and a late warm-up would put it straight back.
+    ///
+    /// - Returns: whether the list is in memory when this returns.
+    @discardableResult
+    public static func warmEnglish(ifNotPurgedSince epoch: UInt64) -> Bool {
+        cache.lock.lock()
+        defer { cache.lock.unlock() }
+        guard cache.epoch == epoch else { return cache.lexicon != nil }
+        if cache.lexicon == nil {
+            cache.lexicon = YapGlideLexicon(entries: parse(YapGlideWordList.source))
+        }
+        return true
+    }
 
     /// Whether `word` is in the lexicon, whatever its case.
     public func contains(_ word: String) -> Bool {

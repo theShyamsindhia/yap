@@ -153,6 +153,7 @@
 		D9A100000000000000000012 /* YapKeyboardWakeBannerView.swift in Sources */ = {isa = PBXBuildFile; fileRef = D9A100000000000000000002 /* YapKeyboardWakeBannerView.swift */; };
 		D9A100000000000000000013 /* YapLockedCaptureImporter.swift in Sources */ = {isa = PBXBuildFile; fileRef = D9A100000000000000000003 /* YapLockedCaptureImporter.swift */; };
 		D9A100000000000000000014 /* YapBuild9KeyboardCameraTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = D9A100000000000000000004 /* YapBuild9KeyboardCameraTests.swift */; };
+		DAA100000000000000000011 /* YapBuild10KeyboardLayoutTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = DAA100000000000000000001 /* YapBuild10KeyboardLayoutTests.swift */; };
 		D9A100000000000000000015 /* YapLockedCameraCaptureExtension.swift in Sources */ = {isa = PBXBuildFile; fileRef = D9A100000000000000000005 /* YapLockedCameraCaptureExtension.swift */; };
 		D9A100000000000000000016 /* YapCameraCaptureIntent.swift in Sources */ = {isa = PBXBuildFile; fileRef = C7A0A1000000000000000005 /* YapCameraCaptureIntent.swift */; };
 		D9A100000000000000000017 /* YapCore in Frameworks */ = {isa = PBXBuildFile; productRef = D9A10000000000000000002B /* YapCore */; };
@@ -352,6 +353,7 @@
 		D9A100000000000000000002 /* YapKeyboardWakeBannerView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapKeyboardWakeBannerView.swift"; path = "Yap/Views/YapKeyboardWakeBannerView.swift"; sourceTree = "<group>"; };
 		D9A100000000000000000003 /* YapLockedCaptureImporter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapLockedCaptureImporter.swift"; path = "Yap/Services/YapLockedCaptureImporter.swift"; sourceTree = "<group>"; };
 		D9A100000000000000000004 /* YapBuild9KeyboardCameraTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapBuild9KeyboardCameraTests.swift"; path = "YapCore/Tests/YapCoreTests/YapBuild9KeyboardCameraTests.swift"; sourceTree = "<group>"; };
+		DAA100000000000000000001 /* YapBuild10KeyboardLayoutTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapBuild10KeyboardLayoutTests.swift"; path = "YapCore/Tests/YapCoreTests/YapBuild10KeyboardLayoutTests.swift"; sourceTree = "<group>"; };
 		D9A100000000000000000005 /* YapLockedCameraCaptureExtension.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapLockedCameraCaptureExtension.swift"; path = "YapLockedCameraCapture/YapLockedCameraCaptureExtension.swift"; sourceTree = "<group>"; };
 		D9A100000000000000000006 /* YapLockedCameraCapture_Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; name = "YapLockedCameraCapture_Info.plist"; path = "YapLockedCameraCapture/Info.plist"; sourceTree = "<group>"; };
 		D9A100000000000000000007 /* YapLockedCameraCapture.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; name = "YapLockedCameraCapture.entitlements"; path = "YapLockedCameraCapture/YapLockedCameraCapture.entitlements"; sourceTree = "<group>"; };
@@ -594,6 +596,7 @@
 				D9B1A1000000000000000008 /* YapBuild9MeetingsAmbientTests.swift */,
 				546EB2783F3CB250D4FACCEE /* YapBuild8SettingsTests.swift */,
 				D9A100000000000000000004 /* YapBuild9KeyboardCameraTests.swift */,
+				DAA100000000000000000001 /* YapBuild10KeyboardLayoutTests.swift */,
 				D8A0A100000000000000000E /* YapWidgetsCaptureSuiteTests.swift */,
 				D8A0A100000000000000000F /* YapWidgetsVibesRhythmTests.swift */,
 				D8A0A1000000000000000010 /* YapWidgetsVisualComputeTests.swift */,
@@ -963,6 +966,7 @@
 				D8A0A2000000000000000011 /* YapWidgetsIntegrationTests.swift in Sources */,
 				7E1078A9CB50BD72B9DC5FCC /* YapBuild8SettingsTests.swift in Sources */,
 				D9A100000000000000000014 /* YapBuild9KeyboardCameraTests.swift in Sources */,
+				DAA100000000000000000011 /* YapBuild10KeyboardLayoutTests.swift in Sources */,
 				AE002E1C94C3B3B3426D856A /* YapBuild8IntegrationTests.swift in Sources */,
 				D9B1A2000000000000000008 /* YapBuild9MeetingsAmbientTests.swift in Sources */,
 				D6123EB8DFF9DC6041A7FC31 /* YapRemoteMacAndChangelogTests.swift in Sources */,

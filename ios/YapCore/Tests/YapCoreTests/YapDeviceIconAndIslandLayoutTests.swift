@@ -12,6 +12,11 @@ import AppKit
 ///   Island   how many bullets of Quick Catch-Up the expanded island shows and where its
 ///            buttons end is arithmetic on the state, and for every state there is the
 ///            buttons end above where the system cuts the region off
+///   Result   a dictation's result is given a number of lines for each of its parts that
+///            fits where it is shown, and is never laid out taller and cut
+///   Banner   the Lock Screen banner's text grows with the text size setting, two sizes
+///            past the default, and at each of them what is shown is counted to fit in
+///            160 points; a computer's name is whole before "Catch-Up · 5m" is
 final class YapDeviceIconAndIslandLayoutTests: XCTestCase {
 
     // MARK: - Helpers
@@ -661,7 +666,8 @@ final class YapDeviceIconAndIslandLayoutTests: XCTestCase {
                 XCTAssertGreaterThan(body ?? 0, 0, label)
             } else {
                 XCTAssertNil(Island.maximumBodyHeight(for: content, owner: owner), "a result has no buttons")
-                XCTAssertEqual(bottom, Island.topInset + Island.resultMaximumHeight)
+                XCTAssertEqual(bottom, Island.topInset + Island.resultHeight(for: content))
+                XCTAssertLessThanOrEqual(bottom, Island.topInset + Island.resultMaximumHeight)
             }
             tallest = max(tallest, bottom)
         }
@@ -737,16 +743,23 @@ final class YapDeviceIconAndIslandLayoutTests: XCTestCase {
         XCTAssertEqual(Lock.linesPerBullet(bulletCount: 2, maximumHeight: 64), 1, "two of two lines are 65.7 points")
         XCTAssertEqual(Lock.linesPerBullet(bulletCount: 1, maximumHeight: 64), 2)
         XCTAssertEqual(Lock.linesPerBullet(bulletCount: 0, maximumHeight: 64), 1)
-        // Whatever it says fits.
-        for height in [40.0, 56, 64, 72] {
-            for count in 1...3 {
-                let shown = Lock.shownBulletCount(bulletCount: count, maximumHeight: height)
-                let lines = Lock.linesPerBullet(bulletCount: shown, maximumHeight: height)
-                let used = Double(shown * lines) * Lock.lineHeight + Double(shown - 1) * Lock.bulletSpacing
-                XCTAssertLessThanOrEqual(used, height, "\(count) bullets in \(height)")
-                XCTAssertGreaterThanOrEqual(shown, 1)
+        // Whatever it says fits, at every text size.
+        for textSize in YapActivityTextSize.allCases {
+            for height in [40.0, 56, 64, 72] {
+                for count in 1...3 {
+                    let shown = Lock.shownBulletCount(bulletCount: count, maximumHeight: height, textSize: textSize)
+                    let lines = Lock.linesPerBullet(bulletCount: shown, maximumHeight: height, textSize: textSize)
+                    let used = Lock.height(bulletCount: shown, linesPerBullet: lines, textSize: textSize)
+                    XCTAssertLessThanOrEqual(used, height, "\(count) bullets in \(height) at \(textSize)")
+                    XCTAssertGreaterThanOrEqual(shown, 1)
+                }
             }
         }
+        // A line of a bullet is 16 points and two are 34; larger text has room for fewer.
+        XCTAssertEqual(Lock.height(bulletCount: 3, linesPerBullet: 1), 54)
+        XCTAssertEqual(Lock.height(bulletCount: 2, linesPerBullet: 2), 71)
+        XCTAssertEqual(Lock.shownBulletCount(bulletCount: 3, maximumHeight: 61, textSize: .xLarge), 3)
+        XCTAssertEqual(Lock.shownBulletCount(bulletCount: 3, maximumHeight: 61, textSize: .xxLarge), 2)
         XCTAssertEqual(Lock.shownBulletCount(bulletCount: 3, maximumHeight: 72), 3)
         XCTAssertEqual(Lock.shownBulletCount(bulletCount: 3, maximumHeight: 64), 3)
         XCTAssertEqual(Lock.shownBulletCount(bulletCount: 3, maximumHeight: 40), 2)
@@ -778,12 +791,17 @@ final class YapDeviceIconAndIslandLayoutTests: XCTestCase {
         XCTAssertTrue(widget.contains("maxHeight: YapExpandedIslandLayout.maximumBodyHeight(for: state, owner: owner)"))
         XCTAssertTrue(widget.contains("nonisolated static let islandHeight = CGFloat(YapExpandedIslandLayout.buttonHeight)"))
 
-        // The text does not grow with the text size setting: every part of the island and
-        // the Lock Screen banner is held to the size the counting is for.
-        XCTAssertTrue(widget.contains("dynamicTypeSize(...YapIslandMetrics.largestTextSize)"))
-        XCTAssertTrue(widget.contains("static let largestTextSize = DynamicTypeSize.large"))
-        XCTAssertEqual(widget.components(separatedBy: ".yapActivityTextSize()").count - 1, 6,
-                       "the Lock Screen banner, and the island's leading, trailing, bottom, compact and minimal")
+        // The island's text does not grow with the text size setting: every part of it is
+        // held to the size the counting is for. The Lock Screen banner's does, two sizes.
+        XCTAssertTrue(widget.contains("dynamicTypeSize(...YapIslandMetrics.largestIslandTextSize)"))
+        XCTAssertTrue(widget.contains("static let largestIslandTextSize = DynamicTypeSize.large"))
+        XCTAssertEqual(widget.components(separatedBy: ".yapIslandTextSize()").count - 1, 5,
+                       "the island's leading, trailing, bottom, compact and minimal")
+        XCTAssertTrue(widget.contains("dynamicTypeSize(...YapIslandMetrics.largestLockScreenTextSize)"))
+        XCTAssertTrue(widget.contains("static let largestLockScreenTextSize = DynamicTypeSize.xxLarge"))
+        XCTAssertEqual(widget.components(separatedBy: ".yapLockScreenTextSize()").count - 1, 1,
+                       "the Lock Screen banner, and nothing in the island")
+        XCTAssertFalse(widget.contains("yapActivityTextSize()"), "no one clamp for both any more")
 
         // In the island the computer is its symbol alone; the Lock Screen names it.
         XCTAssertTrue(widget.contains(
@@ -798,5 +816,391 @@ final class YapDeviceIconAndIslandLayoutTests: XCTestCase {
         XCTAssertTrue(widget.contains(".accessibilityLabel(\"On \\(name)\")"), "VoiceOver still reads the name")
         // No symbol is typed into the computer's views any more: it is the one that was chosen.
         XCTAssertFalse(widget.contains("Image(systemName: \"laptopcomputer\")"))
+    }
+
+    // MARK: - A Dictation's Result
+
+    private let said = String(repeating: "Draft the release notes and send them over before lunch. ", count: 6)
+
+    private func result(_ completion: YapDictationCompletion, text: String? = nil, locked: Bool = false) -> YapLiveActivityContent {
+        YapLiveActivityContent(
+            mode: .completed,
+            startedAt: Date(timeIntervalSince1970: 1_766_200_000),
+            latestSnippet: text,
+            isListening: false,
+            isPrivacyLocked: locked,
+            completion: completion
+        )
+    }
+
+    /// Every kind of result there is, with titles and small print of every length.
+    private func everyResult() -> [(name: String, content: YapLiveActivityContent)] {
+        let long = YapDictationCompletion(
+            outcome: .pasted(appName: "Visual Studio Code Insiders", macName: "Raj's MacBook Pro 16-inch"), text: said
+        )
+        let short = YapDictationCompletion(outcome: .pasted(appName: "Notes", macName: "Mac"), text: said)
+        let copied = YapDictationCompletion(outcome: nil, text: said)
+        let chinese = YapDictationCompletion(outcome: .pasted(appName: "备忘录备忘录备忘录", macName: "拉杰的工作室电脑"), text: said)
+        var results: [(String, YapLiveActivityContent)] = [
+            ("pasted, long title", result(long, text: said)),
+            ("pasted, long title, processed on a Mac", result(long.processed(by: "Raj's Mac Studio in the Office"), text: said)),
+            ("pasted, short title", result(short, text: said)),
+            ("pasted, short title, processed on a Mac", result(short.processed(by: "Mac Studio"), text: said)),
+            ("pasted, Chinese names", result(chinese, text: said)),
+            ("copied", result(copied, text: said)),
+            ("copied, processed on a Mac", result(copied.processed(by: "Raj's Mac Studio in the Office"), text: said)),
+            ("inserted in keyboard", result(.insertedInKeyboard(text: said), text: said)),
+            ("meeting saved", result(.meetingSaved(turnCount: 128, duration: 3_754))),
+            ("nothing recorded", result(.meetingEnded(turnCount: 0, duration: 0))),
+            ("nothing heard", result(.nothingHeard)),
+            ("failed", result(.failed(String(repeating: "The microphone is in use by another app. ", count: 4)))),
+            ("timed out", result(.timedOut))
+        ]
+        for (name, content) in results where content.completion != nil {
+            let locked = content.completion!.redactedForPrivacyLock()
+            results.append((
+                "locked: \(name)",
+                result(locked, text: locked.hasText ? YapLiveActivityLine.privacyLockText : nil, locked: true)
+            ))
+        }
+        return results
+    }
+
+    func testAResultInTheIslandIsGivenLinesThatFitAndNothingIsCutOff() {
+        let results = everyResult()
+        XCTAssertEqual(results.count, 26)
+        XCTAssertEqual(Island.resultMaximumHeight, 84)
+
+        for (name, content) in results {
+            let lines = Island.resultLines(for: content)
+            // Every part there is has a line, and no part more than two.
+            XCTAssertTrue((1...2).contains(lines.title), name)
+            XCTAssertEqual(lines.text > 0, content.completion?.hasText == true, name)
+            XCTAssertTrue((1...2).contains(lines.detail), name)
+            XCTAssertLessThanOrEqual(lines.text, 2, name)
+            // It fits: under 84 points, and the region with its inset under what the
+            // island has. Nothing is left for `.clipped()` to hide.
+            XCTAssertLessThanOrEqual(Island.resultHeight(for: content), Island.resultMaximumHeight, name)
+            XCTAssertLessThanOrEqual(Island.regionHeight(for: content, owner: .thisDevice), Island.bottomRegionHeight, name)
+            XCTAssertGreaterThanOrEqual(Island.clearance(for: content, owner: .thisDevice), 13, name)
+            XCTAssertEqual(Island.bottomInset(for: content, owner: .thisDevice), Island.resultBottomInset, name)
+        }
+
+        // A title of two lines leaves what was said one, and the small print one.
+        let long = results[1].content
+        XCTAssertEqual(long.titleText, "Pasted into Visual Studio Code Insiders on Raj's MacBook Pro 16-inch")
+        XCTAssertEqual(Island.resultLines(for: long), YapDictationResultLines(title: 2, text: 1, detail: 1))
+        XCTAssertEqual(Island.resultHeight(for: long), 84, "38, 6, 18, 6, 15, and 1 for the symbol")
+        // All of them two would be 119: what the island was asked for before, and cut.
+        XCTAssertEqual(
+            YapDictationResultLayout.height(
+                of: YapDictationResultLines(title: 2, text: 2, detail: 2), spacing: Island.resultSpacing, textSize: .regular
+            ),
+            119
+        )
+        // A title of one line leaves what was said two.
+        XCTAssertEqual(Island.resultLines(for: results[2].content), YapDictationResultLines(title: 1, text: 2, detail: 1))
+        XCTAssertEqual(Island.resultLines(for: results[5].content), YapDictationResultLines(title: 1, text: 2, detail: 1))
+        XCTAssertEqual(Island.resultHeight(for: results[5].content), 84)
+        // Nothing said: the small print has two lines to say why.
+        XCTAssertEqual(Island.resultLines(for: results[8].content), YapDictationResultLines(title: 1, text: 0, detail: 2))
+        XCTAssertEqual(Island.resultLines(for: results[11].content), YapDictationResultLines(title: 1, text: 0, detail: 2))
+        // The buttons' inset is still the buttons'.
+        let live = YapLiveActivityContent(mode: .ambient, startedAt: Date())
+        XCTAssertEqual(Island.bottomInset(for: live, owner: .thisDevice), Island.bottomInset)
+        XCTAssertEqual(Island.bottomInset(for: live, owner: .pairedComputer), Island.bottomInset)
+    }
+
+    func testATitleGetsOneLineWhenItIsShortAndTwoWhenItIsNot() {
+        typealias Result = YapDictationResultLayout
+        XCTAssertEqual(Result.titleLines("Meeting Saved", textSize: .regular), 1)
+        XCTAssertEqual(Result.titleLines("Copied to Clipboard · 1,204 words", textSize: .regular), 1)
+        XCTAssertEqual(Result.titleLines("Pasted into Notes on Raj's MacBook Pro", textSize: .regular), 1)
+        XCTAssertEqual(Result.titleLines("Pasted into Notes on Raj's MacBook Pro", textSize: .xxLarge), 2, "larger letters")
+        XCTAssertEqual(
+            Result.titleLines("Pasted into Visual Studio Code Insiders on Raj's MacBook Pro 16-inch", textSize: .regular), 2
+        )
+        // A Chinese letter is two wide: twenty of them are a line, forty are not.
+        XCTAssertEqual(Result.titleLines(String(repeating: "备", count: 19), textSize: .regular), 1)
+        XCTAssertEqual(Result.titleLines(String(repeating: "备", count: 40), textSize: .regular), 2)
+        // An accent or a middle dot is not.
+        XCTAssertEqual(
+            YapActivityTextSize.regular.estimatedWidth(of: "é·…", style: .caption),
+            YapActivityTextSize.regular.estimatedWidth(of: "abc", style: .caption)
+        )
+        XCTAssertEqual(Result.titleLines("", textSize: .regular), 1)
+        // A part with no lines takes no room and no gap.
+        XCTAssertEqual(
+            Result.height(of: YapDictationResultLines(title: 1, text: 0, detail: 0), spacing: 7, textSize: .regular), 18
+        )
+        XCTAssertEqual(
+            Result.height(of: YapDictationResultLines(title: 1, text: 0, detail: 2), spacing: 7, textSize: .regular), 56
+        )
+    }
+
+    // MARK: - The Lock Screen Banner
+
+    private typealias Banner = YapLockScreenLayout
+
+    func testTextIsCountedAsTallAsItMeasures() {
+        // Rounded up from what an iPhone 16 Pro simulator draws: 18.00 and 38.00, 15.67
+        // and 33.67, 14.33 and 30.33 at the default size.
+        XCTAssertEqual(YapActivityTextSize.regular.height(of: .subheadline), 18)
+        XCTAssertEqual(YapActivityTextSize.regular.height(of: .subheadline, lines: 2), 38)
+        XCTAssertEqual(YapActivityTextSize.regular.height(of: .footnote), 16)
+        XCTAssertEqual(YapActivityTextSize.regular.height(of: .footnote, lines: 2), 34)
+        XCTAssertEqual(YapActivityTextSize.regular.height(of: .caption), 15)
+        XCTAssertEqual(YapActivityTextSize.regular.height(of: .caption, lines: 2), 31)
+        XCTAssertEqual(YapActivityTextSize.xLarge.height(of: .subheadline, lines: 2), 43)
+        XCTAssertEqual(YapActivityTextSize.xxLarge.height(of: .subheadline, lines: 2), 47)
+        XCTAssertEqual(YapActivityTextSize.xxLarge.height(of: .footnote), 21)
+        XCTAssertEqual(YapActivityTextSize.regular.height(of: .caption, lines: 0), 0)
+        // The island's rows are the default size's.
+        XCTAssertEqual(Island.lineHeight, YapActivityTextSize.regular.height(of: .subheadline))
+        XCTAssertEqual(Island.twoLineHeight, YapActivityTextSize.regular.height(of: .subheadline, lines: 2))
+        XCTAssertEqual(Island.bulletRowHeight, YapActivityTextSize.regular.height(of: .footnote))
+        XCTAssertEqual(Island.countsRowHeight, YapActivityTextSize.regular.height(of: .caption))
+        // Larger text is never counted shorter.
+        for style in [YapActivityTextStyle.subheadline, .footnote, .caption] {
+            for lines in 1...3 {
+                XCTAssertLessThan(
+                    YapActivityTextSize.regular.height(of: style, lines: lines),
+                    YapActivityTextSize.xLarge.height(of: style, lines: lines)
+                )
+                XCTAssertLessThan(
+                    YapActivityTextSize.xLarge.height(of: style, lines: lines),
+                    YapActivityTextSize.xxLarge.height(of: style, lines: lines)
+                )
+            }
+        }
+    }
+
+    func testTheBannerFitsIn160PointsInEveryStateAtEveryTextSize() {
+        XCTAssertEqual(Banner.maximumHeight, 160)
+        var states = everyState().filter { $0.content.mode != .completed }
+        states += everyResult().map { ($0.name, $0.content, YapLiveActivityOwner.thisDevice) }
+        XCTAssertGreaterThan(states.count, 140)
+
+        var tallest = 0.0
+        for textSize in YapActivityTextSize.allCases {
+            for (name, content, owner) in states {
+                let label = "\(textSize) \(owner.rawValue): \(name)"
+                let height = Banner.height(for: content, owner: owner, textSize: textSize)
+                XCTAssertLessThanOrEqual(height, Banner.maximumHeight - Banner.minimumClearance, label)
+                XCTAssertLessThanOrEqual(
+                    Banner.bodyHeight(for: content, owner: owner, textSize: textSize),
+                    Banner.bodyRoom(for: content, owner: owner, textSize: textSize),
+                    label
+                )
+                // Something is always shown: a line, a bullet, a part of a result.
+                XCTAssertGreaterThan(Banner.bodyHeight(for: content, owner: owner, textSize: textSize), 0, label)
+                XCTAssertTrue((1...2).contains(Banner.bodyLines(for: content, owner: owner, textSize: textSize)), label)
+                if content.showsCatchUpBullets {
+                    let shown = Banner.catchUp(for: content, owner: owner, textSize: textSize)
+                    XCTAssertTrue((1...content.catchUpBullets.count).contains(shown.bulletCount), label)
+                    XCTAssertTrue((1...2).contains(shown.linesPerBullet), label)
+                }
+                if content.mode == .completed {
+                    let lines = Banner.resultLines(for: content, textSize: textSize)
+                    XCTAssertGreaterThanOrEqual(lines.title, 1, label)
+                    XCTAssertEqual(lines.text > 0, content.completion?.hasText == true, label)
+                    XCTAssertGreaterThanOrEqual(lines.detail, 1, label)
+                }
+                tallest = max(tallest, height)
+            }
+        }
+        XCTAssertEqual(tallest, 159, "a meeting's Catch-Up of two bullets, two lines each")
+    }
+
+    func testLargerTextShowsFewerLinesAndFewerBulletsOnTheLockScreen() {
+        let remote = YapLiveActivityContent.remoteMac(
+            status(bullets: longBullets), privacyLocked: false, showsCatchUp: true, iconSymbolName: "laptopcomputer"
+        )!
+        // A computer's Catch-Up: three bullets, and two at the largest size.
+        XCTAssertEqual(Banner.catchUp(for: remote, owner: .pairedComputer, textSize: .regular),
+                       YapLockScreenCatchUp(bulletCount: 3, linesPerBullet: 1))
+        XCTAssertEqual(Banner.catchUp(for: remote, owner: .pairedComputer, textSize: .xLarge),
+                       YapLockScreenCatchUp(bulletCount: 3, linesPerBullet: 1))
+        XCTAssertEqual(Banner.catchUp(for: remote, owner: .pairedComputer, textSize: .xxLarge),
+                       YapLockScreenCatchUp(bulletCount: 2, linesPerBullet: 1))
+        XCTAssertEqual(Banner.height(for: remote, owner: .pairedComputer, textSize: .regular), 148)
+        XCTAssertEqual(Banner.height(for: remote, owner: .pairedComputer, textSize: .xLarge), 156)
+        XCTAssertEqual(Banner.height(for: remote, owner: .pairedComputer, textSize: .xxLarge), 141)
+        // Three at the largest size would be 164 points: over.
+        XCTAssertGreaterThan(
+            Banner.frameHeight(for: remote, owner: .pairedComputer, textSize: .xxLarge)
+                + YapLockScreenCatchUpLayout.height(bulletCount: 3, linesPerBullet: 1, textSize: .xxLarge),
+            Banner.maximumHeight
+        )
+
+        // This iPhone's: the same, and two bullets get two lines each at the default size.
+        var local = remote
+        local.remoteIconSymbolName = nil
+        XCTAssertEqual(Banner.catchUp(for: local, owner: .thisDevice, textSize: .regular).bulletCount, 3)
+        XCTAssertEqual(Banner.catchUp(for: local, owner: .thisDevice, textSize: .xLarge).bulletCount, 3)
+        XCTAssertEqual(Banner.catchUp(for: local, owner: .thisDevice, textSize: .xxLarge).bulletCount, 2)
+        local.catchUpBullets = Array(longBullets.prefix(2))
+        XCTAssertEqual(Banner.catchUp(for: local, owner: .thisDevice, textSize: .regular),
+                       YapLockScreenCatchUp(bulletCount: 2, linesPerBullet: 2))
+        XCTAssertEqual(Banner.catchUp(for: local, owner: .thisDevice, textSize: .xLarge),
+                       YapLockScreenCatchUp(bulletCount: 2, linesPerBullet: 1))
+        // No bullets to show: none are counted.
+        let live = YapLiveActivityContent.remoteMac(status(), privacyLocked: false)!
+        XCTAssertEqual(Banner.catchUp(for: live, owner: .pairedComputer, textSize: .regular).bulletCount, 0)
+
+        // What a computer heard: two lines, and one once the text is larger.
+        XCTAssertEqual(Banner.bodyLines(for: live, owner: .pairedComputer, textSize: .regular), 2)
+        XCTAssertEqual(Banner.bodyLines(for: live, owner: .pairedComputer, textSize: .xLarge), 1)
+        XCTAssertEqual(Banner.bodyLines(for: live, owner: .pairedComputer, textSize: .xxLarge), 1)
+        XCTAssertEqual(Banner.height(for: live, owner: .pairedComputer, textSize: .regular), 156)
+        // Two lines a size up would be 166 points: what the first round measured as 177
+        // before the rows were counted, and why it held the text to the default size.
+        XCTAssertGreaterThan(
+            Banner.frameHeight(for: live, owner: .pairedComputer, textSize: .xLarge)
+                + YapActivityTextSize.xLarge.height(of: .subheadline, lines: 2),
+            Banner.maximumHeight
+        )
+
+        // This iPhone's latest line: two with its counts under it, one at the larger
+        // sizes; without counts (Privacy Lock) there is room for two at every size.
+        let start = Date(timeIntervalSince1970: 1_766_200_000)
+        let ambient = YapLiveActivityContent(mode: .ambient, startedAt: start, turnCount: 128, latestSnippet: said)
+        XCTAssertNotNil(ambient.countText)
+        XCTAssertEqual(Banner.bodyLines(for: ambient, owner: .thisDevice, textSize: .regular), 2)
+        XCTAssertEqual(Banner.bodyLines(for: ambient, owner: .thisDevice, textSize: .xLarge), 1)
+        XCTAssertEqual(Banner.bodyLines(for: ambient, owner: .thisDevice, textSize: .xxLarge), 1)
+        let locked = YapLiveActivityContent(
+            mode: .ambient, startedAt: start, latestSnippet: YapLiveActivityLine.privacyLockText, isPrivacyLocked: true
+        )
+        XCTAssertNil(locked.countText)
+        for textSize in YapActivityTextSize.allCases {
+            XCTAssertEqual(Banner.bodyLines(for: locked, owner: .thisDevice, textSize: textSize), 2, "\(textSize)")
+        }
+        // A meeting's line stands under its waveform, and is one at every size.
+        let meeting = YapLiveActivityContent(
+            mode: .meeting, startedAt: start, turnCount: 128, latestSnippet: said,
+            waveform: YapWaveformBars(levels: [0.2, 0.8, 0.5])
+        )
+        for textSize in YapActivityTextSize.allCases {
+            XCTAssertEqual(Banner.bodyLines(for: meeting, owner: .thisDevice, textSize: textSize), 1, "\(textSize)")
+        }
+
+        // A result: two lines each at the default size, and the small print gives way first.
+        let pasted = result(
+            YapDictationCompletion(
+                outcome: .pasted(appName: "Visual Studio Code Insiders", macName: "Raj's MacBook Pro 16-inch"), text: said
+            ).processed(by: "Raj's Mac Studio in the Office"),
+            text: said
+        )
+        XCTAssertEqual(Banner.resultLines(for: pasted, textSize: .regular), YapDictationResultLines(title: 2, text: 2, detail: 2))
+        XCTAssertEqual(Banner.resultLines(for: pasted, textSize: .xLarge), YapDictationResultLines(title: 2, text: 2, detail: 1))
+        XCTAssertEqual(Banner.resultLines(for: pasted, textSize: .xxLarge), YapDictationResultLines(title: 2, text: 2, detail: 1))
+    }
+
+    func testAComputersNameIsWholeBeforeTheCatchUpLabelIs() {
+        let catchUp = YapLiveActivityContent.remoteMac(
+            status(bullets: longBullets), privacyLocked: false, showsCatchUp: true, iconSymbolName: "laptopcomputer"
+        )!
+        XCTAssertEqual(Banner.catchUpLabel(for: catchUp), "Catch-Up · 5m")
+        XCTAssertEqual(Banner.shortCatchUpLabel(for: catchUp), "5m")
+        func form(_ name: String, _ textSize: YapActivityTextSize) -> YapCatchUpLabelForm {
+            Banner.catchUpLabelForm(for: catchUp, owner: .pairedComputer, computerName: name, textSize: textSize)
+        }
+        // Beside a short name it is written out; beside a longer one it is "5m"; and a
+        // name that needs the row has the row.
+        XCTAssertEqual(form("iMac", .regular), .writtenOut)
+        XCTAssertEqual(form("MacBook Pro", .regular), .writtenOut)
+        XCTAssertEqual(form("Raj's MacBook Pro", .regular), .short)
+        XCTAssertEqual(form("Raj's MacBook Pro 16-inch", .regular), .hidden)
+        XCTAssertEqual(form("Raj's Mac Studio in the Office", .regular), .hidden)
+        XCTAssertEqual(form("iMac", .xxLarge), .writtenOut)
+        XCTAssertEqual(form("MacBook Pro", .xLarge), .short)
+        XCTAssertEqual(form("MacBook Pro", .xxLarge), .short)
+        XCTAssertEqual(form("Raj's MacBook Pro", .xxLarge), .hidden)
+        // Never more of the label for a longer name or larger text.
+        let order: [YapCatchUpLabelForm] = [.writtenOut, .short, .hidden]
+        for textSize in YapActivityTextSize.allCases {
+            var last = 0
+            for length in 1...40 {
+                let rank = order.firstIndex(of: form(String(repeating: "a", count: length), textSize))!
+                XCTAssertGreaterThanOrEqual(rank, last, "\(length) letters at \(textSize)")
+                last = rank
+            }
+            XCTAssertEqual(last, 2, "forty letters leave the label no room")
+        }
+        // The badge is a size past the default at most, so a long name is whole beside
+        // the clock at every text size: thirty letters of it are 198 points there, and
+        // the row leaves a name 201 after the symbol, the padding and the clock.
+        XCTAssertEqual(Banner.badgeTextSize(.regular), .regular)
+        XCTAssertEqual(Banner.badgeTextSize(.xLarge), .xLarge)
+        XCTAssertEqual(Banner.badgeTextSize(.xxLarge), .xLarge)
+        let inner = Banner.bannerWidth - 2 * Banner.horizontalPadding
+        XCTAssertGreaterThanOrEqual(inner - Banner.remoteTrailingWidth(.xxLarge) - 8 - 25 - 5 - 16, 175)
+
+        // This iPhone's own header: its session's name is whole first, too.
+        let start = Date(timeIntervalSince1970: 1_766_200_000)
+        func own(_ mode: YapLiveSessionMode, paused: Bool, _ textSize: YapActivityTextSize) -> YapCatchUpLabelForm {
+            let content = YapLiveActivityContent(
+                mode: mode, startedAt: start, isPaused: paused, isListening: !paused, showingCatchUp: true,
+                catchUpWindowMinutes: 15, catchUpBullets: longBullets, pausedByUser: paused
+            )
+            return Banner.catchUpLabelForm(for: content, owner: .thisDevice, textSize: textSize)
+        }
+        XCTAssertEqual(own(.ambient, paused: false, .regular), .writtenOut)
+        XCTAssertEqual(own(.ambient, paused: false, .xLarge), .writtenOut)
+        XCTAssertEqual(own(.ambient, paused: false, .xxLarge), .short)
+        XCTAssertEqual(own(.meeting, paused: true, .regular), .short, "\"Meeting Paused\"")
+        XCTAssertEqual(own(.meeting, paused: true, .xxLarge), .hidden)
+    }
+
+    func testTheWidgetDrawsTheLinesItWasHandedAndTheNameInFull() throws {
+        let widget = try code("YapLiveActivity/YapLiveActivityWidget.swift")
+
+        // A result's parts are drawn with the lines they were counted, in the island
+        // and on the Lock Screen, and the island does not cut a taller one off.
+        XCTAssertTrue(widget.contains("lines: YapExpandedIslandLayout.resultLines(for: state),"))
+        XCTAssertTrue(widget.contains("lines: YapLockScreenLayout.resultLines(for: state, textSize: textSize),"))
+        let start = try XCTUnwrap(widget.range(of: "private struct YapDictationResult: View {"))
+        let end = try XCTUnwrap(widget.range(of: "private struct YapLiveTimer: View {"))
+        let resultView = String(widget[start.lowerBound..<end.lowerBound])
+        XCTAssertTrue(resultView.contains(".lineLimit(lines.title)"))
+        XCTAssertTrue(resultView.contains(".lineLimit(lines.text)"))
+        XCTAssertTrue(resultView.contains(".lineLimit(lines.detail)"))
+        XCTAssertFalse(resultView.contains(".lineLimit(2)"))
+        XCTAssertFalse(resultView.contains("layoutPriority"), "nothing is handed out while it is drawn")
+        let island = try XCTUnwrap(widget.range(of: "private struct YapIslandBottom: View {"))
+        let islandEnd = try XCTUnwrap(widget.range(of: "private struct YapRemoteGlyph: View {"))
+        let islandBottom = String(widget[island.lowerBound..<islandEnd.lowerBound])
+        XCTAssertFalse(islandBottom.contains(".clipped()"))
+        XCTAssertFalse(islandBottom.contains("resultHeight"))
+
+        // The Lock Screen draws what was counted for its text size.
+        XCTAssertTrue(widget.contains("shown: YapLockScreenLayout.catchUp(for: state, owner: .pairedComputer, textSize: textSize)"))
+        XCTAssertTrue(widget.contains("shown: YapLockScreenLayout.catchUp(for: state, owner: .thisDevice, textSize: textSize)"))
+        XCTAssertTrue(widget.contains("YapLockScreenLayout.bodyLines(for: state, owner: .pairedComputer, textSize: textSize)"))
+        XCTAssertTrue(widget.contains("YapLockScreenLayout.bodyLines(for: state, owner: .thisDevice, textSize: textSize)"))
+        XCTAssertTrue(widget.contains(".frame(height: CGFloat(YapLockScreenLayout.headerHeight(textSize)))"))
+        XCTAssertTrue(widget.contains(".frame(height: CGFloat(YapLockScreenLayout.remoteHeaderHeight(textSize)))"))
+        XCTAssertTrue(widget.contains("YapLockScreenLayout.remoteModeRowHeight(dynamicTypeSize.yapActivityTextSize)"))
+        XCTAssertFalse(widget.contains("catchUpHeight"))
+
+        // The computer's name on the Lock Screen: one line, smaller before it is cut
+        // short, and first in line for the room.
+        let badgeStart = try XCTUnwrap(widget.range(of: "private struct YapRemoteBadge: View {"))
+        let badgeEnd = try XCTUnwrap(widget.range(of: "private struct YapRemoteTrailing: View {"))
+        let badge = String(widget[badgeStart.lowerBound..<badgeEnd.lowerBound])
+        XCTAssertTrue(badge.contains(
+            ".lineLimit(1)\n                        .minimumScaleFactor(0.8)\n"
+                + "                        .truncationMode(.tail)\n                        .layoutPriority(1)"
+        ))
+        XCTAssertTrue(badge.contains(".dynamicTypeSize(...YapIslandMetrics.largestControlTextSize)"))
+        XCTAssertTrue(widget.contains("static let largestControlTextSize = DynamicTypeSize.xLarge"))
+        // And "Catch-Up · 5m" beside it is whole or not there: counted, then drawn at its size.
+        XCTAssertTrue(widget.contains("form: inIsland ? .writtenOut : YapLockScreenLayout.catchUpLabelForm("))
+        XCTAssertTrue(widget.contains("YapRemoteCatchUpLabel(state: state, computerName: identity.remoteDisplayName)"))
+        let labelStart = try XCTUnwrap(widget.range(of: "private struct YapCatchUpLabel: View {"))
+        let label = String(widget[labelStart.lowerBound...].prefix(1_100))
+        XCTAssertTrue(label.contains("if form != .hidden {"))
+        XCTAssertTrue(label.contains(".fixedSize()"))
     }
 }

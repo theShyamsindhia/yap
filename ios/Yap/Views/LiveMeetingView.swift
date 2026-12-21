@@ -8,7 +8,12 @@ import YapCore
 ///   Transcript | Notes
 ///   Action bar   + 12:34 (a timestamp into the notes), Bookmark, Snap
 ///
-/// Stop saves the meeting and puts its page where this one was.
+/// Stop saves the meeting and puts its page where this one was. What is in the notes
+/// editor is saved first: the editor saves on a delay, and Stop does not wait for it.
+///
+/// Privacy Lock hides both halves, the notes as well as the transcript. The editor is
+/// emptied the moment the lock comes on (`YapLiveMeetingNotesDraft`), after what was in it
+/// has been saved, and reads the meeting's notes again when the lock goes off.
 struct LiveMeetingView: View {
     @Binding var path: [YapMeetingsRoute]
 
@@ -26,11 +31,16 @@ struct LiveMeetingView: View {
     @State private var tab: Tab = .transcript
     @State private var titleDraft = ""
     @FocusState private var titleFocused: Bool
-    @State private var notesDraft = ""
+    @State private var notesDraft = YapLiveMeetingNotesDraft()
     @FocusState private var notesFocused: Bool
     @State private var saveNotesTask: Task<Void, Never>?
-    /// The meeting this page is for, kept so its saved page can be opened when it stops.
+    /// The meeting this page is for (`activeMeeting?.id` when it was opened), kept so its
+    /// notes are saved to it and its saved page can be opened once it has stopped.
     @State private var meetingID: UUID?
+
+    private var isPrivacyLocked: Bool {
+        model.settings.privacyLockEnabled
+    }
 
     private static let bottomAnchor = "live-bottom"
 
@@ -51,14 +61,21 @@ struct LiveMeetingView: View {
         .navigationTitle("Live Meeting")
         .navigationBarTitleDisplayMode(.inline)
         .onAppear {
+            // The lock may have been switched while this tab was not on screen.
+            syncPrivacyLock()
             // Once per meeting: coming back from the camera keeps what was typed.
             guard let meeting = model.activeMeeting, meetingID != meeting.id else { return }
             meetingID = meeting.id
             titleDraft = meeting.title
-            notesDraft = meeting.notes
+            notesDraft = YapLiveMeetingNotesDraft(stored: meeting.notes, isLocked: isPrivacyLocked)
+        }
+        .onChange(of: isPrivacyLocked) { _, _ in
+            syncPrivacyLock()
         }
         .onChange(of: model.activeMeeting?.id) { _, active in
             guard active == nil, let meetingID else { return }
+            // Stopped from somewhere else, the Live Activity say, with a line just typed.
+            flushNotes()
             path = [.meeting(YapMeetingLibrary.localID(meetingID))]
         }
         .accessibilityElement(children: .contain)
@@ -66,7 +83,6 @@ struct LiveMeetingView: View {
     }
 
     private func workspace(_ meeting: YapMeetingSession) -> some View {
-        let id = YapMeetingLibrary.localID(meeting.id)
         let turns = model.turns.filter { $0.sessionId == meeting.id }
         let marks = model.bookmarks.filter { $0.sessionId == meeting.id }.count
         return VStack(spacing: 0) {
@@ -91,12 +107,12 @@ struct LiveMeetingView: View {
             case .transcript:
                 transcript(turns, start: meeting.startedAt)
             case .notes:
-                notes(id)
+                notes
             }
         }
         .yapEditorialCanvas()
         .safeAreaInset(edge: .bottom, spacing: 0) {
-            actionBar(id: id, marks: marks)
+            actionBar(marks: marks)
         }
         .toolbar {
             // Done is in the bar, not over the keyboard: there it would sit on the action bar.
@@ -119,14 +135,41 @@ struct LiveMeetingView: View {
         }
         // "+ 12:34" writes into the notes from outside the editor.
         .onChange(of: meeting.notes) { _, stored in
-            // Never over what is being typed: the editor is ahead of what is stored.
-            if !notesFocused, stored != notesDraft { notesDraft = stored }
+            // Never over what is being typed, and never into a locked editor.
+            notesDraft.adopt(stored: stored, isEditing: notesFocused)
         }
         .onDisappear {
-            saveNotesTask?.cancel()
-            if model.activeMeeting?.id == meeting.id {
-                model.setMeetingNotes(id: id, notesDraft)
-            }
+            // Also when the meeting has just stopped: it is saved by its id, not by being
+            // the one that is recorded.
+            flushNotes()
+        }
+    }
+
+    // MARK: - Saving The Notes
+
+    /// Writes what is in the editor to the meeting, now, and drops the delayed save.
+    /// Nothing is written while Privacy Lock is on: the editor is empty then, and that is
+    /// not what the notes are.
+    private func flushNotes() {
+        saveNotesTask?.cancel()
+        saveNotesTask = nil
+        guard let meetingID, let text = notesDraft.textToSave else { return }
+        model.saveMeetingNotes(text, forSessionID: meetingID)
+    }
+
+    /// Brings the editor in line with Privacy Lock. Coming on: what was typed is saved,
+    /// then taken out of the editor, so nothing of it stays in this view. Going off: the
+    /// meeting's notes are read again.
+    private func syncPrivacyLock() {
+        if isPrivacyLocked {
+            guard !notesDraft.isSealed else { return }
+            flushNotes()
+            _ = notesDraft.seal()
+            notesFocused = false
+        } else if notesDraft.isSealed, let meeting = model.activeMeeting, meeting.id == meetingID {
+            // Only for the meeting this page is for, while it is still being recorded. An
+            // editor opened on nothing would be saved over the notes of one that stopped.
+            notesDraft.unseal(stored: meeting.notes)
         }
     }
 
@@ -168,6 +211,13 @@ struct LiveMeetingView: View {
 
             Button {
                 YapHaptics.medium()
+                // The notes first, and a title still being typed. Stop ends the meeting at
+                // once, and the editor's own save would come after it, to a meeting that
+                // is no longer recording.
+                flushNotes()
+                if titleFocused, let meeting = model.activeMeeting {
+                    commitTitle(meeting)
+                }
                 model.toggleMeetingRecording()
             } label: {
                 HStack(spacing: 6) {
@@ -237,23 +287,32 @@ struct LiveMeetingView: View {
 
     // MARK: - Transcript
 
+    /// What either half shows while Privacy Lock is on: nothing that was said or written.
+    private func lockedPlaceholder(_ detail: String, identifier: String) -> some View {
+        VStack(spacing: 8) {
+            Image(systemName: "lock.fill")
+                .font(.title2)
+                .foregroundStyle(.secondary)
+            Text("Hidden by Privacy Lock")
+                .font(.yap(16, .semibold, relativeTo: .headline))
+            Text(detail)
+                .font(.yap(14, relativeTo: .subheadline))
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+        }
+        .padding(32)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier(identifier)
+    }
+
     @ViewBuilder
     private func transcript(_ turns: [YapTranscriptTurn], start: Date) -> some View {
-        if model.settings.privacyLockEnabled {
-            VStack(spacing: 8) {
-                Image(systemName: "lock.fill")
-                    .font(.title2)
-                    .foregroundStyle(.secondary)
-                Text("Hidden by Privacy Lock")
-                    .font(.yap(16, .semibold, relativeTo: .headline))
-                Text("The meeting is still being recorded. Its transcript is on its page once the lock is off.")
-                    .font(.yap(14, relativeTo: .subheadline))
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
-            }
-            .padding(32)
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .accessibilityIdentifier("live_meeting_locked")
+        if isPrivacyLocked {
+            lockedPlaceholder(
+                "The meeting is still being recorded. Its transcript is on its page once the lock is off.",
+                identifier: "live_meeting_locked"
+            )
         } else {
             let tints = YapSpeakerPalette.tints(for: turns.map(\.speaker))
             ScrollViewReader { scroller in
@@ -299,9 +358,23 @@ struct LiveMeetingView: View {
 
     // MARK: - Notes
 
-    private func notes(_ id: String) -> some View {
+    @ViewBuilder
+    private var notes: some View {
+        // The lock itself, and the editor having been emptied for it: either is enough,
+        // so the editor is never shown empty over notes it does not hold.
+        if isPrivacyLocked || notesDraft.isSealed {
+            lockedPlaceholder(
+                "Your notes are kept with the meeting. They can be read and added to once the lock is off.",
+                identifier: "live_meeting_notes_locked"
+            )
+        } else {
+            notesEditor
+        }
+    }
+
+    private var notesEditor: some View {
         ZStack(alignment: .topLeading) {
-            if notesDraft.isEmpty {
+            if notesDraft.text.isEmpty {
                 Text("Notes for this meeting. Tap + \(YapEditorialFormat.clock(model.meetingElapsed() ?? 0)) below to start a line at the current time.")
                     .font(.yap(16, relativeTo: .body))
                     .foregroundStyle(.tertiary)
@@ -309,7 +382,7 @@ struct LiveMeetingView: View {
                     .padding(.vertical, 18)
                     .allowsHitTesting(false)
             }
-            TextEditor(text: $notesDraft)
+            TextEditor(text: $notesDraft.text)
                 .font(.yap(16, relativeTo: .body))
                 .scrollContentBackground(.hidden)
                 .focused($notesFocused)
@@ -319,27 +392,28 @@ struct LiveMeetingView: View {
                 .accessibilityIdentifier("live_meeting_notes")
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .onChange(of: notesDraft) { _, text in
+        .onChange(of: notesDraft.text) { _, _ in
             saveNotesTask?.cancel()
             saveNotesTask = Task { @MainActor in
                 try? await Task.sleep(for: .milliseconds(500))
                 guard !Task.isCancelled else { return }
-                model.setMeetingNotes(id: id, text)
+                // Whatever the editor holds by then, and nothing if it was locked since.
+                flushNotes()
             }
         }
     }
 
     // MARK: - Action Bar
 
-    private func actionBar(id: String, marks: Int) -> some View {
+    private func actionBar(marks: Int) -> some View {
         HStack(spacing: 8) {
             Button {
                 // What is typed and not yet saved goes in first, so the stamp lands after it.
-                saveNotesTask?.cancel()
-                model.setMeetingNotes(id: id, notesDraft)
-                if let stamped = model.stampActiveMeetingNotes() {
-                    notesDraft = stamped
-                }
+                flushNotes()
+                let stamped = model.stampActiveMeetingNotes()
+                // Under Privacy Lock the stamp is on the meeting and the editor stays shut.
+                guard !isPrivacyLocked, !notesDraft.isSealed, let stamped else { return }
+                notesDraft.text = stamped
                 tab = .notes
                 notesFocused = true
             } label: {

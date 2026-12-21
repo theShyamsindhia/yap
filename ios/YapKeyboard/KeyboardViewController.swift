@@ -86,8 +86,11 @@ final class KeyboardExtensionViewModel: ObservableObject {
     init(store: YapSharedStore = .shared) {
         self.store = store
         // Read once, here. The turns are not: see `loadTurnsIfNeeded()`.
-        self.settings = store.loadSettings()
-        self.keyboardPreferences = store.loadKeyboardPreferences()
+        let loadedSettings = store.loadSettings()
+        self.settings = loadedSettings
+        // With no preferences saved yet, "Auto-Listen on Keyboard Open" comes from the
+        // settings just read, not from a second decode of the same file.
+        self.keyboardPreferences = store.loadKeyboardPreferences(fallbackSettings: loadedSettings)
         let now = Date()
         settingsLoadedAt = now
         keyboardPreferencesLoadedAt = now

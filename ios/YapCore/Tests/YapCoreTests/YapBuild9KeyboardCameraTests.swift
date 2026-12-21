@@ -339,6 +339,62 @@ final class YapBuild9KeyboardCameraTests: XCTestCase {
 
     // MARK: - Root Cause 4: A Light Start
 
+    /// On a fresh install no keyboard preferences are saved, and "Auto-Listen on Keyboard
+    /// Open" is taken from `YapSettings`. The keyboard has just decoded those: it hands
+    /// them over, and they are not decoded from disk a second time.
+    func testAFreshInstallTakesAutoListenFromTheSettingsItWasHanded() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("YapBuild9Keyboard-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let suiteName = "com.yap.tests.build9.keyboard.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer {
+            try? FileManager.default.removeItem(at: directory)
+            defaults.removePersistentDomain(forName: suiteName)
+        }
+        let store = YapSharedStore(customContainerURL: directory, customDefaults: defaults, enableDarwinNotifications: false)
+
+        // On disk it is off. What is handed over says on, and is what is used: the disk
+        // was not read for it.
+        var onDisk = YapSettings()
+        onDisk.autoListenOnKeyboardAppear = false
+        store.saveSettings(onDisk)
+        var handed = YapSettings()
+        handed.autoListenOnKeyboardAppear = true
+        XCTAssertTrue(store.loadKeyboardPreferences(fallbackSettings: handed).autoListenOnKeyboardOpen)
+        // The other way round as well.
+        onDisk.autoListenOnKeyboardAppear = true
+        store.saveSettings(onDisk)
+        handed.autoListenOnKeyboardAppear = false
+        XCTAssertFalse(store.loadKeyboardPreferences(fallbackSettings: handed).autoListenOnKeyboardOpen)
+        // Everything else is the defaults, as without the settings.
+        var expected = YapKeyboardPreferences.default
+        expected.autoListenOnKeyboardOpen = false
+        XCTAssertEqual(store.loadKeyboardPreferences(fallbackSettings: handed), expected)
+
+        // With nothing handed over the settings are read, as before.
+        XCTAssertTrue(store.loadKeyboardPreferences().autoListenOnKeyboardOpen)
+        XCTAssertTrue(store.loadKeyboardPreferences(fallbackSettings: nil).autoListenOnKeyboardOpen)
+
+        // Once preferences are saved they are the answer, whatever is handed over.
+        var saved = YapKeyboardPreferences.default
+        saved.autoListenOnKeyboardOpen = true
+        saved.keyboardClicks = false
+        XCTAssertTrue(store.saveKeyboardPreferences(saved))
+        XCTAssertEqual(store.loadKeyboardPreferences(fallbackSettings: handed), saved)
+
+        // One read of the settings in the fallback, and only when none were handed over.
+        let store_ = code(try source("YapCore/Sources/YapCore/YapSharedStore+KeyboardPreferences.swift"))
+        let load = block(
+            in: store_, from: "func loadKeyboardPreferences(fallbackSettings: YapSettings? = nil) -> YapKeyboardPreferences {"
+        )
+        XCTAssertEqual(count(of: "loadSettings()", in: load), 1)
+        XCTAssertTrue(load.contains("(fallbackSettings ?? loadSettings()).autoListenOnKeyboardAppear"))
+        let stored = try XCTUnwrap(load.range(of: "if let stored { return stored }"))
+        let fallback = try XCTUnwrap(load.range(of: "fallbackSettings ?? loadSettings()"))
+        XCTAssertLessThan(stored.lowerBound, fallback.lowerBound)
+    }
+
     func testTheKeyboardReadsItsStoreOnceAndTheTranscriptOnlyForCatchUp() throws {
         let keyboard = code(try source("YapKeyboard/KeyboardViewController.swift"))
         let model = block(in: keyboard, from: "final class KeyboardExtensionViewModel: ObservableObject {")
@@ -346,8 +402,13 @@ final class YapBuild9KeyboardCameraTests: XCTestCase {
         // The view model is built without the transcript.
         let initializer = block(in: model, from: "init(store: YapSharedStore = .shared) {")
         XCTAssertFalse(initializer.contains("loadTurns"))
-        XCTAssertTrue(initializer.contains("self.settings = store.loadSettings()"))
-        XCTAssertTrue(initializer.contains("self.keyboardPreferences = store.loadKeyboardPreferences()"))
+        // The settings are decoded once, and handed on to the preferences, which need one
+        // of them when none of their own were saved yet.
+        XCTAssertEqual(count(of: "store.loadSettings()", in: initializer), 1)
+        XCTAssertTrue(initializer.contains("let loadedSettings = store.loadSettings()\n        self.settings = loadedSettings"))
+        XCTAssertTrue(initializer.contains(
+            "self.keyboardPreferences = store.loadKeyboardPreferences(fallbackSettings: loadedSettings)"
+        ))
         XCTAssertTrue(model.contains("@Published private(set) var turns: [YapTranscriptTurn] = []"))
 
         // Appearing does not decode again what was decoded a moment ago, and never the turns.

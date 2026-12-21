@@ -68,13 +68,18 @@ public extension YapSharedStore {
     /// Yap Keyboard's settings. Before any were saved these are the defaults, with
     /// "Auto-Listen on Keyboard Open" taken from the setting older builds kept in
     /// `YapSettings`, so updating does not change what the keyboard does.
-    func loadKeyboardPreferences() -> YapKeyboardPreferences {
+    ///
+    /// - Parameter fallbackSettings: the `YapSettings` the caller has just read, used for
+    ///   that older setting in place of reading them from disk again. Yap Keyboard reads
+    ///   both as it launches, and on a fresh install decoded `YapSettings` twice before its
+    ///   first frame. `nil` reads them here, and only when no preferences were saved.
+    func loadKeyboardPreferences(fallbackSettings: YapSettings? = nil) -> YapKeyboardPreferences {
         keyboardPreferencesLock.lock()
         let stored = loadKeyboardPreferencesUnlocked()
         keyboardPreferencesLock.unlock()
         if let stored { return stored }
         var preferences = YapKeyboardPreferences.default
-        preferences.autoListenOnKeyboardOpen = loadSettings().autoListenOnKeyboardAppear
+        preferences.autoListenOnKeyboardOpen = (fallbackSettings ?? loadSettings()).autoListenOnKeyboardAppear
         return preferences
     }
 

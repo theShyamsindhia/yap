@@ -135,6 +135,12 @@ private struct YapKeyboardWakeBannerModifier: ViewModifier {
             .onChange(of: model.settingsPath) { _, _ in
                 model.dismissKeyboardWakeReturn(reason: "navigated")
             }
+            .onChange(of: model.meetingsNavigation.path) { _, _ in
+                model.dismissKeyboardWakeReturn(reason: "navigated")
+            }
+            .onChange(of: model.ambientNavigation.path) { _, _ in
+                model.dismissKeyboardWakeReturn(reason: "navigated")
+            }
             .onChange(of: model.isDictating) { _, isDictating in
                 // Dictating in Yap itself: the microphone has other things to say.
                 if isDictating {

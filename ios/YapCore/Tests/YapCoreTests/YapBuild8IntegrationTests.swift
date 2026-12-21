@@ -463,7 +463,10 @@ final class YapBuild8IntegrationTests: XCTestCase {
         XCTAssertTrue(keyboard.contains("settings: YapKeyboardRuntimeSettings(preferences: viewModel.keyboardPreferences),"))
         XCTAssertFalse(keyboard.contains("settings: YapKeyboardRuntimeSettings(),"), "Apple's defaults, whatever Settings says")
         XCTAssertTrue(keyboard.contains("observe(.keyboardPreferencesChanged) { $0.reloadKeyboardPreferences() }"))
-        XCTAssertTrue(keyboard.contains("self.keyboardPreferences = store.loadKeyboardPreferences()"))
+        // Built with the settings it has just read, so they are not decoded twice.
+        XCTAssertTrue(keyboard.contains(
+            "self.keyboardPreferences = store.loadKeyboardPreferences(fallbackSettings: loadedSettings)"
+        ))
         let appear = block(in: keyboard, from: "func keyboardWillAppear() {")
         // Not a second time within a moment of being built: `launchFreshness`.
         XCTAssertTrue(appear.contains("reloadKeyboardPreferences(minimumInterval: Self.launchFreshness)"))

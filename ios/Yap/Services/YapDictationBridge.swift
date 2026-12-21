@@ -22,7 +22,7 @@ enum YapMeetingsSegment: String, Hashable, CaseIterable {
     case dictation = "Dictation"
 }
 
-/// A page of the Meetings tab that something outside it can ask for.
+/// A page of the Meetings tab, pushed on `YapAppModel.meetingsNavigation`.
 enum YapMeetingsRoute: Hashable {
     /// The workspace of the meeting being recorded.
     case live
@@ -95,8 +95,12 @@ final class YapAppModel: ObservableObject {
     @Published var selectedTab: YapTab = .ambient
     /// Which half of the Meetings tab is showing.
     @Published var meetingsSegment: YapMeetingsSegment = .meetings
-    /// A page the Meetings tab was asked to open, until that tab has taken it.
-    @Published var meetingsRoute: YapMeetingsRoute? = nil
+    /// What is pushed in the Meetings tab. Kept here, like `settingsPath`, so a link can
+    /// replace it: a link to the tab itself leaves no meeting's page from before on top
+    /// of it (`showMeetingsTab`).
+    @Published var meetingsNavigation = YapTabNavigation<YapMeetingsRoute>()
+    /// What is pushed in the Ambient tab. A link to that tab empties it (`showAmbientTab`).
+    @Published var ambientNavigation = YapTabNavigation<VibeRoute>()
     /// The action items ticked off, and titles and notes given to meetings from the Mac.
     @Published private(set) var meetingAnnotations = YapMeetingAnnotations()
     /// Meetings a paired Mac would have sent, for looking at the library with. Only ever
@@ -864,9 +868,10 @@ final class YapAppModel: ObservableObject {
         #endif
         case YapLiveActivityAction.markMoment.rawValue:
             // The mark is made in the session that is running: a meeting's is on the
-            // Meetings tab, Ambient Listening's on the Ambient tab.
+            // Meetings tab, Ambient Listening's on the Ambient tab. The live workspace
+            // stays open, since the mark is counted there; another meeting's page does not.
             if activeMeeting != nil {
-                showMeetingsTab(.meetings)
+                showMeetingsTab(.meetings, route: meetingsNavigation.path == [.live] ? .live : nil)
             } else {
                 selectedTab = .ambient
             }
@@ -897,7 +902,7 @@ final class YapAppModel: ObservableObject {
                 // The meeting being recorded: its live workspace.
                 showMeetingsTab(.meetings, route: .live)
             } else if isAmbientListening {
-                selectedTab = .ambient
+                showAmbientTab()
             } else {
                 showMeetingsTab(.dictation)
             }
@@ -907,14 +912,23 @@ final class YapAppModel: ObservableObject {
     }
 
     /// Brings the Meetings tab forward on one of its halves: the meetings themselves, or
-    /// Dictation. `route` is a page of the tab to open on top, left for the tab's view to
-    /// take once it is on screen.
+    /// Dictation. `route` is a page of the tab to open on top.
+    ///
+    /// Whatever was pushed there before is replaced, as `openSettings` replaces it: with
+    /// no `route` the tab is shown from its top. A link to the tab (`yap://meetings`,
+    /// `yap://dictate`, the Live Activity's tap) used to arrive under the meeting that
+    /// had been open when Yap was last looked at.
     func showMeetingsTab(_ segment: YapMeetingsSegment, route: YapMeetingsRoute? = nil) {
         selectedTab = .meetings
         meetingsSegment = segment
-        if let route {
-            meetingsRoute = route
-        }
+        meetingsNavigation.show(route)
+    }
+
+    /// Brings the Ambient tab forward from its top: a day's or a meeting's page that was
+    /// pushed there is not left over what a link asked for.
+    func showAmbientTab() {
+        selectedTab = .ambient
+        ambientNavigation.show()
     }
 
     /// Brings Settings forward on `route`, or on its first page for `nil` or a page that
@@ -941,10 +955,11 @@ final class YapAppModel: ObservableObject {
         case .vibes:
             selectedTab = .vibes
         case .history:
-            selectedTab = .meetings
-            meetingsSegment = .dictation
+            // Dictation is the top of the Meetings tab: no meeting's page is left over it.
+            showMeetingsTab(.dictation)
         case .ambient, .visualNotes:
-            selectedTab = .ambient
+            // The timeline, where a photo is opened from, and not a page pushed on it.
+            showAmbientTab()
         case .compute:
             selectedTab = .settings
             // Compute is shown from the top of Settings, whatever page was open there.
@@ -2179,7 +2194,7 @@ final class YapAppModel: ObservableObject {
     /// instead: Ambient Listening is turned on from here, on the Ambient tab.
     func startAmbientInForeground() {
         yapLog(.app, "ambient.foreground_fallback")
-        selectedTab = .ambient
+        showAmbientTab()
         guard !isAmbientListening else { return }
         toggleAmbientListening()
     }
@@ -2605,6 +2620,25 @@ final class YapAppModel: ObservableObject {
         }
         meetingAnnotations = store.setMeetingNotes(id: id, notes)
         meetings = store.loadMeetings()
+    }
+
+    /// Saves the notes of a meeting recorded here, by the meeting's own id: the live
+    /// workspace's editor, which knows which meeting it was opened for.
+    ///
+    /// The meeting does not have to be the one being recorded still. Stop ends the
+    /// recording at once, and notes typed a moment before it, or while the Live Activity
+    /// stopped the meeting from outside, are written to the meeting in the list
+    /// (`YapMeetingNotesSave`). `setMeetingNotes(id:_:)` is for a meeting's own page.
+    func saveMeetingNotes(_ notes: String, forSessionID id: UUID) {
+        var active = activeMeeting
+        var all = meetings
+        let isListChanged = YapMeetingNotesSave.apply(notes, toSessionID: id, active: &active, meetings: &all)
+        if active != activeMeeting {
+            activeMeeting = active
+        }
+        guard isListChanged else { return }
+        meetings = all
+        store.saveMeetings(all)
     }
 
     /// "+ 12:34" in the live workspace: a line in the notes that starts with where the

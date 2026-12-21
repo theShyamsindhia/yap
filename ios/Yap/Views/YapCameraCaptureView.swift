@@ -13,9 +13,15 @@ import YapCore
 // offers Undo, and its thumbnail opens the photo, where a caption, the cover switch and
 // Delete are.
 //
-// The back camera is all of its lenses at once. A row of stops (0.5×, 1×, 2×, 3× or 5×) sits
-// above the modes, a pinch zooms between them, and the camera always opens on 1×
+// The back camera is all of its lenses at once. Its stops (0.5×, 1×, 2×, 3× or 5×) are on
+// the deck, a pinch zooms between them, and the camera always opens on 1×
 // (`YapCameraLensPlanner`).
+//
+// Photo | Video at the top says what the shutter takes. Set to Video, a click starts a clip
+// and the next one ends it; the clip is saved as the photo is, with Undo.
+//
+// Everything under the viewfinder is the hardware deck, in the housing chosen in Settings
+// (`YapCameraDeck`): the modes, the lens stops, the shutter, the last capture and Flip.
 
 // MARK: - Modes
 
@@ -83,9 +89,13 @@ enum YapCameraMode: String, CaseIterable, Identifiable {
 /// Owns the `AVCaptureSession`. Everything that touches the session happens on one serial
 /// queue; what the views read is published on the main thread.
 ///
-/// The session is for photos and nothing else. It never gets a microphone input and is told
-/// to leave the app's audio session alone, so taking a photo cannot interrupt or reconfigure
-/// the `AVAudioEngine` that Ambient Listening or a meeting is recording with.
+/// The session is told to leave the app's audio session alone and has no microphone input
+/// of its own, so taking a photo cannot interrupt or reconfigure the `AVAudioEngine` that
+/// Ambient Listening or a meeting is recording with.
+///
+/// Set to Video it records clips through `YapClipRecorder`, which has the movie output and
+/// is the only thing that ever gives this session a microphone: for a clip's sound, and
+/// only while nothing else in Yap is using the microphone.
 ///
 /// Whether the session may start at all is `YapCameraLifecycle`'s to say: the viewfinder can
 /// be dismissed while iOS is still asking for camera access.
@@ -116,6 +126,30 @@ final class YapCameraController: NSObject, ObservableObject, AVCapturePhotoCaptu
     @Published private(set) var minRawZoom: CGFloat = 1.0
     /// The stops and limits of the camera in use, as one value.
     @Published private(set) var zoomSetup: YapCameraZoomSetup = .none
+    /// What the shutter takes: a photo, or a clip.
+    @Published private(set) var media: YapCaptureMedia = .photo
+    /// Between Photo and Video: the session is being set up for the other.
+    @Published private(set) var isSwitchingMedia = false
+    /// A clip is being recorded, or is about to be.
+    @Published private(set) var isRecording = false
+    /// When the clip that is recording began. `nil` until the camera says it has.
+    @Published private(set) var recordingStartedAt: Date?
+    /// What a clip is recorded as: 4K where the camera does it.
+    @Published private(set) var videoQuality: YapCameraReadout.VideoQuality = .hd1080
+    /// What the camera hands over for a photo: `HEIF`, or `JPEG`.
+    @Published private(set) var photoFormat = "HEIF"
+    /// Whether a clip taken now has sound, and why not when it has none.
+    @Published private(set) var clipAudio: YapClipAudio.Track = .sound
+    /// No camera here, and a made-up one in its place: the Simulator, in a Debug build.
+    @Published private(set) var isSimulated = false
+
+    /// Records the clips, and decides whether one has sound.
+    let clips = YapClipRecorder()
+
+    /// The shutter, the lenses and Flip have something to work.
+    var isOperable: Bool {
+        state == .running || isSimulated
+    }
 
     /// Set up before anything else touches it: with this off, starting the session does
     /// not change the audio session's category, mode or route, and does not interrupt it.
@@ -129,6 +163,8 @@ final class YapCameraController: NSObject, ObservableObject, AVCapturePhotoCaptu
     private let queue = DispatchQueue(label: "com.yap-dictate.ios.camera", qos: .userInitiated)
     private let output = AVCapturePhotoOutput()
     private var input: AVCaptureDeviceInput?
+    /// What the session is set up to take. Only touched on the session queue.
+    private var sessionMedia: YapCaptureMedia = .photo
     private var isConfigured = false
     private var completion: ((Data?) -> Void)?
     /// Set by the preview: the angle a photo taken now has to be turned by to be upright.
@@ -197,10 +233,13 @@ final class YapCameraController: NSObject, ObservableObject, AVCapturePhotoCaptu
     func stop() {
         lifecycle.stop()
         state = .starting
-        queue.async { [session] in
+        queue.async { [weak self, session] in
             if session.isRunning {
+                // A clip that is still recording ends here, and is handed over.
                 session.stopRunning()
             }
+            // The microphone, if a clip had it, is let go of with the viewfinder.
+            self?.clips.releaseMicrophone(from: session)
         }
     }
 
@@ -217,6 +256,11 @@ final class YapCameraController: NSObject, ObservableObject, AVCapturePhotoCaptu
             guard let self, self.lifecycle.isCurrent(ticket) else { return }
             if !self.isConfigured {
                 if let problem = self.configure(position: .back) {
+                    #if DEBUG && targetEnvironment(simulator)
+                    if problem == .unavailable {
+                        self.adoptSimulatedCamera(for: ticket)
+                    }
+                    #endif
                     self.publish(problem, for: ticket)
                     return
                 }
@@ -241,7 +285,7 @@ final class YapCameraController: NSObject, ObservableObject, AVCapturePhotoCaptu
     }
 
     /// Points the session at the camera on `position`: one video input and the photo
-    /// output, never an audio input. On the session queue. Returns what went wrong, or
+    /// output, and the movie output while it is set to Video. On the session queue. Returns what went wrong, or
     /// `nil` when the session is ready.
     private func configure(position: AVCaptureDevice.Position) -> State? {
         guard let device = Self.camera(at: position) else {
@@ -276,11 +320,14 @@ final class YapCameraController: NSObject, ObservableObject, AVCapturePhotoCaptu
     private func connect(_ device: AVCaptureDevice) -> State? {
         session.beginConfiguration()
         defer { session.commitConfiguration() }
-        session.sessionPreset = .photo
 
         if let input {
             session.removeInput(input)
             self.input = nil
+        }
+        // What this camera can be set to is only known once it is the session's input.
+        if sessionMedia == .photo {
+            session.sessionPreset = .photo
         }
         guard let newInput = try? AVCaptureDeviceInput(device: device), session.canAddInput(newInput) else {
             return .failed
@@ -295,11 +342,221 @@ final class YapCameraController: NSObject, ObservableObject, AVCapturePhotoCaptu
             session.addOutput(output)
             output.maxPhotoQualityPrioritization = .balanced
         }
+        // Set to Video, the camera flipped to keeps recording clips, at what it can do.
+        let quality = sessionMedia == .video ? applyVideoPreset() : nil
+        let format = output.availablePhotoCodecTypes.contains(.hevc) ? "HEIF" : "JPEG"
+        DispatchQueue.main.async {
+            self.photoFormat = format
+            if let quality {
+                self.videoQuality = quality
+            }
+        }
         if #available(iOS 18.0, *) {
             configureCameraControl(for: device)
         }
         return nil
     }
+
+    // MARK: Photo and Video
+
+    /// The sharpest a clip can be on the camera in use: 4K, then 1080p, then what there
+    /// is. Inside a configuration, on the session queue.
+    private func applyVideoPreset() -> YapCameraReadout.VideoQuality {
+        if session.canSetSessionPreset(.hd4K3840x2160) {
+            session.sessionPreset = .hd4K3840x2160
+            return .uhd4K
+        }
+        if session.canSetSessionPreset(.hd1920x1080) {
+            session.sessionPreset = .hd1920x1080
+            return .hd1080
+        }
+        session.sessionPreset = .high
+        return .hd720
+    }
+
+    /// Photo | Video. Sets the session up for the other, which takes a moment.
+    func setMedia(_ wanted: YapCaptureMedia) {
+        guard wanted != media, !isRecording, !isSwitchingMedia, isOperable else { return }
+        #if DEBUG && targetEnvironment(simulator)
+        if isSimulated {
+            media = wanted
+            clipAudio = wanted == .video ? clips.plannedTrack() : .sound
+            return
+        }
+        #endif
+        isSwitchingMedia = true
+        guard wanted == .video else {
+            apply(.photo, track: .sound)
+            return
+        }
+        // Whether the clip has sound is settled now, on the main thread: by whether Yap
+        // is using the microphone, and whether it may.
+        clips.resolveTrack { [weak self] track in
+            self?.apply(.video, track: track)
+        }
+    }
+
+    private func apply(_ wanted: YapCaptureMedia, track: YapClipAudio.Track) {
+        let zoom = currentRawZoom
+        queue.async { [weak self] in
+            guard let self else { return }
+            guard self.isConfigured, self.session.isRunning else {
+                DispatchQueue.main.async { self.isSwitchingMedia = false }
+                return
+            }
+            var quality: YapCameraReadout.VideoQuality?
+            var sounds: YapClipAudio.Track = .sound
+            var isVideo = false
+            self.session.beginConfiguration()
+            if wanted == .video {
+                quality = self.applyVideoPreset()
+                if let attached = self.clips.attach(to: self.session, track: track) {
+                    isVideo = true
+                    sounds = attached
+                }
+            }
+            if !isVideo {
+                self.clips.detach(from: self.session)
+                self.session.sessionPreset = .photo
+            }
+            self.sessionMedia = isVideo ? .video : .photo
+            self.session.commitConfiguration()
+            // Another format: the zoom the user had is put back, inside what it allows.
+            var setup: YapCameraZoomSetup?
+            if let device = self.input?.device {
+                let fresh = Self.zoomSetup(for: device, position: device.position)
+                self.setZoom(CGFloat(fresh.clamped(Double(zoom))), on: device)
+                setup = fresh
+            }
+            DispatchQueue.main.async {
+                self.media = isVideo ? .video : .photo
+                if let quality, isVideo {
+                    self.videoQuality = quality
+                }
+                self.clipAudio = sounds
+                if let setup {
+                    self.zoomSetup = setup
+                    self.lensOptions = setup.options
+                    self.wideRawZoom = CGFloat(setup.wideRawFactor)
+                    self.minRawZoom = CGFloat(setup.minRawFactor)
+                    self.maxPinchRawZoom = CGFloat(setup.maxPinchRawFactor)
+                    self.currentRawZoom = CGFloat(setup.clamped(Double(zoom)))
+                }
+                self.isSwitchingMedia = false
+            }
+        }
+    }
+
+    // MARK: Recording a Clip
+
+    /// Starts a clip. `completion` gets it on the main thread once it has been stopped,
+    /// or `nil` when nothing was recorded.
+    func startRecording(_ completion: @escaping (YapRecordedClip?) -> Void) {
+        guard media == .video, isOperable, !isRecording, !isSwitchingMedia else { return }
+        isRecording = true
+        #if DEBUG && targetEnvironment(simulator)
+        if isSimulated {
+            recordingStartedAt = Date()
+            simulatedClipCompletion = completion
+            return
+        }
+        #endif
+        let angle = captureRotationAngle()
+        // Looked at again as the clip begins: a meeting may have been started, from the
+        // Live Activity say, since the camera was set to Video. The microphone is its.
+        let track = clips.plannedTrack()
+        if track != .sound {
+            clipAudio = track
+        }
+        queue.async { [weak self] in
+            guard let self else { return }
+            if track != .sound {
+                self.clips.releaseMicrophone(from: self.session)
+            }
+            let started = self.session.isRunning && self.clips.start(
+                rotationAngle: angle,
+                onStart: { [weak self] in
+                    DispatchQueue.main.async {
+                        self?.recordingStartedAt = Date()
+                    }
+                },
+                completion: { [weak self] clip in
+                    // On the main thread.
+                    self?.isRecording = false
+                    self?.recordingStartedAt = nil
+                    completion(clip)
+                }
+            )
+            if !started {
+                DispatchQueue.main.async {
+                    self.isRecording = false
+                    completion(nil)
+                }
+            }
+        }
+    }
+
+    /// Ends the clip. Its `completion` is called once the file is whole.
+    func stopRecording() {
+        guard isRecording else { return }
+        #if DEBUG && targetEnvironment(simulator)
+        if isSimulated {
+            finishSimulatedClip()
+            return
+        }
+        #endif
+        queue.async { [weak self] in
+            self?.clips.stop()
+        }
+    }
+
+    #if DEBUG && targetEnvironment(simulator)
+    // MARK: Simulator
+
+    private var simulatedClipCompletion: ((YapRecordedClip?) -> Void)?
+
+    /// The Simulator has no camera. In a Debug build the deck still has a camera's worth
+    /// to work: the lens stops of an iPhone with three lenses, a shutter that takes a
+    /// drawn whiteboard, and clips of it. Everything a photo or a clip goes through after
+    /// the camera is the real thing.
+    private func adoptSimulatedCamera(for ticket: Int) {
+        DispatchQueue.main.async {
+            guard self.lifecycle.isCurrent(ticket) else { return }
+            self.isSimulated = true
+            self.videoQuality = .uhd4K
+            self.photoFormat = "HEIF"
+            self.adoptSimulatedLenses(for: .back)
+        }
+    }
+
+    private func adoptSimulatedLenses(for position: AVCaptureDevice.Position) {
+        let setup = position == .back
+            ? YapCameraZoomSetup(hasUltraWide: true, switchOverZoomFactors: [2, 10], minZoom: 1, maxZoom: 189)
+            : YapCameraZoomSetup(hasUltraWide: false, switchOverZoomFactors: [], minZoom: 1, maxZoom: 4, showsLensPicker: false)
+        self.position = position
+        rampTarget = nil
+        zoomSetup = setup
+        lensOptions = setup.options
+        wideRawZoom = CGFloat(setup.wideRawFactor)
+        minRawZoom = CGFloat(setup.minRawFactor)
+        maxPinchRawZoom = CGFloat(setup.maxPinchRawFactor)
+        currentRawZoom = CGFloat(setup.defaultRawFactor)
+    }
+
+    private func finishSimulatedClip() {
+        let startedAt = recordingStartedAt ?? Date()
+        let completion = simulatedClipCompletion
+        let hasSound = clipAudio == .sound
+        simulatedClipCompletion = nil
+        let seconds = min(max(Date().timeIntervalSince(startedAt), 1), 20)
+        Task { @MainActor in
+            let url = await YapCameraSample.clip(seconds: seconds)
+            self.isRecording = false
+            self.recordingStartedAt = nil
+            completion?(url.map { YapRecordedClip(url: $0, startedAt: startedAt, hasAudio: hasSound) })
+        }
+    }
+    #endif
 
     // MARK: Zoom
 
@@ -354,7 +611,7 @@ final class YapCameraController: NSObject, ObservableObject, AVCapturePhotoCaptu
 
     /// A tap on a stop in the lens picker: the camera glides there.
     func selectLens(_ option: YapCameraLensOption) {
-        guard state == .running, lensOptions.contains(option) else { return }
+        guard isOperable, lensOptions.contains(option) else { return }
         let target = CGFloat(zoomSetup.clamped(option.rawZoomFactor))
         rampTarget = (target, Date().addingTimeInterval(0.8))
         currentRawZoom = target
@@ -373,7 +630,7 @@ final class YapCameraController: NSObject, ObservableObject, AVCapturePhotoCaptu
     /// A pinch on the viewfinder: the zoom follows the fingers, between the widest lens
     /// and ten times the main one.
     func setPinchZoom(rawFactor: CGFloat) {
-        guard state == .running, rawFactor.isFinite else { return }
+        guard isOperable, rawFactor.isFinite else { return }
         let clamped = min(max(rawFactor, minRawZoom), max(minRawZoom, maxPinchRawZoom))
         rampTarget = nil
         guard abs(clamped - currentRawZoom) > 0.001 else { return }
@@ -403,6 +660,14 @@ final class YapCameraController: NSObject, ObservableObject, AVCapturePhotoCaptu
     }
 
     func flip() {
+        // Not in the middle of a clip: the camera would change under it.
+        guard !isRecording, !isSwitchingMedia else { return }
+        #if DEBUG && targetEnvironment(simulator)
+        if isSimulated {
+            adoptSimulatedLenses(for: position == .back ? .front : .back)
+            return
+        }
+        #endif
         queue.async { [weak self] in
             guard let self, self.isConfigured else { return }
             let current = self.input?.device.position ?? .back
@@ -423,8 +688,17 @@ final class YapCameraController: NSObject, ObservableObject, AVCapturePhotoCaptu
     /// Takes one photo. `completion` gets the camera's file (HEIC or JPEG) on the main
     /// thread, or `nil` when nothing was taken.
     func capturePhoto(_ completion: @escaping (Data?) -> Void) {
-        guard state == .running, !isCapturing else { return }
+        guard isOperable, !isCapturing, !isRecording else { return }
         isCapturing = true
+        #if DEBUG && targetEnvironment(simulator)
+        if isSimulated {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
+                self.isCapturing = false
+                completion(YapCameraSample.whiteboardPhoto())
+            }
+            return
+        }
+        #endif
         let angle = captureRotationAngle()
         queue.async { [weak self] in
             guard let self else { return }
@@ -619,11 +893,13 @@ private extension View {
 struct YapCameraCaptureView: View {
     @EnvironmentObject private var model: YapAppModel
     @ObservedObject private var visual = YapVisualCaptureService.shared
+    /// The microphone's level while Yap is listening: the sampler's strip shows it.
+    @ObservedObject private var meter = YapDeckMeter.shared
     @StateObject private var camera = YapCameraController()
     @Environment(\.dismiss) private var dismiss
 
     @State private var mode: YapCameraMode
-    /// What the pill above the lens picker says: the photo just saved, or that it was undone.
+    /// What the pill above the deck says: the photo just saved, or that it was undone.
     @State private var notice: YapCaptureNotice?
     /// Takes the pill away again after a few seconds. Cancelled by Undo and by the next photo.
     @State private var noticeDismissal: Task<Void, Never>?
@@ -631,6 +907,10 @@ struct YapCameraCaptureView: View {
     @State private var shutterFlash = false
     @State private var isSaving = false
     @State private var failureMessage: String?
+    /// How many photos and clips this visit to the camera has taken: `N° 001`.
+    @State private var takenCount = 0
+    /// Close was pressed in the middle of a clip: the camera goes once the clip is saved.
+    @State private var closesAfterClip = false
 
     init() {
         _mode = State(initialValue: YapCameraMode(kind: YapVisualCaptureService.shared.defaultKind))
@@ -656,21 +936,32 @@ struct YapCameraCaptureView: View {
     }
 
     var body: some View {
-        ZStack {
-            Color.black.ignoresSafeArea()
+        GeometryReader { geo in
+            ZStack {
+                // The picture fills the screen and never sizes it: whatever is wider than
+                // the screen is cut off, and the deck keeps the screen's width.
+                Color.black
+                    .overlay { viewfinder }
+                    .clipped()
+                    .ignoresSafeArea()
 
-            viewfinder
-                .ignoresSafeArea()
+                Color.white
+                    .opacity(shutterFlash ? 0.55 : 0)
+                    .ignoresSafeArea()
+                    .allowsHitTesting(false)
 
-            Color.white
-                .opacity(shutterFlash ? 0.55 : 0)
-                .ignoresSafeArea()
-                .allowsHitTesting(false)
-
-            VStack(spacing: 0) {
-                topBar
-                Spacer(minLength: 12)
-                controls
+                VStack(spacing: 0) {
+                    topBar
+                    Spacer(minLength: 12)
+                    message
+                        .padding(.bottom, 10)
+                    YapCameraDeck(
+                        state: deckState(width: geo.size.width, bottomInset: geo.safeAreaInsets.bottom),
+                        actions: deckActions
+                    )
+                }
+                // The deck goes down to the edge of the screen, under the home indicator.
+                .ignoresSafeArea(.container, edges: .bottom)
             }
         }
         // A camera is dark whatever the rest of the app is set to.
@@ -679,21 +970,106 @@ struct YapCameraCaptureView: View {
         .statusBarHidden()
         .persistentSystemOverlays(.hidden)
         .animation(.spring(response: 0.34, dampingFraction: 0.86), value: notice)
+        .animation(.easeOut(duration: 0.18), value: camera.lensOptions)
+        .animation(.easeOut(duration: 0.18), value: camera.media)
         .onAppear {
+            // A clip only ever takes the microphone when nothing else in Yap has it.
+            camera.clips.isMicrophoneInUse = { YapVisualCaptureService.shared.isMicrophoneInUse }
+            meter.watch()
             camera.start()
         }
         .onDisappear {
+            meter.unwatch()
             camera.stop()
             noticeDismissal?.cancel()
             visual.cancelVoiceCaption()
             // What was just taken goes to the Mac now, with whatever was added to it.
             visual.mediaSync.uploadPendingSoon(after: 0.5, reason: .afterCapture)
         }
+        // Opened to record a clip: set to Video as soon as there is a camera to set.
+        .onChange(of: camera.isOperable, initial: true) { _, isOperable in
+            if isOperable, visual.requestedMedia == .video {
+                camera.setMedia(.video)
+            }
+        }
         .sheet(item: $viewing) { moment in
             YapVisualMomentDetailView(momentID: moment.id)
                 .environmentObject(model)
         }
         .accessibilityIdentifier("camera_capture_view")
+    }
+
+    // MARK: Deck
+
+    /// What the deck's status lamp says.
+    private var status: YapCameraDeckStatus {
+        if !camera.isOperable { return .offline }
+        if camera.isRecording { return .recording }
+        if camera.isCapturing || isSaving { return .saving }
+        if savedNotice != nil { return .saved }
+        return camera.media == .video ? .standby : .ready
+    }
+
+    /// `24MM · 4K`, `120MM · HEIF`: the lens the zoom is on, and what the shutter records.
+    private var readout: String {
+        // The back camera before it is running, or with one lens and no stops, is on 1×.
+        var factor: Double? = camera.position == .back ? 1 : nil
+        if camera.position == .back, !camera.lensOptions.isEmpty {
+            let raw = Double(camera.currentRawZoom)
+            // On a stop it is that lens's own focal length; between two it follows the zoom.
+            let onStop = camera.lensOptions.first { abs(raw - $0.rawZoomFactor) <= $0.rawZoomFactor * 0.01 }
+            factor = onStop?.displayFactor
+                ?? YapCameraLensPlanner.displayFactor(forRawZoom: raw, wideRawFactor: Double(camera.wideRawZoom))
+        }
+        return YapCameraReadout.line(
+            displayFactor: factor,
+            isVideo: camera.media == .video,
+            videoQuality: camera.videoQuality,
+            photoFormat: camera.photoFormat
+        )
+    }
+
+    private func deckState(width: CGFloat, bottomInset: CGFloat) -> YapCameraDeckState {
+        YapCameraDeckState(
+            deck: model.deck,
+            mode: mode,
+            media: camera.media,
+            status: status,
+            recordingStartedAt: camera.recordingStartedAt,
+            isBusy: camera.isCapturing || isSaving,
+            isOperable: camera.isOperable && !camera.isSwitchingMedia,
+            isBackCamera: camera.position == .back,
+            lenses: camera.position == .back ? camera.lensOptions : [],
+            zoomSetup: camera.zoomSetup,
+            rawZoom: Double(camera.currentRawZoom),
+            readout: readout,
+            count: takenCount,
+            last: visual.moments.first,
+            levels: visual.isMicrophoneInUse ? meter.history.levels : [],
+            width: width,
+            bottomInset: bottomInset
+        )
+    }
+
+    private var deckActions: YapCameraDeckActions {
+        YapCameraDeckActions(
+            shutter: shoot,
+            setMode: { item in
+                guard mode != item, !camera.isRecording else { return }
+                YapHaptics.light()
+                mode = item
+            },
+            selectLens: { camera.selectLens($0) },
+            zoom: { camera.setPinchZoom(rawFactor: CGFloat($0)) },
+            flip: {
+                YapHaptics.light()
+                camera.flip()
+            },
+            openLast: {
+                guard !camera.isRecording, let last = visual.moments.first else { return }
+                viewing = last
+            }
+        )
     }
 
     // MARK: Viewfinder
@@ -718,21 +1094,19 @@ struct YapCameraCaptureView: View {
                 .accessibilityIdentifier("camera_open_settings")
             }
         case .unavailable:
+            #if DEBUG && targetEnvironment(simulator)
+            // The Simulator has no camera. A drawn whiteboard stands where the picture
+            // would be, and the shutter takes it: a photo of it, or a clip, goes through
+            // everything a real one does. Storing, reading the text, Catch-Up, Vibes, the Mac.
+            YapCameraSampleScene()
+                .accessibilityIdentifier("camera_sample_scene")
+            #else
             unavailable(
                 title: "No Camera",
                 message: "This device has no camera Yap can use.",
                 systemImage: "camera"
-            ) {
-                #if DEBUG && targetEnvironment(simulator)
-                // The Simulator has no camera. A drawn whiteboard goes through everything a
-                // photo does: storing, reading the text, Catch-Up, Vibes and the Mac.
-                Button("Use Sample Whiteboard") {
-                    save(YapCameraSample.whiteboardPhoto())
-                }
-                .buttonStyle(.bordered)
-                .accessibilityIdentifier("camera_sample_whiteboard")
-                #endif
-            }
+            ) {}
+            #endif
         case .failed:
             unavailable(
                 title: "Camera Unavailable",
@@ -761,47 +1135,111 @@ struct YapCameraCaptureView: View {
             actions()
         }
         .padding(.horizontal, 24)
+        // Clear of the deck, which takes the lower third of the screen.
+        .padding(.bottom, 260)
         .accessibilityIdentifier("camera_unavailable")
     }
 
     // MARK: Top Bar
 
+    /// Close, Photo | Video, and the clip's clock while one is recording. Under them, what
+    /// is being recorded and so where a photo taken now is filed.
     private var topBar: some View {
-        HStack {
-            Button {
-                dismiss()
-            } label: {
-                Image(systemName: "xmark")
-                    .font(.system(size: 16, weight: .semibold))
-                    .frame(width: 44, height: 44)
-                    .yapCameraGlass(in: Circle())
+        VStack(spacing: 10) {
+            ZStack {
+                mediaSwitch
+                HStack(spacing: 0) {
+                    Button(action: close) {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 16, weight: .semibold))
+                            .frame(width: 44, height: 44)
+                            .yapCameraGlass(in: Circle())
+                    }
+                    .accessibilityLabel("Close Camera")
+                    .accessibilityIdentifier("camera_close_button")
+                    Spacer(minLength: 0)
+                    if camera.isRecording {
+                        clipClock
+                            .transition(.opacity.combined(with: .scale(scale: 0.9)))
+                    }
+                }
             }
-            .accessibilityLabel("Close Camera")
-            .accessibilityIdentifier("camera_close_button")
-
-            Spacer()
-
             recordingPill
-
-            Spacer()
-
-            Button {
-                YapHaptics.light()
-                camera.flip()
-            } label: {
-                Image(systemName: "arrow.triangle.2.circlepath")
-                    .font(.system(size: 16, weight: .semibold))
-                    .frame(width: 44, height: 44)
-                    .yapCameraGlass(in: Circle())
-            }
-            .disabled(camera.state != .running)
-            .opacity(camera.state == .running ? 1 : 0.4)
-            .accessibilityLabel(camera.position == .back ? "Switch to Front Camera" : "Switch to Back Camera")
-            .accessibilityIdentifier("camera_flip_button")
         }
         .foregroundStyle(.white)
         .padding(.horizontal, 16)
         .padding(.top, 8)
+        .animation(.easeOut(duration: 0.18), value: camera.isRecording)
+    }
+
+    /// Photo | Video: what the shutter takes. Not to be changed in the middle of a clip.
+    private var mediaSwitch: some View {
+        HStack(spacing: 2) {
+            ForEach(YapCaptureMedia.allCases) { item in
+                let isSelected = item == camera.media
+                Button {
+                    guard camera.media != item else { return }
+                    YapHaptics.light()
+                    camera.setMedia(item)
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: item == .photo ? "camera.fill" : "video.fill")
+                            .font(.system(size: 11, weight: .semibold))
+                        Text(item.title)
+                            .font(.system(size: 13.5, weight: .semibold))
+                    }
+                    .foregroundStyle(isSelected ? Color.black : Color.white.opacity(0.85))
+                    .padding(.horizontal, 13)
+                    .frame(height: 34)
+                    .background {
+                        if isSelected { Capsule().fill(Color.white) }
+                    }
+                    .padding(.vertical, 5)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .padding(.vertical, -5)
+                .accessibilityLabel(item.title)
+                .accessibilityAddTraits(isSelected ? [.isSelected] : [])
+                .accessibilityIdentifier("camera_media_\(item.rawValue)")
+            }
+        }
+        .padding(3)
+        .yapCameraGlass(in: Capsule())
+        .disabled(camera.isRecording || camera.isSwitchingMedia || !camera.isOperable)
+        .opacity(camera.isRecording || !camera.isOperable ? 0.5 : 1)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("camera_media_switch")
+    }
+
+    /// `● 0:14` beside the switch while a clip is recording.
+    private var clipClock: some View {
+        HStack(spacing: 6) {
+            Circle().fill(YapDeckInk.red).frame(width: 8, height: 8)
+                .shadow(color: YapDeckInk.red.opacity(0.9), radius: 3)
+            TimelineView(.periodic(from: .now, by: 0.5)) { context in
+                Text(YapCameraReadout.clock(camera.recordingStartedAt.map { context.date.timeIntervalSince($0) } ?? 0))
+                    .font(.system(size: 13.5, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(.white)
+            }
+        }
+        .padding(.horizontal, 11)
+        .frame(height: 34)
+        .background(Color.black.opacity(0.55), in: Capsule())
+        .overlay(Capsule().strokeBorder(Color.white.opacity(0.14), lineWidth: 0.75))
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Recording")
+        .accessibilityIdentifier("camera_clip_clock")
+    }
+
+    /// Close. In the middle of a clip the clip is ended and saved first.
+    private func close() {
+        guard camera.isRecording else {
+            dismiss()
+            return
+        }
+        closesAfterClip = true
+        camera.stopRecording()
     }
 
     /// Says what is being recorded, and so where a whiteboard taken now is filed: the
@@ -812,77 +1250,89 @@ struct YapCameraCaptureView: View {
         let context = recordingContext
         if context.statusTitle != nil {
             let macMode = context.remoteMacMode
-            let showsMac = macMode?.isActive == true
-            HStack(spacing: 8) {
-                if let meeting = model.activeMeeting {
-                    HStack(spacing: 6) {
-                        Circle()
-                            .fill(YapTheme.recording)
-                            .frame(width: 7, height: 7)
-                        Text(meeting.title.isEmpty ? "Meeting" : meeting.title)
-                            .lineLimit(1)
+            // A clip stays on this iPhone, so the Mac is not where it goes.
+            let showsMac = macMode?.isActive == true && camera.media == .photo
+            if model.activeMeeting != nil || showsMac {
+                HStack(spacing: 8) {
+                    if let meeting = model.activeMeeting {
+                        HStack(spacing: 6) {
+                            Circle()
+                                .fill(YapTheme.recording)
+                                .frame(width: 7, height: 7)
+                            Text(meeting.title.isEmpty ? "Meeting" : meeting.title)
+                                .lineLimit(1)
+                        }
+                        if showsMac {
+                            Capsule()
+                                .fill(.white.opacity(0.3))
+                                .frame(width: 1, height: 14)
+                        }
                     }
-                    if showsMac {
-                        Capsule()
-                            .fill(.white.opacity(0.3))
-                            .frame(width: 1, height: 14)
+                    if showsMac, let macMode {
+                        HStack(spacing: 5) {
+                            Image(systemName: "desktopcomputer")
+                                .imageScale(.small)
+                            Text(macMode == .meeting ? "Mac Meeting" : "Mac Ambient")
+                                .lineLimit(1)
+                        }
+                        // The meeting's title gives way, not what the Mac is doing.
+                        .fixedSize()
+                        .layoutPriority(1)
                     }
                 }
-                if showsMac, let macMode {
-                    HStack(spacing: 5) {
-                        Image(systemName: "desktopcomputer")
-                            .imageScale(.small)
-                        Text(macMode == .meeting ? "Mac Meeting" : "Mac Ambient")
-                            .lineLimit(1)
-                    }
-                    // The meeting's title gives way, not what the Mac is doing.
-                    .fixedSize()
-                    .layoutPriority(1)
-                }
+                .font(.footnote.weight(.semibold))
+                .padding(.horizontal, 12)
+                .frame(height: 32)
+                .yapCameraGlass(in: Capsule())
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(context.statusAccessibilityLabel ?? "Recording")
+                .accessibilityIdentifier("camera_recording_pill")
             }
-            .font(.footnote.weight(.semibold))
-            .padding(.horizontal, 12)
-            .frame(height: 32)
-            .yapCameraGlass(in: Capsule())
-            .accessibilityElement(children: .ignore)
-            .accessibilityLabel(context.statusAccessibilityLabel ?? "Recording")
-            .accessibilityIdentifier("camera_recording_pill")
         }
     }
 
-    // MARK: Controls
+    // MARK: Message
 
-    private var controls: some View {
-        VStack(spacing: 12) {
-            if let failureMessage {
-                Text(failureMessage)
-                    .font(.footnote.weight(.medium))
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 6)
-                    .yapCameraGlass(in: Capsule())
-                    .accessibilityIdentifier("camera_failure_message")
-            } else if isShowingNotice {
-                noticePill
-                    .transition(.move(edge: .bottom).combined(with: .opacity))
-            } else {
-                Text(mode.hint(useRealPhotoDayCovers: model.settings.useRealPhotoDayCovers))
-                    .font(.footnote)
-                    .foregroundStyle(.white.opacity(0.85))
-                    .shadow(color: .black.opacity(0.5), radius: 3, y: 1)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.8)
-                    .accessibilityIdentifier("camera_mode_hint")
-            }
-            if camera.state == .running, camera.position == .back, camera.lensOptions.count >= 2 {
-                lensPicker
-                    .transition(.opacity)
-            }
-            modePills
-            shutterRow
+    /// One line or one pill above the deck: what went wrong, "Saved" with Undo, or what
+    /// the shutter does in this mode.
+    @ViewBuilder
+    private var message: some View {
+        if let failureMessage {
+            Text(failureMessage)
+                .font(.footnote.weight(.medium))
+                .foregroundStyle(.white)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .yapCameraGlass(in: Capsule())
+                .accessibilityIdentifier("camera_failure_message")
+        } else if isShowingNotice {
+            noticePill
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+        } else {
+            Text(hint)
+                .font(.footnote.weight(.medium))
+                .foregroundStyle(.white)
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                // Dark of its own: what is behind it is, often as not, a whiteboard.
+                .background(Color.black.opacity(0.62), in: Capsule())
+                .padding(.horizontal, 16)
+                .accessibilityIdentifier("camera_mode_hint")
         }
-        .padding(.bottom, 18)
-        .animation(.easeOut(duration: 0.18), value: camera.lensOptions)
+    }
+
+    /// What a photo taken now turns into. Set to Video: that a clip has no sound, when it
+    /// has none, or where it is kept.
+    private var hint: String {
+        guard camera.media == .video else {
+            return mode.hint(useRealPhotoDayCovers: model.settings.useRealPhotoDayCovers)
+        }
+        if let silent = YapClipAudio.notice(for: camera.clipAudio) {
+            return silent
+        }
+        return model.activeMeeting != nil ? "A clip is kept with this meeting, on this iPhone" : "A clip is kept in your Ambient timeline, on this iPhone"
     }
 
     // MARK: Saved, Undo
@@ -920,155 +1370,29 @@ struct YapCameraCaptureView: View {
         }
     }
 
-    /// Undo: the photo that was just saved is gone again, from this iPhone and, when it
-    /// went there, from the Mac.
+    /// Undo: the photo or the clip that was just saved is gone again, from this iPhone
+    /// and, when it went there, from the Mac.
     private func undo(_ moment: YapVisualMoment) {
         noticeDismissal?.cancel()
         visual.undoCapture(moment)
+        takenCount = max(0, takenCount - 1)
         YapHaptics.medium()
         show(.undone, for: YapCaptureUndo.undoneDuration)
-        AccessibilityNotification.Announcement("Photo undone").post()
-    }
-
-    // MARK: Lens Picker
-
-    /// The stops of the back camera on one small strip of glass: `.5`, `1`, `2`, `3` or
-    /// `5`. The one the camera is on is filled and says the zoom as it is right now, so
-    /// `1×`, or `1.4×` after a pinch.
-    private var lensPicker: some View {
-        let zoom = Double(camera.currentRawZoom)
-        let activeID = camera.zoomSetup.activeLensID(forRawZoom: zoom)
-        return HStack(spacing: 4) {
-            ForEach(camera.lensOptions) { option in
-                let isActive = option.id == activeID
-                Button {
-                    YapHaptics.light()
-                    camera.selectLens(option)
-                } label: {
-                    Text(camera.zoomSetup.title(for: option, rawZoom: zoom))
-                        .font(.system(size: isActive ? 12.5 : 12, weight: isActive ? .bold : .semibold, design: .rounded))
-                        .monospacedDigit()
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.7)
-                        .foregroundStyle(isActive ? Color.black : Color.white)
-                        .frame(width: 34, height: 34)
-                        .background(isActive ? Color.white : Color.white.opacity(0.14), in: Circle())
-                        .contentShape(Circle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("\(option.label) times zoom")
-                .accessibilityValue(isActive ? camera.zoomSetup.title(for: option, rawZoom: zoom) : "")
-                .accessibilityAddTraits(isActive ? [.isSelected] : [])
-                .accessibilityIdentifier("camera_lens_\(option.label)")
-            }
-        }
-        .padding(4)
-        .yapCameraGlass(in: Capsule())
-        .animation(.easeOut(duration: 0.15), value: activeID)
-        .accessibilityElement(children: .contain)
-        .accessibilityIdentifier("camera_lens_picker")
-    }
-
-    /// Monochrome pills on one strip of glass: the selected one is filled. Centered when
-    /// they fit, and scrolling when larger text makes them wider than the screen.
-    private var modePills: some View {
-        ViewThatFits(in: .horizontal) {
-            pillStrip
-            ScrollView(.horizontal, showsIndicators: false) {
-                pillStrip
-            }
-        }
-        .animation(.easeOut(duration: 0.18), value: mode)
-    }
-
-    private var pillStrip: some View {
-        HStack(spacing: 4) {
-            ForEach(YapCameraMode.allCases) { item in
-                let isSelected = item == mode
-                Button {
-                    guard mode != item else { return }
-                    YapHaptics.light()
-                    mode = item
-                } label: {
-                    Text(item.title)
-                        .font(.subheadline.weight(isSelected ? .semibold : .medium))
-                        .foregroundStyle(isSelected ? Color.black : Color.white)
-                        .lineLimit(1)
-                        .fixedSize()
-                        .padding(.horizontal, 13)
-                        .frame(height: 34)
-                        .background(isSelected ? Color.white : Color.clear, in: Capsule())
-                        .contentShape(Capsule())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(item.accessibilityTitle)
-                .accessibilityAddTraits(isSelected ? [.isSelected] : [])
-                .accessibilityIdentifier("camera_mode_\(item.rawValue)")
-            }
-        }
-        .padding(4)
-        .yapCameraGlass(in: Capsule())
-        .padding(.horizontal, 16)
-    }
-
-    private var shutterRow: some View {
-        HStack {
-            lastCaptureButton
-                .frame(maxWidth: .infinity)
-
-            Button(action: shoot) {
-                ZStack {
-                    Circle()
-                        .strokeBorder(.white, lineWidth: 4)
-                        .frame(width: 76, height: 76)
-                    Circle()
-                        .fill(.white)
-                        .frame(width: 62, height: 62)
-                        .scaleEffect(camera.isCapturing || isSaving ? 0.86 : 1)
-                }
-            }
-            .buttonStyle(YapShutterButtonStyle())
-            .disabled(camera.state != .running)
-            .opacity(camera.state == .running ? 1 : 0.35)
-            .accessibilityLabel("Take Photo")
-            .accessibilityHint("Saves a \(mode.accessibilityTitle.lowercased()) photo")
-            .accessibilityIdentifier("camera_shutter_button")
-
-            Color.clear
-                .frame(width: 52, height: 52)
-                .frame(maxWidth: .infinity)
-        }
-        .padding(.horizontal, 24)
-        .animation(.easeOut(duration: 0.12), value: camera.isCapturing)
-    }
-
-    /// The last photo taken, as in Camera: tap it to see it at full size.
-    @ViewBuilder
-    private var lastCaptureButton: some View {
-        if let last = visual.moments.first {
-            Button {
-                viewing = last
-            } label: {
-                YapVisualThumbnail(moment: last, side: 52, cornerRadius: 10)
-                    .overlay {
-                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .strokeBorder(.white.opacity(0.7), lineWidth: 1)
-                    }
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Last Photo")
-            .accessibilityIdentifier("camera_last_capture")
-        } else {
-            Color.clear.frame(width: 52, height: 52)
-        }
+        AccessibilityNotification.Announcement(moment.isVideo ? "Clip undone" : "Photo undone").post()
     }
 
     // MARK: Shooting
 
-    /// The on-screen shutter, a volume button or the Camera Control.
+    /// The on-screen shutter, a volume button or the Camera Control. Set to Video it
+    /// starts a clip, and the next press ends it.
     private func shoot() {
         // A volume button pressed while a photo is open at full size is not a shutter.
-        guard camera.state == .running, !camera.isCapturing, viewing == nil else { return }
+        guard camera.isOperable, viewing == nil else { return }
+        guard camera.media == .photo else {
+            toggleRecording()
+            return
+        }
+        guard !camera.isCapturing else { return }
         // A caption still being dictated belongs to the photo before this one.
         visual.finishVoiceCaption()
         failureMessage = nil
@@ -1097,6 +1421,7 @@ struct YapCameraCaptureView: View {
             let moment = await visual.capture(photoData: photoData, kind: kind)
             isSaving = false
             if let moment {
+                takenCount += 1
                 // Saved already. The pill takes the place of the one for the photo before.
                 show(
                     .saved(id: moment.id, destination: destination),
@@ -1110,21 +1435,72 @@ struct YapCameraCaptureView: View {
             }
         }
     }
-}
 
-private struct YapShutterButtonStyle: ButtonStyle {
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .scaleEffect(configuration.isPressed ? 0.94 : 1)
-            .animation(.easeOut(duration: 0.1), value: configuration.isPressed)
+    // MARK: Recording a Clip
+
+    private func toggleRecording() {
+        if camera.isRecording {
+            YapHaptics.medium()
+            camera.stopRecording()
+            return
+        }
+        guard !camera.isSwitchingMedia, !isSaving else { return }
+        visual.finishVoiceCaption()
+        failureMessage = nil
+        // The pill for the photo before would sit over a clip it has nothing to do with.
+        noticeDismissal?.cancel()
+        notice = nil
+        let kind = YapVisualCaptureService.clipKind(for: mode.kind)
+        // Where it is kept is what is being recorded as the clip begins.
+        let destination = visual.clipDestinationLabel(for: kind)
+        let meetingId = model.activeMeeting?.id
+        YapHaptics.medium()
+        AccessibilityNotification.Announcement("Recording").post()
+        camera.startRecording { clip in
+            guard let clip else {
+                failureMessage = "That clip didn't come out. Try again."
+                YapHaptics.warning()
+                finishClosing()
+                return
+            }
+            save(clip, kind: kind, meetingId: meetingId, destination: destination)
+        }
+    }
+
+    private func save(_ clip: YapRecordedClip, kind: YapVisualMomentKind, meetingId: UUID?, destination: String?) {
+        isSaving = true
+        Task { @MainActor in
+            let moment = await visual.capture(clip: clip, kind: kind, meetingId: meetingId)
+            isSaving = false
+            if let moment {
+                takenCount += 1
+                show(
+                    .saved(id: moment.id, destination: destination),
+                    for: YapCaptureUndo.savedDuration(voiceOverRunning: UIAccessibility.isVoiceOverRunning)
+                )
+                YapHaptics.light()
+                AccessibilityNotification.Announcement("Clip saved").post()
+            } else {
+                failureMessage = "That clip couldn't be saved."
+                YapHaptics.warning()
+            }
+            finishClosing()
+        }
+    }
+
+    /// Close was pressed while a clip was recording: it is saved now, and the camera goes.
+    private func finishClosing() {
+        guard closesAfterClip else { return }
+        closesAfterClip = false
+        dismiss()
     }
 }
 
 // MARK: - Saved, Undo
 
-/// What the pill above the lens picker is saying.
+/// What the pill above the deck is saying.
 private enum YapCaptureNotice: Equatable {
-    /// The photo that was just saved, and where it went (`Meeting & Mac Ambient`).
+    /// The photo or clip that was just saved, and where it went (`Meeting & Mac Ambient`).
     case saved(id: UUID, destination: String?)
     case undone
 }
@@ -1146,7 +1522,19 @@ private struct YapCaptureUndoPill: View {
                 YapVisualThumbnail(moment: moment, side: 38, cornerRadius: 9)
             }
             .buttonStyle(.plain)
-            .accessibilityLabel("View Photo")
+            .overlay(alignment: .bottomTrailing) {
+                if moment.isVideo {
+                    Image(systemName: "video.fill")
+                        .font(.system(size: 8, weight: .bold))
+                        .foregroundStyle(.white)
+                        .frame(width: 16, height: 16)
+                        .background(Color.black.opacity(0.7), in: Circle())
+                        .offset(x: 3, y: 3)
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
+                }
+            }
+            .accessibilityLabel(moment.isVideo ? "View Clip" : "View Photo")
             .accessibilityHint("Add a caption, set it as the Vibes cover, or delete it")
             .accessibilityIdentifier("camera_undo_thumbnail")
 
@@ -1175,7 +1563,7 @@ private struct YapCaptureUndoPill: View {
             }
             .buttonStyle(.plain)
             .padding(.leading, 4)
-            .accessibilityHint("Deletes the photo that was just taken")
+            .accessibilityHint(moment.isVideo ? "Deletes the clip that was just taken" : "Deletes the photo that was just taken")
             .accessibilityIdentifier("camera_undo_button")
         }
         .foregroundStyle(.white)
@@ -1209,7 +1597,92 @@ struct YapCameraCaptureHost: ViewModifier {
 // MARK: - Simulator Sample
 
 #if DEBUG && targetEnvironment(simulator)
+/// What the Simulator's camera looks at: the drawn whiteboard the shutter takes.
+private struct YapCameraSampleScene: View {
+    @State private var image: UIImage?
+
+    var body: some View {
+        ZStack {
+            Color(white: 0.1)
+            if let image {
+                // All of it, in the part of the screen the deck leaves free.
+                Image(uiImage: image)
+                    .resizable()
+                    .scaledToFit()
+                    .padding(.bottom, 170)
+            }
+            // The light falls off towards the edges, as it does through a lens.
+            RadialGradient(colors: [.clear, .black.opacity(0.45)], center: .center, startRadius: 160, endRadius: 520)
+        }
+        .clipped()
+        .task {
+            image = UIImage(data: YapCameraSample.whiteboardPhoto())
+        }
+        .accessibilityLabel("Sample whiteboard")
+    }
+}
+
 enum YapCameraSample {
+    /// A few seconds of that whiteboard as a movie, as the camera would leave a clip: in
+    /// the temporary directory. `nil` when it could not be written.
+    static func clip(seconds: Double) async -> URL? {
+        let width = 960
+        let height = 720
+        let framesPerSecond: Int32 = 5
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("yap-clip-\(UUID().uuidString).mov")
+        guard let source = UIImage(data: whiteboardPhoto())?.cgImage,
+              let writer = try? AVAssetWriter(outputURL: url, fileType: .mov) else { return nil }
+        let input = AVAssetWriterInput(mediaType: .video, outputSettings: [
+            AVVideoCodecKey: AVVideoCodecType.h264,
+            AVVideoWidthKey: width,
+            AVVideoHeightKey: height
+        ])
+        let adaptor = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: input, sourcePixelBufferAttributes: [
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32ARGB,
+            kCVPixelBufferWidthKey as String: width,
+            kCVPixelBufferHeightKey as String: height
+        ])
+        guard writer.canAdd(input) else { return nil }
+        writer.add(input)
+        guard writer.startWriting() else { return nil }
+        writer.startSession(atSourceTime: .zero)
+
+        var made: CVPixelBuffer?
+        CVPixelBufferCreate(kCFAllocatorDefault, width, height, kCVPixelFormatType_32ARGB, [
+            kCVPixelBufferCGImageCompatibilityKey: true,
+            kCVPixelBufferCGBitmapContextCompatibilityKey: true
+        ] as CFDictionary, &made)
+        guard let frame = made else { return nil }
+        CVPixelBufferLockBaseAddress(frame, [])
+        if let context = CGContext(
+            data: CVPixelBufferGetBaseAddress(frame), width: width, height: height, bitsPerComponent: 8,
+            bytesPerRow: CVPixelBufferGetBytesPerRow(frame), space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.noneSkipFirst.rawValue
+        ) {
+            context.draw(source, in: CGRect(x: 0, y: 0, width: width, height: height))
+        }
+        CVPixelBufferUnlockBaseAddress(frame, [])
+
+        let frames = max(2, Int(seconds * Double(framesPerSecond)))
+        for index in 0..<frames {
+            while !input.isReadyForMoreMediaData {
+                try? await Task.sleep(for: .milliseconds(5))
+            }
+            guard adaptor.append(frame, withPresentationTime: CMTime(value: CMTimeValue(index), timescale: framesPerSecond)) else {
+                break
+            }
+        }
+        input.markAsFinished()
+        writer.endSession(atSourceTime: CMTime(value: CMTimeValue(frames), timescale: framesPerSecond))
+        await writer.finishWriting()
+        guard writer.status == .completed else {
+            try? FileManager.default.removeItem(at: url)
+            return nil
+        }
+        return url
+    }
+
     /// A whiteboard drawn in code, as the JPEG a camera would hand over.
     static func whiteboardPhoto() -> Data {
         let size = CGSize(width: 2_000, height: 1_500)

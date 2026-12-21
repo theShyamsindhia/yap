@@ -454,6 +454,10 @@ final class YapAppModel: ObservableObject {
         notifier.activate()
         vibes.attach(to: self)
         YapVisualCaptureService.shared.attach(to: self)
+        YapDeckMeter.shared.attach(to: self)
+        // Audio kept for a meeting that is no longer here goes, and the oldest when
+        // there is too much of it.
+        YapMeetingAudioRecorder.shared.prune(meetings: Set(meetings.map(\.id)))
         library.attach(to: self)
         setupWidgetReloads()
 
@@ -2314,6 +2318,11 @@ final class YapAppModel: ObservableObject {
         )
         // Every utterance cut from now on is this meeting's. The one being said right
         // now, to Ambient Listening, is cut here and stays Ambient's.
+        // Its audio is kept for its page to play back when that is switched on. Set
+        // up before the first buffer is the meeting's.
+        if settings.keepMeetingAudio {
+            YapMeetingAudioRecorder.shared.begin(meeting: meeting.id)
+        }
         speechService.setCaptureMeeting(meeting.id)
         // Its speakers are told apart from the first sentence on. The speaker model, if
         // this iPhone has it, is loaded now, off the main thread, so it is there before
@@ -2376,6 +2385,9 @@ final class YapAppModel: ObservableObject {
         // What was being said is cut here and handed over as this meeting's last
         // utterance. Nothing said after this is.
         speechService.setCaptureMeeting(nil)
+        // And its audio ends here with it.
+        YapMeetingAudioRecorder.shared.end(meeting: meeting.id)
+        YapMeetingAudioRecorder.shared.prune(meetings: Set(meetings.map(\.id)))
         stopConversationCaptureIfIdle()
 
         finishingMeeting = FinishingMeeting(meeting: meeting, clock: stoppedClock, waveform: meetingWaveform.bars)
@@ -2819,6 +2831,7 @@ final class YapAppModel: ObservableObject {
         bookmarks = store.loadBookmarks()
         YapWidgetReloader.shared.note(.bookmarksChanged)
         deleteTurns(turns.filter { $0.sessionId == uuid })
+        YapMeetingAudioRecorder.shared.remove(meeting: uuid)
         // And the cover composed for it, last and at once: by now nothing lists the
         // meeting, so no cover is asked for after this, and one asked for before it
         // (while the lines above were taking the meeting apart, or still being drawn)
@@ -2878,10 +2891,35 @@ final class YapAppModel: ObservableObject {
         #else
         level = speechService.takeAmbientLevel()
         #endif
+        // The hardware decks draw the same reading.
+        YapDeckMeter.shared.noteMeetingLevel(level, elapsed: meetingElapsed() ?? 0)
+        #if targetEnvironment(simulator)
+        simulateMeetingAudio(level: level)
+        #endif
         if meetingWaveform.ingest(level: level, at: ProcessInfo.processInfo.systemUptime) {
             refreshLiveActivity()
         }
     }
+
+    #if targetEnvironment(simulator)
+    /// The Simulator has no microphone, so a meeting there has no audio to keep. It is
+    /// given a hum that rises and falls with the scripted level, through the same
+    /// recorder a microphone's audio goes through, so that keeping a meeting's audio and
+    /// playing it back can be tried here.
+    private func simulateMeetingAudio(level: Double) {
+        guard let meeting = activeMeeting?.id else { return }
+        let rate = YapMeetingAudioFiles.sampleRate
+        let count = Int(rate * YapDeckMeter.interval)
+        let start = simulatedMeetingTicks * count
+        let samples = (0..<count).map { index -> Float in
+            let time = Double(start + index) / rate
+            return Float(sin(2 * .pi * 196 * time) * 0.18 * level)
+        }
+        samples.withUnsafeBufferPointer { buffer in
+            YapMeetingAudioRecorder.shared.append(buffer, meeting: meeting)
+        }
+    }
+    #endif
 
     /// Starts taking in the conversation for Ambient Listening or a meeting. On an iPhone
     /// that is the microphone, cut into utterances and transcribed on-device; the
@@ -3136,6 +3174,8 @@ final class YapAppModel: ObservableObject {
     func clearAmbientTurns() {
         store.clearTurns()
         store.clearBookmarks()
+        // What was said goes, and so does the sound of it.
+        YapMeetingAudioRecorder.shared.removeAll()
         turns = []
         bookmarks = []
         sampleMacMeetings = []
@@ -3204,6 +3244,46 @@ final class YapAppModel: ObservableObject {
 
     var canMarkMoment: Bool {
         activeMeeting != nil || isAmbientListening
+    }
+
+    /// Marks a place in a saved meeting, from its scrub platter: `offset` seconds into
+    /// it. The meeting being recorded is marked as it goes, not here.
+    @discardableResult
+    func markMeeting(id: String, atOffset offset: TimeInterval) -> YapMomentBookmark? {
+        guard let uuid = YapMeetingLibrary.sessionID(fromLocalID: id), activeMeeting?.id != uuid,
+              let meeting = meetings.first(where: { $0.id == uuid }), offset.isFinite else { return nil }
+        let offset = max(0, offset)
+        // A mark already at this place is the mark: pressing twice does not make two.
+        if let existing = bookmarks.first(where: { $0.sessionId == uuid && abs($0.offsetSeconds - offset) < 1 }) {
+            return existing
+        }
+        let bookmark = YapMomentBookmark(
+            timestamp: meeting.startedAt.addingTimeInterval(offset),
+            source: .meeting,
+            sessionId: uuid,
+            offsetSeconds: offset
+        )
+        store.appendBookmark(bookmark)
+        bookmarks = store.loadBookmarks()
+        YapWidgetReloader.shared.note(.bookmarksChanged)
+        YapHaptics.light()
+        return bookmark
+    }
+
+    // MARK: - Hardware Deck Style
+
+    /// Which hardware the decks are drawn as. Saved at once, and every deck on screen
+    /// follows: they read it off `settings`.
+    func setHardwareDeckStyle(_ style: YapHardwareDeckStyle) {
+        guard settings.hardwareDeckStyle != style else { return }
+        settings.hardwareDeckStyle = style
+        saveSettings()
+        yapLog(.app, "deck.style", ["style": style.rawValue])
+    }
+
+    /// The housing every deck is drawn as right now.
+    var deck: YapDeck {
+        YapDeck(settings.hardwareDeckStyle)
     }
 
     /// When Ambient Listening was turned on; `nil` while it is off.

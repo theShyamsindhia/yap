@@ -28,6 +28,11 @@ struct AmbientMomentDrawer: View {
     let unlockedSession: UnlockedAmbientSession?
     /// Pre-checked audio-on-disk status from the parent timeline (nil = assume available until load fails).
     var hasAudioOnDisk: Bool? = nil
+    /// Photos a paired iPhone took during this moment, set into the transcript where they were
+    /// taken. Empty for a moment that is locked.
+    var photos: [AmbientSyncedPhoto] = []
+    /// Opens one of those photos large.
+    var onOpenPhoto: (AmbientSyncedPhoto) -> Void = { _ in }
     let onLockNow: (() -> Void)?
     let onLockWithTouchID: (() -> Void)?
     let onForget: () -> Void
@@ -66,7 +71,14 @@ struct AmbientMomentDrawer: View {
     private var directory: URL { URL(fileURLWithPath: moment.record.directoryPath, isDirectory: true) }
 
     private var derivedKey: String {
-        "\(moment.id)|\(revision)|\(doc == nil ? 0 : 1)|\(cues.count)|\(allCues.count)|\(quotes.count)|\(profiles.count)|\(scheme == .dark ? "d" : "l")"
+        "\(moment.id)|\(revision)|\(doc == nil ? 0 : 1)|\(cues.count)|\(allCues.count)|\(quotes.count)|\(profiles.count)|\(scheme == .dark ? "d" : "l")|\(Self.photoKey(photos))"
+    }
+
+    /// Changes when a photo arrives, leaves or is edited (an edit arrives under a new id).
+    static func photoKey(_ photos: [AmbientSyncedPhoto]) -> String {
+        var hasher = Hasher()
+        for photo in photos { hasher.combine(photo.id) }
+        return "\(photos.count).\(hasher.finalize())"
     }
 
     private var derived: Derived {
@@ -83,9 +95,10 @@ struct AmbientMomentDrawer: View {
         guard let doc else { cache = nil; return }
         let key = derivedKey
         let moment = moment, cues = cues, allCues = allCues, quotes = quotes, revision = revision
+        let photos = photos
         let result = await PageLoading.run {
             Self.makeDerived(doc: doc, key: key, moment: moment, cues: cues, allCues: allCues,
-                             quotes: quotes, revision: revision)
+                             quotes: quotes, revision: revision, photos: photos)
         }
         guard !Task.isCancelled else { return }
         var ready = result
@@ -100,12 +113,13 @@ struct AmbientMomentDrawer: View {
 
     nonisolated private static func makeDerived(
         doc: MeetingTranscriptDocument, key: String, moment: AmbientTimelineMoment,
-        cues: [AmbientTimelineCue], allCues: [AmbientTimelineCue], quotes: [MeetingMoment], revision: Int
+        cues: [AmbientTimelineCue], allCues: [AmbientTimelineCue], quotes: [MeetingMoment], revision: Int,
+        photos: [AmbientSyncedPhoto] = []
     ) -> Derived {
         let clock = AmbientMomentClock(doc: doc, fallbackDuration: moment.durationSeconds)
         let runs = AmbientTimelineStore.soundRuns(for: doc, sessionStart: moment.start, cues: allCues)
         let lines = AmbientTimelineStore.transcriptLines(
-            doc: doc, runs: runs, cues: cues, sessionStart: moment.start, clock: clock)
+            doc: doc, runs: runs, cues: cues, sessionStart: moment.start, clock: clock, photos: photos)
         let speakerList = AmbientSpeakerInfo.list(for: doc)
         let tagged = doc.segments.reduce(0) { $0 + ($1.moodEmotion == nil ? 0 : 1) }
         return Derived(
@@ -362,6 +376,14 @@ struct AmbientMomentDrawer: View {
                             }
                         }
                     )
+                case .photo(let photo, let time):
+                    AmbientInlinePhotoRow(
+                        photo: photo,
+                        timeLabel: AmbientFormat.clock(clock.display(time)),
+                        previewImage: store.ambientPreview?.photoImages[photo.id],
+                        onOpen: { onOpenPhoto(photo) }
+                    )
+                    .id("photo-\(moment.id)-\(photo.id)")
                 }
             }
             if !showAllTurns, derived.turnCount > Self.turnLimit {
@@ -375,8 +397,9 @@ struct AmbientMomentDrawer: View {
         }
     }
 
-    /// Lines up to and including the `turns`-th spoken turn.
-    private static func prefix(_ lines: [AmbientTranscriptLine], turns: Int) -> [AmbientTranscriptLine] {
+    /// Lines up to and including the `turns`-th spoken turn. A moment with no spoken turn at all
+    /// (only a photo, a sound, a cue) shows every line: there is no turn to stop at.
+    static func prefix(_ lines: [AmbientTranscriptLine], turns: Int) -> [AmbientTranscriptLine] {
         var seen = 0
         var out: [AmbientTranscriptLine] = []
         for line in lines {
@@ -492,10 +515,14 @@ struct AmbientMomentDrawer: View {
     private func copy() {
         let text: String
         if let doc {
-            text = doc.segments
-                .filter { !$0.isPeerMuted && !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-                .map { "\(doc.resolvedLabel(for: $0.speakerId)): \($0.text)" }
-                .joined(separator: "\n")
+            // Photos sit where they were taken: `[Photo 2:00 PM] …` between the turns.
+            text = AmbientTimelineStore.transcriptCopy(
+                doc: doc,
+                segments: doc.segments.filter {
+                    !$0.isPeerMuted && !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                },
+                photos: photos, sessionStart: moment.start,
+                clock: AmbientMomentClock(doc: doc, fallbackDuration: moment.durationSeconds))
         } else {
             text = moment.record.previewText
         }

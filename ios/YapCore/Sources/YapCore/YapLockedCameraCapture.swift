@@ -193,10 +193,10 @@ public struct YapLockedCaptureSessionGate: Equatable, Sendable {
     public init() {}
 
     /// One folder, however its URL is spelled: with a trailing slash or without, through
-    /// `.` and `..` or not. An import takes the key once and uses it throughout, so the
+    /// `.`, `..` or a symlink. An import takes the key once and uses it throughout, so the
     /// folder being deleted under it changes nothing.
     public static func key(for directory: URL) -> String {
-        var path = directory.standardizedFileURL.path
+        var path = directory.resolvingSymlinksInPath().standardizedFileURL.path
         while path.count > 1, path.hasSuffix("/") {
             path.removeLast()
         }

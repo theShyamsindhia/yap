@@ -1747,6 +1747,41 @@ final class YapBuild9KeyboardCameraTests: XCTestCase {
     }
 
     @MainActor
+    func testSymlinkAndRealPathShareOneSessionGateDuringConcurrentImport() async throws {
+        let base = FileManager.default.temporaryDirectory
+            .appendingPathComponent("yap-locked-symlink-\(UUID().uuidString)", isDirectory: true)
+        let realFolder = base.appendingPathComponent("real-session", isDirectory: true)
+        let symlinkFolder = base.appendingPathComponent("symlink-session", isDirectory: true)
+        try FileManager.default.createDirectory(at: realFolder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: base) }
+        try FileManager.default.createSymbolicLink(at: symlinkFolder, withDestinationURL: realFolder)
+
+        XCTAssertEqual(
+            YapLockedCaptureSessionGate.key(for: realFolder),
+            YapLockedCaptureSessionGate.key(for: symlinkFolder)
+        )
+
+        let photo = YapLockedCaptureFile(kind: .whiteboard, meetingId: UUID())
+        let rig = LockedCameraRig([photo])
+        rig.holdsReads = true
+
+        let first = Task { @MainActor in await rig.intake.importSession(at: realFolder) }
+        await rig.waitForRead()
+        XCTAssertTrue(rig.intake.isImporting(symlinkFolder))
+
+        // A concurrent import via the symlink sees the same gate and does not hand the folder back early.
+        await rig.intake.importSession(at: symlinkFolder)
+        XCTAssertEqual(rig.events, ["read began"])
+
+        rig.releaseRead()
+        await first.value
+        XCTAssertEqual(rig.events, ["read began", "read ended", "handed back"])
+        XCTAssertEqual(rig.filed[photo.id], .some(photo.meetingId))
+        XCTAssertFalse(rig.intake.isImporting(realFolder))
+        XCTAssertFalse(rig.intake.isImporting(symlinkFolder))
+    }
+
+    @MainActor
     func testAPhotoThatArrivesDuringAnImportGoesInBeforeTheFolderIsHandedBack() async {
         let first = YapLockedCaptureFile(kind: .whiteboard, capturedAt: Date(timeIntervalSince1970: 1_766_000_000))
         let second = YapLockedCaptureFile(kind: .slide, capturedAt: Date(timeIntervalSince1970: 1_766_000_030))

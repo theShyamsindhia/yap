@@ -182,6 +182,10 @@ public struct YapPairedMac: Codable, Equatable, Identifiable, Sendable {
     /// `/v1/remote/status`. `nil` for a Mac that has not said. `id` above is this iPhone's
     /// id for the pairing and never leaves it.
     public var remoteMacId: String?
+    /// The symbol the user chose for this Mac, one of `YapDeviceIconCatalog.all`. `nil`
+    /// until they choose: its name decides then (`resolvedIconSymbolName`). It is this
+    /// iPhone's own way of telling its Macs apart, and is never sent to the Mac.
+    public var iconSymbolName: String?
 
     public init(
         id: UUID = UUID(),
@@ -202,7 +206,8 @@ public struct YapPairedMac: Codable, Equatable, Identifiable, Sendable {
         lastWorkingEndpoint: YapSyncEndpoint? = nil,
         lastServerTime: Double = 0,
         lastPushedAt: Double? = nil,
-        remoteMacId: String? = nil
+        remoteMacId: String? = nil,
+        iconSymbolName: String? = nil
     ) {
         self.id = id
         self.macName = macName
@@ -223,13 +228,14 @@ public struct YapPairedMac: Codable, Equatable, Identifiable, Sendable {
         self.lastServerTime = lastServerTime
         self.lastPushedAt = lastPushedAt
         self.remoteMacId = remoteMacId
+        self.iconSymbolName = YapDeviceIconCatalog.validated(iconSymbolName)
     }
 
     // `token` is left out on purpose: see the property.
     private enum CodingKeys: String, CodingKey {
         case id, macName, bonjourServiceName, bonjourDomain, lastHost, port, manualHost, manualPort
         case autoFilledTailscaleHost, pairedAt, lastSyncedAt, capabilities, isPrimarySync, computeEnabled
-        case lastWorkingEndpoint, lastServerTime, lastPushedAt, remoteMacId
+        case lastWorkingEndpoint, lastServerTime, lastPushedAt, remoteMacId, iconSymbolName
     }
 
     public init(from decoder: Decoder) throws {
@@ -255,6 +261,9 @@ public struct YapPairedMac: Codable, Equatable, Identifiable, Sendable {
         lastServerTime = (try? c.decodeIfPresent(Double.self, forKey: .lastServerTime)) ?? 0
         lastPushedAt = try? c.decodeIfPresent(Double.self, forKey: .lastPushedAt)
         remoteMacId = try? c.decodeIfPresent(String.self, forKey: .remoteMacId)
+        // A record from before the picker has none. One that names a symbol this build
+        // does not offer reads as "not chosen" too, and the name decides.
+        iconSymbolName = YapDeviceIconCatalog.validated(try? c.decodeIfPresent(String.self, forKey: .iconSymbolName))
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -277,6 +286,7 @@ public struct YapPairedMac: Codable, Equatable, Identifiable, Sendable {
         try c.encode(lastServerTime, forKey: .lastServerTime)
         try c.encodeIfPresent(lastPushedAt, forKey: .lastPushedAt)
         try c.encodeIfPresent(remoteMacId, forKey: .remoteMacId)
+        try c.encodeIfPresent(iconSymbolName, forKey: .iconSymbolName)
     }
 
     /// Takes the id a Mac gave for itself. Blank is no id; returns whether it changed.

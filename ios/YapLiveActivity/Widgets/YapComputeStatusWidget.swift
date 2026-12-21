@@ -130,7 +130,7 @@ private struct YapComputeStatusWords {
 
     /// Where voice goes: a computer, or the chip in this device.
     var routeSymbol: String {
-        snapshot.usesComputer ? Self.computerSymbol : Self.deviceSymbol
+        snapshot.usesComputer ? (snapshot.routeComputerSymbolName ?? Self.computerSymbol) : Self.deviceSymbol
     }
 
     var focusSymbol: String {
@@ -395,7 +395,7 @@ struct YapComputeStatusWidgetView: View {
 
     private func computerRow(_ computer: YapWidgetComputerRow) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: 6) {
-            Image(systemName: computer.isPrimary ? "star.fill" : YapComputeStatusWords.computerSymbol)
+            Image(systemName: computer.isPrimary ? "star.fill" : computer.symbolName)
                 .font(.caption2.weight(.semibold))
                 .foregroundStyle(.secondary)
                 .frame(width: 14)

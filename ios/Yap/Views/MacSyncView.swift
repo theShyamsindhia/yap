@@ -88,7 +88,7 @@ struct MacSyncView: View {
                                     .foregroundStyle(.secondary)
                             }
                         } icon: {
-                            Image(systemName: YapMacSymbol.name(forName: remote.macName))
+                            Image(systemName: remote.resolvedIconSymbolName)
                                 .foregroundStyle(.secondary)
                         }
                     }
@@ -293,7 +293,7 @@ struct PairedMacRow: View {
 
     var body: some View {
         HStack(spacing: 12) {
-            Image(systemName: YapMacSymbol.name(for: mac))
+            Image(systemName: mac.resolvedIconSymbolName)
                 .font(.title3)
                 .foregroundStyle(.secondary)
                 .frame(width: 30)
@@ -323,23 +323,6 @@ struct PairedMacRow: View {
         case (false, true): return "Compute"
         case (false, false): return "Paired"
         }
-    }
-}
-
-/// The symbol for a Mac, going by what its name says it is.
-enum YapMacSymbol {
-    static func name(for mac: YapPairedMac) -> String {
-        name(forName: "\(mac.macName) \(mac.capabilities?.macModel ?? "")")
-    }
-
-    /// For a Mac known only by the name it goes by on the network.
-    static func name(forName name: String) -> String {
-        let text = name.lowercased()
-        if text.contains("macbook") || text.contains("laptop") { return "laptopcomputer" }
-        if text.contains("studio") { return "macstudio" }
-        if text.contains("mini") { return "macmini" }
-        if text.contains("mac pro") { return "macpro.gen3" }
-        return "desktopcomputer"
     }
 }
 
@@ -469,6 +452,18 @@ struct PairedMacDetailView: View {
         }
 
         Section {
+            PairedMacIconPicker(selection: mac.resolvedIconSymbolName) { icon in
+                guard icon.symbolName != mac.resolvedIconSymbolName || mac.iconSymbolName == nil else { return }
+                sync.setIcon(icon.symbolName, for: mac.id)
+                YapHaptics.light()
+            }
+        } header: {
+            Text("Icon")
+        } footer: {
+            Text("Shown wherever this Mac appears in Yap and on its Live Activity. In the Dynamic Island the icon stands for this Mac by itself.")
+        }
+
+        Section {
             if mac.isPrimarySync {
                 LabeledContent("Primary Sync & Auto-Paste") {
                     Image(systemName: "checkmark")
@@ -593,6 +588,56 @@ struct PairedMacDetailView: View {
     }
 }
 
+// MARK: - A Mac's Icon
+
+/// The icons a paired Mac can go by, to pick one from: four across, each with what it is
+/// called under it. The one in use is filled in.
+struct PairedMacIconPicker: View {
+    /// `YapPairedMac.resolvedIconSymbolName`: the one chosen, or the one the name suggests.
+    let selection: String
+    let onPick: (YapDeviceIcon) -> Void
+
+    private let columns = Array(repeating: GridItem(.flexible(), spacing: 8, alignment: .top), count: 4)
+
+    var body: some View {
+        LazyVGrid(columns: columns, spacing: 14) {
+            ForEach(YapDeviceIconCatalog.all) { icon in
+                let isSelected = icon.symbolName == selection
+                Button {
+                    onPick(icon)
+                } label: {
+                    VStack(spacing: 5) {
+                        Image(systemName: icon.symbolName)
+                            .font(.system(size: 20, weight: .medium))
+                            .foregroundStyle(isSelected ? Color(uiColor: .systemBackground) : YapTheme.textPrimary)
+                            .frame(width: 50, height: 50)
+                            .background(
+                                isSelected ? YapTheme.control : Color(uiColor: .tertiarySystemFill),
+                                in: Circle()
+                            )
+                        Text(icon.label)
+                            .font(.caption2)
+                            .fontWeight(isSelected ? .semibold : .regular)
+                            .foregroundStyle(isSelected ? YapTheme.textPrimary : YapTheme.textSecondary)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.8)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .contentShape(Rectangle())
+                }
+                // Each icon is a button of its own: a row of a form is one otherwise.
+                .buttonStyle(.plain)
+                .accessibilityLabel(icon.label)
+                .accessibilityAddTraits(isSelected ? .isSelected : [])
+                .accessibilityIdentifier("mac_detail_icon_\(icon.symbolName)")
+            }
+        }
+        .padding(.vertical, 6)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("mac_detail_icon_picker")
+    }
+}
+
 // MARK: - Finding a Mac
 
 /// A Mac that answered and can be paired with a PIN.
@@ -633,7 +678,7 @@ struct MacDiscoverySections: View {
                         connect(to: mac.endpoint)
                     } label: {
                         HStack {
-                            Label(mac.name, systemImage: YapMacSymbol.name(forName: mac.name))
+                            Label(mac.name, systemImage: YapDeviceIconCatalog.inferredSymbolName(forName: mac.name))
                                 .foregroundStyle(YapTheme.textPrimary)
                             Spacer()
                             Text(isPaired ? "Paired" : "Pair")

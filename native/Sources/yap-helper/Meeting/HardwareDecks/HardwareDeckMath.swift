@@ -27,13 +27,13 @@ enum RotaryScrubMath {
     /// Where `time` stands on a platter `duration` long: `0...360`, clamped at both ends. The
     /// very end reads 360, so a played-through sweep closes the circle.
     static func angle(forTime time: Double, duration: Double) -> Double {
-        guard duration > 0, time.isFinite else { return 0 }
+        guard duration.isFinite, duration > 0, time.isFinite else { return 0 }
         return min(1, max(0, time / duration)) * 360
     }
 
     /// The time a click at `degrees` asks for: `0..<duration`. Twelve o'clock is the start.
     static func time(forAngle degrees: Double, duration: Double) -> Double {
-        guard duration > 0 else { return 0 }
+        guard duration.isFinite, duration > 0 else { return 0 }
         return normalized(degrees) / 360 * duration
     }
 
@@ -41,7 +41,7 @@ enum RotaryScrubMath {
     /// has no gap between its end and its start, so this keeps the drag from jumping across it:
     /// dragged past twelve o'clock clockwise it stays at the end, and anticlockwise at the start.
     static func dragTime(toAngle degrees: Double, from previousTime: Double, duration: Double) -> Double {
-        guard duration > 0 else { return 0 }
+        guard duration.isFinite, duration > 0 else { return 0 }
         let previous = angle(forTime: previousTime, duration: duration)
         var delta = normalized(degrees) - previous.truncatingRemainder(dividingBy: 360)
         if delta > 180 { delta -= 360 }
@@ -92,7 +92,7 @@ enum RotaryScrubMath {
     static func place(
         _ pins: [Pin], duration: Double, minimumSeparation: Double = pinSeparation
     ) -> [PlacedPin] {
-        guard duration > 0 else { return [] }
+        guard duration.isFinite, duration > 0 else { return [] }
         let ordered = pins.sorted { $0.time != $1.time ? $0.time < $1.time : $0.id < $1.id }
         let anchors = ordered.map { min(359.5, angle(forTime: $0.time, duration: duration)) }
         let shown = spread(anchors, separation: separation(count: pins.count, preferred: minimumSeparation))
@@ -226,7 +226,7 @@ struct DeckLevelHistory: Equatable {
 enum DeckLevelMath {
     /// A level in `0...1` as decibels below full scale, floored at −60.
     static func decibels(_ level: Float) -> Int {
-        guard level > 0.001 else { return -60 }
+        guard level.isFinite, level > 0.001 else { return -60 }
         return max(-60, Int((20 * log10(Double(min(1, level)))).rounded()))
     }
 

@@ -11,7 +11,7 @@ private final class QuickCaptureFloatingPanel: NSPanel {
 
 /// Owns the floating Quick Capture panel. The camera runs only while the panel is open.
 final class QuickCaptureController {
-    static let panelSize = NSSize(width: 484, height: 676)
+    static let panelSize = NSSize(width: 484, height: 664)
     /// ⌥⌘C, while a Yap window is in front. It is not registered system-wide: Finder uses the
     /// same keys for Copy as Pathname.
     static let shortcutDisplay = "⌥⌘C"
@@ -148,9 +148,9 @@ struct QuickCaptureShortcutButton: View {
 
 // MARK: - The panel
 
-/// The floating capture deck: where it attaches, the camera with its selector and its Photo and
-/// Video modes, the shutter, the screen-region key, and a pocket that takes dropped files and
-/// shows what was attached this session. Drawn as a sampler in dark and as white stone in light.
+/// The floating capture deck: where it attaches, the camera with its selector, the Photo and Video
+/// modes, the shutter, the screen-region key, and a tray that takes dropped files and shows what
+/// was attached lately. Drawn as a sampler in dark and as white stone in light.
 struct QuickCapturePanelView: View {
     @ObservedObject var store: AppStore
     @ObservedObject var attachments: LocalAttachmentsModel
@@ -188,12 +188,10 @@ struct QuickCapturePanelView: View {
             titleBar
             DeckSeam(deck: deck)
             VStack(spacing: 0) {
-                destination.frame(height: 24).padding(.bottom, 10)
-                viewfinder.frame(height: 250)
-                controls.padding(.top, 12)
-                divider
+                destination.frame(height: 16).padding(.bottom, 12)
+                viewfinder.frame(height: 256)
+                controls.padding(.vertical, 14)
                 pocket
-                Spacer(minLength: 0)
             }
             .padding(14)
             .background(deck.chassis)
@@ -228,41 +226,32 @@ struct QuickCapturePanelView: View {
                 .help("Close Quick Capture (Esc)")
                 .accessibilityLabel("Close")
                 Spacer()
-                DeckLegend(
-                    store.quickCaptureShortcutIsFree ? QuickCaptureController.shortcutDisplay : "Esc closes",
-                    size: 9, color: deck.ink3)
             }
             .padding(.horizontal, 13)
-            HStack(spacing: 6) {
-                Circle().fill(DeckLamp.orange).frame(width: 6, height: 6)
-                Text("Quick Capture").font(.deckUI(12.5, .semibold)).foregroundStyle(deck.ink)
-            }
+            Text("Quick Capture").font(.deckUI(12.5, .semibold)).foregroundStyle(deck.ink)
         }
         .frame(height: 36)
     }
 
+    /// Where a capture goes, and whether that is listening now.
     private var destination: some View {
-        HStack(spacing: 8) {
-            DeckLegend("Attaches to", size: 8.5, color: deck.engrave)
-            DeckTicking(previewNow: previewNow, live: !isMeeting, every: 30) { now in
-                HStack(spacing: 5) {
-                    Image(systemName: isMeeting ? "record.circle" : "waveform.badge.mic")
-                        .font(.system(size: 10, weight: .medium))
-                    Text(store.attachmentTargetLabel(now: now))
-                        .font(.deckUI(11.5, .medium))
-                        .lineLimit(1)
-                }
+        HStack(spacing: 6) {
+            Image(systemName: isMeeting ? "record.circle" : "waveform")
+                .font(.system(size: 10.5, weight: .medium))
+                .foregroundStyle(deck.engrave)
+            Text(store.attachmentTargetLabel)
+                .font(.deckUI(12, .medium))
                 .foregroundStyle(deck.ink)
-                .padding(.horizontal, 9)
-                .frame(height: 24)
-                .background(Capsule().fill(deck.dark ? Color.black.opacity(0.3) : Color.white))
-                .overlay(Capsule().strokeBorder(deck.ink.opacity(0.1), lineWidth: 0.5))
-            }
-            Spacer(minLength: 0)
-            DeckStatusPill(
-                deck: deck, text: statusText, color: DeckLamp.orange,
-                lit: isMeeting ? !store.isMeetingPaused : store.ambientSnapshot.isActivelyListening)
+                .lineLimit(1)
+            Spacer(minLength: 12)
+            DeckLED(
+                deck: deck, color: DeckLamp.orange,
+                on: isMeeting ? !store.isMeetingPaused : store.ambientSnapshot.isActivelyListening, size: 5)
+            DeckLegend(statusText, size: 11, color: deck.engrave)
         }
+        .padding(.horizontal, 2)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Attaches to \(store.attachmentTargetLabel), \(statusText)")
     }
 
     private var statusText: String {
@@ -307,18 +296,15 @@ struct QuickCapturePanelView: View {
                     .padding(.horizontal, 44)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
-                DeckCornerMarks(color: Color.white.opacity(isLive ? 0.85 : 0.3), length: 13, width: 1.5, radius: 5)
-                    .padding(16)
                 VStack {
                     HStack(alignment: .top) {
                         cameraMenu
                         Spacer()
-                        liveChip
+                        if camera.isRecording { recordingChip }
                     }
                     Spacer()
-                    modeToggle
                 }
-                .padding(28)
+                .padding(14)
             }
         }
     }
@@ -348,7 +334,7 @@ struct QuickCapturePanelView: View {
             .foregroundStyle(.white)
             .padding(.horizontal, 9)
             .frame(height: 22)
-            .background(Capsule().fill(Color.black.opacity(0.58)))
+            .background(Capsule().fill(Color.black.opacity(0.5)))
             .contentShape(Capsule())
         }
         .menuStyle(.button)
@@ -360,23 +346,17 @@ struct QuickCapturePanelView: View {
         .accessibilityLabel("Camera: \(selectedName)")
     }
 
-    private var liveChip: some View {
-        HStack(spacing: 5) {
-            if camera.isRecording {
-                DeckLED(deck: deck, color: DeckLamp.red, on: true, size: 5)
-                DeckTicking(previewNow: previewNow, live: true) { now in
-                    DeckLegend(
-                        DeckClock.elapsed(now.timeIntervalSince(camera.recordingStartedAt ?? now)), size: 8.5,
-                        color: .white, weight: .semibold)
-                }
-            } else {
-                DeckLED(deck: deck, color: DeckLamp.green, on: isLive, size: 5)
-                DeckLegend(isLive ? "Live" : "Off", size: 8.5, color: .white, weight: .semibold)
+    private var recordingChip: some View {
+        HStack(spacing: 6) {
+            DeckLED(deck: deck, color: DeckLamp.red, on: true, size: 5)
+            DeckTicking(previewNow: previewNow, live: true) { now in
+                DeckLegend(
+                    DeckClock.elapsed(now.timeIntervalSince(camera.recordingStartedAt ?? now)), size: 11, color: .white)
             }
         }
-        .padding(.horizontal, 8)
+        .padding(.horizontal, 9)
         .frame(height: 22)
-        .background(Capsule().fill(Color.black.opacity(0.58)))
+        .background(Capsule().fill(Color.black.opacity(0.5)))
     }
 
     private var modeToggle: some View {
@@ -388,10 +368,15 @@ struct QuickCapturePanelView: View {
                 } label: {
                     Text(mode.rawValue)
                         .font(.deckUI(11.5, selected ? .semibold : .medium))
-                        .foregroundStyle(selected ? Color.black : Color.white.opacity(0.85))
+                        .foregroundStyle(selected ? deck.ink : deck.engrave)
                         .padding(.horizontal, 13)
-                        .frame(height: 22)
-                        .background { if selected { Capsule().fill(Color.white) } }
+                        .frame(height: 24)
+                        .background {
+                            if selected {
+                                Capsule().fill(deck.keyTop)
+                                    .shadow(color: .black.opacity(deck.dark ? 0.4 : 0.14), radius: 1, y: 0.5)
+                            }
+                        }
                         .contentShape(Capsule())
                 }
                 .buttonStyle(.plain)
@@ -401,77 +386,56 @@ struct QuickCapturePanelView: View {
             }
         }
         .padding(2.5)
-        .background(Capsule().fill(Color.black.opacity(0.58)))
+        .background(Capsule().fill(deck.dark ? deck.well : deck.ink.opacity(0.07)))
     }
 
     private var controls: some View {
-        let continuity = camera.devices.first(where: \.isContinuity)
-        let mac = camera.devices.first(where: { !$0.isContinuity })
-        let selected = camera.devices.first(where: { $0.id == camera.selectedDeviceID })
-        return HStack(alignment: .bottom, spacing: 12) {
-            HStack(alignment: .bottom, spacing: 8) {
-                DeckPad(
-                    deck: deck, label: "Mac", symbol: "desktopcomputer", led: DeckLamp.green,
-                    ledOn: previewFrame != nil || (selected.map { !$0.isContinuity } ?? false), sub: "Camera", height: 56,
-                    help: mac == nil ? "No camera on this Mac" : "Use this Mac’s camera",
-                    enabled: (mac != nil || previewFrame != nil) && !camera.isRecording
-                ) { if let mac { camera.select(mac.id) } }
-                DeckPad(
-                    deck: deck, label: "iPhone", symbol: "iphone", led: DeckLamp.green,
-                    ledOn: selected?.isContinuity ?? false, sub: "Continuity", height: 56,
-                    help: continuity == nil
-                        ? "No iPhone is offering Continuity Camera right now"
-                        : "Use your iPhone as the camera",
-                    enabled: continuity != nil && !camera.isRecording
-                ) { if let continuity { camera.select(continuity.id) } }
-            }
-            .frame(width: 158)
-            Spacer(minLength: 0)
+        HStack(spacing: 0) {
+            modeToggle.frame(maxWidth: .infinity, alignment: .leading)
             shutter
-            Spacer(minLength: 0)
             DeckPad(
-                deck: deck, label: "Grab screen\nregion", symbol: "rectangle.dashed",
-                tone: deck.dark ? .ivory : .ink, led: DeckLamp.green, ledOn: false, sub: "Drag to select", height: 56,
-                help: "Drag over part of the screen to attach it. Esc cancels", action: onGrabScreen)
-            .frame(width: 158)
+                deck: deck,
+                key: DeckKey(
+                    label: "Region", spoken: "Capture a region of the screen", symbol: "rectangle.dashed",
+                    help: "Capture a region of the screen", action: onGrabScreen),
+                height: 58)
+            .frame(width: 104)
+            .frame(maxWidth: .infinity, alignment: .trailing)
         }
     }
 
     private var shutter: some View {
         let recording = camera.isRecording
         let video = camera.mode == .video
-        return VStack(spacing: 5) {
-            Button(action: fire) {
-                ZStack {
-                    Circle().fill(deck.well).frame(width: 68, height: 68)
-                    Circle()
-                        .fill(
-                            LinearGradient(
-                                colors: recording
-                                    ? [Color(red: 0.98, green: 0.3, blue: 0.27), Color(red: 0.82, green: 0.14, blue: 0.12)]
-                                    : [Color(red: 1, green: 0.44, blue: 0.2), Color(red: 0.92, green: 0.29, blue: 0.07)],
-                                startPoint: .top, endPoint: .bottom)
-                        )
-                        .frame(width: 58, height: 58)
-                        .overlay(
-                            Circle().strokeBorder(
-                                LinearGradient(colors: [Color.white.opacity(0.45), .clear], startPoint: .top, endPoint: .center),
-                                lineWidth: 1)
-                        )
-                        .shadow(color: .black.opacity(deck.dark ? 0.6 : 0.25), radius: 2, y: 2)
-                    Image(systemName: recording ? "stop.fill" : (video ? "video.fill" : "camera.fill"))
-                        .font(.system(size: recording ? 15 : 17, weight: .medium))
-                        .foregroundStyle(.white)
-                }
-                .contentShape(Circle())
+        return Button(action: fire) {
+            ZStack {
+                Circle().fill(deck.well).frame(width: 68, height: 68)
+                Circle()
+                    .fill(
+                        LinearGradient(
+                            colors: recording
+                                ? [Color(red: 0.98, green: 0.3, blue: 0.27), Color(red: 0.82, green: 0.14, blue: 0.12)]
+                                : [Color(red: 1, green: 0.44, blue: 0.2), Color(red: 0.92, green: 0.29, blue: 0.07)],
+                            startPoint: .top, endPoint: .bottom)
+                    )
+                    .frame(width: 58, height: 58)
+                    .overlay(
+                        Circle().strokeBorder(
+                            LinearGradient(colors: [Color.white.opacity(0.45), .clear], startPoint: .top, endPoint: .center),
+                            lineWidth: 1)
+                    )
+                    .shadow(color: .black.opacity(deck.dark ? 0.6 : 0.25), radius: 2, y: 2)
+                Image(systemName: recording ? "stop.fill" : (video ? "video.fill" : "camera.fill"))
+                    .font(.system(size: recording ? 15 : 17, weight: .medium))
+                    .foregroundStyle(.white)
             }
-            .buttonStyle(DeckGlyphButtonStyle())
-            .disabled(!isLive || camera.isCapturing)
-            .keyboardShortcut(.space, modifiers: [])
-            .help(recording ? "Stop and attach the clip" : (video ? "Record a clip of up to a minute, without sound" : "Take a photo and attach it (Space)"))
-            .accessibilityLabel(recording ? "Stop recording" : (video ? "Record clip" : "Take photo"))
-            DeckLegend(recording ? "Stop" : (video ? "Record" : "Snap"), size: 8.5, color: deck.keyInk, weight: .semibold)
+            .contentShape(Circle())
         }
+        .buttonStyle(DeckGlyphButtonStyle())
+        .disabled(!isLive || camera.isCapturing)
+        .keyboardShortcut(.space, modifiers: [])
+        .help(recording ? "Stop and attach the clip" : (video ? "Record a clip of up to a minute, without sound" : "Take a photo and attach it (Space)"))
+        .accessibilityLabel(recording ? "Stop recording" : (video ? "Record clip" : "Take photo"))
     }
 
     /// The shutter: a still, or the start or end of a clip, attached to whatever is live.
@@ -501,28 +465,22 @@ struct QuickCapturePanelView: View {
         }
     }
 
-    @ViewBuilder private var divider: some View {
-        if deck.dark {
-            DeckGrille(deck: deck).frame(height: 20).padding(.vertical, 12)
-        } else {
-            DeckSeam(deck: deck).padding(.vertical, 21.25)
-        }
-    }
-
     private var pocket: some View {
         let items = pocketItems
-        return VStack(alignment: .leading, spacing: 9) {
-            HStack(spacing: 6) {
-                Image(systemName: "tray.and.arrow.down")
-                    .font(.system(size: 10.5, weight: .semibold))
-                    .foregroundStyle(DeckLamp.orange)
-                DeckLegend(
-                    isMeeting ? "Drop files into this meeting" : "Drop files into Ambient timeline", size: 8.5,
-                    color: deck.keyInk, weight: .semibold)
-                Spacer(minLength: 0)
-                DeckLegend(pocketCount(items.count), size: 8, color: deck.engrave)
+        // A notice takes a row's place rather than pushing the last one out of the panel.
+        let shown = items.prefix(attachments.notice == nil ? 4 : 3)
+        return VStack(alignment: .leading, spacing: 8) {
+            if !items.isEmpty {
+                HStack(spacing: 0) {
+                    DeckLegend("Drop files here", size: 11, color: deck.engrave)
+                    Spacer(minLength: 0)
+                    DeckLegend(
+                        attachments.isAttaching ? "Attaching…" : "\(items.count) \(items.count == 1 ? "item" : "items")",
+                        size: 11, color: deck.engrave)
+                }
+                .padding(.horizontal, 2)
             }
-            VStack(spacing: 6) {
+            VStack(spacing: 5) {
                 if let notice = attachments.notice {
                     HStack(spacing: 7) {
                         Image(systemName: notice.isError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
@@ -541,45 +499,45 @@ struct QuickCapturePanelView: View {
                 if items.isEmpty {
                     Button { store.chooseFilesToAttach() } label: {
                         VStack(spacing: 5) {
-                            Text(dropTargeted ? "Release to attach" : "Drop a file here, or click to choose one")
+                            Text(attachments.isAttaching ? "Attaching…" : (dropTargeted ? "Release to attach" : "Drop files here"))
                                 .font(.deckUI(12, .medium))
                                 .foregroundStyle(deck.ink2)
-                            Text(attachments.withheld > 0 && !isMeeting
-                                ? "\(attachments.withheld) locked in the Ambient Vault"
-                                : "Images, PDFs, audio and video up to \(AmbientLocalAttachmentStore.byteLabel(AmbientLocalAttachmentStore.maxBytes))")
-                                .font(.deckUI(10.5))
-                                .foregroundStyle(deck.ink3)
+                            if attachments.withheld > 0, !isMeeting {
+                                Label("\(attachments.withheld) locked", systemImage: "lock.fill")
+                                    .font(.deckUI(11))
+                                    .foregroundStyle(deck.engrave)
+                                    .help("Locked in the Ambient Vault")
+                            }
                         }
-                        .frame(maxWidth: .infinity, minHeight: 88)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(DeckGlyphButtonStyle())
-                    .accessibilityLabel("Choose files to attach")
+                    .help("Drop files, or click to choose them, up to \(AmbientLocalAttachmentStore.byteLabel(AmbientLocalAttachmentStore.maxBytes)) each")
+                    .accessibilityLabel(
+                        attachments.withheld > 0 && !isMeeting
+                            ? "Choose files to attach, \(attachments.withheld) locked in the Ambient Vault"
+                            : "Choose files to attach")
                 } else {
-                    ForEach(items) { item in row(item) }
+                    ForEach(shown) { item in row(item) }
+                    Spacer(minLength: 0)
                 }
             }
-            .padding(7)
-            .frame(maxWidth: .infinity)
+            .padding(6)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(
                 RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .fill(dropTargeted ? DeckLamp.orange.opacity(0.09) : (deck.dark ? Color.black.opacity(0.28) : Color.black.opacity(0.04)))
+                    .fill(dropTargeted ? DeckLamp.orange.opacity(0.09) : (deck.dark ? Color.black.opacity(0.18) : Color.black.opacity(0.03)))
             )
             .overlay(
                 RoundedRectangle(cornerRadius: 12, style: .continuous)
                     .strokeBorder(
-                        dropTargeted ? DeckLamp.orange.opacity(0.8) : deck.ink.opacity(0.3),
-                        style: StrokeStyle(lineWidth: 1, dash: [4, 3.5]))
+                        dropTargeted ? DeckLamp.orange.opacity(0.8) : deck.ink.opacity(items.isEmpty ? 0.2 : 0.08),
+                        style: StrokeStyle(lineWidth: 1, dash: items.isEmpty || dropTargeted ? [3, 3] : []))
             )
             .animation(.easeOut(duration: 0.15), value: dropTargeted)
             .animation(.easeOut(duration: 0.15), value: attachments.notice)
         }
-    }
-
-    private func pocketCount(_ shown: Int) -> String {
-        if attachments.isAttaching { return "Attaching…" }
-        if shown == 0, attachments.withheld > 0, !isMeeting { return "\(attachments.withheld) locked" }
-        return shown == 0 ? "Empty" : "\(shown) in pocket"
     }
 
     private func row(_ item: AmbientLocalAttachment) -> some View {
@@ -587,20 +545,22 @@ struct QuickCapturePanelView: View {
         return HStack(spacing: 9) {
             Button { AmbientAttachmentActions.quickLook(item, privacy: attachments.privacy) } label: {
                 AmbientAttachmentThumbnail(
-                    attachment: item, width: page ? 25 : 44, height: 32, cornerRadius: 3,
+                    attachment: item, width: page ? 23 : 42, height: 30, cornerRadius: 3,
                     privacy: attachments.privacy, previewImage: attachments.previewImages[item.id])
-                .frame(width: 44)
+                .frame(width: 42)
             }
             .buttonStyle(.plain)
             .help("Quick Look")
             .accessibilityLabel("Quick Look \(item.kindLabel)")
             VStack(alignment: .leading, spacing: 2) {
                 Text(item.displayName)
-                    .font(.deckUI(12, .semibold)).foregroundStyle(deck.ink).lineLimit(1).truncationMode(.middle)
+                    .font(.deckUI(12, .medium)).foregroundStyle(deck.ink).lineLimit(1).truncationMode(.middle)
                 Text(item.detail).font(.deckUI(10.5)).foregroundStyle(deck.ink2).lineLimit(1)
             }
             Spacer(minLength: 4)
-            DeckStatusPill(deck: deck, text: AmbientAttachmentActions.status(item), color: DeckLamp.green)
+            DeckLegend(AmbientFormat.time.string(from: item.capturedAt), size: 11, color: deck.engrave)
+                .help(AmbientAttachmentActions.status(item))
+                .accessibilityLabel(AmbientAttachmentActions.status(item))
             Button { attachments.remove(item) } label: {
                 Image(systemName: "trash")
                     .font(.system(size: 10, weight: .medium))
@@ -613,7 +573,7 @@ struct QuickCapturePanelView: View {
             .accessibilityLabel("Delete attachment")
         }
         .padding(.horizontal, 8)
-        .frame(height: 44)
+        .frame(height: 41)
         .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(deck.card))
         .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(deck.cardStroke, lineWidth: 0.75))
         .contextMenu {

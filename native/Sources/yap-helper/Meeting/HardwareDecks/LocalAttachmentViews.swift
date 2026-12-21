@@ -189,7 +189,7 @@ enum AmbientAttachmentActions {
         NSWorkspace.shared.activateFileViewerSelecting([url])
     }
 
-    /// `Dropped 10:52`, `Snapped 10:52`, `Grabbed 10:52`.
+    /// `Dropped 10:52`, `Snapped 10:52`, `Grabbed 10:52`: for tooltips and VoiceOver.
     static func status(_ attachment: AmbientLocalAttachment) -> String {
         let verb: String
         switch attachment.source {
@@ -219,8 +219,8 @@ struct AmbientAttachmentMenu: View {
 
 // MARK: - A file or snap that has landed in the timeline
 
-/// What something attached on this Mac shows on the Ambient rail: its picture, what kind it is
-/// and what it is called, drawn as the iPhone's photos are. Clicking it opens Quick Look; the
+/// What something attached on this Mac shows on the Ambient rail: its picture, what it is called
+/// and what kind it is, drawn as the iPhone's photos are. Clicking it opens Quick Look; the
 /// buttons that appear under the pointer show it in Finder or delete it.
 struct AmbientRailAttachmentLabel: View {
     let attachment: AmbientLocalAttachment
@@ -239,19 +239,15 @@ struct AmbientRailAttachmentLabel: View {
                         height: AmbientPhotoStrip.thumbHeight, cornerRadius: 4, privacy: privacy,
                         previewImage: previewImage)
                     VStack(alignment: .leading, spacing: 2) {
-                        HStack(spacing: 3) {
-                            Image(systemName: attachment.symbol).font(.system(size: 9))
-                            Text(attachment.kindLabel).font(.system(size: 10.5, weight: .medium))
-                            Text("· \(AmbientLocalAttachmentStore.byteLabel(attachment.bytes))")
-                                .font(.system(size: 10.5))
-                        }
-                        .foregroundStyle(.secondary)
-                        .fixedSize()
                         Text(attachment.displayName)
-                            .font(.system(size: 11))
-                            .foregroundStyle(.secondary)
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(.primary.opacity(0.85))
                             .lineLimit(1)
                             .truncationMode(.middle)
+                        Text(attachment.detail)
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(.secondary)
+                            .fixedSize()
                     }
                 }
                 .contentShape(Rectangle())
@@ -304,7 +300,7 @@ struct AmbientInlineAttachmentRow: View {
         HStack(alignment: .top, spacing: 0) {
             Color.clear.frame(width: AmbientTurnRow.playWidth, height: 1)
             Text(timeLabel)
-                .font(.system(size: 9.5, design: .monospaced))
+                .font(.system(size: 9.5).monospacedDigit())
                 .foregroundStyle(Color.secondary.opacity(0.7))
                 .frame(width: AmbientTurnRow.timeWidth, alignment: .trailing)
                 .padding(.top, 2)
@@ -326,28 +322,18 @@ struct AmbientInlineAttachmentRow: View {
             .padding(.trailing, 10)
 
             VStack(alignment: .leading, spacing: 3) {
-                HStack(alignment: .firstTextBaseline, spacing: 6) {
-                    HStack(spacing: 3) {
-                        Image(systemName: attachment.symbol).font(.system(size: 8.5))
-                        Text(attachment.kindLabel).font(.system(size: 10, weight: .medium))
-                    }
-                    .foregroundStyle(.secondary)
-                    .fixedSize()
-                    Text(AmbientFormat.time.string(from: attachment.capturedAt))
-                        .font(.system(size: 10, design: .monospaced))
-                        .foregroundStyle(.tertiary)
-                    Spacer(minLength: 0)
-                }
                 Text(attachment.displayName)
                     .font(.system(size: 11.5))
                     .foregroundStyle(.primary.opacity(0.85))
                     .lineLimit(1)
                     .truncationMode(.middle)
-                Text(AmbientLocalAttachmentStore.byteLabel(attachment.bytes))
+                Text(attachment.detail)
                     .font(.system(size: 10.5))
                     .foregroundStyle(.secondary)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
+            .help(AmbientAttachmentActions.status(attachment))
+            .accessibilityElement(children: .combine)
 
             HStack(spacing: 6) {
                 rowButton("folder", "Show in Finder") {
@@ -405,7 +391,7 @@ struct AmbientAttachmentStrip: View {
             }
             if attachments.count > Self.limit {
                 Text("+\(attachments.count - Self.limit)")
-                    .font(.system(size: 10, design: .monospaced))
+                    .font(.system(size: 10).monospacedDigit())
                     .foregroundStyle(.tertiary)
                     .padding(.leading, 2)
                     .accessibilityLabel("\(attachments.count - Self.limit) more attachments")
@@ -442,27 +428,6 @@ enum DeckVisual: Identifiable, Equatable {
         }
     }
 
-    /// `iPhone`, `Cam`, `Screen`, `PDF`…: a word short enough for a tile.
-    var shortKind: String {
-        switch self {
-        case .photo: return "iPhone"
-        case .attachment(let attachment):
-            switch attachment.source {
-            case .cameraPhoto: return "Cam"
-            case .cameraVideo: return "Clip"
-            case .screenGrab: return "Screen"
-            case .droppedFile:
-                switch attachment.media {
-                case .image: return "Image"
-                case .pdf: return "PDF"
-                case .movie: return "Video"
-                case .audio: return "Audio"
-                case .other: return "File"
-                }
-            }
-        }
-    }
-
     /// Photos and attachments together, oldest first.
     static func merged(photos: [AmbientSyncedPhoto], attachments: [AmbientLocalAttachment]) -> [DeckVisual] {
         (photos.map(DeckVisual.photo) + attachments.map(DeckVisual.attachment))
@@ -478,8 +443,8 @@ enum DeckVisual: Identifiable, Equatable {
     }
 }
 
-/// The `Attached Visuals` strip of a meeting: iPhone photos, camera snaps, screen grabs and
-/// dropped files as tiles in the order they arrived, each labelled with what it is and when.
+/// What a meeting has attached: iPhone photos, camera snaps, screen grabs and dropped files as
+/// tiles in the order they arrived, each with a glyph for what it is and the time it came.
 struct DeckAttachedVisualsStrip: View {
     let deck: DeckTheme
     let visuals: [DeckVisual]
@@ -488,7 +453,6 @@ struct DeckAttachedVisualsStrip: View {
     var privacy: AmbientLocalAttachmentPrivacy = .open
     var photoPreviewImages: [String: NSImage] = [:]
     var attachmentPreviewImages: [String: NSImage] = [:]
-    var title = "Attached visuals"
     var tileHeight: CGFloat = 64
     let onOpenPhoto: (AmbientSyncedPhoto) -> Void
     let onDelete: (AmbientLocalAttachment) -> Void
@@ -496,26 +460,19 @@ struct DeckAttachedVisualsStrip: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 9) {
             HStack {
-                DeckLegend(title, size: 8.5, color: deck.keyInk, weight: .semibold)
+                DeckLegend("Attachments", size: 11, color: deck.keyInk, weight: .semibold)
                 Spacer()
-                DeckLegend(visuals.isEmpty ? "None yet" : "\(visuals.count) this meeting", size: 8, color: deck.engrave)
+                if !visuals.isEmpty { DeckLegend("\(visuals.count)", size: 11, color: deck.engrave) }
             }
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("\(visuals.count) \(visuals.count == 1 ? "attachment" : "attachments")")
             if visuals.isEmpty {
-                HStack(spacing: 7) {
-                    Image(systemName: "tray.and.arrow.down")
-                        .font(.system(size: 11, weight: .medium))
-                    Text("Drop a file here, snap the camera or grab the screen.")
-                        .font(.deckUI(11))
-                        .lineLimit(2)
-                }
-                .foregroundStyle(deck.ink3)
-                .frame(maxWidth: .infinity, minHeight: tileHeight, alignment: .leading)
-                .padding(.horizontal, 10)
-                .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(deck.well.opacity(deck.dark ? 0.7 : 0.35)))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .strokeBorder(deck.ink.opacity(0.2), style: StrokeStyle(lineWidth: 1, dash: [4, 3.5]))
-                )
+                DeckLegend("Drop files here", size: 11, color: deck.engrave)
+                    .frame(maxWidth: .infinity, minHeight: tileHeight)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .strokeBorder(deck.ink.opacity(0.18), style: StrokeStyle(lineWidth: 1, dash: [3, 3]))
+                    )
             } else {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(alignment: .top, spacing: 9) {
@@ -527,11 +484,10 @@ struct DeckAttachedVisualsStrip: View {
         }
     }
 
-    private func label(_ visual: DeckVisual) -> String {
-        if let seconds = visual.meetingSeconds(start: meetingStart) {
-            return "\(visual.shortKind) \(MeetingFormatting.clock(seconds))"
-        }
-        return "\(visual.shortKind) \(AmbientFormat.time.string(from: visual.capturedAt))"
+    /// When it arrived: on the meeting's clock, else on the wall's.
+    private func time(_ visual: DeckVisual) -> String {
+        visual.meetingSeconds(start: meetingStart).map(MeetingFormatting.clock)
+            ?? AmbientFormat.time.string(from: visual.capturedAt)
     }
 
     @ViewBuilder
@@ -549,7 +505,7 @@ struct DeckAttachedVisualsStrip: View {
                     }
                     .buttonStyle(.plain)
                     .help(AmbientPhotoStrip.help(for: photo))
-                    .accessibilityLabel("\(photo.kindLabel) from iPhone")
+                    .accessibilityLabel("\(photo.kindLabel) from iPhone at \(time(visual))")
                 case .attachment(let attachment):
                     let page = attachment.media == .pdf || attachment.media == .other
                     Button { AmbientAttachmentActions.quickLook(attachment, privacy: privacy) } label: {
@@ -560,7 +516,7 @@ struct DeckAttachedVisualsStrip: View {
                     }
                     .buttonStyle(.plain)
                     .help("\(attachment.kindLabel) · \(attachment.displayName)")
-                    .accessibilityLabel("\(attachment.kindLabel), \(attachment.displayName)")
+                    .accessibilityLabel("\(attachment.kindLabel), \(attachment.displayName), at \(time(visual))")
                     .contextMenu {
                         AmbientAttachmentMenu(attachment: attachment, privacy: privacy) { onDelete(attachment) }
                     }
@@ -568,11 +524,11 @@ struct DeckAttachedVisualsStrip: View {
             }
             .frame(width: width, height: tileHeight)
             HStack(spacing: 4) {
-                Image(systemName: visual.symbol)
-                    .font(.system(size: 8.5, weight: .semibold))
-                    .foregroundStyle(deck.engrave)
-                DeckLegend(label(visual), size: 7.5, color: deck.engrave, weight: .semibold)
+                Image(systemName: visual.symbol).font(.system(size: 9, weight: .medium))
+                DeckLegend(time(visual), size: 10, color: deck.engrave)
             }
+            .foregroundStyle(deck.engrave)
+            .accessibilityHidden(true)
         }
         .frame(width: width, alignment: .leading)
     }
@@ -590,19 +546,17 @@ struct DeckDropHighlight: View {
                 RoundedRectangle(cornerRadius: radius, style: .continuous)
                     .strokeBorder(DeckLamp.orange.opacity(0.75), style: StrokeStyle(lineWidth: 1.25, dash: [5, 4]))
             )
-            .overlay(DeckCornerMarks(color: DeckLamp.orange, length: 11, width: 2, radius: radius))
-            .overlay(alignment: .top) {
+            .overlay {
                 HStack(spacing: 6) {
                     Image(systemName: "arrow.down.to.line")
                         .font(.system(size: 10, weight: .bold))
-                    DeckLegend(label, size: 9, color: DeckLamp.orange, weight: .semibold)
+                    DeckLegend(label, size: 11, color: DeckLamp.orange, weight: .semibold)
                 }
                 .foregroundStyle(DeckLamp.orange)
                 .padding(.horizontal, 10)
                 .padding(.vertical, 5)
                 .background(Capsule().fill(Color(nsColor: .windowBackgroundColor)))
                 .overlay(Capsule().strokeBorder(DeckLamp.orange.opacity(0.45), lineWidth: 0.75))
-                .padding(.top, 12)
             }
             .allowsHitTesting(false)
             .transition(.opacity)

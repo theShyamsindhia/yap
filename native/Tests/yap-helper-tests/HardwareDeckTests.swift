@@ -543,9 +543,10 @@ final class AmbientLocalAttachmentStoreTests: XCTestCase {
     // MARK: Quick Capture's temporary folder
 
     func testTheScratchFolderIsThisUsersOwnAndPrivate() throws {
-        XCTAssertFalse(QuickCaptureScratch.directory.resolvingSymlinksInPath().path.hasPrefix("/tmp/"))
-        XCTAssertFalse(QuickCaptureScratch.directory.path.hasPrefix("/private/tmp/"))
-        let parent = QuickCaptureScratch.directory.deletingLastPathComponent()
+        let directory = try XCTUnwrap(QuickCaptureScratch.directory)
+        XCTAssertFalse(directory.resolvingSymlinksInPath().path.hasPrefix("/tmp/"))
+        XCTAssertFalse(directory.path.hasPrefix("/private/tmp/"))
+        let parent = directory.deletingLastPathComponent()
         XCTAssertEqual(try mode(parent), 0o700)
 
         let scratch = folder.appendingPathComponent("scratch", isDirectory: true)
@@ -554,6 +555,22 @@ final class AmbientLocalAttachmentStoreTests: XCTestCase {
         let output = try XCTUnwrap(QuickCaptureScratch.url(extension: "png", in: scratch))
         XCTAssertEqual(try mode(scratch), 0o700)
         XCTAssertTrue(QuickCaptureScratch.holds(output, in: scratch))
+    }
+
+    func testWithoutASystemTemporaryFolderCapturesAreRefused() throws {
+        XCTAssertNil(QuickCaptureScratch.folder(inTemporary: nil))
+        XCTAssertNil(QuickCaptureScratch.folder(inTemporary: ""))
+        XCTAssertEqual(
+            QuickCaptureScratch.folder(inTemporary: folder.path)?.path,
+            folder.appendingPathComponent("yap-quick-capture").path)
+
+        let file = folder.appendingPathComponent("mine.png")
+        try Data("mine".utf8).write(to: file)
+        XCTAssertNil(QuickCaptureScratch.url(extension: "png", in: nil))
+        XCTAssertFalse(QuickCaptureScratch.holds(file, in: nil))
+        QuickCaptureScratch.remove(file, in: nil)
+        XCTAssertEqual(QuickCaptureScratch.sweep(in: nil), 0)
+        XCTAssertEqual(try Data(contentsOf: file), Data("mine".utf8))
     }
 
     func testALinkInPlaceOfTheScratchFolderIsRefused() throws {

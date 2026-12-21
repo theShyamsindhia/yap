@@ -143,6 +143,21 @@ final class AmbientRecordingController: @unchecked Sendable {
         var isRunningOrFinalizing: Bool { isEnabled || isFinalizing }
     }
 
+    /// Whether Ambient is on, muted, and has the microphone, for iPhone Remote to answer from.
+    struct Listening: Equatable, Sendable {
+        enum Microphone: Equatable, Sendable {
+            case open
+            /// Given up for now and taken back by itself: a meeting, sleep, or Bluetooth protection.
+            case waiting
+            /// There is none, or it would not open.
+            case unavailable
+        }
+
+        var isEnabled = false
+        var isMuted = false
+        var microphone = Microphone.unavailable
+    }
+
     /// Where an ambient controller keeps its files (injectable so tests never touch real data).
     struct Storage: Sendable {
         var meetingsRoot: URL
@@ -531,6 +546,24 @@ final class AmbientRecordingController: @unchecked Sendable {
         snapshotLock.lock()
         defer { snapshotLock.unlock() }
         return currentSnapshot
+    }
+
+    /// Read on `workQueue`, so a switch or a mute asked for before this has taken effect, and a
+    /// microphone it opens has opened or failed to. Opening one takes a moment: not for the main thread.
+    func listeningNow() -> Listening {
+        workQueue.sync { [self] in
+            let microphone: Listening.Microphone
+            if pausedForManualMeeting || isSleeping {
+                microphone = .waiting
+            } else if halCapture != nil || micCapture != nil || (!hardwareEnabled && isEnabled && !privacyMuted) {
+                microphone = .open
+            } else if case .pauseToProtectBluetooth = currentRoute {
+                microphone = .waiting
+            } else {
+                microphone = .unavailable
+            }
+            return Listening(isEnabled: isEnabled, isMuted: privacyMuted, microphone: microphone)
+        }
     }
 
     var allowsAutoUpdateNow: Bool {

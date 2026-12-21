@@ -2358,6 +2358,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             case .failure(let error):
                 return declined(error.localizedDescription)
             }
+        case .startAmbient:
+            return await startAmbientFromRemote()
         case .stopSession:
             if meetingController.isRecording {
                 playSound(Click.release)
@@ -2394,6 +2396,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             // Answered by iPhone Sync itself, through `phoneSyncRemoteRecap`.
             return declined("Not an action.")
         }
+    }
+
+    /// Turns Always-On Ambient on, or unmutes it, through the same switch and the same Privacy
+    /// Mute as the window and the menu bar. Never asks for microphone access: whoever could
+    /// answer may not be at this Mac.
+    @MainActor
+    private func startAmbientFromRemote() async -> PhoneSyncRemoteOutcome {
+        let ambient = ambientController
+        let before = ambient.snapshot
+        let muteUntil = before.privacyMuteUntil
+        let outcome = await PhoneSyncRemoteAmbientStart(
+            isMeetingRecording: { self.meetingController.isRecording },
+            isYapOff: { self.config.paused },
+            hasMicrophoneAccess: { AVCaptureDevice.authorizationStatus(for: .audio) == .authorized },
+            listening: { await Task.detached(priority: .userInitiated) { ambient.listeningNow() }.value },
+            setEnabled: { enabled in
+                var next = self.config
+                next.ambientEnabled = enabled
+                self.applyConfig(next, persist: true)
+                self.ambientMarkCount = 0
+            },
+            setMuted: { muted in
+                // Only ever muted again to put back a mute, so a snooze still ends when it was to.
+                ambient.setPrivacyMuted(
+                    muted, durationSeconds: muted ? muteUntil.map { max(1, $0.timeIntervalSinceNow) } : nil)
+            }
+        ).run()
+        // The same sound as a meeting an iPhone starts: this Mac's microphone was just opened.
+        if outcome.ok, !before.isEnabled { playSound(Click.press) }
+        return outcome
     }
 
     /// Pins what Ambient just heard, for the button on this Mac and for iPhone Remote alike.

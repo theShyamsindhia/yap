@@ -217,6 +217,15 @@ final class YapMeetingArtworkGenerator: Sendable {
         return made
     }
 
+    // MARK: - Kept
+
+    /// The covers that are never removed to make room, the most wanted first: the ones
+    /// composed unasked. Without this, a cover composed for a meeting could be pushed
+    /// out by the next one, found missing, and composed again.
+    func keep(_ meetingIDs: [String]) {
+        files.keep(meetingIDs)
+    }
+
     // MARK: - Removing
 
     /// The meeting was deleted: its cover goes with it, now. One that is being drawn for

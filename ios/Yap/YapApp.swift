@@ -42,8 +42,8 @@ struct YapApp: App {
             }
             if phase == .background {
                 // The last moment before the phone may be locked: tell the locked camera
-                // what to open on.
-                YapLockedCameraHandoff.publishContext(isMeetingActive: model.activeMeeting != nil)
+                // what to open on, and which meeting its photos belong to.
+                YapLockedCameraHandoff.publishContext(meetingId: model.activeMeeting?.id)
             }
         }
     }
@@ -66,8 +66,8 @@ enum YapLockedCameraHandoff {
         }
     }
 
-    static func publishContext(isMeetingActive: Bool) {
+    static func publishContext(meetingId: UUID?) {
         guard #available(iOS 18.0, *) else { return }
-        YapLockedCaptureImporter.shared.publishContext(isMeetingActive: isMeetingActive)
+        YapLockedCaptureImporter.shared.publishContext(meetingId: meetingId)
     }
 }

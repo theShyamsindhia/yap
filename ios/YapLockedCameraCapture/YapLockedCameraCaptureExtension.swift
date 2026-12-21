@@ -13,7 +13,8 @@ import YapCore
 // viewfinder, a shutter, and three kinds of photo. It cannot reach the shared container or
 // the network from here, so it does one thing with a photo: writes it into the folder the
 // system lends it (`LockedCameraCaptureSession.sessionContentURL`), named so that the app
-// knows what it is (`YapLockedCaptureFile`). Yap picks the photos up the next time it runs
+// knows what it is and which meeting it was taken in (`YapLockedCaptureFile`). Yap picks
+// the photos up the next time it runs
 // (`YapLockedCaptureImporter`), reads their text there, and files them like any other.
 //
 // This is the only one of Yap's extensions that links AVFoundation. The keyboard and the
@@ -54,21 +55,27 @@ final class YapLockedCamera: NSObject, ObservableObject, @unchecked Sendable {
     private let lifecycle = YapCameraLifecycle()
     private var isConfigured = false
     private let contentURL: URL
-    /// The kind each photo in flight was taken as, by the capture's unique ID. The photo
-    /// comes back on a queue of the system's choosing, so it is read under a lock.
-    private let pendingLock = NSLock()
-    private var pendingKinds: [Int64: YapVisualMomentKind] = [:]
+    /// What a photo was taken as: its kind, and the meeting being recorded at the time.
+    private struct Shot {
+        var kind: YapVisualMomentKind
+        var meetingId: UUID?
+    }
 
-    private func remember(_ kind: YapVisualMomentKind, for id: Int64) {
+    /// Each photo in flight, by the capture's unique ID. The photo comes back on a queue
+    /// of the system's choosing, so it is read under a lock.
+    private let pendingLock = NSLock()
+    private var pendingShots: [Int64: Shot] = [:]
+
+    private func remember(_ shot: Shot, for id: Int64) {
         pendingLock.lock()
-        pendingKinds[id] = kind
+        pendingShots[id] = shot
         pendingLock.unlock()
     }
 
-    private func takeKind(for id: Int64) -> YapVisualMomentKind {
+    private func takeShot(for id: Int64) -> Shot {
         pendingLock.lock()
         defer { pendingLock.unlock() }
-        return pendingKinds.removeValue(forKey: id) ?? .whiteboard
+        return pendingShots.removeValue(forKey: id) ?? Shot(kind: .whiteboard, meetingId: nil)
     }
 
     init(contentURL: URL) {
@@ -163,8 +170,9 @@ final class YapLockedCamera: NSObject, ObservableObject, @unchecked Sendable {
 
     // MARK: Shutter
 
-    /// Takes one photo of `kind`. A press while another is being taken is dropped.
-    func capture(kind: YapVisualMomentKind) {
+    /// Takes one photo of `kind`, for the meeting being recorded if there is one. A press
+    /// while another is being taken is dropped.
+    func capture(kind: YapVisualMomentKind, meetingId: UUID?) {
         guard status == .running, !isCapturing else { return }
         isCapturing = true
         lastSaveFailed = false
@@ -172,15 +180,16 @@ final class YapLockedCamera: NSObject, ObservableObject, @unchecked Sendable {
             guard let self else { return }
             let settings = AVCapturePhotoSettings(format: [AVVideoCodecKey: AVVideoCodecType.jpeg])
             settings.photoQualityPrioritization = .balanced
-            self.remember(kind, for: settings.uniqueID)
+            self.remember(Shot(kind: kind, meetingId: meetingId), for: settings.uniqueID)
             self.output.capturePhoto(with: settings, delegate: self)
         }
     }
 
-    /// Writes one photo into the session folder under the name the app reads it by.
-    /// Atomically: the app never finds half a file.
-    private func save(_ data: Data, kind: YapVisualMomentKind) -> Bool {
-        let file = YapLockedCaptureFile(kind: kind)
+    /// Writes one photo into the session folder under the name the app reads it by, which
+    /// says what it is and which meeting it was taken in. Atomically: the app never finds
+    /// half a file, or a photo without its meeting.
+    private func save(_ data: Data, shot: Shot) -> Bool {
+        let file = YapLockedCaptureFile(kind: shot.kind, meetingId: shot.meetingId)
         do {
             try FileManager.default.createDirectory(at: contentURL, withIntermediateDirectories: true)
             try data.write(to: contentURL.appendingPathComponent(file.fileName), options: .atomic)
@@ -193,10 +202,10 @@ final class YapLockedCamera: NSObject, ObservableObject, @unchecked Sendable {
 
 extension YapLockedCamera: AVCapturePhotoCaptureDelegate {
     func photoOutput(_ output: AVCapturePhotoOutput, didFinishProcessingPhoto photo: AVCapturePhoto, error: Error?) {
-        let kind = takeKind(for: photo.resolvedSettings.uniqueID)
+        let shot = takeShot(for: photo.resolvedSettings.uniqueID)
         var saved = false
         if error == nil, let data = photo.fileDataRepresentation() {
-            saved = save(data, kind: kind)
+            saved = save(data, shot: shot)
         }
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
@@ -281,6 +290,8 @@ struct YapLockedCaptureView: View {
 
     @StateObject private var camera: YapLockedCamera
     @State private var kind: YapVisualMomentKind = .whiteboard
+    /// The meeting Yap was recording when it last said: every photo taken here is its.
+    @State private var meetingId: UUID?
     @State private var flash = false
     @State private var isOpeningApp = false
     @Environment(\.scenePhase) private var scenePhase
@@ -335,7 +346,10 @@ struct YapLockedCaptureView: View {
         .onDisappear { camera.stop() }
         .onChange(of: scenePhase) { _, phase in
             switch phase {
-            case .active: camera.start()
+            case .active:
+                camera.start()
+                // Back from somewhere a meeting can be started or ended.
+                Task { await adoptMeeting() }
             case .background: camera.stop()
             default: break
             }
@@ -473,16 +487,24 @@ struct YapLockedCaptureView: View {
 
     private func takePhoto() {
         guard camera.status == .running, !camera.isCapturing else { return }
-        camera.capture(kind: kind)
+        camera.capture(kind: kind, meetingId: meetingId)
         withAnimation(.easeOut(duration: 0.06)) { flash = true }
         withAnimation(.easeIn(duration: 0.18).delay(0.06)) { flash = false }
     }
 
     /// What Yap last said the camera should open on: a whiteboard while a meeting is
-    /// being recorded, for one.
+    /// being recorded, for one. And which meeting that is, for the photos' names.
     private func adoptAppContext() async {
         guard let context = try? await YapCaptureVisualNoteIntent.appContext else { return }
         kind = context.lockedKind
+        meetingId = context.meetingId
+    }
+
+    /// The meeting alone, when the camera comes back to the front: the kind is the user's
+    /// by then.
+    private func adoptMeeting() async {
+        guard let context = try? await YapCaptureVisualNoteIntent.appContext else { return }
+        meetingId = context.meetingId
     }
 
     /// Hands over to Yap's own camera. iOS asks for the passcode or a glance first; the

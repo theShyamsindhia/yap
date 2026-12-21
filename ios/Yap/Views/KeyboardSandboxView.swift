@@ -631,10 +631,21 @@ struct KeyboardSandboxView: View {
                 }
                 .disabled(sandbox.liveText.isEmpty)
                 .accessibilityIdentifier("keyboard_sandbox_live_reset")
-                Button(sandbox.isLiveFocused ? "Hide Keyboard" : "Show Keyboard") {
+                // The row's one primary action, in the label color like `YapPrimaryButtonStyle`.
+                // Not `.borderedProminent`: Settings is tinted with the label color, which
+                // is white in Dark, and a prominent button there is white text on white.
+                Button {
                     sandbox.isLiveFocused.toggle()
+                } label: {
+                    Text(sandbox.isLiveFocused ? "Hide Keyboard" : "Show Keyboard")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(Color(uiColor: .systemBackground))
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .background(Color(uiColor: .label), in: Capsule())
+                        .contentShape(Capsule())
                 }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(.plain)
                 .accessibilityIdentifier("keyboard_sandbox_live_focus")
             }
             .buttonStyle(.bordered)

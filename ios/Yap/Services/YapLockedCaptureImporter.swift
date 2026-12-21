@@ -9,15 +9,45 @@ import YapCore
 /// folders to the app once it runs: all of them when it starts, and each new one as it
 /// appears. Every photo in one goes through `YapVisualCaptureService.capture`, the same
 /// door a photo from Yap's own camera uses, so its text is read, it joins the meeting that
-/// was being recorded, and it syncs like the rest. A folder is handed back to the system
-/// once everything in it is in.
+/// was being recorded when it was taken, and it syncs like the rest. A folder is handed
+/// back to the system once everything in it is in.
+///
+/// The order of that work, and the rule that one folder is never imported twice at once,
+/// are `YapLockedCaptureIntake`'s, in YapCore, where they are tested. This class gives it
+/// the disk, the photo store and the system.
 @available(iOS 18.0, *)
 @MainActor
 final class YapLockedCaptureImporter {
     static let shared = YapLockedCaptureImporter()
 
-    private var ledger = YapLockedCaptureLedger()
     private var listening: Task<Void, Never>?
+    /// The last context sent to the locked camera, so the next is sent after it.
+    private var publishing: Task<Void, Never>?
+
+    private lazy var intake = YapLockedCaptureIntake(
+        listing: { directory in
+            (try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? []
+        },
+        take: { url, file in
+            let data = await Task.detached(priority: .utility) { try? Data(contentsOf: url) }.value
+            guard let data else { return false }
+            // Through the same door as a photo from Yap's own camera, at the time it was
+            // taken and for the meeting it was taken in: that meeting may have ended since.
+            return await YapVisualCaptureService.shared.capture(
+                photoData: data, kind: file.kind, capturedAt: file.capturedAt, meetingId: file.meetingId
+            ) != nil
+        },
+        remove: { url in
+            try? FileManager.default.removeItem(at: url)
+        },
+        handBack: { directory in
+            // Everything Yap could read is in: the folder goes back to the system.
+            try? await LockedCameraCaptureManager.shared.invalidateSessionContent(at: directory)
+        },
+        report: { pass in
+            yapLog(.app, "locked_camera.imported", ["photos": pass.imported, "failed": pass.failed, "files": pass.files])
+        }
+    )
 
     private init() {}
 
@@ -43,15 +73,16 @@ final class YapLockedCaptureImporter {
         }
     }
 
-    /// Tells the locked camera what to open on, the next time it is used: a whiteboard
-    /// while a meeting is being recorded, a moment otherwise. Written as Yap leaves the
-    /// screen, which is the last chance before the phone is locked.
-    func publishContext(isMeetingActive: Bool) {
-        let context = YapCameraCaptureContext(
-            preferredKind: isMeetingActive ? .whiteboard : .ambientPhoto,
-            isMeetingActive: isMeetingActive
-        )
-        Task {
+    /// Tells the locked camera what to open on the next time it is used, and whose its
+    /// photos are: a whiteboard for the meeting being recorded, a moment otherwise. Written
+    /// when a meeting starts or ends and as Yap leaves the screen, which is the last chance
+    /// before the phone is locked.
+    func publishContext(meetingId: UUID?) {
+        let context = YapCameraCaptureContext(activeMeetingId: meetingId)
+        // One after the other: a meeting that ended must not be overwritten by the write
+        // that said it had started.
+        publishing = Task { [previous = publishing] in
+            await previous?.value
             try? await YapCaptureVisualNoteIntent.updateAppContext(context)
         }
     }
@@ -64,33 +95,6 @@ final class YapLockedCaptureImporter {
     }
 
     private func importSession(at directory: URL) async {
-        let names = (try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? []
-        let files = YapLockedCaptureFile.photos(inDirectoryListing: names)
-        var imported = 0
-        var failed = 0
-        for file in files {
-            // Announced twice, or asked for while the first pass is still reading it.
-            guard ledger.claim(file) else { continue }
-            let url = directory.appendingPathComponent(file.fileName)
-            let data = await Task.detached(priority: .utility) { try? Data(contentsOf: url) }.value
-            guard let data,
-                  await YapVisualCaptureService.shared.capture(
-                      photoData: data, kind: file.kind, capturedAt: file.capturedAt
-                  ) != nil
-            else {
-                failed += 1
-                ledger.release(file)
-                continue
-            }
-            imported += 1
-            try? FileManager.default.removeItem(at: url)
-        }
-        guard !files.isEmpty || !names.isEmpty else { return }
-        yapLog(.app, "locked_camera.imported", ["photos": imported, "failed": failed, "files": names.count])
-        // Everything Yap could read is in: the folder goes back to the system. One with a
-        // photo that would not import is kept for the next launch.
-        if failed == 0 {
-            try? await LockedCameraCaptureManager.shared.invalidateSessionContent(at: directory)
-        }
+        await intake.importSession(at: directory)
     }
 }

@@ -424,6 +424,9 @@ public struct YapMeetingSession: Identifiable, Codable, Equatable, Sendable {
     public var isActive: Bool
     public var participants: [String]
     public var notes: String
+    /// How the speakers of this meeting were told apart. `nil` for a meeting recorded
+    /// before Yap could, or one in which nobody's voice could be measured.
+    public var speakerEngine: YapSpeakerEngine?
 
     public init(
         id: UUID = UUID(),
@@ -432,7 +435,8 @@ public struct YapMeetingSession: Identifiable, Codable, Equatable, Sendable {
         endedAt: Date? = nil,
         isActive: Bool = true,
         participants: [String] = ["You"],
-        notes: String = ""
+        notes: String = "",
+        speakerEngine: YapSpeakerEngine? = nil
     ) {
         self.id = id
         self.title = title
@@ -441,6 +445,21 @@ public struct YapMeetingSession: Identifiable, Codable, Equatable, Sendable {
         self.isActive = isActive
         self.participants = participants
         self.notes = notes
+        self.speakerEngine = speakerEngine
+    }
+
+    /// A meeting saved by an older build has no speaker engine, and one saved by a newer
+    /// build may name one this build does not know. Neither may cost the user the meeting.
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(UUID.self, forKey: .id)
+        title = try c.decode(String.self, forKey: .title)
+        startedAt = try c.decode(Date.self, forKey: .startedAt)
+        endedAt = try c.decodeIfPresent(Date.self, forKey: .endedAt)
+        isActive = try c.decode(Bool.self, forKey: .isActive)
+        participants = try c.decode([String].self, forKey: .participants)
+        notes = try c.decode(String.self, forKey: .notes)
+        speakerEngine = (try? c.decodeIfPresent(String.self, forKey: .speakerEngine)).flatMap(YapSpeakerEngine.init(rawValue:))
     }
 }
 

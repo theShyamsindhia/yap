@@ -110,12 +110,14 @@ extension View {
 }
 
 extension Image {
-    /// A photo or a cover in the tinted and clear appearances: shown in grays instead of
-    /// as one flat block of the tint. Before iOS 18 there is no such appearance.
+    /// A picture in the tinted and clear appearances, where one left alone is a flat
+    /// white block. A cover keeps its colors, as the sleeve of a record does. A photo is
+    /// shown in grays: its brightness as opacity, so the dark of it is clear. Before
+    /// iOS 18 there is no such appearance.
     @ViewBuilder
-    func yapDesaturatedInAccentedMode() -> some View {
+    func yapAccentedRendering(keepsColor: Bool) -> some View {
         if #available(iOS 18.0, *) {
-            self.widgetAccentedRenderingMode(.desaturated)
+            self.widgetAccentedRenderingMode(keepsColor ? .fullColor : .desaturated)
         } else {
             self
         }
@@ -123,7 +125,8 @@ extension Image {
 }
 
 /// A soft gradient in a cover's own colors: what a day without a cover is drawn as, and
-/// what is behind a cover that could not be read.
+/// one whose cover could not be read. For full color only: in the tinted and clear
+/// appearances it comes out as one flat white block, so ask `widgetRenderingMode` first.
 struct YapWidgetPaletteGradient: View {
     let palette: YapVibesPalette
 
@@ -177,29 +180,51 @@ struct YapWidgetScrim: View {
 ///
 /// The file is read through `YapWidgetImageLoader`, never at its full size. With no file,
 /// or one that cannot be read, the palette's gradient is drawn instead.
+///
+/// In the tinted and clear appearances the system keeps how opaque a thing is and nothing
+/// else about it. Whatever is opaque comes out as one flat white block, a gradient as
+/// much as a color, and a picture shown in grays is its brightness as opacity. So nothing
+/// opaque is ever under a picture (the gradient was, and the whole cover was a white
+/// square), and the gradient is only drawn in full color. What is drawn there instead is
+/// a faint tile: under a picture so a dark one in grays still has its square, and with
+/// the glyph on it where there is no picture.
 struct YapWidgetArtworkView: View {
     let fileURL: URL?
     let palette: YapVibesPalette
     var maxPixelSize: Int = YapWidgetImageLoader.grid
-    /// Drawn on the gradient when there is no picture, so a tile without one is not blank.
+    /// Drawn where there is no picture, so a tile without one is not blank.
     var glyph: String?
+    /// A cover: in the tinted and clear appearances it keeps its colors. A photo is left
+    /// in grays there.
+    var keepsColorInAccentedMode = false
+
+    @Environment(\.widgetRenderingMode) private var renderingMode
 
     var body: some View {
+        let isFullColor = renderingMode == .fullColor
         ZStack {
-            YapWidgetPaletteGradient(palette: palette)
+            if !isFullColor {
+                // By name: inside a link, a style like "quaternary" is the link's tint.
+                Rectangle().fill(Color.primary.opacity(0.14))
+            }
             if let image = YapWidgetImageLoader.thumbnail(at: fileURL, maxPixelSize: maxPixelSize) {
                 Color.clear.overlay {
                     Image(uiImage: image)
                         .resizable()
-                        .yapDesaturatedInAccentedMode()
+                        .yapAccentedRendering(keepsColor: keepsColorInAccentedMode)
                         .aspectRatio(contentMode: .fill)
                 }
                 .clipped()
-            } else if let glyph {
-                Image(systemName: glyph)
-                    .font(.title2.weight(.semibold))
-                    .foregroundStyle(.white.opacity(0.85))
-                    .widgetAccentable()
+            } else {
+                if isFullColor {
+                    YapWidgetPaletteGradient(palette: palette)
+                }
+                if let glyph {
+                    Image(systemName: glyph)
+                        .font(.title2.weight(.semibold))
+                        .foregroundStyle(isFullColor ? Color.white.opacity(0.85) : Color.primary)
+                        .widgetAccentable()
+                }
             }
         }
         .accessibilityHidden(true)

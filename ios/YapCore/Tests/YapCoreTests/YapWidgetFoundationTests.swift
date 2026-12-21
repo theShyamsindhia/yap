@@ -1,4 +1,5 @@
 import CoreGraphics
+import ImageIO
 import XCTest
 @testable import YapCore
 
@@ -2091,9 +2092,9 @@ final class YapWidgetFoundationTests: XCTestCase {
 
     func testTheSharedViewsGuardWhatOnlyNewerSystemsHave() throws {
         let views = code(try source("YapLiveActivity/Widgets/YapWidgetSharedViews.swift"))
-        let desaturated = block(in: views, from: "func yapDesaturatedInAccentedMode() -> some View {")
-        XCTAssertTrue(desaturated.contains("if #available(iOS 18.0, *) {"))
-        XCTAssertTrue(desaturated.contains("self.widgetAccentedRenderingMode(.desaturated)"))
+        let accented = block(in: views, from: "func yapAccentedRendering(keepsColor: Bool) -> some View {")
+        XCTAssertTrue(accented.contains("if #available(iOS 18.0, *) {"))
+        XCTAssertTrue(accented.contains("self.widgetAccentedRenderingMode(keepsColor ? .fullColor : .desaturated)"))
         let gradient = block(in: views, from: "struct YapWidgetPaletteGradient: View {")
         XCTAssertTrue(gradient.contains("if #available(iOS 18.0, *) {"))
         XCTAssertTrue(gradient.contains("MeshGradient("))
@@ -2112,25 +2113,303 @@ final class YapWidgetFoundationTests: XCTestCase {
         XCTAssertTrue(locked.contains("AccessoryWidgetBackground()"))
     }
 
+    /// Build 9 on a clear and a tinted Home Screen: the cover of Today's Vibe was a square
+    /// of solid white. In those appearances the system keeps how opaque a thing is and
+    /// nothing else, so an opaque gradient is a white block, and it was drawn under every
+    /// cover, which itself was shown as its brightness in opacity.
+    func testNothingOpaqueIsUnderAPictureWhereThereIsOneColorToDrawIn() throws {
+        let views = code(try source("YapLiveActivity/Widgets/YapWidgetSharedViews.swift"))
+        let artwork = block(in: views, from: "struct YapWidgetArtworkView: View {")
+        XCTAssertTrue(artwork.contains("@Environment(\\.widgetRenderingMode) private var renderingMode"))
+        XCTAssertTrue(artwork.contains("let isFullColor = renderingMode == .fullColor"))
+
+        // A picture or the gradient, never both: the gradient is in the branch for no picture.
+        let picture = try XCTUnwrap(artwork.range(
+            of: "if let image = YapWidgetImageLoader.thumbnail(at: fileURL, maxPixelSize: maxPixelSize) {"
+        ))
+        let drawn = block(
+            in: artwork, from: "if let image = YapWidgetImageLoader.thumbnail(at: fileURL, maxPixelSize: maxPixelSize) {"
+        )
+        XCTAssertTrue(drawn.contains("Image(uiImage: image)"))
+        XCTAssertFalse(drawn.contains("YapWidgetPaletteGradient"))
+        XCTAssertFalse(drawn.contains("Rectangle()"))
+        XCTAssertFalse(drawn.contains(".background"))
+        XCTAssertEqual(artwork.components(separatedBy: "YapWidgetPaletteGradient(").count - 1, 1)
+        let gradient = try XCTUnwrap(artwork.range(of: "YapWidgetPaletteGradient(palette: palette)"))
+        XCTAssertLessThan(picture.lowerBound, gradient.lowerBound)
+        // And only in full color.
+        XCTAssertTrue(artwork.contains("if isFullColor {\n                    YapWidgetPaletteGradient(palette: palette)\n                }"))
+
+        // What is under a picture with one color to draw in is nearly clear, and is not
+        // there at all in full color.
+        let tile = try XCTUnwrap(artwork.range(of: "Rectangle().fill(Color.primary.opacity(0.14))"))
+        XCTAssertLessThan(tile.lowerBound, picture.lowerBound)
+        XCTAssertTrue(artwork.contains("if !isFullColor {\n                Rectangle().fill(Color.primary.opacity(0.14))\n            }"))
+        XCTAssertEqual(artwork.components(separatedBy: "Rectangle()").count - 1, 1)
+        // The glyph of a tile without a picture is not white on a tile that is nearly clear.
+        XCTAssertTrue(artwork.contains(".foregroundStyle(isFullColor ? Color.white.opacity(0.85) : Color.primary)"))
+
+        // A picture is told how to be drawn there. One that is not is a white block too.
+        XCTAssertTrue(drawn.contains(".yapAccentedRendering(keepsColor: keepsColorInAccentedMode)"))
+        XCTAssertTrue(artwork.contains("var keepsColorInAccentedMode = false"))
+        XCTAssertEqual(views.components(separatedBy: "Image(uiImage").count - 1, 1)
+    }
+
+    func testAGradientIsOnlyEverDrawnInFullColor() throws {
+        // Wherever a widget draws the gradient, the check that decides it asks for full color.
+        var uses = 0
+        for name in try widgetFiles() {
+            let file = code(try source("YapLiveActivity/Widgets/\(name)"))
+            var rest = file[...]
+            while let use = rest.range(of: "YapWidgetPaletteGradient(palette:") {
+                uses += 1
+                let before = file[..<use.lowerBound].components(separatedBy: "\n").dropLast()
+                let check = try XCTUnwrap(before.last { line in
+                    let trimmed = line.trimmingCharacters(in: .whitespaces)
+                    return trimmed.hasPrefix("if ") || trimmed.hasPrefix("} else if ")
+                }, name)
+                XCTAssertTrue(
+                    check.contains("renderingMode == .fullColor") || check.contains("if isFullColor {"),
+                    "\(name): \(check.trimmingCharacters(in: .whitespaces))"
+                )
+                rest = file[use.upperBound...]
+            }
+            // Nothing else in a widget is a gradient of colors without asking.
+            if name != "YapWidgetSharedViews.swift" {
+                XCTAssertFalse(file.contains("MeshGradient("), name)
+            }
+        }
+        XCTAssertEqual(uses, 3)
+    }
+
+    private func encoded(_ image: CGImage, as type: String) throws -> Data {
+        let data = NSMutableData()
+        let destination = try XCTUnwrap(CGImageDestinationCreateWithData(data, type as CFString, 1, nil))
+        CGImageDestinationAddImage(destination, image, nil)
+        XCTAssertTrue(CGImageDestinationFinalize(destination))
+        return data as Data
+    }
+
+    /// Dark with a glow in the middle and see-through corners, as a painted cover is.
+    private func painted(width: Int, height: Int) throws -> CGImage {
+        let context = try XCTUnwrap(CGContext(
+            data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
+            space: CGColorSpace(name: CGColorSpace.sRGB)!,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ))
+        context.setFillColor(CGColor(srgbRed: 0.07, green: 0.03, blue: 0.14, alpha: 1))
+        context.fillEllipse(in: CGRect(x: 0, y: 0, width: width, height: height))
+        context.setFillColor(CGColor(srgbRed: 0.6, green: 0.3, blue: 0.9, alpha: 1))
+        context.fillEllipse(in: CGRect(x: width / 3, y: height / 3, width: width / 3, height: height / 3))
+        return try XCTUnwrap(context.makeImage())
+    }
+
+    /// Red, green and blue at one place in a picture, each 0 to 255.
+    private func color(of image: CGImage, x: Int, y: Int) throws -> [Int] {
+        var pixel = [UInt8](repeating: 0, count: 4)
+        let context = try XCTUnwrap(CGContext(
+            data: &pixel, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 4,
+            space: CGColorSpace(name: CGColorSpace.sRGB)!,
+            bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
+        ))
+        context.interpolationQuality = .none
+        // The picture is drawn so that the place asked for lands on the one pixel there is.
+        context.draw(image, in: CGRect(x: -x, y: y - image.height + 1, width: image.width, height: image.height))
+        return pixel.prefix(3).map(Int.init)
+    }
+
+    func testACoverInEitherFormatTheComputerSendsIsCopiedForTheWidgets() throws {
+        // The computer sends a cover as a PNG or a JPEG (`GET /v1/artwork/<id>`).
+        let cover = try painted(width: 1_024, height: 1_024)
+        for type in ["public.png", "public.jpeg"] {
+            let sent = try encoded(cover, as: type)
+            let small = try XCTUnwrap(YapWidgetArtwork.thumbnailJPEG(from: sent), type)
+            XCTAssertEqual(Array(small.prefix(3)), [0xFF, 0xD8, 0xFF], type)
+            let decoded = try XCTUnwrap(YapVisualImageProcessor.decode(small, maxPixel: 4_096), type)
+            XCTAssertEqual(decoded.width, 360, type)
+            XCTAssertEqual(decoded.height, 360, type)
+            // What the widgets get has no see-through part: nothing shows through a cover.
+            XCTAssertTrue([.none, .noneSkipLast, .noneSkipFirst].contains(decoded.alphaInfo), type)
+            XCTAssertLessThan(small.count, YapWidgetArtwork.maxBytes / YapWidgetArtwork.maxImages, type)
+
+            // And it is a file the widget extension's own reader opens.
+            let (store, _, cleanUp) = makeStore()
+            defer { cleanUp() }
+            XCTAssertTrue(store.saveWidgetArtwork(jpegData: small, id: dayArtwork, privateIDs: []), type)
+            let url = try XCTUnwrap(store.widgetArtworkURL(id: dayArtwork))
+            let source = try XCTUnwrap(CGImageSourceCreateWithURL(url as CFURL, nil), type)
+            XCTAssertEqual(CGImageSourceGetCount(source), 1, type)
+        }
+    }
+
+    /// iOS empties Caches when space is short. A cover Yap still holds decoded goes on
+    /// being shown there, with no file left to make the widgets' copy from: the copy is
+    /// made from the decoded cover.
+    func testACoverStillInMemoryIsCopiedForTheWidgetsOnceItsFileIsGone() throws {
+        for (width, height) in [(1_024, 1_024), (1_024, 640), (200, 200)] {
+            let size = "\(width)x\(height)"
+            let sent = try encoded(try painted(width: width, height: height), as: "public.png")
+            // What the cache holds in memory: decoded once, 1,024 at most on a side.
+            let inMemory = try XCTUnwrap(YapVisualImageProcessor.decode(sent, maxPixel: 1_024), size)
+
+            // The file is gone. All there is to go by is the decoded cover, as a PNG.
+            let (store, _, cleanUp) = makeStore()
+            defer { cleanUp() }
+            XCTAssertFalse(store.hasWidgetArtwork(id: dayArtwork), size)
+            let lossless = try encoded(inMemory, as: "public.png")
+            XCTAssertLessThanOrEqual(lossless.count, YapArtwork.maxBytes, size)
+            let copy = try XCTUnwrap(YapWidgetArtwork.thumbnailJPEG(from: lossless), size)
+            XCTAssertTrue(store.saveWidgetArtwork(jpegData: copy, id: dayArtwork, privateIDs: []), size)
+
+            // The widget extension is handed that file, and it is a JPEG it can read.
+            let url = try XCTUnwrap(store.widgetArtworkURL(id: dayArtwork))
+            XCTAssertTrue(url.path.hasPrefix(store.widgetArtworkDirectory.path), size)
+            let written = try Data(contentsOf: url)
+            XCTAssertEqual(Array(written.prefix(3)), [0xFF, 0xD8, 0xFF], size)
+            let source = try XCTUnwrap(CGImageSourceCreateWithURL(url as CFURL, nil), size)
+            XCTAssertEqual(CGImageSourceGetCount(source), 1, size)
+            XCTAssertEqual(CGImageSourceGetType(source) as String?, "public.jpeg", size)
+            let drawn = try XCTUnwrap(YapVisualImageProcessor.decode(written, maxPixel: 4_096), size)
+
+            // The same copy the file would have given: as large, as light, the same picture.
+            let fromFile = try XCTUnwrap(YapWidgetArtwork.thumbnailJPEG(from: sent), size)
+            let expected = try XCTUnwrap(YapVisualImageProcessor.decode(fromFile, maxPixel: 4_096), size)
+            XCTAssertEqual(drawn.width, expected.width, size)
+            XCTAssertEqual(drawn.height, expected.height, size)
+            XCTAssertEqual(max(drawn.width, drawn.height), min(YapWidgetArtwork.maxPixels, max(width, height)), size)
+            XCTAssertTrue([.none, .noneSkipLast, .noneSkipFirst].contains(drawn.alphaInfo), size)
+            XCTAssertLessThan(written.count, YapWidgetArtwork.maxBytes / YapWidgetArtwork.maxImages, size)
+            XCTAssertLessThan(abs(written.count - fromFile.count), max(256, fromFile.count / 10), size)
+            let places = [
+                (drawn.width / 2, drawn.height / 2), (drawn.width / 6, drawn.height / 2),
+                (drawn.width / 2, drawn.height / 6), (1, 1), (drawn.width - 2, drawn.height - 2),
+            ]
+            for (x, y) in places {
+                let got = try color(of: drawn, x: x, y: y)
+                let wanted = try color(of: expected, x: x, y: y)
+                for channel in 0..<3 {
+                    XCTAssertLessThanOrEqual(abs(got[channel] - wanted[channel]), 6, "\(size) at \(x),\(y): \(got) for \(wanted)")
+                }
+            }
+            // The glow in the middle is the cover's own purple, not a blank.
+            let middle = try color(of: drawn, x: drawn.width / 2, y: drawn.height / 2)
+            XCTAssertGreaterThan(middle[2], middle[0], size)
+            XCTAssertGreaterThan(middle[0], middle[1], size)
+            XCTAssertGreaterThan(middle[2], 180, size)
+        }
+    }
+
+    /// Looking through a month of Vibes reads more covers than the widgets keep, the
+    /// newest day's first, so that one was the first to make room.
+    func testTheCoversTheWidgetsDrawOutlastAMonthOfOthers() throws {
+        let long = Date(timeIntervalSince1970: 1_000_000_000)
+        func age(_ store: YapSharedStore, _ id: String, minutes: Int) throws {
+            let url = try XCTUnwrap(store.widgetArtworkURL(id: id))
+            try FileManager.default.setAttributes(
+                [.modificationDate: long.addingTimeInterval(TimeInterval(minutes * 60))], ofItemAtPath: url.path
+            )
+        }
+        let jpeg = Data(repeating: 7, count: 100)
+
+        // As it was: today's cover is copied first and is the one used longest ago.
+        let (before, _, cleanUpBefore) = makeStore()
+        defer { cleanUpBefore() }
+        XCTAssertTrue(before.saveWidgetArtwork(jpegData: jpeg, id: dayArtwork, privateIDs: []))
+        try age(before, dayArtwork, minutes: 0)
+        for number in 1...20 {
+            XCTAssertTrue(before.saveWidgetArtwork(jpegData: jpeg, id: artworkID(number), privateIDs: []))
+            try age(before, artworkID(number), minutes: number)
+        }
+        XCTAssertFalse(before.hasWidgetArtwork(id: dayArtwork))
+
+        // As it is: what the widgets draw is marked as used before each copy is written.
+        let (store, _, cleanUp) = makeStore()
+        defer { cleanUp() }
+        let drawn = [personaArtwork, dayArtwork, olderArtwork]
+        for (index, id) in drawn.enumerated() {
+            XCTAssertTrue(store.saveWidgetArtwork(jpegData: jpeg, id: id, privateIDs: []))
+            try age(store, id, minutes: index)
+        }
+        for number in 1...30 {
+            for id in drawn where store.hasWidgetArtwork(id: id) {
+                store.touchWidgetArtwork(id: id)
+            }
+            XCTAssertTrue(store.saveWidgetArtwork(jpegData: jpeg, id: artworkID(number), privateIDs: []))
+            try age(store, artworkID(number), minutes: 10 + number)
+        }
+        XCTAssertEqual(store.widgetArtworkIDs().count, YapWidgetArtwork.maxImages)
+        for id in drawn {
+            XCTAssertTrue(store.hasWidgetArtwork(id: id), id)
+        }
+        // The widget is handed the file of today's cover, and it is there.
+        XCTAssertTrue(FileManager.default.fileExists(atPath: try XCTUnwrap(store.widgetArtworkURL(id: dayArtwork)).path))
+    }
+
     func testTheArtworkCacheCopiesCoversForTheWidgetsAndClearsThem() throws {
         let cache = code(try source("Yap/Services/YapArtworkCache.swift"))
         // A cover that was downloaded is copied; one that was read has its copy seen to.
         let download = block(in: cache, from: "private func download(_ id: String, fetch: Fetcher) async -> (UIImage?, Outcome) {")
         XCTAssertTrue(download.contains("mirrorForWidgets(data, id: id)"))
-        XCTAssertTrue(download.contains("refreshWidgetCopy(of: id)"))
         XCTAssertTrue(block(in: cache, from: "private func loadFromDisk(_ id: String) -> UIImage? {")
             .contains("refreshWidgetCopy(of: id, data: data)"))
+        // Read from memory as much as from its file: a cover that stayed decoded had its
+        // copy neither marked as used nor made again once it was gone.
+        let cached = block(in: cache, from: "func cachedImage(for id: String) -> UIImage? {")
+        let inMemory = block(in: cached, from: "if let image = memory.image(id) {")
+        let seenTo = try XCTUnwrap(inMemory.range(of: "refreshWidgetCopy(of: id, decoded: image)"))
+        let handedBack = try XCTUnwrap(inMemory.range(of: "return image"))
+        XCTAssertLessThan(seenTo.lowerBound, handedBack.lowerBound)
+        XCTAssertTrue(cached.contains("return loadFromDisk(id)"))
+        // Every way a cover is handed out goes through one of the two.
+        XCTAssertEqual(cache.components(separatedBy: "memory.image(id)").count - 1, 2)
+        XCTAssertTrue(block(in: cache, from: "nonisolated func memoryImage(for id: String) -> UIImage? {").contains("memory.image(id)"))
+        XCTAssertTrue(download.contains("if let image = cachedImage(for: id) {\n                return (image, .notModified)"))
+        XCTAssertTrue(cache.contains("if policy == .ifStale, isCurrent(reference), let image = cachedImage(for: id) {"))
+
+        // Before a copy is written, the ones the widgets draw are marked as used, so they
+        // are never the ones that make room for it.
+        let kept = block(in: cache, from: "private func keepCopiesTheWidgetsDraw(in widgetStore: YapSharedStore) {")
+        XCTAssertTrue(kept.contains("widgetStore.loadVibesSnapshot()"))
+        XCTAssertTrue(kept.contains("vibes.persona?.artworkId"))
+        XCTAssertTrue(kept.contains("vibes.days.prefix(YapVibesWidgetSnapshot.recentDayLimit).map(\\.artworkId)"))
+        XCTAssertTrue(kept.contains("where widgetStore.hasWidgetArtwork(id: id) {\n            widgetStore.touchWidgetArtwork(id: id)"))
+        XCTAssertEqual(YapVibesWidgetSnapshot.recentDayLimit, 3)
 
         // Never a cover made from a photo Privacy Lock hides.
-        let mirror = block(in: cache, from: "private func mirrorForWidgets(_ data: Data, id: String) {")
+        let mirror = block(in: cache, from: "private func mirrorForWidgets(_ data: Data, id: String) -> Bool {")
         let privateCheck = try XCTUnwrap(mirror.range(of: "guard !privateIDs.contains(id) else {"))
         let save = try XCTUnwrap(mirror.range(of: "widgetStore.saveWidgetArtwork(jpegData: jpeg, id: id, privateIDs: privateIDs)"))
         XCTAssertLessThan(privateCheck.lowerBound, save.lowerBound)
         XCTAssertTrue(mirror.contains("let privateIDs = widgetStore.privateCoverArtworkIDs()"))
         XCTAssertTrue(mirror.contains("YapWidgetArtwork.thumbnailJPEG(from: data)"))
-        let refresh = block(in: cache, from: "private func refreshWidgetCopy(of id: String, data: Data? = nil) {")
+        let keeps = try XCTUnwrap(mirror.range(of: "keepCopiesTheWidgetsDraw(in: widgetStore)"))
+        XCTAssertLessThan(privateCheck.lowerBound, keeps.lowerBound)
+        XCTAssertLessThan(keeps.lowerBound, save.lowerBound)
+        let refresh = block(in: cache, from: "private func refreshWidgetCopy(of id: String, data: Data? = nil, decoded: UIImage? = nil) {")
         XCTAssertTrue(refresh.contains("if privateIDs.contains(id) {"))
-        XCTAssertTrue(refresh.contains("guard !privateIDs.contains(id),"))
+        let notPrivate = try XCTUnwrap(refresh.range(of: "guard !privateIDs.contains(id) else { return }"))
+
+        // The copy is made from the file when there is one a copy can be made from, and
+        // from the decoded cover when there is not: iOS empties Caches, memory outlasts it.
+        let fromFile = try XCTUnwrap(refresh.range(
+            of: "if let data = data ?? (try? Data(contentsOf: imageURL(id), options: .mappedIfSafe)),\n"
+                + "           mirrorForWidgets(data, id: id) {\n            return\n        }"
+        ))
+        let fromMemory = try XCTUnwrap(refresh.range(
+            of: "guard let decoded, let lossless = decoded.pngData() else { return }\n"
+                + "        mirrorForWidgets(lossless, id: id)"
+        ))
+        XCTAssertLessThan(notPrivate.lowerBound, fromFile.lowerBound)
+        XCTAssertLessThan(fromFile.upperBound, fromMemory.lowerBound)
+        // Both go through the one function that writes a copy, which says whether it did:
+        // the same size and JPEG, the private check, and room kept for what is drawn.
+        XCTAssertTrue(cache.contains("@discardableResult\n    private func mirrorForWidgets(_ data: Data, id: String) -> Bool {"))
+        XCTAssertTrue(mirror.contains("guard let jpeg = YapWidgetArtwork.thumbnailJPEG(from: data) else { return false }"))
+        XCTAssertTrue(mirror.hasSuffix("announceWidgetArtworkChange()\n        return true\n    }"))
+        XCTAssertEqual(cache.components(separatedBy: "saveWidgetArtwork(").count - 1, 1)
+        // The cache is an actor, so none of this is on the main thread.
+        XCTAssertTrue(cache.contains("\nactor YapArtworkCache {"))
+        XCTAssertFalse(cache.contains("@MainActor"))
 
         // Unpairing takes the copies with the covers.
         let removeAll = block(in: cache, from: "func removeAll() {\n        generation += 1")

@@ -2144,12 +2144,12 @@ final class YapRemoteMacAndChangelogTests: XCTestCase {
 
     // MARK: - What's New
 
-    func testTheHistoryRunsFromBuild9BackToBuild1() {
+    func testTheHistoryRunsFromBuild10BackToBuild1() {
         let entries = YapChangelog.entries
-        // Builds 8 and 9 are both 0.1.87.
-        XCTAssertEqual(entries.map(\.version), ["0.1.87", "0.1.87", "0.1.86", "0.1.85", "0.1.84", "0.1.83", "0.1.82", "0.1.81", "0.1.80"])
-        XCTAssertEqual(entries.map(\.build), [9, 8, 7, 6, 5, 4, 3, 2, 1])
-        XCTAssertEqual(entries.first?.label, "0.1.87 (9)")
+        // Builds 8, 9 and 10 are all 0.1.87.
+        XCTAssertEqual(entries.map(\.version), ["0.1.87", "0.1.87", "0.1.87", "0.1.86", "0.1.85", "0.1.84", "0.1.83", "0.1.82", "0.1.81", "0.1.80"])
+        XCTAssertEqual(entries.map(\.build), [10, 9, 8, 7, 6, 5, 4, 3, 2, 1])
+        XCTAssertEqual(entries.first?.label, "0.1.87 (10)")
         XCTAssertEqual(YapChangelog.latest, entries.first)
         XCTAssertEqual(Set(entries.map(\.id)).count, entries.count)
 
@@ -2177,8 +2177,53 @@ final class YapRemoteMacAndChangelogTests: XCTestCase {
         }
     }
 
+    func testBuild10NamesWhatItBrought() throws {
+        let build10 = try XCTUnwrap(YapChangelog.entries.first)
+        XCTAssertEqual(build10.label, "0.1.87 (10)")
+        XCTAssertEqual(build10.date, "2026-12-21")
+        // What the four Build 10 branches brought, once they were put together.
+        XCTAssertEqual(build10.highlights.map(\.title), [
+            "Yap Keyboard at Full Width",
+            "Speakers Told Apart on iPhone",
+            "A Cover for Every Meeting",
+            "A Meeting Page at Home on iPhone",
+            "Dynamic Island, Inside Its Edges",
+            "Today\u{2019}s Vibe on Clear and Tinted Home Screens"
+        ])
+        XCTAssertEqual(
+            build10.highlights.map(\.category),
+            [.keyboard, .meetings, .meetings, .design, .liveActivity, .vibes]
+        )
+        func detail(_ title: String) throws -> String {
+            try XCTUnwrap(build10.highlights.first { $0.title == title }).detail
+        }
+        for word in ["no width", "Voice-Only", "Native Keyboard", "width of the screen"] {
+            XCTAssertTrue(try detail("Yap Keyboard at Full Width").contains(word), word)
+        }
+        // The labels a turn is given, the pack by the name Settings has for it, and what
+        // is used without it.
+        for word in ["Speaker 1, Speaker 2", "on the device", "Speaker Separation", "pitch", "Rename"] {
+            XCTAssertTrue(try detail("Speakers Told Apart on iPhone").contains(word), word)
+        }
+        XCTAssertEqual(YapModelComponent.speakers.displayName, "Speaker Separation")
+        XCTAssertEqual([0, 1].map(YapSpeakerLabel.generated), ["Speaker 1", "Speaker 2"])
+        for word in ["composed on this iPhone", "New Cover", "photo"] {
+            XCTAssertTrue(try detail("A Cover for Every Meeting").contains(word), word)
+        }
+        // The three parts of the page, as its segmented control names them.
+        for word in ["mood ribbon", "Brief", "Transcript", "Moments & Notes"] {
+            XCTAssertTrue(try detail("A Meeting Page at Home on iPhone").contains(word), word)
+        }
+        for word in ["expanded Dynamic Island", "Quick Catch-Up", "buttons", "paired computer"] {
+            XCTAssertTrue(try detail("Dynamic Island, Inside Its Edges").contains(word), word)
+        }
+        for word in ["Today\u{2019}s Vibe", "clear or tinted Home Screen", "white square"] {
+            XCTAssertTrue(try detail("Today\u{2019}s Vibe on Clear and Tinted Home Screens").contains(word), word)
+        }
+    }
+
     func testBuild9NamesWhatItBrought() throws {
-        let build9 = try XCTUnwrap(YapChangelog.entries.first)
+        let build9 = try XCTUnwrap(YapChangelog.entries.first { $0.build == 9 })
         XCTAssertEqual(build9.label, "0.1.87 (9)")
         // What the two Build 9 branches brought, once they were put together.
         XCTAssertEqual(build9.highlights.map(\.title), [
@@ -2263,6 +2308,7 @@ final class YapRemoteMacAndChangelogTests: XCTestCase {
         XCTAssertLessThan(try version("0.1.9 (3)"), try version("0.1.10 (1)"))
         XCTAssertLessThan(try version("0.1.87 (8)"), try version("0.2 (1)"))
         XCTAssertLessThan(try version("0.1.87 (8)"), try version("0.1.87 (9)"))
+        XCTAssertLessThan(try version("0.1.87 (9)"), try version("0.1.87 (10)"))
         XCTAssertEqual(try version("0.1.87 (8)"), try version("0.1.87.0 (8)"))
         XCTAssertEqual(try version("0.1.87 (8)").hashValue, try version("0.1.87.0 (8)").hashValue)
 
@@ -2280,24 +2326,26 @@ final class YapRemoteMacAndChangelogTests: XCTestCase {
     }
 
     func testTheRunningBuildIsFoundInTheHistory() {
+        XCTAssertEqual(YapChangelog.current(version: "0.1.87", build: "10")?.label, "0.1.87 (10)")
+        // Three builds share 0.1.87: each is found by its own number.
         XCTAssertEqual(YapChangelog.current(version: "0.1.87", build: "9")?.label, "0.1.87 (9)")
-        // Two builds share 0.1.87: each is found by its own number.
         XCTAssertEqual(YapChangelog.current(version: "0.1.87", build: "8")?.label, "0.1.87 (8)")
         XCTAssertEqual(YapChangelog.current(version: "0.1.84", build: "5")?.label, "0.1.84 (5)")
         XCTAssertEqual(YapChangelog.current(version: "0.1.86")?.label, "0.1.86 (7)")
         // The same version built again under a higher number is still that version, at
         // its newest.
-        XCTAssertEqual(YapChangelog.current(version: "0.1.87", build: "12")?.label, "0.1.87 (9)")
-        XCTAssertEqual(YapChangelog.current(version: "0.1.87")?.label, "0.1.87 (9)")
+        XCTAssertEqual(YapChangelog.current(version: "0.1.87", build: "12")?.label, "0.1.87 (10)")
+        XCTAssertEqual(YapChangelog.current(version: "0.1.87")?.label, "0.1.87 (10)")
         // A build the history does not have, and one that cannot be read, have no entry.
         XCTAssertNil(YapChangelog.current(version: "0.1.99", build: "20"))
         XCTAssertNil(YapChangelog.current(version: "—", build: "—"))
         XCTAssertNil(YapChangelog.current(version: nil))
 
-        XCTAssertEqual(YapChangelog.entries(newerThan: YapChangelogVersion(label: "0.1.85 (6)")).map(\.build), [9, 8, 7])
-        XCTAssertEqual(YapChangelog.entries(newerThan: nil).count, 9)
-        XCTAssertEqual(YapChangelog.entries(newerThan: YapChangelogVersion(label: "0.1.87 (8)")).map(\.build), [9])
-        XCTAssertEqual(YapChangelog.entries(newerThan: YapChangelogVersion(label: "0.1.87 (9)")), [])
+        XCTAssertEqual(YapChangelog.entries(newerThan: YapChangelogVersion(label: "0.1.85 (6)")).map(\.build), [10, 9, 8, 7])
+        XCTAssertEqual(YapChangelog.entries(newerThan: nil).count, 10)
+        XCTAssertEqual(YapChangelog.entries(newerThan: YapChangelogVersion(label: "0.1.87 (8)")).map(\.build), [10, 9])
+        XCTAssertEqual(YapChangelog.entries(newerThan: YapChangelogVersion(label: "0.1.87 (9)")).map(\.build), [10])
+        XCTAssertEqual(YapChangelog.entries(newerThan: YapChangelogVersion(label: "0.1.87 (10)")), [])
     }
 
     func testSearchFiltersBuildsAndTheirChanges() throws {
@@ -2315,11 +2363,17 @@ final class YapRemoteMacAndChangelogTests: XCTestCase {
         XCTAssertEqual(YapChangelog.search("build 7"), [build7])
         XCTAssertEqual(YapChangelog.search("0.1.86 (7)"), [build7])
         XCTAssertEqual(YapChangelog.search("v0.1.86"), [build7])
-        XCTAssertEqual(YapChangelog.search("0.1.8").count, 9)
-        // Two builds of one version: the version finds both, a build its own.
-        XCTAssertEqual(YapChangelog.search("0.1.87").map(\.build), [9, 8])
+        XCTAssertEqual(YapChangelog.search("0.1.8").count, 10)
+        // Three builds of one version: the version finds them all, a build its own.
+        XCTAssertEqual(YapChangelog.search("0.1.87").map(\.build), [10, 9, 8])
         XCTAssertEqual(YapChangelog.search("build 9").map(\.label), ["0.1.87 (9)"])
         XCTAssertEqual(YapChangelog.search("0.1.87 (9)").map(\.build), [9])
+        // "build 1" is build 1 and not build 10.
+        XCTAssertEqual(YapChangelog.search("build 10").map(\.label), ["0.1.87 (10)"])
+        XCTAssertEqual(YapChangelog.search("build 1").map(\.build), [1])
+        XCTAssertEqual(YapChangelog.search("0.1.87 (10)").map(\.build), [10])
+        XCTAssertEqual(YapChangelog.search("tinted").first?.highlights.map(\.title), ["Today\u{2019}s Vibe on Clear and Tinted Home Screens"])
+        XCTAssertEqual(YapChangelog.search("speaker separation").map(\.build), [10])
         XCTAssertEqual(YapChangelog.search("lock screen camera").first?.highlights.map(\.title), ["Camera on the Lock Screen"])
         // A version beside a word: that build, with the change that has the word.
         XCTAssertEqual(YapChangelog.search("0.1.86 photos").first?.highlights.map(\.title), ["Photos"])
@@ -2360,21 +2414,21 @@ final class YapRemoteMacAndChangelogTests: XCTestCase {
 
         XCTAssertEqual(YapChangelogTracker.lastSeenKey, "yap.lastSeenChangelogVersion")
         XCTAssertNil(tracker.lastSeenChangelogVersion)
-        XCTAssertTrue(tracker.hasUnread(runningVersion: "0.1.87", build: "9"))
-        XCTAssertEqual(tracker.unreadEntries(runningVersion: "0.1.87", build: "9").count, 9)
+        XCTAssertTrue(tracker.hasUnread(runningVersion: "0.1.87", build: "10"))
+        XCTAssertEqual(tracker.unreadEntries(runningVersion: "0.1.87", build: "10").count, 10)
 
-        tracker.markSeen(runningVersion: "0.1.87", build: "9")
-        XCTAssertEqual(tracker.lastSeenChangelogVersion, "0.1.87 (9)")
-        XCTAssertEqual(defaults.string(forKey: "yap.lastSeenChangelogVersion"), "0.1.87 (9)")
-        XCTAssertFalse(tracker.hasUnread(runningVersion: "0.1.87", build: "9"))
-        XCTAssertEqual(tracker.unreadEntries(runningVersion: "0.1.87", build: "9"), [])
+        tracker.markSeen(runningVersion: "0.1.87", build: "10")
+        XCTAssertEqual(tracker.lastSeenChangelogVersion, "0.1.87 (10)")
+        XCTAssertEqual(defaults.string(forKey: "yap.lastSeenChangelogVersion"), "0.1.87 (10)")
+        XCTAssertFalse(tracker.hasUnread(runningVersion: "0.1.87", build: "10"))
+        XCTAssertEqual(tracker.unreadEntries(runningVersion: "0.1.87", build: "10"), [])
 
         // It is kept: another tracker on the same defaults reads the same.
-        XCTAssertFalse(YapChangelogTracker(defaults: defaults).hasUnread(runningVersion: "0.1.87", build: "9"))
+        XCTAssertFalse(YapChangelogTracker(defaults: defaults).hasUnread(runningVersion: "0.1.87", build: "10"))
 
         tracker.reset()
         XCTAssertNil(tracker.lastSeenChangelogVersion)
-        XCTAssertTrue(tracker.hasUnread(runningVersion: "0.1.87", build: "9"))
+        XCTAssertTrue(tracker.hasUnread(runningVersion: "0.1.87", build: "10"))
     }
 
     func testANewBuildIsUnreadUntilItIsOpened() {
@@ -2396,14 +2450,22 @@ final class YapRemoteMacAndChangelogTests: XCTestCase {
 
         // Build 9 is the same version under a higher number: its entry alone is unread.
         XCTAssertTrue(tracker.hasUnread(runningVersion: "0.1.87", build: "9"))
+        // Build 10's entry is in the history too, and build 9 does not announce it.
         XCTAssertEqual(tracker.unreadEntries(runningVersion: "0.1.87", build: "9").map(\.label), ["0.1.87 (9)"])
         tracker.markSeen(runningVersion: "0.1.87", build: "9")
+        XCTAssertEqual(tracker.lastSeenChangelogVersion, "0.1.87 (9)")
         XCTAssertFalse(tracker.hasUnread(runningVersion: "0.1.87", build: "9"))
+
+        // Build 10, the third of this version: 10 comes after 9, and its entry alone is unread.
+        XCTAssertTrue(tracker.hasUnread(runningVersion: "0.1.87", build: "10"))
+        XCTAssertEqual(tracker.unreadEntries(runningVersion: "0.1.87", build: "10").map(\.label), ["0.1.87 (10)"])
+        tracker.markSeen(runningVersion: "0.1.87", build: "10")
+        XCTAssertFalse(tracker.hasUnread(runningVersion: "0.1.87", build: "10"))
 
         // Back on build 7: nothing to read, and the mark does not move back.
         XCTAssertFalse(tracker.hasUnread(runningVersion: "0.1.86", build: "7"))
         tracker.markSeen(runningVersion: "0.1.86", build: "7")
-        XCTAssertEqual(tracker.lastSeenChangelogVersion, "0.1.87 (9)")
+        XCTAssertEqual(tracker.lastSeenChangelogVersion, "0.1.87 (10)")
     }
 
     func testAnOlderBuildNeverAnnouncesANewerOne() {
@@ -2411,16 +2473,16 @@ final class YapRemoteMacAndChangelogTests: XCTestCase {
         defer { cleanUp() }
         let tracker = YapChangelogTracker(defaults: defaults)
 
-        // Running build 5 with nothing read: builds 1 to 5, not 6 to 9.
+        // Running build 5 with nothing read: builds 1 to 5, not 6 to 10.
         XCTAssertEqual(tracker.unreadEntries(runningVersion: "0.1.84", build: "5").map(\.build), [5, 4, 3, 2, 1])
         tracker.markSeen(runningVersion: "0.1.84", build: "5")
         XCTAssertEqual(tracker.lastSeenChangelogVersion, "0.1.84 (5)")
         XCTAssertFalse(tracker.hasUnread(runningVersion: "0.1.84", build: "5"))
 
         // A build after the last entry has read everything once the newest entry is read.
-        XCTAssertEqual(tracker.unreadEntries(runningVersion: "0.1.90", build: "11").map(\.build), [9, 8, 7, 6])
+        XCTAssertEqual(tracker.unreadEntries(runningVersion: "0.1.90", build: "11").map(\.build), [10, 9, 8, 7, 6])
         tracker.markSeen(runningVersion: "0.1.90", build: "11")
-        XCTAssertEqual(tracker.lastSeenChangelogVersion, "0.1.87 (9)")
+        XCTAssertEqual(tracker.lastSeenChangelogVersion, "0.1.87 (10)")
         XCTAssertFalse(tracker.hasUnread(runningVersion: "0.1.90", build: "11"))
     }
 
@@ -2436,14 +2498,14 @@ final class YapRemoteMacAndChangelogTests: XCTestCase {
 
         // A running version that cannot be read is taken to be the newest there is.
         tracker.markSeen(runningVersion: nil)
-        XCTAssertEqual(tracker.lastSeenChangelogVersion, "0.1.87 (9)")
+        XCTAssertEqual(tracker.lastSeenChangelogVersion, "0.1.87 (10)")
         XCTAssertFalse(tracker.hasUnread(runningVersion: "—", build: "—"))
 
         // A version without its build stands for every build of it.
         tracker.reset()
         tracker.markSeen(runningVersion: "0.1.86")
         XCTAssertEqual(tracker.lastSeenChangelogVersion, "0.1.86 (7)")
-        XCTAssertEqual(tracker.unreadEntries(runningVersion: "0.1.87").map(\.build), [9, 8])
+        XCTAssertEqual(tracker.unreadEntries(runningVersion: "0.1.87").map(\.build), [10, 9, 8])
 
         // A history of nothing has nothing unread.
         let empty = YapChangelogTracker(defaults: defaults, entries: [])

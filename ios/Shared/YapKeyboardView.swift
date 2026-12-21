@@ -448,7 +448,7 @@ public struct YapKeyboardView: View {
     @State private var holdTask: Task<Void, Never>?
     @GestureState private var isVoiceDown = false
 
-    private let recapEngine = YapQuickRecapEngine(visualMomentSource: { YapSharedStore.shared.loadVisualMoments() })
+    private let recapEngine: YapQuickRecapEngine
 
     public init(
         phase: YapKeyboardVoicePhase,
@@ -466,6 +466,7 @@ public struct YapKeyboardView: View {
         defaultCatchUpWindow: YapCatchUpWindow = .tenMinutes,
         paintsBackdrop: Bool = false,
         isCompact: Bool = false,
+        visualMoments: (@Sendable () -> [YapVisualMoment])? = nil,
         typing: YapKeyboardTypingSession,
         actions: YapKeyboardActions
     ) {
@@ -484,6 +485,9 @@ public struct YapKeyboardView: View {
         self.defaultCatchUpWindow = defaultCatchUpWindow
         self.paintsBackdrop = paintsBackdrop
         self.isCompact = isCompact
+        self.recapEngine = YapQuickRecapEngine(
+            visualMomentSource: visualMoments ?? { YapSharedStore.shared.loadVisualMoments() }
+        )
         self.typing = typing
         self.actions = actions
         self._selectedWindow = State(initialValue: defaultCatchUpWindow)

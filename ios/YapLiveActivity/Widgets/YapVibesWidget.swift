@@ -441,7 +441,7 @@ private struct YapVibesRectangularView: View {
 
 /// A cover, or the day's colors where there is none. With one color to draw in, a
 /// gradient would come out as a flat block, so a day without a picture is a quiet tile
-/// with its mood on it instead.
+/// with its mood on it instead. A cover there is keeps its own colors there as well.
 ///
 /// With Privacy Lock on it is never a picture: `isLocked` is asked before anything else
 /// and has no default, so no cover is drawn without saying whether the lock is on.
@@ -460,7 +460,13 @@ private struct YapVibesCover: View {
         if isLocked {
             YapVibesLockedCover(palette: palette, showsLock: showsLockOnCover)
         } else if renderingMode == .fullColor || fileURL != nil {
-            YapWidgetArtworkView(fileURL: fileURL, palette: palette, maxPixelSize: maxPixelSize, glyph: glyph)
+            YapWidgetArtworkView(
+                fileURL: fileURL,
+                palette: palette,
+                maxPixelSize: maxPixelSize,
+                glyph: glyph,
+                keepsColorInAccentedMode: true
+            )
         } else {
             ZStack {
                 // Both by name: inside a link, a style like "quaternary" is the link's tint.

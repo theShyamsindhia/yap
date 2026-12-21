@@ -283,9 +283,14 @@ final class YapBuild9KeyboardCameraTests: XCTestCase {
         let assigns = try XCTUnwrap(loadView.range(of: "inputView = root"))
         XCTAssertLessThan(callsSuper.lowerBound, makesRoot.lowerBound)
         XCTAssertLessThan(makesRoot.lowerBound, assigns.lowerBound)
-        // Laid out by constraints only: no autoresizing constraints to pin it at zero
-        // height against the keyboard's own, and it sizes itself.
-        XCTAssertTrue(loadView.contains("root.translatesAutoresizingMaskIntoConstraints = false"))
+        // It sizes itself, and its width is its host's: the frame the host gives it, which
+        // Auto Layout reads only while the root's autoresizing mask is still translated
+        // into constraints. Build 9 turned that off here and shipped a keyboard zero wide
+        // (`YapBuild10KeyboardLayoutTests`, and `ios/YapKeyboardTests` for the real thing).
+        XCTAssertFalse(loadView.contains("translatesAutoresizingMaskIntoConstraints"))
+        XCTAssertFalse(controller.contains("root.translatesAutoresizingMaskIntoConstraints = false"))
+        XCTAssertFalse(controller.contains("rootInputView.translatesAutoresizingMaskIntoConstraints = false"))
+        XCTAssertTrue(loadView.contains("root.autoresizingMask = [.flexibleWidth, .flexibleHeight]"))
         XCTAssertTrue(loadView.contains("root.allowsSelfSizing = true"))
         // `view` is not assigned by hand: `inputView` moves it.
         XCTAssertFalse(loadView.contains("view = rootInputView"))
@@ -400,7 +405,7 @@ final class YapBuild9KeyboardCameraTests: XCTestCase {
         let model = block(in: keyboard, from: "final class KeyboardExtensionViewModel: ObservableObject {")
 
         // The view model is built without the transcript.
-        let initializer = block(in: model, from: "init(store: YapSharedStore = .shared) {")
+        let initializer = block(in: model, from: "init(store: YapSharedStore, diagnostics: YapDiagnosticLog?) {")
         XCTAssertFalse(initializer.contains("loadTurns"))
         // The settings are decoded once, and handed on to the preferences, which need one
         // of them when none of their own were saved yet.
@@ -1150,7 +1155,7 @@ final class YapBuild9KeyboardCameraTests: XCTestCase {
             XCTAssertTrue(settings.contains("DEVELOPMENT_TEAM = R9QFK9NM3Y;"), id)
             XCTAssertTrue(settings.contains("IPHONEOS_DEPLOYMENT_TARGET = 18.0;"), id)
             XCTAssertTrue(settings.contains("MARKETING_VERSION = 0.1.87;"), id)
-            XCTAssertTrue(settings.contains("CURRENT_PROJECT_VERSION = 9;"), id)
+            XCTAssertTrue(settings.contains("CURRENT_PROJECT_VERSION = 10;"), id)
             XCTAssertTrue(settings.contains("INFOPLIST_FILE = YapLockedCameraCapture/Info.plist;"), id)
             XCTAssertTrue(settings.contains("CODE_SIGN_ENTITLEMENTS = YapLockedCameraCapture/YapLockedCameraCapture.entitlements;"), id)
             XCTAssertTrue(settings.contains("APPLICATION_EXTENSION_API_ONLY = YES;"), id)

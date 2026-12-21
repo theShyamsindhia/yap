@@ -47,6 +47,9 @@ final class KeyboardExtensionViewModel: ObservableObject {
     var openSystemSettings: (() -> Void)?
 
     private let store: YapSharedStore
+    /// The diagnostic log that goes with `store`. `nil` for Yap's shared one, which is
+    /// not made until there is a line to write to it.
+    private let diagnostics: YapDiagnosticLog?
     private var activeRequest: YapKeyboardPendingRequest?
     private var lastHandledFinalId: UUID?
     private var undo = YapKeyboardUndoStack()
@@ -83,8 +86,12 @@ final class KeyboardExtensionViewModel: ObservableObject {
     /// decoding the same files twice on the main thread is time the first frame waits for.
     private static let launchFreshness: TimeInterval = 1
 
-    init(store: YapSharedStore = .shared) {
+    /// - Parameters:
+    ///   - store: the shared store the keyboard reads and writes. Yap's, in the extension.
+    ///   - diagnostics: the log in that store. `nil` for Yap's shared log.
+    init(store: YapSharedStore, diagnostics: YapDiagnosticLog?) {
         self.store = store
+        self.diagnostics = diagnostics
         // Read once, here. The turns are not: see `loadTurnsIfNeeded()`.
         let loadedSettings = store.loadSettings()
         self.settings = loadedSettings
@@ -101,6 +108,12 @@ final class KeyboardExtensionViewModel: ObservableObject {
         for (token, name) in observerTokens {
             YapDarwinNotifier.shared.removeObserver(token, for: name)
         }
+    }
+
+    /// The photos in the keyboard's store, for the Catch-Up recap. Read when one is made.
+    var visualMoments: @Sendable () -> [YapVisualMoment] {
+        let store = self.store
+        return { store.loadVisualMoments() }
     }
 
     // MARK: - Lifecycle
@@ -804,7 +817,7 @@ final class KeyboardExtensionViewModel: ObservableObject {
     /// Without Full Access the shared container cannot be written, so nothing is logged.
     func log(_ event: String, _ fields: KeyValuePairs<String, Any?> = [:]) {
         guard hasFullAccess else { return }
-        yapLog(.keyboard, event, fields)
+        (diagnostics ?? .shared).log(.keyboard, event, fields)
     }
 
     func flash(_ message: String, duration: TimeInterval = 2.2) {
@@ -895,7 +908,11 @@ final class YapDocumentProxyBridge: YapTextInputBridge {
 /// The Yap keyboard extension. Stays light: it links only `YapCore`, never `FluidAudio`
 /// or Core ML, and leaves all audio work to the host app.
 final class KeyboardViewController: UIInputViewController {
-    private let viewModel = KeyboardExtensionViewModel()
+    /// The shared store this keyboard reads and writes: Yap's, as iOS makes the keyboard.
+    /// Everything the keyboard keeps goes through this one, so a keyboard made on another
+    /// store never touches the App Group.
+    private let store: YapSharedStore
+    private let viewModel: KeyboardExtensionViewModel
     private var surface: YapKeyboardSurfaceController?
     private var typing: YapKeyboardTypingSession?
     private var heightConstraint: NSLayoutConstraint?
@@ -928,6 +945,34 @@ final class KeyboardViewController: UIInputViewController {
     /// controller up as an input view controller at all.
     private var rootInputView: YapAudibleInputView?
 
+    /// How iOS makes the keyboard: on Yap's shared store. The view model is made here,
+    /// before `super.init`, which is when it was made as a property with a default.
+    override init(nibName nibNameOrNil: String?, bundle nibBundleOrNil: Bundle?) {
+        store = .shared
+        viewModel = KeyboardExtensionViewModel(store: .shared, diagnostics: nil)
+        super.init(nibName: nibNameOrNil, bundle: nibBundleOrNil)
+    }
+
+    required init?(coder: NSCoder) {
+        store = .shared
+        viewModel = KeyboardExtensionViewModel(store: .shared, diagnostics: nil)
+        super.init(coder: coder)
+    }
+
+    /// A keyboard on a store of its own, with its log in that store's folder.
+    ///
+    /// `ios/YapKeyboardTests` runs this controller on a simulator, where the App Group is
+    /// the one the installed Yap uses: its settings are not the tests' to read or to
+    /// overwrite.
+    init(store: YapSharedStore) {
+        self.store = store
+        viewModel = KeyboardExtensionViewModel(
+            store: store,
+            diagnostics: YapDiagnosticLog(directory: store.containerURL)
+        )
+        super.init(nibName: nil, bundle: nil)
+    }
+
     /// Makes the root the way UIKit expects of an input view controller.
     ///
     /// `super.loadView()` runs first. It is what makes the controller's `view` and
@@ -936,18 +981,27 @@ final class KeyboardViewController: UIInputViewController {
     /// `UIInputView` replaced by ours, through `inputView`, the one property UIKit documents
     /// for that, which moves `view` along with it.
     ///
-    /// The root is laid out by constraints and nothing else. A view made in code has
-    /// `translatesAutoresizingMaskIntoConstraints` on, and for a view with a zero frame
-    /// that means required constraints pinning it at zero by zero. Against those the
-    /// keyboard's own height constraint, at priority 999, loses, and the keyboard is given
-    /// no height: iOS shows nothing for a moment and then puts the system keyboard back.
+    /// The root keeps `translatesAutoresizingMaskIntoConstraints` on, the way the view
+    /// from `super.loadView()` has it. The keyboard's host adds no constraints of its own
+    /// to the root: it gives it a frame and a width-and-height autoresizing mask, and that
+    /// frame is the only thing that says how wide the keyboard is and where it starts.
+    /// With the flag off Auto Layout does not look at the frame. All it then knows about
+    /// the root is the keyboard's height constraint, so the root is laid out at its full
+    /// height and zero wide: the voice keyboard was centred on the screen's left edge with
+    /// only its right half showing, and Native Keyboard, laid out for no width, had no
+    /// keys at all (Build 9).
+    ///
+    /// The height is the keyboard's own: `allowsSelfSizing`, and the one constraint made in
+    /// `viewDidLoad`. The host reads that and sizes itself, and so the root's frame, to it.
     override func loadView() {
         super.loadView()
         let root = YapAudibleInputView(frame: .zero, inputViewStyle: .keyboard)
-        root.translatesAutoresizingMaskIntoConstraints = false
         // Let the height constraint size the keyboard instead of the system default, which
         // is what clipped the top and bottom rows before.
         root.allowsSelfSizing = true
+        // What the host sets as well. Said here so that the root follows whatever it is
+        // put in from the first frame it is given, whichever host that is.
+        root.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         root.backgroundColor = .clear
         // A callout over the top row of keys reaches above the keyboard's own bounds.
         root.clipsToBounds = false
@@ -1080,6 +1134,14 @@ final class KeyboardViewController: UIInputViewController {
                 guard let self else { return }
                 self.lexiconsLoaded = false
                 if isActive, self.viewModel.isVisible { self.loadLexicons() }
+                // The height follows the mode from here as well as from the bar's
+                // `onLayoutChange`: SwiftUI reports a change only while the bar is on
+                // screen, and a keyboard left at the other mode's height is cut short
+                // or has a gap under it.
+                if self.isQwerty != isActive {
+                    self.isQwerty = isActive
+                    self.updateHeight(animated: self.viewModel.isVisible)
+                }
             }
 
         // SwiftUI bar and voice deck, the UIKit key deck, and the callout overlay on top.
@@ -1215,8 +1277,9 @@ final class KeyboardViewController: UIInputViewController {
         }
         // The shared container can only be read with Full Access.
         guard hasFullAccess else { return }
+        let store = self.store
         DispatchQueue.global(qos: .utility).async { [weak self] in
-            let learned = YapSharedStore.shared.loadLearnedCorrections()
+            let learned = store.loadLearnedCorrections()
             DispatchQueue.main.async {
                 guard let self, self.lexiconRequest == request else { return }
                 self.typing?.updateLearnedCorrections(learned)
@@ -1405,6 +1468,7 @@ private struct KeyboardExtensionRootView: View {
             defaultCatchUpWindow: viewModel.settings.defaultCatchUpWindow,
             paintsBackdrop: false,
             isCompact: viewModel.isCompact,
+            visualMoments: viewModel.visualMoments,
             typing: typing,
             actions: actions
         )

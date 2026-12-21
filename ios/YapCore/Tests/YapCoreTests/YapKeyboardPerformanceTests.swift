@@ -282,6 +282,70 @@ final class YapKeyboardPerformanceTests: XCTestCase {
         XCTAssertTrue(secureCoordinator.shadowEngine.shadow.tail.isEmpty)
     }
 
+    func testEnteringSecureFieldViaTraitsChangeWipesCorrectorSessionAndProjectedContext() {
+        struct CompletionStubChecker: YapSpellChecking {
+            func isMisspelled(_ word: String, language: String) -> Bool {
+                word.lowercased() == "teh"
+            }
+            func guesses(forWord word: String, language: String) -> [String] {
+                word.lowercased() == "teh" ? ["the"] : []
+            }
+            func completions(forPartialWord partial: String, language: String) -> [String] {
+                partial.lowercased() == "alp" ? ["alpha", "alpine"] : []
+            }
+        }
+
+        let bridge = CountingTextBridge()
+        let coordinator = YapTypingSessionCoordinator(
+            bridge: bridge,
+            spellChecker: CompletionStubChecker(),
+            now: 1.0
+        )
+
+        // 1. Trigger autocorrection ("teh" -> "the") and undo it with Backspace so "teh" is session-suppressed.
+        for (offset, ch) in "teh".enumerated() {
+            _ = coordinator.handleCharacter(String(ch), now: 1.1 + Double(offset) * 0.05)
+        }
+        _ = coordinator.handleSpace(now: 1.3)
+        _ = coordinator.handleBackspaceDown(now: 1.35)
+        _ = coordinator.handleBackspaceUp(now: 1.4)
+        XCTAssertTrue(coordinator.corrector.isSuppressed("teh"))
+
+        // 2. Type "alp" and accept "alpine" from slot 2 so "alpine" enters recentlyAccepted.
+        _ = coordinator.handleSpace(now: 1.45)
+        for (offset, ch) in "alp".enumerated() {
+            _ = coordinator.handleCharacter(String(ch), now: 1.5 + Double(offset) * 0.05)
+        }
+        let barBeforeAccept = coordinator.quickType
+        XCTAssertEqual(barBeforeAccept.slots[1]?.text, "alpha")
+        XCTAssertEqual(barBeforeAccept.slots[2]?.text, "alpine")
+        _ = coordinator.handleSuggestionTap(slot: 2, now: 1.7)
+
+        let probeContext = YapCorrectorContext(contextBefore: "alp", policy: YapTextFieldTraits().policy)
+        XCTAssertEqual(coordinator.corrector.barState(in: probeContext).slots[1]?.text, "alpine")
+        XCTAssertEqual(coordinator.lastKnownCharacterBeforeCursor, " ")
+
+        // 3. Transition the same document into a secure text field without changing documentID.
+        let result = coordinator.handleTraitsChanged(YapTextFieldTraits(isSecureTextEntry: true), now: 2.0)
+        XCTAssertEqual(result.events, [.wiped])
+        XCTAssertNil(coordinator.lastKnownCharacterBeforeCursor)
+        XCTAssertNil(coordinator.quickTypeRequest)
+        XCTAssertTrue(coordinator.shadowEngine.shadow.tail.isEmpty)
+        XCTAssertTrue(coordinator.corrector.sessionSuppressed.isEmpty)
+        XCTAssertFalse(coordinator.corrector.isSuppressed("teh"))
+
+        // Recently accepted words were also wiped, so checker order ("alpha" first) is restored.
+        XCTAssertEqual(coordinator.corrector.barState(in: probeContext).slots[1]?.text, "alpha")
+
+        // 4. Typing inside the secure field keeps ProjectedContext, shadow, and suppressions empty.
+        _ = coordinator.handleCharacter("p", now: 2.1)
+        _ = coordinator.handleCharacter("w", now: 2.2)
+        XCTAssertNil(coordinator.lastKnownCharacterBeforeCursor)
+        XCTAssertNil(coordinator.quickTypeRequest)
+        XCTAssertTrue(coordinator.shadowEngine.shadow.tail.isEmpty)
+        XCTAssertTrue(coordinator.corrector.sessionSuppressed.isEmpty)
+    }
+
     // MARK: - Pillar 1 & 5: Sub-2ms End-to-End Keystroke Hot-Path Budget
 
     func testEndToEndKeystrokeHotPathStaysWellUnderTwoMillisecondsPerKey() {

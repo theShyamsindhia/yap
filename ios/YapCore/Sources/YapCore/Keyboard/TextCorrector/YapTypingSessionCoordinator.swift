@@ -826,6 +826,7 @@ public final class YapTypingSessionCoordinator {
         withProxySnapshot {
             guard traits != self.traits else { return finish([]) }
             let wasShadowed = policy.allowsShadowBuffer
+            let becameSecure = !self.traits.isSecureTextEntry && traits.isSecureTextEntry
             self.traits = traits
             policy = traits.policy
             projectedContext = nil
@@ -833,8 +834,12 @@ public final class YapTypingSessionCoordinator {
             quickType = policy.allowsPredictions && policy.allowsShadowBuffer ? .empty : .suppressed
             if wasShadowed != policy.allowsShadowBuffer {
                 // The field became secure or restricted, or stopped being so: start clean.
-                beginSession(now: now, resetCorrector: false)
+                // Entering a secure field also wipes session suppressions and accepted words.
+                beginSession(now: now, resetCorrector: traits.isSecureTextEntry)
                 return finish([.wiped])
+            }
+            if becameSecure {
+                corrector.resetSession()
             }
             return finish([])
         }

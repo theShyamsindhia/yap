@@ -59,6 +59,11 @@ final class YapSyncManager: ObservableObject {
     private let diagnosticLog: YapDiagnosticLog
     let artwork: YapArtworkCache
     let compute: YapMacComputeClient
+    /// A paired Mac's remote session and streaming compute: `/v1/remote/…` and
+    /// `/v1/compute/stream/…`. One instance, so where a Mac answered is remembered once.
+    let remoteAPI: YapRemoteMacAPI
+    /// Macs that just let go of a stream, and until when they are left alone.
+    private var thinClientBackoff = YapThinClientBackoff()
     /// Each Mac's bearer token as last read from the Keychain, so drawing a list of Macs
     /// does not go back there for every row.
     private var tokenCache: [UUID: String] = [:]
@@ -93,7 +98,8 @@ final class YapSyncManager: ObservableObject {
         tokens: YapSyncTokenStoring = YapKeychainTokenStore(),
         diagnosticLog: YapDiagnosticLog = .shared,
         artwork: YapArtworkCache = .shared,
-        compute: YapMacComputeClient = YapMacComputeClient()
+        compute: YapMacComputeClient = YapMacComputeClient(),
+        remoteAPI: YapRemoteMacAPI = YapRemoteMacAPI(transport: YapNetworkTransport())
     ) {
         self.store = store
         self.client = client
@@ -101,6 +107,7 @@ final class YapSyncManager: ObservableObject {
         self.diagnosticLog = diagnosticLog
         self.artwork = artwork
         self.compute = compute
+        self.remoteAPI = remoteAPI
         // A pairing made by a build that knew one Mac becomes the first paired Mac here.
         var loaded = store.loadSyncStateMigratingPairedMacs()
         // That build kept its one token under one name. It is copied to the Mac's own slot
@@ -247,6 +254,8 @@ final class YapSyncManager: ObservableObject {
         // changing IP, and a typed Tailscale name works away from home. The address the Mac
         // reports for itself is kept as a second route.
         mac.macName = response.macName
+        // The Mac's own id for itself, as `/v1/remote/status` reports it too.
+        mac.noteRemoteMacId(response.macId)
         mac.notePairing(via: endpoint, reportedHost: response.host, reportedPort: response.port)
         if !becomesPrimary {
             YapTailscaleAutoFill.apply(reported: response.tailscaleHost, port: response.port, mac: &mac)
@@ -713,8 +722,19 @@ final class YapSyncManager: ObservableObject {
             next.macName = response.macName
         }
         // What the Mac can do for compute rides along with a sync.
+        if let primary = next.primaryMac, response.macId != nil {
+            next.updatePairedMac(id: primary.id) { $0.noteRemoteMacId(response.macId) }
+        }
         if let capabilities = response.compute, let primary = next.primaryMac {
-            next.updatePairedMac(id: primary.id) { $0.capabilities = capabilities }
+            // The summary a sync carries may be from a Mac that says nothing there about
+            // streams or remote sessions. What `/v1/compute/capabilities` said about those
+            // stands until that Mac says otherwise.
+            next.updatePairedMac(id: primary.id) { mac in
+                var merged = capabilities
+                merged.supportsStreaming = capabilities.supportsStreaming ?? mac.capabilities?.supportsStreaming
+                merged.supportsRemoteSession = capabilities.supportsRemoteSession ?? mac.capabilities?.supportsRemoteSession
+                mac.capabilities = merged
+            }
         }
         commit(next)
         activity = .idle
@@ -1053,6 +1073,23 @@ extension YapSyncManager {
         ])
     }
 
+    /// Takes over a compute preference another process saved: the route button on the
+    /// Compute & Sync widget switches between Automatic and This iPhone Only without
+    /// opening Yap. Without this the next dictation would still go where the copy in
+    /// memory said, and the next change made in Yap would write the widget's choice away.
+    func adoptStoredComputePreference() {
+        var stored = store.loadComputePreference()
+        stored.prune(to: state.macs)
+        guard stored != computePreference else { return }
+        computePreference = stored
+        yapLog(.sync, "compute.preference", [
+            "mode": stored.mode.kind.rawValue,
+            "macs": state.macs.count,
+            "fallback": stored.fallbackToDeviceIfUnavailable,
+            "via": "store"
+        ])
+    }
+
     func setComputeMode(_ mode: YapComputeMode) {
         // Choosing a Mac by name is also saying it may be used.
         if case .specificMac(let id) = mode {
@@ -1155,9 +1192,13 @@ extension YapSyncManager {
 
     /// A check when the last one is more than a minute old. Called after a sync and when
     /// the Dictate tab comes up, so the badge there is about now.
-    func checkComputeIfStale() {
+    ///
+    /// - Parameter maxAge: how old the last check may be. Thin-client streaming asks with
+    ///   less than `YapComputeTiming.knownRouteLifetime`, so what it decides on is never
+    ///   older than the policy trusts.
+    func checkComputeIfStale(maxAge: TimeInterval = 60) {
         guard !state.macs.isEmpty, computePreference.mode != .thisDeviceOnly, !isCheckingCompute else { return }
-        if let last = lastComputeCheckAt, Date().timeIntervalSince(last) < 60 { return }
+        if let last = lastComputeCheckAt, Date().timeIntervalSince(last) < maxAge { return }
         lastComputeCheckAt = Date()
         Task { @MainActor [weak self] in
             await self?.checkCompute()
@@ -1190,17 +1231,116 @@ extension YapSyncManager {
         }
     }
 
+    // MARK: Thin-Client Streaming
+
+    /// How long the last check of the Macs may be old before a stream is planned on it.
+    /// Half of what the policy trusts, so a plan made now is still good when it is used.
+    private static let thinClientCheckAge: TimeInterval = YapComputeTiming.knownRouteLifetime / 2
+
+    /// What a dictation or Ambient Listening does about a paired Mac right now: whether its
+    /// audio is streamed there, and whether this iPhone's speech model may stay unloaded.
+    /// From the two switches in Settings → Compute & Streaming and the last check of each
+    /// Mac (`supportsStreaming` from `GET /v1/compute/capabilities`).
+    var thinClientPlan: YapThinClientPlan {
+        let macs = pairedMacs
+        return YapThinClientPlan.make(
+            preference: computePreference,
+            pairedMacs: macs,
+            readiness: YapThinClientPlan.readiness(probes: computeProbes, macs: macs)
+        )
+    }
+
+    /// Whether the eager load of this iPhone's Core ML speech model is skipped: a paired
+    /// Mac is in reach, ready and takes streams, and both switches are on. `false` is the
+    /// behaviour from before all this.
+    var skipsEagerLocalModelLoad: Bool {
+        let plan = thinClientPlan
+        guard let macID = plan.streamingMacID else { return false }
+        return plan.skipsEagerLocalModelLoad && thinClientBackoff.allows(macID: macID)
+    }
+
+    /// Checks the Macs again when streaming is on and the last check is getting old.
+    func refreshThinClientReadiness() {
+        guard computePreference.allowsThinClientStreaming else { return }
+        checkComputeIfStale(maxAge: Self.thinClientCheckAge)
+    }
+
+    /// The Mac a live stream would go to right now, by name; `nil` when none would be opened.
+    var thinClientStreamTargetName: String? {
+        guard let macID = thinClientPlan.streamingMacID, thinClientBackoff.allows(macID: macID),
+              let mac = pairedMacs.first(where: { $0.id == macID }), !mac.token.isEmpty else {
+            return nil
+        }
+        return mac.macName
+    }
+
+    /// Opens a live stream to the Mac the plan names. `nil` leaves everything as it was
+    /// before streaming existed: the finished recording is offered to a Mac, or read here.
+    func openThinClientStream(mode: YapComputeStreamMode) -> YapThinClientStreamHandle? {
+        let plan = thinClientPlan
+        guard let macID = plan.streamingMacID, thinClientBackoff.allows(macID: macID),
+              let mac = pairedMacs.first(where: { $0.id == macID }), !mac.token.isEmpty else {
+            return nil
+        }
+        let api = remoteAPI
+        let stream = YapThinClientStream(
+            macID: macID,
+            mode: mode,
+            transport: .remoteMac(mac, api: api)
+        )
+        yapLog(.sync, "stream.open", ["mode": mode.rawValue, "skips_load": plan.skipsEagerLocalModelLoad])
+        return YapThinClientStreamHandle(
+            stream: stream,
+            macID: macID,
+            macName: mac.macName,
+            skipsEagerLocalModelLoad: plan.skipsEagerLocalModelLoad,
+            fallsBackToDevice: plan.decision.fallsBackToDevice,
+            transport: { api.lastTransport(for: mac) }
+        )
+    }
+
+    /// A stream to `macID` is over. A Mac that let go of it (busy with its owner's own
+    /// dictation, out of reach, too slow) is not offered the next one straight away, and
+    /// the Compute screen says what it said.
+    func thinClientStreamEnded(macID: UUID, failure: YapComputeFailure?) {
+        guard let failure else {
+            thinClientBackoff.noteSuccess(macID: macID)
+            return
+        }
+        thinClientBackoff.noteFailure(failure, macID: macID)
+        // Why, and never where or what was said.
+        yapLog(.sync, "stream.fallback", ["why": failure.logValue])
+        guard var probe = computeProbes[macID] else { return }
+        probe.failure = failure
+        probe.checkedAt = Date()
+        if failure == .unreachable {
+            probe.endpoint = nil
+            probe.transport = nil
+            probe.latencyMs = nil
+        }
+        computeProbes[macID] = probe
+    }
+
     // MARK: Offloading a Dictation
 
     /// What `YapSpeechService` is given: whether a Mac may take the next dictation, a
-    /// head start on finding it, and the offload itself.
+    /// head start on finding it, the offload itself, and the live stream.
     var computeHook: YapPairedMacComputeHook {
         YapPairedMacComputeHook(
             isWanted: { [weak self] in self?.computeRoute.usesMac ?? false },
-            prewarm: { [weak self] in self?.prewarmCompute() },
+            prewarm: { [weak self] in
+                self?.prewarmCompute()
+                self?.refreshThinClientReadiness()
+            },
             run: { [weak self] samples, deadline in
                 await self?.offloadDictation(samples16k: samples, deadline: deadline) ?? .runOnDevice
-            }
+            },
+            openStream: { [weak self] mode in self?.openThinClientStream(mode: mode) },
+            streamTargetName: { [weak self] in self?.thinClientStreamTargetName },
+            streamEnded: { [weak self] macID, failure in
+                self?.thinClientStreamEnded(macID: macID, failure: failure)
+            },
+            refreshReadiness: { [weak self] in self?.refreshThinClientReadiness() }
         )
     }
 

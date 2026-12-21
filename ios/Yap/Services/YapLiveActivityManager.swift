@@ -5,6 +5,10 @@ import YapCore
 /// Keeps one Live Activity in step with what Yap is doing: Ambient Listening, a meeting
 /// recording, the keyboard voice bridge, or an Action Button dictation.
 ///
+/// That is this iPhone's own session. A session a paired Mac is running has an activity
+/// of its own (`YapRemoteMacLiveActivityManager`), and nothing here ever ends, replaces
+/// or counts it: both can be on the Lock Screen at once.
+///
 /// The app model calls `show(_:)` with the current session whenever anything about it
 /// changes, and with `nil` when nothing is running. Requests are applied one after another,
 /// so a quick start/stop can never leave an activity behind.
@@ -242,8 +246,16 @@ final class YapLiveActivityManager {
         }
     }
 
+    /// Ends this iPhone's other activities. A paired Mac's is not one of them
+    /// (`YapLiveActivityCoexistence`): it stays, whatever starts or stops here.
     private func endOthers(keeping kept: Activity<YapLiveActivityAttributes>?) async {
-        for other in Activity<YapLiveActivityAttributes>.activities where other.id != kept?.id {
+        let all = Activity<YapLiveActivityAttributes>.activities
+        let ids = YapLiveActivityCoexistence.activitiesToEnd(
+            by: .thisDevice,
+            keeping: kept?.id,
+            among: all.map { (id: $0.id, identity: $0.attributes.identity) }
+        )
+        for other in all where ids.contains(other.id) {
             await other.end(nil, dismissalPolicy: .immediate)
         }
     }

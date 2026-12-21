@@ -1,7 +1,7 @@
 import Foundation
 
-// What a press of the Action Button, the Yap Dictate control or the Yap Meeting control
-// may do, and what the controls are told afterwards. The App Intents and the app model
+// What a press of the Action Button, the Yap Dictate, Yap Meeting or Yap Ambient control,
+// or one of the shortcuts may do, and what the controls are told afterwards. The App Intents and the app model
 // carry these decisions out; they are made here so that they can be unit tested.
 
 // MARK: - What Became Of A Press
@@ -216,6 +216,131 @@ public enum YapIslandDeliveryWait {
             try? await Task.sleep(nanoseconds: UInt64(max(0.001, poll) * 1_000_000_000))
         }
         return false
+    }
+}
+
+// MARK: - Ambient Listening And Meetings From A Shortcut
+
+/// What a shortcut asks of Ambient Listening or of a meeting recording.
+public enum YapSessionToggleAction: String, CaseIterable, Sendable {
+    /// Start it if it is not running, stop it if it is.
+    case toggle
+    case start
+    case stop
+
+    /// Whether it should be running once the shortcut has run.
+    public func wantsActive(isRunning: Bool) -> Bool {
+        switch self {
+        case .toggle: return !isRunning
+        case .start: return true
+        case .stop: return false
+        }
+    }
+
+    /// What it asks for in a process iOS has only just launched, where nothing is running:
+    /// a toggle there means start. This is what `YapControlIntentPolicy.followUp` is told,
+    /// so a stop never brings Yap forward and never starts anything.
+    public var wantsActiveFromCold: Bool {
+        wantsActive(isRunning: false)
+    }
+}
+
+/// Ambient Listening and a meeting recording, as the controls and shortcuts see them.
+///
+/// The two share one microphone. A meeting is recorded on top of Ambient Listening when
+/// that is on: the Live Activity shows the meeting, and goes back to Ambient when the
+/// meeting is stopped. Each has its own control, and each control only ever speaks for
+/// its own session.
+public struct YapSessionControlState: Equatable, Sendable {
+    public var isAmbientListening: Bool
+    public var isMeetingRecording: Bool
+
+    public static let idle = YapSessionControlState(isAmbientListening: false, isMeetingRecording: false)
+
+    public init(isAmbientListening: Bool, isMeetingRecording: Bool) {
+        self.isAmbientListening = isAmbientListening
+        self.isMeetingRecording = isMeetingRecording
+    }
+
+    /// The microphone is taking the conversation in, for either of them.
+    public var isCapturing: Bool {
+        isAmbientListening || isMeetingRecording
+    }
+
+    /// What the control of `kind` shows. Yap Ambient stays lit under a meeting: Ambient
+    /// Listening is still on, and is what is left when the meeting is stopped.
+    public func isControlOn(_ kind: String) -> Bool {
+        switch kind {
+        case YapControlKind.ambient: return isAmbientListening
+        case YapControlKind.meeting: return isMeetingRecording
+        default: return false
+        }
+    }
+}
+
+/// The one thing a press does to Ambient Listening or to a meeting recording.
+public enum YapSessionControlStep: Equatable, Sendable {
+    /// Ambient Listening comes on. Under a meeting that is being recorded it joins the
+    /// microphone the meeting already has.
+    case startAmbient
+    /// Ambient Listening goes off, and nothing else: a meeting on top of it keeps the
+    /// microphone and goes on recording.
+    case stopAmbient
+    /// A meeting is recorded from nothing: the Live Activity first, then the microphone.
+    case startMeeting
+    /// Ambient Listening already has the microphone: the meeting starts on it at once,
+    /// like "Meeting" on the Ambient Live Activity.
+    case promoteAmbientToMeeting
+    /// The meeting is stopped and saved. Ambient Listening underneath, if on, carries on.
+    case stopMeeting
+}
+
+public enum YapSessionControlPolicy {
+    /// What `action` does to Ambient Listening; `nil` when it is already where it was
+    /// asked to be. Never a step that touches the meeting.
+    public static func ambient(
+        _ action: YapSessionToggleAction,
+        in state: YapSessionControlState
+    ) -> YapSessionControlStep? {
+        let wantsActive = action.wantsActive(isRunning: state.isAmbientListening)
+        guard wantsActive != state.isAmbientListening else { return nil }
+        return wantsActive ? .startAmbient : .stopAmbient
+    }
+
+    /// What `action` does to the meeting recording; `nil` when it is already where it was
+    /// asked to be. Never a step that turns Ambient Listening off.
+    public static func meeting(
+        _ action: YapSessionToggleAction,
+        in state: YapSessionControlState
+    ) -> YapSessionControlStep? {
+        let wantsActive = action.wantsActive(isRunning: state.isMeetingRecording)
+        guard wantsActive != state.isMeetingRecording else { return nil }
+        guard wantsActive else { return .stopMeeting }
+        return state.isAmbientListening ? .promoteAmbientToMeeting : .startMeeting
+    }
+
+    /// What is running once `step` has been carried out.
+    public static func applying(
+        _ step: YapSessionControlStep,
+        to state: YapSessionControlState
+    ) -> YapSessionControlState {
+        var next = state
+        switch step {
+        case .startAmbient: next.isAmbientListening = true
+        case .stopAmbient: next.isAmbientListening = false
+        case .startMeeting, .promoteAmbientToMeeting: next.isMeetingRecording = true
+        case .stopMeeting: next.isMeetingRecording = false
+        }
+        return next
+    }
+
+    /// Whether the microphone may be let go once `step` has been carried out: only when
+    /// neither Ambient Listening nor a meeting is left to hear with it.
+    public static func releasesMicrophone(
+        after step: YapSessionControlStep,
+        in state: YapSessionControlState
+    ) -> Bool {
+        state.isCapturing && !applying(step, to: state).isCapturing
     }
 }
 

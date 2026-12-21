@@ -1,0 +1,612 @@
+import ActivityKit
+import Foundation
+import UIKit
+import YapCore
+
+/// The Live Activity of a session a paired Mac is running, kept apart from this iPhone's own.
+///
+/// `YapLiveActivityManager` owns the activity of what this iPhone is doing. This owns the
+/// other one, and only ever looks at activities whose attributes say `isRemoteMac`
+/// (`YapLiveActivityCoexistence`): starting, updating or ending a Mac's activity never
+/// touches a dictation, a meeting or Ambient Listening running here, and none of those
+/// touches this.
+///
+/// It keeps no activity of its own between calls. What exists is asked of ActivityKit each
+/// time, so an activity that an earlier launch of Yap started is picked up and updated
+/// instead of being left behind or started twice.
+@MainActor
+final class YapRemoteMacLiveActivityManager {
+    private typealias State = YapLiveActivityAttributes.ContentState
+
+    /// How long a state is taken to be current. Yap can only bring it up to date while it
+    /// is running, so one that has not been refreshed for this long says so.
+    static let freshFor: TimeInterval = 90
+
+    private let launchId = UUID().uuidString
+    /// The Mac's activity this manager started, or found left by an earlier launch.
+    private var current: Activity<YapLiveActivityAttributes>?
+    /// What was last sent and when, so the same state is not sent again every few seconds.
+    private var shown: (sessionID: String, state: State, at: Date)?
+    /// iOS refused to start an activity (Yap is in the background, outside an App Intent):
+    /// it is not asked again before this, or before Yap comes forward or a button is pressed.
+    private var startRefusedUntil: Date?
+    /// One change at a time.
+    private var work: Task<Void, Never>?
+
+    /// How long a refused start is left alone.
+    private static let startRetryPause: TimeInterval = 60
+
+    var isAvailable: Bool {
+        ActivityAuthorizationInfo().areActivitiesEnabled
+    }
+
+    /// Every activity of a paired Mac's session that exists.
+    private var activities: [Activity<YapLiveActivityAttributes>] {
+        Activity<YapLiveActivityAttributes>.activities.filter(\.attributes.isRemoteMac)
+    }
+
+    private func live(_ activity: Activity<YapLiveActivityAttributes>) -> Bool {
+        switch activity.activityState {
+        case .active, .stale: return true
+        default: return false
+        }
+    }
+
+    /// `remoteSessionId` of the activity that is up; `nil` when there is none. An activity
+    /// an earlier launch of Yap started is picked up here instead of being started twice.
+    var shownSessionID: String? {
+        if current == nil {
+            current = activities.first(where: live)
+        }
+        guard let current, live(current) else { return nil }
+        return current.attributes.remoteSessionId
+    }
+
+    /// The session whose activity the user swiped away since the last look. Reported once.
+    /// An activity this manager ended itself, or one the system ended, is not one of those.
+    func takeUserDismissal() -> YapLiveActivityIdentity? {
+        guard let dismissed = current, dismissed.activityState == .dismissed else { return nil }
+        current = nil
+        shown = nil
+        return dismissed.attributes.identity
+    }
+
+    /// Yap came forward, or one of the activity's buttons is running: a start that iOS
+    /// refused a moment ago is allowed now.
+    func allowStartNow() {
+        startRefusedUntil = nil
+    }
+
+    /// Decides and carries out the next step, after whatever was asked before it.
+    ///
+    /// `decide` runs when its turn comes, not when it is handed over, so it sees what the
+    /// step before it left: two looks in quick succession cannot both find "nothing
+    /// shown" and start the same activity twice.
+    func enqueue(
+        _ decide: @escaping @MainActor (YapRemoteMacLiveActivityManager) -> (YapRemoteMacActivityStep, YapLiveActivityContent?)
+    ) {
+        let previous = work
+        work = Task { @MainActor [weak self] in
+            await previous?.value
+            guard let self else { return }
+            let (step, state) = decide(self)
+            await self.perform(step, state: state)
+        }
+    }
+
+    /// Returns once every change asked for so far has reached ActivityKit.
+    func settle() async {
+        await work?.value
+    }
+
+    private func perform(_ step: YapRemoteMacActivityStep, state: YapLiveActivityContent?) async {
+        switch step {
+        case .none:
+            return
+        case .end:
+            // Forgotten first: ended from here, it is not one the user swiped away.
+            current = nil
+            shown = nil
+            await endAll(keeping: nil)
+        case .start(let session):
+            guard let state, isAvailable else { return }
+            if let startRefusedUntil, Date() < startRefusedUntil { return }
+            do {
+                let started = try Activity.request(
+                    attributes: YapLiveActivityAttributes(
+                        YapLiveActivityIdentity(launchId: launchId, session: session)
+                    ),
+                    content: Self.content(state),
+                    pushType: nil
+                )
+                current = started
+                shown = (session.id, state, Date())
+                startRefusedUntil = nil
+                yapLog(.island, "remote_activity.start", ["mode": state.mode.rawValue])
+                // The activity of the session before this one, on this Mac or another.
+                await endAll(keeping: started.id)
+            } catch {
+                // Not allowed right now: too many activities, or Yap is in the background
+                // outside an App Intent. The card in the Ambient tab still shows it, and
+                // the activity is started when Yap next comes forward.
+                startRefusedUntil = Date().addingTimeInterval(Self.startRetryPause)
+                yapLog(.island, "remote_activity.start_failed", ["code": YapDiagnosticLog.code(for: error)])
+            }
+        case .update(let session):
+            guard let state, let current, live(current),
+                  YapLiveActivityCoexistence.shows(current.attributes.identity, session: session) else { return }
+            // The same state is sent again only to keep it from going stale: an activity
+            // that says nothing new for a while is still being looked after.
+            if let shown, shown.sessionID == session.id, shown.state == state, current.activityState == .active,
+               Date().timeIntervalSince(shown.at) < Self.freshFor / 2 {
+                return
+            }
+            await current.update(Self.content(state))
+            if shown?.state.isPrivacyLocked != state.isPrivacyLocked || shown?.state.mode != state.mode
+                || shown?.state.isPaused != state.isPaused {
+                yapLog(.island, "remote_activity.update", [
+                    "mode": state.mode.rawValue,
+                    "paused": state.isPaused,
+                    "locked": state.isPrivacyLocked
+                ])
+            }
+            shown = (session.id, state, Date())
+        }
+    }
+
+    private static func content(_ state: YapLiveActivityContent) -> ActivityContent<YapLiveActivityContent> {
+        ActivityContent(state: state, staleDate: Date().addingTimeInterval(freshFor))
+    }
+
+    /// Ends the Mac activities that are not `kept`. This iPhone's own is never among them.
+    private func endAll(keeping kept: String?) async {
+        let all = Activity<YapLiveActivityAttributes>.activities
+        let ids = YapLiveActivityCoexistence.activitiesToEnd(
+            by: .pairedComputer,
+            keeping: kept,
+            among: all.map { (id: $0.id, identity: $0.attributes.identity) }
+        )
+        for activity in all where ids.contains(activity.id) {
+            await activity.end(nil, dismissalPolicy: .immediate)
+        }
+        if !ids.isEmpty {
+            yapLog(.island, "remote_activity.stop", ["count": ids.count])
+        }
+    }
+}
+
+/// Follows what the paired Macs are doing, and carries their controls to them.
+///
+/// Asks every paired Mac for its session (`YapRemoteMacSessionPoller`) when Yap opens, when
+/// it comes forward, every few seconds while it runs, and after each button. What it finds
+/// goes three ways: to the card in the Ambient tab (`onChange`), to the Mac's own Live
+/// Activity (`YapRemoteMacLiveActivityManager`), and to Quick Catch-Up when this iPhone has
+/// nothing of its own to catch up on.
+///
+/// Privacy Lock is read from the store each time anything is asked or shown: with it on,
+/// nothing a Mac heard is decoded, kept, or handed to ActivityKit.
+@MainActor
+final class YapRemoteMacSessionService {
+    /// Every session the paired Macs are running, as the last look found them.
+    private(set) var sessions: [YapRemoteMacSession] = []
+    /// Called when `sessions`, or how the featured one stands with its Live Activity, changed
+    /// in a way that shows. Not for every answer: a Mac answers every few seconds.
+    var onChange: (() -> Void)?
+    /// Called after a round in which at least one Mac answered: it is in reach right now.
+    var onRoundAnswered: (() -> Void)?
+
+    /// The paired Macs with their tokens, and the order they are asked in.
+    var pairedMacs: () -> [YapPairedMac] = { [] }
+    var priority: () -> [UUID] = { [] }
+    /// The window Quick Catch-Up is set to.
+    var catchUpWindow: () -> YapCatchUpWindow = { .fiveMinutes }
+
+    private let store: YapSharedStore
+    private let api: YapRemoteMacAPI
+    private let poller: YapRemoteMacSessionPoller
+    private let activity = YapRemoteMacLiveActivityManager()
+    private var loop: Task<Void, Never>?
+    private var isRefreshing = false
+    private var refreshAgain = false
+    /// The session whose activity shows Quick Catch-Up instead of the latest line.
+    private var catchUpSessionID: String?
+    /// What a Mac wrote for Catch-Up, kept with the session it was for: the status that
+    /// comes with the next look has no bullets in it.
+    private var catchUpBullets: [String: (bullets: [String], windowMinutes: Int?)] = [:]
+    /// Macs that answered `404`: from before the remote session API. Not asked again until then.
+    private var unsupportedUntil: [UUID: Date] = [:]
+    /// Keeps a paused session's clock where it stood when the pause was first seen.
+    private var pauseClock = YapRemoteMacPauseClock()
+    /// Rounds in a row in which no Mac answered at all. Out of the house, with every Mac
+    /// out of reach, there is no point in asking every few seconds.
+    private var unansweredRounds = 0
+
+    /// A Mac from before all this is asked again this much later, in case it was updated.
+    private static let unsupportedPause: TimeInterval = 10 * 60
+    /// In the background (Ambient Listening keeps Yap running there) the Macs are asked
+    /// less often than while Yap is on screen.
+    private static let backgroundInterval: TimeInterval = 15
+    /// The longest wait between two rounds while nobody answers.
+    private static let unansweredInterval: TimeInterval = 60
+
+    /// - Parameter api: the one `YapSyncManager` streams over, so where a Mac last
+    ///   answered is known to both.
+    init(store: YapSharedStore, api: YapRemoteMacAPI) {
+        self.store = store
+        self.api = api
+        self.poller = YapRemoteMacSessionPoller(api: api, privacyLocked: { store.loadPrivacyLockEnabled() })
+    }
+
+    // MARK: - What Is Shown
+
+    /// The session the card in the Ambient tab is for.
+    var featured: YapRemoteMacSession? {
+        YapRemoteMacActivityPolicy.featured(in: sessions)
+    }
+
+    /// How that session stands with its Live Activity.
+    var mirrorState: YapRemoteMacMirrorState? {
+        featured.map {
+            YapRemoteMacMirrorState.resolve(
+                session: $0,
+                preference: store.loadRemoteLiveMirrorPreference(),
+                activitiesAllowed: activity.isAvailable
+            )
+        }
+    }
+
+    /// Over Wi-Fi or over Tailscale, as that Mac last answered.
+    func transport(for macID: UUID) -> YapComputeTransport? {
+        pairedMacs().first { $0.id == macID }.flatMap { api.lastTransport(for: $0) }
+    }
+
+    // MARK: - Following the Macs
+
+    /// Yap was opened or came forward: look now, and keep looking.
+    func start() {
+        // Coming forward is a reason to look now, however quiet the Macs have been, and
+        // the moment iOS lets a Live Activity be started.
+        unansweredRounds = 0
+        activity.allowStartNow()
+        guard loop == nil else {
+            refreshSoon()
+            return
+        }
+        loop = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                guard let self else { return }
+                await self.refresh()
+                let interval = self.pollInterval
+                try? await Task.sleep(for: .milliseconds(Int(interval * 1000)))
+            }
+        }
+    }
+
+    /// No Mac is paired any more.
+    func stop() {
+        loop?.cancel()
+        loop = nil
+    }
+
+    private var pollInterval: TimeInterval {
+        var interval = YapRemoteMacTiming.pollInterval(hasActiveSession: !sessions.isEmpty)
+        if UIApplication.shared.applicationState != .active {
+            interval = max(interval, Self.backgroundInterval)
+        }
+        // Twice as long for each round that went unanswered, up to a minute.
+        if unansweredRounds > 0 {
+            interval = min(Self.unansweredInterval, interval * pow(2, Double(min(unansweredRounds, 6))))
+        }
+        return interval
+    }
+
+    private func refreshSoon() {
+        Task { @MainActor [weak self] in
+            await self?.refresh()
+        }
+    }
+
+    /// The Macs worth asking: paired, with a token, and not known to be from before this.
+    private func targets(now: Date) -> [YapPairedMac] {
+        unsupportedUntil = unsupportedUntil.filter { $0.value > now }
+        return pairedMacs().filter { mac in
+            !mac.token.isEmpty
+                && mac.capabilities?.supportsRemoteSession != false
+                && unsupportedUntil[mac.id] == nil
+        }
+    }
+
+    /// One round of asking, then everything that follows from it.
+    func refresh() async {
+        guard !isRefreshing else {
+            refreshAgain = true
+            return
+        }
+        isRefreshing = true
+        defer {
+            isRefreshing = false
+            if refreshAgain {
+                refreshAgain = false
+                refreshSoon()
+            }
+        }
+        let now = Date()
+        let macs = targets(now: now)
+        guard !macs.isEmpty else {
+            adopt([])
+            reconcile()
+            return
+        }
+        // The switch may have been flipped in Settings, in this process or another.
+        let preference = store.loadRemoteLiveMirrorPreference()
+        let result = await poller.poll(macs: macs, priority: priority(), preference: preference, now: now)
+        for (macID, failure) in result.failures where failure == .unsupported {
+            unsupportedUntil[macID] = now.addingTimeInterval(Self.unsupportedPause)
+        }
+        let answered = !result.sessions.isEmpty || !result.idleMacIDs.isEmpty
+        unansweredRounds = answered ? 0 : unansweredRounds + 1
+        if answered {
+            onRoundAnswered?()
+        }
+        if result.preferenceChanged {
+            store.saveRemoteLiveMirrorPreference(mergingDismissals(from: result.preference))
+        }
+        adopt(result.sessions)
+        reconcile()
+    }
+
+    /// The dismissals the poll just dropped, taken out of what is stored now. The switch
+    /// itself is left as the store has it: it may have been flipped while the Macs answered.
+    private func mergingDismissals(from polled: YapRemoteLiveMirrorPreference) -> YapRemoteLiveMirrorPreference {
+        var stored = store.loadRemoteLiveMirrorPreference()
+        stored.dismissedSessionStartedAtByMac = stored.dismissedSessionStartedAtByMac.filter {
+            polled.dismissedSessionStartedAtByMac[$0.key] != nil
+        }
+        return stored
+    }
+
+    private func adopt(_ answered: [YapRemoteMacSession]) {
+        let found = pauseClock.settle(answered)
+        let ids = Set(found.map(\.id))
+        catchUpBullets = catchUpBullets.filter { ids.contains($0.key) }
+        if let shown = catchUpSessionID, !ids.contains(shown) {
+            catchUpSessionID = nil
+        }
+        replaceSessions(with: found)
+    }
+
+    /// Keeps the newest answers, and says so only when something that is shown changed.
+    private func replaceSessions(with next: [YapRemoteMacSession]) {
+        let looksTheSame = next.count == sessions.count
+            && zip(next, sessions).allSatisfy { $0.showsSame(as: $1) }
+        sessions = next
+        if !looksTheSame {
+            onChange?()
+        }
+    }
+
+    /// Privacy Lock, the switch in Settings, or a dismissal changed: show it now.
+    func settingsChanged() {
+        if store.loadPrivacyLockEnabled() {
+            // Nothing that was said stays in memory under the lock.
+            sessions = sessions.map { session in
+                var locked = session
+                locked.status = session.status.redacted()
+                return locked
+            }
+            catchUpBullets = [:]
+        }
+        reconcile()
+        onChange?()
+    }
+
+    // MARK: - The Live Activity
+
+    /// Brings the Mac's Live Activity in line with what is known: started, updated or ended.
+    ///
+    /// What to do is worked out when the manager gets to it, from what exists at that
+    /// moment. This iPhone's own Live Activity plays no part in it and is never touched.
+    private func reconcile() {
+        activity.enqueue { [weak self] manager in
+            guard let self else { return (.none, nil) }
+            // Swiped away on the Lock Screen: that session stays away.
+            if let identity = manager.takeUserDismissal(),
+               let macID = identity.remoteMacUUID, let sessionID = identity.remoteSessionId {
+                self.store.dismissRemoteMacLiveActivity(
+                    macID: macID,
+                    sessionStartedAt: YapLiveActivityActionCenter.sessionStart(in: sessionID)
+                )
+                yapLog(.island, "remote_activity.dismissed", ["by": "swipe"])
+                self.onChange?()
+            }
+            let step = YapRemoteMacActivityPolicy.step(
+                sessions: self.sessions,
+                preference: self.store.loadRemoteLiveMirrorPreference(),
+                shownSessionID: manager.shownSessionID,
+                activitiesAllowed: manager.isAvailable
+            )
+            switch step {
+            case .start(let session), .update(let session):
+                return (step, self.state(for: session))
+            case .end, .none:
+                return (step, nil)
+            }
+        }
+    }
+
+    /// The activity's state for `session`, with Privacy Lock as it is right now.
+    private func state(for session: YapRemoteMacSession) -> YapLiveActivityContent? {
+        let locked = store.loadPrivacyLockEnabled()
+        var status = session.status.presented(privacyLocked: locked)
+        let showsCatchUp = catchUpSessionID == session.id
+        if showsCatchUp, !locked, let kept = catchUpBullets[session.id] {
+            status.catchUpBullets = kept.bullets
+            status.catchUpWindowMinutes = kept.windowMinutes
+        }
+        return YapLiveActivityContent.remoteMac(
+            status,
+            privacyLocked: locked,
+            showsCatchUp: showsCatchUp,
+            catchUpWindow: catchUpWindow()
+        )
+    }
+
+    /// "Show Live Activity" on the card: the session that was sent away is shown again.
+    func showLiveActivity(for session: YapRemoteMacSession) {
+        store.restoreRemoteMacLiveActivity(macID: session.macID)
+        yapLog(.island, "remote_activity.restored")
+        reconcile()
+        onChange?()
+    }
+
+    /// Sends this session's Live Activity away until that Mac starts another.
+    func dismissLiveActivity(macID: UUID, sessionID: String) {
+        let startedAt = sessions.first { $0.id == sessionID }?.status.startedAt
+            ?? YapLiveActivityActionCenter.sessionStart(in: sessionID)
+        store.dismissRemoteMacLiveActivity(macID: macID, sessionStartedAt: startedAt)
+        yapLog(.island, "remote_activity.dismissed", ["by": "button"])
+        reconcile()
+        onChange?()
+    }
+
+    // MARK: - Buttons
+
+    /// A button on the Mac's Live Activity or on its card. Returns once the activity
+    /// shows what came of it.
+    ///
+    /// - Parameter sessionID: the session the button was drawn for. A control for a
+    ///   session that is over is not sent to whatever that Mac is doing now.
+    func perform(_ button: YapRemoteMacActivityButton, macID: UUID, sessionID: String) async {
+        // Inside a button's intent iOS allows an activity to be started.
+        activity.allowStartNow()
+        switch button {
+        case .dismiss:
+            dismissLiveActivity(macID: macID, sessionID: sessionID)
+        case .liveLine:
+            if catchUpSessionID == sessionID {
+                catchUpSessionID = nil
+                reconcile()
+            }
+        case .catchUp:
+            catchUpSessionID = sessionID
+            if await sendAction(.catchUp, macID: macID, sessionID: sessionID) == nil {
+                // The Mac could not be asked: the line stays, instead of an empty Catch-Up.
+                catchUpSessionID = nil
+            }
+            reconcile()
+        case .pause, .resume:
+            // The Mac has one action for both, which flips whatever it is doing. A button
+            // drawn before the Mac was paused from somewhere else must not undo that.
+            let wantsPaused = button == .pause
+            if let known = sessions.first(where: { $0.id == sessionID }), known.status.isPaused == wantsPaused {
+                yapLog(.sync, "remote.action_already", ["action": button.rawValue])
+            } else {
+                _ = await sendAction(.togglePause, macID: macID, sessionID: sessionID)
+            }
+            await refresh()
+        case .startMeeting, .markMoment, .stop:
+            guard let action = button.action else { return }
+            _ = await sendAction(action, macID: macID, sessionID: sessionID)
+            // What the Mac is doing now, from the Mac: a meeting it started has a new clock.
+            await refresh()
+        }
+        await activity.settle()
+    }
+
+    /// Sends one control. Returns the Mac's status afterwards, or `nil` when it was not
+    /// sent or not answered.
+    @discardableResult
+    private func sendAction(
+        _ action: YapRemoteMacActionKind,
+        macID: UUID,
+        sessionID: String
+    ) async -> YapRemoteMacStatus? {
+        guard let mac = pairedMacs().first(where: { $0.id == macID }), !mac.token.isEmpty else { return nil }
+        // Pause on a meeting that is already paused would resume it: only what the button
+        // said is sent, and only to the session it was drawn for.
+        if let known = sessions.first(where: { $0.macID == macID }), known.id != sessionID {
+            yapLog(.sync, "remote.action_stale", ["action": action.rawValue])
+            return nil
+        }
+        let startedAt = Date()
+        do {
+            // Privacy Lock as the store has it at the moment of asking: with it on, nothing
+            // that was said is decoded from the Mac's answer.
+            let answer = try await api.sendRemoteAction(
+                action,
+                windowMinutes: action == .catchUp ? catchUpWindow().minutes : nil,
+                to: mac,
+                privacyLocked: store.loadPrivacyLockEnabled()
+            )
+            // What was asked and what came of it. Never anything that was said.
+            yapLog(.sync, "remote.action", [
+                "action": action.rawValue,
+                "ok": answer.ok,
+                "ms": Int(Date().timeIntervalSince(startedAt) * 1000)
+            ])
+            guard let status = answer.status else { return nil }
+            note(status, from: mac, keepsCatchUp: action == .catchUp)
+            return status
+        } catch {
+            yapLog(.sync, "remote.action_failed", [
+                "action": action.rawValue,
+                "why": YapMacComputeAPI.failure(for: error).logValue
+            ])
+            return nil
+        }
+    }
+
+    /// Takes in a status that came with an answer, between two looks.
+    private func note(_ status: YapRemoteMacStatus, from mac: YapPairedMac, keepsCatchUp: Bool) {
+        let session = YapRemoteMacSession(
+            macID: mac.id,
+            macName: status.macName.isEmpty ? mac.macName : status.macName,
+            status: status
+        )
+        if keepsCatchUp, status.hasActiveSession, !status.hidesWords(privacyLocked: store.loadPrivacyLockEnabled()) {
+            catchUpBullets[session.id] = (status.catchUpBullets, status.catchUpWindowMinutes)
+        }
+        var next = sessions.filter { $0.macID != mac.id }
+        if status.hasActiveSession {
+            // The words of Catch-Up are kept beside the session, not in it.
+            var kept = session
+            kept.status.catchUpBullets = []
+            next.append(kept)
+        }
+        replaceSessions(with: pauseClock.settle(next))
+    }
+
+    // MARK: - Quick Catch-Up From a Mac
+
+    /// Quick Catch-Up of what `macID` heard, for when this iPhone is not listening itself.
+    /// `nil` when the Mac could not be asked. With Privacy Lock on nothing is asked for and
+    /// the summary that comes back says nothing.
+    func catchUp(from macID: UUID, window: YapCatchUpWindow) async -> YapCatchUpSummary? {
+        guard let mac = pairedMacs().first(where: { $0.id == macID }), !mac.token.isEmpty else { return nil }
+        let startedAt = Date()
+        do {
+            let status = try await api.fetchRemoteStatus(
+                from: mac,
+                windowMinutes: window.minutes,
+                includeCatchUp: true,
+                privacyLocked: store.loadPrivacyLockEnabled()
+            )
+            yapLog(.sync, "remote.catch_up", [
+                "bullets": status.catchUpBullets.count,
+                "locked": status.isPrivacyRedacted,
+                "ms": Int(Date().timeIntervalSince(startedAt) * 1000)
+            ])
+            guard status.hasActiveSession else { return nil }
+            return .fromPairedComputer(
+                status,
+                computerName: status.macName.isEmpty ? mac.macName : status.macName,
+                window: window,
+                // Read again: the lock may have come on while the Mac was writing.
+                privacyLocked: store.loadPrivacyLockEnabled()
+            )
+        } catch {
+            yapLog(.sync, "remote.catch_up_failed", ["why": YapMacComputeAPI.failure(for: error).logValue])
+            return nil
+        }
+    }
+}

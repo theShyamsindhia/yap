@@ -47,6 +47,12 @@ public enum YapLocalVibesBuilder {
     ///   - privateCoverDays: the days such a photo was sent to the Mac to be the cover of
     ///     (`YapSharedStore.privateCoverDays`). The Mac's cover of those days is left out of
     ///     Vibes while the lock is on, answered for or not.
+    ///   - photoCoverVersions: the versions of the Mac's covers that are photos from this
+    ///     iPhone (`YapSharedStore.photoCoverVersions`). With "Real-Photo Day Covers" off
+    ///     exactly those are left out, and a cover the Mac painted for the same day since
+    ///     is shown.
+    ///   - useRealPhotoDayCovers: "Real-Photo Day Covers" (`YapSettings.useRealPhotoDayCovers`).
+    ///     Off, no photo is a day's cover and each day keeps its painted cover or its colors.
     ///   - calendar: the device calendar. Days are counted in the Mac's time zone when a
     ///     Mac snapshot names one, so a local day lines up with the Mac's day.
     public static func snapshot(
@@ -57,7 +63,9 @@ public enum YapLocalVibesBuilder {
         visualMoments: [YapVisualMoment] = [],
         privateCoverArtworkIDs: Set<String> = [],
         privateCoverDays: [YapPrivateCoverDay] = [],
+        photoCoverVersions: Set<YapPhotoCoverVersion> = [],
         privacyLockEnabled: Bool,
+        useRealPhotoDayCovers: Bool = true,
         now: Date = Date(),
         calendar: Calendar = .current
     ) -> YapVibesSnapshot {
@@ -85,6 +93,8 @@ public enum YapLocalVibesBuilder {
             privacyLockEnabled: privacyLockEnabled,
             privateCoverArtworkIDs: privateCoverArtworkIDs,
             privateCoverDays: privateCoverDays,
+            photoCoverVersions: photoCoverVersions,
+            useRealPhotoDayCovers: useRealPhotoDayCovers,
             now: now,
             calendar: calendar
         )

@@ -1,5 +1,6 @@
 import Combine
 import Foundation
+import Photos
 import UIKit
 import YapCore
 import YapVision
@@ -43,6 +44,12 @@ final class YapVisualCaptureService: ObservableObject {
     private var captionStop: Task<Void, Never>?
     /// The Primary Sync Mac the photos were last sent to, to see when it becomes another.
     private var primaryMacID: UUID?
+    /// The copies to Photos that are under way ("Save Snaps to Photos"). Each gets its
+    /// ticket as the shutter is pressed, is asked again before every step it takes, and
+    /// makes its request to the Photos library through the gate, in one step with being
+    /// allowed to. All of them are called off when Privacy Lock comes on.
+    private let photoSaves: YapPhotoSaveGate
+    private var photoSaveTasks: [YapPhotoSaveGate.Ticket: Task<Void, Never>] = [:]
 
     /// A voice caption is a short note: it ends by itself after a pause, and at the latest
     /// after this long.
@@ -52,6 +59,7 @@ final class YapVisualCaptureService: ObservableObject {
     init(store: YapSharedStore = .shared) {
         self.store = store
         self.mediaSync = YapVisualMediaSync(store: store)
+        self.photoSaves = YapPhotoSaveGate(settings: { store.loadSettings() })
         self.moments = Array(store.loadVisualMoments().reversed())
         mediaSync.onRecordsChanged = { [weak self] in
             self?.reload()
@@ -72,12 +80,23 @@ final class YapVisualCaptureService: ObservableObject {
         mediaSync.isPrivacyLockEnabled = { [weak app] in
             app?.settings.privacyLockEnabled ?? true
         }
+        // Nor while "Sync Visual Captures to Paired Mac" is off.
+        mediaSync.isMediaSyncEnabled = { [weak app] in
+            app?.settings.syncVisualMediaToMac ?? false
+        }
+        // The gate goes by the lock as the app has it, from here on.
+        privacyLockChanged(to: app.settings.privacyLockEnabled)
         app.$settings
             .map(\.privacyLockEnabled)
             .removeDuplicates()
             .dropFirst()
             .sink { [weak self] locked in
                 guard let self else { return }
+                // Nor is a photo copied to Photos, a copy that was under way included. The
+                // switch in Settings has done this already, together with saving the
+                // setting (`setPrivacyLock`); this is for a lock that arrives any other
+                // way, such as settings taken over from the shared store.
+                self.privacyLockChanged(to: locked)
                 if locked {
                     self.mediaSync.pauseForPrivacyLock()
                 } else {
@@ -190,11 +209,16 @@ final class YapVisualCaptureService: ObservableObject {
     ) async -> YapVisualMoment? {
         let startedAt = Date()
         let meetingId = app?.activeMeeting?.id
+        // "Save Snaps to Photos" is settled now, as the shutter is pressed, and not once
+        // the photo has been prepared: Privacy Lock coming on in between calls the copy
+        // off for good, even when the lock is off again by the time the photo is ready.
+        let photoSave = beginPhotoSave()
         let prepared = await Task.detached(priority: .userInitiated) { () -> (YapVisualImageProcessor.Prepared, YapVibesPalette?)? in
             guard let prepared = YapVisualImageProcessor.prepare(imageData: photoData) else { return nil }
             return (prepared, YapVisualImageProcessor.palette(jpegData: prepared.jpegData))
         }.value
         guard let (photo, palette) = prepared else {
+            abandonPhotoSave(photoSave)
             yapLog(.app, "camera.capture_failed", ["kind": kind.rawValue, "stage": "prepare"])
             return nil
         }
@@ -207,6 +231,7 @@ final class YapVisualCaptureService: ObservableObject {
             dominantPalette: palette
         )
         guard store.addVisualMoment(moment, jpegData: photo.jpegData) else {
+            abandonPhotoSave(photoSave)
             yapLog(.app, "camera.capture_failed", ["kind": kind.rawValue, "stage": "store"])
             return nil
         }
@@ -222,12 +247,124 @@ final class YapVisualCaptureService: ObservableObject {
             "ms": Int(Date().timeIntervalSince(startedAt) * 1000)
         ])
 
-        if kind.readsText {
+        // "Save Snaps to Photos": a copy in the Photos library as well, when this photo
+        // was given a ticket for one as it was taken. The ticket is asked again at every
+        // step of the save, and is no good any more if Privacy Lock came on meanwhile.
+        if let photoSave {
+            saveToPhotos(jpegData: photo.jpegData, kind: kind, ticket: photoSave)
+        }
+
+        // "Automatic Text Recognition" off: the photo is kept as it is, unread.
+        if kind.readsText, app?.settings.visualCaptureAutoOCR ?? true {
             readText(of: moment, jpegData: photo.jpegData)
         } else {
             mediaSync.uploadPendingSoon(reason: .afterCapture)
         }
         return moment
+    }
+
+    // MARK: - Save Snaps to Photos
+
+    /// The ticket for copying the photo being taken to Photos, or `nil` when it is not to
+    /// be copied: the switch is off, or Privacy Lock is on, when a photo taken in Yap stays
+    /// in Yap. Both are asked of the app's settings and of the saved ones.
+    private func beginPhotoSave() -> YapPhotoSaveGate.Ticket? {
+        guard let settings = app?.settings, YapPhotosSavePolicy.refusal(for: settings) == nil else {
+            return nil
+        }
+        return photoSaves.begin()
+    }
+
+    /// The photo was never stored, so there is nothing to copy.
+    private func abandonPhotoSave(_ ticket: YapPhotoSaveGate.Ticket?) {
+        guard let ticket else { return }
+        photoSaves.finish(ticket)
+    }
+
+    /// The switch in Settings: Privacy Lock goes on or off, and `save` writes the setting.
+    ///
+    /// Turning it on, the gate is locked out, every copy to Photos that is under way is
+    /// called off and the setting is written, as one step that no copy can make its
+    /// request to the Photos library in the middle of. One that is waiting on the
+    /// permission prompt, or on the Photos library, finds this out at its next step and
+    /// stops there. Turning the lock off again does not bring it back.
+    func setPrivacyLock(_ enabled: Bool, saving save: () -> Void) {
+        let cancelled = photoSaves.setPrivacyLock(enabled, write: save)
+        if enabled {
+            dropPhotoSaveTasks(cancelled: cancelled)
+        }
+    }
+
+    /// Privacy Lock is on or off now, however that came about. The setting is saved
+    /// already.
+    private func privacyLockChanged(to enabled: Bool) {
+        setPrivacyLock(enabled, saving: {})
+    }
+
+    private func dropPhotoSaveTasks(cancelled: Int) {
+        for task in photoSaveTasks.values {
+            task.cancel()
+        }
+        photoSaveTasks.removeAll()
+        if cancelled > 0 {
+            yapLog(.app, "camera.photos_save_cancelled", ["count": cancelled])
+        }
+    }
+
+    /// Adds the photo to the Photos library. iOS asks for permission to add, and only to
+    /// add, the first time; turned down, the photo is in Yap all the same.
+    private func saveToPhotos(jpegData: Data, kind: YapVisualMomentKind, ticket: YapPhotoSaveGate.Ticket) {
+        let gate = photoSaves
+        photoSaveTasks[ticket] = Task.detached(priority: .utility) { [weak self] in
+            let why = await Self.addToPhotos(jpegData: jpegData, gate: gate, ticket: ticket)
+            gate.finish(ticket)
+            yapLog(.app, "camera.photos_save", ["kind": kind.rawValue, "saved": why == nil, "why": why])
+            await self?.photoSaveEnded(ticket)
+        }
+    }
+
+    private func photoSaveEnded(_ ticket: YapPhotoSaveGate.Ticket) {
+        photoSaveTasks[ticket] = nil
+    }
+
+    /// The save itself. Privacy Lock can come on during either of its two waits, so the
+    /// gate is asked before iOS is asked for permission and before the change is handed to
+    /// the Photos library, to stop early. What decides is the third time, inside the
+    /// library's change block, the last moment the photo can still be kept back: there the
+    /// gate is asked and the request is made in one step under the gate's lock
+    /// (`performIfAuthorized`), the lock that turning Privacy Lock on takes. So the
+    /// request is made before the lock came on or it is not made. Returns why nothing was
+    /// saved, or `nil` when the photo is in Photos.
+    private nonisolated static func addToPhotos(
+        jpegData: Data,
+        gate: YapPhotoSaveGate,
+        ticket: YapPhotoSaveGate.Ticket
+    ) async -> String? {
+        if let refusal = gate.refusal(for: ticket) {
+            return refusal.rawValue
+        }
+        let status = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
+        guard status == .authorized || status == .limited else {
+            return "permission"
+        }
+        if let refusal = gate.refusal(for: ticket) {
+            return refusal.rawValue
+        }
+        let refusedInBlock = YapPhotoSaveRefusalBox()
+        do {
+            try await PHPhotoLibrary.shared().performChanges {
+                let refusal = gate.performIfAuthorized(ticket) {
+                    PHAssetCreationRequest.forAsset().addResource(with: .photo, data: jpegData, options: nil)
+                }
+                if let refusal {
+                    // No request was made: the change the library runs is an empty one.
+                    refusedInBlock.set(refusal)
+                }
+            }
+        } catch {
+            return YapDiagnosticLog.code(for: error)
+        }
+        return refusedInBlock.value?.rawValue
     }
 
     /// Reads the photo's text with Apple Vision, away from the main thread.
@@ -491,5 +628,23 @@ final class YapVisualImageLoader: @unchecked Sendable {
         lock.lock()
         sizes[filename, default: []].insert(maxPixel)
         lock.unlock()
+    }
+}
+
+/// What the Photos library's change block found out, carried back from the queue it ran on.
+private final class YapPhotoSaveRefusalBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var refusal: YapPhotosSavePolicy.Refusal?
+
+    func set(_ refusal: YapPhotosSavePolicy.Refusal) {
+        lock.lock()
+        self.refusal = refusal
+        lock.unlock()
+    }
+
+    var value: YapPhotosSavePolicy.Refusal? {
+        lock.lock()
+        defer { lock.unlock() }
+        return refusal
     }
 }

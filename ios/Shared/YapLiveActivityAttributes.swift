@@ -9,6 +9,11 @@ import YapCore
 
 /// The Live Activity shown while Ambient Listening, a meeting recording or the keyboard
 /// voice bridge is running, and for an Action Button dictation from start to result.
+///
+/// From Build 8 there can be a second one beside it: the session a paired computer is
+/// running (`isRemoteMac`), with that computer's name on it and buttons that go to that
+/// computer. The two are started and ended separately (`YapLiveActivityManager`,
+/// `YapRemoteMacLiveActivityManager`), each only ever touching its own.
 struct YapLiveActivityAttributes: ActivityAttributes {
     typealias Mode = YapLiveSessionMode
 
@@ -17,6 +22,48 @@ struct YapLiveActivityAttributes: ActivityAttributes {
 
     /// Identifies the app launch that started the activity.
     var launchId: String
+    /// The session is a paired computer's, not this iPhone's.
+    var isRemoteMac: Bool = false
+    /// `YapPairedMac.id.uuidString`: which paired computer.
+    var remoteMacId: String? = nil
+    /// The computer's name, as the user knows it. Shown on the activity.
+    var remoteMacName: String? = nil
+    /// One id for one session on one computer (`YapRemoteMacSession.id`).
+    var remoteSessionId: String? = nil
+
+    /// This iPhone's own session.
+    init(launchId: String) {
+        self.launchId = launchId
+    }
+
+    /// What is written and read is `YapLiveActivityIdentity`, in YapCore, where it is unit
+    /// tested: an activity started by a build from before the `remote…` fields has none of
+    /// them and reads as this iPhone's own.
+    init(_ identity: YapLiveActivityIdentity) {
+        launchId = identity.launchId
+        isRemoteMac = identity.isRemoteMac
+        remoteMacId = identity.remoteMacId
+        remoteMacName = identity.remoteMacName
+        remoteSessionId = identity.remoteSessionId
+    }
+
+    var identity: YapLiveActivityIdentity {
+        YapLiveActivityIdentity(
+            launchId: launchId,
+            isRemoteMac: isRemoteMac,
+            remoteMacId: remoteMacId,
+            remoteMacName: remoteMacName,
+            remoteSessionId: remoteSessionId
+        )
+    }
+
+    init(from decoder: Decoder) throws {
+        self.init(try YapLiveActivityIdentity(from: decoder))
+    }
+
+    func encode(to encoder: Encoder) throws {
+        try identity.encode(to: encoder)
+    }
 }
 
 // MARK: - Buttons
@@ -47,6 +94,20 @@ final class YapLiveActivityActionCenter {
     var meetingSetter: ((Bool) async -> YapDictationIntentOutcome)?
     /// Starts the meeting recording from the Ambient tab, once Yap has come forward.
     var foregroundMeeting: (() -> Void)?
+    /// Starts, stops or toggles a meeting recording for the Shortcuts action. Started
+    /// while Ambient Listening is on, the meeting is recorded on the microphone Ambient
+    /// already has; stopped, it is saved before this returns.
+    var meetingRunner: ((YapSessionToggleAction) async -> YapDictationIntentOutcome)?
+    /// Starts, stops or toggles Ambient Listening, for the Yap Ambient control and the
+    /// Shortcuts action. Starting returns once the Live Activity and the microphone are
+    /// up. Stopping only ever stops Ambient Listening: a meeting goes on being recorded.
+    var ambientRunner: ((YapSessionToggleAction) async -> YapDictationIntentOutcome)?
+    /// Turns Ambient Listening on from the Ambient tab, once Yap has come forward.
+    var foregroundAmbient: (() -> Void)?
+    /// Runs a button of a paired computer's Live Activity: sends it to that computer, or,
+    /// for Live and Dismiss, changes what this iPhone shows. Returns once the activity
+    /// shows the result. Handed the button, the paired computer's id and the session's.
+    var remoteHandler: ((YapRemoteMacActivityButton, _ computerID: String, _ sessionID: String) async -> Void)?
 
     private init() {}
 
@@ -88,6 +149,24 @@ final class YapLiveActivityActionCenter {
         return outcome
     }
 
+    func runMeeting(_ action: YapSessionToggleAction) async -> YapDictationIntentOutcome {
+        let ready = await waitForApp()
+        yapLog(.island, "intent.run_meeting", ["action": action.rawValue, "has_app": ready])
+        guard ready, let meetingRunner else { return .appNotReady }
+        let outcome = await meetingRunner(action)
+        yapLog(.island, "intent.meeting_done", ["outcome": String(describing: outcome)])
+        return outcome
+    }
+
+    func runAmbient(_ action: YapSessionToggleAction) async -> YapDictationIntentOutcome {
+        let ready = await waitForApp()
+        yapLog(.island, "intent.run_ambient", ["action": action.rawValue, "has_app": ready])
+        guard ready, let ambientRunner else { return .appNotReady }
+        let outcome = await ambientRunner(action)
+        yapLog(.island, "intent.ambient_done", ["outcome": String(describing: outcome)])
+        return outcome
+    }
+
     /// What an intent does once the app has answered, or has not been there to answer.
     ///
     /// Only a request to turn something **on** may start a recording. A control that
@@ -100,7 +179,8 @@ final class YapLiveActivityActionCenter {
     /// - Parameters:
     ///   - requestedOn: what the control asked for. The Action Button's toggle passes
     ///     `true`: with nothing running, a press means start.
-    ///   - kind: the control that is redrawn, `YapControlKind.dictate` or `.meeting`.
+    ///   - kind: the control that is redrawn, `YapControlKind.dictate`, `.meeting` or
+    ///     `.ambient`. It is also what Yap starts once it has come forward.
     func followUp<Intent: AppIntent>(
         _ intent: Intent,
         after outcome: YapDictationIntentOutcome,
@@ -117,17 +197,17 @@ final class YapLiveActivityActionCenter {
                 ControlCenter.shared.reloadControls(ofKind: kind)
             }
         case .continueInForeground:
-            await continueInForeground(intent, startsMeeting: kind == YapControlKind.meeting)
+            await continueInForeground(intent, kind: kind)
         }
     }
 
     /// The microphone could not be had in the background. Brings Yap forward, where it
-    /// can, and starts the dictation on its listening sheet (or the meeting, for the Yap
-    /// Meeting control). Where iOS will not do that (or the user says no) the Live
-    /// Activity is left saying so, and tapping it opens Yap.
+    /// can, and starts the dictation on its listening sheet (or the meeting or Ambient
+    /// Listening, for their controls and shortcuts). Where iOS will not do that (or the
+    /// user says no) the Live Activity is left saying so, and tapping it opens Yap.
     ///
     /// Only ever reached for a request to start: see `followUp`.
-    private func continueInForeground<Intent: AppIntent>(_ intent: Intent, startsMeeting: Bool) async {
+    private func continueInForeground<Intent: AppIntent>(_ intent: Intent, kind: String) async {
         guard #available(iOS 26.0, *) else {
             yapLog(.island, "intent.foreground_unsupported")
             return
@@ -136,15 +216,55 @@ final class YapLiveActivityActionCenter {
             try await intent.continueInForeground(nil, alwaysConfirm: false)
             yapLog(.island, "intent.foreground", ["has_app": foregroundDictation != nil])
             if await waitForApp() {
-                if startsMeeting {
-                    foregroundMeeting?()
-                } else {
-                    foregroundDictation?()
+                switch kind {
+                case YapControlKind.meeting: foregroundMeeting?()
+                case YapControlKind.ambient: foregroundAmbient?()
+                default: foregroundDictation?()
                 }
             }
         } catch {
             yapLog(.island, "intent.foreground_declined", ["code": YapDiagnosticLog.code(for: error)])
         }
+    }
+
+    /// A button on a paired computer's Live Activity.
+    ///
+    /// iOS can run this in a process it has only just launched. The app's model is made as
+    /// the process starts, so a moment's wait finds the handler. Without one there is
+    /// nobody to carry a control to the computer: Dismiss still does what it says, since
+    /// that is this iPhone's own business, and the rest change nothing.
+    func performRemote(_ button: YapRemoteMacActivityButton, computerID: String, sessionID: String) async {
+        if remoteHandler == nil {
+            let deadline = Date().addingTimeInterval(YapIslandDictationTiming.launchWait)
+            while remoteHandler == nil, Date() < deadline {
+                try? await Task.sleep(for: .milliseconds(25))
+            }
+        }
+        yapLog(.island, "intent.remote_action", ["name": button.rawValue, "has_app": remoteHandler != nil])
+        if let remoteHandler {
+            await remoteHandler(button, computerID, sessionID)
+            return
+        }
+        guard button == .dismiss else { return }
+        for activity in Activity<YapLiveActivityAttributes>.activities
+        where activity.attributes.isRemoteMac && activity.attributes.remoteSessionId == sessionID {
+            // Remembered, so the next look at that computer does not bring it back.
+            if let computer = UUID(uuidString: computerID) {
+                YapSharedStore.shared.dismissRemoteMacLiveActivity(
+                    macID: computer,
+                    sessionStartedAt: Self.sessionStart(in: sessionID)
+                )
+            }
+            await activity.end(nil, dismissalPolicy: .immediate)
+        }
+    }
+
+    /// When the session began, as its id says (`YapRemoteMacSession.id` ends in it).
+    static func sessionStart(in sessionID: String) -> Double? {
+        guard let stamp = sessionID.split(separator: "#").last, let seconds = Double(stamp), seconds > 0 else {
+            return nil
+        }
+        return seconds
     }
 
     func perform(_ action: YapLiveActivityAction) async {
@@ -159,7 +279,9 @@ final class YapLiveActivityActionCenter {
         case .markMoment:
             YapSharedStore.shared.appendBookmark(YapMomentBookmark())
         case .stopSession, .finishDictation, .cancelDictation:
-            for activity in Activity<YapLiveActivityAttributes>.activities {
+            // This iPhone's own activity only. A paired computer's session is still
+            // running there, and its activity is not this button's to end.
+            for activity in Activity<YapLiveActivityAttributes>.activities where !activity.attributes.isRemoteMac {
                 await activity.end(nil, dismissalPolicy: .immediate)
             }
         case .catchUp, .liveLine, .startMeeting,
@@ -239,6 +361,54 @@ struct YapStopSessionIntent: LiveActivityIntent {
     @MainActor
     func perform() async throws -> some IntentResult {
         await YapLiveActivityActionCenter.shared.perform(.stopSession)
+        return .result()
+    }
+}
+
+// MARK: - A Paired Computer's Session
+
+/// Every button on the Live Activity of a session a paired computer is running: Meeting,
+/// Mark, Catch-Up and Live, Pause and Resume, Stop, and the cross that sends the activity
+/// away. One intent, told which button it was and for which computer and session, so a
+/// button pressed on an activity that has since changed cannot act on another session.
+///
+/// It runs in the Yap app process and Yap stays closed: the control is carried to the
+/// computer, the answer comes back, and the activity is redrawn where it was pressed.
+///
+/// App Store Connect rejects a build (ITMS-90626) when an App Intent's title, description
+/// or parameters name a product or feature of the platform's maker, so these say "paired
+/// computer". The computer's own name is only ever shown in the activity itself.
+struct YapRemoteSessionControlIntent: LiveActivityIntent {
+    static let title: LocalizedStringResource = "Control Paired Computer Session"
+    static let description = IntentDescription("Sends a control to the session Yap is running on your paired computer, or hides its Live Activity.")
+    static let isDiscoverable: Bool = false
+    /// Never brings Yap forward: the result appears where the button was pressed.
+    static let openAppWhenRun: Bool = false
+
+    /// `YapRemoteMacActivityButton.rawValue`.
+    @Parameter(title: "Control")
+    var control: String
+
+    /// The paired computer, by the id this device keeps for the pairing.
+    @Parameter(title: "Computer")
+    var computer: String
+
+    /// The session the button was drawn for.
+    @Parameter(title: "Session")
+    var session: String
+
+    init() {}
+
+    init(_ button: YapRemoteMacActivityButton, computer: String, session: String) {
+        self.control = button.rawValue
+        self.computer = computer
+        self.session = session
+    }
+
+    @MainActor
+    func perform() async throws -> some IntentResult {
+        guard let button = YapRemoteMacActivityButton(rawValue: control) else { return .result() }
+        await YapLiveActivityActionCenter.shared.performRemote(button, computerID: computer, sessionID: session)
         return .result()
     }
 }
@@ -420,6 +590,188 @@ struct YapSetMeetingIntent: SetValueIntent, LiveActivityIntent, AudioRecordingIn
         return .result()
     }
 }
+
+// MARK: - Ambient Listening and Meetings from a Control or a Shortcut
+
+/// What the Yap Ambient control runs: turns Ambient Listening on with only the Live
+/// Activity showing, or off again.
+///
+/// Off only ever turns Ambient Listening off. A meeting that is being recorded on top of
+/// it keeps the microphone and goes on recording. On while a meeting is being recorded
+/// joins the microphone the meeting has: Ambient Listening is what is left once the
+/// meeting is stopped.
+///
+/// Like every App Intent here, its title and description must not name a product or
+/// feature of the platform's maker (ITMS-90626).
+@available(iOS 18.0, *)
+struct YapSetAmbientIntent: SetValueIntent, LiveActivityIntent, AudioRecordingIntent {
+    static let title: LocalizedStringResource = "Set Yap Ambient Listening"
+    static let description = IntentDescription("Turns Ambient Listening on with Yap in a Live Activity, or turns it off again.")
+    static let isDiscoverable: Bool = false
+    static let openAppWhenRun: Bool = false
+
+    @available(iOS 26.0, *)
+    static var supportedModes: IntentModes {
+        [.background, .foreground(.dynamic)]
+    }
+
+    /// `true` starts listening; `false` stops.
+    @Parameter(title: "Listening")
+    var value: Bool
+
+    init() {}
+
+    @MainActor
+    func perform() async throws -> some IntentResult {
+        let center = YapLiveActivityActionCenter.shared
+        // Only `true` may bring Yap forward and start anything there.
+        let requestedOn = value
+        let outcome = await center.runAmbient(requestedOn ? .start : .stop)
+        await center.followUp(self, after: outcome, requestedOn: requestedOn, kind: YapControlKind.ambient)
+        return .result()
+    }
+}
+
+/// What a shortcut does to Ambient Listening or to a meeting recording.
+enum YapToggleActionOption: String, AppEnum {
+    case toggle
+    case start
+    case stop
+
+    static let typeDisplayRepresentation: TypeDisplayRepresentation = "Action"
+    static let caseDisplayRepresentations: [YapToggleActionOption: DisplayRepresentation] = [
+        .toggle: "Toggle",
+        .start: "Start",
+        .stop: "Stop"
+    ]
+
+    /// The same choice in YapCore, where what it does is decided and unit tested.
+    var sessionAction: YapSessionToggleAction {
+        switch self {
+        case .toggle: return .toggle
+        case .start: return .start
+        case .stop: return .stop
+        }
+    }
+}
+
+/// "Toggle Ambient Listening": the Shortcuts action, and so anything a shortcut can be
+/// put on. Turns Ambient Listening on in the background with only its Live Activity
+/// showing, or off again; Yap stays closed.
+///
+/// Stop (and a toggle that stops) only ever ends Ambient Listening, never a meeting that
+/// is being recorded on top of it.
+///
+/// Compiled into the widget extension along with everything else in this file. iOS runs
+/// `perform()` in the Yap app process: that is what `LiveActivityIntent` and
+/// `AudioRecordingIntent` (below) ask for.
+struct YapToggleAmbientIntent: LiveActivityIntent {
+    static let title: LocalizedStringResource = "Toggle Ambient Listening"
+    static let description = IntentDescription(
+        "Starts, stops, or toggles Ambient Listening in the background with a Live Activity.",
+        categoryName: "Ambient"
+    )
+    static let isDiscoverable: Bool = true
+    /// Never brings Yap forward: whatever app is on screen stays there.
+    static let openAppWhenRun: Bool = false
+
+    /// Runs in the background, and may ask to come forward if the microphone cannot be
+    /// started there.
+    @available(iOS 26.0, *)
+    static var supportedModes: IntentModes {
+        [.background, .foreground(.dynamic)]
+    }
+
+    @Parameter(title: "Action", default: .toggle)
+    var action: YapToggleActionOption
+
+    static var parameterSummary: some ParameterSummary {
+        Summary("\(\.$action) Ambient Listening")
+    }
+
+    init() {}
+
+    init(action: YapToggleActionOption) {
+        self.action = action
+    }
+
+    /// Returns once Ambient Listening and its Live Activity are up, or once it is off.
+    @MainActor
+    func perform() async throws -> some IntentResult {
+        let center = YapLiveActivityActionCenter.shared
+        let requested = action.sessionAction
+        let outcome = await center.runAmbient(requested)
+        // In a process that has only just started nothing is running: a toggle there
+        // means start, and a stop never starts anything.
+        await center.followUp(
+            self,
+            after: outcome,
+            requestedOn: requested.wantsActiveFromCold,
+            kind: YapControlKind.ambient
+        )
+        return .result()
+    }
+}
+
+/// Lets the intent start the microphone while Yap is in the background. iOS keeps it
+/// going for as long as the Live Activity started in `perform()` is showing.
+@available(iOS 18.0, *)
+extension YapToggleAmbientIntent: AudioRecordingIntent {}
+
+/// "Toggle Meeting Notes": the Shortcuts action for a meeting recording. Starts one in
+/// the background with only its Live Activity showing, or stops and saves the one that is
+/// running; Yap stays closed.
+///
+/// Started while Ambient Listening is on, the meeting is recorded on the microphone
+/// Ambient already has, exactly like "Meeting" on the Ambient Live Activity
+/// (`YapStartMeetingLiveIntent`). Stopping it leaves Ambient Listening on.
+struct YapToggleMeetingIntent: LiveActivityIntent {
+    static let title: LocalizedStringResource = "Toggle Meeting Notes"
+    static let description = IntentDescription(
+        "Starts, stops, or toggles meeting recording and notes in the background with a Live Activity.",
+        categoryName: "Meetings"
+    )
+    static let isDiscoverable: Bool = true
+    static let openAppWhenRun: Bool = false
+
+    @available(iOS 26.0, *)
+    static var supportedModes: IntentModes {
+        [.background, .foreground(.dynamic)]
+    }
+
+    @Parameter(title: "Action", default: .toggle)
+    var action: YapToggleActionOption
+
+    static var parameterSummary: some ParameterSummary {
+        Summary("\(\.$action) Meeting Notes")
+    }
+
+    init() {}
+
+    init(action: YapToggleActionOption) {
+        self.action = action
+    }
+
+    /// Returns once the meeting is being recorded, or once it has been stopped and saved:
+    /// iOS keeps Yap awake for exactly as long as this has not returned.
+    @MainActor
+    func perform() async throws -> some IntentResult {
+        let center = YapLiveActivityActionCenter.shared
+        let requested = action.sessionAction
+        let outcome = await center.runMeeting(requested)
+        await center.followUp(
+            self,
+            after: outcome,
+            requestedOn: requested.wantsActiveFromCold,
+            kind: YapControlKind.meeting
+        )
+        return .result()
+    }
+}
+
+/// Keeps the recording going in the background while its Live Activity is showing.
+@available(iOS 18.0, *)
+extension YapToggleMeetingIntent: AudioRecordingIntent {}
 
 /// "Cancel" on the dictation Live Activity: nothing is kept.
 struct CancelDictationLiveIntent: LiveActivityIntent {

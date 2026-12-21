@@ -1233,9 +1233,22 @@ final class YapBuild6Tests: XCTestCase {
         let lan = YapSyncEndpoint(host: "192.168.1.20")
         let tailscale = YapSyncEndpoint(host: "mac.tailnet.ts.net")
         // Tailscale answered the probe and has dropped since; the Mac is on the LAN now.
+        //
+        // The two other addresses each look every 20 ms for the word that they may start.
+        // A LAN that answered in no time at all could win before the Bonjour address had
+        // looked, and it would then be called off without ever being asked: the last
+        // assertion below failed in about one full run in three for that reason alone. A
+        // real Mac takes longer than that to paste, so the LAN's answer here comes once
+        // the Bonjour address has been asked (or, were it never asked, after 300 ms, and
+        // the assertion says so).
+        let bonjourAsked = YapOneAnswer<Bool>()
         let transport = RacingTransport { endpoint, _ in
             if endpoint == lan {
+                _ = await yapWithDeadline(0.3) { await bonjourAsked.wait() }
                 return YapHTTPResponse(status: 200, body: Self.pastedBody)
+            }
+            if endpoint == bonjour {
+                bonjourAsked.give(true)
             }
             throw YapPeerSyncError.unreachable("gone")
         }

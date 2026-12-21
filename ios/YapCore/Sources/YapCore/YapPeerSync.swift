@@ -93,19 +93,23 @@ public struct YapSyncPairResponse: Codable, Equatable, Sendable {
     public var port: Int?
     /// The Mac's Tailscale address, when it has one. Reaches the Mac away from its Wi-Fi.
     public var tailscaleHost: String?
+    /// The Mac's own id for itself. `nil` from a Mac that does not say.
+    public var macId: String?
 
     public init(
         token: String,
         macName: String,
         host: String? = nil,
         port: Int? = nil,
-        tailscaleHost: String? = nil
+        tailscaleHost: String? = nil,
+        macId: String? = nil
     ) {
         self.token = token
         self.macName = macName
         self.host = host
         self.port = port
         self.tailscaleHost = tailscaleHost
+        self.macId = macId
     }
 
     public init(from decoder: Decoder) throws {
@@ -115,6 +119,7 @@ public struct YapSyncPairResponse: Codable, Equatable, Sendable {
         host = try c.decodeIfPresent(String.self, forKey: .host)
         port = try c.decodeIfPresent(Int.self, forKey: .port)
         tailscaleHost = try c.decodeIfPresent(String.self, forKey: .tailscaleHost)
+        macId = try? c.decodeIfPresent(String.self, forKey: .macId)
     }
 }
 
@@ -463,6 +468,8 @@ public struct YapSyncResponse: Codable, Equatable, Sendable {
     public var learnedCorrections: [YapSyncLearnedCorrection]?
     /// What the Mac can do for Paired Mac Compute. `nil` from a Mac that does not offer it.
     public var compute: YapMacComputeCapabilities?
+    /// The Mac's own id for itself. `nil` from a Mac that does not say.
+    public var macId: String?
 
     public init(
         deviceId: String = "",
@@ -476,7 +483,8 @@ public struct YapSyncResponse: Codable, Equatable, Sendable {
         macName: String,
         tailscaleHost: String? = nil,
         learnedCorrections: [YapSyncLearnedCorrection]? = nil,
-        compute: YapMacComputeCapabilities? = nil
+        compute: YapMacComputeCapabilities? = nil,
+        macId: String? = nil
     ) {
         self.deviceId = deviceId
         self.deviceName = deviceName
@@ -490,6 +498,7 @@ public struct YapSyncResponse: Codable, Equatable, Sendable {
         self.tailscaleHost = tailscaleHost
         self.learnedCorrections = learnedCorrections
         self.compute = compute
+        self.macId = macId
     }
 
     public init(from decoder: Decoder) throws {
@@ -507,6 +516,7 @@ public struct YapSyncResponse: Codable, Equatable, Sendable {
         learnedCorrections = YapSyncLossy.list(c, .learnedCorrections)
         // A summary Yap cannot read costs the summary, never the sync.
         compute = try? c.decodeIfPresent(YapMacComputeCapabilities.self, forKey: .compute)
+        macId = try? c.decodeIfPresent(String.self, forKey: .macId)
     }
 }
 

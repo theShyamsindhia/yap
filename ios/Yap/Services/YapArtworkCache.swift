@@ -11,6 +11,12 @@ import YapCore
 /// `If-None-Match`, and a `304` costs no bytes. The directory is in Caches, so iOS may empty
 /// it when space is short and it is never part of a backup; Yap itself keeps it under
 /// `maxImages` covers and `maxBytes`, removing the ones looked at longest ago.
+///
+/// The widget extension cannot read this app's Caches. Every cover saved or read here is
+/// also kept as a small JPEG in `widget-artwork/` in the shared container (`YapWidgetArtwork`:
+/// 360 pixels, 16 covers, 2 MB), which is what Today's Vibe draws. A cover the Mac made
+/// from a photo Privacy Lock hides is never copied there, and the copies go when the
+/// covers do.
 actor YapArtworkCache {
     static let shared = YapArtworkCache()
 
@@ -19,6 +25,9 @@ actor YapArtworkCache {
     static let maxBytes = 40 * 1024 * 1024
     /// No cover is decoded larger than this on its longest side. The Mac sends 1024 at most.
     static let maxPixels = 1024
+    /// Posted when a copy for the widgets was written or removed, on whatever thread that
+    /// happened. `YapWidgetReloader` reloads Today's Vibe for it.
+    static let widgetArtworkDidChange = Notification.Name("com.yap-dictate.ios.widgetArtworkDidChange")
 
     /// Asks the Mac for a cover. `nil` means it could not be reached.
     typealias Fetcher = @Sendable (_ id: String, _ cachedEtag: String?) async -> YapArtworkResponse?
@@ -43,6 +52,8 @@ actor YapArtworkCache {
     }
 
     private let directory: URL
+    /// Where the copies for the widgets go. `nil`: this cache keeps none.
+    private let widgetStore: YapSharedStore?
     private let fileManager = FileManager.default
     private let memory = Memory()
     private var inFlight: [String: Task<(UIImage?, Outcome), Never>] = [:]
@@ -77,10 +88,14 @@ actor YapArtworkCache {
         }
     }
 
-    init(directory: URL? = nil) {
+    /// - Parameter widgetStore: the shared container the widgets' copies are kept in. Left
+    ///   out, the cache in Caches copies into the App Group and a cache somewhere else
+    ///   copies nowhere.
+    init(directory: URL? = nil, widgetStore: YapSharedStore? = nil) {
         let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
             ?? FileManager.default.temporaryDirectory
         self.directory = directory ?? caches.appendingPathComponent(Self.directoryName, isDirectory: true)
+        self.widgetStore = widgetStore ?? (directory == nil ? YapSharedStore.shared : nil)
     }
 
     // MARK: - Reading
@@ -151,7 +166,10 @@ actor YapArtworkCache {
         switch response {
         case .notModified?:
             touch(id)
-            if let image = cachedImage(for: id) { return (image, .notModified) }
+            if let image = cachedImage(for: id) {
+                refreshWidgetCopy(of: id)
+                return (image, .notModified)
+            }
             // The file went missing between the two: nothing to show this time.
             removeFiles(id)
             return (nil, .failed)
@@ -159,6 +177,7 @@ actor YapArtworkCache {
             guard let image = Self.decode(data) else { return (cachedImage(for: id), .failed) }
             store(data, etag: newEtag, id: id)
             memory.set(image, id: id)
+            mirrorForWidgets(data, id: id)
             return (image, .downloaded)
         case nil:
             return (cachedImage(for: id), .failed)
@@ -190,6 +209,7 @@ actor YapArtworkCache {
         }
         memory.set(image, id: id)
         touch(id)
+        refreshWidgetCopy(of: id, data: data)
         return image
     }
 
@@ -212,6 +232,11 @@ actor YapArtworkCache {
         try? fileManager.removeItem(at: imageURL(id))
         try? fileManager.removeItem(at: etagURL(id))
         memory.remove(id)
+        // A cover that is gone is not left behind for the widgets.
+        if let widgetStore, widgetStore.hasWidgetArtwork(id: id) {
+            widgetStore.removeWidgetArtwork(id: id)
+            announceWidgetArtworkChange()
+        }
     }
 
     /// Marks a cover as just used, which is what the pruning goes by.
@@ -269,6 +294,67 @@ actor YapArtworkCache {
         inFlight.removeAll()
         memory.removeAll()
         try? fileManager.removeItem(at: directory)
+        // So did the copies the widgets were drawing.
+        if let widgetStore {
+            widgetStore.clearWidgetArtwork()
+            announceWidgetArtworkChange()
+        }
+    }
+
+    // MARK: - Copies For The Widgets
+
+    /// How many covers the widgets have a copy of.
+    func widgetCopyCount() -> Int {
+        widgetStore?.widgetArtworkIDs().count ?? 0
+    }
+
+    /// Removes the widgets' copy of every cover Privacy Lock hides. The copies are checked
+    /// each time one is written; this is for the moment a photo becomes private, or the
+    /// lock is switched on, with nothing being downloaded.
+    func purgePrivateWidgetArtwork() {
+        guard let widgetStore, widgetStore.purgePrivateWidgetArtwork() > 0 else { return }
+        announceWidgetArtworkChange()
+    }
+
+    /// Writes the widgets' copy of a cover that was just downloaded: at most
+    /// `YapWidgetArtwork.maxPixels` on its longer side, as a JPEG.
+    private func mirrorForWidgets(_ data: Data, id: String) {
+        guard let widgetStore else { return }
+        // The Mac made this cover from a photo Privacy Lock hides: no copy, lock on or off.
+        let privateIDs = widgetStore.privateCoverArtworkIDs()
+        guard !privateIDs.contains(id) else {
+            if widgetStore.hasWidgetArtwork(id: id) {
+                widgetStore.removeWidgetArtwork(id: id)
+                announceWidgetArtworkChange()
+            }
+            return
+        }
+        guard let jpeg = YapWidgetArtwork.thumbnailJPEG(from: data),
+              widgetStore.saveWidgetArtwork(jpegData: jpeg, id: id, privateIDs: privateIDs) else { return }
+        announceWidgetArtworkChange()
+    }
+
+    /// A cover was read, not downloaded: its copy is marked as used, and made if it is
+    /// missing (a cover from before the widgets, or one that had to make room).
+    private func refreshWidgetCopy(of id: String, data: Data? = nil) {
+        guard let widgetStore else { return }
+        let privateIDs = widgetStore.privateCoverArtworkIDs()
+        if widgetStore.hasWidgetArtwork(id: id) {
+            if privateIDs.contains(id) {
+                widgetStore.removeWidgetArtwork(id: id)
+                announceWidgetArtworkChange()
+            } else {
+                widgetStore.touchWidgetArtwork(id: id)
+            }
+            return
+        }
+        guard !privateIDs.contains(id),
+              let data = data ?? (try? Data(contentsOf: imageURL(id), options: .mappedIfSafe)) else { return }
+        mirrorForWidgets(data, id: id)
+    }
+
+    private func announceWidgetArtworkChange() {
+        NotificationCenter.default.post(name: Self.widgetArtworkDidChange, object: nil)
     }
 
     // MARK: - Decoding

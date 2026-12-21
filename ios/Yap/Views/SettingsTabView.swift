@@ -1,24 +1,58 @@
 import SwiftUI
 import YapCore
 
+/// The Settings tab: a list of pages, one for each part of Yap, and nothing else. No switch
+/// is on this page itself; each row says in a word or two how its page is set.
+///
+///   Features                Ambient & Meetings · Dictation & Correction · Keyboard · Vibes & Visual Capture
+///   Connected & Compute     Paired Computers & Sync · Compute & Streaming · On-Device Models & Storage
+///   System & Privacy        Shortcuts, Controls & Widgets · Privacy & Data
+///   About & Setup           What's New · Run Setup Guide, and the version
+///
+/// The pages are routes (`YapSettingsRoute`) on the model's `settingsPath`, so a link or a
+/// button elsewhere can open one (`YapAppModel.openSettings`).
 struct SettingsTabView: View {
     @EnvironmentObject private var model: YapAppModel
     @EnvironmentObject private var sync: YapSyncManager
 
     @State private var isShowingSetupGuide = false
+    /// Compute, opened from the Compute & Sync widget.
+    @State private var isShowingCompute = false
 
     var body: some View {
-        NavigationStack {
-            Form {
-                connectionsSection
-                dictationSection
-                personalSection
-                ambientSection
-                privacySection
+        NavigationStack(path: $model.settingsPath) {
+            List {
+                featuresSection
+                connectedSection
+                systemSection
                 aboutSection
             }
+            .listStyle(.insetGrouped)
             .navigationTitle("Settings")
             .navigationBarTitleDisplayMode(.large)
+            .navigationDestination(for: YapSettingsRoute.self) { route in
+                destination(route)
+            }
+            .navigationDestination(isPresented: $isShowingCompute) {
+                ComputeSettingsView()
+            }
+            .onAppear {
+                model.refreshKeyboardSetup()
+            }
+        }
+        // `yap://compute`. Asked for again when this tab is first drawn: a link that
+        // launched Yap got here before the tab did.
+        .onChange(of: model.widgetDestination, initial: true) { _, destination in
+            guard destination == .compute else { return }
+            model.widgetDestination = nil
+            isShowingCompute = true
+        }
+        // A link to another page of Settings (`yap://settings/keyboard`) is not left
+        // behind the Compute page a widget opened.
+        .onChange(of: model.settingsPath) { _, path in
+            if !path.isEmpty {
+                isShowingCompute = false
+            }
         }
         .fullScreenCover(isPresented: $isShowingSetupGuide) {
             OnboardingFlowView(isRerun: true)
@@ -27,47 +61,129 @@ struct SettingsTabView: View {
         }
     }
 
-    // MARK: - Mac Sync, Compute, Action Button & Speech Models
+    @ViewBuilder
+    private func destination(_ route: YapSettingsRoute) -> some View {
+        switch route {
+        case .ambient:
+            AmbientSettingsView()
+        case .dictation:
+            DictationSettingsView()
+        case .keyboard:
+            KeyboardSettingsView()
+        case .keyboardSandbox:
+            KeyboardSandboxView()
+        case .vibes:
+            VibesSettingsView()
+        case .macSync:
+            MacSyncView()
+        case .compute:
+            ComputeSettingsView()
+        case .models:
+            ModelStorageSettingsView(storage: model.modelStorage)
+        case .shortcuts:
+            ShortcutsWidgetsGuideView()
+        case .privacy:
+            PrivacySettingsView()
+        }
+    }
 
-    private var connectionsSection: some View {
+    // MARK: - Features
+
+    private var featuresSection: some View {
         Section {
-            NavigationLink {
-                MacSyncView()
-            } label: {
-                LabeledContent {
-                    TimelineView(.periodic(from: .now, by: 30)) { context in
-                        Text(syncSummary(now: context.date))
-                    }
-                } label: {
-                    YapRowLabel("Mac Sync", systemImage: "macbook.and.iphone")
+            YapSettingsLink(
+                .ambient, "Ambient & Meetings",
+                systemImage: "waveform",
+                value: ambientSummary,
+                identifier: "settings_ambient"
+            )
+            YapSettingsLink(
+                .dictation, "Dictation & Correction",
+                systemImage: "mic.fill",
+                value: dictationSummary,
+                identifier: "settings_dictation"
+            )
+            YapSettingsLink(
+                .keyboard, "Keyboard",
+                systemImage: "keyboard",
+                value: keyboardSummary,
+                identifier: "settings_keyboard"
+            )
+            YapSettingsLink(
+                .vibes, "Vibes & Visual Capture",
+                systemImage: "sparkles",
+                value: vibesSummary,
+                identifier: "settings_vibes"
+            )
+        } header: {
+            Text("Features")
+        }
+    }
+
+    /// "10 min · Alerts On".
+    private var ambientSummary: String {
+        let window = model.settings.defaultCatchUpWindow.displayTitle
+        return model.settings.ambientAlerts.needsNotifications ? "\(window) · Alerts On" : window
+    }
+
+    /// "Auto-Paste", "Auto-Copy", or how much cleanup is on.
+    private var dictationSummary: String {
+        if model.pastesToMac { return "Auto-Paste" }
+        if model.settings.autoCopyDictations { return "Auto-Copy" }
+        return model.settings.neuralFormattingEnabled ? "Neural Formatting" : "Standard"
+    }
+
+    private var keyboardSummary: String {
+        switch model.keyboardSetup {
+        case .notAdded, .needsFullAccess:
+            return "Needs Setup"
+        case .ready:
+            return model.isVoiceBridgeWarm ? "Ready · Bridge On" : "Ready"
+        }
+    }
+
+    /// "Moods · Sounds", "Moods", "Sounds" or "Off".
+    private var vibesSummary: String {
+        var parts: [String] = []
+        if model.settings.moodAnalysisEnabled { parts.append("Moods") }
+        if model.settings.soundTaggingEnabled { parts.append("Sounds") }
+        return parts.isEmpty ? "Off" : parts.joined(separator: " · ")
+    }
+
+    // MARK: - Connected & Compute
+
+    private var connectedSection: some View {
+        Section {
+            YapSettingsLink(
+                route: .macSync,
+                title: "Paired Computers & Sync",
+                systemImage: "macbook.and.iphone",
+                identifier: "settings_mac_sync"
+            ) {
+                // Re-read every 30 s so "Synced 2m ago" keeps moving.
+                TimelineView(.periodic(from: .now, by: 30)) { context in
+                    Text(syncSummary(now: context.date))
                 }
             }
-            .accessibilityIdentifier("settings_mac_sync")
 
             // Where a dictation is turned into text: a paired Mac, or this iPhone.
-            NavigationLink {
-                ComputeSettingsView()
-            } label: {
-                LabeledContent {
-                    Text(sync.computeBadge)
-                } label: {
-                    YapRowLabel("Compute", systemImage: "bolt")
-                }
-            }
-            .accessibilityIdentifier("settings_compute")
+            YapSettingsLink(
+                .compute, "Compute & Streaming",
+                systemImage: "bolt.fill",
+                value: sync.computeBadge,
+                identifier: "settings_compute"
+            )
 
-            NavigationLink {
-                ActionButtonSetupView()
-            } label: {
-                LabeledContent {
-                    Text(model.pastesToMac ? "Dictate & Paste" : "Dictate & Copy")
-                } label: {
-                    YapRowLabel("Action Button", systemImage: "button.horizontal.top.press")
-                }
+            YapSettingsLink(
+                route: .models,
+                title: "On-Device Models & Storage",
+                systemImage: "cpu",
+                identifier: "settings_speech_models"
+            ) {
+                ModelStorageSummaryText(storage: model.modelStorage)
             }
-            .accessibilityIdentifier("settings_action_button")
-
-            SpeechModelsRow(storage: model.modelStorage)
+        } header: {
+            Text("Connected & Compute")
         }
     }
 
@@ -83,170 +199,50 @@ struct SettingsTabView: View {
         }
     }
 
-    // MARK: - Dictation
+    // MARK: - System & Privacy
 
-    /// How dictated text is cleaned up and where it goes. The keyboard's own controls
-    /// (Voice Bridge, Stay Ready For, Listen When Keyboard Appears) live on the Keyboard tab.
-    private var dictationSection: some View {
+    private var systemSection: some View {
         Section {
-            Toggle("Copy Dictations to Clipboard", isOn: Binding(
-                get: { model.settings.autoCopyDictations },
-                set: { model.settings.autoCopyDictations = $0; model.saveSettings() }
-            ))
-            .accessibilityIdentifier("settings_auto_copy")
-            Toggle("Remove Filler Words", isOn: Binding(
-                get: { model.settings.formatting.removeFillerWords },
-                set: { model.settings.formatting.removeFillerWords = $0; model.saveSettings() }
-            ))
-            Toggle("Clean Up Restarts", isOn: Binding(
-                get: { model.settings.formatting.cleanSelfRepairs },
-                set: { model.settings.formatting.cleanSelfRepairs = $0; model.saveSettings() }
-            ))
-            Toggle("Smart Punctuation", isOn: Binding(
-                get: { model.settings.formatting.smartPunctuation },
-                set: { model.settings.formatting.smartPunctuation = $0; model.saveSettings() }
-            ))
-            Toggle("Auto-Capitalization", isOn: Binding(
-                get: { model.settings.formatting.autoCapitalize },
-                set: { model.settings.formatting.autoCapitalize = $0; model.saveSettings() }
-            ))
-            Toggle("Neural Formatting & Repair", isOn: Binding(
-                get: { model.settings.neuralFormattingEnabled },
-                set: { model.settings.neuralFormattingEnabled = $0; model.saveSettings() }
-            ))
-            .accessibilityIdentifier("settings_neural_formatting")
-            Toggle("AI Dictation Polish", isOn: Binding(
-                get: { model.settings.smartRewriteEnabled },
-                set: { model.settings.smartRewriteEnabled = $0; model.saveSettings() }
-            ))
-            .accessibilityIdentifier("settings_ai_polish")
+            YapSettingsLink(
+                .shortcuts, "Shortcuts, Controls & Widgets",
+                systemImage: "button.horizontal.top.press",
+                value: "\(ShortcutsWidgetsGuideView.controls.count) Controls",
+                identifier: "settings_shortcuts_widgets"
+            )
+            YapSettingsLink(
+                .privacy, "Privacy & Data",
+                systemImage: "lock.shield",
+                value: model.settings.privacyLockEnabled ? "Lock On" : "On-Device",
+                identifier: "settings_privacy"
+            )
         } header: {
-            Text("Dictation")
-        } footer: {
-            Text("Restarts are phrases like “at 3, wait no, 4”. Yap keeps the correction. Neural Formatting and AI Dictation Polish run on this iPhone, or on a paired Mac when Compute sends a dictation there, and a polish that changes what you said is thrown away.")
+            Text("System & Privacy")
         }
     }
 
-    // MARK: - Ambient Alerts
-
-    private var ambientSection: some View {
-        Section {
-            NavigationLink {
-                AmbientAlertsView()
-            } label: {
-                LabeledContent {
-                    Text(ambientAlertsSummary)
-                } label: {
-                    YapRowLabel("Ambient Alerts", systemImage: "bell.badge")
-                }
-            }
-            .accessibilityIdentifier("settings_ambient_alerts")
-        } footer: {
-            Text("A notification when your name or a sound like the doorbell is heard while Yap is listening.")
-        }
-    }
-
-    private var ambientAlertsSummary: String {
-        let alerts = model.settings.ambientAlerts
-        switch (alerts.mentionAlertsEnabled, alerts.soundAlertsEnabled) {
-        case (true, true): return "On"
-        case (true, false): return "Mentions"
-        case (false, true): return "Sounds"
-        case (false, false): return "Off"
-        }
-    }
-
-    // MARK: - Vocabulary & Snippets
-
-    private var personalSection: some View {
-        Section {
-            NavigationLink {
-                VocabularySettingsView()
-            } label: {
-                LabeledContent {
-                    Text("\(model.settings.activeVocabulary.count)")
-                } label: {
-                    YapRowLabel("Vocabulary", systemImage: "character.book.closed")
-                }
-            }
-            .accessibilityIdentifier("settings_vocabulary")
-
-            NavigationLink {
-                SnippetsSettingsView()
-            } label: {
-                LabeledContent {
-                    Text("\(model.settings.activeSnippets.count)")
-                } label: {
-                    YapRowLabel("Snippets", systemImage: "text.badge.plus")
-                }
-            }
-            .accessibilityIdentifier("settings_snippets")
-
-            NavigationLink {
-                LearnedCorrectionsView()
-            } label: {
-                LabeledContent {
-                    Text("\(model.learnedCorrections.count)")
-                } label: {
-                    YapRowLabel("Learned Corrections", systemImage: "wand.and.stars")
-                }
-            }
-            .accessibilityIdentifier("settings_learned_corrections")
-        } footer: {
-            Text("Vocabulary, snippets and learned corrections sync with your Mac.")
-        }
-    }
-
-    // MARK: - Privacy & About
-
-    private var privacySection: some View {
-        Section {
-            // The one Privacy Lock switch. It goes through the model, which stops a summary
-            // being read aloud and redraws Live Activities the moment it is turned on.
-            Toggle("Privacy Lock", isOn: Binding(
-                get: { model.settings.privacyLockEnabled },
-                set: { model.setPrivacyLockEnabled($0) }
-            ))
-            .accessibilityIdentifier("settings_privacy_lock")
-        } header: {
-            Text("Privacy")
-        } footer: {
-            Text(privacyFooter)
-        }
-    }
-
-    /// What Privacy Lock hides, and, while a paired Mac may be sent what is dictated, that
-    /// the lock is not what decides that.
-    private var privacyFooter: String {
-        guard sync.computeRoute.usesMac else { return YapPrivacyLock.explanation }
-        return "\(YapPrivacyLock.explanation) It doesn’t change where audio is processed: Mac Compute sends what you dictate to your own paired Mac. To keep audio on this iPhone, choose This iPhone Only in Compute."
-    }
+    // MARK: - About & Setup
 
     private var aboutSection: some View {
         Section {
-            LabeledContent("Version", value: appVersion)
-            LabeledContent(
-                "Storage",
-                value: model.store.isUsingAppGroupContainer ? "Shared with Yap Keyboard" : "This app only"
-            )
+            // Every build and what it brought. A dot on the row's badge until this build's
+            // page has been opened.
+            YapChangelogSettingsLink()
+
             Button {
                 isShowingSetupGuide = true
             } label: {
-                YapRowLabel("Run Setup Guide", systemImage: "sparkles.rectangle.stack")
-                    .foregroundStyle(YapTheme.textPrimary)
+                YapSettingsRowLabel("Run Setup Guide", systemImage: "checklist")
             }
             .accessibilityIdentifier("settings_run_setup_guide")
         } header: {
-            Text("About")
+            Text("About & Setup")
         } footer: {
-            Text("The setup guide walks through permissions, pairing a Mac, and the fastest ways to dictate.")
+            VStack(alignment: .leading, spacing: 4) {
+                Text("The setup guide walks through permissions, pairing a Mac, and the fastest ways to dictate.")
+                Text("\(YapAppVersion.display) · \(model.store.isUsingAppGroupContainer ? "Shared with Yap Keyboard" : "This app only")")
+                    .monospacedDigit()
+                    .accessibilityIdentifier("settings_version_footer")
+            }
         }
-    }
-
-    private var appVersion: String {
-        let info = Bundle.main.infoDictionary
-        let version = info?["CFBundleShortVersionString"] as? String ?? "—"
-        let build = info?["CFBundleVersion"] as? String ?? "—"
-        return "\(version) (\(build))"
     }
 }

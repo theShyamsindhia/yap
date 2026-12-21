@@ -551,6 +551,24 @@ public struct YapSettings: Codable, Equatable, Sendable {
     public var smartRewriteEnabled: Bool
     /// Notifications for a name, a word or a sound heard during Ambient Listening.
     public var ambientAlerts: YapAmbientAlertSettings
+    /// Start Ambient Listening when Yap is opened.
+    public var autoStartAmbientOnLaunch: Bool
+    /// Pick Ambient Listening up again once a call or a dictation gives the microphone back.
+    public var autoResumeAmbientAfterInterruption: Bool
+    /// Show a Live Activity here while a paired computer is listening or recording a meeting.
+    public var mirrorMacLiveActivity: Bool
+    /// Let a photo taken in Yap be the cover of its day in Vibes.
+    public var useRealPhotoDayCovers: Bool
+    /// Read the text in whiteboard and slide photos.
+    public var visualCaptureAutoOCR: Bool
+    /// Send photos taken in Yap to the paired computer with each sync.
+    public var syncVisualMediaToMac: Bool
+    /// Also keep a copy of each photo taken in Yap in the Photos library.
+    public var saveSnapsToPhotos: Bool
+    /// Tag turns with the sounds heard around them, like laughter or applause.
+    public var soundTaggingEnabled: Bool
+    /// Read a mood off each turn.
+    public var moodAnalysisEnabled: Bool
     /// Includes tombstones. Use `activeVocabulary` for anything user-facing.
     public var vocabulary: [YapVocabularyEntry]
     /// Includes tombstones. Use `activeSnippets` for anything user-facing.
@@ -591,6 +609,15 @@ public struct YapSettings: Codable, Equatable, Sendable {
         neuralFormattingEnabled: Bool = true,
         smartRewriteEnabled: Bool = true,
         ambientAlerts: YapAmbientAlertSettings = YapAmbientAlertSettings(),
+        autoStartAmbientOnLaunch: Bool = false,
+        autoResumeAmbientAfterInterruption: Bool = true,
+        mirrorMacLiveActivity: Bool = true,
+        useRealPhotoDayCovers: Bool = true,
+        visualCaptureAutoOCR: Bool = true,
+        syncVisualMediaToMac: Bool = true,
+        saveSnapsToPhotos: Bool = false,
+        soundTaggingEnabled: Bool = true,
+        moodAnalysisEnabled: Bool = true,
         vocabulary: [YapVocabularyEntry] = YapSettings.defaultVocabulary,
         snippets: [YapSnippet] = YapSettings.defaultSnippets
     ) {
@@ -612,6 +639,15 @@ public struct YapSettings: Codable, Equatable, Sendable {
         self.neuralFormattingEnabled = neuralFormattingEnabled
         self.smartRewriteEnabled = smartRewriteEnabled
         self.ambientAlerts = ambientAlerts
+        self.autoStartAmbientOnLaunch = autoStartAmbientOnLaunch
+        self.autoResumeAmbientAfterInterruption = autoResumeAmbientAfterInterruption
+        self.mirrorMacLiveActivity = mirrorMacLiveActivity
+        self.useRealPhotoDayCovers = useRealPhotoDayCovers
+        self.visualCaptureAutoOCR = visualCaptureAutoOCR
+        self.syncVisualMediaToMac = syncVisualMediaToMac
+        self.saveSnapsToPhotos = saveSnapsToPhotos
+        self.soundTaggingEnabled = soundTaggingEnabled
+        self.moodAnalysisEnabled = moodAnalysisEnabled
         self.vocabulary = vocabulary
         self.snippets = snippets
     }
@@ -645,6 +681,20 @@ public struct YapSettings: Codable, Equatable, Sendable {
         neuralFormattingEnabled = try c.decodeIfPresent(Bool.self, forKey: .neuralFormattingEnabled) ?? d.neuralFormattingEnabled
         smartRewriteEnabled = try c.decodeIfPresent(Bool.self, forKey: .smartRewriteEnabled) ?? d.smartRewriteEnabled
         ambientAlerts = (try? c.decodeIfPresent(YapAmbientAlertSettings.self, forKey: .ambientAlerts)) ?? d.ambientAlerts
+        // Added in 0.1.87. Settings saved before then have none of these: each reads as its
+        // default, and one that is there but unreadable never costs the rest of the settings.
+        func flag(_ key: CodingKeys, _ fallback: Bool) -> Bool {
+            (try? c.decodeIfPresent(Bool.self, forKey: key)) ?? fallback
+        }
+        autoStartAmbientOnLaunch = flag(.autoStartAmbientOnLaunch, d.autoStartAmbientOnLaunch)
+        autoResumeAmbientAfterInterruption = flag(.autoResumeAmbientAfterInterruption, d.autoResumeAmbientAfterInterruption)
+        mirrorMacLiveActivity = flag(.mirrorMacLiveActivity, d.mirrorMacLiveActivity)
+        useRealPhotoDayCovers = flag(.useRealPhotoDayCovers, d.useRealPhotoDayCovers)
+        visualCaptureAutoOCR = flag(.visualCaptureAutoOCR, d.visualCaptureAutoOCR)
+        syncVisualMediaToMac = flag(.syncVisualMediaToMac, d.syncVisualMediaToMac)
+        saveSnapsToPhotos = flag(.saveSnapsToPhotos, d.saveSnapsToPhotos)
+        soundTaggingEnabled = flag(.soundTaggingEnabled, d.soundTaggingEnabled)
+        moodAnalysisEnabled = flag(.moodAnalysisEnabled, d.moodAnalysisEnabled)
         vocabulary = try c.decodeIfPresent([YapVocabularyEntry].self, forKey: .vocabulary) ?? d.vocabulary
         snippets = try c.decodeIfPresent([YapSnippet].self, forKey: .snippets) ?? d.snippets
     }

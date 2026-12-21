@@ -293,10 +293,14 @@ public struct YapTurnAcoustics: Equatable, Sendable {
     public var sounds: [YapDetectedSound]
     /// How the words were said; `nil` when it was not measured.
     public var prosody: YapProsody?
+    /// What the voice sounded like, for telling the speakers of a meeting apart. Only
+    /// measured while a meeting is being recorded; `nil` for an utterance too short to say.
+    public var voiceprint: YapVoiceprint?
 
-    public init(sounds: [YapDetectedSound] = [], prosody: YapProsody? = nil) {
+    public init(sounds: [YapDetectedSound] = [], prosody: YapProsody? = nil, voiceprint: YapVoiceprint? = nil) {
         self.sounds = sounds
         self.prosody = prosody
+        self.voiceprint = voiceprint
     }
 
     public static let none = YapTurnAcoustics()

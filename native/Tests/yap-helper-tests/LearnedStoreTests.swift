@@ -426,3 +426,137 @@ extension LearnedStoreTests {
         XCTAssertEqual(store.activeCount, 1)
     }
 }
+
+// MARK: - Global rules never rewrite ordinary words (dictation history audit)
+
+extension LearnedStoreTests {
+    /// The rule found live in `learned.json`: an everyday word stored as a Class A term.
+    private func poisonedFileRule(kind: LearnedKind = .term, userPromoted: Bool = false) -> LearnedEntry {
+        LearnedEntry(
+            heard: "file", intended: "fal", kind: kind, status: .active, count: 1, kept: 0, applied: 6,
+            contexts: [
+                LearnedEntry.Context(left: ["ask"], right: ["api"], bundleID: "com.t3tools.t3code", date: Date())
+            ],
+            userPromoted: userPromoted)
+    }
+
+    func testPersistedEverydayWordRuleNoLongerRewritesEveryDictation() {
+        // Whichever kind the stored rule carries.
+        for kind in LearnedKind.allCases {
+            let rules = LearnedRules(entries: [poisonedFileRule(kind: kind)])
+            for said in ["What is the file name?", "take a file key", "Save the file.", "File it under notes."] {
+                let outcome = rules.apply(to: said)
+                XCTAssertEqual(outcome.text, said, "\(kind.rawValue): \(said)")
+                XCTAssertTrue(outcome.applied.isEmpty, said)
+            }
+            // The exact alias would hand "file" to the decoder as a spelling of "fal".
+            XCTAssertNil(rules.exactAliases["file"])
+            XCTAssertFalse(rules.vocabSpecs.contains { $0.aliases.contains("file") })
+            // Its strongest screen and app evidence is still not enough without the audio.
+            let screen = ScreenVocabulary(texts: ["fal API key"], always: rules.alwaysTerms)
+            XCTAssertEqual(
+                rules.apply(to: "What is the file name?", screen: screen, bundleID: "com.t3tools.t3code").text,
+                "What is the file name?")
+        }
+    }
+
+    func testLoadingHealsAPersistedEverydayWordRule() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let url = dir.appendingPathComponent("learned.json")
+        LearnedStore(entries: [
+            poisonedFileRule(),
+            LearnedEntry(heard: "Ania", intended: "Anya", kind: .term, status: .active, count: 2, applied: 9),
+        ]).save(to: url)
+
+        let loaded = LearnedStore.load(from: url)
+        let healed = try XCTUnwrap(loaded.entry(id: "file→fal"))
+        XCTAssertEqual(healed.kind, .termFromWord)
+        XCTAssertTrue(healed.kind.isContextual)
+        // Nothing learned about it is thrown away: it still applies where the audio and context agree.
+        XCTAssertEqual(healed.applied, 6)
+        XCTAssertEqual(healed.contexts.count, 1)
+        XCTAssertEqual(loaded.entry(id: "ania→Anya")?.kind, .term)
+
+        let rules = LearnedRules(entries: loaded.entries)
+        XCTAssertEqual(rules.apply(to: "What is the file name?").text, "What is the file name?")
+        XCTAssertEqual(rules.apply(to: "take a file key").text, "take a file key")
+        let key = LearnedRules.acousticKey(heard: "file", intended: "fal")
+        XCTAssertEqual(rules.apply(to: "Ask file.", acoustic: [key: 1.5]).text, "Ask fal.")
+        // Loading leaves the file alone and heals every time; once saved, there is nothing left to heal.
+        XCTAssertEqual(LearnedStore.load(from: url), loaded)
+        loaded.save(to: url)
+        let onDisk = try JSONDecoder.learned.decode(LearnedStore.self, from: Data(contentsOf: url))
+        XCTAssertEqual(onDisk.entry(id: "file→fal")?.kind, .termFromWord)
+        var again = LearnedStore.load(from: url)
+        XCTAssertEqual(again, loaded)
+        XCTAssertEqual(again.demoteRulesThatHijackOrdinaryWords(), 0)
+    }
+
+    func testEverydayHeardWordsNeverBecomeAGlobalRule() {
+        // However the correction was classified when it was made (an older build, another device).
+        for heard in ["file", "time", "know", "line", "code", "name", "text", "call", "send", "work", "list",
+                      "view", "mode", "data", "test", "play", "stop", "open", "save"] {
+            var store = LearnedStore()
+            let recorded = store.record(correction(heard, "zqx", .term))
+            XCTAssertEqual(recorded?.entry.kind.isContextual, true, heard)
+            let rules = LearnedRules(entries: store.entries)
+            let said = "Please \(heard) it again."
+            XCTAssertEqual(rules.apply(to: said).text, said, heard)
+            XCTAssertTrue(rules.exactAliases.isEmpty, heard)
+        }
+        // A phrase of everyday words is as ordinary as one of them.
+        let phrase = LearnedEntry(heard: "this out", intended: "UUID", kind: .term, status: .active, count: 1)
+        XCTAssertEqual(
+            LearnedRules(entries: [phrase]).apply(to: "Let's plan this out.").text, "Let's plan this out.")
+        // Sentence glue is never a global rule, even where the letters are the term's own.
+        var glue = LearnedStore()
+        glue.record(correction("to do", "TODO", .spelling, before: ["add"], after: ["comment"]))
+        XCTAssertEqual(glue.entries[0].kind, .termFromWord)
+        let glueRules = LearnedRules(entries: glue.entries)
+        XCTAssertEqual(glueRules.apply(to: "I need to do this today.").text, "I need to do this today.")
+        XCTAssertEqual(glueRules.apply(to: "Add a to do comment here.").text, "Add a TODO comment here.")
+    }
+
+    func testGenuineGlobalRulesAndPinnedRulesAreLeftAlone() {
+        // `kept` only ever counts context-only rules, so it is 0 for every Class A rule however often
+        // the rule was right. Many uses with no keeps is what a healthy spelling fix looks like.
+        let entries = [
+            LearnedEntry(heard: "Ania", intended: "Anya", kind: .term, status: .active, count: 1, kept: 0, applied: 40),
+            LearnedEntry(
+                heard: "super base", intended: "Supabase", kind: .spelling, status: .active, count: 1, kept: 0,
+                applied: 12),
+            LearnedEntry(heard: "github", intended: "GitHub", kind: .spelling, status: .active, count: 1, applied: 7),
+        ]
+        var store = LearnedStore(entries: entries)
+        XCTAssertEqual(store.demoteRulesThatHijackOrdinaryWords(), 0)
+        XCTAssertEqual(store.entries, entries)
+        let rules = LearnedRules(entries: entries)
+        XCTAssertEqual(
+            rules.apply(to: "Ask Ania to move super base to github.").text, "Ask Anya to move Supabase to GitHub.")
+
+        // "Always" is the user's explicit word for it: never demoted, on load or at apply.
+        let pinned = poisonedFileRule(userPromoted: true)
+        var pinnedStore = LearnedStore(entries: [pinned])
+        XCTAssertEqual(pinnedStore.demoteRulesThatHijackOrdinaryWords(), 0)
+        XCTAssertEqual(pinnedStore.entries, [pinned])
+        XCTAssertEqual(LearnedRules(entries: [pinned]).apply(to: "What is the file name?").text, "What is the fal name?")
+        // Forgotten entries stay forgotten.
+        var muted = poisonedFileRule()
+        muted.status = .muted
+        var mutedStore = LearnedStore(entries: [muted])
+        XCTAssertEqual(mutedStore.demoteRulesThatHijackOrdinaryWords(), 0)
+    }
+
+    func testADemotedConfusionWaitsForItsSightings() {
+        // Two everyday words that are not even sound-alikes: as a contextual rule it needs the sightings
+        // a confusion needs, so it stops applying until it has them.
+        var store = LearnedStore(entries: [
+            LearnedEntry(heard: "file", intended: "pile", kind: .term, status: .active, count: 1, applied: 4)
+        ])
+        XCTAssertEqual(store.demoteRulesThatHijackOrdinaryWords(), 1)
+        XCTAssertEqual(store.entries[0].kind, .confusion)
+        XCTAssertEqual(store.entries[0].status, .pending)
+        XCTAssertEqual(LearnedRules(entries: store.entries).apply(to: "Open the file.").text, "Open the file.")
+    }
+}

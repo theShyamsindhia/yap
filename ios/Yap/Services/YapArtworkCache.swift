@@ -14,9 +14,10 @@ import YapCore
 ///
 /// The widget extension cannot read this app's Caches. Every cover saved or read here is
 /// also kept as a small JPEG in `widget-artwork/` in the shared container (`YapWidgetArtwork`:
-/// 360 pixels, 16 covers, 2 MB), which is what Today's Vibe draws. A cover the Mac made
-/// from a photo Privacy Lock hides is never copied there, and the copies go when the
-/// covers do.
+/// 360 pixels, 16 covers, 2 MB), which is what Today's Vibe draws. A cover read from
+/// memory has its copy seen to like one read from the file, and the copies Today's Vibe
+/// draws are the last to make room. A cover the Mac made from a photo Privacy Lock hides
+/// is never copied there, and the copies go when the covers do.
 actor YapArtworkCache {
     static let shared = YapArtworkCache()
 
@@ -108,7 +109,13 @@ actor YapArtworkCache {
     /// The cover on disk, whatever its version, without asking the Mac.
     func cachedImage(for id: String) -> UIImage? {
         guard YapArtwork.isValidID(id) else { return nil }
-        if let image = memory.image(id) { return image }
+        if let image = memory.image(id) {
+            // Decoded already, so the file is not read, and the widgets' copy would be
+            // forgotten: never marked as used, and never made again once it had to make
+            // room. A cover Yap goes on showing from memory stays a cover on the widget.
+            refreshWidgetCopy(of: id)
+            return image
+        }
         return loadFromDisk(id)
     }
 
@@ -166,8 +173,8 @@ actor YapArtworkCache {
         switch response {
         case .notModified?:
             touch(id)
+            // Reading it sees to the widgets' copy as well, from memory or from the file.
             if let image = cachedImage(for: id) {
-                refreshWidgetCopy(of: id)
                 return (image, .notModified)
             }
             // The file went missing between the two: nothing to show this time.
@@ -329,9 +336,23 @@ actor YapArtworkCache {
             }
             return
         }
-        guard let jpeg = YapWidgetArtwork.thumbnailJPEG(from: data),
-              widgetStore.saveWidgetArtwork(jpegData: jpeg, id: id, privateIDs: privateIDs) else { return }
+        guard let jpeg = YapWidgetArtwork.thumbnailJPEG(from: data) else { return }
+        keepCopiesTheWidgetsDraw(in: widgetStore)
+        guard widgetStore.saveWidgetArtwork(jpegData: jpeg, id: id, privateIDs: privateIDs) else { return }
         announceWidgetArtworkChange()
+    }
+
+    /// Room is made by removing the copies used longest ago, and looking through a month
+    /// of Vibes reads more covers than there is room for, the newest day's first. So
+    /// before a copy is written, the ones Today's Vibe draws (the persona's and the newest
+    /// days') are marked as used, and they are never the ones that go.
+    private func keepCopiesTheWidgetsDraw(in widgetStore: YapSharedStore) {
+        guard let vibes = widgetStore.loadVibesSnapshot() else { return }
+        let drawn = [vibes.persona?.artworkId]
+            + vibes.days.prefix(YapVibesWidgetSnapshot.recentDayLimit).map(\.artworkId)
+        for id in drawn.compactMap({ $0 }) where widgetStore.hasWidgetArtwork(id: id) {
+            widgetStore.touchWidgetArtwork(id: id)
+        }
     }
 
     /// A cover was read, not downloaded: its copy is marked as used, and made if it is

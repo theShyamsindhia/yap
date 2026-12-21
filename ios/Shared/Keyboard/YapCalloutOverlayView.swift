@@ -123,8 +123,9 @@ private final class YapOverlayPlateView: UIView {
     }
 }
 
-/// The trail a gliding finger leaves: a tapered ribbon in Yap's orange, widest under the
-/// finger and thinning to nothing along the last sixth of a second of its path.
+/// The trail a gliding finger leaves: a tapered ribbon, widest under the finger and
+/// thinning to nothing along the last sixth of a second of its path. Yap's orange on
+/// System Glass, and the theme's own accent on a theme (`glideTrailFill`).
 ///
 /// One `CAShapeLayer` whose path is a filled outline of that ribbon, rebuilt as the finger
 /// moves and on every frame while it rests, so the tail keeps shortening. A few dozen
@@ -138,8 +139,15 @@ final class YapGlideTrailLayer: CAShapeLayer {
     static let fadeOut: CFTimeInterval = 0.180
     /// Half the ribbon's width under the finger.
     static let headHalfWidth: CGFloat = 4.5
-    /// Yap's orange, `#FF6B2C`, let through enough for the keys to show.
-    static let color = YapKeyboardVoiceAccent.fill.withAlphaComponent(0.72)
+    /// What the ribbon is filled with: the palette's trail color. A change is not
+    /// animated, and the color a trail began with is not changed under the finger by
+    /// anything but a change of theme or appearance.
+    var tint: UIColor = YapKeyboardSurfacePalette.systemGlideTrail {
+        didSet {
+            guard tint != oldValue else { return }
+            fillColor = tint.cgColor
+        }
+    }
 
     private var points: [(point: CGPoint, time: CFTimeInterval)] = []
     private var link: CADisplayLink?
@@ -162,11 +170,11 @@ final class YapGlideTrailLayer: CAShapeLayer {
     }
 
     private func configure() {
-        fillColor = Self.color.cgColor
+        fillColor = tint.cgColor
         strokeColor = nil
         lineJoin = .round
         // Its own changes are never animated: the path follows the finger frame by frame.
-        actions = ["path": NSNull(), "opacity": NSNull(), "hidden": NSNull()]
+        actions = ["path": NSNull(), "opacity": NSNull(), "hidden": NSNull(), "fillColor": NSNull()]
         isHidden = true
     }
 
@@ -486,6 +494,7 @@ public final class YapCalloutOverlayView: UIView {
         let trail = self.trail ?? makeTrail()
         trailFades = !reduceMotion
         trail.frame = bounds
+        trail.tint = palette.glideTrailFill
         trail.begin(points: points)
     }
 
@@ -512,6 +521,7 @@ public final class YapCalloutOverlayView: UIView {
 
     private func makeTrail() -> YapGlideTrailLayer {
         let trail = YapGlideTrailLayer()
+        trail.tint = palette.glideTrailFill
         trail.contentsScale = displayScale
         // Under the callouts and the alternates, over the keys.
         layer.insertSublayer(trail, at: 0)
@@ -620,6 +630,8 @@ public final class YapCalloutOverlayView: UIView {
     }
 
     private func restyle() {
+        // The theme or its appearance changed: a trail under a finger changes with it.
+        trail?.tint = palette.glideTrailFill
         for callout in callouts where callout.touchID != nil {
             callout.plate.apply(palette, cornerRadius: callout.cornerRadius, displayScale: displayScale)
             callout.glyph.foregroundColor = palette.label.cgColor

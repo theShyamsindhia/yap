@@ -524,6 +524,41 @@ public struct YapKeyboardThemeVariant: Hashable, Sendable {
         return ink.quieted(to: 0.72, on: alpha.fill, keeping: YapKeyboardLegibility.symbol)
     }
 
+    // MARK: Glide Trail
+
+    /// How much of itself the trail of a gliding finger shows, where that is enough to
+    /// see it: the letters under it stay readable through the rest.
+    public static let glideTrailOpacity = 0.72
+
+    /// The trail a finger leaves as it glides from letter to letter: the theme's accent,
+    /// so the one color that is not a neutral is the one that follows the finger.
+    ///
+    /// It is drawn over the letter caps, and has to be seen there: 3 to 1 against the cap
+    /// as it is drawn, its opacity counted, in Light and in Dark. An accent too close to
+    /// the caps (Analog Orange's vermilion on its cream ones) is moved toward black or
+    /// white, whichever is further from the cap, only as far as it takes, so it keeps its
+    /// hue. With Increase Contrast on it is opaque and 4.5 to 1.
+    ///
+    /// System Glass keeps Yap's own orange, `#FF6B2C`, as it was measured over the
+    /// system's keys: its accent is the system's blue, which is Return's and not Yap's.
+    public func glideTrail(increaseContrast: Bool) -> YapThemeColor {
+        guard themeID != .systemGlass else {
+            return YapThemeColor(0xFF6B2C, alpha: Self.glideTrailOpacity)
+        }
+        let cap = legendBackdrop(.alpha, increaseContrast: increaseContrast).opacity(1)
+        let ratio = increaseContrast ? YapKeyboardLegibility.text : YapKeyboardLegibility.symbol
+        let away = YapThemeColor.strongest(on: cap)
+        var ink = accent.opacity(1)
+        var step = 0
+        // Black or white is at least 4.58 to 1 on any cap, so this ends by the last step.
+        while ink.contrast(against: cap) < ratio, step < 50 {
+            step += 1
+            ink = accent.opacity(1).mixed(with: away, Double(step) / 50)
+        }
+        guard !increaseContrast else { return ink }
+        return ink.quieted(to: Self.glideTrailOpacity, on: cap, keeping: ratio)
+    }
+
     // MARK: On the Tray
 
     /// What the bar and the voice keyboard are written on: the theme's tray, or for
@@ -672,7 +707,9 @@ public enum YapKeyboardTheme {
             return make(
                 id, isDark: false, surface: .flatGlass, tray: nil, trayInk: 0x000000,
                 alpha: cap(0xFFFFFF, 0x000000), modifier: cap(0xFFFFFF, 0x000000),
-                action: cap(0x007AFF, 0xFFFFFF), accentsPlainReturn: false
+                action: cap(0x007AFF, 0xFFFFFF), accentsPlainReturn: false,
+                // As the system's own keycap measures on iOS 27, and as the deck draws it.
+                cornerRadius: 8.5
             )
         case .porcelainSculpt:
             return make(
@@ -773,7 +810,8 @@ public enum YapKeyboardTheme {
             return make(
                 id, isDark: true, surface: .flatGlass, tray: nil, trayInk: 0xFFFFFF,
                 alpha: cap(0x444444, 0xFFFFFF), modifier: cap(0x444444, 0xFFFFFF),
-                action: cap(0x0A84FF, 0xFFFFFF), accentsPlainReturn: false
+                action: cap(0x0A84FF, 0xFFFFFF), accentsPlainReturn: false,
+                cornerRadius: 8.5
             )
         case .porcelainSculpt:
             return make(

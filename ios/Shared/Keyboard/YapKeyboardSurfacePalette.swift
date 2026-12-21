@@ -160,6 +160,15 @@ public struct YapKeyboardSurfacePalette: Equatable {
     /// Shift's lamp, lit and unlit. Only Analog Orange has one.
     public var lampOnFill = UIColor.clear
     public var lampOffFill = UIColor.clear
+    /// The trail a gliding finger leaves over the keys. Yap's orange on System Glass; on
+    /// a theme, the theme's own accent, as deep as it takes to be seen on its letter caps.
+    public var glideTrailFill = YapKeyboardSurfacePalette.systemGlideTrail
+
+    /// The trail on System Glass: Yap's orange, `#FF6B2C`, let through enough for the
+    /// keys to show.
+    public static let systemGlideTrail = YapKeyboardVoiceAccent.fill.withAlphaComponent(
+        CGFloat(YapKeyboardThemeVariant.glideTrailOpacity)
+    )
 
     /// One kind of keycap as it is drawn: its fill at rest and pressed, and its legend.
     public struct Finish: Equatable {
@@ -268,6 +277,7 @@ public struct YapKeyboardSurfacePalette: Equatable {
         palette.deleteFill = palette.functionFill
         palette.deletePressedFill = palette.functionPressedFill
         palette.deleteLabel = palette.label
+        palette.glideTrailFill = systemGlideTrail
         // The material is the other appearance's, so the keyboard brings its own.
         palette.trayFill = overSystemBackdrop && isHeldAgainstBackdrop ? palette.sandboxBackdrop : nil
         return palette
@@ -329,6 +339,7 @@ public struct YapKeyboardSurfacePalette: Equatable {
         palette.cornerNumeralLabel = UIColor(variant.cornerNumeralLegend(increaseContrast: contrast))
         palette.lampOnFill = UIColor(variant.accent)
         palette.lampOffFill = UIColor(white: 0, alpha: 0.42)
+        palette.glideTrailFill = UIColor(variant.glideTrail(increaseContrast: contrast))
 
         if contrast {
             palette.keyStroke = variant.trayIsDark ? UIColor(white: 1, alpha: 0.7) : UIColor(white: 0, alpha: 0.7)
@@ -591,12 +602,15 @@ public enum YapKeycapTypography {
 
 /// SF Symbols drawn once into small alpha masks. A keycap tints a mask with a plain
 /// background color, so changing Shift from outline to filled never redraws a glyph.
-/// A dozen entries at the outside, each a few kilobytes: the symbols on the keys, and
-/// the ones Shift and the microphone turn into, which the renderer draws ahead of need.
+/// A dozen entries or so for one look of the deck, each a few kilobytes: the symbols on
+/// the keys, and the ones Shift and the microphone turn into, which the renderer draws
+/// ahead of need.
 @MainActor
 final class YapKeycapSymbolCache {
     /// Upper bound on cached alpha masks so changing display scale, bold-text or voice
-    /// phases across a long session never grows extension memory unboundedly.
+    /// phases across a long session never grows extension memory unboundedly. The mask
+    /// that goes is the one asked for longest ago, so everything the renderer has just
+    /// warmed for the deck that is up is still here when a key asks for it.
     private static let maxEntries = 32
 
     private struct Key: Hashable {
@@ -614,7 +628,15 @@ final class YapKeycapSymbolCache {
 
     func mask(named name: String, pointSize: CGFloat, weight: UIFont.Weight, scale: CGFloat) -> CGImage? {
         let key = Key(name: name, pointSize: pointSize, weight: weight, scale: scale)
-        if let cached = images[key] { return cached }
+        if let cached = images[key] {
+            // Asked for again: the last to go. Nothing is moved while there is room for
+            // every mask, which is always but for a long session across many looks.
+            if images.count >= Self.maxEntries, order.last != key, let index = order.firstIndex(of: key) {
+                order.remove(at: index)
+                order.append(key)
+            }
+            return cached
+        }
         let configuration = UIImage.SymbolConfiguration(pointSize: pointSize, weight: Self.symbolWeight(weight))
         guard let symbol = UIImage(systemName: name, withConfiguration: configuration) else { return nil }
         let format = UIGraphicsImageRendererFormat()

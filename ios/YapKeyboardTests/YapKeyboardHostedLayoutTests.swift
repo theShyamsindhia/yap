@@ -1162,6 +1162,540 @@ final class YapKeyboardHostedLayoutTests: XCTestCase {
         YapKeycapSculptor.shared.purge()
     }
 
+    // MARK: - Themes, Glass and Gestures on One Keyboard
+
+    private func describe(_ color: CGColor?) -> String {
+        guard let color else { return "none" }
+        return (color.components ?? []).map { String(format: "%.3f", $0) }.joined(separator: ",")
+    }
+
+    private func describe(_ frame: CGRect) -> String {
+        String(format: "%.2f,%.2f %.2fx%.2f", frame.minX, frame.minY, frame.width, frame.height)
+    }
+
+    private func describe(text layer: CATextLayer) -> String {
+        guard !layer.isHidden else { return "hidden" }
+        var string = layer.string as? String ?? ""
+        var font = "\(layer.font.map { CTFontCopyPostScriptName($0 as! CTFont) as String } ?? "") \(layer.fontSize)"
+        var ink = describe(layer.foregroundColor)
+        if let attributed = layer.string as? NSAttributedString, attributed.length > 0 {
+            string = attributed.string
+            let attributes = attributed.attributes(at: 0, effectiveRange: nil)
+            if let face = attributes[.font] as? UIFont { font = "\(face.fontName) \(face.pointSize)" }
+            if let color = attributes[.foregroundColor] as? UIColor { ink = describe(color.cgColor) }
+            font += " kern \(attributes[.kern] ?? 0)"
+        }
+        return "'\(string)' \(font) ink \(ink) opacity \(layer.opacity) at \(describe(layer.frame)) scale \(layer.contentsScale)"
+    }
+
+    /// Everything about what a renderer has drawn for `snapshot` that reaches the screen,
+    /// key by key: the cap's fill or image, its corner, line and shadow, and each of its
+    /// glyph layers. `extras` is what a theme adds to a few keys (numerals, marks, a lamp),
+    /// those of them that are showing.
+    private func drawn(
+        _ renderer: YapKeycapRenderer, _ snapshot: YapKeyLayoutSnapshot
+    ) throws -> [(key: YapKeySpec, look: String)] {
+        let keys = snapshot.keys.filter { $0.role != .blank }
+        let caps = try XCTUnwrap(renderer.capsContainer.sublayers)
+        let glyphs = try XCTUnwrap(renderer.glyphContainer.sublayers)
+        XCTAssertGreaterThanOrEqual(caps.count, keys.count)
+        XCTAssertGreaterThanOrEqual(glyphs.count, keys.count * 4)
+        var all: [(key: YapKeySpec, look: String)] = []
+        for (index, key) in keys.enumerated() {
+            let cap = caps[index]
+            let image = cap.contents.map { "\(Unmanaged.passUnretained($0 as AnyObject).toOpaque())" } ?? "none"
+            var look = "cap hidden \(cap.isHidden) at \(describe(cap.frame)) fill \(describe(cap.backgroundColor)) image \(image)"
+            if cap.contents != nil {
+                look += " center \(describe(cap.contentsCenter)) scale \(cap.contentsScale)"
+            }
+            look += " radius \(cap.cornerRadius) line \(cap.borderWidth)"
+            if cap.borderWidth > 0 { look += " \(describe(cap.borderColor))" }
+            look += " shadow \(cap.shadowOpacity) path \(cap.shadowPath.map { describe($0.boundingBox) } ?? "none")"
+            look += " | legend \(describe(text: try XCTUnwrap(glyphs[index * 4] as? CATextLayer)))"
+            look += " | letters \(describe(text: try XCTUnwrap(glyphs[index * 4 + 1] as? CATextLayer)))"
+            let icon = glyphs[index * 4 + 2]
+            if icon.isHidden {
+                look += " | symbol hidden"
+            } else {
+                let mask = icon.mask?.contents.map { $0 as! CGImage }
+                look += " | symbol \(mask.map { "\($0.width)x\($0.height)" } ?? "no mask") ink \(describe(icon.backgroundColor))"
+                    + " opacity \(icon.opacity) at \(describe(icon.frame))"
+            }
+            let badge = glyphs[index * 4 + 3]
+            look += badge.isHidden ? " | dot hidden" : " | dot at \(describe(badge.frame))"
+            all.append((key, look))
+        }
+        return all
+    }
+
+    /// What a theme adds to a few keys, of the layers that are showing, in no order.
+    private func extras(_ renderer: YapKeycapRenderer, _ snapshot: YapKeyLayoutSnapshot) throws -> [String] {
+        let keys = snapshot.keys.filter { $0.role != .blank }
+        let glyphs = try XCTUnwrap(renderer.glyphContainer.sublayers)
+        return glyphs.dropFirst(keys.count * 4).filter { !$0.isHidden }.map { layer -> String in
+            if let text = layer as? CATextLayer { return "numeral \(describe(text: text))" }
+            return "mark \(describe(layer.backgroundColor)) at \(describe(layer.frame)) radius \(layer.cornerRadius)"
+        }.sorted()
+    }
+
+    /// One renderer drew `snapshot` the long way round, another drew it from nothing:
+    /// what is on screen is the same, key for key.
+    private func assertSameDrawing(
+        _ renderer: YapKeycapRenderer, asFresh fresh: YapKeycapRenderer, _ snapshot: YapKeyLayoutSnapshot,
+        _ name: String, file: StaticString = #filePath, line: UInt = #line
+    ) throws {
+        let mine = try drawn(renderer, snapshot)
+        let theirs = try drawn(fresh, snapshot)
+        XCTAssertEqual(mine.count, theirs.count, name, file: file, line: line)
+        for (a, b) in zip(mine, theirs) where a.look != b.look {
+            XCTFail("\(name): \(a.key.id) is\n  \(a.look)\nand a fresh keyboard draws\n  \(b.look)", file: file, line: line)
+            return
+        }
+        XCTAssertEqual(try extras(renderer, snapshot), try extras(fresh, snapshot), name, file: file, line: line)
+        // No keycap of a layout that is gone is left showing.
+        let caps = try XCTUnwrap(renderer.capsContainer.sublayers)
+        XCTAssertTrue(caps.dropFirst(mine.count).allSatisfy(\.isHidden), name, file: file, line: line)
+    }
+
+    /// The glyph text layers that have been given something new to draw since they were
+    /// last drawn: what a change costs in rasterized text.
+    private func textLayersToDraw(_ renderer: YapKeycapRenderer) -> [CATextLayer] {
+        (renderer.glyphContainer.sublayers ?? []).compactMap { $0 as? CATextLayer }.filter { $0.needsDisplay() }
+    }
+
+    private func drawText(_ renderer: YapKeycapRenderer) {
+        for layer in renderer.glyphContainer.sublayers ?? [] where layer is CATextLayer {
+            layer.displayIfNeeded()
+        }
+    }
+
+    /// A change of theme, of its appearance or of an accessibility setting draws every key
+    /// as a keyboard that came up in that look would: nothing the renderer remembers of
+    /// the last look (a fill, an image, a line, a shadow, a legend, a numeral, a mark, a
+    /// lamp, a font) is carried into the next. One renderer is walked through every theme
+    /// in Light and Dark, the looks only Increase Contrast gives, the keyboard as it was
+    /// before iOS 26 with its key shadows, and back to System Glass.
+    func testAChangeOfThemeDrawsEveryKeyAsAFreshKeyboardWould() throws {
+        let letters = layouts()[0]
+        var looks: [(String, YapKeyboardSurfacePalette)] = []
+        for theme in YapKeyboardThemeID.allCases {
+            for isDark in [false, true] {
+                looks.append(("\(theme.rawValue) \(isDark ? "dark" : "light")", palette(theme, isDark: isDark)))
+            }
+        }
+        looks.append(("glass dark increased", palette(.systemGlass, isDark: true, increaseContrast: true)))
+        looks.append(("blueprint light", palette(.draftsmanMono, isDark: false)))
+        looks.append(("blank light increased", palette(.blank, isDark: false, increaseContrast: true)))
+        looks.append(("before iOS 26", YapKeyboardSurfacePalette.resolve(
+            appearance: .light, fallbackIsDark: false, overSystemBackdrop: true,
+            accessibility: YapKeyboardAccessibility(), isGlassEra: false
+        )))
+        looks.append(("analog orange dark", palette(.bramsOrange, isDark: true)))
+        looks.append(("glass light bold", YapKeyboardSurfacePalette.resolve(
+            appearance: .light, fallbackIsDark: false, overSystemBackdrop: true,
+            accessibility: YapKeyboardAccessibility(boldText: true), isGlassEra: true
+        )))
+        looks.append(("glass dark", palette(.systemGlass, isDark: true)))
+
+        let shifts: [YapShiftState] = [.off, .manualOnce, .capsLock]
+        let voices: [YapKeyboardVoicePhase] = [.ready, .listening(hold: false), .needsWake, .processing]
+        let renderer = YapKeycapRenderer()
+        for (index, look) in looks.enumerated() {
+            // Shift, the live microphone and its dot change from one look to the next too.
+            let state = state(look.1, shift: shifts[index % shifts.count], voice: voices[index % voices.count])
+            renderer.render(letters, state: state)
+            let fresh = YapKeycapRenderer()
+            fresh.render(letters, state: state)
+            try assertSameDrawing(renderer, asFresh: fresh, letters, look.0)
+        }
+
+        // And System Glass, after all of them, is the measured glass: a flat fill let
+        // through at 16%, the system's corner, and no image, line or shadow on any key.
+        renderer.render(letters, state: state(looks[looks.count - 1].1))
+        let caps = try XCTUnwrap(renderer.capsContainer.sublayers).prefix(letters.keys.filter { $0.role != .blank }.count)
+        for cap in caps {
+            XCTAssertNil(cap.contents)
+            XCTAssertEqual(try XCTUnwrap(cap.backgroundColor).alpha, 0.16, accuracy: 0.001)
+            XCTAssertEqual(cap.cornerRadius, 8.5)
+            XCTAssertEqual(cap.borderWidth, 0)
+            XCTAssertEqual(cap.shadowOpacity, 0)
+            XCTAssertNil(cap.shadowPath)
+        }
+        XCTAssertEqual(try extras(renderer, letters), [], "no numeral, mark or lamp outlives its theme")
+        YapKeycapSculptor.shared.purge()
+    }
+
+    /// Shift, the microphone and Return are drawn alone, on every theme: the one key that
+    /// changed (and the letters, for Shift), exactly as a full redraw would have drawn
+    /// it, with no keycap image and no symbol drawn for it. And with no text rasterized
+    /// that did not change: none at all for the microphone and Return, and for Shift only
+    /// the letters whose case it turned, which is none of them on a theme that prints
+    /// capitals whatever Shift is doing, or prints no letters.
+    func testShiftTheMicrophoneAndReturnAreDrawnAloneOnEveryTheme() throws {
+        let sculptor = YapKeycapSculptor.shared
+        let letters = YapKeyLayoutEngine.layout(
+            YapKeyLayoutRequest(availableWidth: 402, layer: .letters, showsGlobe: true, showsMic: true)
+        )
+        let returnOff = YapKeyLayoutEngine.layout(YapKeyLayoutRequest(
+            availableWidth: 402, layer: .letters, returnKeyEnabled: false, showsGlobe: true, showsMic: true
+        ))
+        let letterIDs = Set(letters.letterKeyIndices.map { letters.keys[$0].id })
+        XCTAssertEqual(letterIDs.count, 26)
+        let phases: [YapKeyboardVoicePhase] = [
+            .connecting, .listening(hold: false), .listening(hold: true), .processing, .needsWake, .needsFullAccess
+        ]
+
+        for theme in YapKeyboardThemeID.allCases {
+            for isDark in [false, true] {
+                let name = "\(theme.rawValue) \(isDark ? "dark" : "light")"
+                let palette = palette(theme, isDark: isDark)
+                let variant = palette.theme
+                sculptor.purge()
+                let renderer = YapKeycapRenderer()
+                renderer.render(letters, state: state(palette))
+                drawText(renderer)
+                XCTAssertEqual(textLayersToDraw(renderer).count, 0, name)
+                let caps = sculptor.drawCount
+                let symbols = renderer.symbolDrawCount
+                let atRest = try drawn(renderer, letters)
+
+                /// The keys whose drawing differs from the keyboard at rest.
+                func changed(_ snapshot: YapKeyLayoutSnapshot) throws -> Set<YapKeyID> {
+                    Set(try zip(drawn(renderer, snapshot), atRest).filter { $0.look != $1.look }.map(\.0.key.id))
+                }
+
+                // Shift, once: Shift's own key and the letters, and nothing else.
+                var now = state(palette, shift: .manualOnce)
+                renderer.updateShiftAndCase(letters, state: now)
+                var fresh = YapKeycapRenderer()
+                fresh.render(letters, state: now)
+                try assertSameDrawing(renderer, asFresh: fresh, letters, "\(name), Shift")
+                XCTAssertTrue(try changed(letters).isSubset(of: letterIDs.union([.shift])), name)
+                XCTAssertTrue(try changed(letters).contains(.shift), name)
+                let redrawn = textLayersToDraw(renderer)
+                if variant.printsCapitals || variant.hidesLetterLegends {
+                    XCTAssertEqual(redrawn.count, 0, "\(name): a legend Shift does not change was drawn again")
+                    XCTAssertEqual(try changed(letters), [.shift], name)
+                } else {
+                    XCTAssertEqual(redrawn.count, 26, "\(name): the letters, and only the letters")
+                    XCTAssertEqual(Set(redrawn.compactMap { $0.string as? String }).count, 26, name)
+                    XCTAssertTrue(redrawn.allSatisfy { ($0.string as? String)?.first?.isUppercase == true }, name)
+                }
+                drawText(renderer)
+
+                // Twice for Caps Lock: Shift's symbol, and no text at all.
+                now = state(palette, shift: .capsLock)
+                renderer.updateShiftAndCase(letters, state: now)
+                fresh = YapKeycapRenderer()
+                fresh.render(letters, state: now)
+                try assertSameDrawing(renderer, asFresh: fresh, letters, "\(name), Caps Lock")
+                XCTAssertEqual(textLayersToDraw(renderer).count, 0, "\(name): Caps Lock drew text")
+                // And off again: the keyboard as it was.
+                renderer.updateShiftAndCase(letters, state: state(palette))
+                XCTAssertEqual(try changed(letters), [], "\(name): Shift off")
+                drawText(renderer)
+
+                // The microphone through every phase: its own key, and no text.
+                for phase in phases {
+                    now = state(palette, voice: phase)
+                    renderer.updateKey(.mic, in: letters, state: now)
+                    fresh = YapKeycapRenderer()
+                    fresh.render(letters, state: now)
+                    try assertSameDrawing(renderer, asFresh: fresh, letters, "\(name), \(phase)")
+                    XCTAssertTrue(try changed(letters).isSubset(of: [.mic]), "\(name), \(phase)")
+                    XCTAssertEqual(textLayersToDraw(renderer).count, 0, "\(name), \(phase): text was drawn")
+                }
+                renderer.updateKey(.mic, in: letters, state: state(palette))
+                XCTAssertEqual(try changed(letters), [], "\(name): microphone at rest")
+
+                // Return switched off by an empty field, and on again.
+                renderer.updateKey(.return, in: returnOff, state: state(palette))
+                fresh = YapKeycapRenderer()
+                fresh.render(returnOff, state: state(palette))
+                try assertSameDrawing(renderer, asFresh: fresh, returnOff, "\(name), Return off")
+                XCTAssertEqual(try changed(returnOff), [.return], "\(name): Return off")
+                renderer.updateKey(.return, in: letters, state: state(palette))
+                XCTAssertEqual(try changed(letters), [], "\(name): Return on")
+                XCTAssertEqual(textLayersToDraw(renderer).count, 0, "\(name): Return drew text")
+
+                // Not one keycap image or symbol was drawn for any of it.
+                XCTAssertEqual(sculptor.drawCount, caps, "\(name): a cap was drawn")
+                XCTAssertEqual(renderer.symbolDrawCount, symbols, "\(name): a symbol was drawn")
+
+                // A partial update asked of a renderer that was drawn for another look
+                // is a full one: it never mixes two themes on one deck.
+                let other = self.palette(theme == .swissGrid ? .blank : .swissGrid, isDark: !isDark)
+                now = state(other, shift: .manualOnce)
+                renderer.updateShiftAndCase(letters, state: now)
+                fresh = YapKeycapRenderer()
+                fresh.render(letters, state: now)
+                try assertSameDrawing(renderer, asFresh: fresh, letters, "\(name), then another theme")
+            }
+        }
+        sculptor.purge()
+    }
+
+    /// The control for the count of text drawn again above: a full redraw in another
+    /// look does draw text, so the count tells a redraw from none.
+    func testAnotherLookDoesDrawItsTextAgain() throws {
+        let letters = layouts()[0]
+        let renderer = YapKeycapRenderer()
+        renderer.render(letters, state: state(palette(.systemGlass, isDark: true)))
+        XCTAssertGreaterThanOrEqual(textLayersToDraw(renderer).count, 26, "drawn for the first time")
+        drawText(renderer)
+        XCTAssertEqual(textLayersToDraw(renderer).count, 0)
+        // The same look again: nothing.
+        renderer.render(letters, state: state(palette(.systemGlass, isDark: true)))
+        XCTAssertEqual(textLayersToDraw(renderer).count, 0)
+        // Light: every legend changes color.
+        renderer.render(letters, state: state(palette(.systemGlass, isDark: false)))
+        XCTAssertGreaterThanOrEqual(textLayersToDraw(renderer).count, 26)
+    }
+
+    private func assertSameColor(
+        _ color: UIColor, _ wanted: YapThemeColor, _ name: String, file: StaticString = #filePath, line: UInt = #line
+    ) {
+        let got = YapThemeColor(color)
+        XCTAssertEqual(got.red, wanted.red, accuracy: 0.004, name, file: file, line: line)
+        XCTAssertEqual(got.green, wanted.green, accuracy: 0.004, name, file: file, line: line)
+        XCTAssertEqual(got.blue, wanted.blue, accuracy: 0.004, name, file: file, line: line)
+        XCTAssertEqual(got.alpha, wanted.alpha, accuracy: 0.004, name, file: file, line: line)
+    }
+
+    /// The trail of a gliding finger is Yap's orange on System Glass, as it was measured
+    /// there, and the theme's own accent on a theme, seen on its letter caps in Light and
+    /// in Dark. A theme that changes under a finger changes the trail with it.
+    func testTheGlideTrailWearsTheColorOfTheThemeThatIsUp() throws {
+        for theme in YapKeyboardThemeID.allCases {
+            for isDark in [false, true] {
+                for increaseContrast in [false, true] {
+                    let name = "\(theme.rawValue) \(isDark ? "dark" : "light")\(increaseContrast ? " increased" : "")"
+                    let palette = palette(theme, isDark: isDark, increaseContrast: increaseContrast)
+                    let trail = palette.theme.glideTrail(increaseContrast: increaseContrast)
+                    assertSameColor(palette.glideTrailFill, trail, name)
+                    guard theme != .systemGlass else {
+                        XCTAssertEqual(palette.glideTrailFill, YapKeyboardSurfacePalette.systemGlideTrail, name)
+                        continue
+                    }
+                    // Read where it is drawn: on the letter cap, as the palette fills it.
+                    let cap = palette.theme.legendBackdrop(.alpha, increaseContrast: increaseContrast)
+                    XCTAssertGreaterThanOrEqual(
+                        YapThemeColor(palette.glideTrailFill).compositedContrast(on: cap),
+                        increaseContrast ? 4.5 : 3.0, name
+                    )
+                }
+            }
+        }
+        assertSameColor(
+            YapKeyboardSurfacePalette.systemGlideTrail, YapThemeColor(YapKeyboardVoiceAccent.fill).opacity(0.72), "glass"
+        )
+
+        let points = [CGPoint(x: 40, y: 60), CGPoint(x: 90, y: 62), CGPoint(x: 140, y: 70)]
+        let glass = palette(.systemGlass, isDark: true)
+        let overlay = YapCalloutOverlayView(palette: glass)
+        overlay.frame = CGRect(x: 0, y: 0, width: 402, height: 236)
+        overlay.beginTrail(points: points, reduceMotion: false)
+        let trail = try XCTUnwrap(overlay.layer.sublayers?.compactMap { $0 as? YapGlideTrailLayer }.first)
+        XCTAssertNotNil(trail.path)
+        XCTAssertFalse(trail.isHidden)
+        assertSameColor(UIColor(cgColor: try XCTUnwrap(trail.fillColor)), YapThemeColor(0xFF6B2C, alpha: 0.72), "glass")
+
+        // The theme changes while the finger is down.
+        let orange = palette(.bramsOrange, isDark: false)
+        overlay.palette = orange
+        XCTAssertEqual(UIColor(cgColor: try XCTUnwrap(trail.fillColor)), orange.glideTrailFill)
+        XCTAssertNotEqual(orange.glideTrailFill, glass.glideTrailFill)
+        overlay.extendTrail(to: CGPoint(x: 180, y: 90))
+        overlay.flushTrail()
+        overlay.endTrail()
+
+        // The next glide, on another theme again, starts in that theme's color.
+        let blank = palette(.blank, isDark: true)
+        overlay.palette = blank
+        overlay.beginTrail(points: points, reduceMotion: true)
+        XCTAssertEqual(UIColor(cgColor: try XCTUnwrap(trail.fillColor)), blank.glideTrailFill)
+        overlay.cancelTrail()
+        XCTAssertTrue(trail.isHidden)
+        XCTAssertNil(trail.path)
+
+        // A memory warning lets the trail go; the next one is made in the theme's color.
+        overlay.purge()
+        overlay.beginTrail(points: points, reduceMotion: true)
+        let remade = try XCTUnwrap(overlay.layer.sublayers?.compactMap { $0 as? YapGlideTrailLayer }.first)
+        XCTAssertFalse(remade === trail)
+        XCTAssertEqual(UIColor(cgColor: try XCTUnwrap(remade.fillColor)), blank.glideTrailFill)
+        overlay.cancelTrail()
+    }
+
+    /// System Glass, held to the appearance the system's glass is not in, brings a
+    /// backdrop of its own and solid keys: white let through at 16% is no dark key on a
+    /// light sheet. Everywhere else it is the measured glass, with thirteen themes of
+    /// Yap's own beside it that are never let through.
+    func testSystemGlassIsLetThroughOnlyOverGlassOfItsOwnAppearance() {
+        func resolve(
+            _ theme: YapKeyboardThemeID, field: YapKeyboardAppearanceMode, held: YapKeyboardThemeAppearance
+        ) -> YapKeyboardSurfacePalette {
+            YapKeyboardSurfacePalette.resolve(
+                appearance: field, fallbackIsDark: field == .dark, overSystemBackdrop: true,
+                accessibility: YapKeyboardAccessibility(), isGlassEra: true, theme: theme, themeAppearance: held
+            )
+        }
+        // Following the field: the measured glass, and nothing painted behind it.
+        let dark = resolve(.systemGlass, field: .dark, held: .automatic)
+        XCTAssertEqual(alpha(dark.keyFill), 0.16, accuracy: 0.001)
+        XCTAssertEqual(alpha(dark.keyPressedFill), 0.30, accuracy: 0.001)
+        XCTAssertNil(dark.trayFill)
+        XCTAssertEqual(dark.cornerRadius, 8.5)
+        XCTAssertEqual(dark.surfaceStyle, .flatGlass)
+        XCTAssertTrue(dark.usesGlassPlates)
+        let light = resolve(.systemGlass, field: .light, held: .automatic)
+        XCTAssertEqual(alpha(light.keyFill), 0.78, accuracy: 0.001)
+        XCTAssertNil(light.trayFill)
+        XCTAssertEqual(resolve(.systemGlass, field: .dark, held: .dark), dark, "held where the glass already is")
+        XCTAssertEqual(resolve(.systemGlass, field: .light, held: .light), light)
+
+        // Held against it: solid keys on a backdrop of the keyboard's own.
+        for (field, held) in [(YapKeyboardAppearanceMode.light, YapKeyboardThemeAppearance.dark), (.dark, .light)] {
+            let against = resolve(.systemGlass, field: field, held: held)
+            XCTAssertEqual(against.isDark, held == .dark)
+            XCTAssertEqual(alpha(against.keyFill), 1)
+            XCTAssertEqual(alpha(against.keyPressedFill), 1)
+            XCTAssertEqual(against.trayFill, against.sandboxBackdrop)
+            XCTAssertFalse(against.usesGlassPlates)
+            XCTAssertEqual(against.cornerRadius, 8.5)
+        }
+
+        // A theme of Yap's own is its own caps on its own tray, whatever the glass.
+        for theme in YapKeyboardThemeID.allCases where theme != .systemGlass {
+            for field in [YapKeyboardAppearanceMode.light, .dark] {
+                let themed = resolve(theme, field: field, held: .automatic)
+                XCTAssertEqual(alpha(themed.keyFill), 1, theme.rawValue)
+                XCTAssertNotNil(themed.trayFill, theme.rawValue)
+                XCTAssertTrue(themed.surfaceStyle.isSculpted, theme.rawValue)
+                XCTAssertEqual(themed.cornerRadius, CGFloat(themed.theme.cornerRadius), theme.rawValue)
+                XCTAssertFalse(themed.usesGlassPlates, theme.rawValue)
+            }
+        }
+    }
+
+    /// Every keycap on the deck is the measured glass: a flat fill let through as the
+    /// system's own keys are, with the system's corner and no image. All but Shift while
+    /// it is armed for the first capital, which is the one white key, as the system's is.
+    private func assertIsMeasuredGlass(
+        _ deck: YapKeyDeckSurfaceView, file: StaticString = #filePath, line: UInt = #line
+    ) throws {
+        let caps = keycaps(of: deck)
+        XCTAssertEqual(caps.count, deck.snapshot.keys.filter { $0.role != .blank }.count, file: file, line: line)
+        var glass = 0
+        for cap in caps {
+            XCTAssertNil(cap.contents, file: file, line: line)
+            XCTAssertEqual(cap.cornerRadius, 8.5, file: file, line: line)
+            XCTAssertEqual(cap.borderWidth, 0, file: file, line: line)
+            XCTAssertEqual(cap.shadowOpacity, 0, file: file, line: line)
+            let fill = try XCTUnwrap(cap.backgroundColor, file: file, line: line)
+            if abs(fill.alpha - (deck.palette.isDark ? 0.16 : 0.78)) < 0.001 {
+                glass += 1
+            } else {
+                XCTAssertEqual(UIColor(cgColor: fill), deck.palette.activeModifierFill, file: file, line: line)
+                XCTAssertTrue(deck.session.shiftState.isUppercase, file: file, line: line)
+            }
+        }
+        XCTAssertGreaterThanOrEqual(glass, caps.count - 1, file: file, line: line)
+    }
+
+    /// The real controller with all three branches in it: System Glass as it was
+    /// measured, at the system keyboard's height, taking the touches between its keys;
+    /// the gestures on; and a theme put on while it is up changing what is drawn and
+    /// nothing else.
+    func testTheRealKeyboardIsGlassAndGesturesUnderAnyTheme() throws {
+        save(theme: .systemGlass, appearance: .automatic)
+        let host = makeHost()
+        let width: CGFloat = 402
+        host.layOut(width: width)
+        let surface = try XCTUnwrap(host.surface)
+        let deck = surface.deck
+        assertShowsEveryKey(deck, width: width)
+
+        func assertIsTheKeyboard(_ name: String, file: StaticString = #filePath, line: UInt = #line) throws {
+            // The system keyboard's height, 21 pt under what it was.
+            XCTAssertEqual(host.askedHeight, 236, name, file: file, line: line)
+            try assertFillsHost(host, width: width, height: 236, file: file, line: line)
+            // The root still takes a touch between two keycaps, under any theme.
+            XCTAssertEqual(host.root.backgroundColor, YapKeyboardSurfacePalette.touchCatchingClear, name, file: file, line: line)
+            XCTAssertTrue(host.root.point(inside: CGPoint(x: 60.7, y: 100), with: nil), name, file: file, line: line)
+            XCTAssertTrue(deck.point(inside: CGPoint(x: 60.7, y: 100), with: nil), name, file: file, line: line)
+            // Slide to Type and the Space and Delete gestures are on, as they are by default.
+            XCTAssertTrue(deck.session.settings.glideTyping, name, file: file, line: line)
+            XCTAssertTrue(deck.session.settings.gboardGestures, name, file: file, line: line)
+            XCTAssertEqual(
+                deck.session.allowsGlide, deck.session.coordinator.policy.allowsPredictions, name, file: file, line: line
+            )
+            // The overlay draws the trail in the palette the deck is drawn in.
+            XCTAssertEqual(surface.overlay.palette, deck.palette, name, file: file, line: line)
+        }
+
+        // System Glass: the measured fills on the system's own material.
+        try assertIsTheKeyboard("glass")
+        XCTAssertEqual(deck.palette.surfaceStyle, .flatGlass)
+        XCTAssertEqual(alpha(deck.palette.keyFill), deck.palette.isDark ? 0.16 : 0.78, accuracy: 0.001)
+        XCTAssertEqual(deck.palette.cornerRadius, 8.5)
+        XCTAssertEqual(surface.view.backgroundColor?.cgColor.alpha ?? 0, 0)
+        XCTAssertEqual(deck.palette.glideTrailFill, YapKeyboardSurfacePalette.systemGlideTrail)
+        try assertIsMeasuredGlass(deck)
+
+        // Every theme of Yap's own, put on in Yap while this keyboard is up.
+        for theme in YapKeyboardThemeID.allCases where theme != .systemGlass {
+            save(theme: theme, appearance: .dark)
+            wait { deck.palette.theme.themeID == theme }
+            let variant = YapKeyboardTheme.variant(theme, isDark: true)
+            XCTAssertEqual(deck.palette.theme, variant, theme.rawValue)
+            try assertIsTheKeyboard(theme.rawValue)
+            assertShowsEveryKey(deck, width: width)
+            XCTAssertNotNil(surface.view.backgroundColor, theme.rawValue)
+            XCTAssertGreaterThan(surface.view.backgroundColor?.cgColor.alpha ?? 0, 0.9, theme.rawValue)
+            assertSameColor(deck.palette.glideTrailFill, variant.glideTrail(increaseContrast: false), theme.rawValue)
+            for cap in keycaps(of: deck) {
+                XCTAssertNotNil(cap.contents, theme.rawValue)
+                XCTAssertNil(cap.backgroundColor, theme.rawValue)
+            }
+        }
+
+        // Slide to Type switched off and another theme chosen in one save: both arrive.
+        var preferences = YapKeyboardPreferences.default
+        preferences.defaultDeckMode = .abc
+        preferences.themeID = .porcelainSculpt
+        preferences.themeAppearance = .light
+        preferences.glideTyping = false
+        preferences.gboardGestures = false
+        XCTAssertTrue(store.saveKeyboardPreferences(preferences))
+        wait { deck.palette.theme.themeID == .porcelainSculpt && !deck.session.settings.glideTyping }
+        XCTAssertEqual(deck.palette.theme, YapKeyboardTheme.variant(.porcelainSculpt, isDark: false))
+        XCTAssertFalse(deck.session.settings.glideTyping)
+        XCTAssertFalse(deck.session.settings.gboardGestures)
+        XCTAssertFalse(deck.session.allowsGlide)
+        XCTAssertEqual(host.askedHeight, 236)
+
+        // Three themes saved one after another: the keyboard ends on the last, and an
+        // older read that was still on its way never puts an earlier one back.
+        save(theme: .blank, appearance: .dark)
+        save(theme: .swissGrid, appearance: .light)
+        save(theme: .systemGlass, appearance: .automatic)
+        wait { deck.palette.theme.themeID == .systemGlass }
+        let settle = Date().addingTimeInterval(0.4)
+        while Date() < settle {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+        }
+        XCTAssertEqual(deck.palette.theme.themeID, .systemGlass)
+        XCTAssertEqual(deck.session.settings.themeID, .systemGlass)
+        XCTAssertEqual(deck.session.settings.themeAppearance, .automatic)
+        XCTAssertTrue(deck.session.settings.glideTyping, "and the gestures the last save left on")
+        try assertIsTheKeyboard("glass again")
+        XCTAssertEqual(alpha(deck.palette.keyFill), deck.palette.isDark ? 0.16 : 0.78, accuracy: 0.001)
+        XCTAssertEqual(surface.view.backgroundColor?.cgColor.alpha ?? 0, 0)
+        try assertIsMeasuredGlass(deck)
+        YapKeycapSculptor.shared.purge()
+    }
+
     // MARK: - A Layer With a Transform
 
     /// A layer that is scaled keeps the host's size as its own and stays in the middle.

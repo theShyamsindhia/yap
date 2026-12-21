@@ -308,7 +308,7 @@ Stored in `~/.config/yap/config.json`. Change it with `yap config set <key> <val
 | `trailingSpace` | `true` | Add a space after pasted text so consecutive dictations do not run together |
 | `sounds` | `true` | Play a sound when recording starts and stops |
 | `hud` | `true` | Show the pill at the bottom of the screen |
-| `history` | `true` | Keep dictations in `~/Library/Application Support/yap/history.jsonl`, and the audio of each one for 24 hours in `dictation-audio/` beside it |
+| `history` | `true` | Keep dictations in `~/Library/Application Support/yap/history.jsonl`, and the audio of each one for 24 hours in `dictation-audio/` beside it (no audio is kept while Ambient is on Privacy Mute or encrypted with Touch ID) |
 | `replacements` | `{}` | Fix words the model gets wrong: `yap config set replacements '{"clod code": "Claude Code"}'` |
 
 ## Models

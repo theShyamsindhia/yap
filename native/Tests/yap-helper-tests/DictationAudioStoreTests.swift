@@ -20,6 +20,42 @@ final class DictationAudioStoreTests: XCTestCase {
     override func tearDown() {
         DictationAudioStore.waitUntilIdle()
         try? FileManager.default.removeItem(at: root)
+        if let outside { try? FileManager.default.removeItem(at: outside) }
+    }
+
+    /// A folder outside the clips folder, holding a file that must survive whatever is done
+    /// through a link to it.
+    private var outside: URL?
+
+    private func makeOutside(holding name: String) throws -> URL {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("yap-outside-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        outside = folder
+        let file = folder.appendingPathComponent(name)
+        try DictationAudioStore.wavData(speech(seconds: 0.2)).write(to: file)
+        return file
+    }
+
+    /// Runs `body` as an app launched from the Finder would: files it creates are readable by
+    /// everyone unless the code says otherwise. (An agent's shell hides that with umask 077.)
+    private func withOrdinaryUmask<T>(_ body: () throws -> T) rethrows -> T {
+        let previous = umask(0o022)
+        defer { umask(previous) }
+        return try body()
+    }
+
+    /// Every file in the clips folder, hidden ones included, while `condition` is false.
+    /// Returns the modes of the partial clips seen on the way.
+    private func watchPartialClips(until condition: () -> Bool, timeout: TimeInterval = 20) -> [Int] {
+        var modes: [Int] = []
+        let deadline = Date().addingTimeInterval(timeout)
+        while !condition(), Date() < deadline {
+            for name in clipFiles() where DictationAudioStore.isPartialClip(name) {
+                if let mode = mode(clips.appendingPathComponent(name)) { modes.append(mode) }
+            }
+            usleep(500)
+        }
+        return modes
     }
 
     private func speech(seconds: Double, rate: Double = 16_000) -> [Float] {
@@ -104,21 +140,140 @@ final class DictationAudioStoreTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: clips.path))
     }
 
-    func testNoAudioIsKeptUnderPrivacyMute() throws {
-        XCTAssertTrue(DictationAudioStore.keepsClips(privacyMuted: false))
-        XCTAssertFalse(DictationAudioStore.keepsClips(privacyMuted: true))
+    func testNoAudioIsKeptUnderPrivacyMuteOrWhileAmbientIsEncrypted() throws {
+        let keeps = DictationAudioStore.keepsClips
+        XCTAssertTrue(keeps(true, false, false))
+        XCTAssertFalse(keeps(false, false, false), "History off")
+        XCTAssertFalse(keeps(true, true, false), "Privacy Mute")
+        XCTAssertFalse(keeps(true, false, true), "Ambient encrypted with the Secure Enclave")
+        XCTAssertFalse(keeps(true, true, true))
 
-        // What a muted take does: the transcript is still history, the audio is not offered.
+        // What such a take does: the transcript is still history, the audio is not offered.
         let clip: () -> DictationAudioStore.Audio? = { .samples16k(self.speech(seconds: 1)) }
-        History.record(
-            keepsHistory: true, text: "Said while muted.", raw: nil, audioSeconds: 1, transcribeMs: 10,
-            delivery: "pasted", audio: DictationAudioStore.keepsClips(privacyMuted: true) ? clip : nil,
-            to: historyURL)
+        for (text, muted, encrypted) in [("Said while muted.", true, false), ("Said with the vault on.", false, true)] {
+            let kept = DictationAudioStore.keepsClips(history: true, privacyMuted: muted, vaultEncrypts: encrypted)
+            History.record(
+                keepsHistory: true, text: text, raw: nil, audioSeconds: 1, transcribeMs: 10,
+                delivery: "pasted", audio: kept ? clip : nil, to: historyURL)
+        }
         DictationAudioStore.waitUntilIdle()
+        let entries = History.entries(from: historyURL)
+        XCTAssertEqual(Set(entries.map(\.text)), ["Said while muted.", "Said with the vault on."])
+        XCTAssertTrue(entries.allSatisfy { $0.audioFile == nil })
+        XCTAssertFalse(FileManager.default.fileExists(atPath: clips.path))
+    }
+
+    // MARK: - Clips that stop being wanted while they are encoded
+
+    func testTurningHistoryOffDropsAClipThatIsStillBeingEncoded() throws {
+        // Ten minutes of audio takes the encoder long enough to be caught in the act.
+        _ = record("Dictated just before history went off.", audio: .samples16k(speech(seconds: 600)))
+        _ = watchPartialClips(until: { !self.clipFiles().isEmpty })
+        XCTAssertFalse(clipFiles().isEmpty, "The encode never started")
+        XCTAssertEqual(clipFiles().filter { !DictationAudioStore.isPartialClip($0) }, [], "Still being encoded")
+
+        // What `applyConfig` does when the History toggle goes off.
+        DictationAudioStore.retentionChanged(
+            from: DictationAudioStore.keepsClips(history: true, privacyMuted: false, vaultEncrypts: false),
+            to: DictationAudioStore.keepsClips(history: false, privacyMuted: false, vaultEncrypts: false))
+        DictationAudioStore.waitUntilIdle()
+
+        XCTAssertEqual(clipFiles(), [], "Neither the clip nor a partial file is left")
         let entry = try XCTUnwrap(History.entries(from: historyURL).first)
-        XCTAssertEqual(entry.text, "Said while muted.")
-        XCTAssertNil(entry.audioFile)
-        XCTAssertEqual(clipFiles(), [])
+        XCTAssertEqual(entry.text, "Dictated just before history went off.")
+        XCTAssertNil(entry.audioFile, "The line no longer names a clip that was never written")
+    }
+
+    func testClipsStillWaitingAreDroppedAndLaterOnesAreKept() throws {
+        // Three clips asked for while history was on, held in the queue behind one that is
+        // already saved and is not letting go yet.
+        let release = DispatchSemaphore(value: 0)
+        DictationAudioStore.save(.samples16k(speech(seconds: 0.3)), named: "earlier.wav", historyURL: historyURL) { _ in
+            release.wait()
+        }
+        for i in 1...3 { _ = record("Waiting \(i).", audio: .samples16k(speech(seconds: 0.5))) }
+        DictationAudioStore.retentionChanged(from: true, to: false)
+        release.signal()
+        DictationAudioStore.waitUntilIdle()
+        XCTAssertEqual(clipFiles(), ["earlier.wav"], "What was saved before the change stays; nothing after it")
+        XCTAssertEqual(History.entries(from: historyURL).count, 3)
+        XCTAssertTrue(History.entries(from: historyURL).allSatisfy { $0.audioFile == nil })
+        DictationAudioStore.remove(file: "earlier.wav", historyURL: historyURL)
+
+        // Nothing is dropped by a change that does not stop clips being kept.
+        DictationAudioStore.retentionChanged(from: false, to: true)
+        _ = record("History is back on.", audio: .samples16k(speech(seconds: 0.3)))
+        DictationAudioStore.retentionChanged(from: true, to: true)
+        DictationAudioStore.retentionChanged(from: false, to: false)
+        DictationAudioStore.waitUntilIdle()
+        let kept = try XCTUnwrap(History.entries(from: historyURL).first { $0.text == "History is back on." })
+        XCTAssertEqual(clipFiles(), [try XCTUnwrap(kept.audioFile)])
+    }
+
+    func testClipUnwantedByTheTimeItIsEncodedLeavesNothing() throws {
+        // Wanted when the work starts, not when it ends: the check that guards the final name.
+        for name in ["late.m4a", "late.wav"] {
+            var asked = 0
+            let saved = DictationAudioStore.write(speech(seconds: 0.5), named: name, in: clips) {
+                asked += 1
+                return asked == 1
+            }
+            XCTAssertNil(saved)
+            XCTAssertEqual(asked, 2, "Asked before encoding and again before the clip gets its name")
+            XCTAssertEqual(clipFiles(), [])
+        }
+        var asked = false
+        let unmade = root.appendingPathComponent("unmade")
+        XCTAssertNil(
+            DictationAudioStore.write(speech(seconds: 0.5), named: "never.m4a", in: unmade) {
+                asked = true
+                return false
+            })
+        XCTAssertTrue(asked)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: unmade.path), "Not even the folder is made")
+    }
+
+    // MARK: - Permissions
+
+    func testClipIsPrivateFromTheMomentItsFileExists() throws {
+        try withOrdinaryUmask {
+            XCTAssertEqual(umask(0o022), 0o022)
+            // AAC, watched while it is encoded.
+            _ = record("A long one.", audio: .samples16k(speech(seconds: 600)))
+            var name: String?
+            let partialModes = watchPartialClips(until: {
+                name = History.entries(from: self.historyURL).first?.audioFile
+                return name.map { self.clipFiles().contains($0) } ?? true
+            })
+            DictationAudioStore.waitUntilIdle()
+            XCTAssertFalse(partialModes.isEmpty, "The partial clip was never seen")
+            XCTAssertEqual(Set(partialModes), [0o600], "A partial clip was readable by others")
+            let clip = try XCTUnwrap(DictationAudioStore.existingURL(forFile: name, historyURL: historyURL))
+            XCTAssertEqual(mode(clip), 0o600)
+            XCTAssertEqual(mode(clips), 0o700)
+
+            // The WAV fallback, in a folder that was left open to everyone.
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: clips.path)
+            XCTAssertEqual(DictationAudioStore.write(speech(seconds: 1), named: "plain.wav", in: clips), "plain.wav")
+            XCTAssertEqual(mode(clips.appendingPathComponent("plain.wav")), 0o600)
+            XCTAssertEqual(mode(clips), 0o700, "An existing folder is tightened before audio goes in")
+            XCTAssertEqual(clipFiles().filter(DictationAudioStore.isPartialClip), [])
+        }
+    }
+
+    func testEncoderCreatesItsFilePrivateWhenAsked() throws {
+        // The meeting encoder the clips use. Without `filePermissions` it keeps its old behavior.
+        try FileManager.default.createDirectory(at: clips, withIntermediateDirectories: true)
+        try withOrdinaryUmask {
+            let asked = clips.appendingPathComponent("asked.m4a")
+            let plain = clips.appendingPathComponent("plain.m4a")
+            guard MeetingStorageTier.writeCompactAAC(samples16k: speech(seconds: 1), to: asked, filePermissions: 0o600),
+                  MeetingStorageTier.writeCompactAAC(samples16k: speech(seconds: 1), to: plain)
+            else { throw XCTSkip("No AAC encoder here") }
+            XCTAssertEqual(mode(asked), 0o600)
+            XCTAssertEqual(mode(plain), 0o644)
+            XCTAssertEqual(Double(try AVAudioFile(forReading: asked).length) / 16_000, 1.0, accuracy: 0.15)
+        }
     }
 
     func testTakeWithoutAudioGetsALineAndNoLink() throws {
@@ -177,19 +332,38 @@ final class DictationAudioStoreTests: XCTestCase {
         XCTAssertEqual(DictationAudioStore.prune(in: root.appendingPathComponent("missing"), now: now), 0)
     }
 
+    func testClipExactlyADayOldIsPruned() throws {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let atTheLimit = try plant("limit.m4a", age: DictationAudioStore.retentionSeconds, now: now)
+        let justUnder = try plant("under.m4a", age: DictationAudioStore.retentionSeconds - 1, now: now)
+        let partialAtTheLimit = try plant(
+            ".x.m4a.1b2c3d4e.tmp.m4a", age: DictationAudioStore.partialClipMaxAge, now: now)
+
+        XCTAssertEqual(DictationAudioStore.prune(in: clips, now: now), 2)
+        let fm = FileManager.default
+        XCTAssertFalse(fm.fileExists(atPath: atTheLimit.path), "86,400 seconds old is a day old")
+        XCTAssertTrue(fm.fileExists(atPath: justUnder.path))
+        XCTAssertFalse(fm.fileExists(atPath: partialAtTheLimit.path))
+    }
+
     func testPartialClipLeftByACrashIsCleared() throws {
         // What an interrupted encode leaves: audio under a hidden name no history line links to.
         let now = Date()
         let abandoned = try plant(".3f2a.m4a.1b2c3d4e.tmp.m4a", age: 3600, now: now)
+        // The encoder's own file, inside the store's, and the WAV fallback's.
+        let abandonedInner = try plant("..3f2a.m4a.1b2c3d4e.tmp.m4a.9a8b7c6d.tmp.m4a", age: 3600, now: now)
+        let abandonedWav = try plant(".3f2a.wav.1b2c3d4e.tmp.wav", age: 3600, now: now)
         let inProgress = try plant(".9c1d.m4a.5e6f7a8b.tmp.m4a", age: 5, now: now)
         let otherHidden = try plant(".DS_Store", age: 30 * 86_400, now: now)
         XCTAssertTrue(DictationAudioStore.isPartialClip(abandoned.lastPathComponent))
         XCTAssertFalse(DictationAudioStore.isPartialClip("clip.m4a"))
         XCTAssertFalse(DictationAudioStore.isPartialClip(".DS_Store"))
 
-        XCTAssertEqual(DictationAudioStore.prune(in: clips, now: now), 1)
+        XCTAssertEqual(DictationAudioStore.prune(in: clips, now: now), 3)
         let fm = FileManager.default
         XCTAssertFalse(fm.fileExists(atPath: abandoned.path))
+        XCTAssertFalse(fm.fileExists(atPath: abandonedInner.path))
+        XCTAssertFalse(fm.fileExists(atPath: abandonedWav.path))
         XCTAssertTrue(fm.fileExists(atPath: inProgress.path), "An encode still running is left alone")
         XCTAssertTrue(fm.fileExists(atPath: otherHidden.path))
     }
@@ -313,6 +487,222 @@ final class DictationAudioStoreTests: XCTestCase {
         History.delete(planted, at: historyURL)
         XCTAssertEqual(History.entries(from: historyURL).count, 0)
         XCTAssertEqual(try Data(contentsOf: victim), Data("keep me".utf8))
+    }
+
+    // MARK: - Links
+
+    func testLinkInPlaceOfAClipIsNeverFollowed() throws {
+        let target = try makeOutside(holding: "someone-elses.wav")
+        let original = try Data(contentsOf: target)
+        try FileManager.default.createDirectory(at: clips, withIntermediateDirectories: true)
+        let link = clips.appendingPathComponent("linked.wav")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: target)
+        try FileManager.default.setAttributes(
+            [.modificationDate: Date().addingTimeInterval(-10 * 86_400)], ofItemAtPath: target.path)
+        // The same name is what a history line edited by hand would carry.
+        XCTAssertTrue(DictationAudioStore.isSafeFilename("linked.wav"))
+
+        XCTAssertNil(DictationAudioStore.existingURL(forFile: "linked.wav", historyURL: historyURL))
+        XCTAssertNil(DictationAudioStore.data(forFile: "linked.wav", historyURL: historyURL), "Not played")
+        DictationAudioStore.remove(file: "linked.wav", historyURL: historyURL)
+        DictationAudioStore.remove(file: "linked.m4a", historyURL: historyURL)
+        XCTAssertEqual(DictationAudioStore.prune(in: clips), 0)
+        XCTAssertEqual(DictationAudioStore.prune(in: clips, maxBytes: 0), 0)
+        XCTAssertEqual(try Data(contentsOf: target), original)
+        XCTAssertNotNil(try? FileManager.default.destinationOfSymbolicLink(atPath: link.path), "The link is not ours to delete")
+
+        // A clip saved under that name replaces the link; it is not written through it.
+        XCTAssertEqual(DictationAudioStore.write(speech(seconds: 0.5), named: "linked.wav", in: clips), "linked.wav")
+        XCTAssertEqual(try Data(contentsOf: target), original)
+        XCTAssertNotNil(DictationAudioStore.existingURL(forFile: "linked.wav", historyURL: historyURL))
+        XCTAssertEqual(
+            DictationAudioStore.data(forFile: "linked.wav", historyURL: historyURL),
+            DictationAudioStore.wavData(speech(seconds: 0.5)))
+
+        // Clearing removes a link from the folder and leaves what it points at.
+        try FileManager.default.createSymbolicLink(
+            at: clips.appendingPathComponent("again.m4a"), withDestinationURL: target)
+        DictationAudioStore.removeAll(historyURL: historyURL)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: clips.path))
+        XCTAssertEqual(try Data(contentsOf: target), original)
+    }
+
+    func testLinkInPlaceOfTheClipsFolderIsNeverFollowed() throws {
+        // `dictation-audio` points at a folder of someone's own recordings, old enough to prune.
+        let target = try makeOutside(holding: "memo.wav")
+        let folder = target.deletingLastPathComponent()
+        let original = try Data(contentsOf: target)
+        try FileManager.default.setAttributes(
+            [.modificationDate: Date().addingTimeInterval(-10 * 86_400)], ofItemAtPath: target.path)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: folder.path)
+        try FileManager.default.createSymbolicLink(at: clips, withDestinationURL: folder)
+        func untouched(_ what: String) throws {
+            XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: folder.path), ["memo.wav"], what)
+            XCTAssertEqual(try Data(contentsOf: target), original, what)
+            XCTAssertEqual(mode(folder), 0o755, what)
+            XCTAssertNotNil(try? FileManager.default.destinationOfSymbolicLink(atPath: clips.path), what)
+        }
+
+        XCTAssertNil(DictationAudioStore.existingURL(forFile: "memo.wav", historyURL: historyURL))
+        XCTAssertNil(DictationAudioStore.data(forFile: "memo.wav", historyURL: historyURL))
+        DictationAudioStore.remove(file: "memo.wav", historyURL: historyURL)
+        try untouched("remove")
+        XCTAssertEqual(DictationAudioStore.prune(in: clips), 0)
+        XCTAssertEqual(DictationAudioStore.prune(in: clips, maxBytes: 0), 0)
+        try untouched("prune")
+
+        // Nothing is written through the link, and the history line ends up without a clip.
+        XCTAssertNil(DictationAudioStore.write(speech(seconds: 0.5), named: "new.m4a", in: clips))
+        XCTAssertNil(DictationAudioStore.write(speech(seconds: 0.5), named: "new.wav", in: clips))
+        _ = record("Dictated with a link for a folder.", audio: .samples16k(speech(seconds: 0.5)))
+        DictationAudioStore.waitUntilIdle()
+        XCTAssertNil(History.entries(from: historyURL).first?.audioFile)
+        try untouched("save")
+
+        History.clear(at: historyURL)
+        try untouched("clear")
+    }
+
+    func testOnlyARealFileIsAClip() throws {
+        try FileManager.default.createDirectory(at: clips.appendingPathComponent("folder.m4a"), withIntermediateDirectories: true)
+        try Data("inside".utf8).write(to: clips.appendingPathComponent("folder.m4a/kept.txt"))
+        XCTAssertNil(DictationAudioStore.existingURL(forFile: "folder.m4a", historyURL: historyURL))
+        XCTAssertNil(DictationAudioStore.data(forFile: "folder.m4a", historyURL: historyURL))
+        DictationAudioStore.remove(file: "folder.m4a", historyURL: historyURL)
+        XCTAssertEqual(DictationAudioStore.prune(in: clips, now: Date().addingTimeInterval(10 * 86_400)), 0)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: clips.appendingPathComponent("folder.m4a/kept.txt").path))
+        XCTAssertNil(DictationAudioStore.existingURL(forFile: "missing.m4a", historyURL: historyURL))
+        XCTAssertNil(DictationAudioStore.data(forFile: "missing.m4a", historyURL: historyURL))
+    }
+
+    // MARK: - Playback
+
+    /// Stands in for the player: says a clip is playing and records being told to stop.
+    private final class Listening: @unchecked Sendable {
+        private let lock = NSLock()
+        private var count = 0
+        var stops: Int { lock.withLock { count } }
+        func stop() { lock.withLock { count += 1 } }
+    }
+
+    private func startListening(to name: String) -> Listening {
+        let listening = Listening()
+        DictationAudioStore.beginPlayback(of: name, historyURL: historyURL) { listening.stop() }
+        return listening
+    }
+
+    func testDeletingAHistoryLineStopsItsClipAndNoOther() throws {
+        _ = record("Playing.", audio: .samples16k(speech(seconds: 0.3)))
+        _ = record("Other.", audio: .samples16k(speech(seconds: 0.3)))
+        DictationAudioStore.waitUntilIdle()
+        let entries = History.entries(from: historyURL)
+        let playing = try XCTUnwrap(entries.first { $0.text == "Playing." })
+        let other = try XCTUnwrap(entries.first { $0.text == "Other." })
+        let name = try XCTUnwrap(playing.audioFile)
+        let listening = startListening(to: name)
+        defer { DictationAudioStore.endPlayback(of: name, historyURL: historyURL) }
+        XCTAssertTrue(DictationAudioStore.isPlaying(name, in: clips))
+
+        History.delete(other, at: historyURL)
+        XCTAssertEqual(listening.stops, 0, "Deleting another line leaves this one playing")
+        XCTAssertTrue(DictationAudioStore.isPlaying(name, in: clips))
+
+        History.delete(playing, at: historyURL)
+        XCTAssertEqual(listening.stops, 1)
+        XCTAssertFalse(DictationAudioStore.isPlaying(name, in: clips))
+        XCTAssertEqual(clipFiles(), [])
+    }
+
+    func testClearingHistoryStopsWhateverIsPlaying() throws {
+        _ = record("Playing.", audio: .samples16k(speech(seconds: 0.3)))
+        DictationAudioStore.waitUntilIdle()
+        let name = try XCTUnwrap(History.entries(from: historyURL).first?.audioFile)
+        let listening = startListening(to: name)
+        defer { DictationAudioStore.endPlayback(of: name, historyURL: historyURL) }
+
+        // Another history's clips are not this one's to stop.
+        let elsewhere = root.appendingPathComponent("elsewhere/history.jsonl")
+        History.clear(at: elsewhere)
+        XCTAssertEqual(listening.stops, 0)
+
+        History.clear(at: historyURL)
+        XCTAssertEqual(listening.stops, 1)
+        XCTAssertFalse(DictationAudioStore.isPlaying(name, in: clips))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: clips.path))
+    }
+
+    func testPruningPassesOverTheClipBeingPlayed() throws {
+        let now = Date()
+        let playing = try plant("playing.m4a", age: 2 * 86_400, bytes: 1000, now: now)
+        let expired = try plant("expired.m4a", age: 2 * 86_400, bytes: 1000, now: now)
+        let recent = try plant("recent.m4a", age: 60, bytes: 1000, now: now)
+        let listening = startListening(to: "playing.m4a")
+        let fm = FileManager.default
+
+        // Past its day, and past the size cap as well: it is neither deleted nor stopped.
+        XCTAssertEqual(DictationAudioStore.prune(in: clips, now: now), 1)
+        XCTAssertFalse(fm.fileExists(atPath: expired.path))
+        XCTAssertTrue(fm.fileExists(atPath: playing.path))
+        XCTAssertEqual(DictationAudioStore.prune(in: clips, now: now, maxBytes: 1500), 1, "The cap still counts it")
+        XCTAssertFalse(fm.fileExists(atPath: recent.path))
+        XCTAssertTrue(fm.fileExists(atPath: playing.path))
+        XCTAssertEqual(listening.stops, 0)
+
+        // Once it has finished, the next pass takes it.
+        DictationAudioStore.endPlayback(of: "playing.m4a", historyURL: historyURL)
+        XCTAssertEqual(DictationAudioStore.prune(in: clips, now: now), 1)
+        XCTAssertFalse(fm.fileExists(atPath: playing.path))
+        XCTAssertEqual(listening.stops, 0)
+    }
+
+    @MainActor
+    func testPlayerStopsWhenItsClipIsDeletedOrChosenAgain() throws {
+        // Near silence, so a run of the tests is not heard.
+        let quiet = (0..<16_000).map { 0.0005 * sin(Float($0) * 0.07) }
+        _ = record("One.", audio: .samples16k(quiet))
+        _ = record("Two.", audio: .samples16k(quiet))
+        DictationAudioStore.waitUntilIdle()
+        let entries = History.entries(from: historyURL)
+        let one = try XCTUnwrap(entries.first { $0.text == "One." })
+        let two = try XCTUnwrap(entries.first { $0.text == "Two." })
+        let player = DictationAudioPlayer.shared
+        defer { player.stop() }
+
+        XCTAssertFalse(player.toggle(file: "missing.m4a", historyURL: historyURL))
+        XCTAssertFalse(player.toggle(file: "../history.jsonl", historyURL: historyURL))
+        XCTAssertNil(player.playingFile)
+        guard player.toggle(file: one.audioFile, historyURL: historyURL) else {
+            throw XCTSkip("No audio output to play through here")
+        }
+        XCTAssertEqual(player.playingFile, one.audioFile)
+        XCTAssertTrue(DictationAudioStore.isPlaying(try XCTUnwrap(one.audioFile), in: clips))
+
+        // Chosen again: it stops.
+        XCTAssertTrue(player.toggle(file: one.audioFile, historyURL: historyURL))
+        XCTAssertNil(player.playingFile)
+        XCTAssertFalse(DictationAudioStore.isPlaying(try XCTUnwrap(one.audioFile), in: clips))
+
+        // Another clip takes over from the one playing.
+        XCTAssertTrue(player.toggle(file: one.audioFile, historyURL: historyURL))
+        XCTAssertTrue(player.toggle(file: two.audioFile, historyURL: historyURL))
+        XCTAssertEqual(player.playingFile, two.audioFile)
+        XCTAssertFalse(DictationAudioStore.isPlaying(try XCTUnwrap(one.audioFile), in: clips))
+
+        // Deleting a line that is not playing changes nothing; deleting the one that is stops it.
+        History.delete(one, at: historyURL)
+        XCTAssertEqual(player.playingFile, two.audioFile)
+        History.delete(two, at: historyURL)
+        XCTAssertNil(player.playingFile)
+        XCTAssertEqual(clipFiles(), [])
+
+        // And so does clearing the history.
+        _ = record("Three.", audio: .samples16k(quiet))
+        DictationAudioStore.waitUntilIdle()
+        let three = try XCTUnwrap(History.entries(from: historyURL).first)
+        XCTAssertTrue(player.play(file: three.audioFile, historyURL: historyURL))
+        History.clear(at: historyURL)
+        XCTAssertNil(player.playingFile)
+        XCTAssertFalse(player.play(file: three.audioFile, historyURL: historyURL), "Its clip is gone")
     }
 
     func testHistoryWrittenBeforeClipsStillDecodes() throws {

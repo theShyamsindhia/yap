@@ -1314,11 +1314,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         collab.apply(config: config, discoveryAllowed: introduced)
     }
 
+    /// Whether a dictation made now leaves its audio on disk (`DictationAudioStore`).
+    private var keepsDictationClips: Bool {
+        DictationAudioStore.keepsClips(
+            history: config.history, privacyMuted: ambientController.snapshot.isPrivacyMuted,
+            vaultEncrypts: config.ambientEncryptWithSecureEnclave)
+    }
+
     private func applyConfig(_ next: Config, persist: Bool = true) {
         let previous = config
+        let keptDictationClips = keepsDictationClips
         var normalized = next
         normalized.hotkeys = normalized.hotkeys
         config = normalized
+        // Turning history off, or the vault on, also drops a clip that is still being encoded.
+        DictationAudioStore.retentionChanged(from: keptDictationClips, to: keepsDictationClips)
         if previous.paused != normalized.paused || previous.ambientEnabled != normalized.ambientEnabled
             || previous.hooksEnabled != normalized.hooksEnabled
             || previous.screenContext != normalized.screenContext || previous.ambientExcludedApps != normalized.ambientExcludedApps {
@@ -3566,13 +3576,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         enriched.appBundleID = sendBundleID
         enriched.sent = sent
         // The text is already pasted; the clip is only named here and encoded in the background.
-        // Under Ambient's Privacy Mute the user has asked for no audio to be kept, so none is.
+        // Under Ambient's Privacy Mute, or with Ambient encrypted, no plain audio is kept.
         let historyTimestamp = History.record(
             keepsHistory: config.history,
             text: text, raw: raw, audioSeconds: audioSeconds, transcribeMs: Double(transcribeMs),
             delivery: delivery.rawValue, telemetry: enriched, rawBeforePolish: trace.polishedFrom,
-            audio: DictationAudioStore.keepsClips(privacyMuted: ambientController.snapshot.isPrivacyMuted)
-                ? clipAudio : nil)
+            audio: keepsDictationClips ? clipAudio : nil)
         // Tag dictation mood & optional Voice ID speaker verification asynchronously off the hot path.
         // `dictation.analyzed` fires from the same detached task, after the tags land.
         let analyzedHook = hookEngine.wantsEvent(.dictationAnalyzed, historyEnabled: config.history)
@@ -4792,6 +4801,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                 guard let self else { return }
                 if !snapshot.isActivelyListening || snapshot.isDeferredByThermalOrBattery {
                     self.ambientSearch?.reset()
+                }
+                // Privacy Mute coming on also drops a dictation clip that is still being encoded.
+                if snapshot.isPrivacyMuted, self.store?.ambientSnapshot.isPrivacyMuted != true {
+                    DictationAudioStore.cancelPending()
                 }
                 if self.store?.ambientSnapshot != snapshot {
                     self.store?.ambientSnapshot = snapshot

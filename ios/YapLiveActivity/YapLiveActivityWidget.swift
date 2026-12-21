@@ -407,7 +407,7 @@ private struct YapIslandBottom: View {
     var body: some View {
         VStack(alignment: .leading, spacing: YapIslandMetrics.spacing) {
             if state.mode == .completed {
-                // A title of two lines over two lines of text and the small print is 99
+                // A title of two lines over two lines of text and the small print is 100
                 // points tall, which the island does not have: the small print
                 // gives up its second line first, then what was said does.
                 YapHeightCap(maximum: YapIslandMetrics.resultHeight) {

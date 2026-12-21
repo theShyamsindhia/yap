@@ -772,7 +772,14 @@ struct HistoryTelemetry: Equatable, Sendable {
     var formatMs: Double?
     var insertMs: Double?
     var speculateMs: Double?
+    /// Speculative paths: the recognition share of `speculateMs`; the rest is formatting.
+    var speculateAsrMs: Double?
+    /// Speculative paths: captured audio after the end of the decode that was delivered. The
+    /// recognizer never heard it; only the loudness gate judged it to be silence.
+    var speculateUncoveredMs: Double?
     var silenceAtKeyUpMs: Double?
+    /// Age of the recorder's newest buffer at key-up: audio that may still have been on its way.
+    var captureLagMs: Double?
     var appBundleID: String?
     var handsFree: Bool?
     var lowLatencyAudio: Bool?
@@ -815,6 +822,12 @@ struct HistoryEntry: Codable, Identifiable, Equatable {
     /// otherwise, and in every entry written before this field existed. With `raw` (the model's output)
     /// and `text` (what was pasted) it shows which step changed a word.
     let rawBeforePolish: String?
+    /// Speculative paths: the recognition share of `speculateMs`.
+    let speculateAsrMs: Double?
+    /// Speculative paths: captured audio after the end of the decode that was delivered.
+    let speculateUncoveredMs: Double?
+    /// Age of the recorder's newest buffer at key-up.
+    let captureLagMs: Double?
 
     init(
         at: String, text: String, raw: String?, audioSeconds: Double?, transcribeMs: Double?, delivery: String,
@@ -825,7 +838,8 @@ struct HistoryEntry: Codable, Identifiable, Equatable {
         emotion: String? = nil, emotionScore: Double? = nil,
         speaker: String? = nil, isYou: Bool? = nil,
         syncId: String? = nil, syncDevice: String? = nil, syncSource: String? = nil,
-        rawBeforePolish: String? = nil
+        rawBeforePolish: String? = nil, speculateAsrMs: Double? = nil, speculateUncoveredMs: Double? = nil,
+        captureLagMs: Double? = nil
     ) {
         self.at = at
         self.text = text
@@ -854,6 +868,9 @@ struct HistoryEntry: Codable, Identifiable, Equatable {
         self.syncDevice = syncDevice
         self.syncSource = syncSource
         self.rawBeforePolish = rawBeforePolish
+        self.speculateAsrMs = speculateAsrMs
+        self.speculateUncoveredMs = speculateUncoveredMs
+        self.captureLagMs = captureLagMs
     }
 
     /// True unless Voice ID explicitly flagged this dictation as spoken by someone else.
@@ -1103,7 +1120,10 @@ enum History {
             if let v = t.formatMs { entry["formatMs"] = round1(v) }
             if let v = t.insertMs { entry["insertMs"] = round1(v) }
             if let v = t.speculateMs { entry["speculateMs"] = round1(v) }
+            if let v = t.speculateAsrMs { entry["speculateAsrMs"] = round1(v) }
+            if let v = t.speculateUncoveredMs { entry["speculateUncoveredMs"] = round1(v) }
             if let v = t.silenceAtKeyUpMs { entry["silenceAtKeyUpMs"] = round1(v) }
+            if let v = t.captureLagMs { entry["captureLagMs"] = round1(v) }
             if let v = t.appBundleID { entry["appBundleID"] = v }
             if let v = t.handsFree { entry["handsFree"] = v }
             if let v = t.lowLatencyAudio { entry["lowLatencyAudio"] = v }

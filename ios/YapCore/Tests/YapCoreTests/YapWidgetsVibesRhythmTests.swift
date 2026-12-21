@@ -1417,11 +1417,23 @@ final class YapWidgetsVibesRhythmTests: XCTestCase {
         XCTAssertFalse(large.contains("fileURL: entry.snapshot.drawableArtworkFileURL,"))
         XCTAssertTrue(large.contains("entry.snapshot.recentDays.prefix(YapVibesWidgetSnapshot.recentDayLimit)"))
 
-        // In the tinted and clear appearances a cover is shown in grays, by the shared view.
+        // In the tinted and clear appearances a cover keeps its own colors, as the sleeve
+        // of a record does, and nothing but a cover asks the shared view for that. In
+        // grays a dark cover is nearly clear, and on a gradient it was a white square.
         let views = try code("YapWidgetSharedViews.swift")
         let artwork = block(in: views, from: "struct YapWidgetArtworkView: View {")
-        XCTAssertTrue(artwork.contains(".yapDesaturatedInAccentedMode()"))
+        XCTAssertTrue(artwork.contains(".yapAccentedRendering(keepsColor: keepsColorInAccentedMode)"))
         XCTAssertTrue(artwork.contains("YapWidgetImageLoader.thumbnail(at: fileURL, maxPixelSize: maxPixelSize)"))
+        XCTAssertTrue(artwork.contains("var keepsColorInAccentedMode = false"))
+        let cover = block(in: vibes, from: "private struct YapVibesCover: View {")
+        XCTAssertEqual(count(of: "keepsColorInAccentedMode: true", in: cover), 1)
+        XCTAssertEqual(count(of: "keepsColorInAccentedMode", in: vibes), 1)
+        XCTAssertTrue(views.contains("self.widgetAccentedRenderingMode(keepsColor ? .fullColor : .desaturated)"))
+        // A locked cover is the day's colors, and those only in full color.
+        let lockedCover = block(in: vibes, from: "private struct YapVibesLockedCover: View {")
+        XCTAssertTrue(lockedCover.contains(
+            "if renderingMode == .fullColor {\n                YapWidgetPaletteGradient(palette: palette)\n            } else {"
+        ))
 
         // Voice Rhythm has no picture in it at all, and every image in either is a symbol.
         let rhythm = try code(Self.rhythmFile)

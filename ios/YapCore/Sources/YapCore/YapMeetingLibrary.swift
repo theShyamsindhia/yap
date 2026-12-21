@@ -22,13 +22,22 @@ public struct YapMeetingAnnotations: Codable, Equatable, Sendable {
     public var titles: [String: String]
     /// Notes written here on a meeting this iPhone did not record, by the meeting's id.
     public var notes: [String: String]
+    /// The cover the user picked for a meeting, by the meeting's id: another generated
+    /// one, or a photo taken during it.
+    public var covers: [String: YapMeetingCoverChoice]
 
     public static let completedActionLimit = 2000
 
-    public init(completedActions: [String] = [], titles: [String: String] = [:], notes: [String: String] = [:]) {
+    public init(
+        completedActions: [String] = [],
+        titles: [String: String] = [:],
+        notes: [String: String] = [:],
+        covers: [String: YapMeetingCoverChoice] = [:]
+    ) {
         self.completedActions = completedActions
         self.titles = titles
         self.notes = notes
+        self.covers = covers
     }
 
     public init(from decoder: Decoder) throws {
@@ -36,6 +45,7 @@ public struct YapMeetingAnnotations: Codable, Equatable, Sendable {
         completedActions = (try? c.decodeIfPresent([String].self, forKey: .completedActions)) ?? []
         titles = (try? c.decodeIfPresent([String: String].self, forKey: .titles)) ?? [:]
         notes = (try? c.decodeIfPresent([String: String].self, forKey: .notes)) ?? [:]
+        covers = (try? c.decodeIfPresent([String: YapMeetingCoverChoice].self, forKey: .covers)) ?? [:]
     }
 
     public var completedActionKeys: Set<String> {
@@ -166,6 +176,24 @@ public struct YapMeetingLibraryEntry: Identifiable, Equatable, Sendable {
     public var wordCount: Int
     public var notes: String
     public var brief: YapMeetingBrief
+    /// The cover it shows. Worked out by whoever keeps the library: it depends on the
+    /// photos on this iPhone and on which covers have been made.
+    public var cover = YapMeetingCover()
+
+    /// Where the cover composed on this iPhone is, once it has been made.
+    public var localCoverURL: URL? {
+        cover.localCoverURL
+    }
+
+    /// The cover's own colors, whichever cover it is.
+    public var coverPalette: YapVibesPalette? {
+        cover.palette
+    }
+
+    /// How its speakers were told apart, for a meeting recorded here.
+    public var speakerEngine: YapSpeakerEngine? {
+        session?.speakerEngine
+    }
 
     public var uuid: UUID? {
         session?.id ?? YapMeetingLibrary.sessionID(fromLocalID: id)
@@ -179,9 +207,13 @@ public struct YapMeetingLibraryEntry: Identifiable, Equatable, Sendable {
         vibes?.vibeMood
     }
 
-    /// "Maya, You", or "3 speakers" when nobody was named.
+    /// "Maya, You", "You +2" when two of them have no name yet, or "3 speakers" when
+    /// nobody was named.
     public var speakerLine: String? {
-        if let names = YapEditorialFormat.namedSpeakers(speakers) { return names }
+        if let names = YapEditorialFormat.namedSpeakers(speakers) {
+            let unnamed = speakers.filter(YapSpeakerLabel.isGenerated).count
+            return unnamed > 0 ? "\(names) +\(unnamed)" : names
+        }
         return speakerCount > 0 ? YapEditorialFormat.count(speakerCount, "speaker") : nil
     }
 
@@ -494,7 +526,9 @@ public enum YapMeetingLibrary {
         guard !turns.isEmpty else { return nil }
         let who: String
         if let names = YapEditorialFormat.namedSpeakers(speakers, limit: 4) {
-            who = names
+            // "You and 2 others": the ones told apart by their voices and not named yet.
+            let unnamed = speakers.filter(YapSpeakerLabel.isGenerated).count
+            who = unnamed > 0 ? "\(names) and \(YapEditorialFormat.count(unnamed, "other"))" : names
         } else {
             who = YapEditorialFormat.count(max(1, speakers.count), "speaker")
         }

@@ -387,14 +387,17 @@ struct YapEditorialCoverSleeve: View {
         case crispThumb
         /// 44 pt, beside the Ambient tab's date.
         case ambientSmall
-        /// 92 pt, at the top of a meeting.
+        /// 92 pt, where there is nothing to list yet.
         case heroMedium
+        /// 200 pt, centered at the top of a meeting's page.
+        case heroLarge
 
         var side: CGFloat {
             switch self {
             case .crispThumb: return 46
             case .ambientSmall: return 44
             case .heroMedium: return 92
+            case .heroLarge: return 200
             }
         }
 
@@ -402,6 +405,7 @@ struct YapEditorialCoverSleeve: View {
             switch self {
             case .crispThumb, .ambientSmall: return 8
             case .heroMedium: return 14
+            case .heroLarge: return 22
             }
         }
 
@@ -410,6 +414,7 @@ struct YapEditorialCoverSleeve: View {
             case .crispThumb: return 0
             case .ambientSmall: return 11
             case .heroMedium: return 18
+            case .heroLarge: return 34
             }
         }
 
@@ -418,7 +423,13 @@ struct YapEditorialCoverSleeve: View {
             case .crispThumb: return 0
             case .ambientSmall: return 5
             case .heroMedium: return 8
+            case .heroLarge: return 18
             }
+        }
+
+        /// How large the cover is decoded: three pixels a point and no more.
+        var pixels: Int {
+            Int(side * 3)
         }
     }
 
@@ -429,6 +440,8 @@ struct YapEditorialCoverSleeve: View {
     /// The cover's own colors, for the glow. The gradient's are used without one.
     var palette: YapVibesPalette? = nil
     var localCoverFilename: String? = nil
+    /// The cover Yap composed for a meeting on this iPhone.
+    var generated: YapGeneratedCover? = nil
     var style: Style = .crispThumb
     /// Drawn on the gradient while there is no cover.
     var glyph: String? = nil
@@ -437,7 +450,7 @@ struct YapEditorialCoverSleeve: View {
     @Environment(\.colorScheme) private var scheme
 
     private var hasCover: Bool {
-        reference != nil || localCoverFilename != nil
+        reference != nil || localCoverFilename != nil || generated != nil
     }
 
     var body: some View {
@@ -465,14 +478,16 @@ struct YapEditorialCoverSleeve: View {
                     endRadius: side * 0.88
                 )
                 if hasCover {
-                    YapArtworkView(
+                    YapCoverPicture(
                         reference: reference,
                         palette: palette ?? triad.palette,
-                        localCoverFilename: localCoverFilename
+                        localCoverFilename: localCoverFilename,
+                        generated: generated,
+                        pixels: style.pixels
                     )
                 } else if let glyph {
                     Image(systemName: glyph)
-                        .font(.system(size: side * 0.32, weight: .semibold))
+                        .font(.system(size: side * (style == .heroLarge ? 0.22 : 0.32), weight: .semibold))
                         .foregroundStyle(.white.opacity(0.86))
                 }
             }
@@ -497,16 +512,134 @@ struct YapEditorialCoverSleeve: View {
                     startPoint: .top,
                     endPoint: .bottom
                 ),
-                lineWidth: 0.5
+                lineWidth: style == .heroLarge ? 1 : 0.5
             )
         }
         .shadow(color: .black.opacity(scheme == .dark ? 0.34 : 0.16), radius: 1.5, y: 1)
+        .shadow(
+            color: .black.opacity(style == .heroLarge ? (scheme == .dark ? 0.4 : 0.2) : 0),
+            radius: 16, y: 10
+        )
         .shadow(
             color: bloom.opacity(isLocked || style.bloomRadius == 0 ? 0 : (scheme == .dark ? 0.34 : 0.18)),
             radius: style.bloomRadius,
             y: style.bloomY
         )
         .accessibilityHidden(true)
+    }
+}
+
+// MARK: - Covers Composed Here
+
+/// A cover Yap composed on this iPhone: its file, and the recipe it was made from. When a
+/// meeting gets another cover the file keeps its name, so the recipe is what tells a view
+/// that the picture is a new one.
+struct YapGeneratedCover: Equatable, Hashable {
+    var url: URL
+    var signature: String
+}
+
+extension YapMeetingCover {
+    var generatedCover: YapGeneratedCover? {
+        guard source == .generated, let localCoverURL, let signature else { return nil }
+        return YapGeneratedCover(url: localCoverURL, signature: signature)
+    }
+}
+
+/// The picture of a cover, whichever kind it is: one composed here, a photo, or the one
+/// the paired Mac painted. Whatever it is drawn over shows until it is there.
+struct YapCoverPicture: View {
+    var reference: YapArtworkReference? = nil
+    var palette: YapVibesPalette
+    var localCoverFilename: String? = nil
+    var generated: YapGeneratedCover? = nil
+    /// No cover is decoded larger than this on a side.
+    var pixels: Int = 600
+
+    var body: some View {
+        // A photo the user picked comes before anything else.
+        if localCoverFilename == nil, let generated {
+            YapGeneratedCoverImage(cover: generated, pixels: pixels)
+        } else {
+            YapArtworkView(reference: reference, palette: palette, localCoverFilename: localCoverFilename)
+        }
+    }
+}
+
+/// A cover composed here, read from `Caches/meeting-covers/`: from memory with no wait,
+/// from disk a moment later, fading in over what is under it.
+struct YapGeneratedCoverImage: View {
+    let cover: YapGeneratedCover
+    let pixels: Int
+
+    @State private var image: UIImage?
+    @State private var shown: YapGeneratedCover?
+
+    init(cover: YapGeneratedCover, pixels: Int) {
+        self.cover = cover
+        self.pixels = pixels
+        // A cover that is already decoded is there on the first frame, with no fade.
+        let ready = YapMeetingArtworkGenerator.shared.memoryImage(at: cover.url, signature: cover.signature, maxPixel: pixels)
+        _image = State(initialValue: ready)
+        _shown = State(initialValue: ready == nil ? nil : cover)
+    }
+
+    var body: some View {
+        Color.clear
+            .overlay {
+                if let image {
+                    Image(uiImage: image)
+                        .resizable()
+                        .scaledToFill()
+                        .transition(.opacity)
+                }
+            }
+            .clipped()
+            .accessibilityHidden(true)
+            .task(id: cover) {
+                if shown == cover, image != nil { return }
+                let loaded = await YapMeetingArtworkGenerator.shared.image(
+                    at: cover.url, signature: cover.signature, maxPixel: pixels
+                )
+                guard !Task.isCancelled, let loaded else { return }
+                // The first cover fades in over the gradient; a new one over the old.
+                withAnimation(.easeOut(duration: 0.35)) {
+                    image = loaded
+                    shown = cover
+                }
+            }
+    }
+}
+
+extension YapEditorialCoverSleeve {
+    /// The sleeve of a meeting in the library, with whichever cover it shows.
+    init(meeting entry: YapMeetingLibraryEntry, style: Style, glyph: String? = nil) {
+        self.init(
+            seed: entry.id,
+            title: entry.title,
+            reference: entry.cover.reference,
+            palette: entry.cover.palette,
+            localCoverFilename: entry.cover.photoFilename,
+            generated: entry.cover.generatedCover,
+            style: style,
+            glyph: glyph,
+            isLocked: entry.isLocked
+        )
+    }
+}
+
+extension YapCoverCrownBackdrop {
+    /// The wash behind a meeting's page, from whichever cover it shows.
+    init(meeting entry: YapMeetingLibraryEntry, height: CGFloat = 340) {
+        self.init(
+            seed: entry.id,
+            title: entry.title,
+            reference: entry.cover.reference,
+            palette: entry.cover.palette,
+            localCoverFilename: entry.cover.photoFilename,
+            generated: entry.cover.generatedCover,
+            height: height
+        )
     }
 }
 
@@ -521,12 +654,14 @@ struct YapCoverCrownBackdrop: View {
     var reference: YapArtworkReference? = nil
     var palette: YapVibesPalette? = nil
     var localCoverFilename: String? = nil
+    /// The cover Yap composed for a meeting on this iPhone.
+    var generated: YapGeneratedCover? = nil
     var height: CGFloat = 340
 
     @Environment(\.colorScheme) private var scheme
 
     private var hasCover: Bool {
-        reference != nil || localCoverFilename != nil
+        reference != nil || localCoverFilename != nil || generated != nil
     }
 
     var body: some View {
@@ -535,11 +670,18 @@ struct YapCoverCrownBackdrop: View {
         let strength = scheme == .dark ? 0.52 : 0.30
         ZStack {
             if hasCover {
-                YapArtworkView(
-                    reference: reference,
-                    palette: palette ?? triad.palette,
-                    localCoverFilename: localCoverFilename
-                )
+                ZStack {
+                    // Under a cover composed here, until it is decoded: its own colors.
+                    VibePaletteGradient(palette: palette ?? triad.palette)
+                    YapCoverPicture(
+                        reference: reference,
+                        palette: palette ?? triad.palette,
+                        localCoverFilename: localCoverFilename,
+                        generated: generated,
+                        // It is about to be blurred: a small one will do.
+                        pixels: 256
+                    )
+                }
                 .scaleEffect(1.16)
                 .blur(radius: 46, opaque: true)
                 .opacity(strength)

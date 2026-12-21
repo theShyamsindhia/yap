@@ -757,8 +757,9 @@ final class YapBuild9MeetingsAmbientTests: XCTestCase {
         let sample = YapSampleLibrary.make(now: now)
         let entries = YapMeetingLibrary.entries(sessions: sample.sessions, vibes: sample.macMeetings, turns: sample.turns, now: now)
         let meetings = YapMeetingLibrary.filtered(entries)
-        XCTAssertEqual(meetings.count, 5)
-        XCTAssertEqual(YapMeetingLibrary.filtered(entries, filter: .recordedHere).count, 3)
+        // Four recorded here (the stand-up among them) and two from the Mac.
+        XCTAssertEqual(meetings.count, 6)
+        XCTAssertEqual(YapMeetingLibrary.filtered(entries, filter: .recordedHere).count, 4)
         XCTAssertEqual(Set(YapMeetingLibrary.filtered(entries, filter: .fromMac).map(\.source)), [.mac])
         XCTAssertTrue(YapMeetingLibrary.filtered(entries, filter: .hasActions).allSatisfy { !$0.brief.actions.isEmpty })
 
@@ -1124,7 +1125,9 @@ final class YapBuild9MeetingsAmbientTests: XCTestCase {
     func testTheSampleShowsEveryKindOfRow() throws {
         let now = afternoon
         let sample = YapSampleLibrary.make(now: now)
-        XCTAssertEqual(sample.sessions.count, 3)
+        // Three with everybody named, and a stand-up whose speakers were told apart by
+        // their voices and are still "Speaker 2" and "Speaker 3".
+        XCTAssertEqual(sample.sessions.count, 4)
         XCTAssertEqual(sample.macMeetings.count, 2)
         XCTAssertLessThanOrEqual(sample.turns.count, 500)
         XCTAssertTrue(sample.turns.allSatisfy { $0.timestamp <= now })

@@ -210,6 +210,44 @@ public enum YapChangelog {
     public static let entries: [YapChangelogEntry] = [
         YapChangelogEntry(
             version: "0.1.87",
+            build: 10,
+            date: "2026-12-21",
+            headline: "Yap Keyboard at full width again, speakers told apart in meetings recorded on iPhone, a cover for every meeting, and fixes in the Dynamic Island and the Today’s Vibe widget.",
+            highlights: [
+                YapChangelogHighlight(
+                    "Yap Keyboard at Full Width",
+                    "In Build 9, Yap Keyboard could open with no width in other apps: Voice-Only sat half off the left edge and Native Keyboard had no keys. Both fill the width of the screen again.",
+                    category: .keyboard
+                ),
+                YapChangelogHighlight(
+                    "Speakers Told Apart on iPhone",
+                    "A meeting recorded on this iPhone names each turn Speaker 1, Speaker 2 and so on as it is written down, worked out on the device. With the Speaker Separation pack downloaded Yap uses its speaker model, and without it the pitch and tone of each voice. Rename a speaker and every turn of theirs follows.",
+                    category: .meetings
+                ),
+                YapChangelogHighlight(
+                    "A Cover for Every Meeting",
+                    "A meeting with no painted cover gets one composed on this iPhone from its moods, speakers, length and hour. New Cover draws another, and a photo taken in the meeting can be its cover.",
+                    category: .meetings
+                ),
+                YapChangelogHighlight(
+                    "A Meeting Page at Home on iPhone",
+                    "A meeting’s page is redrawn with the system’s own controls. The cover is centered with the title, the facts and three actions under it, then who spoke and how much, the mood ribbon, and Brief, Transcript and Moments & Notes.",
+                    category: .design
+                ),
+                YapChangelogHighlight(
+                    "Dynamic Island, Inside Its Edges",
+                    "In the expanded Dynamic Island, Quick Catch-Up and the buttons under it stay inside the island instead of being cut off at its bottom, and a paired computer’s name has more room.",
+                    category: .liveActivity
+                ),
+                YapChangelogHighlight(
+                    "Today’s Vibe on Clear and Tinted Home Screens",
+                    "The Today’s Vibe widget shows its cover on a clear or tinted Home Screen, where it was a solid white square.",
+                    category: .vibes
+                )
+            ]
+        ),
+        YapChangelogEntry(
+            version: "0.1.87",
             build: 9,
             date: "2026-12-20",
             headline: "Meetings and Ambient rebuilt on the Mac’s design, a keyboard that stays put, and Yap’s camera on the Lock Screen.",

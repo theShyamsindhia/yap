@@ -657,9 +657,25 @@ final class YapKeyboardHostedLayoutTests: XCTestCase {
 
     // MARK: - Blank, As It Is Drawn
 
-    /// The color in the middle of a keycap image: the face a legend is printed on, as the
-    /// sculptor shaded it, which is not quite the fill it was asked for.
-    private func face(of cap: CALayer) throws -> YapThemeColor {
+    /// Where a point along one side of a stretched keycap layer falls in its image, in
+    /// pixels: the two ends keep their size and the middle is stretched between them.
+    private func imagePixel(_ position: CGFloat, length: CGFloat, image: Int, lead: CGFloat, trail: CGFloat) -> Int {
+        let size = CGFloat(image)
+        let pixel: CGFloat
+        if position < lead {
+            pixel = position
+        } else if position > length - trail {
+            pixel = size - (length - position)
+        } else {
+            pixel = lead + (position - lead) / max(length - lead - trail, 1) * (size - lead - trail)
+        }
+        return min(max(Int(pixel), 0), image - 1)
+    }
+
+    /// The color of a keycap image in the middle, or under `point` of the layer showing
+    /// it: the face a legend is printed on, as the sculptor shaded it, which is not quite
+    /// the fill it was asked for.
+    private func face(of cap: CALayer, at point: CGPoint? = nil) throws -> YapThemeColor {
         let image = try XCTUnwrap(cap.contents.map { $0 as! CGImage })
         var pixels = [UInt8](repeating: 0, count: image.width * image.height * 4)
         let context = try XCTUnwrap(CGContext(
@@ -668,8 +684,23 @@ final class YapKeyboardHostedLayoutTests: XCTestCase {
             bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
         ))
         context.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
-        let x = Int(cap.contentsCenter.midX * CGFloat(image.width))
-        let y = Int(cap.contentsCenter.midY * CGFloat(image.height))
+        var x = Int(cap.contentsCenter.midX * CGFloat(image.width))
+        var y = Int(cap.contentsCenter.midY * CGFloat(image.height))
+        if let point {
+            let scale = cap.contentsScale
+            let center = cap.contentsCenter
+            let width = CGFloat(image.width)
+            let height = CGFloat(image.height)
+            x = imagePixel(
+                point.x * scale, length: cap.bounds.width * scale, image: image.width,
+                lead: center.minX * width, trail: (1 - center.maxX) * width
+            )
+            // The bitmap's first row is the top of the cap.
+            y = imagePixel(
+                point.y * scale, length: cap.bounds.height * scale, image: image.height,
+                lead: center.minY * height, trail: (1 - center.maxY) * height
+            )
+        }
         let at = (y * image.width + x) * 4
         XCTAssertEqual(pixels[at + 3], 255, "the face is opaque")
         return YapThemeColor(
@@ -703,27 +734,42 @@ final class YapKeyboardHostedLayoutTests: XCTestCase {
     }
 
     /// Round 1 of the review: Blank printed Delete, Shift, 123 and Return at 35%, which
-    /// came out at 1.65 to 1 on its chalk caps and 2.18 on its obsidian ones. Measured
-    /// here off the layers and the keycap image the real renderer draws.
+    /// came out at 1.65 to 1 on its chalk caps and 2.18 on its obsidian ones. Round 2: the
+    /// dash on F and J was 3.34 on Dark's cap as it is drawn, whose top is lighter than
+    /// its fill, and 14.91 with Increase Contrast on. Measured here off the layers and
+    /// the keycap image the real renderer draws: 3.5 to 1 for every whispered symbol and
+    /// both dashes, and 15 to 1 with Increase Contrast on.
     func testBlanksSymbolsReadOnTheCapAsItIsDrawn() throws {
         let layouts = layouts()
         for isDark in [false, true] {
             for increaseContrast in [false, true] {
                 let name = "blank \(isDark ? "dark" : "light")\(increaseContrast ? " increased" : "")"
                 let palette = palette(.blank, isDark: isDark, increaseContrast: increaseContrast)
-                let floor = increaseContrast ? YapKeyboardLegibility.text : YapKeyboardLegibility.symbol
+                let variant = palette.theme
+                // The whispered symbols and the dashes; a Return the field has named is an
+                // accent cap of its own, printed in full, and held to what any symbol is.
+                let whisperFloor = increaseContrast ? 15.0 : 3.5
+                let accentFloor = increaseContrast ? YapKeyboardLegibility.text : YapKeyboardLegibility.symbol
                 var functionKeys = 0
+                var dashes = 0
+                var lowest = Double.infinity
                 for snapshot in layouts {
                     // A renderer of its own for each layout, so its layers are in order.
                     let renderer = YapKeycapRenderer()
                     renderer.render(snapshot, state: state(palette))
-                    for (key, cap, ink) in try legends(in: snapshot, renderer) {
+                    let drawn = try legends(in: snapshot, renderer)
+                    for (key, cap, ink) in drawn {
                         let face = try face(of: cap)
                         switch key.role {
                         case .character:
                             let isLetter = key.label.count == 1 && key.label.first?.isLetter == true
                             if isLetter {
                                 XCTAssertNil(ink, "\(name): \(key.label) is blank")
+                                // What YapCore says a letter cap's top is, is what is drawn.
+                                let said = variant.legendBackdrop(.alpha, increaseContrast: increaseContrast)
+                                for (drawn, model) in [(face.red, said.red), (face.green, said.green), (face.blue, said.blue)] {
+                                    XCTAssertEqual(drawn, model, accuracy: 2.0 / 255, "\(name) \(key.label)")
+                                }
                             } else {
                                 // Numbers and punctuation print in full.
                                 let printed = try XCTUnwrap(ink, "\(name) \(key.label)")
@@ -734,18 +780,51 @@ final class YapKeyboardHostedLayoutTests: XCTestCase {
                         default:
                             // Shift, Delete, 123, Globe, the microphone and Return.
                             let printed = try XCTUnwrap(ink, "\(name) \(key.role)")
+                            let isWhispered = snapshot.returnKey.type == .default || key.role != .return
+                            let contrast = printed.compositedContrast(on: face)
                             XCTAssertGreaterThanOrEqual(
-                                printed.compositedContrast(on: face), floor, "\(name) \(key.role)"
+                                contrast, isWhispered ? whisperFloor : accentFloor, "\(name) \(key.role)"
                             )
-                            if !increaseContrast, snapshot.returnKey.type == .default || key.role != .return {
-                                // Still a whisper: not the ink at full strength.
-                                XCTAssertLessThan(printed.alpha, 0.85, "\(name) \(key.role)")
+                            if isWhispered {
+                                lowest = min(lowest, contrast)
+                                if !increaseContrast {
+                                    // Still a whisper: not the ink at full strength.
+                                    XCTAssertLessThan(printed.alpha, 0.85, "\(name) \(key.role)")
+                                }
                             }
                             functionKeys += 1
                         }
                     }
+
+                    // The dashes: every layer the renderer made after the four a key.
+                    let glyphs = try XCTUnwrap(renderer.glyphContainer.sublayers)
+                    let marks = glyphs.dropFirst(drawn.count * 4).filter { !$0.isHidden }
+                    XCTAssertEqual(marks.count, snapshot.layer == .letters ? 2 : 0, name)
+                    for mark in marks {
+                        let middle = CGPoint(x: mark.frame.midX, y: mark.frame.midY)
+                        let home = try XCTUnwrap(drawn.first { $0.cap.frame.contains(middle) }, name)
+                        XCTAssertTrue(["f", "j"].contains(home.key.output ?? ""), "\(name): \(home.key.label)")
+                        let color = try XCTUnwrap(mark.backgroundColor, name)
+                        let printed = YapThemeColor(UIColor(cgColor: color))
+                        let ink = printed.opacity(printed.alpha * Double(mark.opacity))
+                        // On the cap where the dash is, and where a symbol would be.
+                        let under = try face(
+                            of: home.cap, at: home.cap.convert(middle, from: renderer.glyphContainer)
+                        )
+                        for backdrop in [under, try face(of: home.cap)] {
+                            let contrast = ink.compositedContrast(on: backdrop)
+                            XCTAssertGreaterThanOrEqual(contrast, whisperFloor, "\(name) \(home.key.label)")
+                            lowest = min(lowest, contrast)
+                        }
+                        dashes += 1
+                    }
                 }
                 XCTAssertGreaterThanOrEqual(functionKeys, 20, name)
+                XCTAssertEqual(dashes, 4, "\(name): F and J, on both letter layouts")
+                // What Round 2 asked of Dark, with room: 3.6 and 15.5 at the least.
+                if isDark {
+                    XCTAssertGreaterThanOrEqual(lowest, increaseContrast ? 15.5 : 3.6, name)
+                }
             }
         }
         YapKeycapSculptor.shared.purge()

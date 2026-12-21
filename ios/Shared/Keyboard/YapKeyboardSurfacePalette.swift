@@ -262,6 +262,16 @@ public struct YapKeyboardSurfacePalette: Equatable {
         func legend(_ finish: YapKeycapFinish) -> UIColor {
             UIColor(finish.legend(increaseContrast: contrast))
         }
+        // And a theme may move its caps further from that ink: Blank's Dark does.
+        func cap(_ role: YapKeycapRoleStyle) -> YapKeycapFinish {
+            variant.finish(role, increaseContrast: contrast)
+        }
+        let alpha = cap(.alpha)
+        let modifier = cap(.modifier)
+        let action = cap(.action)
+        let space = cap(.space)
+        let delete = cap(.delete)
+        let activeModifier = cap(.activeModifier)
         let tray = variant.tray ?? YapThemeColor(0x202020)
         var palette = system
         palette.theme = variant
@@ -272,23 +282,23 @@ public struct YapKeyboardSurfacePalette: Equatable {
             ? variant.trayFill(opaque: accessibility.reduceTransparency || contrast).map { UIColor($0) }
             : nil
 
-        palette.keyFill = UIColor(variant.alpha.fill)
-        palette.keyPressedFill = UIColor(variant.alpha.pressedFill)
-        palette.label = legend(variant.alpha)
+        palette.keyFill = UIColor(alpha.fill)
+        palette.keyPressedFill = UIColor(alpha.pressedFill)
+        palette.label = legend(alpha)
         palette.secondaryLabel = palette.label.withAlphaComponent(contrast ? 1 : 0.62)
-        palette.functionFill = UIColor(variant.modifier.fill)
-        palette.functionPressedFill = UIColor(variant.modifier.pressedFill)
-        palette.functionLabel = legend(variant.modifier)
-        palette.activeModifierFill = UIColor(variant.activeModifier.fill)
-        palette.activeModifierGlyph = legend(variant.activeModifier)
-        palette.actionFill = UIColor(variant.action.fill)
-        palette.actionPressedFill = UIColor(variant.action.pressedFill)
-        palette.actionLabel = legend(variant.action)
-        palette.spaceFill = UIColor(variant.space.fill)
-        palette.spacePressedFill = UIColor(variant.space.pressedFill)
-        palette.deleteFill = UIColor(variant.delete.fill)
-        palette.deletePressedFill = UIColor(variant.delete.pressedFill)
-        palette.deleteLabel = legend(variant.delete)
+        palette.functionFill = UIColor(modifier.fill)
+        palette.functionPressedFill = UIColor(modifier.pressedFill)
+        palette.functionLabel = legend(modifier)
+        palette.activeModifierFill = UIColor(activeModifier.fill)
+        palette.activeModifierGlyph = legend(activeModifier)
+        palette.actionFill = UIColor(action.fill)
+        palette.actionPressedFill = UIColor(action.pressedFill)
+        palette.actionLabel = legend(action)
+        palette.spaceFill = UIColor(space.fill)
+        palette.spacePressedFill = UIColor(space.pressedFill)
+        palette.deleteFill = UIColor(delete.fill)
+        palette.deletePressedFill = UIColor(delete.pressedFill)
+        palette.deleteLabel = legend(delete)
         palette.accentsPlainReturn = variant.accentsPlainReturn
         palette.functionLegendOpacity = Float(variant.functionLegendOpacity(increaseContrast: contrast))
         palette.homingMarkFill = UIColor(variant.homingMark(increaseContrast: contrast))
@@ -307,7 +317,7 @@ public struct YapKeyboardSurfacePalette: Equatable {
 
         // Callouts and alternates are a keycap of the theme's own, solid: lifted a little
         // on a dark deck so the plate stands off the key under it.
-        palette.plateFill = UIColor(variant.isDark ? variant.alpha.fill.lightened(0.1) : variant.alpha.fill)
+        palette.plateFill = UIColor(variant.isDark ? alpha.fill.lightened(0.1) : alpha.fill)
         palette.plateGlassTint = .clear
         palette.plateStroke = UIColor(variant.alpha.legend.opacity(variant.isDark ? 0.2 : 0.14))
         palette.plateShadowOpacity = variant.isDark ? 0.5 : 0.22

@@ -8,6 +8,7 @@ import YapCore
 ///   Setup                     whether the keyboard is added and has Full Access
 ///   Keyboard Sandbox          the keyboard itself, full screen, to try out
 ///   Keyboard Mode             Voice-Only, the default, or Native Keyboard (Beta)
+///   Theme                     what the keys look like, in Light and in Dark
 ///   Typing & Autocorrect      what happens to the letters as they are typed
 ///   Touch, Sound & Feedback   clicks, haptics, and the gestures on the keys
 ///   Voice & Layout            the voice bridge and the keyboard's bar
@@ -18,6 +19,7 @@ import YapCore
 struct KeyboardSettingsView: View {
     @EnvironmentObject private var model: YapAppModel
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.colorScheme) private var colorScheme
 
     @State private var isConfirmingDictionaryReset = false
     @State private var isConfirmingSettingsReset = false
@@ -31,6 +33,7 @@ struct KeyboardSettingsView: View {
             setupSection
             sandboxSection
             modeSection
+            themeSection
             typingSection
             feedbackSection
             voiceSection
@@ -177,6 +180,44 @@ struct KeyboardSettingsView: View {
             Text("Keyboard Mode")
         } footer: {
             Text("Voice-Only is the default. Native Keyboard is in beta: a full letter keyboard whose Mic key is push-to-talk, so the letters never leave the screen. The typing and touch settings below apply to it.")
+        }
+    }
+
+    // MARK: - Theme
+
+    /// The theme the keys wear, with a chip of its colors: the way into the theme picker.
+    private var themeSection: some View {
+        Section {
+            NavigationLink(value: YapSettingsRoute.keyboardThemes) {
+                LabeledContent {
+                    HStack(spacing: 8) {
+                        Text(prefs.themeID.displayName)
+                        KeyboardThemeChip(variant: YapKeyboardTheme.variant(
+                            prefs.themeID,
+                            appearance: prefs.themeAppearance,
+                            fallbackIsDark: colorScheme == .dark
+                        ))
+                    }
+                } label: {
+                    Label {
+                        Text("Theme")
+                            .foregroundStyle(YapTheme.textPrimary)
+                    } icon: {
+                        YapSettingsBadge(systemImage: "paintpalette")
+                    }
+                }
+            }
+            .accessibilityIdentifier("keyboard_theme_row")
+        } footer: {
+            Text("Fourteen looks for the keys, each with a Light and a Dark. \(themeAppearanceNote)")
+        }
+    }
+
+    private var themeAppearanceNote: String {
+        switch prefs.themeAppearance {
+        case .automatic: return "The theme follows Light and Dark with the app you are typing in."
+        case .light: return "The theme stays Light in every app."
+        case .dark: return "The theme stays Dark in every app."
         }
     }
 

@@ -929,7 +929,10 @@ struct KeyboardSandboxView: View {
     /// The whole keyboard, stacked as it is in the extension: SwiftUI bar and voice-only
     /// keyboard, the UIKit key deck over it, and the callout overlay on top.
     private var keyboardPanel: some View {
-        let palette = YapKeyboardPalette.resolve(sandbox.scheme(fallback: colorScheme))
+        // The theme chosen in Settings → Keyboard → Theme, as the keys above are drawn.
+        let palette = YapKeyboardPalette.resolve(
+            sandbox.session.settings.themeVariant(field: sandbox.appearance, fallbackIsDark: colorScheme == .dark)
+        )
         return YapKeyboardSurfaceRepresentable(session: sandbox.session) {
             keyboardChrome
         }

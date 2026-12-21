@@ -84,6 +84,9 @@ public final class YapKeyDeckSurfaceView: UIView {
     }
 
     public private(set) var palette: YapKeyboardSurfacePalette
+    /// The palette changed: the theme, its appearance, the field's or the system's. The
+    /// surface paints the theme's tray behind all three of its layers from this.
+    public var onPaletteChange: ((YapKeyboardSurfacePalette) -> Void)?
 
     private var arbiter: YapTouchArbiter
     private let renderer: YapKeycapRenderer
@@ -137,7 +140,9 @@ public final class YapKeyDeckSurfaceView: UIView {
             appearance: session.field.appearance,
             fallbackIsDark: false,
             overSystemBackdrop: true,
-            accessibility: .current
+            accessibility: .current,
+            theme: session.settings.themeID,
+            themeAppearance: session.settings.themeAppearance
         )
         super.init(frame: .zero)
 
@@ -331,11 +336,14 @@ public final class YapKeyDeckSurfaceView: UIView {
             appearance: session.field.appearance,
             fallbackIsDark: traitCollection.userInterfaceStyle == .dark,
             overSystemBackdrop: isOverSystemBackdrop,
-            accessibility: .current
+            accessibility: .current,
+            theme: session.settings.themeID,
+            themeAppearance: session.settings.themeAppearance
         )
         guard resolved != palette else { return }
         palette = resolved
         overlay?.palette = resolved
+        onPaletteChange?(resolved)
         needsRender = true
         needsFullRender = true
         renderIfNeeded()

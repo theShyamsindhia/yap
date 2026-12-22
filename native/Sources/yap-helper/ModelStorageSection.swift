@@ -119,12 +119,14 @@ struct ModelStorageSection: View {
                         .font(.system(size: 13))
                         .foregroundStyle(Palette.accent)
                     Text("\(ModelTierRecommender.formatGB(totalUsed)) used by Yap models")
+                        .onOneLine()
                         .font(.system(size: 13, weight: .semibold).monospacedDigit())
                 }
 
                 Spacer(minLength: 8)
 
                 Text("\(ModelTierRecommender.formatGB(freeBytes)) free on Mac")
+                    .onOneLine()
                     .font(.system(size: 11.5, weight: .medium).monospacedDigit())
                     .foregroundStyle(.secondary)
             }
@@ -137,14 +139,9 @@ struct ModelStorageSection: View {
             )
 
             // Legend row
-            HStack(spacing: 12) {
-                legendItem(color: tierColor(.core), label: "Tier 1 Core", bytes: coreBytes)
-                legendItem(color: tierColor(.smart), label: "Tier 2 Smart", bytes: smartBytes)
-                legendItem(color: tierColor(.studio), label: "Tier 3 Studio", bytes: studioBytes)
-                Spacer(minLength: 0)
-                Text("\(recommendation.ramGB) GB RAM")
-                    .font(.system(size: 10.5, weight: .medium).monospacedDigit())
-                    .foregroundStyle(.tertiary)
+            ViewThatFits(in: .horizontal) {
+                legendRow(core: coreBytes, smart: smartBytes, studio: studioBytes, named: true)
+                legendRow(core: coreBytes, smart: smartBytes, studio: studioBytes, named: false)
             }
 
             if showRecommendation {
@@ -223,6 +220,20 @@ struct ModelStorageSection: View {
         return max(6, min(fullWidth, proportional))
     }
 
+    /// The three tiers by name, or by number alone where the names would not fit.
+    private func legendRow(core: Int64, smart: Int64, studio: Int64, named: Bool) -> some View {
+        HStack(spacing: named ? 12 : 10) {
+            legendItem(color: tierColor(.core), label: named ? "Tier 1 Core" : "Tier 1", bytes: core)
+            legendItem(color: tierColor(.smart), label: named ? "Tier 2 Smart" : "Tier 2", bytes: smart)
+            legendItem(color: tierColor(.studio), label: named ? "Tier 3 Studio" : "Tier 3", bytes: studio)
+            Spacer(minLength: 0)
+            Text("\(recommendation.ramGB) GB RAM")
+                .font(.system(size: 10.5, weight: .medium).monospacedDigit())
+                .foregroundStyle(.tertiary)
+                .onOneLine()
+        }
+    }
+
     private func legendItem(color: Color, label: String, bytes: Int64) -> some View {
         HStack(spacing: 4) {
             Circle()
@@ -235,6 +246,7 @@ struct ModelStorageSection: View {
                 .font(.system(size: 10.5, weight: .medium).monospacedDigit())
                 .foregroundStyle(.tertiary)
         }
+        .onOneLine()
     }
 
     // MARK: - Tier Selector Cards
@@ -257,16 +269,20 @@ struct ModelStorageSection: View {
                     .foregroundStyle(isSelected ? AnyShapeStyle(Palette.accent) : AnyShapeStyle(.tertiary))
                     .accessibilityHidden(true)
 
-                Text("\(tier.tierLabel) · \(tier.title)")
+                let title = Text("\(tier.tierLabel) · \(tier.title)")
                     .font(.system(size: 12.5, weight: .semibold))
                     .foregroundStyle(.primary)
-                    .lineLimit(1)
-
-                if isRecommended {
-                    pillBadge("Recommended", tint: Palette.accent)
+                    .onOneLine()
+                let pills = HStack(spacing: 8) {
+                    if isRecommended {
+                        pillBadge("Recommended", tint: Palette.accent)
+                    }
+                    statusPill(status)
                 }
-
-                statusPill(status)
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 8) { title; pills }
+                    VStack(alignment: .leading, spacing: 4) { title; pills }
+                }
 
                 Spacer(minLength: 4)
 
@@ -276,6 +292,7 @@ struct ModelStorageSection: View {
                             .font(.system(size: 11.5))
                             .foregroundStyle(.green)
                         Text("Active")
+                            .onOneLine()
                             .font(.system(size: 11, weight: .semibold))
                             .foregroundStyle(.secondary)
                     }
@@ -415,18 +432,25 @@ struct ModelStorageSection: View {
         status: ModelTierInstallStatus
     ) -> some View {
         let text: String
+        let brief: String
         if status == .notInstalled && ownBytes == 0 {
             text = "\(tier.approxTotalLabel) total"
+            brief = text
         } else {
-            text = "\(ModelTierRecommender.formatGB(cumulativeBytes)) on disk (\(tier.approxTotalLabel) full)"
+            brief = "\(ModelTierRecommender.formatGB(cumulativeBytes)) on disk"
+            text = "\(brief) (\(tier.approxTotalLabel) full)"
         }
         return HStack(spacing: 3) {
             Circle()
                 .fill(tierColor(tier))
                 .frame(width: 5.5, height: 5.5)
-            Text(text)
-                .font(.system(size: 10.5, weight: .medium).monospacedDigit())
-                .foregroundStyle(.secondary)
+            ViewThatFits(in: .horizontal) {
+                Text(text).fixedSize()
+                Text(brief).fixedSize()
+            }
+            .font(.system(size: 10.5, weight: .medium).monospacedDigit())
+            .foregroundStyle(.secondary)
+            .help(text)
         }
     }
 
@@ -443,6 +467,7 @@ struct ModelStorageSection: View {
 
     private func pillBadge(_ text: String, tint: Color?) -> some View {
         Text(text)
+            .onOneLine()
             .font(.system(size: 9.5, weight: .semibold))
             .foregroundStyle(tint ?? Color.secondary)
             .padding(.horizontal, 5.5)

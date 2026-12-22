@@ -229,17 +229,19 @@ struct ResourceTimelineSection: View {
                         .fill(Self.activityColor(summary.currentActivity, scheme: scheme))
                         .frame(width: 6, height: 6)
                     Text("12 AM → Now")
+                        .onOneLine()
                         .font(.system(size: 12.5, weight: .semibold))
                     if summary.sampleCount > 0 {
                         Text("· \(activityName(summary.currentActivity))")
                             .font(.system(size: 11.5))
                             .foregroundStyle(.secondary)
+                            .lineLimit(1)
                     }
                 }
                 Text(headerSubtitle)
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
-                    .lineLimit(1)
+                    .fixedSize(horizontal: false, vertical: true)
             }
 
             Spacer(minLength: 8)
@@ -252,59 +254,75 @@ struct ResourceTimelineSection: View {
             .labelsHidden()
             .pickerStyle(.segmented)
             .controlSize(.small)
-            .frame(width: 174)
-            .layoutPriority(1)
+            // As wide as its words need: held narrower, it draws past its own edge.
+            .fixedSize()
         }
     }
 
     // MARK: - 4 Compact KPI Tiles
 
+    /// Four tiles in a row, or two rows of two where a row would cut their words short.
     private var kpiStrip: some View {
-        HStack(spacing: 8) {
-            kpiTile(
-                title: "Current RAM",
-                value: summary.sampleCount > 0 ? ResourceUsageFormatting.memory(summary.currentMemoryMB) : "—",
-                detail: summary.sampleCount > 0
-                    ? "\(ResourceUsageFormatting.cpu(summary.currentCPUPercent)) CPU"
-                    : "Sampling…",
-                accent: Palette.accent
-            )
-
-            kpiTile(
-                title: "Today’s Peak",
-                value: summary.sampleCount > 0 ? ResourceUsageFormatting.memory(summary.peakMemoryMB) : "—",
-                detail: peakDetailText,
-                accent: summary.peakMemoryActivity.map { Self.activityColor($0, scheme: scheme) } ?? .secondary
-            )
-
-            if phoneTimeline != nil {
-                // On an iPhone the peak CPU says more than a resting baseline: it is what
-                // heats the phone and drains it.
-                kpiTile(
-                    title: "Peak CPU",
-                    value: summary.sampleCount > 0 ? ResourceUsageFormatting.cpu(summary.peakCPUPercent) : "—",
-                    detail: summary.idleAverageMemoryMB.map { "Idle \(ResourceUsageFormatting.memory($0))" }
-                        ?? "100% is one core",
-                    accent: Self.cpuLineColor
-                )
-            } else {
-                kpiTile(
-                    title: "Idle Average",
-                    value: summary.idleAverageMemoryMB.map { ResourceUsageFormatting.memory($0) } ?? "—",
-                    detail: "At rest baseline",
-                    accent: .secondary
-                )
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 8) {
+                memoryTiles
+                computeTiles
             }
+            VStack(spacing: 8) {
+                HStack(spacing: 8) { memoryTiles }
+                HStack(spacing: 8) { computeTiles }
+            }
+        }
+    }
 
+    @ViewBuilder
+    private var memoryTiles: some View {
+        kpiTile(
+            title: "Current RAM",
+            value: summary.sampleCount > 0 ? ResourceUsageFormatting.memory(summary.currentMemoryMB) : "—",
+            detail: summary.sampleCount > 0
+                ? "\(ResourceUsageFormatting.cpu(summary.currentCPUPercent)) CPU"
+                : "Sampling…",
+            accent: Palette.accent
+        )
+
+        kpiTile(
+            title: "Today’s Peak",
+            value: summary.sampleCount > 0 ? ResourceUsageFormatting.memory(summary.peakMemoryMB) : "—",
+            detail: peakDetailText,
+            accent: summary.peakMemoryActivity.map { Self.activityColor($0, scheme: scheme) } ?? .secondary
+        )
+    }
+
+    @ViewBuilder
+    private var computeTiles: some View {
+        if phoneTimeline != nil {
+            // On an iPhone the peak CPU says more than a resting baseline: it is what
+            // heats the phone and drains it.
             kpiTile(
-                title: "Active Compute",
-                value: summary.sampleCount > 0 ? ResourceUsageFormatting.activeDuration(summary.activeComputeSeconds) : "—",
-                detail: summary.sampleCount > 0
-                    ? "\(Int(summary.activeComputePercent.rounded()))% of day"
-                    : "No bursts yet",
+                title: "Peak CPU",
+                value: summary.sampleCount > 0 ? ResourceUsageFormatting.cpu(summary.peakCPUPercent) : "—",
+                detail: summary.idleAverageMemoryMB.map { "Idle \(ResourceUsageFormatting.memory($0))" }
+                    ?? "100% is one core",
                 accent: Self.cpuLineColor
             )
+        } else {
+            kpiTile(
+                title: "Idle Average",
+                value: summary.idleAverageMemoryMB.map { ResourceUsageFormatting.memory($0) } ?? "—",
+                detail: "At rest baseline",
+                accent: .secondary
+            )
         }
+
+        kpiTile(
+            title: "Active Compute",
+            value: summary.sampleCount > 0 ? ResourceUsageFormatting.activeDuration(summary.activeComputeSeconds) : "—",
+            detail: summary.sampleCount > 0
+                ? "\(Int(summary.activeComputePercent.rounded()))% of day"
+                : "No bursts yet",
+            accent: Self.cpuLineColor
+        )
     }
 
     private var peakDetailText: String {
@@ -438,7 +456,7 @@ struct ResourceTimelineSection: View {
                 .lineLimit(1)
                 .truncationMode(.tail)
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
+        .frame(minWidth: 88, maxWidth: .infinity, alignment: .leading)
         .padding(.horizontal, 8)
         .padding(.vertical, 8)
         .background(
@@ -815,7 +833,8 @@ struct ResourceTimelineSection: View {
         let present = presentBurstActivities
         return Group {
             if !present.isEmpty {
-                HStack(spacing: 10) {
+                // As many rows as the names need.
+                FlowLayout(spacing: 8) {
                     Text("Spikes")
                         .font(.system(size: 10, weight: .medium))
                         .foregroundStyle(.tertiary)
@@ -831,7 +850,6 @@ struct ResourceTimelineSection: View {
                                 .lineLimit(1)
                         }
                     }
-                    Spacer(minLength: 0)
                 }
             }
         }
@@ -863,6 +881,7 @@ struct ResourceTimelineSection: View {
             Button("Clear history") {
                 confirmClear = true
             }
+            .onOneLine()
             .buttonStyle(.plain)
             .font(.system(size: 11, weight: .medium))
             .foregroundStyle(samples.isEmpty ? AnyShapeStyle(.quaternary) : AnyShapeStyle(.secondary))

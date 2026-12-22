@@ -210,7 +210,7 @@ struct OnboardingModelsStage: View {
                 }
                 .frame(maxWidth: .infinity)
             }
-            .buttonStyle(MatteButtonStyle(prominent: true))
+            .buttonStyle(MatteButtonStyle(prominent: true, flexible: true))
         }
     }
 }

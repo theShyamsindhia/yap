@@ -1155,6 +1155,7 @@ private struct SpeakerRateButton: View {
         let label = Speaker.formatRate(rate)
         Button(action: action) {
             Text(label)
+                .onOneLine()
                 .font(.system(size: 10, weight: .semibold, design: .rounded).monospacedDigit())
                 .foregroundStyle(boosted || hovering ? Palette.accent : ink.opacity(0.82))
                 .padding(.horizontal, 6)
@@ -2077,6 +2078,7 @@ private struct MeetingChip: View {
 
                 HStack(spacing: 7) {
                     Text(composer.clock)
+                        .onOneLine()
                         .font(.system(size: 10.5, weight: .semibold).monospacedDigit())
                         .foregroundStyle(Palette.accent)
                         .padding(.horizontal, 6)

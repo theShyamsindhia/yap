@@ -321,13 +321,18 @@ struct AISettingsSection: View {
                             .frame(width: 12, alignment: .center)
                         Text("Advanced")
                             .font(.system(size: 12.5, weight: .medium))
-                        Text("Detection rules, install mode, paths & custom agents")
-                            .font(.system(size: 11.5))
-                            .foregroundStyle(.tertiary)
-                            .lineLimit(1)
+                            .onOneLine()
+                        ViewThatFits(in: .horizontal) {
+                            Text("Detection rules, install mode, paths & custom agents").fixedSize()
+                            Text("Detection, paths & custom agents").fixedSize()
+                            Text("Detection & paths").fixedSize()
+                        }
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.tertiary)
                         Spacer(minLength: 4)
                         if hasCustomConfiguration {
                             Text("Customized")
+                                .onOneLine()
                                 .font(.system(size: 10, weight: .medium))
                                 .foregroundStyle(Palette.accent)
                                 .padding(.horizontal, 6)
@@ -873,6 +878,7 @@ struct AISettingsSection: View {
 
     private func microBadge(_ text: String, color: Color) -> some View {
         Text(text)
+            .onOneLine()
             .font(.system(size: 10, weight: .medium))
             .foregroundStyle(color)
             .padding(.horizontal, 5.5)

@@ -2884,17 +2884,28 @@ private struct CaretMark: View {
 
 // MARK: - Controls
 
+extension View {
+    /// For a badge, a pill or a key: a word or a number that is never split over two lines and
+    /// never cut short. What is beside it gives way instead.
+    func onOneLine() -> some View {
+        lineLimit(1).fixedSize(horizontal: true, vertical: false)
+    }
+}
+
 struct MatteButtonStyle: ButtonStyle {
     var prominent = false
+    /// For a label that fills the width it is given, or picks shorter words for less of it.
+    var flexible = false
 
     func makeBody(configuration: Configuration) -> some View {
-        MatteButtonBody(configuration: configuration, prominent: prominent)
+        MatteButtonBody(configuration: configuration, prominent: prominent, flexible: flexible)
     }
 }
 
 private struct MatteButtonBody: View {
     let configuration: ButtonStyleConfiguration
     let prominent: Bool
+    let flexible: Bool
     @Environment(\.colorScheme) private var scheme
     @Environment(\.isEnabled) private var isEnabled
     @State private var hovering = false
@@ -2907,6 +2918,7 @@ private struct MatteButtonBody: View {
             // Ink on orange: white on this orange is too faint to read at this size.
             .foregroundStyle(prominent ? Palette.ink(.light) : Color.primary.opacity(0.92))
             .lineLimit(1)
+            .fixedSize(horizontal: !flexible, vertical: false)
             .padding(.horizontal, 13)
             .frame(height: 26)
             .background {
@@ -2950,9 +2962,9 @@ private struct Keycap: View {
             .font(.system(size: 11.5, weight: .medium, design: .rounded))
             .foregroundStyle(Color.primary.opacity(0.9))
             .lineLimit(1)
-            .fixedSize()
             .padding(.horizontal, 7)
             .frame(minWidth: 24, minHeight: 21)
+            .fixedSize()
             .background(shape.fill(Surface.control(scheme, hovering: scheme == .dark)))
             .overlay(shape.strokeBorder(Surface.hairline(scheme), lineWidth: 0.5))
             // The lip of the key, which closes up when it is held.
@@ -3010,6 +3022,8 @@ private struct ChipBody: View {
             .foregroundStyle(selected ? Palette.accent : Color.primary.opacity(0.85))
             .padding(.horizontal, 7)
             .frame(minWidth: 24, minHeight: 21)
+            // Outside the frame: a minimum width would otherwise be all the room it asks for.
+            .onOneLine()
             .background(
                 shape.fill(
                     selected
@@ -3424,24 +3438,12 @@ private struct TopBar: View {
         let _ = coverBackdrops.homeCoverBackdrop
         let _ = coverBackdrops.ambientCoverBackdrop
         let _ = coverBackdrops.vibesCoverBackdrop
-        ZStack {
-            HStack(spacing: 8) {
-                Spacer(minLength: chrome.leadingInset)
-                NearbyAmbientTitleBarChip(store: store)
-                if showsTransientStatus {
-                    StatusLabel(store: store)
-                        .frame(maxWidth: 140, alignment: .trailing)
-                }
-                if store.showsHomeHeaderChrome {
-                    HStack(spacing: 4) {
-                        homeHeaderLayoutButton
-                        if store.hasActiveHomeCover {
-                            homeCoverTriggerButton
-                        }
-                    }
-                }
-            }
-            .padding(.trailing, 14)
+        // The tabs stay in the middle, with the same room on each side of them. What stands in
+        // the corner says less in a narrow window, and never runs over the tabs.
+        HStack(spacing: 0) {
+            Color.clear
+                .frame(maxWidth: .infinity, maxHeight: 1)
+                .allowsHitTesting(false)
 
             // Option 4: Single continuous frosted rail (`Home · Vibes · History · Settings · Ambient [switch]`)
             // with matched-geometry sliding thumb across all five destinations.
@@ -3455,6 +3457,29 @@ private struct TopBar: View {
                 ambientDotColor: ambientDotColor,
                 ambientTooltip: ambientTooltip
             )
+            .fixedSize()
+
+            HStack(spacing: 8) {
+                if showsTransientStatus || NearbyAmbientTitleBarChip.isShown(store) {
+                    ViewThatFits(in: .horizontal) {
+                        cornerStatus(chipCompact: false, status: .full)
+                        cornerStatus(chipCompact: true, status: .full)
+                        cornerStatus(chipCompact: true, status: .short)
+                        cornerStatus(chipCompact: true, status: .dot)
+                    }
+                }
+                if store.showsHomeHeaderChrome {
+                    HStack(spacing: 4) {
+                        homeHeaderLayoutButton
+                        if store.hasActiveHomeCover {
+                            homeCoverTriggerButton
+                        }
+                    }
+                }
+            }
+            .padding(.leading, 8)
+            .padding(.trailing, 14)
+            .frame(maxWidth: .infinity, alignment: .trailing)
         }
         .frame(height: chrome.barHeight)
         .onChange(of: store.showsHomeHeaderChrome) { _, visible in
@@ -3472,6 +3497,15 @@ private struct TopBar: View {
                 .opacity((selectedTab == .home || store.activeWindowCoverBackdrop != nil) ? 0 : 1)
                 .animation(.easeOut(duration: 0.14), value: selectedTab)
                 .animation(.easeOut(duration: 0.25), value: store.activeWindowCoverBackdrop != nil)
+        }
+    }
+
+    private func cornerStatus(chipCompact: Bool, status: StatusLabel.Detail) -> some View {
+        HStack(spacing: 8) {
+            NearbyAmbientTitleBarChip(store: store, compact: chipCompact)
+            if showsTransientStatus {
+                StatusLabel(store: store, detail: status)
+            }
         }
     }
 
@@ -3609,21 +3643,42 @@ private struct HomeCoverArtPopoverContent: View {
 }
 
 private struct StatusLabel: View {
+    enum Detail { case full, short, dot }
+
     @ObservedObject var store: AppStore
+    var detail = Detail.full
 
     var body: some View {
         HStack(spacing: 5) {
             Circle()
                 .fill(store.isRecordingDictation ? Palette.accent : store.statusColor)
                 .frame(width: 6, height: 6)
-            Text(store.phaseLabel)
-                .font(.system(size: 11.5, weight: .medium))
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-                .truncationMode(.tail)
+            if detail != .dot {
+                Text(detail == .short ? Self.shortLabel(store.phaseLabel) : store.phaseLabel)
+                    .font(.system(size: 11.5, weight: .medium).monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .onOneLine()
+            }
         }
+        .padding(.vertical, 4)
+        .contentShape(Rectangle())
+        .help(store.phaseLabel)
         .accessibilityElement(children: .combine)
         .accessibilityLabel("Status: \(store.phaseLabel)")
+    }
+
+    /// The same news in a word or two, for the corner of a narrow window.
+    static func shortLabel(_ label: String) -> String {
+        switch label {
+        case "Needs Accessibility access": return "Needs access"
+        case "Needs microphone access": return "Needs mic"
+        case "Model failed to load": return "Model error"
+        case "Finalizing Meeting…": return "Finalizing…"
+        default:
+            if label.hasPrefix("Meeting Paused") { return "Paused" }
+            if label.hasPrefix("Meeting · ") { return String(label.dropFirst("Meeting · ".count)) }
+            return label
+        }
     }
 }
 
@@ -3657,6 +3712,7 @@ private struct TabSwitcher: View {
                 } label: {
                     Text(tab.rawValue)
                         .font(.system(size: 12, weight: .medium))
+                        .onOneLine()
                         .foregroundStyle(
                             active ? Color.primary : hovered == tab ? Color.primary.opacity(0.8) : Color.secondary
                         )
@@ -3823,6 +3879,7 @@ private struct UpdateBanner: View {
                     .buttonStyle(QuietButtonStyle())
                     .font(.system(size: 12, weight: .medium))
                     .foregroundStyle(.secondary)
+                    .onOneLine()
             }
             if let action = store.updatePrimaryAction, action != .check {
                 Button(action.title) { store.perform(action) }
@@ -4071,7 +4128,7 @@ private struct OnboardingView: View {
                     .transition(.opacity)
             }
 
-            Button(step < stepCount - 1 ? "Next" : "Start Using Yap") {
+            Button {
                 if step == modelsStep {
                     let chosen = store.onboardingSelectedTier
                         ?? store.config.selectedModelTier
@@ -4087,8 +4144,17 @@ private struct OnboardingView: View {
                 } else {
                     store.completeOnboarding()
                 }
+            } label: {
+                if step < stepCount - 1 {
+                    Text("Next").onOneLine()
+                } else {
+                    ViewThatFits(in: .horizontal) {
+                        Text("Start Using Yap").fixedSize()
+                        Text("Start").fixedSize()
+                    }
+                }
             }
-            .buttonStyle(MatteButtonStyle(prominent: step == stepCount - 1))
+            .buttonStyle(MatteButtonStyle(prominent: step == stepCount - 1, flexible: true))
             .keyboardShortcut(.defaultAction)
         }
         .padding(.leading, 20)
@@ -6159,7 +6225,7 @@ private struct SettingsView: View {
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 10)
-        .frame(width: 168, alignment: .topLeading)
+        .frame(width: SettingsSidebarRow.columnWidth, alignment: .topLeading)
         .frame(maxHeight: .infinity, alignment: .topLeading)
     }
 
@@ -6208,7 +6274,7 @@ private struct SettingsView: View {
 
     private var meetingsSection: some View {
         Section {
-            Picker("Default capture mode", selection: Binding(
+            Picker(selection: Binding(
                 get: { store.config.meetingCaptureAuto ? "auto" : store.config.meetingCaptureMode.rawValue },
                 set: { choice in
                     store.updateConfig { cfg in
@@ -6221,9 +6287,12 @@ private struct SettingsView: View {
                     }
                 }
             )) {
-                Text("Auto (Call Audio or Room Mic)").tag("auto")
-                Text("Online Call (Mic + Call Audio)").tag(MeetingCaptureMode.dualChannel.rawValue)
-                Text("Room Mic (Single Microphone)").tag(MeetingCaptureMode.singleMic.rawValue)
+                Text("Auto").tag("auto")
+                Text("Online Call").tag(MeetingCaptureMode.dualChannel.rawValue)
+                Text("Room Mic").tag(MeetingCaptureMode.singleMic.rawValue)
+            } label: {
+                Text("Default capture mode")
+                Text("Online Call records your mic and the call. Room Mic records one microphone. Auto picks for you.")
             }
 
             Picker("Transcription language", selection: Binding(
@@ -6744,6 +6813,7 @@ private struct SettingsView: View {
                             .font(.system(size: 12.5, weight: .medium))
                             .foregroundStyle(.secondary)
                         Text("\(ModelID.otherModels.count)")
+                            .onOneLine()
                             .font(.system(size: 10.5, weight: .medium).monospacedDigit())
                             .foregroundStyle(.tertiary)
                             .padding(.horizontal, 5)
@@ -7155,7 +7225,7 @@ private struct SettingsView: View {
             if store.config.voiceCommandsEnabled {
                 VStack(alignment: .leading, spacing: 6) {
                     HStack(spacing: 8) {
-                        TextField("Phrase", text: $newVoiceCommandPhrase, prompt: Text("When Yap hears at end (e.g. send message)"))
+                        TextField("Phrase", text: $newVoiceCommandPhrase, prompt: Text("e.g. send message"))
                             .labelsHidden()
                             .onSubmit { addVoiceCommand() }
 
@@ -7655,7 +7725,10 @@ private struct SettingsSearchResultRow: View {
     }
 }
 
-private struct SettingsSidebarRow: View {
+struct SettingsSidebarRow: View {
+    /// The sidebar the rows stand in: room for the longest title beside a three-digit count.
+    static let columnWidth: CGFloat = 176
+
     let category: AppStore.SettingsCategory
     let selected: Bool
     let badgeCount: Int?
@@ -7675,21 +7748,24 @@ private struct SettingsSidebarRow: View {
                 Text(category.title)
                     .font(.system(size: 12.5, weight: selected ? .semibold : .regular))
                     .foregroundStyle(selected ? .primary : .secondary)
-                    .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: false)
-
-                Spacer(minLength: 4)
+                    .onOneLine()
+                    // Takes the free room itself: a spacer here would be paid for with two gaps,
+                    // which is what a three-digit count needs.
+                    .frame(maxWidth: .infinity, alignment: .leading)
 
                 if showAttentionDot {
                     Circle()
                         .fill(Palette.accent)
                         .frame(width: 6, height: 6)
                 } else if let badgeCount {
-                    Text("\(badgeCount)")
-                        .font(.system(size: 10, weight: .medium).monospacedDigit())
+                    Text(badgeCount > 999 ? "999+" : "\(badgeCount)")
+                        .font(.system(size: 10, weight: .medium))
+                        .monospacedDigit()
                         .foregroundStyle(selected ? Palette.accent : .secondary)
-                        .padding(.horizontal, 5)
+                        .padding(.horizontal, 5.5)
                         .padding(.vertical, 1)
+                        .frame(minWidth: 18)
+                        .onOneLine()
                         .background(
                             Capsule().fill(
                                 selected
@@ -7834,10 +7910,12 @@ private struct ModelRow: View {
             VStack(alignment: .leading, spacing: 5) {
                 HStack(spacing: 6) {
                     Text(profile.title)
+                        .onOneLine()
                         .font(.system(size: 13, weight: .semibold))
 
                     if let badge = profile.badge {
                         Text(badge)
+                            .onOneLine()
                             .font(.system(size: 10, weight: .semibold))
                             .foregroundStyle(selected ? Palette.accent : Color.secondary)
                             .padding(.horizontal, 6)
@@ -7994,6 +8072,39 @@ private struct LearnedRow: View {
 
     var body: some View {
         HStack(spacing: 8) {
+            // A long fix takes a line of its own, and what is said about it goes under it.
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 8) {
+                    fix.fixedSize()
+                    context
+                    Spacer(minLength: 0)
+                    sightings
+                }
+                VStack(alignment: .leading, spacing: 3) {
+                    fix
+                    HStack(spacing: 8) {
+                        context
+                        sightings
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            if entry.status == .pending {
+                Button("Always", action: onAlways)
+                    .controlSize(.small)
+                    .onOneLine()
+                    .help("Use this fix from now on")
+            }
+            Button("Edit…", action: onEdit)
+                .buttonStyle(.link)
+                .onOneLine()
+                .accessibilityLabel("Edit \(entry.heard) to \(entry.intended)")
+            RemoveButton(label: "Forget \(entry.heard) → \(entry.intended)", help: "Forget", action: onForget)
+        }
+    }
+
+    private var fix: some View {
+        HStack(spacing: 8) {
             Text(entry.heard)
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
@@ -8002,30 +8113,30 @@ private struct LearnedRow: View {
                 .foregroundStyle(.tertiary)
             Text(entry.intended)
                 .lineLimit(1)
-            if entry.kind.isContextual {
-                Text("in context")
-                    .font(.system(size: 10.5, weight: .medium))
-                    .foregroundStyle(.secondary)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 1.5)
-                    .overlay(Capsule().strokeBorder(Color.primary.opacity(0.16), lineWidth: 0.5))
-                    .help(contextHelp)
-            }
-            Spacer(minLength: 8)
-            if entry.status == .pending {
-                if entry.count < entry.sightingsNeeded {
-                    Text("\(entry.count) of \(entry.sightingsNeeded)")
-                        .font(.system(size: 11).monospacedDigit())
-                        .foregroundStyle(.tertiary)
-                }
-                Button("Always", action: onAlways)
-                    .controlSize(.small)
-                    .help("Use this fix from now on")
-            }
-            Button("Edit…", action: onEdit)
-                .buttonStyle(.link)
-                .accessibilityLabel("Edit \(entry.heard) to \(entry.intended)")
-            RemoveButton(label: "Forget \(entry.heard) → \(entry.intended)", help: "Forget", action: onForget)
+        }
+    }
+
+    @ViewBuilder
+    private var context: some View {
+        if entry.kind.isContextual {
+            Text("in context")
+                .font(.system(size: 10.5, weight: .medium))
+                .foregroundStyle(.secondary)
+                .onOneLine()
+                .padding(.horizontal, 6)
+                .padding(.vertical, 1.5)
+                .overlay(Capsule().strokeBorder(Color.primary.opacity(0.16), lineWidth: 0.5))
+                .help(contextHelp)
+        }
+    }
+
+    @ViewBuilder
+    private var sightings: some View {
+        if entry.status == .pending, entry.count < entry.sightingsNeeded {
+            Text("\(entry.count) of \(entry.sightingsNeeded)")
+                .font(.system(size: 11).monospacedDigit())
+                .foregroundStyle(.tertiary)
+                .onOneLine()
         }
     }
 

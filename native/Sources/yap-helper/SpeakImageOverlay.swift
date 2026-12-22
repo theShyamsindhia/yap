@@ -207,6 +207,7 @@ struct SpeakImageOverlayView: View {
                         Spacer(minLength: 6)
                         if !model.isRendering, let secs = model.generationSeconds, model.previewImage != nil {
                             Text(String(format: "%.1fs · 512²", secs))
+                                .onOneLine()
                                 .font(.system(size: 10, weight: .semibold, design: .monospaced))
                                 .foregroundStyle(.white.opacity(0.92))
                                 .padding(.horizontal, 8)
@@ -384,6 +385,7 @@ struct SpeakImageOverlayView: View {
 
         case .needsModel:
             Text("Model Not Downloaded")
+                .onOneLine()
                 .font(.system(size: 10.5, weight: .semibold))
                 .foregroundStyle(.white.opacity(0.9))
                 .padding(.horizontal, 10)
@@ -392,6 +394,7 @@ struct SpeakImageOverlayView: View {
 
         case .downloading(let progress):
             Text("Downloading \(Int((progress * 100).rounded()))%")
+                .onOneLine()
                 .font(.system(size: 10.5, weight: .semibold).monospacedDigit())
                 .foregroundStyle(.white)
                 .padding(.horizontal, 10)
@@ -400,6 +403,7 @@ struct SpeakImageOverlayView: View {
 
         case .error:
             Text("Generation Error")
+                .onOneLine()
                 .font(.system(size: 10.5, weight: .semibold))
                 .foregroundStyle(Color.red.opacity(0.95))
                 .padding(.horizontal, 10)

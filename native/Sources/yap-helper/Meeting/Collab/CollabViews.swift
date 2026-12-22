@@ -713,6 +713,7 @@ private struct SyncChecklistRow: View {
             Spacer()
             if let badge {
                 Text(badge)
+                    .onOneLine()
                     .font(.system(size: 10, weight: .semibold))
                     .foregroundStyle(badgeTint)
                     .padding(.horizontal, 6)

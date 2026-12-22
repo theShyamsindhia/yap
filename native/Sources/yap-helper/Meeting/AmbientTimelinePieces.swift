@@ -1263,6 +1263,7 @@ struct AmbientDayScrubber: View {
                 .frame(width: 1, height: Self.baselineY - 13)
                 .offset(x: min(max(0, nx - 0.5), width - 1), y: 15)
             Text(label)
+                .onOneLine()
                 .font(.system(size: 9, weight: .semibold).monospacedDigit())
                 .foregroundStyle(nowPillTextColor)
                 .frame(width: pillWidth, height: 15)
@@ -1556,6 +1557,7 @@ private struct TimelineActionLabel: View {
         configuration.label
             .font(.system(size: 11, weight: .medium))
             .labelStyle(.titleAndIcon)
+            .onOneLine()
             .foregroundStyle(isEnabled ? color : Color.secondary.opacity(0.4))
             .opacity(configuration.isPressed ? 0.6 : 1)
             .contentShape(Rectangle())
@@ -1570,6 +1572,116 @@ private struct TimelineActionLabel: View {
 }
 
 /// `All   Saved 3`: a plain text filter. The selected word is ink with a 1 px underline.
+/// The header over the Ambient timeline. With room for it, the date stands in the middle with
+/// the status and filter on its left and the actions on its right. In a pane too narrow for
+/// that, such as beside a full deck, the date and the actions share the first row and the status
+/// and the filter share one below, so nothing in it is ever squeezed.
+///
+/// One layout rather than two arrangements to pick from: the search field keeps its focus when
+/// the header changes between them.
+struct AmbientHeaderLayout: Layout {
+    enum Part: LayoutValueKey {
+        case date, stats, status, filter, actions, chip
+        static let defaultValue: Part = .date
+    }
+
+    /// Kept clear around the date in the wide arrangement.
+    var gap: CGFloat = 10
+    /// How far the side columns hang below the top of the date in the wide arrangement.
+    var sideTop: CGFloat = 15
+    var dateSpacing: CGFloat = 2
+
+    private static let rowGap: CGFloat = 6
+    private static let columnSpacing: CGFloat = 5
+
+    struct Placement {
+        var part: Part
+        var frame: CGRect
+    }
+
+    struct Arrangement {
+        var isWide: Bool
+        var placements: [Placement]
+        var height: CGFloat
+    }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let width = proposal.replacingUnspecifiedDimensions(by: CGSize(width: 480, height: 0)).width
+        return CGSize(width: width, height: arrange(width: width, subviews: subviews).height)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        for item in arrange(width: bounds.width, subviews: subviews).placements {
+            subviews.first { $0[Part.self] == item.part }?.place(
+                at: CGPoint(x: bounds.minX + item.frame.minX, y: bounds.minY + item.frame.minY),
+                proposal: ProposedViewSize(item.frame.size))
+        }
+    }
+
+    private func arrange(width: CGFloat, subviews: Subviews) -> Arrangement {
+        Self.arrange(
+            width: width, gap: gap, sideTop: sideTop, dateSpacing: dateSpacing
+        ) { part, proposed in
+            subviews.first { $0[Part.self] == part }?
+                .sizeThatFits(ProposedViewSize(width: proposed, height: nil)) ?? .zero
+        }
+    }
+
+    /// `measure` gives a part's size for a width: `0` for the least it can do with, `nil` for all it
+    /// would like.
+    static func arrange(
+        width: CGFloat, gap: CGFloat, sideTop: CGFloat, dateSpacing: CGFloat,
+        measure: (Part, CGFloat?) -> CGSize
+    ) -> Arrangement {
+        let date = measure(.date, nil), stats = measure(.stats, nil), filter = measure(.filter, nil)
+        let side = (width - max(date.width, stats.width)) / 2 - gap
+        let left = max(measure(.status, 0).width, filter.width)
+        let right = max(measure(.actions, 0).width, measure(.chip, nil).width)
+        var placed: [Placement] = []
+        func put(_ part: Part, _ x: CGFloat, _ y: CGFloat, _ size: CGSize) {
+            placed.append(Placement(part: part, frame: CGRect(origin: CGPoint(x: x, y: y), size: size)))
+        }
+
+        if max(left, right) <= side {
+            put(.date, (width - date.width) / 2, 0, date)
+            put(.stats, (width - stats.width) / 2, date.height + dateSpacing, stats)
+            let status = measure(.status, side), actions = measure(.actions, side)
+            put(.status, 0, sideTop, status)
+            put(.filter, 0, sideTop + status.height + columnSpacing, filter)
+            put(.actions, width - actions.width, sideTop, actions)
+            let chip = measure(.chip, side)
+            put(.chip, width - chip.width, sideTop + actions.height + columnSpacing, chip)
+            let height = placed.map(\.frame.maxY).max() ?? 0
+            return Arrangement(isWide: true, placements: placed, height: height)
+        }
+
+        let actions = measure(.actions, max(0, width - date.width - gap))
+        let top = max(date.height, actions.height)
+        put(.date, 0, (top - date.height) / 2, date)
+        put(.actions, width - actions.width, (top - actions.height) / 2, actions)
+        var y = top + rowGap - 2
+        let chip = measure(.chip, width)
+        let room = stats.width + (chip.width > 0 ? gap + chip.width : 0)
+        let statsLine = CGSize(width: min(stats.width, width), height: stats.height)
+        if room <= width {
+            let row = max(stats.height, chip.height)
+            put(.stats, 0, y + (row - stats.height) / 2, statsLine)
+            put(.chip, width - chip.width, y + (row - chip.height) / 2, chip)
+            y += row + rowGap
+        } else {
+            put(.stats, 0, y, statsLine)
+            y += stats.height + columnSpacing
+            put(.chip, 0, y, chip)
+            y += chip.height + rowGap
+        }
+        let status = measure(.status, max(0, width - filter.width - gap))
+        let row = max(status.height, filter.height)
+        put(.status, 0, y + (row - status.height) / 2, status)
+        put(.filter, width - filter.width, y + (row - filter.height) / 2, filter)
+        return Arrangement(isWide: false, placements: placed, height: y + row)
+    }
+}
+
 struct AmbientFilterToggle: View {
     let title: String
     let count: Int?
@@ -1589,6 +1701,7 @@ struct AmbientFilterToggle: View {
                 }
             }
             .foregroundStyle(selected ? Color.primary : (hovering ? Color.primary.opacity(0.8) : Color.secondary))
+            .onOneLine()
             .padding(.bottom, 3)
             .overlay(alignment: .bottom) {
                 Rectangle().fill(selected ? Color.primary : Color.clear).frame(height: 1)

@@ -376,6 +376,7 @@ struct QuickCapturePanelView: View {
                     camera.mode = mode
                 } label: {
                     Text(mode.rawValue)
+                        .onOneLine()
                         .font(.deckUI(11.5, selected ? .semibold : .medium))
                         .foregroundStyle(selected ? deck.ink : deck.engrave)
                         .padding(.horizontal, 13)

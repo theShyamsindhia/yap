@@ -359,6 +359,7 @@ struct MeetingMultitrackTimeline: View {
                     audioPlayer.cyclePlaybackRate()
                 } label: {
                     Text(rateLabel)
+                        .onOneLine()
                         .font(.system(size: 9.5, weight: .semibold).monospacedDigit())
                         .foregroundStyle(audioPlayer.playbackRate == 1.0 ? .secondary : Palette.accent)
                         .padding(.horizontal, 5.5)
@@ -387,12 +388,18 @@ struct MeetingMultitrackTimeline: View {
                                 .scaleEffect(0.65)
                                 .frame(width: 10, height: 10)
                             Text("Voices \(Int((audioPlayer.voiceIsolationProgress * 100).rounded()))%")
+                                .onOneLine()
                                 .font(.system(size: 9.5, weight: .semibold).monospacedDigit())
                         } else {
                             Image(systemName: "waveform.and.person.filled")
                                 .font(.system(size: 9, weight: .semibold))
-                            Text(audioPlayer.voiceIsolationEnabled ? "Voices Only" : "Isolate Voices")
-                                .font(.system(size: 9.5, weight: .semibold))
+                            // Only the glyph in a narrow pane; its colour says whether it is on.
+                            ViewThatFits(in: .horizontal) {
+                                Text(audioPlayer.voiceIsolationEnabled ? "Voices Only" : "Isolate Voices")
+                                    .font(.system(size: 9.5, weight: .semibold))
+                                    .fixedSize()
+                                Color.clear.frame(width: 0, height: 1)
+                            }
                         }
                     }
                     .foregroundStyle(
@@ -421,6 +428,7 @@ struct MeetingMultitrackTimeline: View {
                     )
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel(audioPlayer.voiceIsolationEnabled ? "Voices Only" : "Isolate Voices")
                 .disabled(audioPlayer.isIsolatingVoices)
                 .help(
                     audioPlayer.isIsolatingVoices
@@ -1046,14 +1054,20 @@ struct MeetingMultitrackTimeline: View {
             .layoutPriority(1)
             .help(isUnnamed ? "Unnamed speaker — click to assign a name\n\(tooltip)" : "Click to rename or open speaker profile\n\(tooltip)")
 
-            if let channelTag {
-                Text(channelTag)
-                    .font(.system(size: 9))
-                    .foregroundStyle(.tertiary)
-                    .fixedSize()
+            // The track's name gives way to a longer speaker name, which would push the row out of
+            // its column.
+            ViewThatFits(in: .horizontal) {
+                if let channelTag {
+                    HStack(spacing: 0) {
+                        Text(channelTag)
+                            .font(.system(size: 9))
+                            .foregroundStyle(.tertiary)
+                            .fixedSize()
+                        Spacer(minLength: 2)
+                    }
+                }
+                Spacer(minLength: 0)
             }
-
-            Spacer(minLength: 2)
 
             if audioPlayer.isAvailable {
                 let muteRed = Color(red: 0.88, green: 0.30, blue: 0.30)

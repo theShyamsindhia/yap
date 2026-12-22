@@ -473,6 +473,7 @@ struct QuickRecapPanelView: View {
                     model.onSelectWindow?(option)
                 } label: {
                     Text(option.shortLabel)
+                        .onOneLine()
                         .font(.system(size: 11, weight: selected ? .semibold : .medium))
                         .foregroundStyle(selected ? (scheme == .dark ? .white : .primary) : .secondary)
                         .padding(.horizontal, 8)

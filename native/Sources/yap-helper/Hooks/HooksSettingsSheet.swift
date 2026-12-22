@@ -291,6 +291,7 @@ struct HooksManagerSheet: View {
                 }
                 Spacer(minLength: 4)
                 Text(status == .invalidSeal ? "Changed since approval" : "New")
+                    .onOneLine()
                     .font(.system(size: 10, weight: .medium))
                     .foregroundStyle(Palette.accent)
                     .padding(.horizontal, 6)
@@ -521,6 +522,7 @@ struct HooksManagerSheet: View {
                         .lineLimit(1)
                     if run.isTestRun {
                         Text("test")
+                            .onOneLine()
                             .font(.system(size: 9.5, weight: .medium))
                             .foregroundStyle(.secondary)
                             .padding(.horizontal, 4)
@@ -528,6 +530,7 @@ struct HooksManagerSheet: View {
                     }
                     Spacer(minLength: 4)
                     Text(run.status.label)
+                        .onOneLine()
                         .font(.system(size: 10.5))
                         .foregroundStyle(run.status.isFailure ? Palette.accent : Color.secondary)
                     Text(

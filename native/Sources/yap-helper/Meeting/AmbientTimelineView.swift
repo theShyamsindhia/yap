@@ -102,9 +102,6 @@ struct AmbientTimelineView: View {
     static let railCenterX: CGFloat = timeWidth + railColumnWidth / 2
     /// Leading edge of the content column.
     private static let railX: CGFloat = timeWidth + railColumnWidth
-    /// Width kept clear in the middle of the header for the centered date stack.
-    private static let centerReserve: CGFloat = 236
-    private static let centerReserveWithSleeve: CGFloat = 276
 
     /// Tests bring a `playback` they can watch, and a `vaultBackend` that asks for no Touch ID.
     init(
@@ -817,20 +814,36 @@ struct AmbientTimelineView: View {
     // MARK: Header ("Sleeve with the date" — Approved Layout)
 
     /// Centered date stack (with frameless 48×48 sleeve beside Today / Dec 10),
-    /// live status + filter on the left, and actions on the right.
+    /// live status + filter on the left, and actions on the right. `AmbientHeaderLayout` puts the
+    /// status and filter on a row of their own when the pane is too narrow for all of it.
     private func header(items: [AmbientTimelineItem], dayMoments: [AmbientTimelineMoment]) -> some View {
         let showsSleeve = shouldShowDaySleeve(dayMoments: dayMoments)
-        let reserve = showsSleeve ? Self.centerReserveWithSleeve : Self.centerReserve
-        return ZStack(alignment: .top) {
-            centerStack(items: items, dayMoments: dayMoments, showsSleeve: showsSleeve, reserve: reserve)
-            HStack(alignment: .top, spacing: 0) {
-                leftSlot
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                Color.clear.frame(width: reserve, height: 1)
-                rightSlot
-                    .frame(maxWidth: .infinity, alignment: .trailing)
+        let peers = effectiveMutedPeerSummaries
+        return AmbientHeaderLayout(sideTop: showsSleeve ? 13 : 15, dateSpacing: showsSleeve ? 4 : 2) {
+            dateStack(items: items, dayMoments: dayMoments, showsSleeve: showsSleeve)
+                .layoutValue(key: AmbientHeaderLayout.Part.self, value: .date)
+            Text(filter == .saved ? savedStatsLine : statsLine(page.day == selectedDay ? page.stats : AmbientDayStats()))
+                .font(.system(size: 10.5).monospacedDigit())
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .layoutValue(key: AmbientHeaderLayout.Part.self, value: .stats)
+            liveStatus
+                .lineLimit(1)
+                .frame(height: 20)
+                .layoutValue(key: AmbientHeaderLayout.Part.self, value: .status)
+            HStack(spacing: 14) {
+                AmbientFilterToggle(title: "All", count: nil, selected: filter == .all) { setFilter(.all) }
+                AmbientFilterToggle(title: "Saved", count: savedCount, selected: filter == .saved) { setFilter(.saved) }
             }
-            .padding(.top, showsSleeve ? 13 : 15)
+            .layoutValue(key: AmbientHeaderLayout.Part.self, value: .filter)
+            headerActions
+                .frame(height: 20)
+                .layoutValue(key: AmbientHeaderLayout.Part.self, value: .actions)
+            if !peers.isEmpty {
+                AmbientMutedPeersHeaderChip(peers: peers)
+                    .frame(height: 17)
+                    .layoutValue(key: AmbientHeaderLayout.Part.self, value: .chip)
+            }
         }
     }
 
@@ -840,11 +853,10 @@ struct AmbientTimelineView: View {
         return activeDayCoverImage != nil || store.imageModelAvailable || store.ambientPreview?.coverImageURL != nil
     }
 
-    private func centerStack(
+    private func dateStack(
         items: [AmbientTimelineItem],
         dayMoments: [AmbientTimelineMoment],
-        showsSleeve: Bool,
-        reserve: CGFloat
+        showsSleeve: Bool
     ) -> some View {
         let showsSaved = filter == .saved
         let fallbackGradient = fallbackBrief.map { CoverFallbackGradient.colors(forBrief: $0) }
@@ -855,79 +867,73 @@ struct AmbientTimelineView: View {
 
         return Group {
             if showsSleeve && !showsSaved {
-                VStack(spacing: 4) {
-                    HStack(spacing: 6) {
-                        dayStepButton(symbol: "chevron.left", target: previousDay, help: "Earlier day")
+                HStack(spacing: 6) {
+                    dayStepButton(symbol: "chevron.left", target: previousDay, help: "Earlier day")
 
-                        Button {
-                            showDayCoverPopover.toggle()
-                        } label: {
-                            FramelessAlbumSleeve(
-                                image: activeDayCoverImage,
-                                palette: activeDayPalette,
-                                fallbackColors: fallbackGradient,
-                                size: 44,
-                                cornerRadius: 7,
-                                glowStyle: .ambientSmall,
-                                isGenerating: isGeneratingDayCover,
-                                imageRevision: dayCoverRevision
-                            )
-                            // Aspect-fill crops the landscape art visually, but its hit area
-                            // otherwise extends across the adjacent Earlier day button.
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .help("Open \(dayLabel) cover")
-                        .accessibilityLabel("Open \(dayLabel) cover")
-                        .popover(isPresented: $showDayCoverPopover, arrowEdge: .bottom) {
-                            CoverArtPopover(
-                                image: activeDayCoverImage,
-                                fallbackColors: fallbackGradient,
-                                captionLine: activeDayCaptionLine.isEmpty
-                                    ? (fallbackBrief?.line ?? dayLabel)
-                                    : activeDayCaptionLine,
-                                accentColor: dayAccent,
-                                suggestedSaveName: "yap-day-\(dayID).png",
-                                versions: dayCoverManifest?.versions ?? [],
-                                activeVersion: dayCoverManifest?.activeVersion,
-                                versionDirectory: LocalImageGenerator.ambientCoversDirectory,
-                                isRegenerating: isGeneratingDayCover,
-                                canRegenerate: store.imageModelAvailable && store.ambientPreview == nil,
-                                isLandscape: true,
-                                onSelectVersion: { entry in
-                                    selectDayCoverVersion(entry, dayKey: dayID)
-                                },
-                                onRegenerate: {
-                                    regenerateDayCoverManually(items: items, dayMoments: dayMoments)
-                                }
-                            )
-                        }
-
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(dayKicker(selectedDay))
-                                .font(.system(size: 11, weight: .medium))
-                                .foregroundStyle(calendar.isDateInToday(selectedDay) ? Palette.accent : Color.secondary)
-                            Text(dayLabel)
-                                .font(.system(size: 17, weight: .semibold))
-                                .tracking(-0.17)
-                                .foregroundStyle(.primary)
-                                .lineLimit(1)
-                                .fixedSize()
-                        }
-                        .padding(.leading, 4)
-
-                        dayStepButton(symbol: "chevron.right", target: nextDay, help: "Later day")
+                    Button {
+                        showDayCoverPopover.toggle()
+                    } label: {
+                        FramelessAlbumSleeve(
+                            image: activeDayCoverImage,
+                            palette: activeDayPalette,
+                            fallbackColors: fallbackGradient,
+                            size: 44,
+                            cornerRadius: 7,
+                            glowStyle: .ambientSmall,
+                            isGenerating: isGeneratingDayCover,
+                            imageRevision: dayCoverRevision
+                        )
+                        // Aspect-fill crops the landscape art visually, but its hit area
+                        // otherwise extends across the adjacent Earlier day button.
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help("Open \(dayLabel) cover")
+                    .accessibilityLabel("Open \(dayLabel) cover")
+                    .popover(isPresented: $showDayCoverPopover, arrowEdge: .bottom) {
+                        CoverArtPopover(
+                            image: activeDayCoverImage,
+                            fallbackColors: fallbackGradient,
+                            captionLine: activeDayCaptionLine.isEmpty
+                                ? (fallbackBrief?.line ?? dayLabel)
+                                : activeDayCaptionLine,
+                            accentColor: dayAccent,
+                            suggestedSaveName: "yap-day-\(dayID).png",
+                            versions: dayCoverManifest?.versions ?? [],
+                            activeVersion: dayCoverManifest?.activeVersion,
+                            versionDirectory: LocalImageGenerator.ambientCoversDirectory,
+                            isRegenerating: isGeneratingDayCover,
+                            canRegenerate: store.imageModelAvailable && store.ambientPreview == nil,
+                            isLandscape: true,
+                            onSelectVersion: { entry in
+                                selectDayCoverVersion(entry, dayKey: dayID)
+                            },
+                            onRegenerate: {
+                                regenerateDayCoverManually(items: items, dayMoments: dayMoments)
+                            }
+                        )
                     }
 
-                    Text(statsLine(page.day == selectedDay ? page.stats : AmbientDayStats()))
-                        .font(.system(size: 10.5).monospacedDigit())
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .frame(maxWidth: reserve - 8)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(dayKicker(selectedDay))
+                            .onOneLine()
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(calendar.isDateInToday(selectedDay) ? Palette.accent : Color.secondary)
+                        Text(dayLabel)
+                            .font(.system(size: 17, weight: .semibold))
+                            .tracking(-0.17)
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                            .fixedSize()
+                    }
+                    .padding(.leading, 4)
+
+                    dayStepButton(symbol: "chevron.right", target: nextDay, help: "Later day")
                 }
             } else {
                 VStack(spacing: 2) {
                     Text(showsSaved ? "Saved" : dayKicker(selectedDay))
+                        .onOneLine()
                         .font(.system(size: 11, weight: .medium))
                         .foregroundStyle(showsSaved || calendar.isDateInToday(selectedDay) ? Palette.accent : Color.secondary)
                     HStack(spacing: 4) {
@@ -944,11 +950,6 @@ struct AmbientTimelineView: View {
                         }
                     }
                     .frame(height: 24)
-                    Text(showsSaved ? savedStatsLine : statsLine(page.day == selectedDay ? page.stats : AmbientDayStats()))
-                        .font(.system(size: 10.5).monospacedDigit())
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .frame(maxWidth: reserve - 8)
                 }
             }
         }
@@ -1334,30 +1335,28 @@ struct AmbientTimelineView: View {
         }
     }
 
-    // MARK: Header · left (live status + filter)
+    // MARK: Header · live status
 
-    private var leftSlot: some View {
-        VStack(alignment: .leading, spacing: 5) {
-            liveStatus
-                .lineLimit(1)
-                .frame(height: 20)
-            HStack(spacing: 14) {
-                AmbientFilterToggle(title: "All", count: nil, selected: filter == .all) { setFilter(.all) }
-                AmbientFilterToggle(title: "Saved", count: savedCount, selected: filter == .saved) { setFilter(.saved) }
-            }
+    /// The status in full where it fits, else without its detail. Never cut short: the tooltip
+    /// keeps what was left out.
+    private var liveStatus: some View {
+        ViewThatFits(in: .horizontal) {
+            liveStatus(detailed: true).fixedSize()
+            liveStatus(detailed: false).fixedSize()
         }
     }
 
     @ViewBuilder
-    private var liveStatus: some View {
+    private func liveStatus(detailed: Bool) -> some View {
         let pending = snap.pendingSlicesCount
         switch snap.phase {
         case .capturingEpisode:
             HStack(spacing: 7) {
                 AmbientCaret(animate: !reduceMotion)
                 AmbientLiveCapturingTitle(capturingStartedAt: snap.capturingStartedAt)
-                if pending > 0 { statusDetail("transcribing \(pending)") }
+                if pending > 0, detailed { statusDetail("transcribing \(pending)") }
             }
+            .help(pending > 0 ? "Transcribing \(pending) clip\(pending == 1 ? "" : "s")" : "")
         case .pausedForManualMeeting:
             Button {
                 store.selectedTab = .home
@@ -1366,7 +1365,7 @@ struct AmbientTimelineView: View {
             } label: {
                 HStack(spacing: 7) {
                     statusDot(store.isMeetingPaused ? Color.secondary.opacity(0.6) : Palette.accent.opacity(0.75))
-                    statusTitle(pausedMeetingTitle)
+                    statusTitle(detailed ? pausedMeetingTitle : "Paused · Recording")
                 }
                 .contentShape(Rectangle())
             }
@@ -1381,40 +1380,30 @@ struct AmbientTimelineView: View {
             HStack(spacing: 7) {
                 statusRing
                 statusTitle("Paused")
-                statusDetail("lid closed")
+                if detailed { statusDetail("lid closed") }
             }
             .help(snap.routeReason)
         case .sleeping:
             HStack(spacing: 7) {
                 statusRing
                 statusTitle("Sleeping")
-                statusDetail("mic closed")
+                if detailed { statusDetail("mic closed") }
             }
+            .help("The mic is closed")
         case .finalizing(let remaining):
             HStack(spacing: 7) {
                 statusDot(Palette.accent.opacity(0.75))
                 statusTitle(finalizingTitle(max(remaining, pending)), monospacedDigits: true)
-                statusDetail("mic closed")
+                if detailed { statusDetail("mic closed") }
             }
+            .help("The mic is closed")
         case .idleListening:
             let route = AmbientFormat.compactRoute(snap.routeReason)
-            let title = pending > 0 ? finalizingTitle(pending) : "Listening"
-            // The mic name is dropped whole, never truncated to a stub, when the slot is narrow.
-            ViewThatFits(in: .horizontal) {
-                if !route.isEmpty, route != "Listening quietly" {
-                    HStack(spacing: 7) {
-                        statusDot(Color.green.opacity(0.85))
-                        statusTitle(title, monospacedDigits: true)
-                        statusDetail(route)
-                        finalizeErrorMark
-                    }
-                    .fixedSize()
-                }
-                HStack(spacing: 7) {
-                    statusDot(Color.green.opacity(0.85))
-                    statusTitle(title, monospacedDigits: true)
-                    finalizeErrorMark
-                }
+            HStack(spacing: 7) {
+                statusDot(Color.green.opacity(0.85))
+                statusTitle(pending > 0 ? finalizingTitle(pending) : "Listening", monospacedDigits: true)
+                if detailed, !route.isEmpty, route != "Listening quietly" { statusDetail(route) }
+                finalizeErrorMark
             }
             .help(snap.routeReason)
         case .off:
@@ -1425,8 +1414,9 @@ struct AmbientTimelineView: View {
                 } else {
                     statusTitle("Mic closed")
                 }
-                statusDetail("Ambient is off")
+                if detailed { statusDetail("Ambient is off") }
             }
+            .help("Ambient is off")
         }
     }
 
@@ -1443,14 +1433,12 @@ struct AmbientTimelineView: View {
         Text(text)
             .font(monospacedDigits ? .system(size: 11.5, weight: .medium).monospacedDigit() : .system(size: 11.5, weight: .medium))
             .foregroundStyle(.primary)
-            .layoutPriority(1)
     }
 
     private func statusDetail(_ text: String) -> some View {
         Text("· \(text)")
             .font(.system(size: 11))
             .foregroundStyle(.tertiary)
-            .truncationMode(.tail)
     }
 
     @ViewBuilder
@@ -1481,7 +1469,7 @@ struct AmbientTimelineView: View {
         }
     }
 
-    // MARK: Header · right (actions or search in row 1, muted-peer chip in row 2)
+    // MARK: Header · actions or search, and who muted themselves
 
     private var effectiveMutedPeerSummaries: [AmbientMutedPeerSummary] {
         if !store.activeAmbientMutedPeerSummaries.isEmpty {
@@ -1497,22 +1485,14 @@ struct AmbientTimelineView: View {
     }
 
     @ViewBuilder
-    private var rightSlot: some View {
-        VStack(alignment: .trailing, spacing: 5) {
-            Group {
-                if searchOpen {
-                    searchField
-                } else {
-                    ViewThatFits(in: .horizontal) {
-                        actions(compact: false)
-                        actions(compact: true)
-                    }
-                }
+    private var headerActions: some View {
+        if searchOpen {
+            searchField
+        } else {
+            ViewThatFits(in: .horizontal) {
+                actions(compact: false)
+                actions(compact: true)
             }
-            .frame(height: 20)
-
-            AmbientMutedPeersHeaderChip(peers: effectiveMutedPeerSummaries)
-                .frame(height: 17)
         }
     }
 
@@ -1606,7 +1586,7 @@ struct AmbientTimelineView: View {
             .help("Close search")
             .accessibilityLabel("Close search")
         }
-        .frame(maxWidth: 230)
+        .frame(minWidth: 120, maxWidth: 230)
         .padding(.bottom, 3)
         .overlay(alignment: .bottom) {
             Rectangle()
@@ -1899,52 +1879,13 @@ struct AmbientTimelineView: View {
         } content: {
             VStack(alignment: .leading, spacing: 4) {
                 VStack(alignment: .leading, spacing: 3) {
-                    HStack(alignment: .firstTextBaseline, spacing: 6) {
-                        Button { toggle(m) } label: {
-                            HStack(spacing: 6) {
-                                if let mood {
-                                    Circle()
-                                        .fill(VibePalette.mood(mood, scheme))
-                                        .frame(width: 5.5, height: 5.5)
-                                        .help("Mostly \(mood.label.lowercased())")
-                                        .accessibilityLabel("Mostly \(mood.label.lowercased())")
-                                }
-                                Text(doc.map { $0.title.hasPrefix("Ambient — ") || $0.title.isEmpty ? "Conversation" : $0.title } ?? displayTitle(m.record))
-                                    .font(.system(size: 12.5, weight: .semibold))
-                                    .foregroundStyle(.primary)
-                                    .lineLimit(1)
-                                if m.record.isPinned {
-                                    Image(systemName: "bookmark.fill")
-                                        .font(.system(size: 8.5))
-                                        .foregroundStyle(.secondary)
-                                        .help("Saved")
-                                        .accessibilityLabel("Saved")
-                                }
-                                Spacer(minLength: 8)
-                            }
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityHint(isLocked ? "Unlocks this moment with Touch ID" : (expanded ? "Collapses this moment" : "Expands this moment"))
-
-                        if isLocked {
-                            HStack(spacing: 6) {
-                                if m.durationSeconds > 0 {
-                                    Text(AmbientFormat.duration(m.durationSeconds))
-                                        .font(.system(size: 10).monospacedDigit())
-                                        .foregroundStyle(.secondary)
-                                }
-                                if unlockingId == m.id {
-                                    ProgressView().controlSize(.mini).scaleEffect(0.7)
-                                } else {
-                                    Image(systemName: "touchid")
-                                        .font(.system(size: 10.5))
-                                        .foregroundStyle(Palette.accent)
-                                }
-                            }
-                        } else {
-                            metaLine(m, doc: doc, quotes: quotes, photoCount: momentPhotos.count)
-                        }
+                    // A narrow pane drops the names, which the open moment has too, before it
+                    // cuts into the title.
+                    ViewThatFits(in: .horizontal) {
+                        momentHeadline(m, doc: doc, quotes: quotes, mood: mood, photoCount: momentPhotos.count,
+                                       isLocked: isLocked, expanded: expanded, brief: false)
+                        momentHeadline(m, doc: doc, quotes: quotes, mood: mood, photoCount: momentPhotos.count,
+                                       isLocked: isLocked, expanded: expanded, brief: true)
                     }
                     Button { toggle(m) } label: {
                         if isLocked {
@@ -2083,11 +2024,68 @@ struct AmbientTimelineView: View {
         }
     }
 
+    /// What a title keeps for itself before the line about it is shortened.
+    private static let titleRoom: CGFloat = 96
+
+    private func momentHeadline(
+        _ m: AmbientTimelineMoment, doc: MeetingTranscriptDocument?, quotes: [MeetingMoment], mood: MeetingEmotion?,
+        photoCount: Int, isLocked: Bool, expanded: Bool, brief: Bool
+    ) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 6) {
+            Button { toggle(m) } label: {
+                HStack(spacing: 6) {
+                    if let mood {
+                        Circle()
+                            .fill(VibePalette.mood(mood, scheme))
+                            .frame(width: 5.5, height: 5.5)
+                            .help("Mostly \(mood.label.lowercased())")
+                            .accessibilityLabel("Mostly \(mood.label.lowercased())")
+                    }
+                    Text(doc.map { $0.title.hasPrefix("Ambient — ") || $0.title.isEmpty ? "Conversation" : $0.title } ?? displayTitle(m.record))
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                        .frame(idealWidth: Self.titleRoom, alignment: .leading)
+                    if m.record.isPinned {
+                        Image(systemName: "bookmark.fill")
+                            .font(.system(size: 8.5))
+                            .foregroundStyle(.secondary)
+                            .help("Saved")
+                            .accessibilityLabel("Saved")
+                    }
+                    Spacer(minLength: 8)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityHint(isLocked ? "Unlocks this moment with Touch ID" : (expanded ? "Collapses this moment" : "Expands this moment"))
+
+            if isLocked {
+                HStack(spacing: 6) {
+                    if m.durationSeconds > 0 {
+                        Text(AmbientFormat.duration(m.durationSeconds))
+                            .font(.system(size: 10).monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                    if unlockingId == m.id {
+                        ProgressView().controlSize(.mini).scaleEffect(0.7)
+                    } else {
+                        Image(systemName: "touchid")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(Palette.accent)
+                    }
+                }
+            } else {
+                metaLine(m, doc: doc, quotes: quotes, photoCount: photoCount, brief: brief)
+            }
+        }
+    }
+
     /// `4m · Pooja, Speaker 3, You · 2 quotes` plus up to three quiet sound glyphs
     /// (`4 speakers · Raj, Bishal +2` past three). Unnamed speakers and unsure `Mayank ?`
-    /// guesses are dotted-underlined and open the naming popover.
+    /// guesses are dotted-underlined and open the naming popover. `brief` leaves the names out.
     private func metaLine(
-        _ m: AmbientTimelineMoment, doc: MeetingTranscriptDocument?, quotes: [MeetingMoment], photoCount: Int = 0
+        _ m: AmbientTimelineMoment, doc: MeetingTranscriptDocument?, quotes: [MeetingMoment], photoCount: Int = 0, brief: Bool = false
     ) -> some View {
         let font = Font.system(size: 10).monospacedDigit()
         let speakers = doc == nil ? [] : (rowInfo[m.id]?.speakers ?? [])
@@ -2099,7 +2097,9 @@ struct AmbientTimelineView: View {
         let directory = URL(fileURLWithPath: m.record.directoryPath, isDirectory: true)
         return HStack(alignment: .firstTextBaseline, spacing: 0) {
             Text(AmbientFormat.duration(m.durationSeconds))
-            if !shown.isEmpty {
+            if brief {
+                EmptyView()
+            } else if !shown.isEmpty {
                 Text(" · ")
                 if summary.overflow > 0, let countLabel = summary.countLabel { Text(countLabel + " · ") }
                 ForEach(Array(shown.enumerated()), id: \.element.id) { idx, speaker in
@@ -2132,7 +2132,7 @@ struct AmbientTimelineView: View {
             if photoCount > 0 {
                 Text(" · \(photoCount) photo\(photoCount == 1 ? "" : "s")")
             }
-            if doc != nil, let mutedSuffix = rowInfo[m.id]?.muted {
+            if !brief, doc != nil, let mutedSuffix = rowInfo[m.id]?.muted {
                 Text(" · \(mutedSuffix)")
             }
             if !glyphs.isEmpty {
@@ -2409,7 +2409,17 @@ struct AmbientTimelineView: View {
                 .padding(.top, 1)
                 .frame(maxHeight: .infinity, alignment: .top)
         } content: {
-            HStack(alignment: .firstTextBaseline, spacing: 6) {
+            ViewThatFits(in: .horizontal) {
+                meetingLine(rec, title: title, meta: meta.joined(separator: " · "), saysRecorded: true)
+                meetingLine(rec, title: title, meta: meta.joined(separator: " · "), saysRecorded: false)
+                meetingLine(rec, title: title, meta: meta[0], saysRecorded: false)
+            }
+        }
+    }
+
+    private func meetingLine(_ rec: MeetingSessionRecord, title: String, meta: String, saysRecorded: Bool) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 6) {
+            if saysRecorded {
                 Text("Recorded in meeting")
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
@@ -2417,23 +2427,25 @@ struct AmbientTimelineView: View {
                 Text("·")
                     .font(.system(size: 11))
                     .foregroundStyle(.tertiary)
-                Text("“\(title.isEmpty ? "Untitled meeting" : title)”")
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(.primary.opacity(0.8))
-                    .truncationMode(.tail)
-                Spacer(minLength: 8)
-                Text(meta.joined(separator: " · "))
-                    .font(.system(size: 10).monospacedDigit())
-                    .foregroundStyle(.tertiary)
-                    .fixedSize()
-                Button("Open →") { store.openMeetingDetail(id: rec.id) }
-                    .buttonStyle(TimelineActionStyle())
-                    .padding(.leading, 4)
-                    .help("Open this meeting")
-                    .accessibilityLabel("Open meeting \(title)")
             }
-            .lineLimit(1)
+            Text("“\(title.isEmpty ? "Untitled meeting" : title)”")
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(.primary.opacity(0.8))
+                .truncationMode(.tail)
+                .frame(idealWidth: 130, alignment: .leading)
+                .help(saysRecorded ? "" : "Recorded in meeting")
+            Spacer(minLength: 8)
+            Text(meta)
+                .font(.system(size: 10).monospacedDigit())
+                .foregroundStyle(.tertiary)
+                .fixedSize()
+            Button("Open →") { store.openMeetingDetail(id: rec.id) }
+                .buttonStyle(TimelineActionStyle())
+                .padding(.leading, 4)
+                .help("Open this meeting")
+                .accessibilityLabel("Open meeting \(title)")
         }
+        .lineLimit(1)
     }
 
     // MARK: Saved shelf

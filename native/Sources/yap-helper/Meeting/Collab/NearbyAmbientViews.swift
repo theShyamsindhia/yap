@@ -312,14 +312,17 @@ struct NearbyAmbientStatusRail: View {
                     .lineLimit(1)
             } else if listener.isPendingMute {
                 Text("· muting…")
+                    .lineLimit(1)
                     .font(.system(size: 10.5))
                     .foregroundStyle(.secondary)
             } else if listener.isConfirmedMuted {
                 Text("· muted · \(NearbyAmbientCopy.scopeLabel(listener.muteScope))")
+                    .lineLimit(1)
                     .font(.system(size: 10.5))
                     .foregroundStyle(.secondary)
             } else {
                 Text("· listening since \(NearbyAmbientCopy.shortTime(listener.firstSeenAt))")
+                    .lineLimit(1)
                     .font(.system(size: 10.5))
                     .foregroundStyle(.secondary)
             }
@@ -351,6 +354,7 @@ struct NearbyAmbientStatusRail: View {
                 Image(systemName: "checkmark")
                     .font(.system(size: 9, weight: .semibold))
                 Text("Erased 5m")
+                    .onOneLine()
                     .font(.system(size: 11, weight: .medium))
             }
             .foregroundStyle(NearbyAmbientCopy.emerald(scheme))
@@ -369,6 +373,7 @@ struct NearbyAmbientStatusRail: View {
                 store.requestMuteSelfFromAmbient(peerIds: peerIds)
             } label: {
                 Text(label)
+                    .onOneLine()
                     .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(.primary)
                     .padding(.horizontal, 8)
@@ -425,6 +430,7 @@ struct NearbyAmbientStatusRail: View {
     private func railAction(_ title: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Text(title)
+                .onOneLine()
                 .font(.system(size: 11, weight: .medium))
                 .foregroundStyle(.secondary)
                 .padding(.horizontal, 5)
@@ -490,14 +496,20 @@ private struct NearbyRailTextButtonStyle: ButtonStyle {
 /// nearby Ambient listeners are still active. Clicking restores the full status rail.
 struct NearbyAmbientTitleBarChip: View {
     @ObservedObject var store: AppStore
+    /// Only the mark and a count, for a narrow window. The tooltip says the rest.
+    var compact = false
     @Environment(\.colorScheme) private var scheme
     @State private var hovering = false
+
+    static func isShown(_ store: AppStore) -> Bool {
+        store.nearbyAmbientRailHidden && !store.nearbyAmbientListeners.isEmpty
+    }
 
     private var listeners: [NearbyAmbientListener] { store.nearbyAmbientListeners }
     private var allMuted: Bool { !listeners.isEmpty && listeners.allSatisfy(\.isConfirmedMuted) }
 
     var body: some View {
-        if store.nearbyAmbientRailHidden, !listeners.isEmpty {
+        if Self.isShown(store) {
             Button {
                 withAnimation(.easeOut(duration: 0.16)) {
                     store.revealNearbyAmbientRail()
@@ -513,10 +525,10 @@ struct NearbyAmbientTitleBarChip: View {
                             .fill(Palette.accent)
                             .frame(width: 5.5, height: 5.5)
                     }
-                    Text(label)
-                        .font(.system(size: 10.5, weight: .medium))
+                    Text(compact ? "\(listeners.count)" : label)
+                        .font(.system(size: 10.5, weight: .medium).monospacedDigit())
                         .foregroundStyle(.primary.opacity(hovering ? 1 : 0.85))
-                        .lineLimit(1)
+                        .onOneLine()
                 }
                 .padding(.horizontal, 8)
                 .frame(height: 22)
@@ -531,7 +543,7 @@ struct NearbyAmbientTitleBarChip: View {
             }
             .buttonStyle(.plain)
             .onHover { hovering = $0 }
-            .help("Click to show Nearby Ambient controls")
+            .help("\(label) · click to show Nearby Ambient controls")
             .accessibilityLabel("Show nearby ambient status rail")
         }
     }
@@ -882,6 +894,7 @@ struct NearbyAmbientToastView: View {
                             onMute(peerId)
                         } label: {
                             Text("Mute myself")
+                                .onOneLine()
                                 .font(.system(size: 11.5, weight: .semibold))
                                 .foregroundStyle(.white)
                                 .padding(.horizontal, 12)
@@ -894,6 +907,7 @@ struct NearbyAmbientToastView: View {
                             onDismiss()
                         } label: {
                             Text("OK")
+                                .onOneLine()
                                 .font(.system(size: 11.5, weight: .medium))
                                 .foregroundStyle(.secondary)
                                 .padding(.horizontal, 10)
@@ -955,6 +969,7 @@ struct NearbyAmbientToastView: View {
                                 onErase5m(peerId)
                             } label: {
                                 Text("Erase last 5m")
+                                    .onOneLine()
                                     .font(.system(size: 11.5, weight: .medium))
                                     .foregroundStyle(.primary)
                                     .padding(.horizontal, 10)
@@ -969,6 +984,7 @@ struct NearbyAmbientToastView: View {
                             onDismiss()
                         } label: {
                             Text("Done")
+                                .onOneLine()
                                 .font(.system(size: 11.5, weight: .medium))
                                 .foregroundStyle(.secondary)
                                 .padding(.horizontal, 8)

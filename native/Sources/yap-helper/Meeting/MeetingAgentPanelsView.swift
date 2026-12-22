@@ -422,6 +422,7 @@ struct AgentTimestampChip: View {
             }
         } label: {
             Text(label)
+                .onOneLine()
                 .font(.system(size: 10.5, weight: .semibold).monospacedDigit())
                 .foregroundStyle(hovering ? Palette.accent : Palette.ink(scheme).opacity(0.78))
                 .padding(.horizontal, 5.5)

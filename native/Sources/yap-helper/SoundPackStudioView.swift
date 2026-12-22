@@ -182,6 +182,7 @@ struct MacSoundPackStudioView: View {
 
     private func characterBadge(_ text: String, accent: Color, emphasized: Bool) -> some View {
         Text(text)
+            .onOneLine()
             .font(.system(size: 10, weight: .semibold))
             .foregroundStyle(emphasized ? accent : .secondary)
             .padding(.horizontal, 6)
@@ -316,7 +317,7 @@ private struct MacSoundPackCard: View {
 
         Button(action: onSelect) {
             VStack(alignment: .leading, spacing: 6) {
-                HStack(spacing: 6) {
+                HStack(spacing: 2) {
                     ZStack {
                         RoundedRectangle(cornerRadius: 6, style: .continuous)
                             .fill(accent.opacity(isSelected ? (scheme == .dark ? 0.28 : 0.18) : (scheme == .dark ? 0.15 : 0.10)))
@@ -334,6 +335,7 @@ private struct MacSoundPackCard: View {
                             .foregroundStyle(accent)
                     } else {
                         Text(pack.character)
+                            .onOneLine()
                             .font(.system(size: 9.5, weight: .semibold))
                             .foregroundStyle(.secondary)
                             .padding(.horizontal, 5)

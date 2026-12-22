@@ -15,6 +15,7 @@ struct HardwareDeckStylePicker: View {
                 }
             }
         }
+        .fixedSize(horizontal: false, vertical: true)
         .padding(.vertical, 4)
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Hardware deck style")
@@ -39,8 +40,8 @@ private struct HardwareDeckStyleCard: View {
                     Text(style.title)
                         .font(.system(size: 12, weight: .medium))
                         .foregroundStyle(.primary)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.85)
+                        .lineLimit(2, reservesSpace: false)
+                        .fixedSize(horizontal: false, vertical: true)
                     Spacer(minLength: 0)
                     Image(systemName: "checkmark")
                         .font(.system(size: 10.5, weight: .semibold))
@@ -50,7 +51,8 @@ private struct HardwareDeckStyleCard: View {
                 .padding(.horizontal, 2)
             }
             .padding(10)
-            .frame(maxWidth: .infinity, alignment: .leading)
+            // The cards stay the same height when one name needs a second line.
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             .background(
                 shape.fill(Surface.card(scheme).opacity(hovering || selected ? 1 : 0.86))
             )

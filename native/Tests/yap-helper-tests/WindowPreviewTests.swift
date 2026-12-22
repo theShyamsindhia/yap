@@ -1061,13 +1061,13 @@ final class WindowPreviewTests: XCTestCase {
         }
 
         // Resizing wider must keep the detail scroll view spanning the full detail pane width
-        // (1040pt window minus the 168pt subcategory sidebar) so scrolling works in the side margins.
+        // (1040pt window minus the subcategory sidebar) so scrolling works in the side margins.
         window.setContentSize(NSSize(width: 1040, height: 600))
         window.layoutIfNeeded()
         window.displayIfNeeded()
         let wideScrollViews = findScrollViews(hosting.view)
         XCTAssertTrue(
-            wideScrollViews.contains { $0.convert($0.bounds, to: nil).width >= 868 },
+            wideScrollViews.contains { $0.convert($0.bounds, to: nil).width >= 1036 - SettingsSidebarRow.columnWidth },
             "Expected Settings detail NSScrollView to span the full detail pane width"
         )
     }

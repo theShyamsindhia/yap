@@ -170,6 +170,7 @@ struct HomeRecordComposerCard: View {
                         .lineLimit(1)
                     Spacer(minLength: 4)
                     Text("Return")
+                        .onOneLine()
                         .font(.system(size: 11, weight: .semibold))
                         .foregroundStyle(Palette.accent)
                     Image(systemName: "chevron.right")
@@ -378,31 +379,36 @@ struct HomeCompactAmbientBar: View {
                 Button {
                     store.selectedTab = .ambient
                 } label: {
-                    HStack(spacing: 6) {
-                        if isFinalizingOff {
-                            ProgressView().controlSize(.mini).frame(width: 9, height: 9)
-                        } else {
-                            Circle()
-                                .fill(dotColor)
-                                .frame(width: 5.5, height: 5.5)
+                    // Beside a narrow column the arrow is enough; the status is what must be read.
+                    ViewThatFits(in: .horizontal) {
+                        ForEach([true, false], id: \.self) { titled in
+                            HStack(spacing: 6) {
+                                if isFinalizingOff {
+                                    ProgressView().controlSize(.mini).frame(width: 9, height: 9)
+                                } else {
+                                    Circle()
+                                        .fill(dotColor)
+                                        .frame(width: 5.5, height: 5.5)
+                                }
+                                Text("Ambient")
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .foregroundStyle(.primary)
+                                    .onOneLine()
+                                Text(subtitleText)
+                                    .font(.system(size: 10.5).monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                                    .onOneLine()
+                                Spacer(minLength: 4)
+                                HStack(spacing: 3) {
+                                    if titled { Text("Timeline").onOneLine() }
+                                    Image(systemName: "chevron.right")
+                                        .font(.system(size: 8.5, weight: .semibold))
+                                        .offset(y: -0.5)
+                                }
+                                .font(.system(size: 10.5, weight: .medium))
+                                .foregroundStyle(Palette.accent)
+                            }
                         }
-                        Text("Ambient")
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundStyle(.primary)
-                            .lineLimit(1)
-                        Text(subtitleText)
-                            .font(.system(size: 10.5).monospacedDigit())
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                        Spacer(minLength: 4)
-                        HStack(spacing: 3) {
-                            Text("Timeline")
-                            Image(systemName: "chevron.right")
-                                .font(.system(size: 8.5, weight: .semibold))
-                                .offset(y: -0.5)
-                        }
-                        .font(.system(size: 10.5, weight: .medium))
-                        .foregroundStyle(Palette.accent)
                     }
                     .contentShape(Rectangle())
                 }
@@ -917,6 +923,7 @@ struct HomeNotetakerView: View {
                             }
                             Spacer()
                             Text("Return")
+                                .onOneLine()
                                 .font(.system(size: 11, weight: .semibold))
                                 .foregroundStyle(Palette.accent)
                             Image(systemName: "chevron.right")
@@ -1008,9 +1015,11 @@ struct HomeNotetakerView: View {
                 let searchExpanded = librarySearchOpen || !libQuery.isEmpty
                 HStack(spacing: 6) {
                     Text("Meetings")
+                        .onOneLine()
                         .font(.system(size: 12, weight: .semibold))
                         .foregroundStyle(.secondary)
                     Text(libQuery.isEmpty ? "\(savedSessions.count)" : "\(matchedSessions.count) / \(savedSessions.count)")
+                        .onOneLine()
                         .font(.system(size: 10, weight: .medium).monospacedDigit())
                         .foregroundStyle(.tertiary)
                         .padding(.horizontal, 5)
@@ -1068,11 +1077,16 @@ struct HomeNotetakerView: View {
                     if store.isFinalizingMeeting && !searchExpanded {
                         HStack(spacing: 5) {
                             ProgressView().controlSize(.mini)
-                            Text(store.meetingStatusMessage ?? "Finalizing…")
-                                .font(.system(size: 10.5))
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
+                            // In full or not at all: the spinner alone says it in a narrow list.
+                            ViewThatFits(in: .horizontal) {
+                                Text(store.meetingStatusMessage ?? "Finalizing…").fixedSize()
+                                Text("Finalizing…").fixedSize()
+                                Color.clear.frame(width: 0, height: 1)
+                            }
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(.secondary)
                         }
+                        .help(store.meetingStatusMessage ?? "Finalizing…")
                     }
 
                     if !searchExpanded {
@@ -1266,6 +1280,7 @@ struct HomeNotetakerView: View {
                         HStack(spacing: 4) {
                             Circle().fill(recordingRed).frame(width: 5.5, height: 5.5)
                             Text("Rec")
+                                .onOneLine()
                                 .font(.system(size: 9.5, weight: .semibold))
                                 .foregroundStyle(recordingRed)
                         }
@@ -1276,6 +1291,7 @@ struct HomeNotetakerView: View {
                         Circle().fill(statusDotColor).frame(width: 5.5, height: 5.5)
                     }
                     Text("Timeline")
+                        .onOneLine()
                         .font(.system(size: 10.5, weight: .medium))
                         .foregroundStyle(Palette.accent)
                     Image(systemName: "chevron.right")
@@ -1449,6 +1465,7 @@ struct HomeNotetakerView: View {
                 if selected.isEmpty {
                     Text("Select 2 or more meetings to combine")
                         .font(.system(size: 11.5, weight: .medium))
+                        .fixedSize(horizontal: false, vertical: true)
                         .foregroundStyle(.primary)
                 } else if selected.count == 1 {
                     Text("1 selected · pick at least 1 more")
@@ -1462,6 +1479,7 @@ struct HomeNotetakerView: View {
                 Spacer(minLength: 4)
                 Button("Cancel") { exitCombineMode() }
                     .buttonStyle(QuietButtonStyle())
+                    .onOneLine()
                     .disabled(isRunningCombine)
                 Button {
                     runCombineSelectedMeetings()
@@ -1796,7 +1814,7 @@ struct HomeNotetakerView: View {
 
     private var emptyLibraryState: some View {
         VStack(spacing: 8) {
-            Spacer()
+            Spacer(minLength: 0)
             Image(systemName: "waveform.and.person.filled")
                 .font(.system(size: 24, weight: .light))
                 .foregroundStyle(.secondary.opacity(0.55))
@@ -1807,7 +1825,8 @@ struct HomeNotetakerView: View {
                 .font(.system(size: 11.5))
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
-                .frame(maxWidth: 300)
+                .frame(maxWidth: 380)
+                .fixedSize(horizontal: false, vertical: true)
             if !store.speakerProfiles.isEmpty {
                 Button {
                     openSpeakerProfilesList(returnToMeetingId: nil)
@@ -1821,7 +1840,7 @@ struct HomeNotetakerView: View {
                 .buttonStyle(ChipButtonStyle(selected: false))
                 .padding(.top, 4)
             }
-            Spacer()
+            Spacer(minLength: 0)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .padding(.horizontal, 20)
@@ -1904,130 +1923,10 @@ struct HomeNotetakerView: View {
     private func liveRecordingContent(deckIsFull: Bool, deckWidth: CGFloat) -> some View {
         VStack(alignment: .leading, spacing: 0) {
             // Compact live header with Back to Meetings, elapsed pill, live meters, and red Stop
-            HStack(spacing: 8) {
-                Button {
-                    store.viewingLiveMeeting = false
-                } label: {
-                    HStack(spacing: 3) {
-                        Image(systemName: "chevron.left")
-                            .font(.system(size: 10.5, weight: .semibold))
-                            .offset(y: -0.5)
-                        Text("Meetings")
-                            .font(.system(size: 11.5, weight: .medium))
-                    }
-                    .foregroundStyle(.secondary)
-                }
-                .buttonStyle(QuietButtonStyle())
-                .help("Browse saved meetings while recording continues")
-
-                // The deck keeps the clock. Here it stands only without one, or to say who paused.
-                let badgeTint: Color = store.isMeetingPaused ? .orange : .red
-                let pausedByName = store.isMeetingPaused && store.collabRoom.isInLiveRoom
-                    && store.collabRoom.pausedByName?.isEmpty == false
-                if !deckIsFull || pausedByName {
-                HStack(spacing: 5) {
-                    Circle()
-                        .fill(badgeTint)
-                        .frame(width: 6.5, height: 6.5)
-                    if store.isMeetingPaused {
-                        let pausedLabel: String = {
-                            if store.collabRoom.isInLiveRoom, let who = store.collabRoom.pausedByName, !who.isEmpty {
-                                return "Paused by \(who) · \(MeetingFormatting.clock(store.meetingElapsedSeconds))"
-                            }
-                            return "Paused · \(MeetingFormatting.clock(store.meetingElapsedSeconds))"
-                        }()
-                        Text(pausedLabel)
-                            .font(.system(size: 11.5, weight: .semibold).monospacedDigit())
-                            .foregroundStyle(Color.orange)
-                            .lineLimit(1)
-                    } else {
-                        Text(MeetingFormatting.clock(store.meetingElapsedSeconds))
-                            .font(.system(size: 11.5, weight: .semibold).monospacedDigit())
-                            .foregroundStyle(.primary)
-                    }
-                }
-                .padding(.horizontal, 7)
-                .padding(.vertical, 3.5)
-                .background(badgeTint.opacity(scheme == .dark ? 0.22 : 0.12), in: Capsule())
-                }
-
-                // In a room the participant bar has the Mute chip.
-                if store.isMeetingMicMuted && !store.collabRoom.isInLiveRoom {
-                    Button {
-                        store.onToggleCollabMute?()
-                    } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: "mic.slash.fill")
-                                .font(.system(size: 9.5, weight: .semibold))
-                            Text("Muted")
-                        }
-                    }
-                    .buttonStyle(ChipButtonStyle(selected: true))
-                    .help("Your microphone is muted. Call audio is still recorded. Click to unmute.")
-                    .accessibilityLabel("Unmute my mic")
-                }
-
-                Spacer(minLength: 4)
-
-                if !deckIsFull {
-                if !sideBySideNotesActive {
-                    liveLevelMeters
-                }
-
-                Button {
-                    store.onTogglePauseMeeting?()
-                } label: {
-                    HStack(spacing: 5) {
-                        Image(systemName: store.isMeetingPaused ? "play.fill" : "pause.fill")
-                            .font(.system(size: 9.5, weight: .bold))
-                        Text(store.isMeetingPaused ? "Resume" : "Pause")
-                            .font(.system(size: 11.5, weight: .semibold))
-                    }
-                    .foregroundStyle(store.isMeetingPaused ? Color.orange : Color.primary.opacity(0.85))
-                    .padding(.horizontal, 9)
-                    .frame(height: 25)
-                    .background(
-                        RoundedRectangle(cornerRadius: 7, style: .continuous)
-                            .fill(
-                                store.isMeetingPaused
-                                    ? Color.orange.opacity(scheme == .dark ? 0.20 : 0.14)
-                                    : Surface.control(scheme)
-                            )
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 7, style: .continuous)
-                            .strokeBorder(
-                                store.isMeetingPaused
-                                    ? Color.orange.opacity(0.45)
-                                    : Surface.hairline(scheme),
-                                lineWidth: 0.6
-                            )
-                    )
-                }
-                .buttonStyle(.plain)
-                .help(
-                    store.collabRoom.isInLiveRoom
-                        ? (store.isMeetingPaused ? "Resume recording for everyone in the room" : "Pause recording for everyone in the room")
-                        : (store.isMeetingPaused ? "Resume recording audio" : "Pause / mute recording without ending the meeting")
-                )
-
-                Button {
-                    stopLiveMeeting()
-                } label: {
-                    HStack(spacing: 5) {
-                        RoundedRectangle(cornerRadius: 1.5, style: .continuous)
-                            .fill(Color.white)
-                            .frame(width: 7, height: 7)
-                        Text(stopLabel)
-                            .font(.system(size: 11.5, weight: .semibold))
-                            .foregroundStyle(.white)
-                    }
-                    .padding(.horizontal, 10)
-                    .frame(height: 25)
-                    .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(Color.red))
-                }
-                .buttonStyle(.plain)
-                .help(stopHelp)
+            // A narrow pane drops words before it squeezes any: what each key does stays in its glyph.
+            ViewThatFits(in: .horizontal) {
+                ForEach(LiveHeaderDetail.allCases, id: \.self) { detail in
+                    liveHeader(deckIsFull: deckIsFull, detail: detail)
                 }
             }
             .padding(.leading, headerLeadingInset(beside: deckWidth))
@@ -2096,7 +1995,8 @@ struct HomeNotetakerView: View {
                 }
                 .font(.system(size: 10.5))
                 .foregroundStyle(.secondary)
-                .lineLimit(1)
+                .lineLimit(2)
+                .fixedSize(horizontal: false, vertical: true)
             }
             .padding(.horizontal, 14)
             .padding(.bottom, 8)
@@ -2157,53 +2057,11 @@ struct HomeNotetakerView: View {
                         placeholder: "Add notes"
                     )
                     Rectangle().fill(Surface.faintHairline(scheme)).frame(height: 0.5)
-                    HStack(spacing: 7) {
-                        Button {
-                            store.activeMeetingNotes = MeetingStore.appendingTimestampLine(
-                                clock: MeetingFormatting.clock(store.meetingElapsedSeconds), to: store.activeMeetingNotes)
-                            if let id = store.activeMeetingId {
-                                store.onSaveMeetingNotes?(id, store.activeMeetingNotes)
-                            }
-                        } label: {
-                            HStack(spacing: 3) {
-                                Image(systemName: "plus")
-                                    .font(.system(size: 8, weight: .bold))
-                                Text(MeetingFormatting.clock(store.meetingElapsedSeconds))
-                                    .font(.system(size: 10, weight: .semibold).monospacedDigit())
-                            }
-                        }
-                        .buttonStyle(ChipButtonStyle(selected: false))
-                        .help("Start a new line stamped with the meeting clock")
-                        .accessibilityLabel("Insert timestamp")
-                        // With the deck drawn in full, this is its Mark key.
-                        if !deckIsFull {
-                            Button {
-                                store.onAddMeetingMoment?(false)
-                            } label: {
-                                Label("Bookmark", systemImage: "bookmark")
-                                    .font(.system(size: 10, weight: .medium))
-                            }
-                            .buttonStyle(ChipButtonStyle(selected: false))
-                            .help("Bookmark this moment; Yap drafts a one-line note from what was said")
-                        }
-                        Spacer(minLength: 8)
-                        HStack(spacing: 5) {
-                            Text(store.hotkeyDisplay)
-                                .font(.system(size: 9.5, weight: .semibold, design: .rounded))
-                                .padding(.horizontal, 5)
-                                .padding(.vertical, 1.5)
-                                .background(
-                                    RoundedRectangle(cornerRadius: 4, style: .continuous)
-                                        .fill(Surface.control(scheme))
-                                )
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 4, style: .continuous)
-                                        .strokeBorder(Surface.hairline(scheme), lineWidth: 0.5)
-                                )
-                            Text("Dictate")
-                                .font(.system(size: 10.5))
-                                .foregroundStyle(.secondary)
-                        }
+                    ViewThatFits(in: .horizontal) {
+                        notesFooter(deckIsFull: deckIsFull, bookmarkTitle: true, dictateHint: true)
+                        notesFooter(deckIsFull: deckIsFull, bookmarkTitle: false, dictateHint: true)
+                        notesFooter(deckIsFull: deckIsFull, bookmarkTitle: true, dictateHint: false)
+                        notesFooter(deckIsFull: deckIsFull, bookmarkTitle: false, dictateHint: false)
                     }
                     .padding(.horizontal, 14)
                     .frame(height: 38)
@@ -2259,6 +2117,231 @@ struct HomeNotetakerView: View {
         }
     }
 
+    /// The keys under the live notes. The hint gives way to the keys, and a key's word to its glyph.
+    private func notesFooter(deckIsFull: Bool, bookmarkTitle: Bool, dictateHint: Bool) -> some View {
+        HStack(spacing: 7) {
+            Button {
+                store.activeMeetingNotes = MeetingStore.appendingTimestampLine(
+                    clock: MeetingFormatting.clock(store.meetingElapsedSeconds), to: store.activeMeetingNotes)
+                if let id = store.activeMeetingId {
+                    store.onSaveMeetingNotes?(id, store.activeMeetingNotes)
+                }
+            } label: {
+                HStack(spacing: 3) {
+                    Image(systemName: "plus")
+                        .font(.system(size: 8, weight: .bold))
+                    Text(MeetingFormatting.clock(store.meetingElapsedSeconds))
+                        .font(.system(size: 10, weight: .semibold).monospacedDigit())
+                }
+            }
+            .buttonStyle(ChipButtonStyle(selected: false))
+            .help("Start a new line stamped with the meeting clock")
+            .accessibilityLabel("Insert timestamp")
+            // With the deck drawn in full, this is its Mark key.
+            if !deckIsFull {
+                Button {
+                    store.onAddMeetingMoment?(false)
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "bookmark")
+                        if bookmarkTitle { Text("Bookmark") }
+                    }
+                    .font(.system(size: 10, weight: .medium))
+                }
+                .buttonStyle(ChipButtonStyle(selected: false))
+                .accessibilityLabel("Bookmark")
+                .help("Bookmark this moment; Yap drafts a one-line note from what was said")
+            }
+            Spacer(minLength: 8)
+            if dictateHint {
+                HStack(spacing: 5) {
+                    Text(store.hotkeyDisplay)
+                        .onOneLine()
+                        .font(.system(size: 9.5, weight: .semibold, design: .rounded))
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1.5)
+                        .background(
+                            RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                .fill(Surface.control(scheme))
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                .strokeBorder(Surface.hairline(scheme), lineWidth: 0.5)
+                        )
+                    Text("Dictate")
+                        .onOneLine()
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+    }
+
+    /// How much the live header says, from all of it down to the least a narrow pane has room for.
+    private enum LiveHeaderDetail: Int, CaseIterable, Comparable {
+        case full
+        case noBackTitle
+        /// A paused clock is only the clock, in orange, and Muted is a glyph.
+        case shortStatus
+        /// Pause is a glyph.
+        case keyGlyphs
+        /// Stop is a glyph too.
+        case stopGlyph
+        /// Without the clock, which is also under the notes.
+        case least
+
+        static func < (a: Self, b: Self) -> Bool { a.rawValue < b.rawValue }
+    }
+
+    /// `‹ Meetings`, or only the chevron where there is no room for the word.
+    private func meetingsBackLabel(_ title: String?) -> some View {
+        HStack(spacing: 3) {
+            Image(systemName: "chevron.left")
+                .font(.system(size: 10.5, weight: .semibold))
+                .offset(y: -0.5)
+            if let title {
+                Text(title)
+                    .font(.system(size: 11.5, weight: .medium))
+                    .onOneLine()
+            }
+        }
+        .foregroundStyle(.secondary)
+        .contentShape(Rectangle())
+    }
+
+    private func liveHeader(deckIsFull: Bool, detail: LiveHeaderDetail) -> some View {
+        HStack(spacing: 8) {
+            Button {
+                store.viewingLiveMeeting = false
+            } label: {
+                meetingsBackLabel(detail == .full ? "Meetings" : nil)
+            }
+            .buttonStyle(QuietButtonStyle())
+            .help("Browse saved meetings while recording continues")
+            .accessibilityLabel("Meetings")
+
+            // The deck keeps the clock. Here it stands only without one, or to say who paused.
+            let badgeTint: Color = store.isMeetingPaused ? .orange : .red
+            let pausedByName = store.isMeetingPaused && store.collabRoom.isInLiveRoom
+                && store.collabRoom.pausedByName?.isEmpty == false
+            if (!deckIsFull || pausedByName) && detail != .least {
+            HStack(spacing: 5) {
+                Circle()
+                    .fill(badgeTint)
+                    .frame(width: 6.5, height: 6.5)
+                if store.isMeetingPaused {
+                    let clock = MeetingFormatting.clock(store.meetingElapsedSeconds)
+                    let pausedLabel: String = {
+                        if store.collabRoom.isInLiveRoom, let who = store.collabRoom.pausedByName, !who.isEmpty {
+                            return detail <= .noBackTitle ? "Paused by \(who) · \(clock)" : clock
+                        }
+                        return detail <= .noBackTitle ? "Paused · \(clock)" : clock
+                    }()
+                    Text(pausedLabel)
+                        .font(.system(size: 11.5, weight: .semibold).monospacedDigit())
+                        .foregroundStyle(Color.orange)
+                        .onOneLine()
+                } else {
+                    Text(MeetingFormatting.clock(store.meetingElapsedSeconds))
+                        .font(.system(size: 11.5, weight: .semibold).monospacedDigit())
+                        .foregroundStyle(.primary)
+                        .onOneLine()
+                }
+            }
+            .padding(.horizontal, 7)
+            .padding(.vertical, 3.5)
+            .background(badgeTint.opacity(scheme == .dark ? 0.22 : 0.12), in: Capsule())
+            }
+
+            // In a room the participant bar has the Mute chip.
+            if store.isMeetingMicMuted && !store.collabRoom.isInLiveRoom {
+                Button {
+                    store.onToggleCollabMute?()
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "mic.slash.fill")
+                            .font(.system(size: 9.5, weight: .semibold))
+                        if detail <= .noBackTitle { Text("Muted") }
+                    }
+                }
+                .buttonStyle(ChipButtonStyle(selected: true))
+                .help("Your microphone is muted. Call audio is still recorded. Click to unmute.")
+                .accessibilityLabel("Unmute my mic")
+            }
+
+            Spacer(minLength: 4)
+
+            if !deckIsFull {
+            if !sideBySideNotesActive {
+                liveLevelMeters
+            }
+
+            Button {
+                store.onTogglePauseMeeting?()
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: store.isMeetingPaused ? "play.fill" : "pause.fill")
+                        .font(.system(size: 9.5, weight: .bold))
+                    if detail <= .shortStatus {
+                        Text(store.isMeetingPaused ? "Resume" : "Pause")
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .onOneLine()
+                    }
+                }
+                .foregroundStyle(store.isMeetingPaused ? Color.orange : Color.primary.opacity(0.85))
+                .padding(.horizontal, 9)
+                .frame(height: 25)
+                .background(
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .fill(
+                            store.isMeetingPaused
+                                ? Color.orange.opacity(scheme == .dark ? 0.20 : 0.14)
+                                : Surface.control(scheme)
+                        )
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .strokeBorder(
+                            store.isMeetingPaused
+                                ? Color.orange.opacity(0.45)
+                                : Surface.hairline(scheme),
+                            lineWidth: 0.6
+                        )
+                )
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(store.isMeetingPaused ? "Resume" : "Pause")
+            .help(
+                store.collabRoom.isInLiveRoom
+                    ? (store.isMeetingPaused ? "Resume recording for everyone in the room" : "Pause recording for everyone in the room")
+                    : (store.isMeetingPaused ? "Resume recording audio" : "Pause / mute recording without ending the meeting")
+            )
+
+            Button {
+                stopLiveMeeting()
+            } label: {
+                HStack(spacing: 5) {
+                    RoundedRectangle(cornerRadius: 1.5, style: .continuous)
+                        .fill(Color.white)
+                        .frame(width: 7, height: 7)
+                    if detail <= .keyGlyphs {
+                        Text(stopLabel)
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .onOneLine()
+                    }
+                }
+                .padding(.horizontal, 10)
+                .frame(height: 25)
+                .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(Color.red))
+            }
+            .buttonStyle(.plain)
+            .help(stopHelp)
+            .accessibilityLabel(stopLabel)
+            }
+        }
+    }
+
     private var stopLabel: String {
         switch store.collabRoom.phase {
         case .hosting:
@@ -2281,6 +2364,86 @@ struct HomeNotetakerView: View {
     }
 
     // MARK: - Saved Meeting Detail Canvas
+
+    private func detailActions(_ doc: MeetingTranscriptDocument, resumeTitle: Bool, copyTitle: Bool) -> some View {
+        HStack(spacing: 6) {
+            Button {
+                audioPlayer.reset()
+                store.onResumeMeeting?(doc.id)
+            } label: {
+                HStack(spacing: 4) {
+                    Circle()
+                        .fill(Color(red: 0.90, green: 0.24, blue: 0.20))
+                        .frame(width: 6, height: 6)
+                    if resumeTitle { Text("Resume") }
+                }
+            }
+            .buttonStyle(MatteButtonStyle())
+            .disabled(store.isRecordingMeeting || store.isFinalizingMeeting)
+            .accessibilityLabel("Resume")
+            .help("Continue recording into this meeting (appends new audio & re-transcribes)")
+
+            Button {
+                copyMeetingContent(combinedMarkdown(for: doc, notes: store.selectedMeetingNotes))
+            } label: {
+                HStack(spacing: 4) {
+                    if copiedMeetingFeedback {
+                        Image(systemName: "checkmark")
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundStyle(Palette.accent)
+                    } else if !copyTitle {
+                        Image(systemName: "doc.on.doc")
+                            .font(.system(size: 10.5, weight: .medium))
+                    }
+                    if copyTitle { Text(copiedMeetingFeedback ? "Copied" : "Copy") }
+                }
+            }
+            .buttonStyle(MatteButtonStyle())
+            .accessibilityLabel(copiedMeetingFeedback ? "Copied" : "Copy")
+            .help("Copy Notes & Transcript as Markdown")
+        }
+    }
+
+    /// The first `limit` speakers in their lane colours, how many more there are, and the mood.
+    private func speakerLegend(
+        _ doc: MeetingTranscriptDocument, limit: Int, mood: String, palette: CoverColorPalette?, accent: Color
+    ) -> some View {
+        HStack(spacing: 12) {
+            ForEach(Array(doc.speakers.prefix(limit).enumerated()), id: \.element.id) { idx, spk in
+                HStack(spacing: 5) {
+                    Circle()
+                        .fill(meetingDetailSpeakerColor(
+                            for: doc,
+                            speaker: spk,
+                            index: idx,
+                            palette: palette
+                        ))
+                        .frame(width: 6, height: 6)
+                    Text(doc.resolvedLabel(for: spk.id))
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(.primary.opacity(0.92))
+                        .lineLimit(1)
+                }
+            }
+            if doc.speakers.count > limit {
+                Text("+\(doc.speakers.count - limit)")
+                    .font(.system(size: 10.5, design: .monospaced))
+                    .onOneLine()
+                    .foregroundStyle(.secondary)
+            }
+            if !mood.isEmpty {
+                if !doc.speakers.isEmpty {
+                    Rectangle()
+                        .fill(Surface.hairline(scheme))
+                        .frame(width: 1, height: 11)
+                }
+                Text(mood)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(accent)
+                    .lineLimit(1)
+            }
+        }
+    }
 
     private func meetingDetailCanvas(_ doc: MeetingTranscriptDocument) -> some View {
         let query = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2328,18 +2491,14 @@ struct HomeNotetakerView: View {
                 Button {
                     closeMeetingDetail()
                 } label: {
-                    HStack(spacing: 3) {
-                        Image(systemName: "chevron.left")
-                            .font(.system(size: 10.5, weight: .semibold))
-                            .offset(y: -0.5)
-                        Text("Meetings")
-                            .font(.system(size: 11.5, weight: .medium))
+                    ViewThatFits(in: .horizontal) {
+                        meetingsBackLabel("Meetings")
+                        meetingsBackLabel(nil)
                     }
-                    .foregroundStyle(.secondary)
                 }
                 .buttonStyle(QuietButtonStyle())
-
-                Spacer(minLength: 4)
+                .accessibilityLabel("Meetings")
+                .frame(maxWidth: .infinity, alignment: .leading)
 
                 Menu {
                     Button(store.selectedMeetingHasAgentPanels ? "Copy Markdown (Notes + Panels + Transcript)" : "Copy Markdown (Notes + Transcript)") {
@@ -2411,35 +2570,13 @@ struct HomeNotetakerView: View {
                 .tint(.secondary)
                 .fixedSize()
 
-                Button {
-                    audioPlayer.reset()
-                    store.onResumeMeeting?(doc.id)
-                } label: {
-                    HStack(spacing: 4) {
-                        Circle()
-                            .fill(Color(red: 0.90, green: 0.24, blue: 0.20))
-                            .frame(width: 6, height: 6)
-                        Text("Resume")
-                    }
+                // Resume and Copy are in the menu beside them too, by name.
+                ViewThatFits(in: .horizontal) {
+                    detailActions(doc, resumeTitle: true, copyTitle: true)
+                    detailActions(doc, resumeTitle: true, copyTitle: false)
+                    detailActions(doc, resumeTitle: false, copyTitle: false)
                 }
-                .buttonStyle(MatteButtonStyle())
-                .disabled(store.isRecordingMeeting || store.isFinalizingMeeting)
-                .help("Continue recording into this meeting (appends new audio & re-transcribes)")
-
-                Button {
-                    copyMeetingContent(combinedMarkdown(for: doc, notes: store.selectedMeetingNotes))
-                } label: {
-                    HStack(spacing: 4) {
-                        if copiedMeetingFeedback {
-                            Image(systemName: "checkmark")
-                                .font(.system(size: 10, weight: .bold))
-                                .foregroundStyle(Palette.accent)
-                        }
-                        Text(copiedMeetingFeedback ? "Copied" : "Copy")
-                    }
-                }
-                .buttonStyle(MatteButtonStyle())
-                .help("Copy Notes & Transcript as Markdown")
+                .layoutPriority(1)
 
                 if sideBySideNotesActive && !store.showsSavedMeetingCompanionRail {
                     companionRailToggleButton
@@ -2538,7 +2675,9 @@ struct HomeNotetakerView: View {
                                     .font(.system(size: 22, weight: .semibold))
                                     .tracking(-0.44)
                                     .foregroundStyle(.primary)
-                                    .lineLimit(1)
+                                    .multilineTextAlignment(.leading)
+                                    .lineLimit(3)
+                                    .fixedSize(horizontal: false, vertical: true)
                                 Image(systemName: "pencil")
                                     .font(.system(size: 11))
                                     .foregroundStyle(.tertiary)
@@ -2558,44 +2697,18 @@ struct HomeNotetakerView: View {
                     )
                     .font(.system(size: 12).monospacedDigit())
                     .foregroundStyle(Color.primary.opacity(0.74))
-                    .lineLimit(1)
+                    .lineLimit(3)
+                    .fixedSize(horizontal: false, vertical: true)
                     .padding(.top, 7)
 
                     // Speaker legend (matching exact multitrack lane colors) + mood readout
                     if !doc.speakers.isEmpty || !moodReadout.isEmpty {
-                        HStack(spacing: 12) {
-                            ForEach(Array(doc.speakers.prefix(4).enumerated()), id: \.element.id) { idx, spk in
-                                HStack(spacing: 5) {
-                                    Circle()
-                                        .fill(meetingDetailSpeakerColor(
-                                            for: doc,
-                                            speaker: spk,
-                                            index: idx,
-                                            palette: resolvedCoverPalette
-                                        ))
-                                        .frame(width: 6, height: 6)
-                                    Text(doc.resolvedLabel(for: spk.id))
-                                        .font(.system(size: 11.5, weight: .medium))
-                                        .foregroundStyle(.primary.opacity(0.92))
-                                        .lineLimit(1)
-                                }
+                        // Fewer names, each in full, rather than four cut short.
+                        ViewThatFits(in: .horizontal) {
+                            ForEach([4, 3, 2, 1], id: \.self) { limit in
+                                speakerLegend(doc, limit: limit, mood: moodReadout, palette: resolvedCoverPalette, accent: coverAccent)
                             }
-                            if doc.speakers.count > 4 {
-                                Text("+\(doc.speakers.count - 4)")
-                                    .font(.system(size: 10.5, design: .monospaced))
-                                    .foregroundStyle(.secondary)
-                            }
-                            if !moodReadout.isEmpty {
-                                if !doc.speakers.isEmpty {
-                                    Rectangle()
-                                        .fill(Surface.hairline(scheme))
-                                        .frame(width: 1, height: 11)
-                                }
-                                Text(moodReadout)
-                                    .font(.system(size: 11.5))
-                                    .foregroundStyle(coverAccent)
-                                    .lineLimit(1)
-                            }
+                            speakerLegend(doc, limit: 1, mood: "", palette: resolvedCoverPalette, accent: coverAccent)
                         }
                         .padding(.top, 11)
                     }
@@ -3277,7 +3390,7 @@ struct HomeNotetakerView: View {
                         Image(systemName: "chevron.left")
                             .font(.system(size: 10.5, weight: .semibold))
                             .offset(y: -0.5)
-                        Text("Meetings").font(.system(size: 11.5, weight: .medium))
+                        Text("Meetings").font(.system(size: 11.5, weight: .medium)).onOneLine()
                     }
                     .foregroundStyle(.secondary)
                 }
@@ -3381,7 +3494,7 @@ struct HomeNotetakerView: View {
                         Image(systemName: "chevron.left")
                             .font(.system(size: 10.5, weight: .semibold))
                             .offset(y: -0.5)
-                        Text("Meetings").font(.system(size: 11.5, weight: .medium))
+                        Text("Meetings").font(.system(size: 11.5, weight: .medium)).onOneLine()
                     }
                     .foregroundStyle(.secondary)
                 }
@@ -3496,11 +3609,12 @@ struct HomeNotetakerView: View {
                     .foregroundStyle(Palette.accent)
                 VStack(alignment: .leading, spacing: 1) {
                     Text("Set up speaker diarization")
+                        .onOneLine()
                         .font(.system(size: 11.5, weight: .semibold))
                     Text(store.meetingSetupMessage ?? "Pre-download models now so meetings finalize fast after Stop.")
                         .font(.system(size: 10.5))
                         .foregroundStyle(store.meetingSetupMessage == nil ? AnyShapeStyle(.secondary) : AnyShapeStyle(.orange))
-                        .lineLimit(1)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
                 Spacer(minLength: 4)
                 Button("Set Up") {
@@ -3522,8 +3636,8 @@ struct HomeNotetakerView: View {
                 .foregroundStyle(.orange)
             Text("Call audio is silent. Grant “System Audio Recording Only” for Yap.")
                 .font(.system(size: 11))
-                .lineLimit(1)
-            Spacer()
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 4)
             Button("Open Settings") {
                 store.onOpenSystemSettings?("Privacy_AudioCapture")
             }
@@ -3663,6 +3777,7 @@ struct HomeNotetakerView: View {
                             .foregroundStyle(.primary)
                         Spacer()
                         Text("Return")
+                            .onOneLine()
                             .font(.system(size: 9.5, weight: .medium))
                             .foregroundStyle(.tertiary)
                     }
@@ -3698,6 +3813,7 @@ struct HomeNotetakerView: View {
                             .font(.system(size: 10.5, weight: .semibold))
                             .offset(y: -0.5)
                         Text(profileReturnMeetingId != nil ? "Back to Meeting" : "Meetings")
+                            .onOneLine()
                             .font(.system(size: 11.5, weight: .medium))
                     }
                     .foregroundStyle(.secondary)
@@ -3942,6 +4058,7 @@ struct HomeNotetakerView: View {
                             .font(.system(size: 10.5, weight: .semibold))
                             .offset(y: -0.5)
                         Text(profileReturnMeetingId != nil ? "Back to Meeting" : "Speakers")
+                            .onOneLine()
                             .font(.system(size: 11.5, weight: .medium))
                     }
                     .foregroundStyle(.secondary)
@@ -4592,6 +4709,7 @@ struct HomeNotetakerView: View {
 
     private func statusPill(_ title: String, color: Color) -> some View {
         Text(title)
+            .onOneLine()
             .font(.system(size: 9.5, weight: .semibold))
             .padding(.horizontal, 5.5)
             .padding(.vertical, 1.5)
@@ -5315,6 +5433,7 @@ struct HomeNotetakerView: View {
                         audioPlayer.cyclePlaybackRate()
                     } label: {
                         Text(rateLabel)
+                            .onOneLine()
                             .font(.system(size: 10, weight: .semibold).monospacedDigit())
                             .foregroundStyle(audioPlayer.playbackRate == 1.0 ? .secondary : Palette.accent)
                             .padding(.horizontal, 6)
@@ -5681,6 +5800,7 @@ private struct TranscriptTurnRowContainer: View {
 
                     if seg.isOverlap && !insideOverlapGroup {
                         Text("overlap")
+                            .onOneLine()
                             .font(.system(size: 9.5, weight: .semibold))
                             .foregroundStyle(Color.orange)
                             .padding(.horizontal, 5.5)

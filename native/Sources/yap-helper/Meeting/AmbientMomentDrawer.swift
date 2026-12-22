@@ -210,9 +210,28 @@ struct AmbientMomentDrawer: View {
 
     // MARK: Action row
 
+    /// Glyphs stand in for the words that have one when the row is too narrow for them all.
     private func actionRow(clock: AmbientMomentClock, playing: Bool, loading: Bool, noAudio: Bool) -> some View {
+        ViewThatFits(in: .horizontal) {
+            actionRow(clock: clock, playing: playing, loading: loading, noAudio: noAudio, compact: false)
+            actionRow(clock: clock, playing: playing, loading: loading, noAudio: noAudio, compact: true)
+        }
+    }
+
+    @ViewBuilder
+    private func actionLabel(_ title: String, symbol: String, compact: Bool) -> some View {
+        if compact {
+            Label(title, systemImage: symbol).labelStyle(.iconOnly)
+        } else {
+            Label(title, systemImage: symbol)
+        }
+    }
+
+    private func actionRow(
+        clock: AmbientMomentClock, playing: Bool, loading: Bool, noAudio: Bool, compact: Bool
+    ) -> some View {
         let saved = moment.record.isPinned
-        return HStack(spacing: 14) {
+        return HStack(spacing: compact ? 12 : 14) {
             Button {
                 togglePlay(clock: clock)
             } label: {
@@ -245,7 +264,7 @@ struct AmbientMomentDrawer: View {
                     store.onToggleAmbientSaved?(moment.id, !saved)
                 }
             } label: {
-                Label(saved ? "Saved" : "Save", systemImage: saved ? "bookmark.fill" : "bookmark")
+                actionLabel(saved ? "Saved" : "Save", symbol: saved ? "bookmark.fill" : "bookmark", compact: compact)
             }
             .buttonStyle(TimelineActionStyle())
             .help(saved ? "Saved: its audio is kept. Click to unsave (⌘D)" : "Keep this moment and its audio (⌘D)")
@@ -259,7 +278,7 @@ struct AmbientMomentDrawer: View {
                     ? clock.transcriptTime(forAudio: player.currentTime) : nil
                 onFocus(head)
             } label: {
-                Label("Focus", systemImage: "arrow.up.left.and.arrow.down.right")
+                actionLabel("Focus", symbol: "arrow.up.left.and.arrow.down.right", compact: compact)
             }
             .buttonStyle(TimelineActionStyle())
             .help("Focus conversation: read it on its own page")
@@ -269,7 +288,7 @@ struct AmbientMomentDrawer: View {
                 Button {
                     onLockNow()
                 } label: {
-                    Label("Lock", systemImage: "lock.fill")
+                    actionLabel("Lock", symbol: "lock.fill", compact: compact)
                 }
                 .buttonStyle(TimelineActionStyle())
                 .help("Lock this moment immediately and clear decrypted data from memory")
@@ -277,7 +296,7 @@ struct AmbientMomentDrawer: View {
                 Button {
                     onLockWithTouchID()
                 } label: {
-                    Label("Lock", systemImage: "lock")
+                    actionLabel("Lock", symbol: "lock", compact: compact)
                 }
                 .buttonStyle(TimelineActionStyle())
                 .help("Encrypt this moment with Touch ID (Secure Enclave)")

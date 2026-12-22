@@ -31,6 +31,7 @@ struct MeetingMomentsList: View {
                     meetingId: meetingId, timestampSeconds: moment.timestampSeconds, segmentId: moment.segmentId)
             } label: {
                 Text(moment.clockLabel)
+                    .onOneLine()
                     .font(.system(size: 10.5, weight: .semibold).monospacedDigit())
                     .foregroundStyle(clockHovered ? Palette.accent : Palette.ink(scheme).opacity(0.78))
                     .padding(.horizontal, 5.5)

@@ -13,7 +13,7 @@ private struct RoomCaret: View {
     }
 }
 
-/// A quiet one-line card used by every room banner: hairline, paper card, no gradients.
+/// A quiet card used by every room banner: hairline, paper card, no gradients.
 private struct RoomBannerCard<Content: View>: View {
     @Environment(\.colorScheme) private var scheme
     @ViewBuilder var content: Content
@@ -37,12 +37,36 @@ private struct RoomBannerText: View {
             Text(title)
                 .font(.system(size: 12, weight: .semibold))
                 .foregroundStyle(.primary)
-                .lineLimit(1)
             if let detail {
                 Text(detail)
                     .font(.system(size: 10.5))
                     .foregroundStyle(.secondary)
-                    .lineLimit(1)
+            }
+        }
+        // These are questions to answer: a narrow pane wraps them rather than cutting them short.
+        .lineLimit(3)
+        .fixedSize(horizontal: false, vertical: true)
+    }
+}
+
+/// A question with its two answers beside it, or under it when the pane is narrow.
+private struct RoomBannerQuestion<Question: View, Answers: View>: View {
+    @ViewBuilder var question: Question
+    @ViewBuilder var answers: Answers
+
+    var body: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 9) {
+                question
+                Spacer(minLength: 6)
+                answers
+            }
+            VStack(alignment: .leading, spacing: 7) {
+                question
+                HStack(spacing: 9) {
+                    Spacer(minLength: 0)
+                    answers
+                }
             }
         }
     }
@@ -93,6 +117,7 @@ struct NearbyRoomBanner: View {
             ProgressView().controlSize(.small)
             Button("Cancel") { store.onCancelRoomJoin?() }
                 .buttonStyle(QuietButtonStyle())
+                .onOneLine()
         case .roomCheck(let id, let check) where id == room.id:
             roomCheck(check)
         case .waitingForApproval(let id, let peerName) where id == room.id:
@@ -101,6 +126,7 @@ struct NearbyRoomBanner: View {
             ProgressView().controlSize(.small)
             Button("Cancel") { store.onCancelRoomJoin?() }
                 .buttonStyle(QuietButtonStyle())
+                .onOneLine()
         default:
             RoomBannerText(
                 title: room.isHostingRoom ? "\(name) is hosting a room" : "\(name) is recording a meeting",
@@ -111,6 +137,7 @@ struct NearbyRoomBanner: View {
                 store.onStartMeeting?(nil)
             }
             .buttonStyle(QuietButtonStyle())
+            .onOneLine()
             .help("Record on this Mac only")
             Button("Join") {
                 store.onJoinNearbyRoom?(room.id)
@@ -142,6 +169,7 @@ struct NearbyRoomBanner: View {
                     Image(systemName: "speaker.wave.2")
                 }
                 .buttonStyle(QuietButtonStyle())
+                .onOneLine()
                 .help("Play the chime again")
                 .accessibilityLabel("Play the chime again")
             case .readCode:
@@ -151,6 +179,7 @@ struct NearbyRoomBanner: View {
         }
         Button("Cancel") { store.onCancelRoomJoin?() }
             .buttonStyle(QuietButtonStyle())
+            .onOneLine()
     }
 }
 
@@ -169,15 +198,18 @@ struct SmartMergeBanner: View {
                     Spacer(minLength: 6)
                     ProgressView().controlSize(.small)
                 } else {
-                    RoomBannerText(
-                        title: "Merge with \(suggestion.otherName)’s recording?",
-                        detail: "Same room detected · one transcript, every mic")
-                    Spacer(minLength: 6)
-                    Button("Dismiss") { store.onRespondToRoomMerge?(false) }
-                        .buttonStyle(QuietButtonStyle())
-                    Button("Merge") { store.onRespondToRoomMerge?(true) }
-                        .buttonStyle(MatteButtonStyle(prominent: true))
-                        .help("Keeps your notes private; both Macs get the full transcript")
+                    RoomBannerQuestion {
+                        RoomBannerText(
+                            title: "Merge with \(suggestion.otherName)’s recording?",
+                            detail: "Same room detected · one transcript, every mic")
+                    } answers: {
+                        Button("Dismiss") { store.onRespondToRoomMerge?(false) }
+                            .buttonStyle(QuietButtonStyle())
+                            .onOneLine()
+                        Button("Merge") { store.onRespondToRoomMerge?(true) }
+                            .buttonStyle(MatteButtonStyle(prominent: true))
+                            .help("Keeps your notes private; both Macs get the full transcript")
+                    }
                 }
             }
         }
@@ -246,10 +278,16 @@ struct CollabParticipantBar: View {
                         .foregroundStyle(Palette.accent)
                     let who = room.pausedByName ?? "Someone"
                     let atSuffix = room.pausedAtSessionSeconds.map { " at \(MeetingFormatting.clock($0))" } ?? ""
-                    Text("Recording paused for everyone by \(who)\(atSuffix)")
-                        .font(.system(size: 10.5, weight: .medium))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
+                    let paused = "Recording paused for everyone by \(who)\(atSuffix)"
+                    ViewThatFits(in: .horizontal) {
+                        Text(paused).fixedSize()
+                        Text("Paused by \(who)\(atSuffix)").fixedSize()
+                        Text("Paused by \(who)").fixedSize()
+                        Text("Paused").fixedSize()
+                    }
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundStyle(.secondary)
+                    .help(paused)
                     Spacer(minLength: 4)
                     Button("Resume") {
                         store.onTogglePauseMeeting?()
@@ -284,6 +322,7 @@ private struct ParticipantChip: View {
                 .lineLimit(1)
             if participant.role != .peer {
                 Text(participant.role == .host ? "Host" : "Standby")
+                    .onOneLine()
                     .font(.system(size: 9, weight: .medium))
                     .foregroundStyle(.tertiary)
             }
@@ -350,14 +389,17 @@ struct RoomVoiceIDSaveBanner: View {
                 Image(systemName: "person.crop.circle.badge.checkmark")
                     .font(.system(size: 12.5, weight: .medium))
                     .foregroundStyle(Palette.accent)
-                RoomBannerText(
-                    title: "Save Voice IDs for \(Self.names(cards.map(\.name)))?",
-                    detail: "Shared in this room · names and voices only, never notes")
-                Spacer(minLength: 6)
-                Button("Not Now") { store.onDismissRoomVoiceIDs?(meetingId) }
-                    .buttonStyle(QuietButtonStyle())
-                Button("Save") { store.onSaveRoomVoiceIDs?(meetingId) }
-                    .buttonStyle(MatteButtonStyle(prominent: true))
+                RoomBannerQuestion {
+                    RoomBannerText(
+                        title: "Save Voice IDs for \(Self.names(cards.map(\.name)))?",
+                        detail: "Shared in this room · names and voices only, never notes")
+                } answers: {
+                    Button("Not Now") { store.onDismissRoomVoiceIDs?(meetingId) }
+                        .buttonStyle(QuietButtonStyle())
+                        .onOneLine()
+                    Button("Save") { store.onSaveRoomVoiceIDs?(meetingId) }
+                        .buttonStyle(MatteButtonStyle(prominent: true))
+                }
             }
         }
     }

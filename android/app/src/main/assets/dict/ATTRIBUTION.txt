@@ -1,0 +1,7 @@
+en_words.tsv and en_shortcuts.tsv are derived from the AOSP LatinIME English (US)
+word list (packages/inputmethods/LatinIME/dictionaries/en_US_wordlist.combined.gz),
+Copyright The Android Open Source Project, licensed under the Apache License 2.0.
+
+en_next.tsv holds next-word statistics counted by tools/build_next_words.py from the English
+sentences of Tatoeba (https://tatoeba.org), by its contributors, released under CC BY 2.0 FR
+(https://creativecommons.org/licenses/by/2.0/fr/). No sentences are included.

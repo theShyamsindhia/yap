@@ -1,0 +1,576 @@
+package com.yapdictate.android.speech
+
+import android.content.Context
+import android.content.Intent
+import android.os.Build
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.speech.RecognitionListener
+import android.speech.RecognizerIntent
+import android.speech.SpeechRecognizer
+import android.util.Log
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import java.util.Locale
+
+sealed interface DictationState {
+    data object Idle : DictationState
+    /** [ready] is false until audio is actually flowing — show "Starting mic…" until then. */
+    data class Listening(val text: String, val ready: Boolean = true) : DictationState
+    data class Finishing(val text: String) : DictationState
+    data class Done(val text: String) : DictationState
+    data class Error(val message: String) : DictationState
+}
+
+/**
+ * Process-wide owner of the microphone. Pixel's on-device recognizer only allows a couple of
+ * concurrent sessions, so exactly one Yap surface (app, keyboard, quick sheet, ambient) may hold
+ * a recognizer at a time. Starting anywhere hands the mic over; the previous holder keeps the
+ * words it already heard.
+ */
+object YapMic {
+    private const val TAG = "YapMic"
+    private val _owner = MutableStateFlow<YapSpeechEngine?>(null)
+    val owner: StateFlow<YapSpeechEngine?> = _owner.asStateFlow()
+
+    internal fun acquire(engine: YapSpeechEngine) {
+        val previous = _owner.value
+        _owner.value = engine
+        if (previous != null && previous !== engine) {
+            Log.d(TAG, "handing mic from ${previous.tag} to ${engine.tag}")
+            previous.preempt()
+        }
+    }
+
+    internal fun release(engine: YapSpeechEngine) {
+        if (_owner.value === engine) _owner.value = null
+    }
+
+    val isFree: Boolean get() = _owner.value == null
+
+    /** While the system's on-device recognizer is saturated, go straight to the default one. */
+    @Volatile internal var onDeviceBusyUntil = 0L
+
+    /** Raw, unsmoothed mic level (dB) from whoever holds the mic — used for voice haptics. */
+    @Volatile var rmsListener: ((YapSpeechEngine, Float) -> Unit)? = null
+
+    internal fun onRawRms(engine: YapSpeechEngine, rmsDb: Float) {
+        if (_owner.value === engine) rmsListener?.invoke(engine, rmsDb)
+    }
+}
+
+/**
+ * Tap-to-start / tap-to-stop dictation on top of Android's SpeechRecognizer.
+ *
+ *  - Holds a recognizer only while listening, and releases it the moment it stops.
+ *  - Uses one continuous ("segmented") session on Android 13+, else chains sessions across pauses.
+ *  - Survives a busy or wedged recognizer: bounded retries, a fresh instance, then the default
+ *    recognizer, then a clear error — never a silent loop.
+ *
+ * Must be driven from the main thread.
+ */
+class YapSpeechEngine(
+    context: Context,
+    private val preferOnDevice: () -> Boolean = { true },
+    /**
+     * Called with each finalized utterance and, when Yap is streaming its own audio, the exact
+     * sample range it came from (used by ambient capture to work out who said it).
+     */
+    private val onSegment: ((String, LongRange?) -> Unit)? = null,
+    val tag: String = "speech",
+    /** When set, Yap also records the mic itself (for speaker detection, levels). */
+    val audioFeed: YapAudioFeed? = null,
+    /**
+     * Stream that recording into the recognizer instead of letting it open the mic (Android 13+).
+     * Off by default: some recognizers show partials but never finalize results from a stream.
+     */
+    private val streamToRecognizer: Boolean = false,
+) {
+    private val appContext = context.applicationContext
+    private val main = Handler(Looper.getMainLooper())
+
+    private val _state = MutableStateFlow<DictationState>(DictationState.Idle)
+    val state: StateFlow<DictationState> = _state.asStateFlow()
+
+    private val _level = MutableStateFlow(0f)
+    val level: StateFlow<Float> = _level.asStateFlow()
+
+    private val _onDevice = MutableStateFlow(false)
+    val onDevice: StateFlow<Boolean> = _onDevice.asStateFlow()
+
+    private var recognizer: SpeechRecognizer? = null
+    private var onDeviceRec: SpeechRecognizer? = null
+    private var defaultRec: SpeechRecognizer? = null
+    private val segments = mutableListOf<String>()
+    private var partial = ""
+    private var active = false
+    private var stopping = false
+    private var ready = false
+
+    // Recovery bookkeeping, reset on every start().
+    private var useDefaultRecognizer = false
+    private var busyRetries = 0
+    private var recreated = false
+    private var segmentedRejected = false
+    private var segmentedSession = false
+    private var sawSegment = false
+    private var sessionStartedAt = 0L
+    private var feedRejected = false
+    /** Utterances our VAD cut, oldest first; each one is one recognizer session's audio. */
+    private val utterances = ArrayDeque<LongRange>()
+    private val streaming: Boolean get() = streamToRecognizer && usingFeed && audioFeed?.isRunning == true
+    private val usingFeed: Boolean get() = audioFeed != null && !feedRejected && Build.VERSION.SDK_INT >= 33
+
+    /** True when the last session ended because another Yap surface took the mic. */
+    var wasPreempted = false
+        private set
+
+    private val finishTimeout = Runnable { finish() }
+    private val readyWatchdog = Runnable { onReadyTimeout() }
+
+    val isActive: Boolean get() = active || stopping
+
+    fun isAvailable(): Boolean = SpeechRecognizer.isRecognitionAvailable(appContext) ||
+        (Build.VERSION.SDK_INT >= 31 && SpeechRecognizer.isOnDeviceRecognitionAvailable(appContext))
+
+    fun toggle() {
+        if (active) stop() else if (!stopping) start()
+    }
+
+    fun start() {
+        if (active || stopping) return
+        segments.clear()
+        partial = ""
+        active = true
+        stopping = false
+        ready = false
+        wasPreempted = false
+        useDefaultRecognizer = false
+        busyRetries = 0
+        recreated = false
+        _state.value = DictationState.Listening("", ready = false)
+        YapMic.acquire(this)
+        utterances.clear()
+        if (usingFeed) {
+            if (audioFeed!!.start()) {
+                audioFeed.onLevel = { db -> main.post { feedLevel(db) } }
+                if (streamToRecognizer) audioFeed.onUtterance = { range ->
+                    main.post {
+                        // A pause where people hand over: close this session here so its result maps
+                        // to exactly this stretch of audio; the next session's pipe is already filling.
+                        if (active && streaming) {
+                            utterances.addLast(range)
+                            audioFeed.rotate()
+                        }
+                    }
+                }
+            } else {
+                feedRejected = true
+            }
+        }
+        createRecognizer()
+        listen()
+    }
+
+    /** Stop listening and deliver whatever was heard as [DictationState.Done]. */
+    fun stop() {
+        if (!active) return
+        active = false
+        stopping = true
+        _state.value = DictationState.Finishing(currentText())
+        main.removeCallbacks(readyWatchdog)
+        runCatching { recognizer?.stopListening() }
+        main.removeCallbacks(finishTimeout)
+        main.postDelayed(finishTimeout, 1_600)
+    }
+
+    /** Abort without delivering a result. */
+    fun cancel() {
+        active = false
+        stopping = false
+        clearCallbacks()
+        _level.value = 0f
+        releaseRecognizer()
+        _state.value = DictationState.Idle
+    }
+
+    /** Another surface took the mic: keep what we heard (as Done), otherwise go idle. */
+    internal fun preempt() {
+        if (!active && !stopping) {
+            releaseRecognizer()
+            return
+        }
+        wasPreempted = true
+        val text = currentText()
+        active = false
+        stopping = false
+        clearCallbacks()
+        _level.value = 0f
+        releaseRecognizer(releaseMic = false, stopFeed = true)
+        _state.value = if (text.isBlank()) DictationState.Idle else DictationState.Done(text)
+    }
+
+    /** Acknowledge a Done/Error state so the UI can return to idle. */
+    fun reset() {
+        if (!active && !stopping) _state.value = DictationState.Idle
+    }
+
+    /** Only here are recognizers destroyed: churning create/destroy leaks system session slots. */
+    fun destroy() {
+        cancel()
+        listOfNotNull(onDeviceRec, defaultRec).forEach { runCatching { it.destroy() } }
+        onDeviceRec = null
+        defaultRec = null
+        recognizer = null
+    }
+
+    private fun clearCallbacks() {
+        main.removeCallbacks(finishTimeout)
+        main.removeCallbacks(readyWatchdog)
+        main.removeCallbacksAndMessages(RESTART_TOKEN)
+    }
+
+    private fun currentText(): String =
+        (segments + partial).filter { it.isNotBlank() }.joinToString(" ").trim()
+
+    /**
+     * Pick (and lazily create, once) the recognizer to use. Instances are reused for the engine's
+     * whole life: on this platform, destroying a recognizer whose start was refused leaks a session
+     * slot in the system speech service, and enough leaks make it report "busy" for everyone.
+     */
+    private fun createRecognizer() {
+        val onDevice = preferOnDevice() && !useDefaultRecognizer && Build.VERSION.SDK_INT >= 31 &&
+            android.os.SystemClock.uptimeMillis() > YapMic.onDeviceBusyUntil &&
+            SpeechRecognizer.isOnDeviceRecognitionAvailable(appContext)
+        runCatching { recognizer?.cancel() }
+        recognizer = if (onDevice) {
+            onDeviceRec ?: runCatching { SpeechRecognizer.createOnDeviceSpeechRecognizer(appContext) }.getOrNull()
+                ?.also { it.setRecognitionListener(listener); onDeviceRec = it; Log.d(TAG, "[$tag] on-device recognizer created") }
+        } else {
+            defaultRec ?: runCatching { SpeechRecognizer.createSpeechRecognizer(appContext) }.getOrNull()
+                ?.also { it.setRecognitionListener(listener); defaultRec = it; Log.d(TAG, "[$tag] default recognizer created") }
+        }
+        _onDevice.value = onDevice
+    }
+
+    /** End the current session (the recognizer instance is kept for reuse). */
+    private fun releaseRecognizer(releaseMic: Boolean = true, stopFeed: Boolean = releaseMic) {
+        if (stopFeed) audioFeed?.let { f ->
+            f.onLevel = null
+            f.onUtterance = null
+            f.stop()
+        }
+        runCatching { recognizer?.cancel() }
+        if (releaseMic) YapMic.release(this)
+    }
+
+    private fun listen() {
+        val r = recognizer ?: run {
+            fail("Speech recognition unavailable")
+            return
+        }
+        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE, Locale.getDefault().toLanguageTag())
+            putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+            putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
+            putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, preferOnDevice())
+            if (Build.VERSION.SDK_INT >= 33) {
+                putExtra(RecognizerIntent.EXTRA_ENABLE_FORMATTING, RecognizerIntent.FORMATTING_OPTIMIZE_QUALITY)
+            }
+            segmentedSession = Build.VERSION.SDK_INT >= 33 && _onDevice.value && !segmentedRejected
+            if (streamToRecognizer && usingFeed && audioFeed!!.isRunning) {
+                // Our own audio: the session lasts exactly as long as we keep streaming.
+                putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE, audioFeed.newSession())
+                putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_CHANNEL_COUNT, 1)
+                putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_ENCODING, android.media.AudioFormat.ENCODING_PCM_16BIT)
+                putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_SAMPLING_RATE, YapAudioFeed.SAMPLE_RATE)
+                // Results per utterance for as long as we stream (works with either recognizer).
+                segmentedSession = true
+                putExtra(RecognizerIntent.EXTRA_SEGMENTED_SESSION, RecognizerIntent.EXTRA_AUDIO_SOURCE)
+            } else if (segmentedSession) {
+                // Continuous session that ends after 6 s of silence (we restart it while dictating).
+                // Never a fixed long minimum: if Yap dies mid-session, the system service would keep
+                // an orphaned session alive and report "busy" until it expired.
+                putExtra(RecognizerIntent.EXTRA_SEGMENTED_SESSION, RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS)
+                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 6_000L)
+            } else {
+                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 2_500L)
+                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 2_000L)
+            }
+        }
+        sawSegment = false
+        sessionStartedAt = System.currentTimeMillis()
+        Log.d(TAG, "[$tag] listen segmented=$segmentedSession onDevice=${_onDevice.value} feed=$usingFeed retry=$busyRetries")
+        main.removeCallbacks(readyWatchdog)
+        if (!ready) main.postDelayed(readyWatchdog, 3_000)
+        runCatching { r.startListening(intent) }
+            .onFailure {
+                Log.w(TAG, "[$tag] startListening threw", it)
+                recover("Speech recognition unavailable")
+            }
+    }
+
+    /** Continuous sessions need a beat for the system to free the slot before the next one. */
+    private fun restartSoon(delayMs: Long = if (streaming) 60 else if (segmentedSession) 450 else 150) {
+        main.postAtTime({
+            if (active) {
+                runCatching { recognizer?.cancel() }
+                listen()
+            }
+        }, RESTART_TOKEN, android.os.SystemClock.uptimeMillis() + delayMs)
+    }
+
+    /** The mic never opened: rebuild the recognizer once, then give up loudly. */
+    private fun onReadyTimeout() {
+        if (!active || ready) return
+        Log.w(TAG, "[$tag] no audio within 3s")
+        recover("Couldn't open the microphone")
+    }
+
+    /** Escalating recovery: fresh recognizer → default recognizer → error. */
+    private fun recover(finalMessage: String) {
+        when {
+            !useDefaultRecognizer && _onDevice.value -> {
+                useDefaultRecognizer = true
+                Log.d(TAG, "[$tag] recovering: switching to default recognizer")
+                createRecognizer()
+                restartSoon(250)
+            }
+            !recreated -> {
+                // The default recognizer seems wedged: replace that one instance, once.
+                recreated = true
+                Log.d(TAG, "[$tag] recovering: recreating default recognizer")
+                runCatching { defaultRec?.destroy() }
+                defaultRec = null
+                createRecognizer()
+                restartSoon(250)
+            }
+            currentText().isNotBlank() -> {
+                stopping = true
+                finish()
+            }
+            else -> fail(finalMessage)
+        }
+    }
+
+    /** Level from our own capture (the recognizer may not report RMS for external audio). */
+    private fun feedLevel(db: Float) {
+        if (!active && !stopping) return
+        YapMic.onRawRms(this, db)
+        val target = ((db + 2f) / 12f).coerceIn(0f, 1f)
+        val prev = _level.value
+        _level.value = if (target > prev) prev + (target - prev) * 0.6f else prev + (target - prev) * 0.18f
+    }
+
+    private fun publish() {
+        val text = currentText()
+        _state.value = if (stopping) DictationState.Finishing(text) else DictationState.Listening(text, ready)
+    }
+
+    private fun markReady() {
+        if (ready) return
+        ready = true
+        busyRetries = 0
+        main.removeCallbacks(readyWatchdog)
+        if (active) publish()
+    }
+
+    private fun finish() {
+        clearCallbacks()
+        if (!stopping && !active) return
+        val text = currentText()
+        active = false
+        stopping = false
+        _level.value = 0f
+        releaseRecognizer()
+        _state.value = if (text.isBlank()) DictationState.Error("Didn't catch that") else DictationState.Done(text)
+    }
+
+    private fun fail(message: String) {
+        clearCallbacks()
+        active = false
+        stopping = false
+        _level.value = 0f
+        releaseRecognizer()
+        Log.w(TAG, "[$tag] failed: $message")
+        _state.value = DictationState.Error(message)
+    }
+
+    private val listener = object : RecognitionListener {
+        override fun onReadyForSpeech(params: Bundle?) = markReady()
+        override fun onBeginningOfSpeech() = markReady()
+        override fun onBufferReceived(buffer: ByteArray?) {}
+        override fun onEvent(eventType: Int, params: Bundle?) {}
+
+        override fun onRmsChanged(rmsdB: Float) {
+            if (!ready) markReady()
+            YapMic.onRawRms(this@YapSpeechEngine, rmsdB)
+            val target = ((rmsdB + 2f) / 12f).coerceIn(0f, 1f)
+            val prev = _level.value
+            // Fast attack, slower release so the orb breathes rather than flickers.
+            _level.value = if (target > prev) prev + (target - prev) * 0.6f else prev + (target - prev) * 0.18f
+        }
+
+        override fun onEndOfSpeech() {
+            _level.value = 0f
+        }
+
+        override fun onPartialResults(partialResults: Bundle?) {
+            if (!active && !stopping) return
+            val text = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull().orEmpty()
+            if (text.isNotBlank()) {
+                markReady()
+                partial = text
+                publish()
+            }
+        }
+
+        override fun onSegmentResults(segmentResults: Bundle) {
+            if (!active && !stopping) return
+            val text = segmentResults.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull().orEmpty().trim()
+            sawSegment = true
+            partial = ""
+            if (text.isNotEmpty()) {
+                segments += text
+                onSegment?.invoke(text, utterances.firstOrNull())
+            }
+            publish()
+        }
+
+        override fun onEndOfSegmentedSession() {
+            if (streaming) utterances.removeFirstOrNull()
+            Log.d(TAG, "[$tag] end of segmented session stopping=$stopping")
+            when {
+                stopping -> finish()
+                active -> {
+                    keepPartial()
+                    restartSoon() // session hit its length limit; keep going
+                }
+            }
+        }
+
+        override fun onResults(results: Bundle?) {
+            if (!active && !stopping) return
+            val text = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull().orEmpty().trim()
+            partial = ""
+            if (text.isNotEmpty()) {
+                segments += text
+                onSegment?.invoke(text, utterances.firstOrNull())
+            }
+            if (streaming) utterances.removeFirstOrNull()
+            when {
+                stopping -> finish()
+                active -> {
+                    publish()
+                    restartSoon()
+                }
+            }
+        }
+
+        override fun onError(error: Int) {
+            Log.d(TAG, "[$tag] onError $error active=$active stopping=$stopping ready=$ready onDevice=${_onDevice.value} text=${currentText().length}")
+            if (stopping) {
+                finish()
+                return
+            }
+            if (!active) return
+            when (error) {
+                SpeechRecognizer.ERROR_NO_MATCH,
+                SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> {
+                    // Silence between sentences — keep the session alive.
+                    keepPartial()
+                    if (streaming) utterances.removeFirstOrNull()
+                    restartSoon()
+                }
+
+                SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> {
+                    // Busy before we ever got audio: the on-device service is saturated system-wide.
+                    // Don't make the user wait — one quick retry, then the default recognizer.
+                    if (!ready && _onDevice.value && !useDefaultRecognizer) {
+                        busyRetries++
+                        if (busyRetries == 1) {
+                            runCatching { recognizer?.cancel() }
+                            restartSoon(300)
+                        } else {
+                            Log.w(TAG, "[$tag] on-device recognizer saturated; using default for 60s")
+                            YapMic.onDeviceBusyUntil = android.os.SystemClock.uptimeMillis() + 60_000
+                            useDefaultRecognizer = true
+                            busyRetries = 0
+                            createRecognizer()
+                            restartSoon(150)
+                        }
+                        return
+                    }
+                    // Mid-session restart race: back off a few times, then escalate.
+                    busyRetries++
+                    if (busyRetries <= 3) {
+                        runCatching { recognizer?.cancel() }
+                        restartSoon(200L shl busyRetries)
+                    } else {
+                        busyRetries = 0
+                        recover("Speech service is busy — try again in a moment")
+                    }
+                }
+
+                SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> fail("Microphone permission needed")
+
+                SpeechRecognizer.ERROR_AUDIO -> {
+                    keepPartial()
+                    recover("Microphone is in use by another app")
+                }
+
+                else -> {
+                    if (streamToRecognizer && usingFeed && !sawSegment && System.currentTimeMillis() - sessionStartedAt < 1_500) {
+                        Log.w(TAG, "[$tag] recognizer rejected our audio stream ($error); using its own mic")
+                        feedRejected = true
+                        audioFeed?.let { it.onLevel = null; it.stop() }
+                        restartSoon()
+                        return
+                    }
+                    // A segmented session refused outright: drop to classic sessions and retry.
+                    if (segmentedSession && !sawSegment && System.currentTimeMillis() - sessionStartedAt < 1_500 &&
+                        (error == SpeechRecognizer.ERROR_CLIENT || error == SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED)
+                    ) {
+                        Log.w(TAG, "[$tag] segmented session rejected ($error); using classic sessions")
+                        segmentedRejected = true
+                        restartSoon()
+                        return
+                    }
+                    if (error == SpeechRecognizer.ERROR_CLIENT && (segments.isNotEmpty() || partial.isNotBlank())) {
+                        // Session-restart race; the recognizer itself is fine.
+                        keepPartial()
+                        restartSoon(250)
+                        return
+                    }
+                    keepPartial()
+                    recover(describe(error))
+                }
+            }
+        }
+    }
+
+    private fun keepPartial() {
+        if (partial.isNotBlank()) {
+            segments += partial
+            onSegment?.invoke(partial, utterances.firstOrNull())
+            partial = ""
+        }
+    }
+
+    private fun describe(error: Int): String = when (error) {
+        SpeechRecognizer.ERROR_NETWORK, SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> "Network unavailable"
+        SpeechRecognizer.ERROR_AUDIO -> "Microphone is busy"
+        SpeechRecognizer.ERROR_TOO_MANY_REQUESTS -> "Recognizer is rate limited"
+        SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED,
+        SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE -> "Language pack not installed"
+        else -> "Speech recognition failed ($error)"
+    }
+
+    private companion object {
+        const val TAG = "YapSpeech"
+        val RESTART_TOKEN = Any()
+    }
+}

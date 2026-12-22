@@ -1,0 +1,923 @@
+package com.yapdictate.android.ime
+
+import android.Manifest
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.inputmethodservice.InputMethodService
+import android.text.InputType
+import android.util.Log
+import android.view.KeyEvent
+import android.view.View
+import android.view.inputmethod.EditorInfo
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.platform.ComposeView
+import androidx.compose.ui.platform.ViewCompositionStrategy
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleOwner
+import androidx.lifecycle.LifecycleRegistry
+import androidx.lifecycle.setViewTreeLifecycleOwner
+import androidx.savedstate.SavedStateRegistry
+import androidx.savedstate.SavedStateRegistryController
+import androidx.savedstate.SavedStateRegistryOwner
+import androidx.savedstate.setViewTreeSavedStateRegistryOwner
+import com.yapdictate.android.MainActivity
+import com.yapdictate.android.gestures.YapGestures
+import com.yapdictate.android.core.YapDictationSource
+import com.yapdictate.android.speech.DictationState
+import com.yapdictate.android.speech.YapSpeechEngine
+import com.yapdictate.android.ui.theme.YapTheme
+import com.yapdictate.android.ui.theme.isDark
+import com.yapdictate.android.yap
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+
+enum class KeyboardPage { Letters, Symbols, MoreSymbols }
+enum class ShiftState { Off, Once, Locked }
+enum class KeyboardDrawer { None, Clipboard, Snippets, CatchUp }
+
+/** Everything the keyboard UI needs to know about the field it's typing into. */
+data class FieldInfo(
+    val actionLabel: EnterAction = EnterAction.Newline,
+    val isPassword: Boolean = false,
+    val isNumeric: Boolean = false,
+    /** Word suggestions + learning (off for passwords, emails, URLs, and fields that opt out). */
+    val allowSuggestions: Boolean = true,
+    val allowAutocorrect: Boolean = true,
+)
+
+/** One slot in the suggestion strip. [literal] = "keep exactly what I typed". */
+data class Suggestion(val text: String, val emphasized: Boolean = false, val literal: Boolean = false)
+
+enum class StripKind { Completion, Prediction, Glide, Polish }
+
+data class SuggestionStrip(
+    val kind: StripKind,
+    val slots: List<Suggestion?>,
+    /** All decoded words for a glide, best first, so alternates can be swapped in. */
+    val glideWords: List<String> = emptyList(),
+)
+
+/** A Gemini Nano proofread of the dictation just inserted, offered as a one-tap swap. */
+data class PendingPolish(val dictationId: String, val from: String, val to: String)
+
+enum class EnterAction { Newline, Go, Search, Send, Next, Done }
+
+private const val TAG = "YapIME"
+
+class YapInputMethodService : InputMethodService(), LifecycleOwner, SavedStateRegistryOwner {
+
+    private val lifecycleRegistry = LifecycleRegistry(this)
+    private val savedStateController = SavedStateRegistryController.create(this)
+    override val lifecycle: Lifecycle get() = lifecycleRegistry
+    override val savedStateRegistry: SavedStateRegistry get() = savedStateController.savedStateRegistry
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    lateinit var speech: YapSpeechEngine
+        private set
+
+    var page by mutableStateOf(KeyboardPage.Letters)
+    var shift by mutableStateOf(ShiftState.Once)
+    var field by mutableStateOf(FieldInfo())
+        private set
+    var voiceMode by mutableStateOf(false)
+        private set
+    var drawer by mutableStateOf(KeyboardDrawer.None)
+        private set
+    /** Height in px of the system navigation strip under the keyboard (gesture bar / IME switcher). */
+    var bottomInsetPx by androidx.compose.runtime.mutableIntStateOf(0)
+        private set
+
+    /** Counts openings, so per-opening moments (like showing your last copy) can restart. */
+    var timesShown by androidx.compose.runtime.mutableIntStateOf(0)
+        private set
+
+    var strip by mutableStateOf<SuggestionStrip?>(null)
+        private set
+
+    private var lastSpaceAt = 0L
+    private var composingLive = false
+    private var lastLiveText = ""
+
+    /** (what you typed, what it became, separator) — one backspace undoes it. */
+    private var lastAutocorrect: Triple<String, String, String>? = null
+    /** Word just produced by a glide; a space is added automatically before the next word. */
+    private var lastGlide: String? = null
+    private var phantomSpace = false
+    private var suggestJob: Job? = null
+    /** Last suggestion result, reused on space so autocorrect never recomputes on the hot path. */
+    @Volatile private var lastSuggest: SuggestResult? = null
+    /** After a plain letter the caps state is already known — skip the IPC round-trip. */
+    private var skipShiftCheck = false
+    private var pendingPolish: PendingPolish? = null
+
+    private val settings get() = yap.repository.settings.value
+    val glideEnabled: Boolean get() = settings.keyboardGlideTyping && this.field.allowSuggestions && YapWords.isReady
+
+    override fun onCreate() {
+        super.onCreate()
+        savedStateController.performRestore(null)
+        lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_CREATE)
+        speech = YapSpeechEngine(this, preferOnDevice = { yap.repository.settings.value.preferOnDeviceRecognition }, tag = "keyboard")
+        scope.launch { speech.state.collect(::onSpeechState) }
+        scope.launch {
+            YapWords.load(this@YapInputMethodService)
+            refreshSuggestions()
+            // Build the suggestion's font weights ahead of the first word.
+            withContext(Dispatchers.Default) { for (w in 100..1000 step 20) FlexPaints.at(w.toFloat()) }
+        }
+    }
+
+    override fun onCreateInputView(): View {
+        window.window?.let {
+            androidx.core.view.WindowCompat.setDecorFitsSystemWindows(it, false)
+            it.setBackgroundDrawable(android.graphics.drawable.ColorDrawable(android.graphics.Color.TRANSPARENT))
+        }
+        window.window?.decorView?.let {
+            it.setViewTreeLifecycleOwner(this)
+            it.setViewTreeSavedStateRegistryOwner(this)
+        }
+        lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_START)
+        lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_RESUME)
+        return ComposeView(this).apply {
+            setViewTreeLifecycleOwner(this@YapInputMethodService)
+            setViewTreeSavedStateRegistryOwner(this@YapInputMethodService)
+            setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnDetachedFromWindow)
+            androidx.core.view.ViewCompat.setOnApplyWindowInsetsListener(this) { _, insets ->
+                val nav = insets.getInsets(
+                    androidx.core.view.WindowInsetsCompat.Type.navigationBars() or
+                        androidx.core.view.WindowInsetsCompat.Type.tappableElement()
+                ).bottom
+                bottomInsetPx = if (nav > 0) nav else fallbackNavHeight()
+                android.util.Log.d("YapIME", "bottom inset nav=$nav applied=$bottomInsetPx")
+                insets
+            }
+            bottomInsetPx = fallbackNavHeight()
+            setContent {
+                val settings by yap.repository.settings.collectAsState()
+                YapTheme(settings.look) {
+                    // Android draws the hide and switch-keyboard buttons on top of us: keep them legible.
+                    val dark = settings.look.isDark()
+                    androidx.compose.runtime.LaunchedEffect(dark) {
+                        window.window?.let {
+                            androidx.core.view.WindowCompat.getInsetsController(it, it.decorView).isAppearanceLightNavigationBars = !dark
+                        }
+                    }
+                    YapKeyboard(this@YapInputMethodService)
+                }
+            }
+        }
+    }
+
+    /** Raise to talk in any app: dictates into the field you're in, inserts when lowered. */
+    private val gestures = object : YapGestures.Target {
+        override fun onRaised(): Boolean {
+            if (voiceMode || field.isPassword || !hasMicPermission()) return false
+            startVoice()
+            return voiceMode
+        }
+        override fun onLowered(heardNothing: Boolean) {
+            if (heardNothing) cancelVoice() else if (speech.isActive) stopVoice()
+        }
+        override fun heardAnything(): Boolean = lastLiveText.isNotBlank()
+    }
+
+    override fun onWindowShown() {
+        super.onWindowShown()
+        timesShown++
+        yap.gestures.attach(gestures, YapGestures.PRIORITY_KEYBOARD)
+    }
+
+    override fun onWindowHidden() {
+        yap.gestures.detach(gestures)
+        super.onWindowHidden()
+    }
+
+    override fun onStartInputView(info: EditorInfo, restarting: Boolean) {
+        super.onStartInputView(info, restarting)
+        scrubAnchor = -1
+        reportedCursor = info.initialSelEnd
+        field = describe(info)
+        page = if (field.isNumeric) KeyboardPage.Symbols else KeyboardPage.Letters
+        if (!restarting) {
+            voiceMode = false
+            drawer = KeyboardDrawer.None
+            yap.clipboard.refreshFromSystem()
+            // Settle any newly learned reachability weights cleanly between sessions (never mid-word).
+            if (settings.keyboardAdaptiveMode != com.yapdictate.android.core.AdaptiveKeyMode.OFF) {
+                YapKeyReachability.commitSessionLayout(immediate = false)
+            }
+        }
+        lastAutocorrect = null
+        lastGlide = null
+        phantomSpace = false
+        updateAutoShift()
+        refreshSuggestions()
+    }
+
+    override fun onFinishInput() {
+        super.onFinishInput()
+        strip = null
+        drawer = KeyboardDrawer.None
+        val ctx = applicationContext
+        scope.launch(Dispatchers.IO) {
+            YapWords.saveUser(ctx)
+            YapKeyReachability.saveIfDirty()
+        }
+    }
+
+    override fun onFinishInputView(finishingInput: Boolean) {
+        super.onFinishInputView(finishingInput)
+        Log.d(TAG, "onFinishInputView active=${speech.isActive} live=${lastLiveText.length}")
+        keepLiveTextAndStop()
+        voiceMode = false
+        drawer = KeyboardDrawer.None
+    }
+
+    override fun onUpdateSelection(
+        oldSelStart: Int, oldSelEnd: Int, newSelStart: Int, newSelEnd: Int,
+        candidatesStart: Int, candidatesEnd: Int
+    ) {
+        super.onUpdateSelection(oldSelStart, oldSelEnd, newSelStart, newSelEnd, candidatesStart, candidatesEnd)
+        reportedCursor = newSelEnd
+        // A delete drag moves the selection on every step; shift and suggestions settle on release.
+        if (composingLive || scrubbing) return
+        if (shift != ShiftState.Locked && !skipShiftCheck) updateAutoShift()
+        skipShiftCheck = false
+        refreshSuggestions()
+    }
+
+    override fun onDestroy() {
+        yap.gestures.detach(gestures)
+        speech.destroy()
+        scope.cancel()
+        lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_DESTROY)
+        super.onDestroy()
+    }
+
+    override fun onComputeInsets(outInsets: Insets) {
+        super.onComputeInsets(outInsets)
+        // Reserve transparent top headroom above the rounded keyboard card so top-row key popups
+        // float cleanly over the app without clipping or pushing app content up.
+        val headroomPx = (PopupHeadroomDp * resources.displayMetrics.density).toInt()
+        outInsets.contentTopInsets = headroomPx
+        outInsets.visibleTopInsets = headroomPx
+        outInsets.touchableInsets = Insets.TOUCHABLE_INSETS_CONTENT
+    }
+
+    @android.annotation.SuppressLint("DiscouragedApi", "InternalInsetResource")
+    private fun fallbackNavHeight(): Int {
+        val id = resources.getIdentifier("navigation_bar_frame_height", "dimen", "android")
+        return if (id > 0) resources.getDimensionPixelSize(id) else 0
+    }
+
+    // ---- typing ----
+
+    fun haptic() = yap.haptics.keyPress()
+    fun tick() = yap.haptics.keyTick()
+
+    private fun isWordChar(c: Char) = c.isLetter() || c == '\''
+    private val sentencePunct = ".,!?;:"
+
+    /** The word right before the cursor and the word before that (if separated only by spaces). */
+    private fun splitWord(before: String): Pair<String, String?> {
+        val word = before.takeLastWhile(::isWordChar)
+        val rest = before.dropLast(word.length)
+        val prev = if (rest.endsWith(' ') && rest.isNotBlank()) {
+            val trimmed = rest.trimEnd()
+            if (trimmed.lastOrNull()?.let(::isWordChar) == true) trimmed.takeLastWhile(::isWordChar) else null
+        } else null
+        return word to prev
+    }
+
+    private fun textBefore(n: Int = 80): String =
+        currentInputConnection?.getTextBeforeCursor(n, 0)?.toString().orEmpty()
+
+    /** Finish the word before the cursor (autocorrecting if needed), then commit [sep]. */
+    private fun finishWord(sep: String) {
+        val ic = currentInputConnection ?: return
+        val (word, prev) = splitWord(textBefore())
+        var finalWord = word
+        lastAutocorrect = null
+        if (word.isNotEmpty() && word != lastGlide && field.allowSuggestions) {
+            if (field.allowAutocorrect && settings.keyboardAutocorrect && YapWords.isReady) {
+                val fix = (lastSuggest?.takeIf { it.typed == word } ?: YapWords.suggest(word)).autocorrect
+                if (fix != null && fix != word) {
+                    ic.deleteSurroundingText(word.length, 0)
+                    ic.commitText(fix, 1)
+                    finalWord = fix
+                    lastAutocorrect = Triple(word, fix, sep)
+                    // Only a real fix ticks — capitalising "i" or similar stays quiet.
+                    if (!fix.equals(word, ignoreCase = true)) {
+                        yap.haptics.play(com.yapdictate.android.service.YapHaptic.AUTOCORRECT)
+                        if (settings.keyboardAdaptiveMode != com.yapdictate.android.core.AdaptiveKeyMode.OFF) {
+                            YapKeyReachability.recordAutocorrect(word, fix)
+                        }
+                    }
+                }
+            }
+            YapWords.learn(finalWord, prev)
+        }
+        ic.commitText(sep, 1)
+    }
+
+    fun typeChar(c: String) {
+        val ic = currentInputConnection ?: return
+        val ch = c.first()
+        val out = if (shift != ShiftState.Off && page == KeyboardPage.Letters) c.uppercase() else c
+        ic.beginBatchEdit()
+        when {
+            ch.isLetter() || ch == '\'' -> {
+                if (phantomSpace) ic.commitText(" ", 1)
+                lastAutocorrect = null
+                ic.commitText(out, 1)
+                skipShiftCheck = shift != ShiftState.Locked
+            }
+            ch in sentencePunct -> {
+                // Punctuation ends a word: autocorrect it and attach the mark.
+                val before = textBefore(1)
+                if (before.lastOrNull()?.let(::isWordChar) == true) finishWord(out)
+                else ic.commitText(out, 1)
+            }
+            else -> {
+                lastAutocorrect = null
+                ic.commitText(out, 1)
+            }
+        }
+        ic.endBatchEdit()
+        phantomSpace = false
+        lastGlide = null
+        if (shift == ShiftState.Once) shift = ShiftState.Off
+        if (ch in ".!?") updateAutoShift()
+    }
+
+    fun space() {
+        val ic = currentInputConnection ?: return
+        val now = System.currentTimeMillis()
+        val before = textBefore(2)
+        if (now - lastSpaceAt < 350 && before.length == 2 && before[1] == ' ' && before[0].isLetterOrDigit()) {
+            // Double-space → ". "
+            ic.deleteSurroundingText(1, 0)
+            ic.commitText(". ", 1)
+            lastSpaceAt = 0
+            lastAutocorrect = null
+        } else {
+            ic.beginBatchEdit()
+            finishWord(" ")
+            ic.endBatchEdit()
+            lastSpaceAt = now
+        }
+        phantomSpace = false
+        lastGlide = null
+        updateAutoShift()
+    }
+
+    fun backspace() {
+        val ic = currentInputConnection ?: return
+        // Undo an autocorrect with a single backspace, and remember the word you meant.
+        lastAutocorrect?.let { (original, corrected, sep) ->
+            lastAutocorrect = null
+            if (textBefore(corrected.length + sep.length) == corrected + sep) {
+                ic.beginBatchEdit()
+                ic.deleteSurroundingText(corrected.length + sep.length, 0)
+                ic.commitText(original, 1)
+                ic.endBatchEdit()
+                yap.haptics.play(com.yapdictate.android.service.YapHaptic.UNDO)
+                YapWords.learn(original, null, boost = 3)
+                return
+            }
+        }
+        // Backspace right after a glide removes the whole glided word.
+        lastGlide?.let { g ->
+            lastGlide = null
+            phantomSpace = false
+            if (textBefore(g.length) == g) {
+                ic.deleteSurroundingText(g.length, 0)
+                updateAutoShift()
+                return
+            }
+        }
+        val selected = ic.getSelectedText(0)
+        if (selected.isNullOrEmpty()) {
+            if (settings.keyboardAdaptiveMode != com.yapdictate.android.core.AdaptiveKeyMode.OFF) {
+                YapKeyReachability.recordBackspace()
+            }
+        }
+        if (!selected.isNullOrEmpty()) {
+            ic.commitText("", 1)
+        } else {
+            val before = ic.getTextBeforeCursor(2, 0)
+            // Delete a whole surrogate pair / emoji when needed.
+            val count = if (before != null && before.length == 2 && Character.isSurrogatePair(before[0], before[1])) 2 else 1
+            if (before.isNullOrEmpty()) {
+                sendDownUpKeyEvents(KeyEvent.KEYCODE_DEL)
+            } else {
+                ic.deleteSurroundingText(count, 0)
+            }
+        }
+        updateAutoShift()
+    }
+
+    /** Long-hold backspace accelerates to deleting whole words. */
+    fun deleteWord() {
+        val ic = currentInputConnection ?: return
+        val before = ic.getTextBeforeCursor(64, 0)?.toString().orEmpty()
+        if (before.isEmpty()) return
+        val trimmed = before.trimEnd()
+        val cut = trimmed.lastIndexOfAny(charArrayOf(' ', '\n')).let { if (it < 0) 0 else it + 1 }
+        ic.deleteSurroundingText(before.length - cut, 0)
+        lastAutocorrect = null
+        lastGlide = null
+        updateAutoShift()
+    }
+
+    // ---- swipe gestures ----
+
+    /** Space-bar drag: nudge the cursor one character per step. */
+    fun moveCursor(steps: Int) {
+        if (steps == 0) return
+        lastAutocorrect = null
+        lastGlide = null
+        phantomSpace = false
+        val code = if (steps < 0) KeyEvent.KEYCODE_DPAD_LEFT else KeyEvent.KEYCODE_DPAD_RIGHT
+        repeat(kotlin.math.abs(steps)) { sendDownUpKeyEvents(code) }
+    }
+
+    /** Cursor position when a delete drag began, or -1 when none is in progress. */
+    private var scrubAnchor = -1
+    private val scrubbing: Boolean get() = scrubAnchor >= 0
+    /** Last cursor the app reported; used when the app can't answer getExtractedText. */
+    private var reportedCursor = -1
+
+    /** Start a delete drag at the cursor. Null when there's nothing to scrub (or text is already selected). */
+    fun beginDeleteScrub(): String? {
+        val ic = currentInputConnection ?: return null
+        if (!ic.getSelectedText(0).isNullOrEmpty()) return null
+        val before = ic.getTextBeforeCursor(1_000, 0)?.toString().orEmpty()
+        if (before.isEmpty()) return null
+        val et = ic.getExtractedText(android.view.inputmethod.ExtractedTextRequest(), 0)
+        val cursor = if (et != null && et.selectionEnd >= 0) et.startOffset + et.selectionEnd else reportedCursor
+        if (cursor < before.length) return null
+        scrubAnchor = cursor
+        return before
+    }
+
+    /** Highlight the [length] characters before the cursor as what will be deleted on release. */
+    fun previewDeleteScrub(length: Int) {
+        if (scrubbing) currentInputConnection?.setSelection(scrubAnchor - length, scrubAnchor)
+    }
+
+    /** Finger lifted: delete exactly what was highlighted. */
+    fun commitDeleteScrub(length: Int) = finishDeleteScrub(length)
+
+    /** The gesture was interrupted: put the cursor back and delete nothing. */
+    fun cancelDeleteScrub() = finishDeleteScrub(0)
+
+    private fun finishDeleteScrub(length: Int) {
+        val anchor = scrubAnchor
+        if (anchor < 0) return
+        scrubAnchor = -1
+        currentInputConnection?.let { ic ->
+            ic.beginBatchEdit()
+            // commitText replaces a composing region in preference to the selection, so drop it first.
+            ic.finishComposingText()
+            ic.setSelection(anchor - length, anchor)
+            if (length > 0) ic.commitText("", 1)
+            ic.endBatchEdit()
+        }
+        lastAutocorrect = null
+        lastGlide = null
+        phantomSpace = false
+        updateAutoShift()
+        refreshSuggestions()
+    }
+
+    fun hideKeyboard() = requestHideSelf(0)
+
+    // ---- suggestions ----
+
+    fun refreshSuggestions() {
+        if (!field.allowSuggestions || !settings.keyboardSuggestions || composingLive || voiceMode) {
+            strip = null
+            return
+        }
+        suggestJob?.cancel()
+        suggestJob = scope.launch {
+            // Let any queued key events run first; during a burst only the last refresh survives.
+            kotlinx.coroutines.yield()
+            val before = textBefore()
+            pendingPolish?.let { p ->
+                if (before.endsWith(p.from + " ")) return@launch // keep the polish offer up
+                pendingPolish = null
+            }
+            if (!YapWords.isReady) return@launch
+            lastGlide?.let { g ->
+                if (before.endsWith(g)) return@launch // keep the glide alternates up
+                lastGlide = null
+                phantomSpace = false
+            }
+            val (word, prev) = splitWord(before)
+            strip = withContext(Dispatchers.Default) {
+                if (word.isEmpty()) {
+                    predictionStrip(prev, wordBefore(before))
+                } else {
+                    val r = YapWords.suggest(word)
+                    lastSuggest = r
+                    val c = r.candidates
+                    val slots = when {
+                        r.autocorrect != null -> listOf(
+                            Suggestion(word, literal = true),
+                            Suggestion(r.autocorrect, emphasized = true),
+                            c.getOrNull(1)?.let(::Suggestion),
+                        )
+                        r.valid -> listOf(
+                            c.getOrNull(0)?.let(::Suggestion),
+                            Suggestion(word, emphasized = true),
+                            c.getOrNull(1)?.let(::Suggestion),
+                        )
+                        // A lone letter: just offer the likeliest words.
+                        word.length == 1 -> listOf(
+                            c.getOrNull(1)?.let(::Suggestion),
+                            c.getOrNull(0)?.let { Suggestion(it, emphasized = true) },
+                            c.getOrNull(2)?.let(::Suggestion),
+                        )
+                        else -> listOf(
+                            Suggestion(word, literal = true),
+                            c.getOrNull(0)?.let(::Suggestion),
+                            c.getOrNull(1)?.let(::Suggestion),
+                        )
+                    }
+                    SuggestionStrip(StripKind.Completion, slots)
+                }
+            }
+        }
+    }
+
+    /** The likeliest next words, best in the middle. */
+    private fun predictionStrip(prev: String?, earlier: String?): SuggestionStrip? =
+        YapWords.predict(prev, earlier).takeIf { it.isNotEmpty() }?.let { p ->
+            SuggestionStrip(StripKind.Prediction, listOf(p.getOrNull(1), p.getOrNull(0), p.getOrNull(2)).map { it?.let(::Suggestion) })
+        }
+
+    /** The word before the last finished word of [before]: "how" in "how are ". */
+    private fun wordBefore(before: String): String? = splitWord(before.trimEnd()).second
+
+    /**
+     * Use suggestion [s], then go straight on to what probably comes next. The new guesses replace
+     * the old ones at once, so tapping twice takes two words, never the same one again.
+     */
+    fun pickSuggestion(s: Suggestion) {
+        val ic = currentInputConnection ?: return
+        val current = strip ?: return
+        yap.haptics.lightClick()
+        val before = textBefore()
+        ic.beginBatchEdit()
+        when (current.kind) {
+            StripKind.Polish -> {
+                val p = pendingPolish
+                if (p != null && before.endsWith(p.from + " ")) {
+                    ic.deleteSurroundingText(p.from.length + 1, 0)
+                    ic.commitText(p.to + " ", 1)
+                    yap.repository.updateDictation(p.dictationId) {
+                        it.copy(formattedText = p.to, wordCount = com.yapdictate.android.core.YapDictationItem.countWords(p.to), polished = true)
+                    }
+                    YapWords.learnText(p.to)
+                    yap.haptics.play(com.yapdictate.android.service.YapHaptic.SPARKLE)
+                }
+                pendingPolish = null
+                strip = null
+            }
+            StripKind.Glide -> {
+                val g = lastGlide
+                if (g != null && before.endsWith(g)) {
+                    val prev = splitWord(before).second
+                    ic.deleteSurroundingText(g.length, 0)
+                    ic.commitText(s.text + " ", 1)
+                    lastGlide = null
+                    phantomSpace = false
+                    YapWords.learn(s.text, prev, boost = 2)
+                    strip = predictionStrip(s.text, prev)
+                }
+            }
+            StripKind.Completion -> {
+                val (word, prev) = splitWord(before)
+                ic.deleteSurroundingText(word.length, 0)
+                ic.commitText(s.text + " ", 1)
+                YapWords.learn(s.text, prev, boost = if (s.literal) 3 else 1)
+                lastAutocorrect = null
+                strip = predictionStrip(s.text, prev)
+            }
+            StripKind.Prediction -> {
+                val needsSpace = before.isNotEmpty() && !before.last().isWhitespace()
+                val prev = splitWord(if (needsSpace) "$before " else before).second
+                ic.commitText((if (needsSpace) " " else "") + s.text + " ", 1)
+                YapWords.learn(s.text, prev)
+                strip = predictionStrip(s.text, prev)
+            }
+        }
+        ic.endBatchEdit()
+        if (shift == ShiftState.Once) shift = ShiftState.Off
+        updateAutoShift()
+    }
+
+    private fun glideStrip(words: List<String>, chosen: String): SuggestionStrip {
+        val others = words.filter { it != chosen }
+        return SuggestionStrip(
+            StripKind.Glide,
+            listOf(others.getOrNull(0)?.let(::Suggestion), Suggestion(chosen, emphasized = true), others.getOrNull(1)?.let(::Suggestion)),
+            glideWords = words,
+        )
+    }
+
+    /** Decode a glide trail (root coordinates) and type the best word. */
+    fun commitGlide(trail: List<androidx.compose.ui.geometry.Offset>, centers: Map<Char, androidx.compose.ui.geometry.Offset>, keyW: Float, keyH: Float) {
+        val shiftAtStart = shift
+        scope.launch {
+            val words = withContext(Dispatchers.Default) { GlideDecoder.decode(trail, centers, keyW, keyH) }
+            if (words.isEmpty()) return@launch
+            val shaped = words.map {
+                when (shiftAtStart) {
+                    ShiftState.Locked -> it.uppercase()
+                    ShiftState.Once -> it.replaceFirstChar { c -> c.uppercase() }
+                    ShiftState.Off -> it
+                }
+            }.distinct()
+            val ic = currentInputConnection ?: return@launch
+            val before = textBefore()
+            val (_, prev) = splitWord(before + " x")
+            ic.beginBatchEdit()
+            val last = before.lastOrNull()
+            if (last != null && !last.isWhitespace() && last !in "([{\"'/@#") ic.commitText(" ", 1)
+            ic.commitText(shaped[0], 1)
+            ic.endBatchEdit()
+            if (shift == ShiftState.Once) shift = ShiftState.Off
+            lastAutocorrect = null
+            lastGlide = shaped[0]
+            phantomSpace = true
+            YapWords.learn(shaped[0], prev)
+            strip = glideStrip(shaped, shaped[0])
+            yap.haptics.lightClick()
+        }
+    }
+
+    fun toggleShift() {
+        if (shift == ShiftState.Once) yap.haptics.play(com.yapdictate.android.service.YapHaptic.CLUNK)
+        shift = when (shift) {
+            ShiftState.Off -> ShiftState.Once
+            ShiftState.Once -> ShiftState.Locked
+            ShiftState.Locked -> ShiftState.Off
+        }
+    }
+
+    fun enter() {
+        val ic = currentInputConnection ?: return
+        val info = currentInputEditorInfo
+        val action = info?.imeOptions?.and(EditorInfo.IME_MASK_ACTION) ?: EditorInfo.IME_ACTION_NONE
+        val noEnterAction = info != null && (info.imeOptions and EditorInfo.IME_FLAG_NO_ENTER_ACTION) != 0
+        if (field.actionLabel != EnterAction.Newline && !noEnterAction) {
+            ic.performEditorAction(action)
+        } else {
+            ic.commitText("\n", 1)
+        }
+        updateAutoShift()
+    }
+
+    fun insertText(text: String) {
+        val ic = currentInputConnection ?: return
+        val before = ic.getTextBeforeCursor(1, 0)?.toString().orEmpty()
+        val prefix = if (before.isNotEmpty() && !before.last().isWhitespace()) " " else ""
+        ic.commitText(prefix + text, 1)
+        updateAutoShift()
+    }
+
+    fun switchKeyboard() {
+        if (!switchToNextInputMethod(false)) {
+            (getSystemService(INPUT_METHOD_SERVICE) as android.view.inputmethod.InputMethodManager)
+                .showInputMethodPicker()
+        }
+    }
+
+    fun canSwitchKeyboard(): Boolean = shouldOfferSwitchingToNextInputMethod()
+
+    fun toggleDrawer(target: KeyboardDrawer) {
+        yap.haptics.lightClick()
+        if (target == KeyboardDrawer.Clipboard) yap.clipboard.refreshFromSystem()
+        drawer = if (drawer == target) KeyboardDrawer.None else target
+        if (drawer != KeyboardDrawer.None && voiceMode) exitVoiceMode()
+    }
+
+    fun closeDrawer() {
+        drawer = KeyboardDrawer.None
+    }
+
+    fun pasteClip(text: String, consumeFresh: Boolean = true) {
+        val ic = currentInputConnection ?: return
+        yap.haptics.lightClick()
+        val before = ic.getTextBeforeCursor(1, 0)?.toString().orEmpty()
+        val prefix = if (before.isNotEmpty() && !before.last().isWhitespace() && !text.startsWith(" ")) " " else ""
+        ic.commitText(prefix + text, 1)
+        if (consumeFresh) yap.clipboard.consumeFresh()
+        drawer = KeyboardDrawer.None
+        updateAutoShift()
+    }
+
+    fun recordKeyTouch(letter: Char, touchRoot: androidx.compose.ui.geometry.Offset, bounds: androidx.compose.ui.geometry.Rect) {
+        if (settings.keyboardAdaptiveMode == com.yapdictate.android.core.AdaptiveKeyMode.OFF) return
+        if (!field.allowSuggestions) return
+        YapKeyReachability.recordTap(letter, touchRoot, bounds)
+    }
+
+    fun openApp() {
+        startActivity(Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+    }
+
+    // ---- voice ----
+
+    fun hasMicPermission(): Boolean =
+        ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+
+    fun startVoice() {
+        if (field.isPassword) return
+        if (!hasMicPermission()) {
+            startActivity(
+                Intent(this, MainActivity::class.java)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    .putExtra(MainActivity.EXTRA_REQUEST_MIC, true)
+            )
+            return
+        }
+        voiceMode = true
+        drawer = KeyboardDrawer.None
+        yap.haptics.startListening()
+        speech.start()
+    }
+
+    fun stopVoice() = speech.stop()
+
+    fun cancelVoice() {
+        Log.d(TAG, "cancelVoice (discard)")
+        speech.cancel()
+        clearLiveComposing()
+        voiceMode = false
+    }
+
+    /** Back to the keys. Anything already spoken stays in the field. */
+    fun exitVoiceMode() {
+        Log.d(TAG, "exitVoiceMode active=${speech.isActive}")
+        keepLiveTextAndStop()
+        voiceMode = false
+    }
+
+    /** Stop listening without throwing away words that are already in the field. */
+    private fun keepLiveTextAndStop() {
+        val spoken = lastLiveText
+        Log.d(TAG, "keepLiveText composing=$composingLive spoken=${spoken.length} ic=${currentInputConnection != null}")
+        if (speech.isActive) speech.cancel()
+        if (composingLive && spoken.isNotBlank()) {
+            val item = yap.commitDictation(spoken, YapDictationSource.KEYBOARD, copyToClipboard = false)
+            currentInputConnection?.let { ic ->
+                ic.setComposingText(item?.formattedText ?: spoken, 1)
+                ic.finishComposingText()
+            }
+            composingLive = false
+            lastLiveText = ""
+        } else {
+            clearLiveComposing()
+        }
+    }
+
+    private fun onSpeechState(state: DictationState) {
+        Log.d(TAG, "speech state ${state::class.simpleName}")
+        when (state) {
+            is DictationState.Listening -> showLiveComposing(state.text)
+            is DictationState.Finishing -> showLiveComposing(state.text)
+            is DictationState.Done -> {
+                commitVoice(state.text)
+                scope.launch {
+                    delay(500)
+                    speech.reset()
+                    voiceMode = false
+                }
+            }
+            is DictationState.Error -> {
+                clearLiveComposing()
+                yap.haptics.errorPulse()
+                scope.launch {
+                    delay(1_400)
+                    speech.reset()
+                }
+            }
+            DictationState.Idle -> Unit
+        }
+    }
+
+    private fun showLiveComposing(text: String) {
+        val ic = currentInputConnection ?: return
+        if (text.isBlank()) return
+        if (!composingLive) {
+            ic.beginBatchEdit()
+            val before = ic.getTextBeforeCursor(1, 0)?.toString().orEmpty()
+            if (before.isNotEmpty() && !before.last().isWhitespace()) ic.commitText(" ", 1)
+            ic.endBatchEdit()
+        }
+        composingLive = true
+        lastLiveText = text
+        ic.setComposingText(text, 1)
+    }
+
+    private fun clearLiveComposing() {
+        if (!composingLive) return
+        currentInputConnection?.setComposingText("", 1)
+        currentInputConnection?.finishComposingText()
+        composingLive = false
+        lastLiveText = ""
+    }
+
+    private fun commitVoice(raw: String) {
+        val ic = currentInputConnection
+        val item = yap.commitDictation(raw, YapDictationSource.KEYBOARD, copyToClipboard = false)
+        val text = item?.formattedText ?: raw
+        YapWords.learnText(text)
+        offerPolish(item?.id, text)
+        if (ic != null) {
+            if (composingLive) {
+                ic.setComposingText(text, 1)
+                ic.finishComposingText()
+            } else {
+                insertText(text)
+            }
+            ic.commitText(" ", 1)
+        }
+        composingLive = false
+        lastLiveText = ""
+        updateAutoShift()
+    }
+
+    /** Ask Gemini Nano to proofread what we just inserted; offer the result as a ✨ chip. */
+    private fun offerPolish(dictationId: String?, text: String) {
+        if (dictationId == null || !yap.repository.settings.value.aiPolishDictations) return
+        if (!com.yapdictate.android.ai.YapNano.isReady || !field.allowSuggestions) return
+        scope.launch {
+            val better = com.yapdictate.android.ai.YapNano.polish(this@YapInputMethodService, text) ?: return@launch
+            if (!textBefore(text.length + 1).endsWith(text + " ")) return@launch // user moved on
+            pendingPolish = PendingPolish(dictationId, text, better)
+            strip = SuggestionStrip(StripKind.Polish, listOf(Suggestion(better, emphasized = true)))
+            yap.haptics.keyTick()
+        }
+    }
+
+    // ---- helpers ----
+
+    private fun updateAutoShift() {
+        if (shift == ShiftState.Locked) return
+        val info = currentInputEditorInfo ?: return
+        val ic = currentInputConnection ?: return
+        val caps = info.inputType != InputType.TYPE_NULL && ic.getCursorCapsMode(info.inputType) != 0
+        shift = if (caps) ShiftState.Once else ShiftState.Off
+    }
+
+    private fun describe(info: EditorInfo): FieldInfo {
+        val cls = info.inputType and InputType.TYPE_MASK_CLASS
+        val variation = info.inputType and InputType.TYPE_MASK_VARIATION
+        val password = (cls == InputType.TYPE_CLASS_TEXT && variation in setOf(
+            InputType.TYPE_TEXT_VARIATION_PASSWORD,
+            InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD,
+            InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD
+        )) || (cls == InputType.TYPE_CLASS_NUMBER && variation == InputType.TYPE_NUMBER_VARIATION_PASSWORD)
+        val numeric = cls == InputType.TYPE_CLASS_NUMBER || cls == InputType.TYPE_CLASS_PHONE || cls == InputType.TYPE_CLASS_DATETIME
+        val multiLine = (info.inputType and InputType.TYPE_TEXT_FLAG_MULTI_LINE) != 0
+        val noEnter = (info.imeOptions and EditorInfo.IME_FLAG_NO_ENTER_ACTION) != 0
+        val action = when (info.imeOptions and EditorInfo.IME_MASK_ACTION) {
+            EditorInfo.IME_ACTION_GO -> EnterAction.Go
+            EditorInfo.IME_ACTION_SEARCH -> EnterAction.Search
+            EditorInfo.IME_ACTION_SEND -> EnterAction.Send
+            EditorInfo.IME_ACTION_NEXT -> EnterAction.Next
+            EditorInfo.IME_ACTION_DONE -> EnterAction.Done
+            else -> EnterAction.Newline
+        }
+        val noSuggestionsFlag = (info.inputType and InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS) != 0
+        val machineText = cls == InputType.TYPE_CLASS_TEXT && variation in setOf(
+            InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS,
+            InputType.TYPE_TEXT_VARIATION_WEB_EMAIL_ADDRESS,
+            InputType.TYPE_TEXT_VARIATION_URI,
+            InputType.TYPE_TEXT_VARIATION_FILTER,
+        )
+        val suggestions = cls == InputType.TYPE_CLASS_TEXT && !password && !numeric
+        return FieldInfo(
+            actionLabel = if (multiLine || noEnter) EnterAction.Newline else action,
+            isPassword = password,
+            isNumeric = numeric,
+            allowSuggestions = suggestions && !machineText,
+            allowAutocorrect = suggestions && !machineText && !noSuggestionsFlag,
+        )
+    }
+}

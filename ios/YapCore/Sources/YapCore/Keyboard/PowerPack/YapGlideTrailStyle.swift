@@ -15,6 +15,16 @@ public enum YapGlideTrailShape: String, CaseIterable, Codable, Identifiable, Sen
     case bead
     /// Dashes that pulse toward the finger.
     case spark
+    /// A thread of ink, a point and a quarter wide.
+    case hairline
+    /// Breath on glass: wide, barely there, and gone at once.
+    case mist
+    /// Tiny beads, far apart, that go out one after the other.
+    case whisperDots
+    /// Next to nothing: a soft touch of light where the finger is, and no line behind it.
+    case keyWake
+    /// A matte pencil stroke, never quite the same width twice.
+    case graphite
 
     public var id: String { rawValue }
 
@@ -25,14 +35,54 @@ public enum YapGlideTrailShape: String, CaseIterable, Codable, Identifiable, Sen
         case .laser: return "Laser"
         case .bead: return "Bead"
         case .spark: return "Spark"
+        case .hairline: return "Hairline"
+        case .mist: return "Mist"
+        case .whisperDots: return "Whisper Dots"
+        case .keyWake: return "Key Wake"
+        case .graphite: return "Graphite"
         }
     }
 
     /// Drawn as one filled outline. The others are drawn mark by mark.
     public var isContinuous: Bool {
         switch self {
-        case .ribbon, .ink, .laser: return true
-        case .bead, .spark: return false
+        case .ribbon, .ink, .laser, .hairline, .mist, .keyWake, .graphite: return true
+        case .bead, .spark, .whisperDots: return false
+        }
+    }
+
+    /// One of the quiet ones. They never glow, not even on open glass, where the others do.
+    public var isMinimal: Bool { opacityRange != nil }
+
+    /// The faintest and the strongest a quiet shape is ever drawn. `YapGlideTrailPhysics.opacity`
+    /// moves it between the two, so none of them can be turned up into a loud one. `nil` for
+    /// the other shapes, which are drawn at the opacity they are given.
+    public var opacityRange: ClosedRange<Double>? {
+        switch self {
+        case .ribbon, .ink, .laser, .bead, .spark: return nil
+        case .hairline: return 0.32...0.45
+        case .mist: return 0.14...0.22
+        case .whisperDots: return 0.30...0.48
+        case .keyWake: return 0.08...0.14
+        case .graphite: return 0.36...0.54
+        }
+    }
+
+    /// How far its edge is softened, in points. Nothing for a shape with a crisp one.
+    public var edgeSoftness: CGFloat {
+        switch self {
+        case .mist: return 4
+        case .keyWake: return 5
+        default: return 0
+        }
+    }
+
+    /// How much of the trail's time a shape uses: the ones that are to be gone at once use less.
+    var decayScale: Double {
+        switch self {
+        case .mist, .whisperDots: return 0.8
+        case .keyWake: return 0.4
+        default: return 1
         }
     }
 }
@@ -163,20 +213,104 @@ extension YapGlideTrailColor: Codable {
     }
 }
 
+/// How present a trail is, how long it stays and how it thins out. Every value is kept inside
+/// its range, whatever it is set to.
+public struct YapGlideTrailPhysics: Codable, Hashable, Sendable {
+    public static let opacityRange: ClosedRange<Double> = 0.15...1
+    public static let decayRange: ClosedRange<Double> = 0.12...0.70
+    public static let taperRange: ClosedRange<Double> = 0...1
+
+    /// 1 is all a shape has to give.
+    public var opacity: Double {
+        didSet { opacity = Self.kept(opacity, in: Self.opacityRange, or: oldValue) }
+    }
+    /// How long a point stays part of the trail.
+    public var decaySeconds: Double {
+        didSet { decaySeconds = Self.kept(decaySeconds, in: Self.decayRange, or: oldValue) }
+    }
+    /// 0 keeps the trail as wide at its tail as under the finger, and 1 thins it evenly to nothing.
+    public var taper: Double {
+        didSet { taper = Self.kept(taper, in: Self.taperRange, or: oldValue) }
+    }
+
+    /// The trail Yap Keyboard always had.
+    public static let `default` = YapGlideTrailPhysics()
+    /// Fainter, sooner gone, and finer at the tail.
+    public static let subtle = YapGlideTrailPhysics(opacity: 0.4, decaySeconds: 0.14, taper: 0.8)
+
+    public init(
+        opacity: Double = 1, decaySeconds: Double = YapGlideTrailGeometry.defaultLifetime, taper: Double = 0.5
+    ) {
+        self.opacity = Self.kept(opacity, in: Self.opacityRange, or: 1)
+        self.decaySeconds = Self.kept(decaySeconds, in: Self.decayRange, or: YapGlideTrailGeometry.defaultLifetime)
+        self.taper = Self.kept(taper, in: Self.taperRange, or: 0.5)
+    }
+
+    /// What cannot be read is its default, without costing the others.
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(
+            opacity: (try? c.decodeIfPresent(Double.self, forKey: .opacity)) ?? 1,
+            decaySeconds: (try? c.decodeIfPresent(Double.self, forKey: .decaySeconds)) ?? YapGlideTrailGeometry.defaultLifetime,
+            taper: (try? c.decodeIfPresent(Double.self, forKey: .taper)) ?? 0.5
+        )
+    }
+
+    private static func kept(_ value: Double, in range: ClosedRange<Double>, or fallback: Double) -> Double {
+        value.isFinite ? min(max(value, range.lowerBound), range.upperBound) : fallback
+    }
+}
+
 public struct YapGlideTrailStyle: Codable, Hashable, Sendable {
     public var shape: YapGlideTrailShape
     public var color: YapGlideTrailColor
     public var width: YapGlideTrailWidth
+    public var physics: YapGlideTrailPhysics
 
     /// The trail Yap Keyboard always had.
     public static let `default` = YapGlideTrailStyle()
+    /// The quiet one to start from.
+    public static let subtle = YapGlideTrailStyle(shape: .hairline, physics: .subtle)
 
     public init(
-        shape: YapGlideTrailShape = .ribbon, color: YapGlideTrailColor = .themeAccent, width: YapGlideTrailWidth = .medium
+        shape: YapGlideTrailShape = .ribbon, color: YapGlideTrailColor = .themeAccent,
+        width: YapGlideTrailWidth = .medium, physics: YapGlideTrailPhysics = .default
     ) {
         self.shape = shape
         self.color = color
         self.width = width
+        self.physics = physics
+    }
+
+    /// How strongly the whole trail is drawn, 0 to 1.
+    public var renderedOpacity: Double {
+        guard let range = shape.opacityRange else { return physics.opacity }
+        let full = YapGlideTrailPhysics.opacityRange
+        let place = (physics.opacity - full.lowerBound) / (full.upperBound - full.lowerBound)
+        return range.lowerBound + place * (range.upperBound - range.lowerBound)
+    }
+
+    /// How long a point stays part of this trail.
+    public var lifetime: TimeInterval { physics.decaySeconds * shape.decayScale }
+
+    /// Half the trail's width under the finger, in points. The quiet shapes have widths of
+    /// their own: a hairline is one at every width.
+    public var headHalfWidth: CGFloat {
+        func pick(_ thin: CGFloat, _ medium: CGFloat, _ bold: CGFloat) -> CGFloat {
+            switch width {
+            case .thin: return thin
+            case .medium: return medium
+            case .bold: return bold
+            }
+        }
+        switch shape {
+        case .ribbon, .ink, .laser, .bead, .spark: return width.headHalfWidth
+        case .hairline: return pick(0.5, 0.625, 0.8)
+        case .mist: return pick(6, 8, 11)
+        case .whisperDots: return pick(1, 1.25, 1.5)
+        case .keyWake: return pick(8, 9.5, 11)
+        case .graphite: return pick(1, 1.4, 2)
+        }
     }
 
     /// What cannot be read is its default, without costing the others.
@@ -185,6 +319,7 @@ public struct YapGlideTrailStyle: Codable, Hashable, Sendable {
         shape = (try? c.decodeIfPresent(YapGlideTrailShape.self, forKey: .shape)) ?? .ribbon
         color = (try? c.decodeIfPresent(YapGlideTrailColor.self, forKey: .color)) ?? .themeAccent
         width = (try? c.decodeIfPresent(YapGlideTrailWidth.self, forKey: .width)) ?? .medium
+        physics = (try? c.decodeIfPresent(YapGlideTrailPhysics.self, forKey: .physics)) ?? .default
     }
 }
 

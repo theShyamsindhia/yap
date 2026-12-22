@@ -6,6 +6,12 @@ public enum YapKeyboardHost {
     /// True in `YapKeyboard.appex`, false in the Yap app's sandbox. An extension has a
     /// fraction of an app's memory, so a few things are done more cheaply there.
     public static let isAppExtension: Bool = Bundle.main.bundleURL.pathExtension == "appex"
+
+    /// Yap's shared store in Yap and in its keyboard, and none in any other process: a test
+    /// never reads the choices of a Yap that is installed beside it.
+    static var sharedStore: YapSharedStore? {
+        Bundle.main.bundleIdentifier?.hasPrefix("com.yap-dictate.ios") == true ? .shared : nil
+    }
 }
 
 /// The one accent on the keys: Yap's orange `#FF6B2C`, and only for what is live. A Mic
@@ -95,12 +101,10 @@ public struct YapKeyboardSurfacePalette: Equatable {
     public enum BlankGlassFill {
         public static let dark = UIColor(white: 1, alpha: 0.12)
         public static let light = UIColor(white: 1, alpha: 0.56)
-        /// The glass under a finger: a glow on Glass Blank, all there is to see on Phantom.
+        /// The glass under a finger: a glow on Glass Blank, all there is to see of a letter on
+        /// Phantom.
         public static let darkPressed = UIColor(white: 1, alpha: 0.32)
         public static let lightPressed = UIColor(white: 1, alpha: 0.94)
-        /// Phantom's Space: a line round nothing.
-        public static let darkLine = UIColor(white: 1, alpha: 0.34)
-        public static let lightLine = UIColor(white: 0, alpha: 0.30)
     }
 
     public var isDark: Bool
@@ -171,10 +175,8 @@ public struct YapKeyboardSurfacePalette: Equatable {
     public var homingMarkFill = UIColor.clear
     /// How wide `keyStroke` is drawn.
     public var keyStrokeWidth: CGFloat = 1
-    /// No keycaps: a key shows only while it is pressed, and Space is the line below.
+    /// The letter keys have no caps: one shows only while it is pressed.
     public var hidesKeycaps = false
-    /// The line round Space where no other key has one.
-    public var spaceStroke: UIColor?
     /// How long a released key takes to go out. Zero is at once, as on the system's.
     public var releaseFade: TimeInterval = 0
     /// The trail glows a little: on open glass there are no keys for it to stand out from.
@@ -264,6 +266,7 @@ public struct YapKeyboardSurfacePalette: Equatable {
     ///   - blendsWithDock: "Blend with Bottom Dock": the tray fades out above the system's
     ///     strip under the keyboard, or ends there in a crisp edge.
     ///   - glideTrailColor: "Swipe Trail Color".
+    ///   - glideTrailStyle: the trail's shape, width and physics. Its color is `glideTrailColor`.
     public static func resolve(
         appearance: YapKeyboardAppearanceMode,
         fallbackIsDark: Bool,
@@ -273,13 +276,15 @@ public struct YapKeyboardSurfacePalette: Equatable {
         theme: YapKeyboardThemeID = .systemGlass,
         themeAppearance: YapKeyboardThemeAppearance = .automatic,
         blendsWithDock: Bool = true,
-        glideTrailColor: YapGlideTrailColor = .themeAccent
+        glideTrailColor: YapGlideTrailColor = .themeAccent,
+        glideTrailStyle: YapGlideTrailStyle = .default
     ) -> YapKeyboardSurfacePalette {
         var palette = resolveTheme(
             appearance: appearance, fallbackIsDark: fallbackIsDark, overSystemBackdrop: overSystemBackdrop,
             accessibility: accessibility, isGlassEra: isGlassEra, theme: theme,
             themeAppearance: themeAppearance, blendsWithDock: blendsWithDock
         )
+        palette.glideTrailStyle = glideTrailStyle
         palette.colorTrail(glideTrailColor)
         return palette
     }
@@ -382,7 +387,7 @@ public struct YapKeyboardSurfacePalette: Equatable {
     }
 
     /// Glass Blank and Phantom: the system's glass, bars, callouts and all, with keys of
-    /// their own or none.
+    /// their own. The two differ in the letter keys and nowhere else: Phantom has none to see.
     private static func blankGlass(
         _ variant: YapKeyboardThemeVariant,
         from system: YapKeyboardSurfacePalette,
@@ -406,16 +411,11 @@ public struct YapKeyboardSurfacePalette: Equatable {
         // contrast. The same fills in the sandbox, which has the glass's color behind it.
         let solid = accessibility.reduceTransparency || contrast
         palette.tray = variant.trayTreatment(hostIsDark: hostIsDark, solid: solid, blendsWithDock: blendsWithDock)
-        let pressed = solid ? UIColor(variant.alpha.pressedFill) : (dark ? glass.darkPressed : glass.lightPressed)
-        let rest: UIColor
-        if variant.hidesKeycaps {
-            // Clear white, not clear black: a released key fades to it without going grey.
-            rest = UIColor(white: 1, alpha: 0)
-        } else {
-            rest = solid ? UIColor(variant.alpha.fill) : (dark ? glass.dark : glass.light)
-        }
-        palette.keyFill = rest
-        palette.keyPressedFill = pressed
+        let pressed = solid ? UIColor(variant.modifier.pressedFill) : (dark ? glass.darkPressed : glass.lightPressed)
+        let rest = solid ? UIColor(variant.modifier.fill) : (dark ? glass.dark : glass.light)
+        // Clear white, not clear black: a released key fades to it without going grey.
+        palette.keyFill = variant.hidesKeycaps ? UIColor(white: 1, alpha: 0) : rest
+        palette.keyPressedFill = solid ? UIColor(variant.alpha.pressedFill) : pressed
         palette.functionFill = rest
         palette.functionPressedFill = pressed
         palette.spaceFill = rest
@@ -424,19 +424,10 @@ public struct YapKeyboardSurfacePalette: Equatable {
         palette.deletePressedFill = pressed
 
         // Clear glass has no line round it. Increase Contrast draws the outline the system
-        // palette has for it round every key, and that is the one time Phantom has keys to see.
+        // palette has for it round every key, and that is the one time Phantom has letter keys to see.
         if !contrast { palette.keyStroke = nil }
-        if variant.hidesKeycaps {
-            palette.hidesKeycaps = true
-            palette.glideTrailGlows = true
-            palette.spaceStroke = palette.keyStroke ?? (dark ? glass.darkLine : glass.lightLine)
-            // Shift says it is on by its filled symbol, and a named Return by its color.
-            palette.activeModifierFill = rest
-            palette.activeModifierGlyph = palette.label
-            palette.actionFill = rest
-            palette.actionPressedFill = pressed
-            palette.actionLabel = UIColor(contrast ? variant.action.legend(increaseContrast: true) : variant.action.legend)
-        }
+        palette.hidesKeycaps = variant.hidesKeycaps
+        palette.glideTrailGlows = variant.hidesKeycaps
         return palette
     }
 

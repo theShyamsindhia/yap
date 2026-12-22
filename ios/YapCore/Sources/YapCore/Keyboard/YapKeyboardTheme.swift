@@ -17,8 +17,8 @@ public enum YapKeyboardThemeID: String, CaseIterable, Codable, Identifiable, Sen
     case systemGlass
     /// The system's glass keys, thinner, with a fine edge and no letters on them.
     case glassBlank
-    /// No keys at all to look at: open glass, two dots to find home by, and a few bare
-    /// symbols along the edges.
+    /// Glass Blank with no letter keys to look at: open glass, two dots to find home by, and
+    /// the same glass buttons round it.
     case phantomGlass
     /// Cushioned porcelain keycaps with a cobalt Return.
     case porcelainSculpt
@@ -87,7 +87,7 @@ public enum YapKeyboardThemeID: String, CaseIterable, Codable, Identifiable, Sen
         switch self {
         case .systemGlass: return "The system’s own keys"
         case .glassBlank: return "Clear keys, no letters"
-        case .phantomGlass: return "Open glass, no keys"
+        case .phantomGlass: return "Glass, no letter keys"
         case .porcelainSculpt: return "Cushioned, cobalt Return"
         case .bramsOrange: return "Vermilion Space & Delete"
         case .blank: return "No letters at all"
@@ -434,8 +434,9 @@ public struct YapKeyboardThemeVariant: Hashable, Sendable {
     public var printsCapitals: Bool
     /// Letter keys carry no legend at all.
     public var hidesLetterLegends: Bool
-    /// No keycaps are drawn: a key is only seen while a finger is on it, and Space is a
-    /// line. With Increase Contrast on, every key has an outline all the same.
+    /// The letter keys have no caps: one is only seen while a finger is on it. Space, Return,
+    /// Delete, Shift and the rest keep theirs. With Increase Contrast on, every key has an
+    /// outline all the same.
     public var hidesKeycaps: Bool
     public var homingMarkShape: YapHomingMarkShape
     /// The letters that carry a homing mark instead.
@@ -886,17 +887,15 @@ public enum YapKeyboardTheme {
                 homingKeys: ["f", "j"], functionLegendOpacity: 0.82
             )
         case .phantomGlass:
-            // There is no cap: a legend is read against the glass itself.
+            // A letter key has no cap: what it prints is read against the glass itself. Every
+            // other key is Glass Blank's, to the number.
             return make(
                 id, isDark: false, surface: .flatGlass, tray: nil, trayInk: 0x000000,
                 alpha: YapKeycapFinish(fill: YapThemeColor(0xE2E3E8), pressedFill: YapThemeColor(0xFBFBFC), legend: .black),
-                modifier: YapKeycapFinish(fill: YapThemeColor(0xE2E3E8), pressedFill: YapThemeColor(0xFBFBFC), legend: .black),
-                action: YapKeycapFinish(
-                    fill: YapThemeColor(0xE2E3E8), pressedFill: YapThemeColor(0xFBFBFC), legend: YapThemeColor(0x0A55C8)
-                ),
-                accentsPlainReturn: false, accent: 0xFF6B2C, cornerRadius: 13,
+                modifier: cap(0xF4F4F6, 0x000000), action: cap(0x007AFF, 0xFFFFFF), space: cap(0xF4F4F6, 0x000000),
+                accentsPlainReturn: false, accent: 0xFF6B2C, cornerRadius: 8.5,
                 hidesLetterLegends: true, hidesKeycaps: true, homingMarkShape: .dot,
-                homingKeys: ["f", "j"], functionLegendOpacity: 0.78
+                homingKeys: ["f", "j"], functionLegendOpacity: 0.82
             )
         case .porcelainSculpt:
             return make(
@@ -1012,13 +1011,10 @@ public enum YapKeyboardTheme {
             return make(
                 id, isDark: true, surface: .flatGlass, tray: nil, trayInk: 0xFFFFFF,
                 alpha: YapKeycapFinish(fill: YapThemeColor(0x202020), pressedFill: YapThemeColor(0x595959), legend: .white),
-                modifier: YapKeycapFinish(fill: YapThemeColor(0x202020), pressedFill: YapThemeColor(0x595959), legend: .white),
-                action: YapKeycapFinish(
-                    fill: YapThemeColor(0x202020), pressedFill: YapThemeColor(0x595959), legend: YapThemeColor(0x5EB0FF)
-                ),
-                accentsPlainReturn: false, accent: 0xFF6B2C, cornerRadius: 13,
+                modifier: cap(0x3B3B3B, 0xFFFFFF), action: cap(0x0A84FF, 0xFFFFFF), space: cap(0x3B3B3B, 0xFFFFFF),
+                accentsPlainReturn: false, accent: 0xFF6B2C, cornerRadius: 8.5,
                 hidesLetterLegends: true, hidesKeycaps: true, homingMarkShape: .dot,
-                homingKeys: ["f", "j"], functionLegendOpacity: 0.78
+                homingKeys: ["f", "j"], functionLegendOpacity: 0.82
             )
         case .porcelainSculpt:
             return make(

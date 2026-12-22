@@ -71,7 +71,7 @@ public final class YapGlideTrailGeometry {
     public private(set) var outline: [CGPoint] = []
     /// `laser`: the crisp line inside the glow. Empty for every other shape.
     public private(set) var core: [CGPoint] = []
-    /// `bead` and `spark`: the dots or dashes, from the tail to the finger.
+    /// `bead`, `spark` and `whisperDots`: the dots or dashes, from the tail to the finger.
     public private(set) var marks: [YapGlideTrailMark] = []
     /// Everything drawn is inside this. Null when nothing is.
     public private(set) var bounds: CGRect = .null
@@ -79,21 +79,31 @@ public final class YapGlideTrailGeometry {
     /// How strong the glow around a laser is, next to its core.
     public static let laserGlowAlpha: CGFloat = 0.32
 
-    public let lifetime: TimeInterval
+    /// Set it before a trail begins, from `YapGlideTrailStyle.lifetime`. What `init` says of
+    /// one that is not a sensible number is so here too.
+    public var lifetime: TimeInterval {
+        didSet { lifetime = Self.sensible(lifetime) }
+    }
     /// Holds a spark's dashes at an even strength, for Reduce Motion.
     public var reducesMotion = false
 
     private var samples: [Sample] = []
+    /// `YapGlideTrailPhysics.taper` of the style being drawn.
+    private var taper: CGFloat = 0.5
 
     /// - Parameter lifetime: seconds a point stays part of the trail. Anything that is not
     ///   a sensible number of them is the default.
     public init(lifetime: TimeInterval = YapGlideTrailGeometry.defaultLifetime) {
-        self.lifetime = lifetime.isFinite && lifetime > 0 ? min(lifetime, 5) : Self.defaultLifetime
+        self.lifetime = Self.sensible(lifetime)
         samples.reserveCapacity(Self.maximumSamples + 1)
         nodes.reserveCapacity(Self.maximumNodes + 2)
         outline.reserveCapacity(2 * (Self.maximumNodes + 2) + 2 * Self.capSteps)
         core.reserveCapacity(2 * (Self.maximumNodes + 2) + 2 * Self.capSteps)
         marks.reserveCapacity(Self.maximumMarks)
+    }
+
+    private static func sensible(_ lifetime: TimeInterval) -> TimeInterval {
+        lifetime.isFinite && lifetime > 0 ? min(lifetime, 5) : defaultLifetime
     }
 
     /// Room in each buffer, for the test that none is ever made again.
@@ -143,7 +153,8 @@ public final class YapGlideTrailGeometry {
         guard let newest = samples.last else { return }
         let now = now.isFinite ? max(now, newest.time) : newest.time
         dropExpired(now: now)
-        let half = style.width.headHalfWidth
+        let half = style.headHalfWidth
+        taper = CGFloat(style.physics.taper)
 
         guard samples.count > 1 else {
             nodes.append(YapGlideTrailNode(
@@ -157,15 +168,17 @@ public final class YapGlideTrailGeometry {
 
         sampleNodes(shape: style.shape, half: half, now: now)
         switch style.shape {
-        case .ribbon, .ink:
+        case .ribbon, .ink, .hairline, .mist, .keyWake, .graphite:
             Self.trace(nodes, scale: 1, into: &outline)
         case .laser:
             Self.trace(nodes, scale: 1, into: &outline)
             Self.trace(nodes, scale: 0.3, into: &core)
         case .bead:
-            placeMarks(pitch: half * 3.2, length: 0, half: half, now: now)
+            placeMarks(shape: .bead, pitch: half * 3.2, length: 0, half: half, now: now)
         case .spark:
-            placeMarks(pitch: half * 4.4, length: half * 2.2, half: half, now: now)
+            placeMarks(shape: .spark, pitch: half * 4.4, length: half * 2.2, half: half, now: now)
+        case .whisperDots:
+            placeMarks(shape: .whisperDots, pitch: half * 8, length: 0, half: half, now: now)
         }
         measure()
     }
@@ -269,7 +282,7 @@ public final class YapGlideTrailGeometry {
             var node = place(at: distance, segment: segment, now: now)
             let youth = distance >= last ? 1 : node.progress
             if distance >= last { node.alpha = 1 }
-            node.halfWidth = Self.halfWidth(shape, head: half, youth: youth, speed: node.speed)
+            node.halfWidth = halfWidth(shape, head: half, youth: youth, speed: node.speed, distance: node.distance)
             node.progress = total > 0 ? (distance - first) / total : 1
             nodes.append(node)
             guard distance < last else { return }
@@ -280,11 +293,19 @@ public final class YapGlideTrailGeometry {
         }
     }
 
-    private static func halfWidth(
-        _ shape: YapGlideTrailShape, head: CGFloat, youth: CGFloat, speed: CGFloat
+    private func halfWidth(
+        _ shape: YapGlideTrailShape, head: CGFloat, youth: CGFloat, speed: CGFloat, distance: CGFloat
     ) -> CGFloat {
-        let taper = youth.squareRoot()
+        let taper = self.taper == 0.5 ? youth.squareRoot() : pow(youth, self.taper)
         switch shape {
+        case .hairline, .mist: return head * taper
+        case .whisperDots: return head * (0.4 + 0.6 * taper)
+        // Falls away right behind the finger: what is left is a spot and not a streak.
+        case .keyWake: return head * youth * youth * taper
+        case .graphite:
+            // The grain of the paper. It goes by the place on the path, so it lies still.
+            let grain = 0.12 * sin(distance / 6.5) + 0.07 * sin(distance / 2.3 + 1)
+            return head * taper * (1.05 - 0.25 * speed) * (1 + grain)
         case .ribbon: return head * taper
         case .ink: return head * taper * (1.3 - 0.85 * speed)
         case .laser: return head * taper * 1.25
@@ -322,7 +343,7 @@ public final class YapGlideTrailGeometry {
 
     /// A finger at rest still shows where it is.
     private func buildDot(_ shape: YapGlideTrailShape, half: CGFloat) {
-        nodes[0].halfWidth = Self.halfWidth(shape, head: half, youth: 1, speed: 0)
+        nodes[0].halfWidth = halfWidth(shape, head: half, youth: 1, speed: 0, distance: nodes[0].distance)
         let node = nodes[0]
         guard shape.isContinuous else {
             marks.append(YapGlideTrailMark(start: node.center, end: node.center, node: node))
@@ -344,7 +365,9 @@ public final class YapGlideTrailGeometry {
 
     /// Dots or dashes every `pitch` points, counted from where the finger came down: they
     /// lie still on the path while the trail moves over them.
-    private func placeMarks(pitch: CGFloat, length: CGFloat, half: CGFloat, now: TimeInterval) {
+    private func placeMarks(
+        shape: YapGlideTrailShape, pitch: CGFloat, length: CGFloat, half: CGFloat, now: TimeInterval
+    ) {
         let first = samples[0].distance
         let last = samples[samples.count - 1].distance
         // On a path too long for so many, every second one, then every fourth.
@@ -365,8 +388,7 @@ public final class YapGlideTrailGeometry {
             var node = marks[index].node
             let isHead = index == marks.count - 1
             let youth = isHead ? 1 : node.progress
-            let shape: YapGlideTrailShape = length > 0 ? .spark : .bead
-            node.halfWidth = Self.halfWidth(shape, head: half, youth: youth, speed: node.speed)
+            node.halfWidth = halfWidth(shape, head: half, youth: youth, speed: node.speed, distance: node.distance)
             node.progress = Self.unit((node.distance - first) / max(last - first, 0.001))
             if isHead {
                 node.alpha = 1

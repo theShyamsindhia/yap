@@ -91,6 +91,11 @@ public final class YapKeyDeckSurfaceView: UIView {
     private var arbiter: YapTouchArbiter
     private let renderer: YapKeycapRenderer
 
+    /// The trail's shape and what the open space shows, as they were chosen in Yap.
+    private let look: YapKeyboardLookLoader
+    /// Behind the letter keys, while they are blank and there is something to show there.
+    private(set) var canvas: YapBlankCanvasOverlayView?
+
     /// Arbiter touch IDs for the fingers that are down.
     private var touchIDs: [ObjectIdentifier: UInt64] = [:]
     private var nextTouchID: UInt64 = 0
@@ -130,8 +135,14 @@ public final class YapKeyDeckSurfaceView: UIView {
     private var applyDepth = 0
     private var accessibilityCache: [YapKeyAccessibilityElement]?
 
-    public init(session: YapKeyboardTypingSession) {
+    public convenience init(session: YapKeyboardTypingSession) {
+        self.init(session: session, lookStore: YapKeyboardHost.sharedStore)
+    }
+
+    /// - Parameter lookStore: where the trail's shape and the open space's are read from.
+    init(session: YapKeyboardTypingSession, lookStore: YapSharedStore?) {
         self.session = session
+        look = YapKeyboardLookLoader(store: lookStore)
         let request = YapKeyLayoutRequest(availableWidth: 0, keyboardType: session.field.keyboardType)
         arbiter = YapTouchArbiter(layout: request)
         shownLayer = arbiter.layer
@@ -166,6 +177,8 @@ public final class YapKeyDeckSurfaceView: UIView {
         session.onHitboxContextChange = { [weak self] in self?.syncHitboxContext() }
         // The Mic keycap is drawn for what the voice key is doing: warm, cold or live.
         session.onVoicePhaseChange = { [weak self] in self?.voicePhaseDidChange() }
+        look.onChange = { [weak self] in self?.lookDidChange() }
+        look.onLevel = { [weak self] level in self?.canvas?.setLevel(level) }
 
         registerForTraitChanges(
             [UITraitUserInterfaceStyle.self, UITraitDisplayScale.self, UITraitVerticalSizeClass.self]
@@ -322,6 +335,7 @@ public final class YapKeyDeckSurfaceView: UIView {
             }
         }
 
+        syncCanvas()
         renderer.render(snapshot, state: renderState)
         if let globe = snapshot.key(.globe) {
             if globeControl.frame != globe.hitFrame {
@@ -343,7 +357,8 @@ public final class YapKeyDeckSurfaceView: UIView {
             theme: session.settings.themeID,
             themeAppearance: session.settings.themeAppearance,
             blendsWithDock: session.settings.blendWithBottomDock,
-            glideTrailColor: session.settings.glideTrailColor
+            glideTrailColor: session.settings.glideTrailColor,
+            glideTrailStyle: look.choices.trail
         )
         guard resolved != palette else { return }
         palette = resolved
@@ -356,6 +371,53 @@ public final class YapKeyDeckSurfaceView: UIView {
 
     @objc private func accessibilitySettingsChanged() {
         refreshPalette()
+        syncCanvas()
+    }
+
+    // MARK: The open space
+
+    private func lookDidChange() {
+        refreshPalette()
+        syncCanvas()
+    }
+
+    /// Puts what was chosen for the open space behind the letters, or takes it away: it is
+    /// only there on the letter layer of a theme that prints none.
+    private func syncCanvas() {
+        let snapshot = arbiter.snapshot
+        let mode = look.choices.canvas
+        guard mode != .clean, palette.theme.hidesLetterLegends, snapshot.layer == .letters,
+              !snapshot.letterKeyIndices.isEmpty else {
+            canvas?.removeFromSuperview()
+            canvas = nil
+            look.followsVoice = false
+            renderer.capsContainer.zPosition = 0
+            return
+        }
+        let canvas = self.canvas ?? {
+            let canvas = YapBlankCanvasOverlayView()
+            insertSubview(canvas, at: 0)
+            self.canvas = canvas
+            return canvas
+        }()
+        // Caps that let nothing through go under it, and the marks on F and J stay over it.
+        let hidesWhatIsBehind = palette.surfaceStyle.isSculpted || palette.keyFill.cgColor.alpha > 0.99
+        renderer.capsContainer.zPosition = hidesWhatIsBehind ? -1 : 0
+        let zone = snapshot.letterKeyIndices.reduce(CGRect.null) { $0.union(snapshot.keys[$1].visualFrame) }
+        if canvas.frame != zone { canvas.frame = zone }
+        let wash = look.choices.wash ?? [palette.theme.accent]
+        canvas.show(YapBlankCanvasOverlayView.Look(
+            mode: mode, ink: palette.label, wash: wash.map { UIColor($0) },
+            reduceMotion: palette.accessibility.reduceMotion
+        ))
+        syncCanvasVoice()
+    }
+
+    private func syncCanvasVoice() {
+        guard let canvas else { return }
+        let isListening = session.voicePhase.isListening
+        canvas.setListening(isListening)
+        look.followsVoice = isListening && look.choices.canvas == .voiceWave && !palette.accessibility.reduceMotion
     }
 
     // MARK: Hit testing
@@ -519,6 +581,7 @@ public final class YapKeyDeckSurfaceView: UIView {
             case .commitCharacter(let commit):
                 type(commit, now: now, prior: prior)
             case .commitSpace:
+                canvas?.noteKeystroke(at: now)
                 session.space(now: now)
             case .commitReturn:
                 session.returnKey(now: now)
@@ -642,6 +705,7 @@ public final class YapKeyDeckSurfaceView: UIView {
             // No row was shown, so the key types its own character.
             text = arbiter.snapshot.key(commit.key)?.output ?? commit.base
         }
+        canvas?.noteKeystroke(at: now)
         session.character(text, isShiftChord: commit.isShiftChord, now: now)
     }
 
@@ -734,6 +798,7 @@ public final class YapKeyDeckSurfaceView: UIView {
     /// The voice key went from warm to cold, started listening or finished: the Mic keycap
     /// is redrawn. Nothing moves, so no finger is dropped.
     private func voicePhaseDidChange() {
+        syncCanvasVoice()
         guard !isHidden, window != nil else {
             needsRender = true
             return
@@ -877,6 +942,7 @@ public final class YapKeyDeckSurfaceView: UIView {
     public override func willMove(toWindow newWindow: UIWindow?) {
         super.willMove(toWindow: newWindow)
         guard newWindow == nil else { return }
+        look.stop()
         cancelInteraction()
         timer?.invalidate()
         timer = nil
@@ -885,7 +951,9 @@ public final class YapKeyDeckSurfaceView: UIView {
     public override func didMoveToWindow() {
         super.didMoveToWindow()
         guard window != nil else { return }
+        look.start()
         refreshPalette()
+        syncCanvas()
         setNeedsLayout()
         if !isHidden { session.warmGlide() }
     }

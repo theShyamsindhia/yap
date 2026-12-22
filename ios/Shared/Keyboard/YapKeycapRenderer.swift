@@ -606,10 +606,7 @@ final class YapKeycapRenderer {
         // a whole number, and drawn as measured its sides would be soft and the gap beside
         // it would look wider than it is. Snapped, keys are 98 or 99 px with 20 px between.
         let cap = slot.cap
-        // On open glass Space is a slim hairline pill, 32 pt of the key's 43.
-        let isBareSpace = palette.hidesKeycaps && key.role == .space && palette.keyStroke == nil
-        let shape = isBareSpace ? frame.insetBy(dx: 4, dy: frame.height * 0.13) : frame
-        let alignedFrame = shape.pixelAligned(toScale: state.displayScale)
+        let alignedFrame = frame.pixelAligned(toScale: state.displayScale)
         let sculpted = palette.surfaceStyle.isSculpted
             ? sculptedCap(fill: slot.fill, pressedFill: slot.pressedFill, state: state)
             : nil
@@ -667,8 +664,7 @@ final class YapKeycapRenderer {
                 slot.capFrame = alignedFrame
                 cap.frame = alignedFrame
             }
-            let radius = isBareSpace
-                ? alignedFrame.height / 2 : min(palette.cornerRadius, frame.height / 2, frame.width / 2)
+            let radius = min(palette.cornerRadius, frame.height / 2, frame.width / 2)
             if slot.capCornerRadius != radius {
                 slot.capCornerRadius = radius
                 cap.cornerRadius = radius
@@ -678,7 +674,7 @@ final class YapKeycapRenderer {
                 slot.capAppliedColor = targetColor
                 cap.backgroundColor = targetColor.cgColor
             }
-            if let stroke = isBareSpace ? palette.spaceStroke : palette.keyStroke {
+            if let stroke = palette.keyStroke {
                 if !slot.capHasStroke {
                     slot.capHasStroke = true
                     cap.borderWidth = palette.keyStrokeWidth

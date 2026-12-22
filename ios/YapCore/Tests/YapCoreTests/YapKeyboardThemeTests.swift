@@ -1197,7 +1197,7 @@ final class YapKeyboardThemeTests: XCTestCase {
         XCTAssertTrue(Theme.variant(.systemGlass, isDark: true).showsCallout(forLabel: "a"))
     }
 
-    func testOnlyPhantomHasNoKeycapsAndItsLegendsReadOnBareGlass() {
+    func testOnlyPhantomHasNoLetterCapsAndItsMarksReadOnBareGlass() {
         XCTAssertEqual(Set(everyVariant.filter(\.hidesKeycaps).map(\.themeID)), [.phantomGlass])
         for isDark in [false, true] {
             let phantom = Theme.variant(.phantomGlass, isDark: isDark)
@@ -1205,18 +1205,21 @@ final class YapKeyboardThemeTests: XCTestCase {
             XCTAssertEqual(phantom.homingMarkShape, .dot)
             XCTAssertEqual(Theme.variant(.glassBlank, isDark: isDark).homingMarkShape, .hairline)
             XCTAssertEqual(Theme.variant(.blank, isDark: isDark).homingMarkShape, .dash)
-            // There is no cap: what a finish calls its fill is the glass itself.
+            // A letter has no cap: what its finish calls its fill is the glass itself.
             XCTAssertEqual(phantom.alpha.fill, glass)
             XCTAssertGreaterThanOrEqual(phantom.alpha.legend.contrast(against: glass), 7)
-            for ink in [
-                phantom.homingMark(increaseContrast: false),
-                phantom.functionLegend(.modifier, increaseContrast: false),
-                phantom.functionLegend(.delete, increaseContrast: false)
-            ] {
-                XCTAssertGreaterThanOrEqual(ink.compositedContrast(on: glass), YapKeyboardLegibility.symbol)
+            XCTAssertGreaterThanOrEqual(
+                phantom.homingMark(increaseContrast: false).compositedContrast(on: glass), YapKeyboardLegibility.symbol
+            )
+            // Every other key is Glass Blank's.
+            let blank = Theme.variant(.glassBlank, isDark: isDark)
+            for role in YapKeycapRoleStyle.allCases where role != .alpha && role != .activeModifier {
+                XCTAssertEqual(phantom.finish(role), blank.finish(role), "\(role)")
+                XCTAssertEqual(
+                    phantom.functionLegend(role, increaseContrast: false), blank.functionLegend(role, increaseContrast: false)
+                )
             }
-            // "Go" is a word, in a color, on nothing.
-            XCTAssertGreaterThanOrEqual(phantom.action.legend.contrast(against: glass), YapKeyboardLegibility.text)
+            XCTAssertEqual(phantom.cornerRadius, blank.cornerRadius)
             // Held against the glass it brings its own, and that fades out under its symbols.
             XCTAssertEqual(
                 phantom.trayTreatment(hostIsDark: !isDark, solid: false),

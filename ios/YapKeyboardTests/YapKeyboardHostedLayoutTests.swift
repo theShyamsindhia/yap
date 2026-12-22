@@ -1832,9 +1832,9 @@ final class YapKeyboardHostedLayoutTests: XCTestCase {
         return try XCTUnwrap(tray.layer as? CAGradientLayer)
     }
 
-    /// Phantom in the real keyboard: no key is drawn but the one under a finger, every key
-    /// still takes its touch, and Space is a line.
-    func testPhantomDrawsNoKeysUntilOneIsPressed() throws {
+    /// Phantom in the real keyboard: no letter is drawn but the one under a finger, every key
+    /// still takes its touch, and all the others are drawn exactly as on Glass Blank.
+    func testPhantomDrawsNoLettersUntilOneIsPressedAndGlassBlanksButtons() throws {
         save(theme: .phantomGlass, appearance: .automatic)
         let host = makeHost()
         host.layOut(width: 402)
@@ -1845,11 +1845,59 @@ final class YapKeyboardHostedLayoutTests: XCTestCase {
         XCTAssertNil(try trayGradient(of: surface).colors)
         let caps = keycaps(of: deck)
         XCTAssertEqual(caps.count, deck.snapshot.keys.filter { $0.role != .blank }.count)
-        for cap in caps {
-            XCTAssertNil(cap.contents)
-            XCTAssertEqual(cap.backgroundColor?.alpha ?? 0, 0)
+        func resolve(_ theme: YapKeyboardThemeID, _ accessibility: YapKeyboardAccessibility) -> YapKeyboardSurfacePalette {
+            YapKeyboardSurfacePalette.resolve(
+                appearance: deck.palette.isDark ? .dark : .light, fallbackIsDark: false, overSystemBackdrop: true,
+                accessibility: accessibility, theme: theme
+            )
         }
-        XCTAssertEqual(caps.filter { $0.borderWidth > 0 }.count, 1, "Space, and nothing else, has a line")
+        for accessibility in [YapKeyboardAccessibility(), YapKeyboardAccessibility(reduceTransparency: true)] {
+            // Shift on and a named Return too.
+            for returnKey in [YapReturnKeyType.default, .go] {
+                let snapshot = YapKeyLayoutEngine.layout(YapKeyLayoutRequest(
+                    availableWidth: 402, returnKeyType: returnKey, showsGlobe: true, showsMic: true
+                ))
+                let keys = snapshot.keys.filter { $0.role != .blank }
+                func draw(_ theme: YapKeyboardThemeID) -> YapKeycapRenderer {
+                    let renderer = YapKeycapRenderer()
+                    renderer.render(snapshot, state: YapKeycapRenderState(
+                        palette: resolve(theme, accessibility), shiftState: .manualOnce, isShiftHeld: false,
+                        isUppercase: true, pressed: [], displayScale: 3
+                    ))
+                    return renderer
+                }
+                let (phantom, blank) = (draw(.phantomGlass), draw(.glassBlank))
+                let phantomCaps = try XCTUnwrap(phantom.capsContainer.sublayers)
+                let blankCaps = try XCTUnwrap(blank.capsContainer.sublayers)
+                let phantomGlyphs = try XCTUnwrap(phantom.glyphContainer.sublayers)
+                let blankGlyphs = try XCTUnwrap(blank.glyphContainer.sublayers)
+                for (index, key) in keys.enumerated() {
+                    let (cap, other) = (phantomCaps[index], blankCaps[index])
+                    XCTAssertEqual(cap.frame, other.frame)
+                    XCTAssertNil(cap.contents)
+                    XCTAssertEqual(cap.borderWidth, 0)
+                    XCTAssertEqual(cap.shadowOpacity, 0)
+                    if key.role == .character {
+                        XCTAssertEqual(cap.backgroundColor?.alpha ?? 0, 0, "\(key.id)")
+                        continue
+                    }
+                    XCTAssertGreaterThan(cap.backgroundColor?.alpha ?? 0, 0.1, "\(key.id)")
+                    XCTAssertEqual(cap.backgroundColor, other.backgroundColor, "\(key.id)")
+                    XCTAssertEqual(cap.cornerRadius, other.cornerRadius, "\(key.id)")
+                    // Its text and its icon, in place, color and strength.
+                    for glyph in index * 4..<index * 4 + 4 {
+                        XCTAssertEqual(phantomGlyphs[glyph].isHidden, blankGlyphs[glyph].isHidden, "\(key.id)")
+                        XCTAssertEqual(phantomGlyphs[glyph].frame, blankGlyphs[glyph].frame, "\(key.id)")
+                        XCTAssertEqual(phantomGlyphs[glyph].opacity, blankGlyphs[glyph].opacity, "\(key.id)")
+                        XCTAssertEqual(phantomGlyphs[glyph].backgroundColor, blankGlyphs[glyph].backgroundColor, "\(key.id)")
+                        XCTAssertEqual(
+                            (phantomGlyphs[glyph] as? CATextLayer)?.foregroundColor,
+                            (blankGlyphs[glyph] as? CATextLayer)?.foregroundColor, "\(key.id)"
+                        )
+                    }
+                }
+            }
+        }
         for key in deck.snapshot.keys where key.role != .blank {
             XCTAssertTrue(deck.point(inside: CGPoint(x: key.visualFrame.midX, y: key.visualFrame.midY), with: nil))
         }
@@ -1869,6 +1917,95 @@ final class YapKeyboardHostedLayoutTests: XCTestCase {
         XCTAssertEqual(cap.animationKeys()?.count, 1)
         renderer.setPressed(true, keyID: .character("t"))
         XCTAssertNil(cap.animationKeys(), "pressed again before it had gone out")
+    }
+
+    /// What was chosen for the open space lies behind the letters of a keyboard with none on
+    /// them, takes no touch, is gone on 123, and has nothing running while nothing happens.
+    func testTheOpenSpaceShowsWhatWasChosenAndRestsWhenNothingHappens() throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("yap-look-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let store = YapSharedStore(customContainerURL: folder, enableDarwinNotifications: false)
+        try store.updateKeyboardPowerPackPreferences { $0.glideTrail = .subtle }
+        for theme in [YapKeyboardThemeID.glassBlank, .phantomGlass, .blank, .systemGlass] {
+            for mode in YapBlankCanvasMode.allCases {
+                let name = "\(theme) \(mode)"
+                XCTAssertTrue(store.saveBlankCanvasStyle(YapBlankCanvasStyle(mode: mode)))
+                var settings = YapKeyboardRuntimeSettings.default
+                settings.themeID = theme
+                let session = YapKeyboardTypingSession(bridge: YapInMemoryTextBridge(text: ""), settings: settings)
+                let deck = YapKeyDeckSurfaceView(session: session, lookStore: store)
+                let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 402, height: 255))
+                deck.frame = window.bounds
+                window.addSubview(deck)
+                window.layoutIfNeeded()
+                wait { deck.palette.glideTrailStyle.shape == .hairline }
+                window.layoutIfNeeded()
+
+                guard mode != .clean, theme != .systemGlass else {
+                    XCTAssertNil(deck.canvas, name)
+                    deck.removeFromSuperview()
+                    continue
+                }
+                let canvas = try XCTUnwrap(deck.canvas, name)
+                XCTAssertFalse(canvas.isUserInteractionEnabled, name)
+                // All of the letters, and none of the row with Space in it. Shift and Delete are
+                // at the two ends of the last row of letters.
+                for key in deck.snapshot.keys where ![.shift, .delete].contains(key.role) {
+                    XCTAssertEqual(
+                        canvas.frame.intersects(key.visualFrame), key.role == .character, "\(name) \(key.id)"
+                    )
+                }
+                let layers = canvas.layer.sublayers ?? []
+                XCTAssertFalse(layers.isEmpty, name)
+                func running() -> Int { layers.reduce(0) { $0 + ($1.animationKeys()?.count ?? 0) } }
+                XCTAssertEqual(running(), 0, "\(name): at rest")
+                XCTAssertEqual(canvas.clockTimer != nil, mode == .minimalClock, name)
+                // Behind the letters, and behind caps that can be seen through.
+                let siblings = try XCTUnwrap(deck.layer.sublayers)
+                XCTAssertTrue(siblings.first === canvas.layer, name)
+                XCTAssertEqual(siblings[1].zPosition, theme == .blank ? -1 : 0, name)
+
+                session.voicePhase = .listening(hold: true)
+                canvas.setLevel(0.8)
+                canvas.noteKeystroke(at: 1)
+                let answers = (mode == .voiceWave || mode == .rhythmPulse) && !UIAccessibility.isReduceMotionEnabled
+                XCTAssertEqual(running() > 0, answers, name)
+                for layer in layers {
+                    for key in layer.animationKeys() ?? [] {
+                        XCTAssertEqual(layer.animation(forKey: key)?.repeatCount, 0, "\(name): it ends")
+                    }
+                }
+                deck.removeFromSuperview()
+                XCTAssertNil(canvas.clockTimer, name)
+            }
+        }
+    }
+
+    /// The quiet trails stay quiet: no glow on open glass, and as faint as their shape says.
+    func testTheQuietTrailsAreDrawnFaintAndWithoutAGlow() throws {
+        let points = (0..<12).map { CGPoint(x: 40 + 20 * Double($0), y: 60 + 6 * Double($0 % 3)) }
+        for shape in YapGlideTrailShape.allCases {
+            for color in [YapGlideTrailColor.themeAccent, .ocean] {
+                let style = YapGlideTrailStyle(shape: shape, physics: .subtle)
+                let overlay = YapCalloutOverlayView(palette: YapKeyboardSurfacePalette.resolve(
+                    appearance: .dark, fallbackIsDark: true, overSystemBackdrop: true,
+                    accessibility: YapKeyboardAccessibility(), isGlassEra: true, theme: .phantomGlass,
+                    glideTrailColor: color, glideTrailStyle: style
+                ))
+                overlay.frame = CGRect(x: 0, y: 0, width: 402, height: 255)
+                overlay.beginTrail(points: points, reduceMotion: false)
+                let trail = try XCTUnwrap(overlay.layer.sublayers?.compactMap { $0 as? YapGlideTrailLayer }.first)
+                XCTAssertNotNil(trail.path, shape.title)
+                XCTAssertEqual(trail.opacity, Float(style.renderedOpacity), accuracy: 0.001, shape.title)
+                XCTAssertEqual(trail.geometry.lifetime, style.lifetime, shape.title)
+                XCTAssertEqual(trail.shadowOpacity > 0, !shape.isMinimal || shape.edgeSoftness > 0, shape.title)
+                // Something is filled, by the path itself or by the pieces over it.
+                let pieces = (trail.sublayers ?? []).compactMap { $0 as? CAShapeLayer }.filter { $0.path != nil }
+                XCTAssertTrue(trail.fillColor != nil || !pieces.isEmpty, shape.title)
+                overlay.cancelTrail()
+                XCTAssertTrue((trail.sublayers ?? []).compactMap { $0 as? CAShapeLayer }.allSatisfy { $0.path == nil })
+            }
+        }
     }
 
     /// The trail is one solid shape from tail to finger, whichever way the finger goes.

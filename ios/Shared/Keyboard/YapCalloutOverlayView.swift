@@ -138,8 +138,6 @@ private final class YapOverlayPlateView: UIView {
 /// The display link only runs while a finger is gliding, at up to 120 frames a second.
 @MainActor
 final class YapGlideTrailLayer: CAShapeLayer {
-    /// How long a point stays part of the trail.
-    static let lifetime: CFTimeInterval = YapGlideTrailGeometry.defaultLifetime
     /// How long the trail takes to fade once the finger lifts.
     static let fadeOut: CFTimeInterval = 0.180
     /// The most pieces a trail of several colors is cut into.
@@ -151,7 +149,12 @@ final class YapGlideTrailLayer: CAShapeLayer {
     /// worked out from the same style for the keys it is drawn over.
     var trailStyle = YapGlideTrailStyle.default {
         didSet {
-            guard trailStyle != oldValue, isLive else { return }
+            guard trailStyle != oldValue else { return }
+            geometry.lifetime = trailStyle.lifetime
+            colorFill()
+            shadowRadius = trailStyle.shape.edgeSoftness > 0 ? trailStyle.shape.edgeSoftness : 7
+            guard isLive else { return }
+            opacity = Float(trailStyle.renderedOpacity)
             rebuild(now: CACurrentMediaTime())
         }
     }
@@ -161,7 +164,7 @@ final class YapGlideTrailLayer: CAShapeLayer {
     var tint: UIColor = YapKeyboardSurfacePalette.systemGlideTrail {
         didSet {
             guard tint != oldValue else { return }
-            fillColor = gradient == nil ? tint.cgColor : nil
+            colorFill()
             shadowColor = tint.cgColor
         }
     }
@@ -169,7 +172,7 @@ final class YapGlideTrailLayer: CAShapeLayer {
     var gradient: YapKeyboardSurfacePalette.GlideTrailGradient? {
         didSet {
             guard gradient != oldValue else { return }
-            fillColor = gradient == nil ? tint.cgColor : nil
+            colorFill()
             if gradient == nil {
                 bands.forEach { $0.removeFromSuperlayer() }
                 bands.removeAll()
@@ -186,10 +189,13 @@ final class YapGlideTrailLayer: CAShapeLayer {
     var glows = false {
         didSet {
             guard glows != oldValue else { return }
-            shadowOpacity = glows ? 0.6 : 0
-            shadowPath = glows ? path : nil
+            castLight()
         }
     }
+    /// The quiet dots go out one after the other: the marks of a frame in a few steps of
+    /// strength, one layer each. Made the first time such a trail is drawn.
+    private var fades: [CAShapeLayer] = []
+    static let fadeSteps = 4
     /// Reduce Motion: the trail still follows the finger, and nothing in it moves by itself.
     var reducesMotion: Bool {
         get { geometry.reducesMotion }
@@ -239,14 +245,14 @@ final class YapGlideTrailLayer: CAShapeLayer {
     ///   `UITouch.timestamp`.
     func begin(points start: [CGPoint], at time: CFTimeInterval) {
         removeAnimation(forKey: "yap.trail.fade")
-        opacity = 1
+        opacity = Float(trailStyle.renderedOpacity)
         isHidden = false
         isLive = true
         geometry.reset()
         // Only its last stretch: the rest would be gone by now had it been drawn live.
         let recent = start.suffix(12)
         for (offset, point) in recent.enumerated() {
-            let age = Self.lifetime * Double(recent.count - 1 - offset) / Double(max(recent.count, 1))
+            let age = geometry.lifetime * Double(recent.count - 1 - offset) / Double(max(recent.count, 1))
             geometry.append(point, at: time - age)
         }
         rebuild(now: max(time, CACurrentMediaTime()))
@@ -299,6 +305,7 @@ final class YapGlideTrailLayer: CAShapeLayer {
         path = nil
         shadowPath = nil
         bands.forEach { $0.path = nil }
+        fades.forEach { $0.path = nil }
         isHidden = true
     }
 
@@ -322,9 +329,57 @@ final class YapGlideTrailLayer: CAShapeLayer {
         builtAt = CACurrentMediaTime()
         geometry.update(style: trailStyle, now: now)
         path = Self.path(of: geometry)
-        shadowOpacity = glows || trailStyle.shape == .laser ? 0.6 : 0
-        shadowPath = shadowOpacity > 0 ? path : nil
-        if let gradient { paint(gradient) }
+        castLight()
+        if let gradient {
+            paint(gradient)
+        } else if trailStyle.shape == .whisperDots {
+            paintFading()
+        }
+        if gradient != nil || trailStyle.shape != .whisperDots { fades.forEach { $0.path = nil } }
+    }
+
+    /// What the whole path is filled with: nothing when it is filled in pieces. A quiet
+    /// shape has all of its transparency from the layer's `opacity`, and none of the color's.
+    private func colorFill() {
+        if gradient != nil || trailStyle.shape == .whisperDots {
+            fillColor = nil
+        } else {
+            fillColor = (trailStyle.shape.isMinimal ? tint.withAlphaComponent(1) : tint).cgColor
+        }
+    }
+
+    /// The glow round a laser, and round the others on open glass. A quiet shape has none:
+    /// the two soft ones have their edge from here instead.
+    private func castLight() {
+        let shape = trailStyle.shape
+        let strength: Float
+        if shape.isMinimal {
+            strength = shape.edgeSoftness > 0 ? 0.7 : 0
+        } else {
+            strength = glows || shape == .laser ? 0.6 : 0
+        }
+        if shadowOpacity != strength { shadowOpacity = strength }
+        shadowPath = strength > 0 ? path : nil
+    }
+
+    /// Fills the dots by how much of their time is left.
+    private func paintFading() {
+        let ink = tint.withAlphaComponent(1).cgColor
+        while fades.count < Self.fadeSteps {
+            let fade = CAShapeLayer()
+            fade.actions = ["path": NSNull(), "fillColor": NSNull(), "opacity": NSNull()]
+            addSublayer(fade)
+            fades.append(fade)
+        }
+        for (step, fade) in fades.enumerated() {
+            let path = CGMutablePath()
+            for mark in geometry.marks where min(Int(mark.alpha * CGFloat(Self.fadeSteps)), Self.fadeSteps - 1) == step {
+                Self.add(mark, to: path)
+            }
+            fade.path = path.isEmpty ? nil : path
+            fade.fillColor = ink
+            fade.opacity = Float(step + 1) / Float(Self.fadeSteps)
+        }
     }
 
     /// All of what `geometry` last worked out, as one path to be filled by the nonzero rule.
@@ -333,22 +388,29 @@ final class YapGlideTrailLayer: CAShapeLayer {
         let path = CGMutablePath()
         // A laser is its crisp line, and the layer's shadow is the glow around it.
         YapGlideTrailGeometry.add(geometry.core.isEmpty ? geometry.outline : geometry.core, to: path)
-        for mark in geometry.marks { path.addPath(Self.path(of: mark)) }
+        for mark in geometry.marks { add(mark, to: path) }
         return path
     }
 
-    /// A dot, or a dash with round ends.
-    private static func path(of mark: YapGlideTrailMark) -> CGPath {
+    /// Adds a dot, or a dash with round ends.
+    private static func add(_ mark: YapGlideTrailMark, to path: CGMutablePath) {
         let half = mark.halfWidth
         guard mark.start != mark.end else {
-            return CGPath(ellipseIn: CGRect(
+            path.addEllipse(in: CGRect(
                 x: mark.start.x - half, y: mark.start.y - half, width: 2 * half, height: 2 * half
-            ), transform: nil)
+            ))
+            return
         }
         let line = CGMutablePath()
         line.move(to: mark.start)
         line.addLine(to: mark.end)
-        return line.copy(strokingWithWidth: 2 * half, lineCap: .round, lineJoin: .round, miterLimit: 1)
+        path.addPath(line.copy(strokingWithWidth: 2 * half, lineCap: .round, lineJoin: .round, miterLimit: 1))
+    }
+
+    private static func path(of mark: YapGlideTrailMark) -> CGPath {
+        let path = CGMutablePath()
+        add(mark, to: path)
+        return path
     }
 
     /// Fills the trail in the gradient's colors: neighbors of one color as one piece.

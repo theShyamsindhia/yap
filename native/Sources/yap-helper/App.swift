@@ -306,10 +306,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             return try await activeTranscriber.transcribe(samples)
         }
         speakImageController.playStartSound = { [weak self] in
-            self?.playSound(Click.press)
+            self?.playSound(.press)
         }
         speakImageController.playStopSound = { [weak self] in
-            self?.playSound(Click.release)
+            self?.playSound(.release)
         }
         speakImageController.openModelsSettings = { [weak self] in
             guard let self else { return }
@@ -894,7 +894,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         store.onToggleCollabMute = { [weak self] in
             guard let self else { return }
             self.meetingController.setCollabMuted(!self.meetingController.isCollabMuted)
-            self.playSound(self.meetingController.isCollabMuted ? Click.release : Click.press)
+            self.playSound(self.meetingController.isCollabMuted ? .release : .press)
         }
         store.onRespondToRoomMerge = { [weak self] accept in self?.collab.roomManager?.respondToMerge(accept: accept) }
         store.onSaveRoomVoiceIDs = { [weak self] meetingId in self?.saveRoomVoiceIDs(meetingId: meetingId) }
@@ -1897,7 +1897,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             beginRecording(click: !isDoubleTap)
             if isDoubleTap {
                 lockHandsFree()
-                playSound(Click.latch)
+                playSound(.latch)
             }
         case .toggle:
             if !spec.isModifierOnly { toggleRecording() }
@@ -2012,7 +2012,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
 
         let result = startMeetingRecording(title: nil, initialMicSamples: initialSamples)
         if case .success = result {
-            playSound(Click.latch)
+            playSound(.latch)
             let preRollSec = Double(initialSamples.count) / MeetingRecorder.targetSampleRate
             Log.info(String(format: "meeting: continued hands-free take as meeting (%.1f s pre-roll)", preRollSec))
         }
@@ -2353,14 +2353,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             // does. The same sound as the hotkey: this Mac's microphone was just opened.
             switch startMeetingRecording(title: nil) {
             case .success:
-                playSound(Click.press)
+                playSound(.press)
                 return done("Meeting started.")
             case .failure(let error):
                 return declined(error.localizedDescription)
             }
         case .stopSession:
             if meetingController.isRecording {
-                playSound(Click.release)
+                playSound(.release)
                 stopMeetingRecording()
                 return done("Meeting stopped.")
             }
@@ -2539,7 +2539,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         pendingHandsFreeStop = false
         phase = .recording(since: Date(), handsFree: handsFree)
         if handsFree { scheduleHandsFreeLimit() }
-        if click { playSound(Click.press) }
+        if click { playSound(.press) }
         if config.hud {
             hud.updateLiveTypingState(.listening)
             hud.show(.listening(handsFree: handsFree, canSwitchToMeeting: handsFree && !meetingController.isRecording))
@@ -3114,7 +3114,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                 self.stopLiveStreaming(cancel: false)
 
                 let rawSegments = recorder.stopRaw()
-                playSound(Click.release)
+                playSound(.release)
                 if !usedStreaming, loadTask == nil { loadModel() }
                 let loadTask = usedStreaming ? nil : self.loadTask
                 // Whatever vocabulary is ready now; a take never waits for the screen to be read.
@@ -3444,7 +3444,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             await feedTask?.value
             await streamTranscriber?.cancelStreaming(generation: takeID)
         }
-        playSound(Click.release)
+        playSound(.release)
         phase = .idle
         refresh()
         DispatchQueue.main.async { [weak self] in self?.recorder.prepare() }
@@ -3890,9 +3890,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         return cachedReplacements.apply(to: text)
     }
 
-    private func playSound(_ sound: NSSound?) {
+    private func playSound(_ cue: SoundCue) {
         guard config.sounds else { return }
-        Click.play(sound)
+        SoundPlayer.shared.play(cue, in: SoundPack.named(config.soundPack))
     }
 
     private static func milliseconds(since date: Date) -> Int {
@@ -4932,7 +4932,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                     self.hud.flash(symbol: event.symbol, event.title, detail: event.detail, for: 5.0)
                 }
                 if self.config.sounds {
-                    self.playSound(Click.press)
+                    self.playSound(.press)
                 }
             }
         }
@@ -5313,10 +5313,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
 
     private func toggleMeetingRecording() {
         if meetingController.isRecording {
-            playSound(Click.release)
+            playSound(.release)
             stopMeetingRecording()
         } else {
-            playSound(Click.press)
+            playSound(.press)
             _ = startMeetingRecording(title: nil)
         }
     }
@@ -5345,7 +5345,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     private func togglePauseMeetingRecording() {
         guard meetingController.isRecording else { return }
         meetingController.togglePause()
-        playSound(meetingController.isPaused ? Click.release : Click.press)
+        playSound(meetingController.isPaused ? .release : .press)
     }
 
     @discardableResult

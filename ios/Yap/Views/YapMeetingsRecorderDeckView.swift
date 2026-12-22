@@ -41,7 +41,7 @@ struct YapMeetingsRecorderDeckView: View {
     /// A meeting is being taken in, and this is where it can be seen.
     private var canRun: Bool {
         isRecording && !model.isMeetingPaused
-            && isTabShown && isOnScreen && scenePhase != .background && !visual.isCameraPresented
+            && isTabShown && isOnScreen && scenePhase == .active && !visual.isCameraPresented
     }
 
     /// The clock counts, the platter turns and the level moves. Otherwise nothing does.

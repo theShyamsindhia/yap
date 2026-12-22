@@ -39,11 +39,13 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 
 enum class KeyboardPage { Letters, Symbols, MoreSymbols }
 enum class ShiftState { Off, Once, Locked }
-enum class KeyboardDrawer { None, Clipboard, Snippets, CatchUp }
+enum class KeyboardDrawer { None, Emoji, Clipboard, Snippets, CatchUp }
 
 /** Everything the keyboard UI needs to know about the field it's typing into. */
 data class FieldInfo(
@@ -73,6 +75,8 @@ data class PendingPolish(val dictationId: String, val from: String, val to: Stri
 enum class EnterAction { Newline, Go, Search, Send, Next, Done }
 
 private const val TAG = "YapIME"
+/** Two people kissing, each with a skin tone, is 15 chars; a run of flags needs an even number of them. */
+private const val LONGEST_EMOJI = 32
 
 class YapInputMethodService : InputMethodService(), LifecycleOwner, SavedStateRegistryOwner {
 
@@ -93,6 +97,10 @@ class YapInputMethodService : InputMethodService(), LifecycleOwner, SavedStateRe
         private set
     var drawer by mutableStateOf(KeyboardDrawer.None)
         private set
+    private var emojiSearch by mutableStateOf<String?>(null)
+    /** What's been typed to find an emoji. While it isn't null the keys write here, not in the app. */
+    val emojiQuery: String? get() = emojiSearch.takeIf { drawer == KeyboardDrawer.Emoji }
+
     /** Height in px of the system navigation strip under the keyboard (gesture bar / IME switcher). */
     var bottomInsetPx by androidx.compose.runtime.mutableIntStateOf(0)
         private set
@@ -121,7 +129,7 @@ class YapInputMethodService : InputMethodService(), LifecycleOwner, SavedStateRe
     private var pendingPolish: PendingPolish? = null
 
     private val settings get() = yap.repository.settings.value
-    val glideEnabled: Boolean get() = settings.keyboardGlideTyping && this.field.allowSuggestions && YapWords.isReady
+    val glideEnabled: Boolean get() = settings.keyboardGlideTyping && this.field.allowSuggestions && YapWords.canGlide
 
     override fun onCreate() {
         super.onCreate()
@@ -129,6 +137,11 @@ class YapInputMethodService : InputMethodService(), LifecycleOwner, SavedStateRe
         lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_CREATE)
         speech = YapSpeechEngine(this, preferOnDevice = { yap.repository.settings.value.preferOnDeviceRecognition }, tag = "keyboard")
         scope.launch { speech.state.collect(::onSpeechState) }
+        scope.launch {
+            yap.repository.settings.map { s -> s.activeVocabulary.map { it.replacement } }.distinctUntilChanged()
+                .collect(YapWords::useVocabulary)
+        }
+        scope.launch { EmojiCatalog.load(this@YapInputMethodService) }
         scope.launch {
             YapWords.load(this@YapInputMethodService)
             refreshSuggestions()
@@ -231,6 +244,7 @@ class YapInputMethodService : InputMethodService(), LifecycleOwner, SavedStateRe
         val ctx = applicationContext
         scope.launch(Dispatchers.IO) {
             YapWords.saveUser(ctx)
+            EmojiHistory.save(ctx)
             YapKeyReachability.saveIfDirty()
         }
     }
@@ -331,6 +345,7 @@ class YapInputMethodService : InputMethodService(), LifecycleOwner, SavedStateRe
     }
 
     fun typeChar(c: String) {
+        emojiQuery?.let { return searchEmoji(it + c) }
         val ic = currentInputConnection ?: return
         val ch = c.first()
         val out = if (shift != ShiftState.Off && page == KeyboardPage.Letters) c.uppercase() else c
@@ -361,6 +376,7 @@ class YapInputMethodService : InputMethodService(), LifecycleOwner, SavedStateRe
     }
 
     fun space() {
+        emojiQuery?.let { return searchEmoji("$it ".trimStart()) }
         val ic = currentInputConnection ?: return
         val now = System.currentTimeMillis()
         val before = textBefore(2)
@@ -381,7 +397,9 @@ class YapInputMethodService : InputMethodService(), LifecycleOwner, SavedStateRe
         updateAutoShift()
     }
 
-    fun backspace() {
+    /** [held] counts the deletes since delete was pressed: 0 for a tap, or the first of a hold. */
+    fun backspace(held: Int = 0) {
+        if (deletesFromSearch(held)) return
         val ic = currentInputConnection ?: return
         // Undo an autocorrect with a single backspace, and remember the word you meant.
         lastAutocorrect?.let { (original, corrected, sep) ->
@@ -401,6 +419,7 @@ class YapInputMethodService : InputMethodService(), LifecycleOwner, SavedStateRe
             lastGlide = null
             phantomSpace = false
             if (textBefore(g.length) == g) {
+                YapWords.unlearn(g, splitWord(textBefore()).second)
                 ic.deleteSurroundingText(g.length, 0)
                 updateAutoShift()
                 return
@@ -415,20 +434,34 @@ class YapInputMethodService : InputMethodService(), LifecycleOwner, SavedStateRe
         if (!selected.isNullOrEmpty()) {
             ic.commitText("", 1)
         } else {
-            val before = ic.getTextBeforeCursor(2, 0)
-            // Delete a whole surrogate pair / emoji when needed.
-            val count = if (before != null && before.length == 2 && Character.isSurrogatePair(before[0], before[1])) 2 else 1
+            val before = ic.getTextBeforeCursor(LONGEST_EMOJI, 0)?.toString()
             if (before.isNullOrEmpty()) {
                 sendDownUpKeyEvents(KeyEvent.KEYCODE_DEL)
             } else {
-                ic.deleteSurroundingText(count, 0)
+                ic.deleteSurroundingText(DeleteScrubber.lastCharacter(before), 0)
             }
         }
         updateAutoShift()
     }
 
+    /**
+     * While looking for an emoji, delete takes from the search. Once that's empty it's your text
+     * again, but a hold that emptied it stops there instead of running on into your message.
+     */
+    private fun deletesFromSearch(held: Int): Boolean {
+        val query = emojiQuery ?: return false
+        if (held == 0) holdEmptiedSearch = false
+        if (query.isEmpty()) return holdEmptiedSearch
+        holdEmptiedSearch = true
+        searchEmoji(query.dropLast(1))
+        return true
+    }
+
+    private var holdEmptiedSearch = false
+
     /** Long-hold backspace accelerates to deleting whole words. */
-    fun deleteWord() {
+    fun deleteWord(held: Int = 0) {
+        if (deletesFromSearch(held)) return
         val ic = currentInputConnection ?: return
         val before = ic.getTextBeforeCursor(64, 0)?.toString().orEmpty()
         if (before.isEmpty()) return
@@ -444,7 +477,7 @@ class YapInputMethodService : InputMethodService(), LifecycleOwner, SavedStateRe
 
     /** Space-bar drag: nudge the cursor one character per step. */
     fun moveCursor(steps: Int) {
-        if (steps == 0) return
+        if (steps == 0 || emojiQuery != null) return
         lastAutocorrect = null
         lastGlide = null
         phantomSpace = false
@@ -460,6 +493,7 @@ class YapInputMethodService : InputMethodService(), LifecycleOwner, SavedStateRe
 
     /** Start a delete drag at the cursor. Null when there's nothing to scrub (or text is already selected). */
     fun beginDeleteScrub(): String? {
+        if (!emojiQuery.isNullOrEmpty()) return null
         val ic = currentInputConnection ?: return null
         if (!ic.getSelectedText(0).isNullOrEmpty()) return null
         val before = ic.getTextBeforeCursor(1_000, 0)?.toString().orEmpty()
@@ -506,6 +540,7 @@ class YapInputMethodService : InputMethodService(), LifecycleOwner, SavedStateRe
     // ---- suggestions ----
 
     fun refreshSuggestions() {
+        if (emojiQuery != null) return
         if (!field.allowSuggestions || !settings.keyboardSuggestions || composingLive || voiceMode) {
             strip = null
             return
@@ -604,6 +639,8 @@ class YapInputMethodService : InputMethodService(), LifecycleOwner, SavedStateRe
                     ic.commitText(s.text + " ", 1)
                     lastGlide = null
                     phantomSpace = false
+                    YapWords.unlearn(g, prev)
+                    YapWords.learnSwap(g, s.text)
                     YapWords.learn(s.text, prev, boost = 2)
                     strip = predictionStrip(s.text, prev)
                 }
@@ -639,11 +676,19 @@ class YapInputMethodService : InputMethodService(), LifecycleOwner, SavedStateRe
     }
 
     /** Decode a glide trail (root coordinates) and type the best word. */
-    fun commitGlide(trail: List<androidx.compose.ui.geometry.Offset>, centers: Map<Char, androidx.compose.ui.geometry.Offset>, keyW: Float, keyH: Float) {
+    fun commitGlide(trail: List<androidx.compose.ui.geometry.Offset>, centers: Map<Char, androidx.compose.ui.geometry.Offset>) {
         val shiftAtStart = shift
+        // A swipe always starts a new word, so the one before it is whatever the text ends with.
+        val previous = splitWord(textBefore() + " ").second
         scope.launch {
-            val words = withContext(Dispatchers.Default) { GlideDecoder.decode(trail, centers, keyW, keyH) }
+            val started = System.nanoTime()
+            val words = withContext(Dispatchers.Default) { YapWords.glide(trail, centers, previous) }
+            Log.d(TAG, "swipe: ${trail.size} points, ${words.size} words, ${(System.nanoTime() - started) / 1_000}us")
             if (words.isEmpty()) return@launch
+            emojiQuery?.let { query ->
+                searchEmoji((if (query.isEmpty() || query.endsWith(' ')) query else "$query ") + words[0])
+                return@launch
+            }
             val shaped = words.map {
                 when (shiftAtStart) {
                     ShiftState.Locked -> it.uppercase()
@@ -679,6 +724,13 @@ class YapInputMethodService : InputMethodService(), LifecycleOwner, SavedStateRe
     }
 
     fun enter() {
+        emojiQuery?.let { query ->
+            // The best match, and straight back to typing.
+            val best = EmojiCatalog.shared.value?.search(query, EmojiHistory.recent, limit = 1)?.firstOrNull() ?: return
+            insertEmoji(best.inTone(EmojiHistory.tone))
+            closeDrawer()
+            return
+        }
         val ic = currentInputConnection ?: return
         val info = currentInputEditorInfo
         val action = info?.imeOptions?.and(EditorInfo.IME_MASK_ACTION) ?: EditorInfo.IME_ACTION_NONE
@@ -711,12 +763,44 @@ class YapInputMethodService : InputMethodService(), LifecycleOwner, SavedStateRe
     fun toggleDrawer(target: KeyboardDrawer) {
         yap.haptics.lightClick()
         if (target == KeyboardDrawer.Clipboard) yap.clipboard.refreshFromSystem()
+        emojiSearch = null
         drawer = if (drawer == target) KeyboardDrawer.None else target
         if (drawer != KeyboardDrawer.None && voiceMode) exitVoiceMode()
     }
 
     fun closeDrawer() {
         drawer = KeyboardDrawer.None
+        updateAutoShift()
+        refreshSuggestions()
+    }
+
+    // ---- emoji ----
+
+    /** Type [text] into the app. The drawer stays open: emoji rarely come alone. */
+    fun insertEmoji(text: String) {
+        val ic = currentInputConnection ?: return
+        yap.haptics.keyPress()
+        // After a swiped word the space is still owed.
+        ic.commitText(if (phantomSpace) " $text" else text, 1)
+        phantomSpace = false
+        lastGlide = null
+        lastAutocorrect = null
+        EmojiHistory.used(EmojiCatalog.shared.value?.find(text)?.text ?: text)
+    }
+
+    /** Look for an emoji by name: the letters come back, and write into the search. */
+    fun searchEmoji(query: String = "") {
+        if (emojiSearch == null) {
+            yap.haptics.lightClick()
+            page = KeyboardPage.Letters
+            shift = ShiftState.Off
+        }
+        emojiSearch = query.lowercase().take(40)
+    }
+
+    fun closeEmojiSearch() {
+        emojiSearch = null
+        updateAutoShift()
     }
 
     fun pasteClip(text: String, consumeFresh: Boolean = true) {
@@ -878,7 +962,7 @@ class YapInputMethodService : InputMethodService(), LifecycleOwner, SavedStateRe
     // ---- helpers ----
 
     private fun updateAutoShift() {
-        if (shift == ShiftState.Locked) return
+        if (shift == ShiftState.Locked || emojiQuery != null) return
         val info = currentInputEditorInfo ?: return
         val ic = currentInputConnection ?: return
         val caps = info.inputType != InputType.TYPE_NULL && ic.getCursorCapsMode(info.inputType) != 0

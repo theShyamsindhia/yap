@@ -30,6 +30,7 @@ The first build downloads the speaker recognition library and model (70 MB) from
 | `widget/`, `ui/` | Widgets and app screens |
 
 `tools/build_next_words.py` rebuilds the keyboard's next-word table.
+`tools/import_keyboard_data.py` copies the swipe words, word pairs and emoji that Yap for iPhone keeps in Swift.
 
 ## Speech and privacy
 

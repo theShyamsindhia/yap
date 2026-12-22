@@ -32,6 +32,7 @@ class YapWordsTest {
             val dir = File("src/main/assets/dict")
             YapWords.build(File(dir, "en_words.tsv").readLines(), File(dir, "en_shortcuts.tsv").readLines())
             YapWords.useNextWords(File(dir, "en_next.tsv").readBytes())
+            YapWords.useGlideWords(File(dir, "en_glide.txt").readText(), File(dir, "en_pairs.txt").readText())
         }
 
         /** A sloppy human-ish trail through each key of [word]. */
@@ -109,12 +110,37 @@ class YapWordsTest {
         var top3 = 0
         val misses = ArrayList<String>()
         for (w in words) {
-            val got = GlideDecoder.decode(trailFor(w, rnd, wobble = 0.28f), centers, KEY_W, KEY_H)
+            val got = YapWords.glide(trailFor(w, rnd, wobble = 0.28f), centers, prev = null)
             if (got.firstOrNull()?.lowercase() == w) top1++ else misses += "$w→${got.take(3)}"
             if (got.take(3).any { it.lowercase() == w }) top3++
         }
         println("glide top1=$top1/${words.size} top3=$top3/${words.size} misses=$misses")
         assertTrue("glide top-1 too low ($top1/${words.size}): $misses", top1 >= words.size * 0.8)
         assertTrue("glide top-3 too low ($top3/${words.size})", top3 >= words.size * 0.92)
+    }
+
+    @Test
+    fun vocabularyIsYoursStraightAway() {
+        val swipe = trailFor("zorvath", Random(3), wobble = 0.1f)
+        assertTrue("Zorvath" !in YapWords.glide(swipe, centers, prev = null))
+        YapWords.useVocabulary(listOf("Zorvath Labs", "R2-D2"))
+        try {
+            assertEquals("Zorvath", YapWords.glide(swipe, centers, prev = null).first())
+            assertEquals("Zorvath", YapWords.suggest("zorvath").autocorrect)
+            assertNull(YapWords.suggest("Zorvath").autocorrect)
+            assertTrue("Zorvath" in YapWords.completions("zor"))
+        } finally {
+            YapWords.useVocabulary(emptyList())
+        }
+    }
+
+    @Test
+    fun aSwipePutRightLeansThatWayNextTime() {
+        val swipe = trailFor("pit", Random(1), wobble = 0.05f)
+        val (read, meant) = YapWords.glide(swipe, centers, prev = null)
+        repeat(3) { YapWords.learnSwap(read, meant) }
+        assertEquals(meant, YapWords.glide(swipe, centers, prev = null).first())
+        repeat(3) { YapWords.learnSwap(meant, read) }
+        assertEquals(read, YapWords.glide(swipe, centers, prev = null).first())
     }
 }

@@ -185,7 +185,7 @@ internal fun KeyboardSettingsContent(activity: MainActivity, setup: SetupStatus)
             repo.updateSettings { it.copy(keyboardGlideTyping = v) }
         }
         Text(
-            "Tips: long-press top row for numbers, long-press period for ? ! ' \" - / @, drag spacebar to move cursor, drag left from delete to erase exactly what you want (slow for letters, fast for words), hold mic for push-to-talk.",
+            "Tips: long-press top row for numbers, long-press comma for emoji, long-press period for ? ! ' \" - / @, drag spacebar to move cursor, drag left from delete to erase exactly what you want (slow for letters, fast for words), hold mic for push-to-talk.",
             style = MaterialTheme.typography.bodySmall,
             color = colors.onSurfaceVariant,
             modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp)

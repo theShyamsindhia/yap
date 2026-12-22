@@ -109,6 +109,16 @@ class DeleteScrubber(before: String, private val density: Float) {
             return cuts.toIntArray()
         }
 
+        /** How long the last visible character of [text] is: all of 👨‍👩‍👧 or 👍🏽, not a piece of it. */
+        internal fun lastCharacter(text: String): Int {
+            // Nearly always a plain letter, which nothing before it can be joined to.
+            if (text.last().code in 0x20..0x7E) return 1
+            val it = BreakIterator.getCharacterInstance()
+            it.setText(text)
+            val end = it.last()
+            return end - it.previous().coerceAtLeast(0)
+        }
+
         /** One cut at the start of each word, going backwards. */
         internal fun wordCuts(text: String): IntArray {
             val cuts = arrayListOf(0)

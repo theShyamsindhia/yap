@@ -2,6 +2,7 @@ package com.yapdictate.android.ime
 
 import android.content.Context
 import android.util.Log
+import androidx.compose.ui.geometry.Offset
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -13,15 +14,12 @@ import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.abs
 import kotlin.math.ln
 import kotlin.math.min
+import kotlin.math.sqrt
 
-/** One dictionary word. [path] is the key path a finger traces when gliding it. */
+/** One dictionary word. */
 class WordEntry(val word: String, val lower: String, val freq: Int, val offensive: Boolean) {
     /** Acronyms like "SGP" are valid but never offered as suggestions. */
     val acronym: Boolean = word.length >= 2 && word.count { it.isUpperCase() } >= 2
-
-    val path: String = buildString {
-        for (ch in lower) if (ch in 'a'..'z' && (isEmpty() || last() != ch)) append(ch)
-    }
 }
 
 data class Scored(val word: String, val distance: Float, val score: Float)
@@ -38,6 +36,8 @@ data class SuggestResult(
 private data class LearnedWords(
     val unigrams: Map<String, Int> = emptyMap(),
     val bigrams: Map<String, Map<String, Int>> = emptyMap(),
+    /** Swipes put right: what one was read as, and the words chosen in its place. */
+    val swaps: Map<String, Map<String, Int>> = emptyMap(),
 )
 
 /** The built-in next-word table, searched in place: the file is sorted, so nothing is unpacked. */
@@ -77,8 +77,8 @@ internal class NextWords(private val bytes: ByteArray) {
 
 /**
  * On-device English word model for the keyboard: completions, keyboard-aware typo
- * correction, next-word prediction that adapts to what you type and dictate, and the
- * candidate index used by glide typing.
+ * correction, next-word prediction that adapts to what you type and dictate, and swipes
+ * read by [GlideDecoder] with your own words and habits in mind.
  *
  * Word list: AOSP LatinIME en_US (Apache 2.0), see assets/dict/ATTRIBUTION.txt.
  */
@@ -94,12 +94,21 @@ object YapWords {
 
     @Volatile private var data: Data? = null
     @Volatile private var nextWords: NextWords? = null
+    @Volatile private var glideWords: GlideLexicon? = null
+    @Volatile private var glidePairs: GlidePairs? = null
+    /** The rest of the dictionary, behind [glideWords]: a swipe reads as one of these only if it fits better. */
+    @Volatile private var rareGlideWords: GlideLexicon? = null
+    /** Words you use that the swipe list doesn't have; null when they need gathering again. */
+    @Volatile private var ownGlideWords: GlideLexicon? = null
     private val loadLock = Mutex()
     private val json = Json { ignoreUnknownKeys = true }
 
     private val userFreq = ConcurrentHashMap<String, Int>()
     private val bigrams = ConcurrentHashMap<String, ConcurrentHashMap<String, Int>>()
+    private val swaps = ConcurrentHashMap<String, ConcurrentHashMap<String, Int>>()
     @Volatile private var userDirty = false
+    /** Names and terms from Yap's vocabulary: lowercase, and how they should be written. */
+    @Volatile private var vocabulary: Map<String, String> = emptyMap()
 
     val isReady: Boolean get() = data != null
 
@@ -114,7 +123,12 @@ object YapWords {
                 context.assets.open("dict/en_shortcuts.tsv").bufferedReader().readLines(),
             )
             useNextWords(context.assets.open("dict/en_next.tsv").use { it.readBytes() })
+            useGlideWords(
+                context.assets.open("dict/en_glide.txt").bufferedReader().use { it.readText() },
+                context.assets.open("dict/en_pairs.txt").bufferedReader().use { it.readText() },
+            )
             loadUser(context)
+            warmUpGlide()
             Log.d(TAG, "loaded ${data?.byLower?.size} words in ${System.currentTimeMillis() - started}ms")
         }
     }
@@ -143,13 +157,27 @@ object YapWords {
         val sorted = byLower.values.sortedBy { it.lower }.toTypedArray()
         val buckets = Array(26) { ArrayList<WordEntry>() }
         byLower.values.sortedByDescending { it.freq }.forEach { e ->
-            val first = e.path.firstOrNull() ?: return@forEach
+            val first = e.lower.firstOrNull { it in 'a'..'z' } ?: return@forEach
             buckets[first - 'a'] += e
         }
         data = Data(byLower, sorted, Array(26) { buckets[it] }, shortcuts)
     }
 
     internal fun useNextWords(table: ByteArray) { nextWords = NextWords(table) }
+
+    /** Call after [build]: the dictionary fills in what the swipe list leaves out. */
+    internal fun useGlideWords(words: String, pairs: String) {
+        val common = GlideLexicon.parse(words)
+        val known = common.words.mapTo(HashSet(common.size * 2)) { it.lowercase() }
+        rareGlideWords = GlideLexicon(
+            data?.byLower?.values.orEmpty()
+                .filter { !it.offensive && !it.acronym && it.lower !in known }
+                .sortedByDescending { it.freq }
+                .mapIndexed { i, e -> e.word to RARE_WORD_RANK + i }
+        )
+        glidePairs = GlidePairs(pairs)
+        glideWords = common
+    }
 
     private fun userFile(context: Context) = File(context.filesDir, "yap_store/keyboard_learned.json")
 
@@ -160,6 +188,7 @@ object YapWords {
             val learned = json.decodeFromString<LearnedWords>(f.readText())
             userFreq.putAll(learned.unigrams)
             learned.bigrams.forEach { (k, v) -> bigrams[k] = ConcurrentHashMap(v) }
+            learned.swaps.forEach { (k, v) -> swaps[k] = ConcurrentHashMap(v) }
         }
     }
 
@@ -172,10 +201,11 @@ object YapWords {
                 .sortedByDescending { e -> e.value.values.sum() }
                 .take(4_000)
                 .associate { (k, v) -> k to v.entries.sortedByDescending { it.value }.take(12).associate { it.key to it.value } }
+            val sw = swaps.entries.sortedByDescending { e -> e.value.values.sum() }.take(500).associate { (k, v) -> k to v.toMap() }
             val f = userFile(context)
             f.parentFile?.mkdirs()
             val tmp = File(f.parentFile, f.name + ".tmp")
-            tmp.writeText(json.encodeToString(LearnedWords.serializer(), LearnedWords(uni, bi)))
+            tmp.writeText(json.encodeToString(LearnedWords.serializer(), LearnedWords(uni, bi, sw)))
             tmp.renameTo(f)
         }
     }
@@ -187,11 +217,28 @@ object YapWords {
         val w = word.trim().trim('\'', '-')
         if (w.isEmpty() || w.any { !it.isLetter() && it != '\'' && it != '-' }) return
         val lower = w.lowercase()
-        userFreq.merge(lower, boost, Int::plus)
+        val count = userFreq.merge(lower, boost, Int::plus) ?: 0
+        if (count <= OWN_WORD_USES + boost && glideWords?.contains(w) == false) ownGlideWords = null
         if (!prev.isNullOrBlank()) {
             val p = prev.lowercase()
             bigrams.getOrPut(p) { ConcurrentHashMap() }.merge(w, 1, Int::plus)
         }
+        userDirty = true
+    }
+
+    /** Take back one [learn]: the swipe wasn't this word after all. */
+    fun unlearn(word: String, prev: String?) {
+        userFreq.computeIfPresent(word.lowercase()) { _, n -> if (n > 1) n - 1 else null }
+        prev?.let { bigrams[it.lowercase()] }?.computeIfPresent(word) { _, n -> if (n > 1) n - 1 else null }
+        userDirty = true
+    }
+
+    /** A swipe read as [read] was put right to [meant]: lean that way next time. */
+    fun learnSwap(read: String, meant: String) {
+        if (read.equals(meant, ignoreCase = true)) return
+        swaps.getOrPut(read.lowercase()) { ConcurrentHashMap() }.merge(meant.lowercase(), 1, Int::plus)
+        // Choosing it back means the first reading was right.
+        swaps[meant.lowercase()]?.computeIfPresent(read.lowercase()) { _, n -> if (n > 1) n - 1 else null }
         userDirty = true
     }
 
@@ -210,11 +257,19 @@ object YapWords {
         }
     }
 
+    /** Take [terms] as words of yours, written exactly so. */
+    fun useVocabulary(terms: List<String>) {
+        vocabulary = terms.flatMap { it.split(' ') }
+            .filter { term -> term.length > 1 && term.all { it.isLetter() || it == '\'' || it == '-' } }
+            .associateBy { it.lowercase() }
+        ownGlideWords = null
+    }
+
     // ---------- lookups ----------
 
     fun isWord(word: String): Boolean {
         val lower = word.lowercase()
-        return data?.byLower?.containsKey(lower) == true || (userFreq[lower] ?: 0) >= 2
+        return data?.byLower?.containsKey(lower) == true || lower in vocabulary || (userFreq[lower] ?: 0) >= 2
     }
 
     private fun userBoost(lower: String): Float = (userFreq[lower] ?: 0).let { if (it == 0) 0f else ln(1f + it) * 1.4f }
@@ -239,11 +294,12 @@ object YapWords {
             if (!e.offensive && !e.acronym && e.lower != p) best += e.word to freqScore(e)
             i++
         }
+        vocabulary.forEach { (w, written) -> if (w.startsWith(p) && w != p) best += written to VOCABULARY_SCORE }
         // Words you've taught it that aren't in the dictionary.
         userFreq.forEach { (w, c) ->
-            if (c >= 2 && w.startsWith(p) && w != p && !d.byLower.containsKey(w)) best += w to (ln(1f + c) * 1.4f + 2f)
+            if (c >= 2 && w.startsWith(p) && w != p && !d.byLower.containsKey(w) && w !in vocabulary) best += w to (ln(1f + c) * 1.4f + 2f)
         }
-        return best.sortedByDescending { it.second }.take(limit).map { it.first }
+        return best.sortedByDescending { it.second }.distinctBy { it.first.lowercase() }.take(limit).map { it.first }
     }
 
     fun corrections(typed: String, limit: Int = 5): List<Scored> {
@@ -284,7 +340,8 @@ object YapWords {
         val d = data ?: return SuggestResult(typed, true, null, emptyList())
         val lower = typed.lowercase()
         val entry = d.byLower[lower]
-        val valid = entry != null || (userFreq[lower] ?: 0) >= 2
+        val yours = vocabulary[lower]
+        val valid = entry != null || yours != null || (userFreq[lower] ?: 0) >= 2
         val allLower = typed == lower
         val hasDigits = typed.any { it.isDigit() }
         val mixedCase = typed.drop(1).any { it.isUpperCase() } && typed.any { it.isLowerCase() }
@@ -294,6 +351,7 @@ object YapWords {
             val shortcut = d.shortcuts[lower]
             when {
                 lower == "i" -> auto = "I"
+                yours != null -> auto = yours.takeIf { it != typed }
                 shortcut != null && (!valid || lower in contractionShortcutsForRealWords) -> auto = shortcut
                 // Proper nouns and "I'm"-style words you typed in lowercase.
                 entry != null && entry.word != typed && entry.word.lowercase() == lower && entry.word.any { it.isUpperCase() } ->
@@ -347,20 +405,78 @@ object YapWords {
         return guesses.values.sortedByDescending { it.score }.take(limit).map { it.word }
     }
 
+    /** About where the commonest words are, so your own terms are offered early. */
+    private const val VOCABULARY_SCORE = 7f
     private const val COMMON_WEIGHT = 6f
     private const val ONCE_DISCOUNT = 0.95f
 
-    /** Candidates for glide typing: words starting near [firsts] and ending near [lasts]. */
-    fun glideCandidates(firsts: Collection<Char>, lasts: Set<Char>, perFirst: Int = 6_000): Sequence<WordEntry> {
-        val d = data ?: return emptySequence()
-        return firsts.asSequence().flatMap { c ->
-            if (c !in 'a'..'z') emptySequence()
-            else d.byFirst[c - 'a'].asSequence().take(perFirst)
-                .filter { !it.offensive && !it.acronym && it.path.length >= 2 && it.path.last() in lasts }
-        }
+    // ---------- swipes ----------
+
+    val canGlide: Boolean get() = glideWords != null
+
+    /** The words a finger's [trail] over the letter keys could be, likeliest first. */
+    fun glide(trail: List<Offset>, centers: Map<Char, Offset>, prev: String?, limit: Int = 3): List<String> {
+        val common = glideWords ?: return emptyList()
+        val keys = GlideKeys.from(centers) ?: return emptyList()
+        val own = ownGlideWords ?: gatherOwnWords(common).also { ownGlideWords = it }
+        return GlideDecoder(listOfNotNull(own, common, rareGlideWords))
+            .decode(trail, keys, followers(prev), Habits(prev?.lowercase()), limit)
+            .map { it.word }
     }
 
-    fun glideScoreBonus(e: WordEntry): Float = freqScore(e)
+    /** Read a made-up swipe a few times, so your first real one doesn't wait for code to load. */
+    private fun warmUpGlide() {
+        val centers = buildMap {
+            listOf("qwertyuiop", "asdfghjkl", "zxcvbnm").forEachIndexed { r, row ->
+                row.forEachIndexed { i, c -> put(c, Offset(i + r * 0.6f, r * 1.4f)) }
+            }
+        }
+        val swipe = "keyboard".map(centers::getValue)
+        repeat(4) { glide(swipe, centers, prev = "the") }
+    }
+
+    /** The words [prev] makes likelier, and by how much. */
+    private fun followers(prev: String?): Map<String, Double> {
+        if (prev.isNullOrBlank()) return emptyMap()
+        val p = prev.lowercase()
+        val found = glidePairs?.followers(p) ?: HashMap()
+        for ((word, _) in nextWords?.get(p).orEmpty().take(3)) found.merge(word.lowercase(), NEXT_WORD_WEIGHT, ::maxOf)
+        return found
+    }
+
+    /** Names and words you use that the swipe list lacks, written the way you mostly write them. */
+    private fun gatherOwnWords(common: GlideLexicon): GlideLexicon {
+        val own = userFreq.filter { (w, n) -> n >= OWN_WORD_USES && w !in vocabulary && !common.contains(w) }
+        val written = HashMap<String, HashMap<String, Int>>()
+        for (nexts in bigrams.values) for ((w, n) in nexts) {
+            val lower = w.lowercase()
+            if (lower in own) written.getOrPut(lower) { HashMap() }.merge(w, n, Int::plus)
+        }
+        return GlideLexicon(vocabulary.values.map { it to OWN_WORD_RANK } + own.entries.sortedByDescending { it.value }.map { (w, _) ->
+            (written[w]?.maxByOrNull { it.value }?.key ?: data?.byLower?.get(w)?.word ?: w) to OWN_WORD_RANK
+        })
+    }
+
+    private class Habits(private val prev: String?) : GlideHabits {
+        override fun boost(word: String): Double {
+            val lower = word.lowercase()
+            val used = userFreq[lower] ?: return 0.0
+            val follows = prev?.let { bigrams[it] }?.let { it[word] ?: it[lower] } ?: 0
+            return 0.35 * min(1.0, ln(1.0 + used) / ln(21.0)) + 0.40 * min(1.0, follows / 4.0)
+        }
+
+        /** One correction settles a close call; three, all but the clearest path. */
+        override fun corrections(predicted: String): Map<String, Double> =
+            swaps[predicted]?.mapValues { 1.05 * sqrt(it.value.toDouble()) }.orEmpty()
+    }
+
+    /** What a word the next-word table expects is worth beside [GlidePairs]: 0.55 of a decoder unit. */
+    private const val NEXT_WORD_WEIGHT = 0.55 / GlideDecoder.CONTEXT
+    /** Measured on 19,000 real swipes: the dictionary's other words help most when they start about here. */
+    private const val RARE_WORD_RANK = 20_000
+    /** Common for you, whatever it is in the language. */
+    private const val OWN_WORD_RANK = 500
+    private const val OWN_WORD_USES = 2
 
     /** Make a suggestion match how the user is typing: "Hello", "HELLO", or as-is for proper nouns. */
     fun matchCase(typed: String, word: String): String {

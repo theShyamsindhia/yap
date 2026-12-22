@@ -62,6 +62,7 @@ import androidx.compose.material.icons.rounded.Keyboard
 import androidx.compose.material.icons.rounded.KeyboardCapslock
 import androidx.compose.material.icons.rounded.KeyboardHide
 import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.Mood
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Tune
@@ -154,13 +155,15 @@ private val periodAlternatives = listOf("?", "!", "'", "\"", "-", "/", "@")
 private val symbolRows = listOf("1234567890", "@#\$_&-+()/", "*\"':;!?")
 private val moreSymbolRows = listOf("~`|•√π÷×¶∆", "£¢€¥^°={}\\", "%©®™✓[]")
 
-private enum class KeyboardDeckMode { Keys, Voice, Clipboard, Snippets, CatchUp }
+private enum class KeyboardDeckMode { Keys, Voice, Emoji, Clipboard, Snippets, CatchUp }
 
 @Composable
 fun YapKeyboard(ime: YapInputMethodService) {
     val colors = MaterialTheme.colorScheme
     val deckMode = when {
         ime.voiceMode -> KeyboardDeckMode.Voice
+        // Looking for an emoji by name needs the letters.
+        ime.drawer == KeyboardDrawer.Emoji -> if (ime.emojiQuery == null) KeyboardDeckMode.Emoji else KeyboardDeckMode.Keys
         ime.drawer == KeyboardDrawer.Clipboard -> KeyboardDeckMode.Clipboard
         ime.drawer == KeyboardDrawer.Snippets -> KeyboardDeckMode.Snippets
         ime.drawer == KeyboardDrawer.CatchUp -> KeyboardDeckMode.CatchUp
@@ -171,12 +174,14 @@ fun YapKeyboard(ime: YapInputMethodService) {
     var rootWidthPx by remember { mutableIntStateOf(0) }
     var keyPopup by remember { mutableStateOf<KeyPopupState?>(null) }
     var periodPopup by remember { mutableStateOf<PeriodPopupState?>(null) }
+    var tonePopup by remember { mutableStateOf<TonePopupState?>(null) }
 
     LaunchedEffect(deckMode) {
         if (deckMode != KeyboardDeckMode.Keys) {
             keyPopup = null
             periodPopup = null
         }
+        if (deckMode != KeyboardDeckMode.Emoji) tonePopup = null
     }
 
     // Outer unclipped Box includes transparent PopupHeadroom at the top so top-row key popups
@@ -217,6 +222,7 @@ fun YapKeyboard(ime: YapInputMethodService) {
                             onPeriodPopup = { periodPopup = it },
                         )
                         KeyboardDeckMode.Voice -> VoicePanel(ime)
+                        KeyboardDeckMode.Emoji -> EmojiDrawer(ime, onTones = { tonePopup = it })
                         KeyboardDeckMode.Clipboard -> ClipboardDrawer(ime)
                         KeyboardDeckMode.Snippets -> SnippetsDrawer(ime)
                         KeyboardDeckMode.CatchUp -> CatchUpDrawer(ime)
@@ -232,6 +238,7 @@ fun YapKeyboard(ime: YapInputMethodService) {
         periodPopup?.let { tray ->
             PeriodQuickTray(tray = tray, origin = rootOrigin, maxWidthPx = rootWidthPx)
         }
+        tonePopup?.let { ToneTray(tray = it, origin = rootOrigin, widthPx = rootWidthPx) }
     }
 }
 
@@ -261,7 +268,8 @@ private fun KeyboardToolbar(ime: YapInputMethodService, deckMode: KeyboardDeckMo
     var clipSeen by remember { mutableStateOf<Pair<Long, Int>?>(null) }
     val clipKey = freshClip?.takeIf { settings.keyboardClipboardStrip }?.let { it.capturedAtMillis to ime.timesShown }
     val typing = ime.strip.let { it != null && it.kind != StripKind.Prediction }
-    val clipHasRoom = !typing && deckMode == KeyboardDeckMode.Keys && !ime.field.isPassword
+    val emojiQuery = ime.emojiQuery
+    val clipHasRoom = !typing && emojiQuery == null && deckMode == KeyboardDeckMode.Keys && !ime.field.isPassword
     LaunchedEffect(clipKey, clipHasRoom) {
         clipShowing = false
         if (clipKey == null || !clipHasRoom || clipSeen == clipKey) return@LaunchedEffect
@@ -343,6 +351,10 @@ private fun KeyboardToolbar(ime: YapInputMethodService, deckMode: KeyboardDeckMo
                     }
                 }
 
+                emojiQuery != null -> EmojiSearchRow(ime, emojiQuery)
+
+                deckMode == KeyboardDeckMode.Emoji -> EmojiSearchPill(ime)
+
                 deckMode != KeyboardDeckMode.Keys -> {
                     Row(
                         Modifier.fillMaxWidth(),
@@ -423,6 +435,12 @@ private fun KeyboardToolbar(ime: YapInputMethodService, deckMode: KeyboardDeckMo
                             )
                         }
                         ToolbarIconPill(
+                            icon = Icons.Rounded.Mood,
+                            contentDescription = "Emoji",
+                            selected = false,
+                            onClick = { ime.toggleDrawer(KeyboardDrawer.Emoji) }
+                        )
+                        ToolbarIconPill(
                             icon = Icons.Rounded.ContentPaste,
                             contentDescription = "Clipboard",
                             selected = ime.drawer == KeyboardDrawer.Clipboard,
@@ -458,7 +476,9 @@ private fun KeyboardToolbar(ime: YapInputMethodService, deckMode: KeyboardDeckMo
 
         Spacer(Modifier.width(6.dp))
 
-        if (!ime.field.isPassword && !ime.voiceMode) {
+        if (emojiQuery != null) {
+            // Its results need the width.
+        } else if (!ime.field.isPassword && !ime.voiceMode) {
             MicActionButton(ime = ime)
         } else if (ime.voiceMode) {
             if (isListening) {
@@ -903,10 +923,10 @@ private fun KeyGrid(
                     KeyAction.Page(if (letters) KeyboardPage.Symbols else KeyboardPage.Letters),
                     if (letters) "?123" else "ABC", 1.45f
                 )
-                CharKey(registry, page, ',', false, weight = 0.95f, functional = true)
+                CharKey(registry, page, ',', false, weight = 0.95f, functional = true, hintIcon = Icons.Rounded.Mood)
                 SpaceKey(registry)
                 CharKey(registry, page, '.', false, weight = 0.95f, functional = true, altHint = "?")
-                EnterKey(registry, ime.field.actionLabel)
+                EnterKey(registry, if (ime.emojiQuery != null) EnterAction.Done else ime.field.actionLabel)
             }
         }
 
@@ -1136,6 +1156,14 @@ private suspend fun PointerInputScope.handleKeyTouches(
                                                 ime.tick()
                                             }
                                         }
+                                    } else if (action.text == "," && !ime.field.isPassword && ime.emojiQuery == null) {
+                                        t.job = scope.launch {
+                                            delay(300)
+                                            if (!t.done) {
+                                                t.done = true
+                                                ime.toggleDrawer(KeyboardDrawer.Emoji)
+                                            }
+                                        }
                                     } else if (action.altText != null) {
                                         t.job = scope.launch {
                                             delay(340)
@@ -1152,7 +1180,7 @@ private suspend fun PointerInputScope.handleKeyTouches(
                                     t.repeating = true
                                     var n = 0
                                     while (isActive) {
-                                        if (n > 18) ime.deleteWord() else ime.backspace()
+                                        if (n > 18) ime.deleteWord(held = n) else ime.backspace(held = n)
                                         ime.tick()
                                         n++
                                         delay(if (n > 18) 150 else 55)
@@ -1185,6 +1213,8 @@ private suspend fun PointerInputScope.handleKeyTouches(
                                             ime.tick()
                                         }
                                     } else if (t.gliding) {
+                                        // The screen reports faster than it draws: corners live in between.
+                                        for (h in change.historical) t.trail += h.position
                                         t.trail += change.position
                                         trail += change.position
                                         val over = registry.hit(change.position + registry.origin, adaptive = false)
@@ -1239,8 +1269,7 @@ private suspend fun PointerInputScope.handleKeyTouches(
                                     ime.typeChar(periodAlternatives[t.periodSelected])
                                 }
                                 t.gliding -> {
-                                    val size = registry.letterSize()
-                                    ime.commitGlide(t.trail.map { it + registry.origin }, registry.letterCenters(), size.width, size.height)
+                                    ime.commitGlide(t.trail.map { it + registry.origin }, registry.letterCenters())
                                     scope.launch {
                                         trailAlpha.animateTo(0f, tween(220))
                                         trail.clear()
@@ -1450,6 +1479,7 @@ private fun RowScope.CharKey(
     weight: Float = 1f,
     functional: Boolean = false,
     altHint: String? = null,
+    hintIcon: ImageVector? = null,
 ) {
     val colors = MaterialTheme.colorScheme
     Key(
@@ -1469,6 +1499,13 @@ private fun RowScope.CharKey(
                     fontWeight = FontWeight.Medium,
                     color = (if (pressed) colors.onPrimaryContainer else colors.onSurfaceVariant).copy(alpha = 0.6f),
                     modifier = Modifier.align(Alignment.TopEnd).padding(top = 3.dp, end = 4.dp)
+                )
+            }
+            if (hintIcon != null) {
+                Icon(
+                    hintIcon, null,
+                    tint = (if (pressed) colors.onPrimaryContainer else colors.onSurfaceVariant).copy(alpha = 0.6f),
+                    modifier = Modifier.align(Alignment.TopEnd).padding(top = 5.dp, end = 5.dp).size(11.dp)
                 )
             }
             Text(

@@ -595,6 +595,10 @@ public struct YapSettings: Codable, Equatable, Sendable {
     /// unless it is switched off: a meeting is then kept as its transcript alone. The audio
     /// stays here: it is never synced or uploaded, and goes when the meeting is deleted.
     public var keepMeetingAudio: Bool
+    /// Play a sound when a dictation or a meeting starts and stops.
+    public var soundEffectsEnabled: Bool
+    /// Which sounds those are.
+    public var soundPack: YapSoundPack
     /// Includes tombstones. Use `activeVocabulary` for anything user-facing.
     public var vocabulary: [YapVocabularyEntry]
     /// Includes tombstones. Use `activeSnippets` for anything user-facing.
@@ -646,6 +650,8 @@ public struct YapSettings: Codable, Equatable, Sendable {
         moodAnalysisEnabled: Bool = true,
         hardwareDeckStyle: YapHardwareDeckStyle = .default,
         keepMeetingAudio: Bool = true,
+        soundEffectsEnabled: Bool = true,
+        soundPack: YapSoundPack = .default,
         vocabulary: [YapVocabularyEntry] = YapSettings.defaultVocabulary,
         snippets: [YapSnippet] = YapSettings.defaultSnippets
     ) {
@@ -678,6 +684,8 @@ public struct YapSettings: Codable, Equatable, Sendable {
         self.moodAnalysisEnabled = moodAnalysisEnabled
         self.hardwareDeckStyle = hardwareDeckStyle
         self.keepMeetingAudio = keepMeetingAudio
+        self.soundEffectsEnabled = soundEffectsEnabled
+        self.soundPack = soundPack
         self.vocabulary = vocabulary
         self.snippets = snippets
     }
@@ -730,6 +738,8 @@ public struct YapSettings: Codable, Equatable, Sendable {
         hardwareDeckStyle = (try? c.decodeIfPresent(YapHardwareDeckStyle.self, forKey: .hardwareDeckStyle))
             ?? d.hardwareDeckStyle
         keepMeetingAudio = flag(.keepMeetingAudio, d.keepMeetingAudio)
+        soundEffectsEnabled = flag(.soundEffectsEnabled, d.soundEffectsEnabled)
+        soundPack = (try? c.decodeIfPresent(YapSoundPack.self, forKey: .soundPack)) ?? d.soundPack
         vocabulary = try c.decodeIfPresent([YapVocabularyEntry].self, forKey: .vocabulary) ?? d.vocabulary
         snippets = try c.decodeIfPresent([YapSnippet].self, forKey: .snippets) ?? d.snippets
     }

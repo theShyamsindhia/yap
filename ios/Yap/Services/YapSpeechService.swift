@@ -859,6 +859,8 @@ final class YapSpeechService: NSObject, ObservableObject {
         var onError: @MainActor (String) -> Void
         var onCaptureStarted: (@MainActor () -> Void)?
         var onFinishing: (@MainActor () -> Void)?
+        /// Nothing more is recorded: a sound played from here on is not in the dictation.
+        var onCaptureStopped: (@MainActor () -> Void)?
         var onCountdown: (@MainActor (Int?) -> Void)?
         var autoStopAfterSilence: TimeInterval?
         var giveUpIfSilentFor: TimeInterval?
@@ -1094,7 +1096,7 @@ final class YapSpeechService: NSObject, ObservableObject {
 
     /// Something needs the engine: the keyboard's bridge, a capture that runs or is
     /// coming up, or a dictation.
-    private var isEngineWanted: Bool {
+    var isEngineWanted: Bool {
         keepsEngineWarm || isAmbientCapturing || ambientStartup.isStarting || active != nil
     }
 
@@ -1246,6 +1248,16 @@ final class YapSpeechService: NSObject, ObservableObject {
     private func releaseEngineIfIdle() {
         // A capture that is still coming up needs the engine as much as one that runs.
         guard !keepsEngineWarm, !isAmbientCapturing, !ambientStartup.isStarting, active == nil else { return }
+        // The sound that says Yap has stopped listening is still playing through this audio
+        // session. In a moment it is over, and everything above is asked again.
+        let sound = YapSoundEffects.shared.remaining
+        guard sound == 0 else {
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .seconds(sound))
+                self?.releaseEngineIfIdle()
+            }
+            return
+        }
         stopEngine()
     }
 
@@ -2051,6 +2063,7 @@ final class YapSpeechService: NSObject, ObservableObject {
         usesPairedMac: Bool = true,
         onCaptureStarted: (@MainActor () -> Void)? = nil,
         onFinishing: (@MainActor () -> Void)? = nil,
+        onCaptureStopped: (@MainActor () -> Void)? = nil,
         onCountdown: (@MainActor (Int?) -> Void)? = nil,
         onPartial: @escaping @MainActor (String, Double) -> Void,
         onComplete: @escaping @MainActor (String, YapSpeechEngine, TimeInterval) -> Void,
@@ -2065,6 +2078,7 @@ final class YapSpeechService: NSObject, ObservableObject {
             onError: onError,
             onCaptureStarted: onCaptureStarted,
             onFinishing: onFinishing,
+            onCaptureStopped: onCaptureStopped,
             onCountdown: onCountdown,
             autoStopAfterSilence: autoStopAfterSilence,
             giveUpIfSilentFor: giveUpIfSilentFor,
@@ -2219,6 +2233,7 @@ final class YapSpeechService: NSObject, ObservableObject {
         if isRunningOnSimulator {
             demoTask?.cancel()
             demoTask = nil
+            dictation.onCaptureStopped?()
             // No samples to count here: the time from the start to now, without the pauses.
             active?.recordedSeconds = YapDictationDuration.recorded(
                 startedAt: dictation.startedAt,
@@ -2235,6 +2250,7 @@ final class YapSpeechService: NSObject, ObservableObject {
 
         let mode = box.currentMode
         let samples = box.end()
+        dictation.onCaptureStopped?()
         // What was recorded is what is in the buffer: nothing is added to it while the
         // dictation is paused, and the reading that follows takes no part in it.
         active?.recordedSeconds = YapDictationDuration.recorded(

@@ -73,6 +73,7 @@
 		30390BE27C2DC100F484A951 /* YapCoreTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8D1E892A61528300E79DB46C /* YapCoreTests.swift */; };
 		316BB36EE886677C30C2B7C0 /* YapSyncManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7004E8EAC00E785DB07FA246 /* YapSyncManager.swift */; };
 		CDAFC9337E02AF0297A0681C /* YapActionButtonIntents.swift in Sources */ = {isa = PBXBuildFile; fileRef = 81F58E839CE7395556316901 /* YapActionButtonIntents.swift */; };
+		A27D53C8B10E4F96D5837E2B /* SetYapKeyboardProfileIntent.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6C1F0E9A4D7B52A8E3906F14 /* SetYapKeyboardProfileIntent.swift */; };
 		39320D643F2245FCB0038D19 /* MacSyncView.swift in Sources */ = {isa = PBXBuildFile; fileRef = E98764292EF8FC8A67DA0E2F /* MacSyncView.swift */; };
 		DF671F59AAA272BE5D843CC4 /* OnboardingFlowView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 47D058892D02D9281F7C5CFC /* OnboardingFlowView.swift */; };
 		AF5FE992D7B021296F5FDE7B /* ComputeSettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = C89B9F240EF0545E210C4064 /* ComputeSettingsView.swift */; };
@@ -323,6 +324,7 @@
 		8D1E892A61528300E79DB46C /* YapCoreTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapCoreTests.swift"; path = "YapCore/Tests/YapCoreTests/YapCoreTests.swift"; sourceTree = "<group>"; };
 		7004E8EAC00E785DB07FA246 /* YapSyncManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapSyncManager.swift"; path = "Yap/Services/YapSyncManager.swift"; sourceTree = "<group>"; };
 		81F58E839CE7395556316901 /* YapActionButtonIntents.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapActionButtonIntents.swift"; path = "Yap/Intents/YapActionButtonIntents.swift"; sourceTree = "<group>"; };
+		6C1F0E9A4D7B52A8E3906F14 /* SetYapKeyboardProfileIntent.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "SetYapKeyboardProfileIntent.swift"; path = "Yap/Intents/SetYapKeyboardProfileIntent.swift"; sourceTree = "<group>"; };
 		E98764292EF8FC8A67DA0E2F /* MacSyncView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "MacSyncView.swift"; path = "Yap/Views/MacSyncView.swift"; sourceTree = "<group>"; };
 		47D058892D02D9281F7C5CFC /* OnboardingFlowView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "OnboardingFlowView.swift"; path = "Yap/Views/OnboardingFlowView.swift"; sourceTree = "<group>"; };
 		C89B9F240EF0545E210C4064 /* ComputeSettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "ComputeSettingsView.swift"; path = "Yap/Views/ComputeSettingsView.swift"; sourceTree = "<group>"; };
@@ -558,6 +560,7 @@
 				B8B0A1000000000000000009 /* RemoteMacSessionBanner.swift */,
 				7004E8EAC00E785DB07FA246 /* YapSyncManager.swift */,
 				81F58E839CE7395556316901 /* YapActionButtonIntents.swift */,
+				6C1F0E9A4D7B52A8E3906F14 /* SetYapKeyboardProfileIntent.swift */,
 				E98764292EF8FC8A67DA0E2F /* MacSyncView.swift */,
 				47D058892D02D9281F7C5CFC /* OnboardingFlowView.swift */,
 				C89B9F240EF0545E210C4064 /* ComputeSettingsView.swift */,
@@ -1031,6 +1034,7 @@
 				B8B0A2000000000000000009 /* RemoteMacSessionBanner.swift in Sources */,
 				316BB36EE886677C30C2B7C0 /* YapSyncManager.swift in Sources */,
 				CDAFC9337E02AF0297A0681C /* YapActionButtonIntents.swift in Sources */,
+				A27D53C8B10E4F96D5837E2B /* SetYapKeyboardProfileIntent.swift in Sources */,
 				39320D643F2245FCB0038D19 /* MacSyncView.swift in Sources */,
 				DF671F59AAA272BE5D843CC4 /* OnboardingFlowView.swift in Sources */,
 				AF5FE992D7B021296F5FDE7B /* ComputeSettingsView.swift in Sources */,

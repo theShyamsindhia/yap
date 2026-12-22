@@ -206,6 +206,25 @@ struct YapAppShortcuts: AppShortcutsProvider {
             shortTitle: "Snap Whiteboard",
             systemImageName: "camera"
         )
+        AppShortcut(
+            intent: SetYapKeyboardProfileIntent(),
+            phrases: [
+                "Set \(.applicationName) Keyboard Profile",
+                "Set \(.applicationName) Keyboard Profile to \(\.$profile)",
+                "Switch \(.applicationName) Keyboard to \(\.$profile)"
+            ],
+            shortTitle: "Set Keyboard Profile",
+            systemImageName: "keyboard"
+        )
+        AppShortcut(
+            intent: ClearYapKeyboardProfileIntent(),
+            phrases: [
+                "Reset \(.applicationName) Keyboard Profile",
+                "Clear \(.applicationName) Keyboard Profile"
+            ],
+            shortTitle: "Reset Keyboard Profile",
+            systemImageName: "arrow.counterclockwise"
+        )
     }
 
     static let shortcutTileColor: ShortcutTileColor = .orange

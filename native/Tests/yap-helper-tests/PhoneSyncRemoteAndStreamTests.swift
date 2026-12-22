@@ -163,14 +163,26 @@ final class PhoneSyncRemoteAndStreamTests: XCTestCase {
             var microphone = AmbientRecordingController.Listening.Microphone.open
             /// Every flip of the Ambient switch and of Privacy Mute, in order.
             var ambientChanges: [String] = []
-            /// A mute left on when Ambient was switched off.
+            /// Ambient's mute while it is not the session: switched off, or behind a meeting.
             var mutedWhileOff = false
+            /// When a snoozed mute ends.
+            var muteUntil: Date?
             /// Something happens on this Mac at the nth look at what Ambient is doing.
             var listeningReads = 0
             var onListeningRead: [Int: (inout State) -> Void] = [:]
             /// The Ambient Vault is switched on while a recap is being gathered, and the recap
             /// comes back with its words all the same, as one that never looked again would.
             var vaultLocksDuringRecap = false
+
+            /// A meeting takes over, and Ambient waits behind it with its mute as it was.
+            mutating func beginMeeting(at now: Date) {
+                ambientBehindMeeting = session.mode == .ambient
+                if ambientBehindMeeting { mutedWhileOff = session.isPaused }
+                session.mode = .meeting
+                session.isPaused = false
+                session.startedAt = now
+                session.markCount = 0
+            }
         }
 
         private let lock = NSLock()
@@ -192,24 +204,31 @@ final class PhoneSyncRemoteAndStreamTests: XCTestCase {
                     self.with { state in
                         state.listeningReads += 1
                         state.onListeningRead[state.listeningReads]?(&state)
-                        let isEnabled = state.session.mode == .ambient
+                        let isSession = state.session.mode == .ambient
+                        let isBehind = state.session.mode == .meeting && state.ambientBehindMeeting
                         return .init(
-                            isEnabled: isEnabled, isMuted: isEnabled ? state.session.isPaused : state.mutedWhileOff,
-                            microphone: state.microphone)
+                            isEnabled: isSession || isBehind,
+                            isMuted: isSession ? state.session.isPaused : state.mutedWhileOff,
+                            muteUntil: state.muteUntil, microphone: isBehind ? .waiting : state.microphone)
                     }
                 },
                 setEnabled: { enabled in
                     self.with { state in
                         state.ambientChanges.append(enabled ? "on" : "off")
+                        if state.session.mode == .meeting {
+                            state.ambientBehindMeeting = enabled
+                            return
+                        }
                         state.session.mode = enabled ? .ambient : .idle
                         state.session.isPaused = enabled && state.mutedWhileOff
                         state.session.startedAt = enabled ? clock.now : nil
                         state.session.markCount = 0
                     }
                 },
-                setMuted: { muted in
+                setMuted: { muted, seconds in
                     self.with { state in
                         state.ambientChanges.append(muted ? "mute" : "unmute")
+                        state.muteUntil = muted ? seconds.map { Date().addingTimeInterval($0) } : nil
                         if state.session.mode == .ambient {
                             state.session.isPaused = muted
                         } else {
@@ -241,18 +260,14 @@ final class PhoneSyncRemoteAndStreamTests: XCTestCase {
                         case .startMeeting:
                             if state.session.mode == .meeting { return done("Already recording a meeting.") }
                             if let failure = state.startFailure { return declined(failure) }
-                            state.ambientBehindMeeting = state.session.mode == .ambient
-                            state.session.mode = .meeting
-                            state.session.isPaused = false
-                            state.session.startedAt = clock.now
-                            state.session.markCount = 0
+                            state.beginMeeting(at: clock.now)
                             return done("Meeting started.")
                         case .stopSession:
                             switch state.session.mode {
                             case .meeting:
                                 state.session.mode = state.ambientBehindMeeting ? .ambient : .idle
+                                state.session.isPaused = state.ambientBehindMeeting && state.mutedWhileOff
                                 state.ambientBehindMeeting = false
-                                state.session.isPaused = false
                                 state.session.startedAt = nil
                                 state.session.markCount = 0
                                 return done("Meeting stopped.")
@@ -1167,6 +1182,53 @@ final class PhoneSyncRemoteAndStreamTests: XCTestCase {
         XCTAssertTrue(raced.session.with { $0.ambientChanges.isEmpty })
     }
 
+    /// The meeting begins once Ambient was already switched on or unmuted, while `startAmbient`
+    /// waits to hear how that went.
+    func testRemoteStartAmbientGivesWayToAMeetingThatBeginsWhileItStarts() async throws {
+        let snooze = Date().addingTimeInterval(900)
+        let trials: [(name: String, mode: PhoneSyncRemoteMode, muted: Bool, until: Date?, changes: [String])] = [
+            ("off", .idle, false, nil, ["on", "off"]),
+            ("off-muted", .idle, true, nil, ["unmute", "on", "off", "mute"]),
+            ("off-snoozed", .idle, true, snooze, ["unmute", "on", "off", "mute"]),
+            ("muted", .ambient, true, nil, ["unmute", "mute"]),
+            ("snoozed", .ambient, true, snooze, ["unmute", "mute"]),
+        ]
+        for trial in trials {
+            let rig = makeRig(name: "during-\(trial.name)")
+            let token = try await pair(rig)
+            let began = t0.addingTimeInterval(5)
+            rig.session.with { state in
+                state.session.mode = trial.mode
+                if trial.mode == .ambient { state.session.isPaused = trial.muted } else { state.mutedWhileOff = trial.muted }
+                state.muteUntil = trial.until
+                state.onListeningRead[2] = { $0.beginMeeting(at: began) }
+            }
+            let declined = try await startAmbient(rig, token: token)
+            XCTAssertEqual(declined.ok, false, trial.name)
+            XCTAssertEqual(declined.message, "A meeting is already recording.", trial.name)
+            XCTAssertEqual(declined.status["mode"] as? String, "meeting", trial.name)
+            XCTAssertEqual(declined.status["startedAt"] as? Double, began.timeIntervalSince1970, trial.name)
+
+            let after = rig.session.with { $0 }
+            XCTAssertEqual(
+                after.session, PhoneSyncRemoteSession(mode: .meeting, startedAt: began, vaultLocked: false),
+                "\(trial.name): the meeting goes on as it began")
+            XCTAssertEqual(after.ambientChanges, trial.changes, trial.name)
+            XCTAssertEqual(after.ambientBehindMeeting, trial.mode == .ambient, trial.name)
+            XCTAssertEqual(after.mutedWhileOff, trial.muted, trial.name)
+            XCTAssertEqual(after.muteUntil == nil, trial.until == nil, trial.name)
+            if let until = trial.until, let restored = after.muteUntil {
+                XCTAssertEqual(restored.timeIntervalSince(until), 0, accuracy: 1, trial.name)
+            }
+
+            // Once the meeting ends, this Mac is back where it was before the iPhone asked.
+            let stopped = try object(try await act(rig, token: token, "stopSession"))
+            let ended = try XCTUnwrap(stopped["status"] as? [String: Any])
+            XCTAssertEqual(ended["mode"] as? String, trial.mode.rawValue, trial.name)
+            XCTAssertEqual(ended["isPaused"] as? Bool, trial.mode == .ambient, trial.name)
+        }
+    }
+
     func testRemoteStartAmbientThatCannotStartSaysWhyAndLeavesThingsAsTheyWere() async throws {
         typealias State = FakeSession.State
         // Known beforehand: neither switch is touched.
@@ -1278,7 +1340,7 @@ final class PhoneSyncRemoteAndStreamTests: XCTestCase {
                 app.config.ambientEnabled = enabled
                 controller.applyConfig(app.config)
             },
-            setMuted: { controller.setPrivacyMuted($0) })
+            setMuted: { controller.setPrivacyMuted($0, durationSeconds: $1) })
 
         XCTAssertEqual(controller.listeningNow(), .init(isEnabled: false, isMuted: false, microphone: .unavailable))
         try await equal(await start.run(), .init(ok: true, message: "Ambient started."))
@@ -1302,6 +1364,84 @@ final class PhoneSyncRemoteAndStreamTests: XCTestCase {
         // Behind a meeting it is on and waits; it does not count as having no microphone.
         controller.setPausedForManualMeeting(true)
         XCTAssertEqual(controller.listeningNow(), .init(isEnabled: true, isMuted: false, microphone: .waiting))
+    }
+
+    /// The same race over the real Ambient controller: its switch, its mute and its snooze are put
+    /// back, and it stays out of the meeting's way during it and after it.
+    func testRemoteStartAmbientPutsTheRealControllerBackWhenAMeetingBeginsMeanwhile() async throws {
+        final class Mac: @unchecked Sendable {
+            var isMeetingRecording = false
+            var reads = 0
+        }
+        let trials: [(enabled: Bool, muted: Bool, snooze: TimeInterval?)] = [
+            (false, false, nil), (false, true, nil), (false, true, 900), (true, true, nil), (true, true, 900),
+        ]
+        for (index, trial) in trials.enumerated() {
+            // The meeting begins just before Ambient is looked at (it waits for the microphone),
+            // or just after (it still had it).
+            for beginsBeforeTheLook in [true, false] {
+                let name = "\(trial), before the look: \(beginsBeforeTheLook)"
+                let root = tmp.appendingPathComponent("race-\(index)-\(beginsBeforeTheLook)", isDirectory: true)
+                let controller = AmbientRecordingController(
+                    hardwareEnabled: false, finalizeQueue: .global(qos: .userInitiated),
+                    storage: AmbientRecordingController.Storage(
+                        meetingsRoot: root, cuesURL: root.appendingPathComponent("cues.json"),
+                        loopsURL: root.appendingPathComponent("loops.json"),
+                        agentContextURL: root.appendingPathComponent("recent.md")))
+                defer { controller.stop() }
+                let app = FakeApp()
+                app.config.ambientAgentContext = false
+                app.config.ambientRoomAlerts = false
+                app.config.ambientEnabled = trial.enabled
+                controller.applyConfig(app.config)
+                if trial.muted { controller.setPrivacyMuted(true, durationSeconds: trial.snooze) }
+                let before = controller.listeningNow()
+                XCTAssertEqual(before.muteUntil == nil, trial.snooze == nil, name)
+
+                let mac = Mac()
+                func beginMeeting() {
+                    controller.setPausedForManualMeeting(true)
+                    mac.isMeetingRecording = true
+                }
+                let outcome = await PhoneSyncRemoteAmbientStart(
+                    isMeetingRecording: { mac.isMeetingRecording }, isYapOff: { false },
+                    hasMicrophoneAccess: { true },
+                    listening: {
+                        mac.reads += 1
+                        if mac.reads == 2, beginsBeforeTheLook { beginMeeting() }
+                        let now = controller.listeningNow()
+                        if mac.reads == 2 {
+                            XCTAssertTrue(now.isEnabled && !now.isMuted, "\(name): it had been turned on")
+                            XCTAssertEqual(now.microphone, beginsBeforeTheLook ? .waiting : .open, name)
+                            if !beginsBeforeTheLook { beginMeeting() }
+                        }
+                        return now
+                    },
+                    setEnabled: { enabled in
+                        app.config.ambientEnabled = enabled
+                        controller.applyConfig(app.config)
+                    },
+                    setMuted: { controller.setPrivacyMuted($0, durationSeconds: $1) }
+                ).run()
+                XCTAssertEqual(outcome, .init(ok: false, message: "A meeting is already recording."), name)
+                XCTAssertEqual(mac.reads, 2, name)
+
+                XCTAssertEqual(app.config.ambientEnabled, trial.enabled, "\(name): the saved switch")
+                let after = controller.listeningNow()
+                XCTAssertEqual(after.isEnabled, trial.enabled, name)
+                XCTAssertEqual(after.isMuted, trial.muted, name)
+                XCTAssertEqual(after.microphone, .waiting, "\(name): still paused for the meeting")
+                XCTAssertTrue(mac.isMeetingRecording, name)
+                XCTAssertEqual(after.muteUntil == nil, before.muteUntil == nil, name)
+                if let was = before.muteUntil, let restored = after.muteUntil {
+                    XCTAssertEqual(restored.timeIntervalSince(was), 0, accuracy: 1, name)
+                }
+
+                controller.setPausedForManualMeeting(false)
+                XCTAssertNotEqual(controller.listeningNow().microphone, .open, "\(name): it does not come on afterwards")
+                XCTAssertFalse(controller.snapshot.isActivelyListening, name)
+            }
+        }
     }
 
     func testRemoteActionRefusesWhatItDoesNotKnow() async throws {

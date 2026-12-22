@@ -2404,8 +2404,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     @MainActor
     private func startAmbientFromRemote() async -> PhoneSyncRemoteOutcome {
         let ambient = ambientController
-        let before = ambient.snapshot
-        let muteUntil = before.privacyMuteUntil
+        let wasEnabled = ambient.snapshot.isEnabled
         let outcome = await PhoneSyncRemoteAmbientStart(
             isMeetingRecording: { self.meetingController.isRecording },
             isYapOff: { self.config.paused },
@@ -2417,14 +2416,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                 self.applyConfig(next, persist: true)
                 self.ambientMarkCount = 0
             },
-            setMuted: { muted in
-                // Only ever muted again to put back a mute, so a snooze still ends when it was to.
-                ambient.setPrivacyMuted(
-                    muted, durationSeconds: muted ? muteUntil.map { max(1, $0.timeIntervalSinceNow) } : nil)
-            }
+            setMuted: { ambient.setPrivacyMuted($0, durationSeconds: $1) }
         ).run()
         // The same sound as a meeting an iPhone starts: this Mac's microphone was just opened.
-        if outcome.ok, !before.isEnabled { playSound(Click.press) }
+        if outcome.ok, !wasEnabled { playSound(Click.press) }
         return outcome
     }
 

@@ -2617,7 +2617,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
 
     static let defaultSize = NSSize(width: 680, height: 400)
     /// Wide enough for the longest page name on one line.
-    static let settingsSidebarWidth: CGFloat = 200
+    static let settingsSidebarWidth: CGFloat = 228
 
     /// The bare window: glass all the way to the edges, with the traffic lights over it.
     static func makeWindow() -> NSWindow {

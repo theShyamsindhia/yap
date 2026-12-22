@@ -84,7 +84,8 @@ final class SpeakImageOverlay {
         p.hasShadow = true
         p.level = .floating
         p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
-        p.isMovableByWindowBackground = true
+        // Moved by the `WindowDragArea`s in the view.
+        p.isMovable = true
         p.hidesOnDeactivate = false
         p.contentView = hosting
         self.panel = p
@@ -167,9 +168,10 @@ struct SpeakImageOverlayView: View {
                         .clipped()
                         .id(model.imageRevision)
                         .transition(.opacity.animation(.easeOut(duration: 0.2)))
-                } else {
-                    stagePlaceholder
                 }
+                // Over the picture, under the controls: the canvas moves the panel.
+                WindowDragArea()
+                if model.previewImage == nil { stagePlaceholder }
 
                 // Subtle top scrim for floating status pills
                 VStack(spacing: 0) {
@@ -201,7 +203,7 @@ struct SpeakImageOverlayView: View {
                 // Keep controls above the busy scrim, including during regeneration.
                 VStack {
                     HStack(spacing: 6) {
-                        statusPill
+                        statusPill.allowsHitTesting(false)
                         Spacer(minLength: 6)
                         if !model.isRendering, let secs = model.generationSeconds, model.previewImage != nil {
                             Text(String(format: "%.1fs · 512²", secs))
@@ -210,6 +212,7 @@ struct SpeakImageOverlayView: View {
                                 .padding(.horizontal, 8)
                                 .padding(.vertical, 4)
                                 .background(Color.black.opacity(0.55), in: Capsule())
+                                .allowsHitTesting(false)
                         }
                         Button {
                             model.onDismiss?()
@@ -258,11 +261,13 @@ struct SpeakImageOverlayView: View {
                                 .lineLimit(1)
                         }
                     }
+                    .allowsHitTesting(false)
                 } else {
                     Text(footerHintText)
                         .font(.system(size: 11.5))
                         .foregroundStyle(.white.opacity(0.58))
                         .lineLimit(2)
+                        .allowsHitTesting(false)
                 }
 
                 footerActionBar
@@ -294,7 +299,10 @@ struct SpeakImageOverlayView: View {
                         )
                     }
                     .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+                    .allowsHitTesting(false)
                 }
+                // The footer and the margins move the panel too.
+                WindowDragArea()
             }
         )
         .overlay(
@@ -470,6 +478,7 @@ struct SpeakImageOverlayView: View {
                     .font(.system(size: 11))
                     .foregroundStyle(.white.opacity(0.5))
             }
+            .allowsHitTesting(false)
 
         case .generating:
             VStack(spacing: 12) {
@@ -480,6 +489,7 @@ struct SpeakImageOverlayView: View {
                     .font(.system(size: 13, weight: .medium))
                     .foregroundStyle(.white.opacity(0.88))
             }
+            .allowsHitTesting(false)
 
         case .error(let msg):
             VStack(spacing: 10) {
@@ -492,6 +502,7 @@ struct SpeakImageOverlayView: View {
                     .multilineTextAlignment(.center)
                     .padding(.horizontal, 24)
             }
+            .allowsHitTesting(false)
 
         default:
             EmptyView()
@@ -505,6 +516,7 @@ struct SpeakImageOverlayView: View {
                 Text("Esc to close")
                     .font(.system(size: 11))
                     .foregroundStyle(.white.opacity(0.70))
+                    .allowsHitTesting(false)
                 Spacer()
                 Button("Cancel & Close") { model.onDismiss?() }
                     .buttonStyle(OverlaySecondaryButtonStyle())

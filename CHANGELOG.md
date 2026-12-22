@@ -2,7 +2,28 @@
 
 ## 0.1.87 · Dec 22, 2026
 
-- **Yap for iOS Build 13:** PowerPack keyboard drawers, 120 Hz trails, unified haptics, Continue From Mac, Vibes Rhythm, Settings Search and presets, the full Sound Pack Studio, descriptor-safe shared storage, visual capture staging, and Mac parity for protected dictation, meeting briefs, receipts, and Shortcuts.
+- **Hardware Decks:** Ambient, live meetings and playback are drawn as tactile decks in three styles, each in Light and Dark: **Monolith Disc** (the default), **TE Composer** and **Alabaster**. Pick one in **Settings → Ambient**. In playback, drag the platter to move through a conversation, with its marks, photos and files pinned around the rim.
+- **Quick Capture (`⌥⌘C` in a Yap window):** A floating panel with your camera, a screen-region key and a pocket for files. Snap a photo, record a clip of up to a minute without sound, or drop files in, and each is attached to the live meeting or to Ambient at that moment. The camera runs only while the panel is open.
+- **Attachments in Ambient and Meetings:** Drop files of up to 100 MB each onto either one and they appear in the timeline where they were added. They stay on this Mac and follow the Ambient Vault, Forget, and deleting a meeting. Photos taken on a paired iPhone now appear in Ambient and meetings too.
+- **Settings Search and Sound Packs:** Settings search ranks its results and opens the exact setting you click. Choose from 12 sound packs and preview them in Settings; a deck brings its matching pack unless you picked your own.
+- **Dictation:**
+  - Long dictations are polished clause by clause as you speak, so pausing and carrying on no longer throws away finished work.
+  - Fixed a case where the last word could be cut off when microphone audio arrived late.
+  - Names from the project you have open, and corrections you make after dictating, help Yap spell them right next time.
+  - Rewrites that would change a number, a link, or a "not" are rejected.
+  - Each dictation's audio is kept on this Mac for 24 hours so you can check it with **Play Recording** in History. No audio is kept when history is off or during Privacy Mute.
+- **Meetings and Ambient:**
+  - Music and singing are left out of transcripts, while recordings keep them. Typing no longer counts as speech.
+  - If your microphone sounds poor in a meeting, Yap moves to a better one during a pause. A microphone you picked yourself stays.
+  - Ambient no longer labels a voice as you without real evidence.
+  - Yap's own sounds stay out of calls when they would play through the built-in speakers.
+- **iPhone and Mac:** Sync is end-to-end encrypted when both devices support it. A paired iPhone can turn Ambient on, a meeting open on your iPhone can be picked up at the same spot on your Mac, and **Settings → Resources** shows what Yap uses on the iPhone.
+- **Fixes:** The Quick Catch-Up and Speak an Image panels now move when you drag them by the header or any empty space.
+- **Yap for iOS `0.1.87` (Builds 8–13):**
+  - **Keyboard:** A full QWERTY keyboard with swipe typing, a spacebar trackpad, Light and Dark themes, a minimal glass look, and drawers for extra tools.
+  - **Meetings and Ambient:** Meetings opens first, with a recorder deck, speakers told apart on the device, a cover for every meeting, and audio kept by default for playback.
+  - **Camera:** Photo and video with a lens dial, Undo right after a snap, and Yap's camera on the Lock Screen.
+  - **Around iPhone:** Lock Screen and Home Screen widgets, the same three hardware decks, sound packs, Settings search, and control of your paired Mac's Ambient and meetings.
 
 ## 0.1.85 · Dec 20, 2026
 
@@ -14,7 +35,6 @@
   - Function-word phrases (`is this`, `a status`, `I am`, `to do`) are protected from collapsing into on-screen identifiers.
   - Stricter local LLM polish validation rejects paraphrasing and invented clauses while keeping punctuation, filler removal, and learned hints.
   - Preserves clarifying *"I mean"* questions, eliminates *"The the"* correction splices, protects email local-parts from inline-code backticks, and records `rawBeforePolish` in dictation history.
-- **Yap for iOS `0.1.87 (8)` (TestFlight):** Native iOS ABC QWERTY keyboard, 7 configurable Lock Screen & Home Screen widgets plus a `Yap Ambient` Control and Toggle Ambient/Meeting Shortcuts, an Ambient-first 4-tab redesign with grouped Settings and 21 live Keyboard settings, Upgrader Onboarding, and in-app What’s New.
 
 ## 0.1.84 · Dec 20, 2026
 

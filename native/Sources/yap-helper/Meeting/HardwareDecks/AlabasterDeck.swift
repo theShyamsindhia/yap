@@ -4,7 +4,8 @@ import SwiftUI
 
 /// The matte deck beside the Ambient timeline: a platter whose ring of level marks follows the
 /// room, a black dot-matrix clock with a jog dial, a row for each source and three round keys.
-/// White stone by day, smoked graphite after dark; the clock is black glass in both.
+/// White stone by day, smoked graphite after dark; the clock is black glass in both. The chassis
+/// is one piece: everything on it is set into it, and one seam marks off the keys.
 struct AlabasterAmbientDeck: View {
     let deck: DeckTheme
     let content: AmbientDeckContent
@@ -12,29 +13,26 @@ struct AlabasterAmbientDeck: View {
     @ObservedObject var feed: DeckLevelFeed
 
     var body: some View {
-        ZStack(alignment: .top) {
-            VStack(spacing: 0) {
-                Color.clear.frame(height: 250)
-                lowerPanel
-            }
-            VStack(spacing: 0) {
-                DeckTicking(previewNow: content.previewNow, live: content.isLive) { now in
-                    VStack(spacing: 0) {
-                        AlabasterHaloPlatter(deck: deck, content: content, feed: feed, now: now)
-                            .frame(width: 296, height: 296)
-                        DeckPill(deck: deck, text: pillText(now), dial: jog)
-                            .padding(.top, 18)
-                    }
+        VStack(spacing: 0) {
+            DeckTicking(previewNow: content.previewNow, live: content.isLive) { now in
+                VStack(spacing: 0) {
+                    AlabasterHaloPlatter(deck: deck, content: content, feed: feed, now: now)
+                        .frame(width: 296, height: 296)
+                    DeckPill(deck: deck, text: pillText(now), dial: jog)
+                        .padding(.top, 18)
                 }
-                .padding(.top, 22)
-                sources.padding(.horizontal, 34).padding(.top, 26)
-                Spacer(minLength: 18)
-                DeckRoundKeyRow(
-                    deck: deck,
-                    keys: [content.markKey(actions), content.catchUpKey(actions), content.meetingKey(actions)], size: 46)
-                .padding(.horizontal, 24)
-                .padding(.bottom, 26)
             }
+            .padding(.top, 20)
+            // As wide as the pill above it.
+            sources.frame(width: 322).padding(.top, 14)
+            Spacer(minLength: 14)
+            DeckSeam(deck: deck).padding(.horizontal, 17)
+            DeckRoundKeyRow(
+                deck: deck,
+                keys: [content.markKey(actions), content.catchUpKey(actions), content.meetingKey(actions)], size: 46)
+            .padding(.horizontal, 17)
+            .padding(.top, 16)
+            .padding(.bottom, 20)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(deck.chassis)
@@ -62,25 +60,10 @@ struct AlabasterAmbientDeck: View {
                 enabled: content.status != .off, action: actions.toggleMute))
     }
 
-    private var lowerPanel: some View {
-        UnevenRoundedRectangle(topLeadingRadius: 26, topTrailingRadius: 26, style: .continuous)
-            .fill(
-                LinearGradient(
-                    colors: deck.dark
-                        ? [Color(deckHex: 0x323335), Color(deckHex: 0x2A2B2D)]
-                        : [Color(deckHex: 0xFAFAF9), Color(deckHex: 0xF0F0EE)],
-                    startPoint: .top, endPoint: .bottom))
-            .overlay(
-                UnevenRoundedRectangle(topLeadingRadius: 26, topTrailingRadius: 26, style: .continuous)
-                    .strokeBorder(deck.dark ? Color.white.opacity(0.08) : Color.black.opacity(0.09), lineWidth: 0.75)
-            )
-            .padding(.horizontal, 8)
-    }
-
     /// What the deck hears: this Mac's microphone and how loud it is, the paired iPhone and when
     /// it last sent something, and what that has come to.
     private var sources: some View {
-        VStack(spacing: 12) {
+        VStack(spacing: 11) {
             MacRow(deck: deck, feed: feed, live: content.isLive)
             if let phone = content.phoneName {
                 let last = content.phoneTimes.max().map { AmbientFormat.time.string(from: $0) }
@@ -97,6 +80,10 @@ struct AlabasterAmbientDeck: View {
                 .accessibilityLabel(content.vaultLocked ? "Locked in the Ambient Vault" : summary)
             }
         }
+        .padding(.leading, 14)
+        .padding(.trailing, 16)
+        .padding(.vertical, 13)
+        .background(DeckInset(deck: deck, radius: 14))
     }
 
     private struct MacRow: View {
@@ -128,27 +115,43 @@ struct AlabasterHaloPlatter: View {
         let ring = feed.history.ring(slots: Self.marks, gap: 8)
         let ink = deck.dark ? Color.white : Color.black
         ZStack {
+            // The dish it sits in, cut into the chassis: dark at the top, lit along its lower lip.
             Circle()
                 .fill(
                     LinearGradient(
                         colors: deck.dark
-                            ? [Color(deckHex: 0x19191A), Color(deckHex: 0x3A3B3D)]
-                            : [Color(deckHex: 0xC9CAC8), Color(deckHex: 0xE9E9E7)],
+                            ? [Color(deckHex: 0x101112), Color(deckHex: 0x1D1E20)]
+                            : [Color(deckHex: 0xC6C7C5), Color(deckHex: 0xE4E5E3)],
                         startPoint: .top, endPoint: .bottom))
-                .frame(width: 272, height: 272)
-                .shadow(color: .black.opacity(deck.dark ? 0.45 : 0.16), radius: 12, y: 8)
-            Circle()
-                .fill(
-                    LinearGradient(
-                        colors: deck.dark
-                            ? [Color(deckHex: 0x3D3E40), Color(deckHex: 0x303133)]
-                            : [Color.white, Color(deckHex: 0xF3F3F1)],
-                        startPoint: .top, endPoint: .bottom))
-                .frame(width: 262, height: 262)
                 .overlay(
-                    Circle().strokeBorder(Color.white.opacity(deck.dark ? 0.34 : 1), lineWidth: deck.dark ? 1 : 2)
+                    Circle().strokeBorder(
+                        LinearGradient(
+                            colors: deck.dark
+                                ? [Color.black.opacity(0.7), Color.white.opacity(0.13)]
+                                : [Color.black.opacity(0.12), Color.white],
+                            startPoint: .top, endPoint: .bottom),
+                        lineWidth: 1)
                 )
-                .shadow(color: Color.white.opacity(deck.dark ? 0.1 : 0.7), radius: deck.dark ? 6 : 9)
+                .frame(width: 284, height: 284)
+            // The platter, its chamfer catching the light from above.
+            Circle()
+                .fill(
+                    LinearGradient(
+                        colors: deck.dark
+                            ? [Color(deckHex: 0x3B3C3F), Color(deckHex: 0x2A2B2D)]
+                            : [Color.white, Color(deckHex: 0xF1F1EF)],
+                        startPoint: .top, endPoint: .bottom))
+                .overlay(
+                    Circle().strokeBorder(
+                        LinearGradient(
+                            colors: deck.dark
+                                ? [Color.white.opacity(0.26), Color.white.opacity(0.05)]
+                                : [Color.white, Color.black.opacity(0.07)],
+                            startPoint: .top, endPoint: .bottom),
+                        lineWidth: deck.dark ? 1 : 1.5)
+                )
+                .frame(width: 266, height: 266)
+                .shadow(color: .black.opacity(deck.dark ? 0.55 : 0.2), radius: 5, y: 4)
             Canvas { ctx, size in
                 let dial = DeckDial(ctx: ctx, centre: CGPoint(x: size.width / 2, y: size.height / 2))
                 for i in 0..<Self.marks {
@@ -161,7 +164,7 @@ struct AlabasterHaloPlatter: View {
                     let length = quiet ? 2 : 3 + level * 16
                     let color: Color = newest
                         ? DeckLamp.orange
-                        : ink.opacity(quiet ? 0.16 : 0.28 + 0.3 * Double(level))
+                        : ink.opacity(quiet ? 0.16 : (deck.dark ? 0.36 : 0.28) + 0.3 * Double(level))
                     dial.tick(Double(i) * 3, from: 118 - length, to: 118, color, width: 1.6)
                 }
             }

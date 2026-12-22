@@ -212,12 +212,12 @@ public enum YapChangelog {
             version: "0.1.87",
             build: 13,
             date: "2026-12-22",
-            headline: "Safer shared settings, PowerPack keyboard drawers, scalable Settings, richer sound packs, and Mac parity across dictation and meetings.",
+            headline: "Keyboard drawers, searchable Settings, more sound packs, a brief before each meeting, and closer teamwork with your Mac.",
             highlights: [
-                YapChangelogHighlight("PowerPack Keyboard Drawers", "Adds keyboard drawers, 120 Hz trails, unified haptics, Vibes Rhythm, and a Continue From Mac chip with Privacy Lock safe retries.", category: .keyboard),
-                YapChangelogHighlight("Settings Search and Presets", "Find settings quickly, apply keyboard presets and curated hardware sets, and browse the full sound pack studio with Reduce Motion support.", category: .design),
-                YapChangelogHighlight("Safer Shared Storage", "Shared settings, widget artwork, visual captures and playback use descriptor-relative no-follow storage with fail-closed Privacy Lock behavior.", category: .privacy),
-                YapChangelogHighlight("Mac and iPhone Parity", "Adds protected EditLearn and CodeGrounding routes, Lift-to-Ear tape, meeting briefs, receipt split, Knock-to-Mark, and the latest-summary Shortcut.", category: .mac)
+                YapChangelogHighlight("Keyboard Drawers", "Yap Keyboard adds drawers for extra tools, smoother swipe trails, more consistent haptics, and a chip that continues a draft from your Mac.", category: .keyboard),
+                YapChangelogHighlight("Settings Search and Presets", "Search Settings to find any switch, start from a keyboard preset, and preview every sound pack in one place. Choosing a hardware deck brings its matching sounds and keyboard theme.", category: .design),
+                YapChangelogHighlight("Stronger Privacy Lock", "Settings, widget artwork, photos and playback are stored more safely, and anything Yap cannot confirm is unlocked stays hidden.", category: .privacy),
+                YapChangelogHighlight("More for Meetings", "Read a short brief before a meeting, knock to mark a moment, lift the iPhone to your ear to hear a turn, split a receipt by voice, and get your last meeting’s summary from Shortcuts.", category: .mac)
             ]
         ),
         YapChangelogEntry(

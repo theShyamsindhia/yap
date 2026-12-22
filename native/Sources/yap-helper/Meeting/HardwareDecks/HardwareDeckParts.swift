@@ -47,6 +47,28 @@ struct DeckSeam: View {
     }
 }
 
+/// A shallow pocket milled into the chassis: shaded under its upper edge, lit along its lower one.
+struct DeckInset: View {
+    let deck: DeckTheme
+    var radius: CGFloat = 12
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
+        shape
+            .fill(Color.black.opacity(deck.dark ? 0.2 : 0.035))
+            .overlay(
+                shape.strokeBorder(
+                    LinearGradient(
+                        colors: deck.dark
+                            ? [Color.black.opacity(0.5), Color.white.opacity(0.09)]
+                            : [Color.black.opacity(0.13), Color.white.opacity(0.95)],
+                        startPoint: .top, endPoint: .bottom),
+                    lineWidth: 1)
+            )
+            .accessibilityHidden(true)
+    }
+}
+
 /// A lamp. It is lit only by something that is happening now: recording, muted, paused.
 struct DeckLED: View {
     let deck: DeckTheme
@@ -566,15 +588,15 @@ struct DeckPill: View {
                 .fill(
                     LinearGradient(
                         colors: deck.dark
-                            ? [Color(deckHex: 0x1E1F21), Color(deckHex: 0x17181A)]
-                            : [Color(deckHex: 0xE2E3E1), Color(deckHex: 0xD6D7D5)],
+                            ? [Color(deckHex: 0x161718), Color(deckHex: 0x1F2022)]
+                            : [Color(deckHex: 0xCDCECC), Color(deckHex: 0xDBDCDA)],
                         startPoint: .top, endPoint: .bottom))
         )
         .overlay(
             Capsule().strokeBorder(
                 LinearGradient(
                     colors: deck.dark
-                        ? [Color.black.opacity(0.7), Color.white.opacity(0.1)]
+                        ? [Color.black.opacity(0.7), Color.white.opacity(0.14)]
                         : [Color.black.opacity(0.14), Color.white],
                     startPoint: .top, endPoint: .bottom),
                 lineWidth: 1)
@@ -604,15 +626,21 @@ struct DeckJogDial: View {
     let actions: Actions
 
     var body: some View {
-        let glyph = deck.dark ? Color.white.opacity(0.66) : Color.black.opacity(0.55)
+        let glyph = deck.dark ? Color.white.opacity(0.82) : Color.black.opacity(0.55)
         ZStack {
             Circle()
                 .fill(
                     LinearGradient(
-                        colors: deck.dark ? [Color(deckHex: 0x45464A), Color(deckHex: 0x2C2D30)] : [Color.white, Color(deckHex: 0xE9E9E7)],
+                        colors: deck.dark ? [Color(deckHex: 0x4A4B4F), Color(deckHex: 0x333437)] : [Color.white, Color(deckHex: 0xE9E9E7)],
                         startPoint: .top, endPoint: .bottom))
                 .shadow(color: .black.opacity(deck.dark ? 0.55 : 0.22), radius: 3, y: 2.5)
-            Circle().strokeBorder(deck.dark ? Color.white.opacity(0.1) : Color.black.opacity(0.07), lineWidth: 0.75)
+            Circle().strokeBorder(
+                LinearGradient(
+                    colors: deck.dark
+                        ? [Color.white.opacity(0.24), Color.white.opacity(0.03)]
+                        : [Color.black.opacity(0.05), Color.black.opacity(0.1)],
+                    startPoint: .top, endPoint: .bottom),
+                lineWidth: 0.75)
             ForEach(Array([actions.left, actions.up, actions.right, actions.down].enumerated()), id: \.offset) { i, side in
                 Button(action: side.action) {
                     Image(systemName: side.symbol)

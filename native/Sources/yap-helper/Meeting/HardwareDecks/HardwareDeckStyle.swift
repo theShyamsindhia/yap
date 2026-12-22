@@ -144,7 +144,7 @@ struct DeckTheme: Equatable {
     /// Matte white with frosted panels.
     static let alabasterLight = DeckTheme(
         style: .alabaster, dark: false,
-        chassisTop: Color(deckHex: 0xE3E4E2), chassisBottom: Color(deckHex: 0xDADBD9),
+        chassisTop: Color(deckHex: 0xEDEDEB), chassisBottom: Color(deckHex: 0xE3E3E1),
         panel: Color(deckHex: 0xF6F6F4), card: Color.white,
         cardStroke: Color.black.opacity(0.08),
         seamDark: Color.black.opacity(0.13), seamLight: Color.white.opacity(0.95),
@@ -162,8 +162,8 @@ struct DeckTheme: Equatable {
         seamDark: Color(deckHex: 0x111213), seamLight: Color.white.opacity(0.07),
         ink: Color(deckHex: 0xEFEEEA), ink2: Color(deckHex: 0xEFEEEA).opacity(0.62),
         ink3: Color(deckHex: 0xEFEEEA).opacity(0.38),
-        well: Color(deckHex: 0x151617), keyTop: Color(deckHex: 0x3B3C3E), keyBottom: Color(deckHex: 0x2D2E30),
-        keyInk: Color(deckHex: 0xE2E1DD), engrave: Color(deckHex: 0x9A9B9D))
+        well: Color(deckHex: 0x131415), keyTop: Color(deckHex: 0x434447), keyBottom: Color(deckHex: 0x313235),
+        keyInk: Color(deckHex: 0xEAE9E5), engrave: Color(deckHex: 0xA6A7A9))
 }
 
 /// Yap's lamp colours on a deck.

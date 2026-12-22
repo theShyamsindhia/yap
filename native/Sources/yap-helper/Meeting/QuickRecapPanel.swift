@@ -269,7 +269,8 @@ final class QuickRecapController {
         p.hasShadow = true
         p.level = .floating
         p.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary, .transient]
-        p.isMovableByWindowBackground = true
+        // Moved by the `WindowDragArea` in the view.
+        p.isMovable = true
         p.hidesOnDeactivate = false
         p.contentView = host
         self.hostingView = host
@@ -372,10 +373,10 @@ struct QuickRecapPanelView: View {
         let cardShape = RoundedRectangle(cornerRadius: 16, style: .continuous)
         VStack(alignment: .leading, spacing: 0) {
             headerSection
-            Divider().opacity(0.45)
+            Divider().opacity(0.45).allowsHitTesting(false)
             bodySection
             if let result = model.result, case .ready = result.state {
-                Divider().opacity(0.45)
+                Divider().opacity(0.45).allowsHitTesting(false)
                 footerSection
             }
         }
@@ -384,6 +385,8 @@ struct QuickRecapPanelView: View {
             ZStack {
                 QuickRecapMaterialBackground()
                 Surface.windowTint(scheme).opacity(scheme == .dark ? 0.52 : 0.45)
+                // The header and every gap between the controls move the panel.
+                WindowDragArea()
             }
             .clipShape(cardShape)
         }
@@ -418,6 +421,7 @@ struct QuickRecapPanelView: View {
                         .lineLimit(1)
                 }
             }
+            .allowsHitTesting(false)
 
             Spacer(minLength: 6)
 
@@ -513,6 +517,7 @@ struct QuickRecapPanelView: View {
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 22)
+            .allowsHitTesting(false)
         } else if let result = model.result {
             switch result.state {
             case .locked(let count):
@@ -549,6 +554,7 @@ struct QuickRecapPanelView: View {
                     .fixedSize(horizontal: false, vertical: true)
                 }
             }
+            .allowsHitTesting(false)
 
             HStack {
                 Spacer()
@@ -593,6 +599,7 @@ struct QuickRecapPanelView: View {
                     }
                 }
             }
+            .allowsHitTesting(false)
 
             let widerWindows = QuickRecapWindow.allCases.filter { $0.rawValue > model.window.rawValue }
             if !widerWindows.isEmpty {
@@ -655,6 +662,7 @@ struct QuickRecapPanelView: View {
             }
             .font(.system(size: 10.5))
             .foregroundStyle(.tertiary)
+            .allowsHitTesting(false)
 
             // Collapsible recent transcript
             VStack(alignment: .leading, spacing: 6) {

@@ -73,7 +73,8 @@ final class QuickCaptureController {
         panel.hasShadow = true
         panel.level = .floating
         panel.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
-        panel.isMovableByWindowBackground = true
+        // Moved by the `WindowDragArea`s in the view.
+        panel.isMovable = true
         panel.hidesOnDeactivate = false
         panel.isReleasedWhenClosed = false
         panel.contentView = host
@@ -186,18 +187,20 @@ struct QuickCapturePanelView: View {
     var body: some View {
         VStack(spacing: 0) {
             titleBar
-            DeckSeam(deck: deck)
+            DeckSeam(deck: deck).allowsHitTesting(false)
             VStack(spacing: 0) {
-                destination.frame(height: 16).padding(.bottom, 12)
+                destination.frame(height: 16).padding(.bottom, 12).allowsHitTesting(false)
                 viewfinder.frame(height: 256)
                 controls.padding(.vertical, 14)
                 pocket
             }
             .padding(14)
-            .background(deck.chassis)
+            .background(deck.chassis.allowsHitTesting(false))
         }
         .frame(width: QuickCaptureController.panelSize.width)
         .frame(maxHeight: .infinity)
+        // The title bar and every gap between the controls move the panel.
+        .background { WindowDragArea() }
         .background(scheme == .dark ? Color(deckHex: 0x24272A) : Color(deckHex: 0xEDEDEB))
         .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
         .overlay(
@@ -229,6 +232,7 @@ struct QuickCapturePanelView: View {
             }
             .padding(.horizontal, 13)
             Text("Quick Capture").font(.deckUI(12.5, .semibold)).foregroundStyle(deck.ink)
+                .allowsHitTesting(false)
         }
         .frame(height: 36)
     }
@@ -274,16 +278,21 @@ struct QuickCapturePanelView: View {
                     QuickCapturePreviewView(session: camera.session)
                         .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                         .padding(3)
-                } else {
+                }
+                // Over the picture, under the controls: the viewfinder moves the panel too.
+                WindowDragArea()
+                if !isLive {
                     VStack(spacing: 9) {
                         Image(systemName: camera.availability == .starting || camera.availability == .idle ? "camera" : "video.slash")
                             .font(.system(size: 22, weight: .light))
                             .foregroundStyle(Color.white.opacity(0.5))
+                            .allowsHitTesting(false)
                         Text(camera.availability.message)
                             .font(.deckUI(11.5))
                             .foregroundStyle(Color.white.opacity(0.7))
                             .multilineTextAlignment(.center)
                             .fixedSize(horizontal: false, vertical: true)
+                            .allowsHitTesting(false)
                         if camera.availability == .denied {
                             Button("Open Camera Settings") {
                                 if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Camera") {
@@ -300,7 +309,7 @@ struct QuickCapturePanelView: View {
                     HStack(alignment: .top) {
                         cameraMenu
                         Spacer()
-                        if camera.isRecording { recordingChip }
+                        if camera.isRecording { recordingChip.allowsHitTesting(false) }
                     }
                     Spacer()
                 }
@@ -479,6 +488,7 @@ struct QuickCapturePanelView: View {
                         size: 11, color: deck.engrave)
                 }
                 .padding(.horizontal, 2)
+                .allowsHitTesting(false)
             }
             VStack(spacing: 5) {
                 if let notice = attachments.notice {
@@ -494,6 +504,7 @@ struct QuickCapturePanelView: View {
                     }
                     .padding(.horizontal, 8)
                     .padding(.vertical, 6)
+                    .allowsHitTesting(false)
                     .transition(.opacity)
                 }
                 if items.isEmpty {
@@ -528,12 +539,14 @@ struct QuickCapturePanelView: View {
             .background(
                 RoundedRectangle(cornerRadius: 12, style: .continuous)
                     .fill(dropTargeted ? DeckLamp.orange.opacity(0.09) : (deck.dark ? Color.black.opacity(0.18) : Color.black.opacity(0.03)))
+                    .allowsHitTesting(false)
             )
             .overlay(
                 RoundedRectangle(cornerRadius: 12, style: .continuous)
                     .strokeBorder(
                         dropTargeted ? DeckLamp.orange.opacity(0.8) : deck.ink.opacity(items.isEmpty ? 0.2 : 0.08),
                         style: StrokeStyle(lineWidth: 1, dash: items.isEmpty || dropTargeted ? [3, 3] : []))
+                    .allowsHitTesting(false)
             )
             .animation(.easeOut(duration: 0.15), value: dropTargeted)
             .animation(.easeOut(duration: 0.15), value: attachments.notice)

@@ -155,8 +155,6 @@ final class AmbientRecordingController: @unchecked Sendable {
 
         var isEnabled = false
         var isMuted = false
-        /// When a snoozed mute ends by itself.
-        var muteUntil: Date? = nil
         var microphone = Microphone.unavailable
     }
 
@@ -234,6 +232,12 @@ final class AmbientRecordingController: @unchecked Sendable {
     private var config = Config()
     private var isEnabled = false
     private var privacyMuted = false
+    /// The mute `liftPrivacyMute` took off, until anything else mutes or unmutes.
+    private var liftedPrivacyMute: LiftedPrivacyMute?
+    private struct LiftedPrivacyMute {
+        /// When it was to end by itself (nil is until it is unmuted).
+        var until: Date?
+    }
     private var privacyMuteUntil: Date?
     private var pausedForManualMeeting = false
     private var isSleeping = false
@@ -564,9 +568,7 @@ final class AmbientRecordingController: @unchecked Sendable {
             } else {
                 microphone = .unavailable
             }
-            return Listening(
-                isEnabled: isEnabled, isMuted: privacyMuted, muteUntil: privacyMuted ? privacyMuteUntil : nil,
-                microphone: microphone)
+            return Listening(isEnabled: isEnabled, isMuted: privacyMuted, microphone: microphone)
         }
     }
 
@@ -1140,36 +1142,61 @@ final class AmbientRecordingController: @unchecked Sendable {
     /// 1-click Privacy Mute (with optional snooze duration in seconds, nil = indefinite).
     /// Immediately stops all audio units so macOS's orange mic dot disappears.
     func setPrivacyMuted(_ muted: Bool, durationSeconds: TimeInterval? = nil) {
+        workQueue.async { [self] in setPrivacyMutedLocked(muted, durationSeconds: durationSeconds) }
+    }
+
+    /// Unmutes for something that may not work out, and remembers the mute for
+    /// `restoreLiftedPrivacyMute`.
+    func liftPrivacyMute() {
         workQueue.async { [self] in
-            privacyMuted = muted
-            snoozeTimer?.cancel()
-            snoozeTimer = nil
-            if muted {
-                if let durationSeconds, durationSeconds > 0 {
-                    let until = Date().addingTimeInterval(durationSeconds)
-                    privacyMuteUntil = until
-                    let timer = DispatchSource.makeTimerSource(queue: workQueue)
-                    timer.schedule(deadline: .now() + durationSeconds)
-                    timer.setEventHandler { [weak self] in
-                        self?.setPrivacyMuted(false)
-                    }
-                    snoozeTimer = timer
-                    timer.resume()
-                } else {
-                    privacyMuteUntil = nil
+            guard privacyMuted else { return }
+            let lifted = LiftedPrivacyMute(until: privacyMuteUntil)
+            setPrivacyMutedLocked(false, durationSeconds: nil)
+            liftedPrivacyMute = lifted
+        }
+    }
+
+    /// Puts back the mute `liftPrivacyMute` took off, a snooze ending when it was to. Does nothing
+    /// if Ambient was muted or unmuted since: looked at and put back in one turn of `workQueue`,
+    /// so whatever was chosen on this Mac meanwhile stays.
+    func restoreLiftedPrivacyMute() {
+        workQueue.async { [self] in
+            guard let lifted = liftedPrivacyMute else { return }
+            setPrivacyMutedLocked(true, durationSeconds: lifted.until.map { max(1, $0.timeIntervalSinceNow) })
+        }
+    }
+
+    private func setPrivacyMutedLocked(_ muted: Bool, durationSeconds: TimeInterval?) {
+        liftedPrivacyMute = nil
+        privacyMuted = muted
+        snoozeTimer?.cancel()
+        snoozeTimer = nil
+        if muted {
+            if let durationSeconds, durationSeconds > 0 {
+                let until = Date().addingTimeInterval(durationSeconds)
+                privacyMuteUntil = until
+                let timer = DispatchSource.makeTimerSource(queue: workQueue)
+                timer.schedule(deadline: .now() + durationSeconds)
+                timer.setEventHandler { [weak self] in
+                    // Already on `workQueue`: queued again, it could undo a mute made in between.
+                    self?.setPrivacyMutedLocked(false, durationSeconds: nil)
                 }
-                teardownCaptureLocked(flushOpenSlice: true)
-                roomAwareness.reset()
-                screenCollector.clear()
-                AmbientAgentContextBridge.clear(at: storage.agentContextURL)
+                snoozeTimer = timer
+                timer.resume()
             } else {
                 privacyMuteUntil = nil
-                if isEnabled && !pausedForManualMeeting && !isSleeping {
-                    applyCurrentRouteLocked()
-                }
             }
-            publishSnapshotLocked()
+            teardownCaptureLocked(flushOpenSlice: true)
+            roomAwareness.reset()
+            screenCollector.clear()
+            AmbientAgentContextBridge.clear(at: storage.agentContextURL)
+        } else {
+            privacyMuteUntil = nil
+            if isEnabled && !pausedForManualMeeting && !isSleeping {
+                applyCurrentRouteLocked()
+            }
         }
+        publishSnapshotLocked()
     }
 
     /// Pauses Ambient cleanly while a manual meeting or Nearby Room is active.

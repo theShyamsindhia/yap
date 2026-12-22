@@ -176,8 +176,11 @@ struct PhoneSyncRemoteAmbientStart {
     var listening: () async -> AmbientRecordingController.Listening
     /// The Always-On Ambient switch.
     var setEnabled: @MainActor (Bool) -> Void
-    /// Privacy Mute, and for how many seconds (nil is until it is unmuted).
-    var setMuted: @MainActor (Bool, TimeInterval?) -> Void
+    /// Takes Privacy Mute off, remembering it.
+    var liftMute: @MainActor () -> Void
+    /// Puts that mute back, unless Ambient was muted or unmuted on this Mac since. That is looked
+    /// at as it is put back, never here: what `listening` said may be out of date by then.
+    var restoreMute: @MainActor () -> Void
 
     @MainActor
     func run() async -> PhoneSyncRemoteOutcome {
@@ -196,23 +199,20 @@ struct PhoneSyncRemoteAmbientStart {
         }
         // Unmuted first: a mute left from before Ambient was switched off would otherwise have it
         // come on deaf, and the microphone is opened once, not twice.
-        if before.isMuted { setMuted(false, nil) }
+        if before.isMuted { liftMute() }
         if !before.isEnabled { setEnabled(true) }
 
         /// Ambient as it was found: its switch, its mute, and a snooze that still ends when it was to.
-        func putBack(_ after: AmbientRecordingController.Listening) {
+        func putBack() {
             if !before.isEnabled { setEnabled(false) }
-            // Muted again on this Mac meanwhile: that newer mute stays.
-            if before.isMuted, !after.isMuted {
-                setMuted(true, before.muteUntil.map { max(1, $0.timeIntervalSinceNow) })
-            }
+            if before.isMuted { restoreMute() }
         }
 
         let after = await listening()
         // Asked again, before anything is read into `after`: a meeting may have begun during that
         // wait too. It keeps the microphone, and Ambient must not come on once it ends.
         if isMeetingRecording() {
-            putBack(after)
+            putBack()
             return declined(Self.meetingIsRecording)
         }
         guard after.isEnabled, !after.isMuted else { return declined(Self.changedOnThisMac) }
@@ -222,7 +222,7 @@ struct PhoneSyncRemoteAmbientStart {
         case .waiting:
             return done("Ambient is on and waiting for the microphone.")
         case .unavailable:
-            putBack(after)
+            putBack()
             return declined(Self.noMicrophone)
         }
     }

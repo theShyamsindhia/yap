@@ -1541,6 +1541,120 @@ final class PhoneSyncRemoteAndStreamTests: XCTestCase {
         }
     }
 
+    /// A snooze still ends when it was to after a failed `startAmbient` switches Ambient back off:
+    /// one made on this Mac meanwhile, and the older one that is put back.
+    func testRemoteStartAmbientLeavesASnoozeThatStillEndsWhenItIsUndone() async throws {
+        final class Mac: @unchecked Sendable {
+            var isMeetingRecording = false
+            var reads = 0
+        }
+        for meetingBegins in [true, false] {
+            for newerSnooze in [true, false] {
+                let name = "meeting \(meetingBegins), \(newerSnooze ? "newer" : "older") snooze"
+                let (controller, app) = makeSnoozeRig()
+                defer { controller.stop() }
+                // 900 seconds cannot end within this test, so there only the newer one can.
+                controller.setPrivacyMuted(true, durationSeconds: newerSnooze ? 900 : 1)
+
+                let mac = Mac()
+                let outcome = await PhoneSyncRemoteAmbientStart(
+                    isMeetingRecording: {
+                        guard mac.reads == 2 else { return false }
+                        if meetingBegins {
+                            controller.setPausedForManualMeeting(true)
+                            mac.isMeetingRecording = true
+                        }
+                        if newerSnooze { controller.setPrivacyMuted(true, durationSeconds: 1) }
+                        return mac.isMeetingRecording
+                    },
+                    isYapOff: { false }, hasMicrophoneAccess: { true },
+                    listening: {
+                        mac.reads += 1
+                        var now = controller.listeningNow()
+                        if mac.reads == 2, !meetingBegins { now.microphone = .unavailable }
+                        return now
+                    },
+                    setEnabled: { enabled in
+                        app.config.ambientEnabled = enabled
+                        controller.applyConfig(app.config)
+                    },
+                    liftMute: { controller.liftPrivacyMute() },
+                    restoreMute: { controller.restoreLiftedPrivacyMute() }
+                ).run()
+                XCTAssertFalse(outcome.ok, name)
+                XCTAssertEqual(mac.reads, 2, name)
+
+                try await assertSnoozeEnds(controller, name)
+                XCTAssertFalse(controller.listeningNow().isEnabled, "\(name): the end of a snooze does not turn Ambient on")
+                XCTAssertFalse(app.config.ambientEnabled, name)
+                if meetingBegins {
+                    XCTAssertEqual(controller.listeningNow().microphone, .waiting, "\(name): still paused for the meeting")
+                    controller.setPausedForManualMeeting(false)
+                }
+
+                // Turned on later, it listens.
+                app.config.ambientEnabled = true
+                controller.applyConfig(app.config)
+                XCTAssertEqual(controller.listeningNow(), .init(isEnabled: true, isMuted: false, microphone: .open), name)
+            }
+        }
+    }
+
+    /// The same for the switch on this Mac: off, or off and on again, a snooze keeps its end.
+    func testASnoozeEndsWhenItWasToAfterAmbientIsSwitchedOff() async throws {
+        for backOn in [false, true] {
+            let name = backOn ? "off and on again" : "off"
+            let (controller, app) = makeSnoozeRig()
+            defer { controller.stop() }
+            app.config.ambientEnabled = true
+            controller.applyConfig(app.config)
+            controller.setPrivacyMuted(true, durationSeconds: 1)
+            app.config.ambientEnabled = false
+            controller.applyConfig(app.config)
+            if backOn {
+                app.config.ambientEnabled = true
+                controller.applyConfig(app.config)
+            }
+            try await assertSnoozeEnds(controller, name)
+            XCTAssertEqual(controller.listeningNow().isEnabled, backOn, name)
+            XCTAssertEqual(controller.snapshot.isActivelyListening, backOn, name)
+        }
+    }
+
+    /// The real Ambient controller with its hardware off, and Ambient switched off.
+    private func makeSnoozeRig() -> (AmbientRecordingController, FakeApp) {
+        let root = tmp.appendingPathComponent("snooze-\(UUID().uuidString)", isDirectory: true)
+        let controller = AmbientRecordingController(
+            hardwareEnabled: false, finalizeQueue: .global(qos: .userInitiated),
+            storage: AmbientRecordingController.Storage(
+                meetingsRoot: root, cuesURL: root.appendingPathComponent("cues.json"),
+                loopsURL: root.appendingPathComponent("loops.json"),
+                agentContextURL: root.appendingPathComponent("recent.md")))
+        let app = FakeApp()
+        app.config.ambientAgentContext = false
+        app.config.ambientRoomAlerts = false
+        app.config.ambientEnabled = false
+        controller.applyConfig(app.config)
+        return (controller, app)
+    }
+
+    /// Waits for a snooze of about a second to end by itself, and not before it was to.
+    private func assertSnoozeEnds(
+        _ controller: AmbientRecordingController, _ name: String, file: StaticString = #filePath, line: UInt = #line
+    ) async throws {
+        let began = Date()
+        var end: Date?
+        while controller.listeningNow().isMuted, Date().timeIntervalSince(began) < 10 {
+            end = controller.snapshot.privacyMuteUntil ?? end
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        let ended = Date()
+        XCTAssertFalse(controller.listeningNow().isMuted, "\(name): muted for good", file: file, line: line)
+        XCTAssertNil(controller.snapshot.privacyMuteUntil, name, file: file, line: line)
+        let due = try XCTUnwrap(end, "\(name): it was still snoozed to begin with", file: file, line: line)
+        XCTAssertGreaterThan(ended.timeIntervalSince(due), -0.1, "\(name): not early", file: file, line: line)
+    }
+
     func testRemoteActionRefusesWhatItDoesNotKnow() async throws {
         let rig = makeRig()
         let token = try await pair(rig)

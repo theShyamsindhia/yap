@@ -1796,8 +1796,12 @@ final class AmbientRecordingController: @unchecked Sendable {
     ///   transcribing. The worker is terminated by `finishDrainIfStoppedLocked()` once drained.
     /// - `terminateWorkerImmediately: true` (app quit / deinit): kills the worker now.
     private func stopLocked(flushOpenEpisode: Bool, terminateWorkerImmediately: Bool) {
-        snoozeTimer?.cancel()
-        snoozeTimer = nil
+        // Switched off, a mute stays, so its snooze must still end it: without the timer Ambient would
+        // be muted for good. Ending one while off opens no microphone.
+        if terminateWorkerImmediately {
+            snoozeTimer?.cancel()
+            snoozeTimer = nil
+        }
         if hardwareEnabled { router.stopMonitoring() }
         teardownCaptureLocked(flushOpenSlice: flushOpenEpisode)
         if terminateWorkerImmediately {

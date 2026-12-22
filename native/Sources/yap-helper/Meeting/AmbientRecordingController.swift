@@ -155,6 +155,8 @@ final class AmbientRecordingController: @unchecked Sendable {
 
         var isEnabled = false
         var isMuted = false
+        /// When a snoozed mute ends by itself.
+        var muteUntil: Date? = nil
         var microphone = Microphone.unavailable
     }
 
@@ -562,7 +564,9 @@ final class AmbientRecordingController: @unchecked Sendable {
             } else {
                 microphone = .unavailable
             }
-            return Listening(isEnabled: isEnabled, isMuted: privacyMuted, microphone: microphone)
+            return Listening(
+                isEnabled: isEnabled, isMuted: privacyMuted, muteUntil: privacyMuted ? privacyMuteUntil : nil,
+                microphone: microphone)
         }
     }
 

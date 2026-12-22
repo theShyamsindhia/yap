@@ -176,8 +176,8 @@ struct PhoneSyncRemoteAmbientStart {
     var listening: () async -> AmbientRecordingController.Listening
     /// The Always-On Ambient switch.
     var setEnabled: @MainActor (Bool) -> Void
-    /// Privacy Mute.
-    var setMuted: @MainActor (Bool) -> Void
+    /// Privacy Mute, and for how many seconds (nil is until it is unmuted).
+    var setMuted: @MainActor (Bool, TimeInterval?) -> Void
 
     @MainActor
     func run() async -> PhoneSyncRemoteOutcome {
@@ -196,10 +196,25 @@ struct PhoneSyncRemoteAmbientStart {
         }
         // Unmuted first: a mute left from before Ambient was switched off would otherwise have it
         // come on deaf, and the microphone is opened once, not twice.
-        if before.isMuted { setMuted(false) }
+        if before.isMuted { setMuted(false, nil) }
         if !before.isEnabled { setEnabled(true) }
 
+        /// Ambient as it was found: its switch, its mute, and a snooze that still ends when it was to.
+        func putBack(_ after: AmbientRecordingController.Listening) {
+            if !before.isEnabled { setEnabled(false) }
+            // Muted again on this Mac meanwhile: that newer mute stays.
+            if before.isMuted, !after.isMuted {
+                setMuted(true, before.muteUntil.map { max(1, $0.timeIntervalSinceNow) })
+            }
+        }
+
         let after = await listening()
+        // Asked again, before anything is read into `after`: a meeting may have begun during that
+        // wait too. It keeps the microphone, and Ambient must not come on once it ends.
+        if isMeetingRecording() {
+            putBack(after)
+            return declined(Self.meetingIsRecording)
+        }
         guard after.isEnabled, !after.isMuted else { return declined(Self.changedOnThisMac) }
         switch after.microphone {
         case .open:
@@ -207,8 +222,7 @@ struct PhoneSyncRemoteAmbientStart {
         case .waiting:
             return done("Ambient is on and waiting for the microphone.")
         case .unavailable:
-            if !before.isEnabled { setEnabled(false) }
-            if before.isMuted { setMuted(true) }
+            putBack(after)
             return declined(Self.noMicrophone)
         }
     }

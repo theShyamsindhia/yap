@@ -2329,10 +2329,10 @@ final class YapBuild8IntegrationTests: XCTestCase {
         XCTAssertTrue(link.contains("showUnreadDot: hasUnread"))
         XCTAssertTrue(link.contains("hasUnread = tracker.hasUnread(runningVersion: runningVersion, build: runningBuild)"))
 
-        // Ambient first, then Meetings, and the keyboard is a page of Settings, not a tab.
+        // Meetings first, then Ambient, and the keyboard is a page of Settings, not a tab.
         // Dictation is the second half of the Meetings tab.
         let root = code(try source("Yap/Views/YapRootView.swift"))
-        let tags = [".tag(YapTab.ambient)", ".tag(YapTab.meetings)", ".tag(YapTab.vibes)", ".tag(YapTab.settings)"]
+        let tags = [".tag(YapTab.meetings)", ".tag(YapTab.ambient)", ".tag(YapTab.vibes)", ".tag(YapTab.settings)"]
         let positions = try tags.map { try XCTUnwrap(root.range(of: $0)).lowerBound }
         XCTAssertEqual(positions, positions.sorted())
         XCTAssertFalse(root.contains("YapTab.keyboard"))

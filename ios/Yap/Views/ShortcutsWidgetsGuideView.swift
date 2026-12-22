@@ -54,7 +54,9 @@ struct ShortcutsWidgetsGuideView: View {
         Entry(name: "Catch Up", systemImage: "sparkles", detail: "Sum up the last few minutes"),
         Entry(name: "Ambient Listening", systemImage: "waveform.circle", detail: "Start, stop or toggle Ambient Listening in the background"),
         Entry(name: "Record Meeting", systemImage: "record.circle", detail: "Start, stop or toggle a meeting recording in the background"),
-        Entry(name: "Snap Whiteboard", systemImage: "camera", detail: "Open Yap’s camera")
+        Entry(name: "Snap Whiteboard", systemImage: "camera", detail: "Open Yap’s camera"),
+        Entry(name: "Set Keyboard Profile", systemImage: "keyboard", detail: "Switch Yap Keyboard to a preset profile for an app or Focus"),
+        Entry(name: "Reset Keyboard Profile", systemImage: "arrow.counterclockwise", detail: "Clear any active keyboard profile override")
     ]
 
     var body: some View {

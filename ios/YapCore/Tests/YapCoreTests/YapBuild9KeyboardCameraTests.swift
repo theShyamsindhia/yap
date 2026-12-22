@@ -1964,16 +1964,24 @@ final class YapBuild9KeyboardCameraTests: XCTestCase {
                 .components(separatedBy: "\"").first ?? ""
             return (intent, short)
         }
+        let profileIntents = code(try source("Yap/Intents/SetYapKeyboardProfileIntent.swift"))
         XCTAssertEqual(entries.map(\.0), [
             "YapQuickDictateIntent", "YapOpenDictationScreenIntent", "YapQuickCatchUpIntent",
-            "YapToggleAmbientIntent", "YapToggleMeetingIntent", "YapCaptureVisualNoteIntent"
+            "YapToggleAmbientIntent", "YapToggleMeetingIntent", "YapCaptureVisualNoteIntent",
+            "SetYapKeyboardProfileIntent", "ClearYapKeyboardProfileIntent"
         ])
         XCTAssertEqual(entries.map(\.1), [
-            "Quick Dictate", "Dictate in App", "Catch Up", "Ambient Listening", "Record Meeting", "Snap Whiteboard"
+            "Quick Dictate", "Dictate in App", "Catch Up", "Ambient Listening", "Record Meeting", "Snap Whiteboard",
+            "Set Keyboard Profile", "Reset Keyboard Profile"
         ])
         // Each short title is its intent's title, so the two places a shortcut is named agree.
         for (intent, short) in entries {
-            XCTAssertEqual(title(of: intent, in: shared) ?? title(of: intent, in: app) ?? title(of: intent, in: camera), short, intent)
+            XCTAssertEqual(
+                title(of: intent, in: shared)
+                    ?? title(of: intent, in: app)
+                    ?? title(of: intent, in: camera)
+                    ?? title(of: intent, in: profileIntents),
+                short, intent)
         }
 
         // The four controls.

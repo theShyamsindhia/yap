@@ -555,7 +555,7 @@ final class YapShortcutsAndAmbientControlTests: XCTestCase {
         XCTAssertTrue(intents.contains("struct YapAppShortcuts: AppShortcutsProvider"))
         let shortcuts = appShortcuts(in: intents)
         // At most ten are allowed for one app.
-        XCTAssertEqual(shortcuts.count, 6)
+        XCTAssertEqual(shortcuts.count, 8)
         XCTAssertLessThanOrEqual(shortcuts.count, 10)
 
         // The short title, and the words every one of its phrases says. For the meeting

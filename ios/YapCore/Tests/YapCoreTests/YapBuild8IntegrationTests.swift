@@ -2523,7 +2523,8 @@ final class YapBuild8IntegrationTests: XCTestCase {
             "Visual Notes", "Compute & Sync"
         ])
         XCTAssertEqual(names("shortcuts"), [
-            "Quick Dictate", "Dictate in App", "Catch Up", "Ambient Listening", "Record Meeting", "Snap Whiteboard"
+            "Quick Dictate", "Dictate in App", "Catch Up", "Ambient Listening", "Record Meeting", "Snap Whiteboard",
+            "Set Keyboard Profile", "Reset Keyboard Profile"
         ])
 
         // They are the ones the extension and the app really declare.
@@ -2545,7 +2546,7 @@ final class YapBuild8IntegrationTests: XCTestCase {
             XCTAssertTrue(declared.contains(".configurationDisplayName(\"\(straight)\")"), widget)
         }
         let shortcuts = code(try source("Yap/Intents/YapActionButtonIntents.swift"))
-        XCTAssertEqual(shortcuts.components(separatedBy: "AppShortcut(\n").count - 1, 6)
+        XCTAssertEqual(shortcuts.components(separatedBy: "AppShortcut(\n").count - 1, 8)
         let shared = code(try source("Shared/YapLiveActivityAttributes.swift"))
         XCTAssertTrue(shared.contains("static let title: LocalizedStringResource = \"Ambient Listening\""))
         XCTAssertTrue(shared.contains("static let title: LocalizedStringResource = \"Record Meeting\""))

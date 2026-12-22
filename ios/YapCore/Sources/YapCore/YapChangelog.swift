@@ -210,6 +210,18 @@ public enum YapChangelog {
     public static let entries: [YapChangelogEntry] = [
         YapChangelogEntry(
             version: "0.1.87",
+            build: 13,
+            date: "2026-12-22",
+            headline: "Safer shared settings, PowerPack keyboard drawers, scalable Settings, richer sound packs, and Mac parity across dictation and meetings.",
+            highlights: [
+                YapChangelogHighlight("PowerPack Keyboard Drawers", "Adds keyboard drawers, 120 Hz trails, unified haptics, Vibes Rhythm, and a Continue From Mac chip with Privacy Lock safe retries.", category: .keyboard),
+                YapChangelogHighlight("Settings Search and Presets", "Find settings quickly, apply keyboard presets and curated hardware sets, and browse the full sound pack studio with Reduce Motion support.", category: .design),
+                YapChangelogHighlight("Safer Shared Storage", "Shared settings, widget artwork, visual captures and playback use descriptor-relative no-follow storage with fail-closed Privacy Lock behavior.", category: .privacy),
+                YapChangelogHighlight("Mac and iPhone Parity", "Adds protected EditLearn and CodeGrounding routes, Lift-to-Ear tape, meeting briefs, receipt split, Knock-to-Mark, and the latest-summary Shortcut.", category: .mac)
+            ]
+        ),
+        YapChangelogEntry(
+            version: "0.1.87",
             build: 12,
             date: "2026-12-21",
             headline: "Meetings tab first with a tactile Recorder Deck, paired Mac control from the Ambient deck, Glass Blank keyboard with dock blending, 7 synthesized sound packs, and faster dictation over Mac sync.",

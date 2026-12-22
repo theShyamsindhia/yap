@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.87 · Dec 22, 2026
+
+- **Yap for iOS Build 13:** PowerPack keyboard drawers, 120 Hz trails, unified haptics, Continue From Mac, Vibes Rhythm, Settings Search and presets, the full Sound Pack Studio, descriptor-safe shared storage, visual capture staging, and Mac parity for protected dictation, meeting briefs, receipts, and Shortcuts.
+
 ## 0.1.85 · Dec 20, 2026
 
 - **Paired iPhone Remote Live Activity & Control (`GET /v1/remote/status`, `POST /v1/remote/action`):** Mirror and control this Mac’s active Ambient or Meeting session from a paired iPhone (Start Meeting, Mark, Catch-Up, Pause/Resume, Stop) with full `AmbientVault` lock redaction.

@@ -308,23 +308,31 @@ public final class YapSharedStore: @unchecked Sendable {
     /// the defaults may be older than the lock. That copy still counts for the other settings,
     /// so that saving them again does not lose what was there. Turning the lock off in Settings
     /// saves settings that can be read again.
-    public func loadSettings() -> YapSettings {
+    public func loadSettings() -> YapSettings { loadSettingsWithSource().settings }
+
+    /// `loadSettings()`, and where they are from. Only what the file says is known to be saved:
+    /// whoever has changes of their own to save measures them from that (`YapSettingsBaseline`).
+    public func loadSettingsWithSource() -> YapStoredSettings {
         lock.lock()
         defer { lock.unlock() }
         // Each copy is read once, so that settings another process saves in between are not
         // taken for ones that cannot be read.
         let file = settingsFile()
         let mirrored = defaults.object(forKey: Key.settings.rawValue)
+        var source = YapStoredSettings.Source.unreadable
         var damaged: [Data] = []
         switch file {
         case .data(let data):
-            if saysWhetherLocked(data), let settings = decodeSettings(data) { return settings }
+            if saysWhetherLocked(data), let settings = decodeSettings(data) {
+                return YapStoredSettings(settings: settings, source: .file)
+            }
             damaged.append(data)
         case .missing:
             // Never saved, or saved when the disk would not take the file.
-            guard let mirrored else { return YapSettings() }
+            source = .noFile
+            guard let mirrored else { return YapStoredSettings(settings: YapSettings(), source: source) }
             if let data = mirrored as? Data, saysWhetherLocked(data), let settings = decodeSettings(data) {
-                return settings
+                return YapStoredSettings(settings: settings, source: source)
             }
         case .unreadable:
             break
@@ -332,7 +340,7 @@ public final class YapSharedStore: @unchecked Sendable {
         if let data = mirrored as? Data { damaged.append(data) }
         var settings = damaged.lazy.compactMap { self.decodeSettings($0) }.first ?? YapSettings()
         settings.privacyLockEnabled = true
-        return settings
+        return YapStoredSettings(settings: settings, source: source)
     }
 
     /// Whether the saved settings say, in so many words, that Privacy Lock is off.
@@ -433,6 +441,8 @@ public final class YapSharedStore: @unchecked Sendable {
     ///
     /// It is `false` as well when Yap's folder is not one it can trust, a link say. Nothing is
     /// saved then but Privacy Lock being on, in the defaults: it has to hold once the link is gone.
+    /// The other settings there stay the last ones saved, or whoever reads them would take what
+    /// was refused for saved, and not try again.
     @discardableResult
     public func saveSettings(_ settings: YapSettings) -> Bool {
         let file: Int32
@@ -444,10 +454,10 @@ public final class YapSharedStore: @unchecked Sendable {
             lock.withLock {
                 hasUncountedPrivacyLock = true
                 guard error as? YapDrawerStorageError == .unreadable else { return }
-                var next = settings
-                next.privacyLockGeneration = nextPrivacyLockGenerationUnlocked(for: settings, lockFile: nil)
                 // Not by `saveUnlocked`: the folder may be back by now, and nobody has its lock.
-                if let data = try? encoder.encode(next) { defaults.set(data, forKey: Key.settings.rawValue) }
+                keepPrivacyLockOnUnlocked(
+                    generation: nextPrivacyLockGenerationUnlocked(for: settings, lockFile: nil)
+                )
             }
             return false
         }
@@ -461,10 +471,21 @@ public final class YapSharedStore: @unchecked Sendable {
             let isSaved = saveUnlocked(next, for: .settings, mirrorToDefaults: true)
             // Not saved when the folder was replaced by a link since it was locked.
             hasUncountedPrivacyLock = !isSaved && (hasUncountedPrivacyLock || settings.privacyLockEnabled)
+            if !isSaved, settings.privacyLockEnabled {
+                keepPrivacyLockOnUnlocked(generation: next.privacyLockGeneration)
+            }
             return isSaved
         }
         notifier?.post(.storeUpdated)
         return isSaved
+    }
+
+    /// Puts Privacy Lock on in the copy in the defaults, and changes nothing else there.
+    private func keepPrivacyLockOnUnlocked(generation: UInt64) {
+        var kept = defaults.data(forKey: Key.settings.rawValue).flatMap(decodeSettings) ?? YapSettings()
+        kept.privacyLockEnabled = true
+        kept.privacyLockGeneration = generation
+        if let data = try? encoder.encode(kept) { defaults.set(data, forKey: Key.settings.rawValue) }
     }
 
     /// At least the highest generation there is: in `settings`, in either saved copy, and in
@@ -1357,23 +1378,18 @@ public final class YapSharedStore: @unchecked Sendable {
         guard let data = try? encoder.encode(value) else { return false }
         var isWritten = true
         var isMirrored = mirrorToDefaults
-        var isRefused = false
         do {
             try writeFile(data, named: fileURL(for: key).lastPathComponent)
         } catch {
             isWritten = false
-            // Yap's folder is not one it can trust. Settings with Privacy Lock off are not left
-            // in the defaults then: they would turn it off once the folder is gone. Settings
-            // with it on are, for the same reason.
-            if error as? YapDrawerStorageError == .unreadable, let settings = value as? YapSettings {
-                isRefused = true
-                isMirrored = settings.privacyLockEnabled
-            }
+            // Yap's folder is not one it can trust. Settings are not left in the defaults then:
+            // `saveSettings` leaves there that Privacy Lock is on, and no more.
+            if error as? YapDrawerStorageError == .unreadable, value is YapSettings { isMirrored = false }
         }
         if isMirrored {
             defaults.set(data, forKey: key.rawValue)
         }
-        return isWritten || (isMirrored && !isRefused)
+        return isWritten || isMirrored
     }
 
     private func load<T: Decodable>(_ type: T.Type, for key: Key) -> T? {

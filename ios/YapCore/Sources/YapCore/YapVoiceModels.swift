@@ -869,6 +869,70 @@ public extension YapSettings {
     }
 }
 
+/// Settings as the shared store read them, and where from.
+public struct YapStoredSettings: Equatable, Sendable {
+    public enum Source: Sendable {
+        /// Their file, which said all there is to know.
+        case file
+        /// There is no file: they are the copy in the defaults, or a new install's.
+        case noFile
+        /// The file cannot be read, or Yap's folder is a link. Privacy Lock is on for that
+        /// reason alone, and the rest is the best there was.
+        case unreadable
+    }
+
+    public let settings: YapSettings
+    public let source: Source
+}
+
+/// What the settings in the app are measured from while they wait to be saved: whatever is
+/// different there was changed in the app.
+public struct YapSettingsBaseline: Sendable {
+    public private(set) var settings: YapSettings
+
+    public init(_ settings: YapSettings) {
+        self.settings = settings
+    }
+
+    /// `settings` were saved.
+    public mutating func saved(_ settings: YapSettings) {
+        self.settings = settings
+    }
+
+    /// Privacy Lock was switched, and that could not be saved. It counts as changed even where
+    /// the lock was on already only because the stored settings could not be read.
+    public mutating func lockWaitsToBeSaved(_ enabled: Bool) {
+        settings.privacyLockEnabled = !enabled
+    }
+
+    /// What `current` becomes now that `stored` was read. `isWaiting` says whether there are
+    /// changes in it that are not saved yet.
+    ///
+    /// While there are, only the settings file moves the baseline. The copy in the defaults may
+    /// have in it what `saveSettings` refused, Privacy Lock being on: measured from that, the
+    /// lock would not be a change, and the file would turn it off once it is back.
+    public mutating func adopt(
+        _ stored: YapStoredSettings, over current: YapSettings, isWaiting: Bool
+    ) -> YapSettings {
+        guard isWaiting else {
+            settings = stored.settings
+            return stored.settings
+        }
+        guard stored.source != .file else {
+            let merged = current.keepingChanges(since: settings, over: stored.settings)
+            settings = stored.settings
+            return merged
+        }
+        var next = current
+        // The lock holds meanwhile. In both, as nobody here chose it: the file decides later.
+        if stored.settings.privacyLockEnabled, current.privacyLockEnabled == settings.privacyLockEnabled {
+            next.privacyLockEnabled = true
+            settings.privacyLockEnabled = true
+        }
+        return next
+    }
+}
+
 /// Tries again to save what could not be saved, less and less often.
 public enum YapSaveRetry {
     /// Returns once `isDone` says so, or the task is cancelled.

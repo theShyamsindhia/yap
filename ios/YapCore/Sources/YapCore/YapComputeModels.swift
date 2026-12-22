@@ -625,10 +625,12 @@ public extension YapSharedStore {
     /// with it: `saveOwedAwayHost` tries again, after Yap was closed as well.
     @discardableResult
     func saveAwayHost(_ endpoint: YapSyncEndpoint?, in state: inout YapSyncState) -> Bool {
-        let saved = loadSettings()
+        let stored = loadSettingsWithSource()
+        let saved = stored.settings
         var settings = saved
         settings.setAwayHost(endpoint)
-        let isSaved = settings == saved || saveSettings(settings)
+        // Settings that cannot be read may have another host in them, whatever the copy says.
+        let isSaved = (settings == saved && stored.source != .unreadable) || saveSettings(settings)
         state.setPrimaryAwayHost(endpoint)
         state.owesAwayHostToSettings = isSaved ? nil : true
         return isSaved && settings != saved

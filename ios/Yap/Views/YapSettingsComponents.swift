@@ -165,6 +165,8 @@ extension YapAppModel {
     /// found by search. Each part is saved the way its own page saves it, so Privacy Lock and
     /// the alerts do everything they do from there.
     func changeSettings(_ change: (inout YapSettingsState) -> Void) {
+        // First, or `next` would have in it what is replaced as its parts are saved.
+        adoptStoredSettingsIfWaiting()
         let before = settingsState
         var next = before
         change(&next)

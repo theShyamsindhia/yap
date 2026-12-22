@@ -348,7 +348,7 @@ final class YapAppModel: ObservableObject {
     private var settingsSaveRetry: Task<Void, Never>?
     /// The settings as they were last read or saved: what is different in `settings` was
     /// changed here since.
-    private var storedSettings: YapSettings
+    private var storedSettings: YapSettingsBaseline
     private var islandCaptureStarted = false
     /// The microphone could not be started for the Dynamic Island dictation in progress.
     private var islandStartFailed = false
@@ -429,7 +429,7 @@ final class YapAppModel: ObservableObject {
         let loadedSettings = store.loadSettings()
         let loadedTurns = store.loadTurns()
         self.settings = loadedSettings
-        self.storedSettings = loadedSettings
+        self.storedSettings = YapSettingsBaseline(loadedSettings)
         self.history = store.loadHistory()
         self.turns = loadedTurns
         self.meetings = store.loadMeetings()
@@ -849,11 +849,8 @@ final class YapAppModel: ObservableObject {
     /// While what was chosen here is not saved yet, every setting changed here stays as it
     /// is, and only the others are taken over. Saving it would otherwise undo them.
     private func adoptStoredSettings() {
-        let stored = store.loadSettings()
-        let loaded = settingsSaveRetry == nil
-            ? stored
-            : settings.keepingChanges(since: storedSettings, over: stored)
-        storedSettings = stored
+        let stored = store.loadSettingsWithSource()
+        let loaded = storedSettings.adopt(stored, over: settings, isWaiting: settingsSaveRetry != nil)
         guard loaded != settings else { return }
         let wasLocked = settings.privacyLockEnabled
         settings = loaded
@@ -863,6 +860,12 @@ final class YapAppModel: ObservableObject {
         }
         applyPrivacyLockEffects(YapPrivacyLock.effects(wasEnabled: wasLocked, isEnabled: loaded.privacyLockEnabled))
         syncRemoteMacMirrorSwitch()
+    }
+
+    /// Before settings are saved while others still wait to be: what was saved meanwhile may
+    /// not have been taken over yet, and saving would undo it.
+    func adoptStoredSettingsIfWaiting() {
+        if settingsSaveRetry != nil { adoptStoredSettings() }
     }
 
     /// Takes over keyboard preferences another process saved.
@@ -3546,6 +3549,7 @@ final class YapAppModel: ObservableObject {
         let wasNeeded = previous.needsNotifications
         guard previous != alerts else { return }
         settings.ambientAlerts = alerts
+        adoptStoredSettingsIfWaiting()
         retrySettingsSave(unless: store.saveSettings(settings))
         // Logged when a switch or a category changes, not for every letter typed. Counts
         // only: the watch words themselves are never written down.
@@ -4554,6 +4558,7 @@ final class YapAppModel: ObservableObject {
     /// to Photos"). Saving it and calling those copies off is one step there, so that none
     /// of them can hand a photo to the Photos library with the lock already on.
     func setPrivacyLockEnabled(_ enabled: Bool) {
+        adoptStoredSettingsIfWaiting()
         let effects = YapPrivacyLock.effects(wasEnabled: settings.privacyLockEnabled, isEnabled: enabled)
         guard effects.changed else { return }
         var next = settings
@@ -4563,6 +4568,7 @@ final class YapAppModel: ObservableObject {
             isSaved = store.saveSettings(next)
         }
         settings.privacyLockEnabled = enabled
+        if !isSaved { storedSettings.lockWaitsToBeSaved(enabled) }
         retrySettingsSave(unless: isSaved)
         applyPrivacyLockEffects(effects)
         yapLog(.app, "privacy_lock", ["on": enabled])
@@ -4604,6 +4610,7 @@ final class YapAppModel: ObservableObject {
     // MARK: - Settings, Vocabulary & Snippets
 
     func saveSettings() {
+        adoptStoredSettingsIfWaiting()
         retrySettingsSave(unless: store.saveSettings(settings))
         refreshSpeechVocabulary()
         refreshCatchUp()
@@ -4617,7 +4624,7 @@ final class YapAppModel: ObservableObject {
         settingsSaveRetry?.cancel()
         settingsSaveRetry = nil
         guard !isSaved else {
-            storedSettings = settings
+            storedSettings.saved(settings)
             return
         }
         yapLog(.app, "settings.save_retry")
@@ -4627,7 +4634,7 @@ final class YapAppModel: ObservableObject {
                 // First what was saved meanwhile, or this would undo it.
                 self.adoptStoredSettings()
                 guard self.store.saveSettings(self.settings) else { return false }
-                self.storedSettings = self.settings
+                self.storedSettings.saved(self.settings)
                 self.settingsSaveRetry = nil
                 return true
             }
@@ -4665,7 +4672,10 @@ final class YapAppModel: ObservableObject {
         }
         // Writes the auto-listen setting through to the stored settings as well.
         store.saveKeyboardPreferences(next)
-        if changesAutoListen, store.loadSettings().autoListenOnKeyboardAppear != next.autoListenOnKeyboardOpen {
+        guard changesAutoListen else { return }
+        let stored = store.loadSettingsWithSource()
+        if stored.source == .unreadable
+            || stored.settings.autoListenOnKeyboardAppear != next.autoListenOnKeyboardOpen {
             retrySettingsSave(unless: false)
         }
     }

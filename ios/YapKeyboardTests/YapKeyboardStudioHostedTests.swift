@@ -1,0 +1,1139 @@
+import SwiftUI
+import UIKit
+import XCTest
+import YapCore
+
+/// Reed, the Customization Studio and the profiles a Shortcut sets, on Yap Keyboard's real
+/// controller: laid out as the keyboard's host lays it out, typed on with touches, and typing
+/// into a text field of the test's own.
+///
+/// `run-on-simulator.sh` compiles these with the keyboard's sources, next to
+/// `YapKeyboardHostedLayoutTests`, which says how the host was read off the real one.
+@MainActor
+final class YapKeyboardStudioHostedTests: XCTestCase {
+    private static let width: CGFloat = 402
+    /// What Yap Keyboard asks for with nothing changed.
+    private static let usualHeight: CGFloat = 255
+
+    private var store: YapSharedStore!
+    private var storeFolder: URL!
+    private var defaultsSuite: String!
+    private var field: TextField!
+    private var originalProxy: IMP?
+
+    override func setUp() async throws {
+        try await super.setUp()
+        let id = UUID().uuidString
+        let parent = ProcessInfo.processInfo.environment["YAP_KEYBOARD_TESTS_STORES"]
+            .map { URL(fileURLWithPath: $0, isDirectory: true) } ?? FileManager.default.temporaryDirectory
+        storeFolder = parent.appendingPathComponent("yap-keyboard-studio-store-\(id)", isDirectory: true)
+        defaultsSuite = "com.yap-dictate.ios.keyboard-tests.\(id)"
+        store = YapSharedStore(
+            customContainerURL: storeFolder, customDefaults: try XCTUnwrap(UserDefaults(suiteName: defaultsSuite))
+        )
+        field = TextField()
+        // The controller's proxy is the system's to give. Here it is the test's field.
+        let answer: @convention(block) (AnyObject) -> AnyObject = { [unowned self] _ in self.field }
+        originalProxy = method_setImplementation(try proxyGetter(), imp_implementationWithBlock(answer))
+    }
+
+    override func tearDown() async throws {
+        if let originalProxy { method_setImplementation(try proxyGetter(), originalProxy) }
+        UserDefaults.standard.removePersistentDomain(forName: defaultsSuite)
+        try? FileManager.default.removeItem(at: storeFolder)
+        store = nil
+        field = nil
+        try await super.tearDown()
+    }
+
+    private func proxyGetter() throws -> Method {
+        try XCTUnwrap(class_getInstanceMethod(
+            UIInputViewController.self, #selector(getter: UIInputViewController.textDocumentProxy)
+        ))
+    }
+
+    // MARK: - The Field, the Host and the Finger
+
+    /// A text field with a cursor in it, as an app would show it to a keyboard.
+    private final class TextField: NSObject, UITextDocumentProxy {
+        var before = ""
+        var after = ""
+        var selected = ""
+        @objc var isSecureTextEntry = false
+        @objc var keyboardType = UIKeyboardType.default
+        @objc var textContentType: UITextContentType!
+        @objc var returnKeyType = UIReturnKeyType.default
+        @objc var autocapitalizationType = UITextAutocapitalizationType.none
+        @objc var autocorrectionType = UITextAutocorrectionType.default
+        @objc var spellCheckingType = UITextSpellCheckingType.default
+        var identifier = UUID()
+
+        var text: String { before + selected + after }
+        var documentContextBeforeInput: String? { before }
+        var documentContextAfterInput: String? { after }
+        var selectedText: String? { selected.isEmpty ? nil : selected }
+        var documentInputMode: UITextInputMode? { nil }
+        @objc var documentIdentifier: UUID { identifier }
+        var hasText: Bool { !text.isEmpty }
+
+        func adjustTextPosition(byCharacterOffset offset: Int) {
+            let whole = Array((before + after).utf16), place = min(max(before.utf16.count + offset, 0), whole.count)
+            before = String(decoding: whole[..<place], as: UTF16.self)
+            after = String(decoding: whole[place...], as: UTF16.self)
+        }
+
+        func insertText(_ text: String) {
+            selected = ""
+            before += text
+        }
+
+        func deleteBackward() {
+            if selected.isEmpty { _ = before.popLast() } else { selected = "" }
+        }
+
+        func setMarkedText(_ markedText: String, selectedRange: NSRange) {}
+        func unmarkText() {}
+    }
+
+    @MainActor
+    private final class Host {
+        let controller: KeyboardViewController
+        let container = UIView(frame: .zero)
+        /// SwiftUI only lays its views out, and says where they are, in a window.
+        private let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 600, height: 900))
+
+        init(store: YapSharedStore) {
+            controller = KeyboardViewController(store: store)
+            window.addSubview(container)
+            window.isHidden = false
+            let root: UIView = controller.view
+            container.addSubview(root)
+            root.frame = container.bounds
+            root.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        }
+
+        var askedHeight: CGFloat {
+            controller.view.constraints.first {
+                $0.firstItem === controller.view && $0.firstAttribute == .height && $0.priority == UILayoutPriority(999)
+            }?.constant ?? 0
+        }
+
+        func layOut(width: CGFloat = YapKeyboardStudioHostedTests.width) {
+            for _ in 0..<2 {
+                container.frame = CGRect(x: 0, y: 0, width: width, height: askedHeight)
+                container.setNeedsLayout()
+                container.layoutIfNeeded()
+            }
+        }
+
+        var surface: YapKeyboardSurfaceController {
+            controller.children.compactMap { $0 as? YapKeyboardSurfaceController }[0]
+        }
+        var deck: YapKeyDeckSurfaceView { surface.deck }
+        var session: YapKeyboardTypingSession { surface.session }
+        var viewModel: KeyboardExtensionViewModel {
+            Mirror(reflecting: controller).children.first { $0.label == "viewModel" }!.value as! KeyboardExtensionViewModel
+        }
+    }
+
+    /// A finger on the glass, as UIKit reports one.
+    private final class Finger: UITouch {
+        var point = CGPoint.zero
+        var time: TimeInterval = 0
+        override var timestamp: TimeInterval { time }
+        override var majorRadius: CGFloat { 12 }
+        override func location(in view: UIView?) -> CGPoint { point }
+    }
+
+    /// The keyboard, up in the test's field.
+    private func showKeyboard(_ change: (inout YapKeyboardPreferences) -> Void = { _ in }) -> Host {
+        var preferences = YapKeyboardPreferences.default
+        preferences.defaultDeckMode = .abc
+        change(&preferences)
+        XCTAssertTrue(store.saveKeyboardPreferences(preferences))
+        let host = Host(store: store)
+        host.controller.viewWillAppear(false)
+        host.layOut()
+        return host
+    }
+
+    private func pump(_ seconds: TimeInterval = 0.02) {
+        RunLoop.main.run(until: Date().addingTimeInterval(seconds))
+    }
+
+    private func wait(_ message: String, until condition: () -> Bool, file: StaticString = #filePath, line: UInt = #line) {
+        let deadline = Date().addingTimeInterval(4)
+        while !condition(), Date() < deadline { pump(0.01) }
+        XCTAssertTrue(condition(), message, file: file, line: line)
+    }
+
+    /// The cursor goes to another field.
+    private func moveTo(_ host: Host, _ change: (TextField) -> Void) {
+        field = TextField()
+        change(field)
+        host.controller.textDidChange(nil)
+        host.layOut()
+    }
+
+    private var clock: TimeInterval = YapKeyboardTypingSession.now()
+
+    /// Puts a finger down, moves it through `path` and lifts it, `duration` later.
+    private func drag(_ deck: YapKeyDeckSurfaceView, through path: [CGPoint], duration: TimeInterval = 0.06) {
+        clock = max(clock + 0.6, YapKeyboardTypingSession.now())
+        let finger = Finger()
+        finger.point = path[0]
+        finger.time = clock
+        deck.touchesBegan([finger], with: nil)
+        for (index, point) in path.enumerated().dropFirst() {
+            finger.point = point
+            finger.time = clock + duration * Double(index) / Double(path.count)
+            deck.touchesMoved([finger], with: nil)
+        }
+        finger.time = clock + duration
+        deck.touchesEnded([finger], with: nil)
+    }
+
+    private func tap(_ deck: YapKeyDeckSurfaceView, _ key: YapKeySpec) {
+        drag(deck, through: [CGPoint(x: key.visualFrame.midX, y: key.visualFrame.midY)])
+    }
+
+    private func tap(_ deck: YapKeyDeckSurfaceView, typing text: String) throws {
+        for character in text {
+            let key = try XCTUnwrap(
+                character == " " ? deck.snapshot.key(.space) : deck.snapshot.key(typing: String(character)), "\(character)"
+            )
+            tap(deck, key)
+        }
+    }
+
+    private func key(_ deck: YapKeyDeckSurfaceView, _ action: YapKeyAction) throws -> YapKeySpec {
+        try XCTUnwrap(deck.snapshot.keys.first { $0.action == action }, action.rawValue)
+    }
+
+    private func flick(_ deck: YapKeyDeckSurfaceView, from point: CGPoint, dx: CGFloat = 0, dy: CGFloat = 0) {
+        drag(deck, through: (0...4).map { CGPoint(x: point.x + dx * CGFloat($0) / 4, y: point.y + dy * CGFloat($0) / 4) })
+    }
+
+    // MARK: - Nothing Changed
+
+    func testAKeyboardNobodyHasChangedIsTheOneItAlwaysWas() throws {
+        let host = showKeyboard()
+        XCTAssertEqual(host.askedHeight, Self.usualHeight)
+        XCTAssertFalse(host.session.isReed)
+        XCTAssertFalse(host.deck.isShowingReed)
+        XCTAssertNil(host.deck.reedView)
+        // The caps and the glyphs, and not one layer more.
+        XCTAssertEqual(host.deck.layer.sublayers?.filter { !($0.delegate is UIView) }.count, 2)
+        XCTAssertEqual(host.deck.palette.craft, .default)
+        XCTAssertEqual(host.deck.palette, YapKeyboardSurfacePalette.resolve(
+            appearance: .default, fallbackIsDark: host.deck.palette.isDark, overSystemBackdrop: true, accessibility: .current
+        ))
+        XCTAssertEqual(host.session.coordinator.letterKeys, .qwerty)
+        XCTAssertEqual(host.deck.snapshot.request.options, .default)
+        XCTAssertEqual(host.deck.alpha, 1)
+        try tap(host.deck, typing: "yap ")
+        XCTAssertEqual(field.text, "yap ")
+        XCTAssertEqual(store.loadKeycapWear(), YapKeycapWear(), "nothing is counted")
+    }
+
+    // MARK: - Reed
+
+    func testReedIsOneRowTallAndAsWideAsTheKeyboard() throws {
+        for width in [390, 393, 402, 440] as [CGFloat] {
+            let host = showKeyboard { $0.customization.fusion.blend = 0.5 }
+            host.layOut(width: width)
+            XCTAssertEqual(host.askedHeight, 108, "\(width)")
+            let bounds = CGRect(x: 0, y: 0, width: width, height: 108)
+            XCTAssertEqual(host.controller.view.frame, bounds)
+            XCTAssertEqual(host.deck.frame, bounds)
+            XCTAssertTrue(host.deck.isShowingReed)
+            let reed = try XCTUnwrap(host.deck.reedView)
+            XCTAssertEqual(reed.frame, bounds)
+            XCTAssertFalse(reed.isHidden)
+
+            // Every letter is over the place it has on the whole deck, and inside the strip.
+            let layout = try XCTUnwrap(host.session.reed.layout)
+            let whole = YapKeyLayoutEngine.layout(YapKeyLayoutRequest(availableWidth: width))
+            for (index, letter) in "abcdefghijklmnopqrstuvwxyz".enumerated() {
+                let key = try XCTUnwrap(whole.key(typing: String(letter)))
+                XCTAssertEqual(layout.letterFrames[index].midX, key.visualFrame.midX, accuracy: 0.01, "\(letter) \(width)")
+                XCTAssertGreaterThan(layout.letterFrames[index].width, 20)
+                XCTAssertTrue(layout.stripFrame.contains(layout.letterFrames[index].insetBy(dx: 0.01, dy: 0.01)), "\(letter)")
+            }
+            // Nothing on the bar is over anything else, the microphone among it.
+            let bar = [layout.lampFrame] + layout.candidateFrames + [host.session.reed.micFrame, layout.deleteFrame]
+            for (left, right) in zip(bar, bar.dropFirst()) { XCTAssertEqual(left.maxX, right.minX, accuracy: 0.01) }
+            XCTAssertEqual(bar.last?.maxX ?? 0, width, accuracy: 0.01)
+            // The strip is Reed's to touch and the microphone is not.
+            XCTAssertTrue(host.deck.point(inside: CGPoint(x: 100, y: 70), with: nil))
+            XCTAssertTrue(host.deck.point(inside: CGPoint(x: layout.deleteFrame.midX, y: 20), with: nil))
+            XCTAssertFalse(host.deck.point(inside: CGPoint(x: host.session.reed.micFrame.midX, y: 20), with: nil))
+        }
+    }
+
+    /// Pulls the bar as the pan recognizer does.
+    private func pull(_ host: Host, by dy: CGFloat) {
+        clock = max(clock + 1, YapKeyboardTypingSession.now())
+        let reed = host.session.reed
+        let id = UInt64(clock * 1_000)
+        reed.touch(id, .began, at: CGPoint(x: 150, y: 20), time: clock)
+        for step in 1...6 {
+            reed.touch(id, .moved, at: CGPoint(x: 150, y: 20 + dy * CGFloat(step) / 6), time: clock + 0.02 * Double(step))
+        }
+        reed.touch(id, .ended, at: CGPoint(x: 150, y: 20 + dy), time: clock + 0.14)
+        host.layOut()
+    }
+
+    func testPullingTheBarGoesDownToReedAndBackUp() throws {
+        let host = showKeyboard()
+        XCTAssertEqual(host.askedHeight, Self.usualHeight)
+        // Not far enough: it springs back.
+        pull(host, by: 20)
+        XCTAssertEqual(host.askedHeight, Self.usualHeight)
+        XCTAssertFalse(host.session.isReed)
+        XCTAssertTrue(CATransform3DIsIdentity(host.deck.layer.sublayerTransform), "nothing of the preview is left")
+
+        pull(host, by: 60)
+        XCTAssertEqual(host.askedHeight, 108)
+        XCTAssertTrue(host.session.isReed)
+        XCTAssertTrue(host.deck.isShowingReed)
+        XCTAssertEqual(host.deck.bounds.size, CGSize(width: Self.width, height: 108))
+        XCTAssertTrue(CATransform3DIsIdentity(host.deck.layer.sublayerTransform))
+        XCTAssertEqual(host.surface.view.alpha, 1)
+
+        pull(host, by: -40)
+        XCTAssertEqual(host.askedHeight, Self.usualHeight)
+        XCTAssertFalse(host.deck.isShowingReed)
+        XCTAssertEqual(host.deck.snapshot.size, CGSize(width: Self.width, height: Self.usualHeight))
+        XCTAssertEqual(host.deck.snapshot.rows.map(\.count), [10, 9, 9, 3])
+        try tap(host.deck, typing: "ok")
+        XCTAssertEqual(field.text, "ok")
+    }
+
+    /// The Studio's switch and the bar are one setting. Where nothing can be saved the keyboard
+    /// remembers by itself.
+    func testAPullIsSavedWithTheStudiosSwitch() {
+        for (mode, whole) in [(YapKeyboardDeckMode.abc, nil), (.voice, 1.0)] as [(YapKeyboardDeckMode, Double?)] {
+            let host = showKeyboard {
+                $0.defaultDeckMode = mode
+                $0.customization.fusion.blend = mode == .abc ? nil : 1
+            }
+            host.viewModel.hasFullAccess = true
+            pull(host, by: 60)
+            XCTAssertEqual(host.askedHeight, 108)
+            wait("Reed is on in the Studio") { self.store.loadKeyboardPreferences().customization.fusion.blend == 0.5 }
+            pull(host, by: -40)
+            XCTAssertEqual(host.askedHeight, Self.usualHeight)
+            wait("and off again") { self.store.loadKeyboardPreferences().customization.fusion.blend == whole }
+            XCTAssertTrue(host.session.isDeckActive, "the letters stay, whichever keyboard is the usual one")
+        }
+        let host = showKeyboard()
+        pull(host, by: 60)
+        XCTAssertNil(store.loadKeyboardPreferences().customization.fusion.blend)
+        let next = Host(store: store)
+        next.controller.viewWillAppear(false)
+        next.layOut()
+        XCTAssertEqual(next.askedHeight, 108)
+        // Switched on and off in the Studio since: that is the last word.
+        store.updateKeyboardPreferences { $0.customization.fusion.blend = 0.5 }
+        pump(0.2)
+        store.updateKeyboardPreferences { $0.customization.fusion.blend = nil }
+        wait("the whole keyboard is back") { next.askedHeight == Self.usualHeight }
+    }
+
+    func testAPullDownFromReedPutsTheKeyboardAway() {
+        let host = showKeyboard { $0.customization.fusion.blend = 0.5 }
+        var asked: [YapReedPosture] = []
+        host.session.reed.onTransition = { asked.append($0) }
+        pull(host, by: 50)
+        XCTAssertEqual(asked, [.dismissed])
+        // It comes back as it was.
+        host.controller.viewWillAppear(false)
+        XCTAssertEqual(host.session.reed.posture, .reed)
+    }
+
+    /// Where every character counts the whole keyboard comes up, Reed cannot be pulled back
+    /// down, and the next ordinary field has Reed again.
+    func testReedMakesWayWhereEveryCharacterCounts() {
+        let host = showKeyboard { $0.customization.fusion.blend = 0.5 }
+        XCTAssertEqual(host.askedHeight, 108)
+        let restricted: [(String, (TextField) -> Void)] = [
+            ("password", { $0.isSecureTextEntry = true }),
+            ("web address", { $0.keyboardType = .URL }),
+            ("email", { $0.keyboardType = .emailAddress }),
+            ("one-time code", { $0.textContentType = .oneTimeCode }),
+            ("number pad", { $0.keyboardType = .numberPad })
+        ]
+        for (name, change) in restricted {
+            moveTo(host, change)
+            XCTAssertEqual(host.askedHeight, Self.usualHeight, name)
+            XCTAssertFalse(host.deck.isShowingReed, name)
+            XCTAssertTrue(host.session.showsExactLamp, name)
+            pull(host, by: 60)
+            XCTAssertEqual(host.askedHeight, Self.usualHeight, "\(name): Reed is no way down from here")
+
+            moveTo(host) { _ in }
+            XCTAssertEqual(host.askedHeight, 108, "after \(name)")
+            XCTAssertTrue(host.deck.isShowingReed, "after \(name)")
+            XCTAssertFalse(host.session.showsExactLamp, "after \(name)")
+        }
+        // Someone who has never had Reed is told of no lamp.
+        let plain = showKeyboard { $0.customization.fusion.blend = nil }
+        moveTo(plain) { $0.isSecureTextEntry = true }
+        XCTAssertFalse(plain.session.showsExactLamp)
+    }
+
+    private func reedTap(_ host: Host, _ word: String) throws {
+        let layout = try XCTUnwrap(host.session.reed.layout)
+        for letter in word {
+            let frame = layout.letterFrames[Int(letter.asciiValue! - 97)]
+            drag(host.deck, through: [CGPoint(x: frame.midX, y: frame.midY)])
+        }
+    }
+
+    func testReedTypesWordsFlicksAndMarks() throws {
+        let host = showKeyboard { $0.customization.fusion.blend = 0.5 }
+        let strip = try XCTUnwrap(host.session.reed.layout).stripFrame
+        let middle = CGPoint(x: strip.midX, y: strip.midY)
+
+        try reedTap(host, "hello")
+        XCTAssertEqual(field.text, "", "a word is not in the text until it is finished")
+        XCTAssertEqual(host.session.reed.candidates.first, "hello")
+        try save(picture: host, "state-reed-typing", when: true)
+        flick(host.deck, from: middle, dx: 40)
+        XCTAssertEqual(field.text, "hello")
+        // The next word brings its own space.
+        try reedTap(host, "there")
+        flick(host.deck, from: middle, dx: 40)
+        XCTAssertEqual(field.text, "hello there")
+        // A comma goes against the word, off the strip of numbers and marks.
+        flick(host.deck, from: middle, dy: 28)
+        XCTAssertEqual(host.session.reed.state?.layer, .numbers)
+        try save(picture: host, "state-reed-numbers", when: true)
+        let comma = try XCTUnwrap(host.session.reed.layout?.symbolKeys.first { $0.output == "," })
+        drag(host.deck, through: [CGPoint(x: comma.frame.midX, y: comma.frame.midY)])
+        XCTAssertEqual(field.text, "hello there,")
+        XCTAssertEqual(host.session.reed.state?.layer, .letters)
+        // A flick to the right with no word under way is a space, and one to the left a word out.
+        flick(host.deck, from: middle, dx: 40)
+        XCTAssertEqual(field.text, "hello there, ")
+        flick(host.deck, from: middle, dx: -34)
+        XCTAssertEqual(field.text, "hello there")
+        flick(host.deck, from: middle, dx: -34)
+        XCTAssertEqual(field.text, "hello ")
+        // Up is Shift.
+        flick(host.deck, from: middle, dy: -28)
+        try reedTap(host, "yes")
+        flick(host.deck, from: middle, dx: 40)
+        XCTAssertEqual(field.text, "hello Yes")
+
+        // The bar: Delete takes back a tap, and a word on it goes in when it is tapped.
+        try reedTap(host, "the")
+        let layout = try XCTUnwrap(host.session.reed.layout)
+        drag(host.deck, through: [CGPoint(x: layout.deleteFrame.midX, y: 20)])
+        XCTAssertEqual(host.session.reed.state?.tapCount, 2)
+        XCTAssertEqual(field.text, "hello Yes")
+        let offered = try XCTUnwrap(host.session.reed.candidates.dropFirst().first)
+        drag(host.deck, through: [CGPoint(x: layout.candidateFrames[1].midX, y: 20)])
+        XCTAssertEqual(field.text, "hello Yes " + offered)
+        XCTAssertFalse(host.session.reed.isComposing)
+    }
+
+    func testHoldingReedOpensTheLoupeAndTheLampMakesEveryTouchExact() throws {
+        let host = showKeyboard { $0.customization.fusion.blend = 0.5 }
+        let layout = try XCTUnwrap(host.session.reed.layout)
+        let point = CGPoint(x: layout.letterFrames[3].midX, y: layout.letterFrames[3].midY)
+        clock = YapKeyboardTypingSession.now()
+        let finger = Finger()
+        finger.point = point
+        finger.time = clock
+        host.deck.touchesBegan([finger], with: nil)
+        XCTAssertNil(host.session.reed.loupe)
+        wait("a finger that rests opens it with no other event") { host.session.reed.loupe != nil }
+        XCTAssertEqual(host.session.reed.loupe?.selected, "d")
+        try save(picture: host, "state-reed-loupe", when: true)
+        finger.point.x += 24
+        finger.time = clock + 0.6
+        host.deck.touchesMoved([finger], with: nil)
+        let next = try XCTUnwrap(host.session.reed.loupe?.selected)
+        XCTAssertNotEqual(next, "d")
+        finger.time = clock + 0.7
+        host.deck.touchesEnded([finger], with: nil)
+        XCTAssertNil(host.session.reed.loupe)
+        XCTAssertEqual(host.session.reed.state?.tapCount, 1)
+        XCTAssertEqual(host.session.reed.candidates.first?.lowercased().first, next, "the pinned letter is certain")
+
+        XCTAssertFalse(host.session.showsExactLamp)
+        drag(host.deck, through: [CGPoint(x: layout.lampFrame.midX, y: 20)])
+        XCTAssertTrue(host.session.showsExactLamp)
+        XCTAssertEqual(host.session.reed.state?.isExactMode, true)
+    }
+
+    func testResettingTheDictionaryForgetsWhereReedsTapsLand() throws {
+        let reeds = YapReedTouchModelStore(containerURL: store.containerURL)
+        try reeds.record(
+            (0..<30).map { _ in YapReedTouch(letter: "e", offset: YapThumbDrift(dx: 0.2, dy: 0.1)) }, profile: .thumb
+        )
+        XCTAssertFalse(try reeds.load().isNeutral)
+        let host = showKeyboard { $0.customization.fusion.blend = 0.5 }
+        wait("it reads what it learned") { !host.session.reed.touchModel.isNeutral }
+        // With the keyboard up.
+        store.updateKeyboardPreferences { $0 = $0.resettingDictionary() }
+        wait("the model in memory goes") { host.session.reed.touchModel.isNeutral }
+        wait("and the one on disk") { (try? reeds.load().isNeutral) == true }
+
+        // And while none was up to hear of it.
+        try reeds.record([YapReedTouch(letter: "e", offset: YapThumbDrift(dx: 0.2, dy: 0.1))], profile: .thumb)
+        host.controller.viewWillDisappear(false)
+        store.updateKeyboardPreferences { $0 = $0.resettingDictionary() }
+        let next = Host(store: store)
+        withExtendedLifetime(next) { wait("the next keyboard sees to it") { (try? reeds.load().isNeutral) == true } }
+    }
+
+    func testReedWearsEveryThemeAndHardware() throws {
+        for theme in YapKeyboardThemeID.allCases {
+            for deck in YapHardwareDeckStyle.allCases {
+                let host = showKeyboard {
+                    $0.customization.fusion.blend = 0.5
+                    $0.themeID = theme
+                }
+                host.deck.hardwareStyle = deck
+                let reed = try XCTUnwrap(host.deck.reedView, theme.rawValue)
+                XCTAssertEqual(reed.palette.theme.themeID, theme)
+                XCTAssertEqual(reed.bounds.size, CGSize(width: Self.width, height: 108))
+                try save(picture: host, "reed-\(theme.rawValue)-\(deck.rawValue)", when: deck == .teComposer || theme.isGlass)
+            }
+        }
+    }
+
+    // MARK: - Layouts, Rows and Keys That Act
+
+    func testAnotherLayoutIsDrawnTypedAndCorrectedOn() throws {
+        for alpha in YapKeyboardAlphaLayout.allCases where alpha != .qwerty {
+            let host = showKeyboard {
+                $0.customization.layout.alphaLayout = alpha
+                $0.customization.layout.extraRows = [.programmer]
+                $0.autoCorrection = false
+            }
+            let deck = host.deck
+            let taller = YapKeyLayoutEngine.preferredHeight(
+                availableWidth: Self.width, isCompactLandscape: false, options: YapKeyLayoutOptions(extraRows: [.programmer])
+            )
+            XCTAssertEqual(host.askedHeight, taller, alpha.title)
+            XCTAssertGreaterThan(taller, Self.usualHeight)
+            XCTAssertEqual(deck.snapshot.rows.count, 5, alpha.title)
+            XCTAssertEqual(deck.snapshot.rows[1].map(\.rawValue), alpha.rows[0].map { "key:" + $0 }, alpha.title)
+            for key in deck.snapshot.keys {
+                XCTAssertGreaterThan(key.visualFrame.width, 10, "\(alpha.title) \(key.id)")
+                XCTAssertTrue(deck.bounds.contains(key.visualFrame), "\(alpha.title) \(key.id)")
+            }
+            // Autocorrect goes by these letters, where they are.
+            XCTAssertEqual(host.session.coordinator.letterKeys, YapLetterKeyMap(snapshot: deck.snapshot), alpha.title)
+            XCTAssertNotEqual(host.session.coordinator.letterKeys, .qwerty, alpha.title)
+            field.before = ""
+            try tap(deck, typing: "arst{")
+            XCTAssertEqual(field.text, "arst{", alpha.title)
+            try save(picture: host, "layout-\(alpha.rawValue)", when: true)
+        }
+        // Back on QWERTY it goes by what it always has.
+        let host = showKeyboard()
+        XCTAssertEqual(host.session.coordinator.letterKeys, .qwerty)
+    }
+
+    func testASplitDeckAndOneBentToTheThumbAreTypedOn() throws {
+        // A Pro Max: anything narrower keeps its deck whole.
+        let split = showKeyboard {
+            $0.customization.layout.splitsDeck = true
+            $0.autoCorrection = false
+        }
+        XCTAssertNil(split.deck.snapshot.key(.mic))
+        split.layOut(width: 440)
+        XCTAssertNotNil(split.deck.snapshot.key(.mic), "the dictation pad between the halves")
+        try tap(split.deck, typing: "qp")
+        XCTAssertEqual(field.text, "qp")
+        try save(picture: split, "state-split", when: true)
+
+        // A right thumb, swept once across the deck.
+        var sweep: [CGPoint] = []
+        for degrees in stride(from: 200.0, through: 260.0, by: 5) {
+            let angle: Double = degrees * Double.pi / 180
+            sweep.append(CGPoint(x: 380 + 300 * cos(angle), y: 420 + 300 * sin(angle)))
+        }
+        let arc = try XCTUnwrap(YapThumbArcGeometry(samples: sweep, deckWidth: Self.width))
+        field = TextField()
+        let bent = showKeyboard {
+            $0.customization.layout.thumbArc = arc
+            $0.autoCorrection = false
+        }
+        XCTAssertGreaterThan(bent.askedHeight, Self.usualHeight, "room for the letters to bend")
+        let q = try XCTUnwrap(bent.deck.snapshot.key(typing: "q")), p = try XCTUnwrap(bent.deck.snapshot.key(typing: "p"))
+        XCTAssertGreaterThan(q.visualFrame.minY, p.visualFrame.minY + 4)
+        for key in bent.deck.snapshot.keys { XCTAssertTrue(bent.deck.bounds.contains(key.visualFrame), "\(key.id)") }
+        try tap(bent.deck, typing: "qp")
+        XCTAssertEqual(field.text, "qp")
+        try save(picture: bent, "state-arc", when: true)
+    }
+
+    func testChangingTheLayoutWhileUpMovesTheLettersAutocorrectGoesBy() {
+        let host = showKeyboard()
+        store.updateKeyboardPreferences { $0.customization.layout.alphaLayout = .colemakDH }
+        wait("the setting arrives") { host.session.settings.customization.layout.alphaLayout == .colemakDH }
+        host.layOut()
+        XCTAssertEqual(host.session.coordinator.letterKeys, YapLetterKeyMap(snapshot: host.deck.snapshot))
+        XCTAssertEqual(host.deck.snapshot.rows.map(\.count), [10, 10, 9, 3])
+    }
+
+    func testKeysThatActMoveTheCursorIndentAndUndo() throws {
+        let host = showKeyboard {
+            $0.customization.layout.extraRows = [.terminal]
+            $0.customization.layout.rightOfSpace = .undo
+            $0.autoCorrection = false
+        }
+        let deck = host.deck
+        for action in [YapKeyAction.escape, .tab, .control, .arrowLeft, .arrowRight, .arrowUp, .arrowDown, .undo] {
+            let spec = try key(deck, action)
+            XCTAssertEqual(spec.role, .blank)
+            XCTAssertTrue(deck.bounds.contains(spec.visualFrame), action.rawValue)
+        }
+        try save(picture: host, "state-terminal", when: true)
+        // Each has a keycap, and VoiceOver finds it.
+        XCTAssertEqual(deck.accessibilityElements?.count, deck.snapshot.keys.count)
+
+        try tap(deck, typing: "ab")
+        tap(deck, try key(deck, .arrowLeft))
+        XCTAssertEqual([field.before, field.after], ["a", "b"])
+        try tap(deck, typing: "x")
+        XCTAssertEqual(field.text, "axb")
+        tap(deck, try key(deck, .arrowRight))
+        XCTAssertEqual(field.after, "")
+        tap(deck, try key(deck, .tab))
+        XCTAssertEqual(field.text, "axb\t")
+
+        field.before = "one\nthree"
+        field.after = "\nfour"
+        host.controller.selectionDidChange(nil)
+        tap(deck, try key(deck, .arrowUp))
+        XCTAssertEqual(field.before, "one")
+        tap(deck, try key(deck, .arrowDown))
+        XCTAssertEqual(field.before, "one\nthr")
+
+        // Undo takes back what was typed.
+        moveTo(host) { _ in }
+        try tap(deck, typing: "hi")
+        XCTAssertEqual(field.text, "hi")
+        XCTAssertTrue(host.session.studio.canUndo)
+        tap(deck, try key(deck, .undo))
+        XCTAssertEqual(field.text, "")
+        host.session.studio.redo()
+        XCTAssertEqual(field.text, "hi")
+
+        // A terminal is sent the keys themselves.
+        moveTo(host) {
+            $0.keyboardType = .asciiCapable
+            $0.autocorrectionType = .no
+            $0.spellCheckingType = .no
+        }
+        tap(deck, try key(deck, .arrowUp))
+        tap(deck, try key(deck, .escape))
+        tap(deck, try key(deck, .control))
+        XCTAssertEqual(host.session.studio.control.state, .once)
+        try tap(deck, typing: "c")
+        XCTAssertEqual(field.text, "\u{1B}[A\u{1B}\u{3}")
+        XCTAssertEqual(host.session.studio.control.state, .off)
+    }
+
+    func testTheRadialKeyTypesWhatTheFingerSlidesTo() throws {
+        let host = showKeyboard { $0.customization.layout.leftOfSpace = .radialPunctuation }
+        let spec = try key(host.deck, .radialPunctuation)
+        let point = CGPoint(x: spec.visualFrame.midX, y: spec.visualFrame.midY)
+        host.deck.overlay?.showWheel(YapRadialWheel(keyFrame: spec.visualFrame, key: .default, selection: .sector(1)))
+        try save(picture: host, "state-wheel", when: true)
+        host.deck.overlay?.showWheel(nil)
+        try tap(host.deck, typing: "yes")
+        tap(host.deck, spec)
+        XCTAssertEqual(field.text, "yes.")
+        flick(host.deck, from: point, dy: -40)
+        XCTAssertEqual(field.text, "yes.?")
+        // As far as this it is not wanted.
+        flick(host.deck, from: point, dy: -140)
+        XCTAssertEqual(field.text, "yes.?")
+    }
+
+    /// The number row is saved apart from the Studio's layout, with the keyboard's ergonomics.
+    func testTheNumberRowIsOnTheFirstFrame() throws {
+        try store.updateKeyboardPowerPackPreferences { $0.ergonomics.showsNumberRow = true }
+        let host = showKeyboard()
+        XCTAssertGreaterThan(host.askedHeight, Self.usualHeight)
+        XCTAssertEqual(host.deck.snapshot.rows.first?.count, 10)
+        try tap(host.deck, typing: "a1")
+        XCTAssertEqual(field.text, "a1")
+        // Not over a keypad, and gone when it is switched off.
+        moveTo(host) { $0.keyboardType = .numberPad }
+        XCTAssertEqual(host.askedHeight, Self.usualHeight)
+        moveTo(host) { _ in }
+        try store.updateKeyboardPowerPackPreferences { $0.ergonomics.showsNumberRow = false }
+        wait("the row goes") { host.askedHeight == Self.usualHeight }
+    }
+
+    // MARK: - Keycap Craft
+
+    func testEveryKeycapOfTheStudioIsDrawnWhole() throws {
+        var crafts: [(String, YapKeycapCraftConfig)] = []
+        for profile in YapKeycapProfile.allCases {
+            for legend in YapLegendStyle.allCases {
+                crafts.append(("\(profile.rawValue)-\(legend.rawValue)", YapKeycapCraftConfig(profile: profile, legendStyle: legend)))
+            }
+        }
+        for font in YapLegendFontPack.allCases { crafts.append((font.rawValue, YapKeycapCraftConfig(legendFont: font))) }
+        crafts.append(("everything", YapKeycapCraftConfig(
+            legendFont: .rounded, subLegends: .always, caseBehavior: .smallCaps, rowSculpt: .cherry,
+            artisans: YapArtisanKeys(return: .knurledBrass, space: .resin, mic: .shutterButton),
+            accents: YapEditionAccents(action: YapAccentTint(0xE5342B), delete: YapAccentTint(0x1F82F2)),
+            reactiveInk: .lampAfterglow, underglow: YapUnderglow(isEnabled: true), seams: YapSeamTuning(keyGap: 3, cornerRadius: 12),
+            spacebar: YapEngravedSpacebar(mode: .customText, text: "yap"), callout: .nixie, patinaEnabled: true
+        )))
+        for theme in [YapKeyboardThemeID.systemGlass, .phantomGlass, .bramsOrange] {
+            for (name, craft) in crafts {
+                let host = showKeyboard {
+                    $0.themeID = theme
+                    $0.customization.craft = craft
+                }
+                let deck = host.deck, label = "\(theme.rawValue) \(name)"
+                XCTAssertEqual(deck.palette.craft, craft, label)
+                XCTAssertEqual(deck.palette.theme.themeID, theme, "\(label): the theme is what it says without a colorway")
+                if let profile = craft.profile { XCTAssertEqual(deck.palette.surfaceStyle, profile.surface, label) }
+                let caps = (deck.layer.sublayers ?? []).first { ($0.sublayers?.count ?? 0) >= deck.snapshot.keys.count }
+                for cap in try XCTUnwrap(caps?.sublayers, label) where !cap.isHidden {
+                    XCTAssertGreaterThan(cap.frame.width, 5, label)
+                    XCTAssertGreaterThan(cap.frame.height, 5, label)
+                }
+                field.before = ""
+                try tap(deck, typing: "a ")
+                XCTAssertEqual(field.text.lowercased(), "a ", label)
+                try save(picture: host, "craft-\(theme.rawValue)-\(name)", when: name == "everything" || name.hasSuffix("sidePrint"))
+            }
+        }
+    }
+
+    func testWearIsCountedKeptAndForgotten() throws {
+        let host = showKeyboard { $0.customization.craft.patinaEnabled = true }
+        host.session.drawers.hasStorage = true
+        try tap(host.deck, typing: "see")
+        host.controller.viewWillDisappear(false)
+        wait("it is saved as the keyboard goes") { self.store.loadKeycapWear().patina.counts["e"] == 2 }
+        XCTAssertEqual(store.loadKeycapWear().patina.counts["s"], 1)
+        // Nothing of a password's.
+        host.controller.viewWillAppear(false)
+        host.session.drawers.hasStorage = true
+        moveTo(host) { $0.isSecureTextEntry = true }
+        try tap(host.deck, typing: "zz")
+        XCTAssertNil(host.session.studio.wear.patina.counts["z"])
+        store.updateKeyboardPreferences { $0 = $0.resettingDictionary() }
+        wait("a reset puts new keycaps on") { self.store.loadKeycapWear().patina.counts.isEmpty }
+    }
+
+    // MARK: - The Bar
+
+    func testTheBarAsTheUserArrangedItFitsAndKeepsTheMicrophone() throws {
+        var everything = YapCommandBarLayout()
+        for module in YapCommandBarModule.allCases { everything.set(module, isOn: true) }
+        everything.move(.mic, to: 8)
+        var few = YapCommandBarLayout()
+        few.set(.toneDial, isOn: true)
+        few.set(.catchUp, isOn: false)
+        for (name, bar) in [("everything", everything), ("few", few)] {
+            for width in [320, 390, 402, 440] as [CGFloat] {
+                let host = showKeyboard { $0.customization.commandBar = bar }
+                host.layOut(width: width)
+                pump(0.1)
+                host.layOut(width: width)
+                pump(0.05)
+                let barSize = CGSize(width: width - 40, height: 44)
+                let places = bar.placements(in: .init(canUndo: true, hasMathResult: true, hasClipboard: true), size: barSize)
+                XCTAssertTrue(places.contains { $0.module == .mic }, "\(name) \(width)")
+                for (left, right) in zip(places, places.dropFirst()) {
+                    XCTAssertLessThanOrEqual(left.frame.maxX, right.frame.minX, "\(name) \(width)")
+                }
+                for place in places {
+                    XCTAssertGreaterThan(place.frame.width, 30, "\(name) \(width) \(place.module)")
+                    XCTAssertLessThanOrEqual(place.frame.maxX, barSize.width + 0.5, "\(name) \(width) \(place.module)")
+                }
+                let mic = host.session.barMicFrame
+                XCTAssertFalse(mic.isNull, "\(name) \(width): the microphone is up")
+                XCTAssertGreaterThan(mic.width, 30, "\(name) \(width)")
+                XCTAssertTrue(CGRect(x: -6, y: 0, width: width + 12, height: 46).contains(mic), "\(name) \(width) \(mic)")
+                try save(picture: host, "bar-\(name)-\(Int(width))", when: width == 402 || width == 320)
+            }
+        }
+    }
+
+    func testAnArrangedBarOffersPillsAnswersAndUndo() throws {
+        var bar = YapCommandBarLayout()
+        bar.set(.mathResult, isOn: true)
+        bar.set(.tapeUndo, isOn: true)
+        let host = showKeyboard { $0.customization.commandBar = bar }
+        let studio = host.session.studio
+        try tap(host.deck, typing: "a")
+        XCTAssertNil(studio.mathResult)
+        moveTo(host) { $0.before = "12*3=" }
+        XCTAssertEqual(studio.mathResult, "36")
+        studio.insertMathResult()
+        XCTAssertEqual(field.text, "12*3=36")
+
+        field.selected = "loud"
+        host.controller.selectionDidChange(nil)
+        XCTAssertEqual(studio.selection, "loud")
+        try save(picture: host, "state-pills", when: true)
+        studio.perform(.bold)
+        XCTAssertEqual(field.text, "12*3=36**loud**")
+        host.controller.selectionDidChange(nil)
+        XCTAssertNil(studio.selection)
+        // A bar nobody arranged asks the app for no selection.
+        let plain = showKeyboard()
+        field.selected = "loud"
+        plain.controller.selectionDidChange(nil)
+        XCTAssertNil(plain.session.studio.selection)
+    }
+
+    // MARK: - Gestures
+
+    func testMappedGesturesDoWhatTheyAreMappedTo() throws {
+        let host = showKeyboard {
+            $0.customization.gestures = .suggested
+            $0.autoCorrection = false
+        }
+        let deck = host.deck
+        func middle(_ id: YapKeyID) throws -> CGPoint {
+            let frame = try XCTUnwrap(deck.snapshot.key(id)).visualFrame
+            return CGPoint(x: frame.midX, y: frame.midY)
+        }
+        field.before = "First one. Second one"
+        host.controller.textDidChange(nil)
+        flick(deck, from: try middle(.delete), dy: -40)
+        XCTAssertEqual(field.text, "First one. ", "a flick up on Delete takes out the sentence and no letter besides")
+        flick(deck, from: try middle(.delete), dy: 30)
+        XCTAssertEqual(field.text, "First one. Second one", "and one down brings it back")
+
+        moveTo(host) { $0.returnKeyType = .send }
+        try tap(deck, typing: "a")
+        flick(deck, from: try middle(.return), dy: -40)
+        XCTAssertEqual(field.text, "a\u{2028}", "a new line where Return sends")
+
+        // Without a map the same flicks are what they always were.
+        let plain = showKeyboard()
+        field = TextField()
+        field.before = "One. Two"
+        plain.controller.textDidChange(nil)
+        drag(plain.deck, through: [try middle(.delete), CGPoint(x: try middle(.delete).x, y: try middle(.delete).y - 40)])
+        XCTAssertEqual(field.text, "One. Tw")
+    }
+
+    func testTwoFingersTapToUndoAndTwoQuickLettersAreStillLetters() throws {
+        let host = showKeyboard {
+            $0.customization.gestures[.twoFingerTap] = .undo
+            $0.autoCorrection = false
+        }
+        let deck = host.deck
+        func fingers(_ keys: [String], apart: TimeInterval, held: TimeInterval) throws {
+            clock = max(clock + 1, YapKeyboardTypingSession.now())
+            let pair = try keys.enumerated().map { index, output -> Finger in
+                let finger = Finger(), frame = try XCTUnwrap(deck.snapshot.key(typing: output)).visualFrame
+                finger.point = CGPoint(x: frame.midX, y: frame.midY)
+                finger.time = clock + apart * Double(index)
+                deck.touchesBegan([finger], with: nil)
+                return finger
+            }
+            for (index, finger) in pair.enumerated() {
+                finger.time = clock + held + 0.01 * Double(index)
+                deck.touchesEnded([finger], with: nil)
+            }
+        }
+        try tap(deck, typing: "cat")
+        // Landed as one, but held too long for a tap: two letters, in the order they came down.
+        try fingers(["o", "k"], apart: 0.03, held: 0.4)
+        XCTAssertEqual(field.text, "catok")
+        // Ordinary quick typing.
+        try fingers(["g", "h"], apart: 0.09, held: 0.15)
+        XCTAssertEqual(field.text, "catokgh")
+        try fingers(["d", "l"], apart: 0.02, held: 0.1)
+        XCTAssertEqual(field.text, "", "Undo takes back what was typed")
+    }
+
+    func testSpaceLeadsToWhatALetterStandsFor() throws {
+        let host = showKeyboard {
+            $0.customization.spaceLeader = YapSpaceLeaderConfig(isEnabled: true, bindings: ["a": .address], address: "1 Yap Street")
+        }
+        let deck = host.deck
+        let space = try XCTUnwrap(deck.snapshot.key(.space)).visualFrame, a = try XCTUnwrap(deck.snapshot.key(typing: "a")).visualFrame
+        let start = CGPoint(x: space.midX, y: space.midY)
+        clock = max(clock + 1, YapKeyboardTypingSession.now())
+        let finger = Finger()
+        finger.point = start
+        finger.time = clock
+        deck.touchesBegan([finger], with: nil)
+        for (step, point) in [CGPoint(x: space.midX, y: space.minY - 14), CGPoint(x: a.midX, y: a.midY)].enumerated() {
+            finger.point = point
+            finger.time = clock + 0.25 + 0.05 * Double(step)
+            deck.touchesMoved([finger], with: nil)
+        }
+        finger.time = clock + 0.4
+        deck.touchesEnded([finger], with: nil)
+        XCTAssertEqual(field.text, "1 Yap Street")
+        try tap(deck, typing: " ")
+        XCTAssertEqual(field.text, "1 Yap Street ", "a tap on Space is still a space")
+    }
+
+    // MARK: - Fields
+
+    func testAFieldTakesTheProfileOfItsKindAndRemembersOne() throws {
+        let host = showKeyboard { $0.customization.fields.returnKeyProfiles = true }
+        XCTAssertTrue(host.session.settings.autoCapitalization)
+        moveTo(host) { $0.returnKeyType = .send }
+        XCTAssertFalse(host.session.settings.autoCapitalization, "a chat is relaxed")
+        XCTAssertFalse(host.session.settings.doubleSpacePeriod)
+        XCTAssertTrue(store.loadKeyboardPreferences().autoCapitalization, "and the user's own setting stands")
+        moveTo(host) { _ in }
+        XCTAssertTrue(host.session.settings.autoCapitalization)
+
+        // "Remember for fields like this": the brackets come with it, and the height with those.
+        host.session.drawers.hasStorage = true
+        moveTo(host) { $0.keyboardType = .asciiCapable }
+        XCTAssertEqual(host.askedHeight, Self.usualHeight)
+        host.session.studio.toggle(.fieldProfile)
+        try save(picture: host, "state-field-profile", when: true)
+        XCTAssertTrue(host.session.studio.remember(.code))
+        host.controller.viewWillLayoutSubviews()
+        XCTAssertGreaterThan(host.askedHeight, Self.usualHeight)
+        XCTAssertFalse(host.session.settings.autoCorrection)
+        XCTAssertEqual(host.session.studio.rememberedChoice, .code)
+        wait("it is saved") { self.store.loadFieldProfiles().count == 1 }
+        moveTo(host) { _ in }
+        XCTAssertEqual(host.askedHeight, Self.usualHeight)
+        // Another keyboard, another day.
+        field = TextField()
+        field.keyboardType = .asciiCapable
+        let next = Host(store: store)
+        next.controller.viewWillAppear(false)
+        wait("the next keyboard knows it") { next.session.settings.autoCorrection == false }
+
+        // Learning, and never anything of a password.
+        XCTAssertEqual(next.session.studio.profile?.learning, .active)
+        next.session.studio.toggleLearning()
+        XCTAssertEqual(next.session.studio.profile?.learning, .paused)
+        XCTAssertFalse(next.session.recentWriting.isLearningEnabled)
+        moveTo(next) { $0.isSecureTextEntry = true }
+        XCTAssertEqual(next.session.studio.profile?.learning, .off)
+        XCTAssertFalse(next.session.studio.remember(.code))
+    }
+
+    func testNotesInAMeetingAreAList() throws {
+        store.setMeetingActive(true, now: Date().addingTimeInterval(-754))
+        let host = showKeyboard {
+            $0.customization.fields.meetingNotesProfile = true
+            $0.autoCorrection = false
+        }
+        wait("it hears of the meeting") { host.session.studio.profile?.isTakingMeetingNotes == true }
+        host.layOut()
+        try tap(host.deck, typing: "hi")
+        XCTAssertEqual(field.text, "• hi")
+        tap(host.deck, try XCTUnwrap(host.deck.snapshot.key(.return)))
+        XCTAssertEqual(field.text, "• hi\n• ")
+        tap(host.deck, try key(host.deck, .timestamp))
+        XCTAssertTrue(field.text.hasPrefix("• hi\n• [12:3"), field.text)
+    }
+
+    func testTheSafelightTurnsEverythingRed() throws {
+        let host = showKeyboard {
+            $0.customization.fields.darkroom = YapDarkroomSchedule(isEnabled: true, startMinute: 0, endMinute: 0, requiresDarkAppearance: false)
+        }
+        let palette = host.deck.palette
+        for color in [palette.keyFill, palette.functionFill, palette.label, palette.actionFill, palette.spaceFill] {
+            let color = YapThemeColor(color)
+            XCTAssertLessThanOrEqual(color.green, 0.07)
+            XCTAssertEqual(color.blue, 0)
+        }
+        let label = YapThemeColor(palette.label), key = YapThemeColor(palette.keyFill)
+        XCTAssertGreaterThan(
+            label.contrast(against: key.composited(over: YapKeyboardSurfacePalette.safelightTray)), 3, "and it can be read"
+        )
+        try save(picture: host, "safelight", when: true)
+    }
+
+    // MARK: - Voice
+
+    func testADictationIsTidiedChosenFromAndHeldAsTheUserSet() throws {
+        let host = showKeyboard {
+            $0.customization.fusion.tone = .bullets
+            $0.customization.fusion.modifiers.isEnabled = true
+            $0.customization.fusion.speakToPick = true
+        }
+        let studio = host.session.studio
+        XCTAssertEqual(studio.receive("Buy milk. Call Sam."), .insert("• Buy milk.\n• Call Sam."))
+        studio.dial(.verbatim)
+        XCTAssertEqual(studio.receive("um buy milk"), .insert("um buy milk"))
+        studio.voiceKeyHeld(.shift)
+        XCTAssertEqual(studio.receive("the quick fox"), .insert("The Quick Fox"))
+        XCTAssertEqual(studio.receive("the quick fox"), .insert("the quick fox"), "it was for that one alone")
+
+        // A swiped word has others on the bar: said, the other takes its place.
+        host.session.reedWord(["their", "there", "theme"], now: YapKeyboardTypingSession.now())
+        XCTAssertEqual(host.session.quickType.slots.compactMap { $0?.text }, ["their", "there", "theme"])
+        XCTAssertEqual(studio.receive("the third one"), .taken)
+        XCTAssertEqual(field.text.lowercased(), "theme")
+    }
+
+    func testAProofStripHoldsADictationUntilItIsFlickedIn() {
+        let host = showKeyboard { $0.customization.fusion.landing = .proofStrip }
+        let studio = host.session.studio
+        XCTAssertEqual(studio.receive("see you their"), .taken)
+        XCTAssertEqual(field.text, "")
+        try? save(picture: host, "state-proof", when: true)
+        studio.tapProofWord(2)
+        studio.replaceProofWord(with: "there")
+        XCTAssertEqual(studio.proof.text, "see you there")
+        studio.flickProof(dx: -40, dy: 0)
+        XCTAssertEqual(studio.proof.state, .empty)
+        studio.restoreProof()
+        studio.flickProof(dx: 0, dy: 40)
+        XCTAssertEqual(field.text, "see you there ")
+        // It belongs to the field it was asked for in.
+        _ = studio.receive("another")
+        moveTo(host) { _ in }
+        XCTAssertEqual(studio.proof.state, .empty)
+    }
+
+    func testADictationLandsAWordAtATimeAndIsOneToUndo() {
+        let host = showKeyboard { $0.customization.fusion.landing = .wordByWordTick }
+        XCTAssertEqual(host.viewModel.insertText?("one two three four "), true)
+        XCTAssertNotEqual(field.text, "one two three four ")
+        wait("all of it lands") { self.field.text == "one two three four " }
+        pump(0.1)
+        XCTAssertTrue(host.viewModel.canUndo)
+        // Half way there, the keyboard leaves: nothing is lost.
+        _ = host.viewModel.insertText?("five six seven ")
+        host.controller.viewWillDisappear(false)
+        XCTAssertEqual(field.text, "one two three four five six seven ")
+    }
+
+    func testSwitchVoicesAreHushedAndHeardWhereTheKeyIs() throws {
+        let conditions = YapKeySoundGate.Conditions(isRecordingMeeting: true)
+        let host = showKeyboard { $0.customization.switchVoice.isEnabled = true }
+        let feedback = host.session.feedback
+        XCTAssertTrue(YapKeySoundGate.isAudible(feedback.settings.customization.switchVoice, in: feedback.conditions))
+        host.session.voicePhase = .listening(hold: false)
+        XCTAssertFalse(YapKeySoundGate.isAudible(feedback.settings.customization.switchVoice, in: feedback.conditions))
+        host.session.voicePhase = .ready
+        feedback.conditions = conditions
+        XCTAssertFalse(YapKeySoundGate.isAudible(feedback.settings.customization.switchVoice, in: feedback.conditions))
+
+        // The file a stroke is played from: stereo, as long as the stroke, and louder on the
+        // side its key is.
+        let engine = YapKeySwitchAudioEngine()
+        let sound = try XCTUnwrap(engine.sound(
+            zone: .alphas, stroke: .down, pack: .classic, config: YapKeySwitchVoiceConfig(isEnabled: true), x: -1
+        ))
+        let wav = [UInt8](YapKeySwitchPlayer.wav(sound))
+        XCTAssertEqual(wav.count, 44 + sound.left.count * 4)
+        XCTAssertEqual(String(decoding: wav.prefix(4), as: UTF8.self), "RIFF")
+        XCTAssertEqual(wav[22], 2)
+        func loudest(_ channel: Int) -> Int {
+            stride(from: 44 + channel * 2, to: wav.count, by: 4).map { abs(Int(Int16(bitPattern: UInt16(wav[$0]) | UInt16(wav[$0 + 1]) << 8))) }.max() ?? 0
+        }
+        XCTAssertGreaterThan(loudest(0), loudest(1))
+        XCTAssertGreaterThan(loudest(1), 0)
+    }
+
+    // MARK: - A Shortcut's or a Focus's Profile
+
+    func testAProfileIsLaidOverTheUsersSettingsAndRunsOut() throws {
+        let host = showKeyboard { $0.themeID = .nordicSlate }
+        let saved = store.loadKeyboardPreferences()
+        let overrides = YapKeyboardProfileOverrideStore(store: store)
+        XCTAssertEqual(host.askedHeight, Self.usualHeight)
+
+        // Set while the keyboard was away: it is on the first frame of the next time it is up.
+        host.controller.viewWillDisappear(false)
+        try overrides.set(YapKeyboardProfileOverride(presetID: .programmer), from: .shortcuts)
+        host.controller.viewWillAppear(false)
+        host.layOut()
+        XCTAssertGreaterThan(host.askedHeight, Self.usualHeight)
+        XCTAssertNotNil(host.deck.snapshot.key(typing: "{"))
+        XCTAssertFalse(host.session.settings.autoCorrection)
+        XCTAssertEqual(host.deck.palette.theme.themeID, .nordicSlate, "what it says nothing of stays")
+        XCTAssertEqual(store.loadKeyboardPreferences(), saved, "nothing of it is saved with the user's own")
+
+        // Another, heard of while it is up, for a second.
+        try overrides.set(
+            YapKeyboardProfileOverride(presetID: .reedCompact, expiresAt: Date().addingTimeInterval(1), hushKeySounds: true),
+            from: .shortcuts
+        )
+        wait("it is told of") { host.askedHeight == 108 }
+        host.layOut()
+        XCTAssertTrue(host.deck.isShowingReed)
+        XCTAssertFalse(host.session.settings.keyboardClicks)
+        XCTAssertEqual(store.loadKeyboardPreferences(), saved)
+        // Nobody posts anything when it runs out.
+        wait("it ends by itself") { host.askedHeight == Self.usualHeight }
+        host.layOut()
+        XCTAssertFalse(host.deck.isShowingReed)
+        XCTAssertTrue(host.session.settings.keyboardClicks)
+        XCTAssertTrue(host.session.settings.autoCorrection)
+        XCTAssertNil(host.viewModel.profileOverride)
+    }
+
+    func testAProfileThatRanOutWhileTheKeyboardWasAwayIsNotOnItsFirstFrame() throws {
+        let overrides = YapKeyboardProfileOverrideStore(store: store)
+        try overrides.set(
+            YapKeyboardProfileOverride(presetID: .reedCompact, expiresAt: Date().addingTimeInterval(0.6)), from: .focusFilter
+        )
+        let host = showKeyboard()
+        XCTAssertEqual(host.askedHeight, 108)
+        host.controller.viewWillDisappear(false)
+        pump(0.8)
+        host.controller.viewWillAppear(false)
+        XCTAssertEqual(host.askedHeight, Self.usualHeight, "at once, with no layout in between")
+        XCTAssertEqual(host.viewModel.keyboardPreferences, store.loadKeyboardPreferences())
+    }
+
+    func testEachPresetDoesWhatItIsCalled() {
+        var user = YapKeyboardPreferences.default
+        user.defaultDeckMode = .abc
+        user.customization.switchVoice.isEnabled = true
+        func under(_ preset: YapKeyboardProfilePresetID) -> YapKeyboardPreferences {
+            YapKeyboardProfileOverride(presetID: preset).applied(to: user).followingBlend
+        }
+        XCTAssertEqual(under(.default), user)
+        XCTAssertTrue(under(.reedCompact).startsInReed)
+        XCTAssertEqual(under(.voiceFirst).defaultDeckMode, .voice)
+        XCTAssertFalse(under(.focusSilent).keyboardClicks)
+        XCTAssertFalse(under(.focusSilent).customization.switchVoice.isEnabled)
+        XCTAssertTrue(under(.darkroomNight).customization.fields.darkroom.isActive(at: Date(), isDark: false))
+        XCTAssertTrue(under(.meetingNotes).customization.fields.meetingNotesProfile)
+        XCTAssertFalse(under(.meetingNotes).keyboardClicks)
+        XCTAssertEqual(under(.programmer).customization.layout.extraRows, [.programmer])
+        // What the override says for itself goes before its preset.
+        let loud = YapKeyboardProfileOverride(presetID: .focusSilent, hushKeySounds: false, darkroomEnabled: true, preferReed: true)
+            .applied(to: user)
+        XCTAssertTrue(loud.keyboardClicks)
+        XCTAssertTrue(loud.customization.fields.darkroom.isEnabled)
+        XCTAssertTrue(loud.startsInReed)
+    }
+
+    // MARK: - Pictures
+
+    /// Saves the keyboard as it is drawn to the folder `YAP_KEYBOARD_TESTS_PICTURES` names, for
+    /// someone to look at. Without one it does nothing.
+    private func save(picture host: Host, _ name: String, when wanted: Bool) throws {
+        guard wanted, let folder = ProcessInfo.processInfo.environment["YAP_KEYBOARD_TESTS_PICTURES"], !folder.isEmpty else { return }
+        pump(0.05)
+        host.container.layoutIfNeeded()
+        let size = host.container.bounds.size
+        let isDark = host.deck.palette.isDark
+        let image = UIGraphicsImageRenderer(size: size).image { context in
+            UIColor(YapKeyboardThemeVariant.systemBackdrop(isDark: isDark)).setFill()
+            context.fill(CGRect(origin: .zero, size: size))
+            host.container.layer.render(in: context.cgContext)
+        }
+        try image.pngData()?.write(to: URL(fileURLWithPath: folder).appendingPathComponent(name + ".png"))
+    }
+}

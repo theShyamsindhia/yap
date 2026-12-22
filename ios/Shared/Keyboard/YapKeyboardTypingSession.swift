@@ -19,6 +19,8 @@ public struct YapKeyboardFieldContext: Equatable, Sendable {
     /// The bottom row carries a Mic key too. It does not: the microphone is on the bar over
     /// the keys, in every field, and Space has the room.
     public var showsMic: Bool
+    /// The field's `textContentType`, for telling kinds of field apart.
+    public var contentType: String?
 
     public init(
         keyboardType: YapKeyboardType = .default,
@@ -75,6 +77,7 @@ public struct YapKeyboardFieldContext: Equatable, Sendable {
             showsGlobe: needsInputModeSwitchKey,
             showsMic: showsMic
         )
+        self.contentType = contentType
         // The outer optional of the content type: a field that has none still answers.
         hasTraits = inputTraits.isSecureTextEntry != nil
             && inputTraits.keyboardType != nil
@@ -118,20 +121,48 @@ public final class YapKeyboardTypingSession: ObservableObject {
     @Published public private(set) var barInsets: UIEdgeInsets = .zero
     /// Width of the keyboard, from the deck's own bounds.
     @Published public private(set) var surfaceWidth: CGFloat = 0
+    /// The letter keys are folded into Reed's one row. Only `YapReedController` changes it.
+    @Published public private(set) var isReed = false
+    /// Exact is on: nothing typed here is guessed at. Said to those who use Reed.
+    @Published public private(set) var showsExactLamp = false
+    /// Reed's Loupe is spread over the whole of the bar.
+    @Published public private(set) var isLoupeOpen = false
+    /// Which part of the bar is the microphone's, in the keyboard's points: a pull that starts
+    /// there is a finger holding it to talk.
+    public var barMicFrame: CGRect = .null
+    /// How loud the voice is, 0 to 1. Not published: only the keys' own lights go by it.
+    public var voiceLevel: Double = 0 {
+        didSet { if voiceLevel != oldValue { onVoiceLevelChange?() } }
+    }
+    /// The SwiftUI bar has something to say while Reed is up, whose own bar makes way.
+    public var yieldsReedBar = false {
+        didSet { if yieldsReedBar != oldValue { onReedBarYield?(yieldsReedBar) } }
+    }
+    /// The system is dark, for a field that asks for neither. The deck sees it first.
+    var systemIsDark = false
+
     /// What the voice key is doing, for the Mic keycap on the letter deck. Not published:
     /// the bar is handed the phase by its host, and only the deck needs telling here.
     public var voicePhase: YapKeyboardVoicePhase = .needsWake {
         didSet {
             guard voicePhase != oldValue else { return }
+            if voicePhase == .connecting { studio.dictationBegan() }
+            syncSoundConditions()
             onVoicePhaseChange?()
         }
     }
+    /// What the keyboard goes by in this field: what the user chose, and what the field's
+    /// profile changes of it.
     @Published public var settings: YapKeyboardRuntimeSettings {
         didSet {
             guard settings != oldValue else { return }
+            if !isAdaptingToField { chosenSettings = settings }
             applySettings()
         }
     }
+    /// What the user chose, whatever the field.
+    private var chosenSettings: YapKeyboardRuntimeSettings
+    private var isAdaptingToField = false
 
     // MARK: Collaborators
 
@@ -146,8 +177,12 @@ public final class YapKeyboardTypingSession: ObservableObject {
     private var stickerPurges: Set<AnyCancellable> = []
     /// "Continue from Mac" in the bar.
     public let macDraft: YapContinueFromMacModel
+    /// Reed, the one-row keyboard.
+    public let reed: YapReedController
+    /// What the Customization Studio lets the user set.
+    public let studio: YapKeyboardStudio
     private let checker: YapUITextCheckerAdapter
-    private let language: String
+    let language: String
 
     /// The Mic key on the letter deck was tapped. The letters stay where they are.
     public var onMicTap: (() -> Void)?
@@ -165,6 +200,10 @@ public final class YapKeyboardTypingSession: ObservableObject {
     var onFieldChange: ((_ documentChanged: Bool) -> Void)?
     var onHitboxContextChange: (() -> Void)?
     var onVoicePhaseChange: (() -> Void)?
+    var onVoiceLevelChange: (() -> Void)?
+    var onReedBarYield: ((Bool) -> Void)?
+    /// A word was swiped: where its letters are, for the trail to show.
+    var onGlideRead: (([YapGlideLetterAnchor]) -> Void)?
 
     // MARK: QuickType plumbing
 
@@ -180,7 +219,7 @@ public final class YapKeyboardTypingSession: ObservableObject {
     /// follow which, and which swipes they put right. It tips close calls between swiped
     /// words, and a word typed twice can be swiped. In memory only: it has no file, and
     /// `end()` empties it with everything else that was typed.
-    private let recentWriting = YapPersonalKeyboardModel(
+    let recentWriting = YapPersonalKeyboardModel(
         storageURL: nil,
         limits: YapPersonalKeyboardModel.Limits(
             unigrams: 1_000, bigrams: 2_000, trigrams: 500, swipeCorrections: 64, refusals: 64, emoji: 16
@@ -199,6 +238,11 @@ public final class YapKeyboardTypingSession: ObservableObject {
             macDraft.setPrivacyLocked(newValue)
             guard recentWriting.isPrivacyLocked != newValue else { return }
             recentWriting.isPrivacyLocked = newValue
+            if newValue {
+                studio.forgetPrivateContent()
+                reed.forgetWhatWasSaid()
+            }
+            resolveFieldProfile()
             if newValue {
                 // The bar may be showing words that were just forgotten, a swipe's
                 // alternates among them. It is emptied now, not when the next one is ready.
@@ -231,6 +275,8 @@ public final class YapKeyboardTypingSession: ObservableObject {
     /// - Parameters:
     ///   - drawers: what the drawers show. Left out, they keep nothing and read nothing.
     ///   - macDraft: what the Mac has to continue. Left out, there is never anything.
+    ///   - keepsakes: where Reed's touch model, the keys' wear and what is remembered of kinds
+    ///     of field are kept. Left out, they last as long as the session.
     public init(
         bridge: any YapTextInputBridge,
         settings: YapKeyboardRuntimeSettings = .default,
@@ -238,23 +284,29 @@ public final class YapKeyboardTypingSession: ObservableObject {
         language: String = "en_US",
         deferInitialSessionSync: Bool = false,
         drawers: YapKeyboardDrawerModel? = nil,
-        macDraft: YapContinueFromMacModel? = nil
+        macDraft: YapContinueFromMacModel? = nil,
+        keepsakes: YapSharedStore? = nil
     ) {
         self.drawers = drawers ?? YapKeyboardDrawerModel(store: nil)
         self.macDraft = macDraft ?? YapContinueFromMacModel(store: nil)
         let checker = YapUITextCheckerAdapter()
         // Voice-only never spell checks: the system's checker is not even made for it.
         checker.isEnabled = settings.defaultToABC
-        self.bridge = bridge
+        // Between the typing engine and the field, for the Studio's tape.
+        let taped = YapTapingBridge(bridge)
+        self.bridge = taped
+        self.reed = YapReedController(store: keepsakes)
+        self.studio = YapKeyboardStudio(store: keepsakes, bridge: taped)
         self.checker = checker
         self.language = language
         self.settings = settings
+        self.chosenSettings = settings
         self.field = field
         self.isDeckActive = settings.defaultToABC
         self.feedback = YapKeyboardFeedbackController(settings: settings)
         let traits = Self.effectiveTraits(field.traits, settings: settings)
         self.coordinator = YapTypingSessionCoordinator(
-            bridge: bridge,
+            bridge: taped,
             spellChecker: checker,
             traits: traits,
             language: language,
@@ -265,6 +317,11 @@ public final class YapKeyboardTypingSession: ObservableObject {
         coordinator.quickTypeMode = .deferred
         coordinator.personalModel = recentWriting
         coordinator.isDoubleSpacePeriodEnabled = settings.doubleSpacePeriod
+        reed.session = self
+        studio.session = self
+        syncLetterKeys(nil)
+        reed.settingsDidChange(settings)
+        studio.settingsDidChange()
         // However it closes, and at once when Privacy Lock goes on.
         self.drawers.$open.removeDuplicates().filter { $0 != .stickers }
             .sink { [stickerThumbnails] _ in stickerThumbnails.purge() }
@@ -343,7 +400,8 @@ public final class YapKeyboardTypingSession: ObservableObject {
 
     @discardableResult
     func character(_ base: String, isShiftChord: Bool, now: TimeInterval) -> YapTypingResult {
-        finish(coordinator.handleCharacter(base, now: now, isShiftChord: isShiftChord), now: now)
+        studio.openNote()
+        return finish(coordinator.handleCharacter(base, now: now, isShiftChord: isShiftChord), now: now)
     }
 
     @discardableResult
@@ -353,7 +411,16 @@ public final class YapKeyboardTypingSession: ObservableObject {
 
     @discardableResult
     func returnKey(now: TimeInterval) -> YapTypingResult {
-        finish(coordinator.handleReturn(now: now), now: now)
+        // In a list of notes Return begins the next one.
+        if studio.returnInNotes() { return finish(coordinator.handleHostCallback(now: now), now: now, isLocalEdit: false) }
+        return finish(coordinator.handleReturn(now: now), now: now)
+    }
+
+    /// Changes the selected text in place.
+    @discardableResult
+    func editSelection(_ edit: YapSelectionEdit) -> YapTypingResult {
+        let now = Self.now()
+        return finish(coordinator.handleSelectionEdit(edit, now: now), now: now)
     }
 
     @discardableResult
@@ -390,6 +457,36 @@ public final class YapKeyboardTypingSession: ObservableObject {
     @discardableResult
     func shiftHoldCancelled(now: TimeInterval) -> YapTypingResult {
         finish(coordinator.handleShiftHoldCancelled(now: now), now: now)
+    }
+
+    // MARK: Reed
+
+    /// A word was tapped out on Reed.
+    @discardableResult
+    func reedWord(_ candidates: [String], now: TimeInterval) -> YapTypingResult {
+        finish(coordinator.handleReed(candidates: candidates, now: now), now: now)
+    }
+
+    @discardableResult
+    func reedPeriod(now: TimeInterval) -> YapTypingResult {
+        finish(coordinator.handleReedPeriod(now: now), now: now)
+    }
+
+    /// A flick up on Reed: Shift, pressed and let go.
+    @discardableResult
+    func shiftTap(now: TimeInterval) -> YapTypingResult {
+        var result = coordinator.handleShiftTap(now: now)
+        if !settings.enableCapsLock, result.shiftState == .capsLock {
+            result = coordinator.handleShiftTap(now: now - 10)
+        }
+        return finish(result, now: now)
+    }
+
+    /// What Reed says of itself, for the bar.
+    func reedDidChange(isReed: Bool, showsExactLamp: Bool, isLoupeOpen: Bool) {
+        if self.isLoupeOpen != isLoupeOpen { self.isLoupeOpen = isLoupeOpen }
+        if self.isReed != isReed { self.isReed = isReed }
+        if self.showsExactLamp != showsExactLamp { self.showsExactLamp = showsExactLamp }
     }
 
     /// - Parameter slides: the finger slid along Space, rather than holding it still.
@@ -445,6 +542,7 @@ public final class YapKeyboardTypingSession: ObservableObject {
             path: points, geometry: geometry, previousWord: coordinator.previousWordHint
         )
         guard !candidates.isEmpty else { return false }
+        if settings.customization.craft.glideTrailNodes, let read = candidates.first { onGlideRead?(read.anchors) }
         let result = finish(coordinator.handleGlide(candidates: candidates.map(\.word), now: now), now: now)
         return result.contains(.glideInserted)
     }
@@ -561,6 +659,8 @@ public final class YapKeyboardTypingSession: ObservableObject {
     public func begin(field: YapKeyboardFieldContext) {
         update(field: field, forceNewDocument: true)
         macDraft.refresh()
+        reed.keyboardWillAppear()
+        studio.reload()
         feedback.prepare()
     }
 
@@ -568,6 +668,13 @@ public final class YapKeyboardTypingSession: ObservableObject {
     /// session; otherwise the host is compared with what the keyboard typed.
     public func hostDidChange(field: YapKeyboardFieldContext) {
         update(field: field, forceNewDocument: false)
+        studio.hostDidChange()
+    }
+
+    /// A dictation went in at the cursor.
+    public func noteDictation(_ text: String) {
+        studio.noteDictation(text)
+        reed.noteDictation(text)
     }
 
     /// Text went in, or the cursor moved, by a path that is not one of the keys: a
@@ -589,6 +696,9 @@ public final class YapKeyboardTypingSession: ObservableObject {
         requestedGeneration = nil
         displayedGeneration = nil
         wordState = .unknown
+        reed.end()
+        studio.end()
+        feedback.rest()
         releaseGlide()
         let result = coordinator.handleDisappear()
         recentWriting.resetAllLearnedData()
@@ -604,6 +714,7 @@ public final class YapKeyboardTypingSession: ObservableObject {
     /// the next glide.
     public func handleMemoryWarning() {
         end()
+        reed.releaseMemory()
         stickerThumbnails.purge()
         checker.releaseChecker()
     }
@@ -634,9 +745,16 @@ public final class YapKeyboardTypingSession: ObservableObject {
     /// - Parameter previous: what was applied last; `nil` when this session was built from
     ///   `preferences` a moment ago.
     public func apply(_ preferences: YapKeyboardPreferences, replacing previous: YapKeyboardPreferences?) {
-        let update = YapKeyboardPreferenceUpdate.resolve(from: previous, to: preferences)
+        var update = YapKeyboardPreferenceUpdate.resolve(from: previous, to: preferences)
+        chosenSettings = update.settings
+        let before = studio.profile
+        update.settings = settingsInField()
         if settings != update.settings {
+            isAdaptingToField = true
             settings = update.settings
+            isAdaptingToField = false
+        } else if let before, before != studio.profile {
+            onFieldChange?(false)
         }
         if let showsLetters = update.switchesToABC, isDeckActive != showsLetters {
             isDeckActive = showsLetters
@@ -644,12 +762,23 @@ public final class YapKeyboardTypingSession: ObservableObject {
         if update.forgetsLearning {
             forgetLearning()
         }
+        honorReset(generation: preferences.dictionaryResetGeneration)
+    }
+
+    /// "Reset Keyboard Dictionary" may have been used while no keyboard was up. What this one
+    /// keeps in files goes then, the first time it hears of it.
+    public func honorReset(generation: Int) {
+        guard studio.missedReset(generation: generation) else { return }
+        reed.forgetLearning()
+        studio.forgetLearning()
     }
 
     /// "Reset Keyboard Dictionary": everything the typing engine picked up while this
     /// keyboard was open goes, and it starts on the field as if it had just appeared.
     public func forgetLearning() {
         end()
+        reed.forgetLearning()
+        studio.forgetLearning()
         update(field: field, forceNewDocument: true)
         macDraft.refresh()
         // The keyboard is still up: `end` let the word list go, and it is wanted again.
@@ -668,6 +797,63 @@ public final class YapKeyboardTypingSession: ObservableObject {
         glideDecoder = nil
         requestedGeneration = nil
         refreshQuickType()
+    }
+
+    // MARK: The Studio
+
+    /// The field, what is remembered of its kind, or what Yap is doing besides, changed.
+    func resolveFieldProfile() {
+        let before = studio.profile
+        let settings = settingsInField()
+        guard self.settings != settings else {
+            // The safelight came on, or the microphone's shutter closed: no setting says so.
+            if let before, before != studio.profile { onFieldChange?(false) }
+            return
+        }
+        isAdaptingToField = true
+        self.settings = settings
+        isAdaptingToField = false
+    }
+
+    private func settingsInField() -> YapKeyboardRuntimeSettings {
+        let profile = studio.resolveProfile(
+            for: field, config: chosenSettings.customization.fields, documentIdentifier: lastDocumentID,
+            systemIsDark: systemIsDark
+        )
+        // A field the user asked Yap not to learn from teaches the swipes nothing either.
+        let learns = profile.learning != .paused
+        if recentWriting.isLearningEnabled != learns { recentWriting.isLearningEnabled = learns }
+        return profile.applied(to: chosenSettings)
+    }
+
+    /// What the Studio reads by itself has arrived.
+    func studioDidReload(movesKeys: Bool) {
+        let before = settings
+        resolveFieldProfile()
+        syncSoundConditions()
+        // A change of settings has told the deck already.
+        if movesKeys, settings == before { onFieldChange?(false) }
+        if movesKeys { onLayoutOptionsChange?() }
+    }
+
+    /// The keyboard is another height than it was.
+    public var onLayoutOptionsChange: (() -> Void)?
+
+    private func syncSoundConditions() {
+        feedback.conditions = YapKeySoundGate.Conditions(
+            isRecordingMeeting: studio.surroundings.isMeetingRecording,
+            isAmbientListening: studio.surroundings.isAmbientListening, isDictating: voicePhase.isCapturing
+        )
+    }
+
+    /// Autocorrect and the bar measure a slip by where the letters are on this deck. Before it
+    /// has been laid out they go by the layout alone, and on the usual one by what they always
+    /// have.
+    func syncLetterKeys(_ snapshot: YapKeyLayoutSnapshot?) {
+        let layout = studio.layoutOptions
+        let isUsual = layout.alphaLayout == .qwerty && !layout.splitsDeck && layout.thumbArc == nil
+        let keys = isUsual ? .qwerty : snapshot.flatMap(YapLetterKeyMap.init(snapshot:)) ?? layout.alphaLayout.letterKeys
+        if coordinator.letterKeys != keys { coordinator.letterKeys = keys }
     }
 
     // MARK: Internals
@@ -705,6 +891,8 @@ public final class YapKeyboardTypingSession: ObservableObject {
 
     private func applySettings() {
         feedback.settings = settings
+        reed.settingsDidChange(settings)
+        studio.settingsDidChange()
         coordinator.isDoubleSpacePeriodEnabled = settings.doubleSpacePeriod
         let now = Self.now()
         let result = coordinator.handleTraitsChanged(
@@ -725,6 +913,10 @@ public final class YapKeyboardTypingSession: ObservableObject {
         let fieldChanged = newField != field
         if fieldChanged { field = newField }
         if !newField.allowsDrawers { drawers.close() }
+        if fieldChanged || documentChanged {
+            studio.fieldDidChange()
+            resolveFieldProfile()
+        }
         // A field that did not say what it is may be a password's: nothing is offered there.
         macDraft.setField(newField.hasTraits ? newField.traits : nil)
 
@@ -759,6 +951,7 @@ public final class YapKeyboardTypingSession: ObservableObject {
             syncGlideMemory()
         }
         refreshQuickType()
+        studio.textDidChange(result, isLocalEdit: isLocalEdit, now: now)
         if isLocalEdit, result.events.contains(where: Self.changesText) {
             macDraft.passOver()
             onLocalEdit?()

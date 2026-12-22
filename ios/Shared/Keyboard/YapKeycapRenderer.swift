@@ -26,6 +26,20 @@ struct YapKeycapRenderState {
     var displayScale: CGFloat
     /// What the voice key is doing: the Mic keycap is drawn for it.
     var voicePhase: YapKeyboardVoicePhase = .ready
+    // The rest is what the Customization Studio adds. As they stand here they change nothing.
+    /// Which letters are where, for the marks printed over them.
+    var alphaLayout = YapKeyboardAlphaLayout.qwerty
+    /// How much is left of a letter's legend, on a keyboard that goes blank as it is learned.
+    var legendOpacities: [String: Double] = [:]
+    /// Engraved on Space.
+    var spaceLegend: String?
+    /// Ctrl is on.
+    var isControlOn = false
+}
+
+extension YapKeySpec {
+    /// It has a keycap: it types, or it acts. A blank cell of a keypad does neither.
+    var isDrawn: Bool { role != .blank || action != nil }
 }
 
 /// Draws the key deck with a small pool of layers: one keycap and one glyph per key.
@@ -269,6 +283,8 @@ final class YapKeycapRenderer {
             renderedPalette = state.palette
             renderedScale = state.displayScale
             releaseFade = state.palette.releaseFade
+            pressTravel = state.palette.craft.callout == .noneDeepTravel
+                ? CGFloat(state.palette.craft.callout.keyTravel) : 0
         }
         if prewarms {
             warm(for: snapshot, state: state)
@@ -277,7 +293,7 @@ final class YapKeycapRenderer {
         // Every slot a key needs is made before any key is drawn, so the four glyph layers
         // of each key come first and in order, ahead of the few a theme adds to some.
         var needed = 0
-        for key in snapshot.keys where key.role != .blank { needed += 1 }
+        for key in snapshot.keys where key.isDrawn { needed += 1 }
         while slots.count < needed {
             let slot = Slot()
             capsContainer.addSublayer(slot.cap)
@@ -288,7 +304,7 @@ final class YapKeycapRenderer {
             slots.append(slot)
         }
         var index = 0
-        for key in snapshot.keys where key.role != .blank {
+        for key in snapshot.keys where key.isDrawn {
             indexByKey[key.id] = index
             configure(slots[index], key: key, snapshot: snapshot, state: state)
             index += 1
@@ -328,12 +344,17 @@ final class YapKeycapRenderer {
             let key = snapshot.keys[keyIndex]
             guard let slotIndex = indexByKey[key.id] else { continue }
             let slot = slots[slotIndex]
-            let legend = Self.characterLegend(for: key, isUppercase: state.isUppercase, palette: palette)
-            let style = YapKeycapTypography.style(for: key, label: legend.label, isLandscape: snapshot.isLandscape)
+            let legend = Self.characterLegend(for: key, state: state)
+            let style = palette.craftedStyle(
+                YapKeycapTypography.style(for: key, label: legend.label, isLandscape: snapshot.isLandscape),
+                isUppercase: state.isUppercase, letter: key.output ?? ""
+            )
             place(
                 legend.label, in: slot.text, cache: &slot.textCache, style: style,
-                frame: Self.legendFrame(in: key.visualFrame.offsetBy(dx: 0, dy: face), numeral: legend.numeral),
-                color: palette.label, opacity: 1, state: state
+                frame: Self.legendFrame(
+                    in: palette.craftedFrame(key.visualFrame.offsetBy(dx: 0, dy: face)), numeral: legend.numeral
+                ),
+                color: palette.label, opacity: Self.legendOpacity(of: key, state: state), state: state
             )
         }
     }
@@ -366,6 +387,18 @@ final class YapKeycapRenderer {
             slot.cap.backgroundColor = (pressed ? slot.pressedFill : slot.fill).cgColor
             slot.capAppliedColor = pressed ? slot.pressedFill : slot.fill
         }
+        if pressTravel > 0 { sink(slot, isPressed: pressed) }
+    }
+
+    /// How far a pressed key goes down, where that is all there is to see of a press. 0 for
+    /// every keyboard but one with its callouts turned off in the Studio.
+    private(set) var pressTravel: CGFloat = 0
+
+    private func sink(_ slot: Slot, isPressed: Bool) {
+        let moved = CATransform3DMakeTranslation(0, isPressed ? pressTravel : 0, 0)
+        for layer in [slot.cap, slot.text, slot.secondary, slot.icon] as [CALayer] { layer.transform = moved }
+        slot.corner?.transform = moved
+        slot.mark?.transform = moved
     }
 
     /// Glass goes bright the instant a finger lands and lets go of the light slowly. It is
@@ -542,10 +575,11 @@ final class YapKeycapRenderer {
     /// Blank's homing mark instead, and the numeral in its corner on Analog Orange. The
     /// one place this is worked out, for a full redraw and for a tap on Shift alike.
     private static func characterLegend(
-        for key: YapKeySpec, isUppercase: Bool, palette: YapKeyboardSurfacePalette
+        for key: YapKeySpec, state: YapKeycapRenderState
     ) -> (label: String, isHoming: Bool, numeral: String?) {
+        let palette = state.palette
         let theme = palette.theme
-        var label = key.label(shifted: isUppercase)
+        var label = key.label(shifted: state.isUppercase)
         var isHoming = false
         if theme.showsLegend(forCharacterLabel: label) {
             // A physical keycap is printed in capitals, whatever Shift is doing.
@@ -554,9 +588,20 @@ final class YapKeycapRenderer {
             // Blank: no letter. The two home keys carry a mark to find by touch.
             label = ""
             isHoming = theme.isHomingKey(output: key.output)
+            // The index fingers rest somewhere else on another layout.
+            if state.alphaLayout != .qwerty { isHoming = state.alphaLayout.homingKeys.contains(key.output ?? "") }
         }
-        let numeral = theme.cornerNumeral(forOutput: key.output)
+        var numeral = theme.cornerNumeral(forOutput: key.output)
+        if palette.craft.subLegends != nil || state.alphaLayout != .qwerty {
+            numeral = key.isLetter
+                ? palette.subLegend(for: key.output, layout: state.alphaLayout, isHeld: state.pressed.contains(key.id)) : nil
+        }
         return (label, isHoming, numeral)
+    }
+
+    private static func legendOpacity(of key: YapKeySpec, state: YapKeycapRenderState) -> Float {
+        guard !state.legendOpacities.isEmpty, key.isLetter, let output = key.output else { return 1 }
+        return Float(state.legendOpacities[output] ?? 1)
     }
 
     /// Where a key's legend goes on its face: the letter gives a numeral in its corner a
@@ -586,8 +631,8 @@ final class YapKeycapRenderer {
                 || (palette.accentsPlainReturn && snapshot.returnKey.type == .default && snapshot.returnKey.isEnabled)
         )
         let mic: YapMicKeyAppearance? = key.role == .mic ? state.voicePhase.micKey : nil
-        let role = Self.roleStyle(for: key.role, isAction: isAction, isShiftOn: isShiftOn)
-        let glyphColor: UIColor
+        let role = Self.roleStyle(for: key, isAction: isAction, isShiftOn: isShiftOn || (key.action == .control && state.isControlOn))
+        var glyphColor: UIColor
         switch key.role {
         case .mic where mic?.isAccentFilled == true:
             // Live: the one key on the deck that is ever the accent color.
@@ -600,6 +645,9 @@ final class YapKeycapRenderer {
             slot.pressedFill = finish.pressedFill
             glyphColor = finish.label
         }
+        // On brass, resin or steel, in the ink that reads on it.
+        let artisan = palette.craft.artisans.material(for: key.role)
+        if artisan != .none { glyphColor = YapArtisanKeycap.legend(on: artisan) }
         slot.isPressed = state.pressed.contains(key.id)
 
         // Each edge on a whole device pixel. A letter key is a fraction of a pixel wide of
@@ -751,7 +799,7 @@ final class YapKeycapRenderer {
         if role == .modifier || role == .delete, mic?.isAccentFilled != true {
             opacity *= palette.functionLegendOpacity
         }
-        let symbol = YapKeycapTypography.symbolName(
+        let symbol = key.action.flatMap(YapKeycapTypography.symbolName(for:)) ?? YapKeycapTypography.symbolName(
             for: key.role, shiftState: state.shiftState, isShiftHeld: state.isShiftHeld,
             returnKeyType: snapshot.returnKey.type, voicePhase: state.voicePhase
         )
@@ -783,15 +831,23 @@ final class YapKeycapRenderer {
         var numeral: String?
         if key.role == .space {
             label = palette.isGlassEra || palette.surfaceStyle.isSculpted || palette.theme.hidesLetterLegends ? "" : key.label
+            if let engraved = state.spaceLegend { label = engraved }
         } else if key.role == .character {
-            (label, isHoming, numeral) = Self.characterLegend(for: key, isUppercase: state.isUppercase, palette: palette)
+            (label, isHoming, numeral) = Self.characterLegend(for: key, state: state)
+            opacity *= Self.legendOpacity(of: key, state: state)
         } else {
             label = key.label(shifted: state.isUppercase)
         }
-        let style = YapKeycapTypography.style(for: key, label: label, isLandscape: snapshot.isLandscape)
+        var style = YapKeycapTypography.style(for: key, label: label, isLandscape: snapshot.isLandscape)
+        if key.isLetter {
+            style = palette.craftedStyle(style, isUppercase: state.isUppercase, letter: key.output ?? "")
+        } else if key.role == .character, label.count > 2 {
+            // A key of the user's own types all of its text, and says as much of it as fits.
+            style.pointSize = min(style.pointSize, max(9, frame.width / CGFloat(label.count) * 1.6))
+        }
         place(
             label, in: slot.text, cache: &slot.textCache, style: style,
-            frame: Self.legendFrame(in: face, numeral: numeral), color: glyphColor, opacity: opacity, state: state
+            frame: Self.legendFrame(in: key.isLetter ? palette.craftedFrame(face) : face, numeral: numeral), color: glyphColor, opacity: opacity, state: state
         )
         showHomingMark(isHoming, in: slot, face: face, state: state)
         showCornerNumeral(numeral, in: slot, face: face, state: state, isLandscape: snapshot.isLandscape)
@@ -951,6 +1007,12 @@ final class YapKeycapRenderer {
     }
 
     // MARK: What a theme adds
+
+    /// A key that acts wears the cap of Shift and Delete, whatever the engine calls it.
+    private static func roleStyle(for key: YapKeySpec, isAction: Bool, isShiftOn: Bool) -> YapKeycapRoleStyle {
+        guard key.action != nil else { return roleStyle(for: key.role, isAction: isAction, isShiftOn: isShiftOn) }
+        return isShiftOn ? .activeModifier : .modifier
+    }
 
     /// Which of a theme's keycaps a key wears.
     static func roleStyle(for role: YapKeyRole, isAction: Bool, isShiftOn: Bool) -> YapKeycapRoleStyle {

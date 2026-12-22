@@ -1,0 +1,420 @@
+import UIKit
+import YapCore
+
+/// The deck, as far as its gestures go.
+@MainActor
+protocol YapDeckGestureHost: AnyObject {
+    var snapshot: YapKeyLayoutSnapshot { get }
+    var session: YapKeyboardTypingSession { get }
+    /// The typing arbiter forgets a finger: it types nothing.
+    func withdraw(_ touchID: UInt64, at time: TimeInterval)
+    /// It is told of a finger it was not told of when it landed, and of its lift if it has.
+    func replay(_ touchID: UInt64, at point: CGPoint, began: TimeInterval, ended: (point: CGPoint, time: TimeInterval)?)
+    func show(_ key: YapKeyID?, pressedBy touchID: UInt64)
+    func show(_ wheel: YapRadialWheel?)
+}
+
+/// The marks round the radial key while a finger is on it.
+struct YapRadialWheel: Equatable {
+    /// The keycap it opened from.
+    var keyFrame: CGRect
+    var key: YapRadialPunctuationKey
+    var selection: YapRadialPunctuationKey.Selection
+}
+
+/// Looks at each finger before the typing arbiter does, for what the Studio put on the deck:
+/// keys that act instead of typing, flicks on the big keys, taps of two fingers, and letters
+/// reached from a held Space.
+///
+/// Which gesture a path is and what it does are `YapGestureResolver`'s, `YapSpaceLeaderChordEngine`'s
+/// and `YapRadialPunctuationKey`'s to say. This keeps the fingers, and takes one from the
+/// arbiter once it turns out to be a gesture. With nothing on the deck and nothing mapped it
+/// passes every finger on after one test.
+@MainActor
+final class YapDeckGestures {
+    enum Verdict {
+        /// The arbiter's.
+        case pass
+        /// Not the arbiter's, now or from the start.
+        case taken
+    }
+
+    private enum Role {
+        /// The arbiter has it, and it may yet be a gesture.
+        case typing(YapKeyRole)
+        case action(YapKeySpec, YapKeyAction)
+        case radial(YapKeySpec)
+        /// Space was held and the finger is among the letters.
+        case leading
+        /// One of two that landed together, kept back until it is known what they are.
+        case pair
+        case spent
+    }
+
+    private struct Finger {
+        var id: UInt64
+        var role: Role
+        var origin: CGPoint
+        var point: CGPoint
+        var began: TimeInterval
+        var moved: CGFloat = 0
+        var ended: (point: CGPoint, time: TimeInterval)?
+        var selection: YapRadialPunctuationKey.Selection?
+    }
+
+    private unowned let host: YapDeckGestureHost
+    private var fingers: [Finger] = []
+    private var leader = YapSpaceLeaderChordEngine()
+    private var map = YapGestureMapConfig.default
+    private var radialKey = YapRadialPunctuationKey.default
+    /// Nothing is mapped, bound or on the deck.
+    private var isIdle = true
+    private var pairTaps = YapTapCounter()
+    private var spaceTaps = YapTapCounter()
+    /// What Delete took out as it was pressed, for a flick that was never meant to delete it.
+    private var takenByDelete: String?
+
+    private var repeatDeadline: (id: UInt64, at: TimeInterval)?
+    private var holdDeadline: (id: UInt64, at: TimeInterval)?
+    private var pairDeadline: TimeInterval?
+    private var singleTapDeadline: TimeInterval?
+
+    private static let firstRepeat: TimeInterval = 0.42
+    private static let nextRepeat: TimeInterval = 0.075
+
+    init(host: YapDeckGestureHost) {
+        self.host = host
+    }
+
+    /// The Studio's settings, or the deck, changed.
+    func configure(_ customization: YapKeyboardCustomization, hasActionKeys: Bool) {
+        map = customization.gestures
+        radialKey = customization.layout.radialKey
+        if leader.config != customization.spaceLeader { leader.config = customization.spaceLeader }
+        isIdle = map.isEmpty && !leader.config.isEnabled && !hasActionKeys
+    }
+
+    var nextDeadline: TimeInterval? {
+        guard !isIdle else { return nil }
+        return [repeatDeadline?.at, holdDeadline?.at, pairDeadline, singleTapDeadline].compactMap { $0 }.min()
+    }
+
+    private func index(of id: UInt64) -> Int? { fingers.firstIndex { $0.id == id } }
+
+    // MARK: Down
+
+    func began(_ id: UInt64, at point: CGPoint, time: TimeInterval) -> Verdict {
+        guard !isIdle, let key = host.snapshot.hitKey(at: point) else { return .pass }
+        var finger = Finger(id: id, role: .typing(key.role), origin: point, point: point, began: time)
+        if let action = key.action {
+            finger.role = action == .radialPunctuation ? .radial(key) : .action(key, action)
+            fingers.append(finger)
+            press(key, action: action, by: id, at: time)
+            return .taken
+        }
+        if isPair(with: finger, role: key.role) {
+            host.withdraw(fingers[0].id, at: time)
+            fingers[0].role = .pair
+            finger.role = .pair
+            fingers.append(finger)
+            pairDeadline = min(fingers[0].began, time) + YapGestureResolver.twoFingerTapDuration
+            return .taken
+        }
+        switch key.role {
+        case .space:
+            leader.began(at: point, time: time)
+        case .delete:
+            let maps = map[.deleteUp] != .none || map[.deleteDown] != .none
+            takenByDelete = maps ? characterBeforeCursor() : nil
+        case .return where map[.returnHold] != .none:
+            holdDeadline = (id, time + YapGestureResolver.holdDuration)
+        default: break
+        }
+        fingers.append(finger)
+        return .pass
+    }
+
+    private func characterBeforeCursor() -> String? {
+        guard host.session.bridge.selectedText?.isEmpty != false else { return nil }
+        return host.session.coordinator.typingContext.text.last.map(String.init)
+    }
+
+    private func press(_ key: YapKeySpec, action: YapKeyAction, by id: UInt64, at time: TimeInterval) {
+        host.session.feedback.keyDown(.modifier, x: YapKeySwitchAudioEngine.panPosition(of: key, in: host.snapshot))
+        host.show(key.id, pressedBy: id)
+        if action == .radialPunctuation, let index = index(of: id) {
+            fingers[index].selection = .center
+            host.show(YapRadialWheel(keyFrame: key.visualFrame, key: radialKey, selection: .center))
+        } else if YapKeyboardStudio.repeats(action) {
+            // The cursor moves as the finger lands, as Delete deletes.
+            host.session.studio.perform(action)
+            repeatDeadline = (id, time + Self.firstRepeat)
+        }
+        if action == .emoji { voiceKeyDown[id] = (.emoji, time) }
+        if action == .control { voiceKeyDown[id] = (.code, time) }
+    }
+
+    /// Two fingers on typing keys that came down as one, where a tap of two means something.
+    private func isPair(with finger: Finger, role: YapKeyRole) -> Bool {
+        guard map[.twoFingerTap] != .none || map[.twoFingerDoubleTap] != .none, fingers.count == 1,
+              finger.began - fingers[0].began <= YapGestureResolver.twoFingerWindow, fingers[0].moved <= 10,
+              case .typing(let first) = fingers[0].role else { return false }
+        return Self.isTyping(first) && Self.isTyping(role)
+    }
+
+    private static func isTyping(_ role: YapKeyRole) -> Bool { role == .character || role == .space }
+
+    // MARK: Moved
+
+    func moved(_ id: UInt64, to point: CGPoint, time: TimeInterval) -> Verdict {
+        guard !isIdle, let index = index(of: id) else { return .pass }
+        let origin = fingers[index].origin
+        let dx = point.x - origin.x, dy = point.y - origin.y
+        fingers[index].point = point
+        fingers[index].moved = max(fingers[index].moved, (dx * dx + dy * dy).squareRoot())
+        switch fingers[index].role {
+        case .typing(let role):
+            if role == .space, case .leading(let letter) = leader.moved(to: point, time: time, in: host.snapshot) {
+                host.withdraw(id, at: time)
+                fingers[index].role = .leading
+                lead(to: letter, by: id)
+                return .taken
+            }
+            if fingers[index].moved > 10, holdDeadline?.id == id { holdDeadline = nil }
+            guard let gesture = YapGestureResolver.flick(from: role, dx: dx, dy: dy) else { return .pass }
+            return perform(gesture, by: index, at: time) ? .taken : .pass
+        case .action(let key, _):
+            let isInside = key.hitFrame.insetBy(dx: -8, dy: -8).contains(host.snapshot.clampedToDeck(point))
+            host.show(isInside ? key.id : nil, pressedBy: id)
+            if !isInside, repeatDeadline?.id == id { repeatDeadline = nil }
+        case .radial(let key):
+            let next = radialKey.selection(dx: dx, dy: dy, current: fingers[index].selection)
+            guard next != fingers[index].selection else { break }
+            fingers[index].selection = next
+            host.session.feedback.selectionChanged(now: time)
+            host.show(YapRadialWheel(keyFrame: key.visualFrame, key: radialKey, selection: next))
+        case .leading:
+            if case .leading(let letter) = leader.moved(to: point, time: time, in: host.snapshot) { lead(to: letter, by: id) }
+        case .pair:
+            // A finger that travels is typing, or gliding, and not tapping.
+            if fingers[index].moved > 10 { releasePair() }
+        case .spent: break
+        }
+        return .taken
+    }
+
+    private var ledLetter: String?
+
+    /// Lights the letter the finger is over, if it stands for something.
+    private func lead(to letter: String?, by id: UInt64) {
+        guard letter != ledLetter else { return }
+        ledLetter = letter
+        host.show(letter.map(YapKeyID.character), pressedBy: id)
+        if letter != nil { host.session.feedback.selectionChanged(now: YapKeyboardTypingSession.now()) }
+    }
+
+    // MARK: Up
+
+    func ended(_ id: UInt64, at point: CGPoint, time: TimeInterval) -> Verdict {
+        guard !isIdle, let place = index(of: id) else { return .pass }
+        if fingers[place].point != point { _ = moved(id, to: point, time: time) }
+        noteVoiceKey(id, at: time)
+        // The pair may have been let go of just now, and its fingers with it.
+        guard let index = index(of: id) else { return .pass }
+        let finger = fingers[index]
+        if repeatDeadline?.id == id { repeatDeadline = nil }
+        if holdDeadline?.id == id { holdDeadline = nil }
+        switch finger.role {
+        case .typing(let role):
+            fingers.remove(at: index)
+            leader.cancelled()
+            return role == .space && isSecondTap(finger, at: time) ? .taken : .pass
+        case .action(let key, let action):
+            fingers.remove(at: index)
+            host.show(nil, pressedBy: id)
+            let isInside = key.hitFrame.insetBy(dx: -8, dy: -8).contains(host.snapshot.clampedToDeck(point))
+            if isInside, !YapKeyboardStudio.repeats(action) { host.session.studio.perform(action) }
+        case .radial:
+            fingers.remove(at: index)
+            host.show(nil, pressedBy: id)
+            host.show(nil as YapRadialWheel?)
+            if let mark = finger.selection.flatMap(radialKey.mark) {
+                host.session.character(mark, isShiftChord: false, now: time)
+            }
+        case .leading:
+            fingers.remove(at: index)
+            ledLetter = nil
+            host.show(nil as YapKeyID?, pressedBy: id)
+            if let binding = leader.ended() { host.session.studio.insert(binding) }
+        case .pair:
+            fingers[index].ended = (point, time)
+            finishPair(at: time)
+        case .spent:
+            fingers.remove(at: index)
+        }
+        return .taken
+    }
+
+    func cancelled(_ id: UInt64) -> Verdict {
+        voiceKeyDown[id] = nil
+        guard !isIdle, let index = index(of: id) else { return .pass }
+        let finger = fingers.remove(at: index)
+        if repeatDeadline?.id == id { repeatDeadline = nil }
+        if holdDeadline?.id == id { holdDeadline = nil }
+        switch finger.role {
+        case .typing:
+            leader.cancelled()
+            return .pass
+        case .radial: host.show(nil as YapRadialWheel?)
+        case .leading:
+            leader.cancelled()
+            ledLetter = nil
+        case .pair: releasePair()
+        case .action, .spent: break
+        }
+        host.show(nil as YapKeyID?, pressedBy: id)
+        return .taken
+    }
+
+    /// Everything is dropped: the keyboard is leaving, or the keys have moved.
+    func cancelAll() {
+        fingers.removeAll()
+        leader.cancelled()
+        ledLetter = nil
+        repeatDeadline = nil
+        holdDeadline = nil
+        pairDeadline = nil
+        singleTapDeadline = nil
+        takenByDelete = nil
+        voiceKeyDown.removeAll()
+        host.show(nil as YapRadialWheel?)
+    }
+
+    // MARK: What It Was
+
+    /// Does what is mapped to a gesture, where the field allows it. The finger types nothing
+    /// then.
+    private func perform(_ gesture: YapKeyboardGesture, by index: Int, at time: TimeInterval) -> Bool {
+        let studio = host.session.studio
+        guard map[gesture] != .none,
+              let action = YapGestureResolver.action(for: gesture, map: map, context: studio.gestureContext()) else { return false }
+        let id = fingers[index].id
+        host.withdraw(id, at: time)
+        fingers[index].role = .spent
+        if gesture == .deleteUp || gesture == .deleteDown, let taken = takenByDelete { studio.insert(taken) }
+        takenByDelete = nil
+        host.session.feedback.gestureRecognized()
+        studio.perform(action)
+        return true
+    }
+
+    /// A second quick tap of Space, where that means something. The space the first one typed
+    /// goes again: it was half of a gesture.
+    private func isSecondTap(_ finger: Finger, at time: TimeInterval) -> Bool {
+        guard map[.spaceDoubleTap] != .none, finger.moved <= 10, time - finger.began < YapGestureResolver.twoFingerTapDuration
+        else { return false }
+        guard spaceTaps.tapped(at: time) else { return false }
+        let studio = host.session.studio
+        guard let action = YapGestureResolver.action(for: .spaceDoubleTap, map: map, context: studio.gestureContext()) else { return false }
+        host.withdraw(finger.id, at: time)
+        if host.session.coordinator.typingContext.text.last == " " {
+            host.session.backspaceDown(now: time)
+            host.session.backspaceUp(now: time)
+        }
+        host.session.feedback.gestureRecognized()
+        studio.perform(action)
+        return true
+    }
+
+    private func finishPair(at time: TimeInterval) {
+        let pair = fingers.filter { if case .pair = $0.role { return true } else { return false } }
+        guard pair.count == 2, pair.allSatisfy({ $0.ended != nil }) else { return }
+        guard YapTapCounter.isTwoFingerTap(
+            began: pair[0].began, pair[1].began, ended: time, moved: max(pair[0].moved, pair[1].moved)
+        ) else { return releasePair() }
+        fingers.removeAll { finger in pair.contains { $0.id == finger.id } }
+        pairDeadline = nil
+        let isSecond = pairTaps.tapped(at: time)
+        if isSecond {
+            singleTapDeadline = nil
+            performTap(.twoFingerDoubleTap)
+        } else if map[.twoFingerDoubleTap] == .none {
+            pairTaps = YapTapCounter()
+            performTap(.twoFingerTap)
+        } else {
+            // It may be the first of two.
+            singleTapDeadline = time + YapGestureResolver.doubleTapInterval + 0.01
+        }
+    }
+
+    private func performTap(_ gesture: YapKeyboardGesture) {
+        let studio = host.session.studio
+        guard let action = YapGestureResolver.action(for: gesture, map: map, context: studio.gestureContext()) else { return }
+        host.session.feedback.gestureRecognized()
+        studio.perform(action)
+    }
+
+    /// They were two quick letters after all: both are typed, in the order they landed.
+    private func releasePair() {
+        pairDeadline = nil
+        for index in fingers.indices {
+            guard case .pair = fingers[index].role else { continue }
+            let finger = fingers[index]
+            fingers[index].role = .typing(host.snapshot.hitKey(at: finger.origin)?.role ?? .character)
+            host.replay(finger.id, at: finger.origin, began: finger.began, ended: finger.ended)
+        }
+        fingers.removeAll { $0.ended != nil }
+    }
+
+    // MARK: Time
+
+    func tick(now: TimeInterval) {
+        guard !isIdle else { return }
+        if let due = repeatDeadline, due.at <= now {
+            repeatDeadline = (due.id, now + Self.nextRepeat)
+            if let index = index(of: due.id), case .action(_, let action) = fingers[index].role {
+                host.session.studio.perform(action)
+                host.session.feedback.selectionChanged(now: now)
+            }
+        }
+        if let due = holdDeadline, due.at <= now {
+            holdDeadline = nil
+            if let index = index(of: due.id), case .typing(let role) = fingers[index].role,
+               let gesture = YapGestureResolver.hold(on: role, for: now - fingers[index].began, moved: fingers[index].moved) {
+                _ = perform(gesture, by: index, at: now)
+            }
+        }
+        if let due = pairDeadline, due <= now { releasePair() }
+        if let due = singleTapDeadline, due <= now {
+            singleTapDeadline = nil
+            if pairTaps.isSingle(at: now) { performTap(.twoFingerTap) }
+        }
+    }
+
+    // MARK: Keys Held While Talking
+
+    private var voiceKeyDown: [UInt64: (key: YapVoiceModifierKey, at: TimeInterval)] = [:]
+    /// Held at least this long, a key was held to change what is said and not to be pressed.
+    static let voiceKeyHold: TimeInterval = 0.25
+
+    /// The key under a finger that landed while the microphone is live, if holding it changes
+    /// what is said. `nil` for any other.
+    static func voiceKey(for key: YapKeySpec) -> YapVoiceModifierKey? {
+        switch key.role {
+        case .shift: return .shift
+        case .layerToggle(let target): return target == .symbols ? .code : .numbers
+        default: return nil
+        }
+    }
+
+    private func noteVoiceKey(_ id: UInt64, at time: TimeInterval) {
+        guard let held = voiceKeyDown.removeValue(forKey: id), host.session.voicePhase.isListening,
+              time - held.at >= Self.voiceKeyHold else { return }
+        host.session.studio.voiceKeyHeld(held.key)
+        // It was held for the voice: it does not open its drawer or arm Ctrl as well.
+        if let index = index(of: id) {
+            host.show(nil as YapKeyID?, pressedBy: id)
+            fingers[index].role = .spent
+        }
+    }
+}

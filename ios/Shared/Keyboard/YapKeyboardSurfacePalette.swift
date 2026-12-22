@@ -199,6 +199,11 @@ public struct YapKeyboardSurfacePalette: Equatable {
     /// `glideTrailFill` or `glideTrailGradient`: the same color, seen on these keys.
     public var glideTrailStyle = YapGlideTrailStyle.default
 
+    /// What the Customization Studio chose of how the keycaps are made. The shape, the colors
+    /// and the corners are in the palette already; the legends, the callouts and what lies on
+    /// a cap are drawn from here.
+    public var craft = YapKeycapCraftConfig.default
+
     public struct GlideTrailGradient: Equatable {
         public var palette: YapGlideTrailPalette
         /// `palette.ramp`, ready to fill with.
@@ -233,12 +238,26 @@ public struct YapKeyboardSurfacePalette: Equatable {
     /// The font a legend is set in: the system's, or its monospaced face on Blueprint,
     /// a little smaller because every glyph there is as wide as an `m`.
     public func legendFont(ofSize pointSize: CGFloat, weight: UIFont.Weight? = nil) -> UIFont {
+        if let pack = craft.legendFont, let font = Self.font(of: pack, size: pointSize, weight: weight ?? fontWeight) { return font }
         switch theme.legendDesign {
         case .system:
             return UIFont.systemFont(ofSize: pointSize, weight: weight ?? fontWeight)
         case .monospaced:
             return UIFont.monospacedSystemFont(ofSize: (pointSize * 0.86 * 2).rounded() / 2, weight: weight ?? fontWeight)
         }
+    }
+
+    /// The faces the Studio offers. `nil` for the two that are a theme's own to set.
+    private static func font(of pack: YapLegendFontPack, size: CGFloat, weight: UIFont.Weight) -> UIFont? {
+        let design: UIFontDescriptor.SystemDesign
+        switch pack {
+        case .system, .monospaced: return nil
+        case .condensedDIN: return pack.fontName.flatMap { UIFont(name: $0, size: size * CGFloat(pack.sizeFactor)) }
+        case .rounded: design = .rounded
+        case .serif: design = .serif
+        }
+        let plain = UIFont.systemFont(ofSize: size, weight: weight)
+        return plain.fontDescriptor.withDesign(design).map { UIFont(descriptor: $0, size: size) }
     }
 
     private static func gray(_ value: CGFloat, alpha: CGFloat = 1) -> UIColor {
@@ -267,6 +286,9 @@ public struct YapKeyboardSurfacePalette: Equatable {
     ///     strip under the keyboard, or ends there in a crisp edge.
     ///   - glideTrailColor: "Swipe Trail Color".
     ///   - glideTrailStyle: the trail's shape, width and physics. Its color is `glideTrailColor`.
+    ///   - craft: the Customization Studio's keycaps. A colorway of its own goes before `theme`;
+    ///     without one the theme is what it says.
+    ///   - isSafelit: the Darkroom Safelight is on: everything in one deep red.
     public static func resolve(
         appearance: YapKeyboardAppearanceMode,
         fallbackIsDark: Bool,
@@ -277,16 +299,21 @@ public struct YapKeyboardSurfacePalette: Equatable {
         themeAppearance: YapKeyboardThemeAppearance = .automatic,
         blendsWithDock: Bool = true,
         glideTrailColor: YapGlideTrailColor = .themeAccent,
-        glideTrailStyle: YapGlideTrailStyle = .default
+        glideTrailStyle: YapGlideTrailStyle = .default,
+        craft: YapKeycapCraftConfig = .default,
+        isSafelit: Bool = false
     ) -> YapKeyboardSurfacePalette {
         var palette = resolveTheme(
             appearance: appearance, fallbackIsDark: fallbackIsDark, overSystemBackdrop: overSystemBackdrop,
-            accessibility: accessibility, isGlassEra: isGlassEra, theme: theme,
-            themeAppearance: themeAppearance, blendsWithDock: blendsWithDock
+            accessibility: accessibility, isGlassEra: isGlassEra, theme: craft.colorway ?? theme,
+            themeAppearance: themeAppearance, blendsWithDock: blendsWithDock, craft: craft
+        )
+        palette.dress(
+            in: craft, hostIsDark: appearance.isDark(fallbackIsDark: fallbackIsDark), blendsWithDock: blendsWithDock
         )
         palette.glideTrailStyle = glideTrailStyle
         palette.colorTrail(glideTrailColor)
-        return palette
+        return isSafelit ? palette.safelit : palette
     }
 
     /// Gives the trail the color the user picked, moved toward black or white only as far
@@ -315,7 +342,8 @@ public struct YapKeyboardSurfacePalette: Equatable {
         isGlassEra: Bool,
         theme: YapKeyboardThemeID,
         themeAppearance: YapKeyboardThemeAppearance,
-        blendsWithDock: Bool
+        blendsWithDock: Bool,
+        craft: YapKeycapCraftConfig
     ) -> YapKeyboardSurfacePalette {
         let dark = themeAppearance.isDark(field: appearance, fallbackIsDark: fallbackIsDark)
         // Held to the appearance the material behind is not in: dark keys on a light
@@ -329,8 +357,20 @@ public struct YapKeyboardSurfacePalette: Equatable {
             accessibility: accessibility,
             isGlassEra: isGlassEra
         )
+        let variant = craft.applied(to: YapKeyboardTheme.variant(theme, isDark: dark))
+        func solid() -> YapKeyboardSurfacePalette {
+            themed(
+                variant,
+                from: system,
+                hostIsDark: appearance.isDark(fallbackIsDark: fallbackIsDark),
+                blendsWithDock: blendsWithDock,
+                accessibility: accessibility
+            )
+        }
+        // A keycap with walls or a line round it is not glass: it is cut from the solid caps
+        // the theme has for a swatch, and stands on the system's glass as a key would.
+        if theme.isGlass, variant.surface.isSculpted { return solid() }
         guard theme != .systemGlass else { return system }
-        let variant = YapKeyboardTheme.variant(theme, isDark: dark)
         guard !theme.isGlass else {
             return blankGlass(
                 variant,
@@ -340,13 +380,7 @@ public struct YapKeyboardSurfacePalette: Equatable {
                 accessibility: accessibility
             )
         }
-        return themed(
-            variant,
-            from: system,
-            hostIsDark: appearance.isDark(fallbackIsDark: fallbackIsDark),
-            blendsWithDock: blendsWithDock,
-            accessibility: accessibility
-        )
+        return solid()
     }
 
     /// The system keyboard's own look, for the system this runs on.
@@ -735,11 +769,29 @@ public enum YapKeycapTypography {
         }
     }
 
+    /// The SF Symbol of a key that acts instead of typing, or `nil` for one that says what it
+    /// is: `esc`, `tab`, `ctrl` and the marks.
+    public static func symbolName(for action: YapKeyAction) -> String? {
+        switch action {
+        case .arrowLeft: return "arrow.left"
+        case .arrowRight: return "arrow.right"
+        case .arrowUp: return "arrow.up"
+        case .arrowDown: return "arrow.down"
+        case .emoji: return "face.smiling"
+        case .undo: return "arrow.uturn.backward"
+        case .snippet: return "text.badge.plus"
+        case .timestamp: return "clock"
+        case .escape, .tab, .control, .radialPunctuation: return nil
+        }
+    }
+
     public static func symbolPointSize(for role: YapKeyRole) -> CGFloat {
         switch role {
         case .delete: return 21
         case .mic: return 19
         case .return: return 18
+        // The keys of a row over the letters are lower than the rest.
+        case .blank: return 16
         default: return 20
         }
     }

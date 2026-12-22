@@ -8,7 +8,8 @@ import YapCore
 ///     view
 ///      ├── tray     YapKeyboardTrayView: the theme's tint of the system's glass, if any
 ///      ├── chrome   SwiftUI: accessory bar, voice-only keyboard, Catch-Up and Snippets
-///      ├── deck     YapKeyDeckSurfaceView: the one UIKit touch plane for the keys
+///      ├── deck     YapKeyDeckSurfaceView: the one UIKit touch plane for the keys, and for
+///      │            Reed's strip (`YapReedStripView`) when that is up in their place
 ///      └── overlay  YapCalloutOverlayView: callouts and alternates, never touched
 ///
 /// All of them fill the view. The deck only claims touches under the accessory bar and is
@@ -25,6 +26,10 @@ public final class YapKeyboardSurfaceController: UIViewController {
     private let tray = YapKeyboardTrayView()
     private let hosting: UIHostingController<AnyView>
     private var deckActivity: AnyCancellable?
+    /// A pull on the bar: down to Reed or away, and back up.
+    private lazy var pull = UIPanGestureRecognizer(target: self, action: #selector(barPulled))
+    private var pullOrigin = CGPoint.zero
+    private var pullID: UInt64 = 1 << 62
 
     /// - Parameters:
     ///   - chrome: the SwiftUI part of the keyboard, normally a `YapKeyboardView`.
@@ -75,6 +80,12 @@ public final class YapKeyboardSurfaceController: UIViewController {
         }
 
         deck.isHidden = !session.isDeckActive || session.drawers.open != nil
+        // On the bar's own layer, under the keys: a pull is a finger the bar's buttons let go of.
+        pull.delegate = self
+        pull.maximumNumberOfTouches = 1
+        hosting.view.addGestureRecognizer(pull)
+        session.reed.onPreview = { [weak self] target, progress, from in self?.preview(target, progress, from: from) }
+        session.reed.onPreviewEnded = { [weak self] in self?.endPreview() }
         deckActivity = session.$isDeckActive
             .combineLatest(session.drawers.$open)
             .map { isActive, drawer in isActive && drawer == nil }
@@ -129,6 +140,66 @@ public final class YapKeyboardSurfaceController: UIViewController {
         tray.treatment = palette.tray
     }
 
+    // MARK: Pulling the bar
+
+    @objc private func barPulled(_ pull: UIPanGestureRecognizer) {
+        let point = pull.location(in: view), moved = pull.translation(in: view)
+        let now = YapKeyboardTypingSession.now()
+        let reed = session.reed
+        switch pull.state {
+        case .began:
+            pullID += 1
+            pullOrigin = CGPoint(x: point.x - moved.x, y: point.y - moved.y)
+            deck.cancelInteraction()
+            reed.touch(pullID, .began, at: pullOrigin, time: now)
+            reed.touch(pullID, .moved, at: point, time: now)
+        case .changed:
+            reed.touch(pullID, .moved, at: point, time: now)
+        case .ended:
+            // One that came back to where it began asked for nothing, and is no tap either.
+            let isPull = abs(point.y - pullOrigin.y) > YapReedGestureArbiter.slop
+            reed.touch(pullID, isPull ? .ended : .cancelled, at: point, time: now)
+        default:
+            reed.touch(pullID, .cancelled, at: point, time: now)
+        }
+    }
+
+    /// The keyboard follows the finger inside the height it has. That changes once, when the
+    /// finger lifts: a host asked for a new height on every frame would lay itself out as often.
+    private func preview(_ target: YapReedPosture, _ progress: CGFloat, from: YapReedPosture) {
+        let height = view.bounds.height
+        let sink: CGFloat
+        switch (from, target) {
+        case (.full, .reed):
+            let strip = YapReedLayoutEngine.preferredHeight(isLandscape: traitCollection.verticalSizeClass == .compact)
+            sink = max(height - strip, 0) * 0.5 * progress
+            deck.fold(by: sink)
+            view.alpha = 1
+        case (_, .dismissed):
+            sink = height * 0.22 * progress
+            deck.fold(by: from == .full ? sink : 0)
+            if from != .full { deck.transform = CGAffineTransform(translationX: 0, y: sink) }
+            view.alpha = 1 - 0.35 * progress
+        case (.reed, .full):
+            sink = -8 * progress
+            deck.transform = CGAffineTransform(translationX: 0, y: sink)
+        default:
+            sink = 0
+        }
+        hosting.view.transform = CGAffineTransform(translationX: 0, y: sink)
+    }
+
+    private func endPreview() {
+        let settle = { [self] in
+            hosting.view.transform = .identity
+            deck.transform = .identity
+            deck.fold(by: 0)
+            view.alpha = 1
+        }
+        guard !UIAccessibility.isReduceMotionEnabled, view.window != nil else { return settle() }
+        UIView.animate(withDuration: 0.2, delay: 0, options: [.curveEaseOut, .allowUserInteraction], animations: settle)
+    }
+
     private func setDeckActive(_ isActive: Bool) {
         if isActive {
             deck.isHidden = false
@@ -151,6 +222,22 @@ public final class YapKeyboardSurfaceController: UIViewController {
         // With its pictures gone an open drawer would show empty places.
         session.drawers.releaseMemory()
         session.stickerThumbnails.purge()
+    }
+}
+
+extension YapKeyboardSurfaceController: UIGestureRecognizerDelegate {
+    /// Only up and down, from the bar over the letters, and never from the microphone: a finger
+    /// that holds that to talk may wander.
+    public func gestureRecognizerShouldBegin(_ recognizer: UIGestureRecognizer) -> Bool {
+        guard recognizer === pull else { return true }
+        let reed = session.reed
+        guard reed.onTransition != nil, session.isDeckActive, session.drawers.open == nil, !session.voicePhase.isCapturing
+        else { return false }
+        let point = pull.location(in: view), moved = pull.translation(in: view), speed = pull.velocity(in: view)
+        let start = CGPoint(x: point.x - moved.x, y: point.y - moved.y)
+        let bar = reed.isShown ? reed.barHeight : deck.snapshot.accessoryBarFrame.height
+        guard start.y < bar, !session.barMicFrame.contains(start) else { return false }
+        return abs(speed.y) > 1.2 * abs(speed.x)
     }
 }
 

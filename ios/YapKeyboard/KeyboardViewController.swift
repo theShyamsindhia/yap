@@ -29,10 +29,16 @@ final class KeyboardExtensionViewModel: ObservableObject {
             onPrivacyLockChanged?(settings.privacyLockEnabled)
         }
     }
-    /// Settings → Keyboard, as Yap last saved it. Read from the shared store when the
-    /// keyboard is built, when it appears, as the field changes, and the moment Yap says a
-    /// switch was flipped (`keyboardPreferencesChanged`).
+    /// Settings → Keyboard as this keyboard goes by it: what Yap last saved, with the profile a
+    /// Shortcut or a Focus has set laid over it. Read from the shared store when the keyboard
+    /// is built, when it appears, as the field changes, and the moment Yap says a switch was
+    /// flipped (`keyboardPreferencesChanged`).
     @Published private(set) var keyboardPreferences: YapKeyboardPreferences
+    /// The same as the user saved it, which no profile ever changes.
+    private(set) var savedKeyboardPreferences = YapKeyboardPreferences.default
+    /// The profile that is laid over it now.
+    private(set) var profileOverride: YapKeyboardProfileOverride?
+    private var overrideExpiry: Task<Void, Never>?
     /// The transcript Catch-Up sums up. Empty until the Catch-Up drawer is opened: up to
     /// 500 turns are not decoded for a keyboard that is only being dictated into.
     @Published private(set) var turns: [YapTranscriptTurn] = []
@@ -62,6 +68,12 @@ final class KeyboardExtensionViewModel: ObservableObject {
     var onKeyboardPreferencesChanged: ((_ previous: YapKeyboardPreferences) -> Void)?
     /// Privacy Lock as it is now: the typing session notes nothing while it is on.
     var onPrivacyLockChanged: ((Bool) -> Void)?
+    /// Yap saved something the keyboard goes by, in this file or in one beside it.
+    var onKeyboardFilesChanged: (() -> Void)?
+    /// A dictation is about to go in: the Studio may change it, hold it or have it pick a word.
+    var dictationArrives: ((String) -> YapKeyboardStudio.Arrival)?
+    /// Every couple of seconds while the keyboard is up.
+    var onHeartbeat: (() -> Void)?
     /// Yap changed its store: there may be something new from the Mac.
     var onStoreUpdated: (() -> Void)?
     /// Opens the host app. The completion reports whether iOS accepted the request.
@@ -155,6 +167,9 @@ final class KeyboardExtensionViewModel: ObservableObject {
         let now = Date()
         settingsLoadedAt = now
         keyboardPreferencesLoadedAt = now
+        savedKeyboardPreferences = keyboardPreferences
+        profileOverride = YapKeyboardProfileOverrideStore(store: store).activeOverride(now: now)
+        keyboardPreferences = Self.preferences(savedKeyboardPreferences, under: profileOverride)
         sendTracker.isPrivacyLocked = loadedSettings.privacyLockEnabled
         observeBridge()
     }
@@ -166,6 +181,7 @@ final class KeyboardExtensionViewModel: ObservableObject {
         sendRecheck?.cancel()
         watchdog?.cancel()
         noteTask?.cancel()
+        overrideExpiry?.cancel()
         for (token, name) in observerTokens {
             YapDarwinNotifier.shared.removeObserver(token, for: name)
         }
@@ -185,6 +201,9 @@ final class KeyboardExtensionViewModel: ObservableObject {
         // through. After that the keyboard has been away and they are read again.
         reloadSettings(minimumInterval: Self.launchFreshness)
         reloadKeyboardPreferences(minimumInterval: Self.launchFreshness)
+        // Now, and not with the rest of what is read: a profile that ran out while the keyboard
+        // was away must not be on its first frame.
+        refreshProfileOverride()
         let fullAccess = hasFullAccess
         let wokeAt = lastWakeRequestedAt
         if wokeAt != nil {
@@ -218,6 +237,7 @@ final class KeyboardExtensionViewModel: ObservableObject {
         let timer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 self?.refreshIdlePhaseAsync()
+                self?.onHeartbeat?()
             }
         }
         timer.tolerance = 0.5
@@ -238,6 +258,7 @@ final class KeyboardExtensionViewModel: ObservableObject {
     func keyboardDidDisappear() {
         isVisible = false
         isOnScreen = false
+        overrideExpiry?.cancel()
         warmthTimer?.invalidate()
         warmthTimer = nil
         endPresence()
@@ -440,16 +461,13 @@ final class KeyboardExtensionViewModel: ObservableObject {
             let store = self.store
             ioQueue.async { [weak self] in
                 let loaded = store.loadKeyboardPreferences()
+                let active = YapKeyboardProfileOverrideStore(store: store).activeOverride()
                 DispatchQueue.main.async {
                     MainActor.assumeIsolated {
                         guard let self else { return }
                         self.preferencesReloadInFlight = false
                         guard self.keyboardPreferencesGeneration == generation else { return }
-                        guard loaded != self.keyboardPreferences else { return }
-                        let previous = self.keyboardPreferences
-                        self.keyboardPreferences = loaded
-                        self.log("preferences_changed", ["generation": loaded.dictionaryResetGeneration])
-                        self.onKeyboardPreferencesChanged?(previous)
+                        self.adopt(loaded, under: active)
                     }
                 }
             }
@@ -457,11 +475,110 @@ final class KeyboardExtensionViewModel: ObservableObject {
         }
         keyboardPreferencesGeneration &+= 1
         let loaded = store.loadKeyboardPreferences()
-        guard loaded != keyboardPreferences else { return }
         let previous = keyboardPreferences
-        keyboardPreferences = loaded
-        log("preferences_changed", ["generation": loaded.dictionaryResetGeneration])
+        guard take(loaded, under: YapKeyboardProfileOverrideStore(store: store).activeOverride()) else {
+            // Nothing in this file, but it may be one beside it that was saved.
+            onKeyboardFilesChanged?()
+            return
+        }
         onKeyboardPreferencesChanged?(previous)
+        onKeyboardFilesChanged?()
+    }
+
+    private func adopt(_ loaded: YapKeyboardPreferences, under active: YapKeyboardProfileOverride?) {
+        let previous = keyboardPreferences
+        if take(loaded, under: active) { onKeyboardPreferencesChanged?(previous) }
+    }
+
+    /// Returns whether the keyboard has anything new to go by.
+    private func take(_ loaded: YapKeyboardPreferences, under active: YapKeyboardProfileOverride?) -> Bool {
+        savedKeyboardPreferences = loaded
+        profileOverride = active
+        awaitExpiry()
+        let effective = Self.preferences(loaded, under: active)
+        guard effective != keyboardPreferences else { return false }
+        keyboardPreferences = effective
+        log("preferences_changed", [
+            "generation": loaded.dictionaryResetGeneration, "profile": active?.presetID.rawValue
+        ])
+        return true
+    }
+
+    /// What is saved, with the profile laid over it. A copy: nothing of it is written back.
+    private static func preferences(
+        _ saved: YapKeyboardPreferences, under active: YapKeyboardProfileOverride?
+    ) -> YapKeyboardPreferences {
+        (active?.applied(to: saved) ?? saved).followingBlend
+    }
+
+    // MARK: - A Shortcut's or a Focus's Profile
+
+    /// Reads which profile stands now and goes by it, or by the user's own settings again. One
+    /// small file, and none at all for most: it is read right here.
+    func refreshProfileOverride() {
+        adopt(savedKeyboardPreferences, under: YapKeyboardProfileOverrideStore(store: store).activeOverride())
+    }
+
+    /// A profile that runs out while the keyboard is up goes then, with nothing posted for it.
+    private func awaitExpiry() {
+        overrideExpiry?.cancel()
+        overrideExpiry = nil
+        guard isVisible, let expiresAt = profileOverride?.expiresAt else { return }
+        let wait = max(expiresAt.timeIntervalSinceNow, 0) + 0.05
+        overrideExpiry = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(wait))
+            guard !Task.isCancelled else { return }
+            self?.refreshProfileOverride()
+        }
+    }
+
+    // MARK: - What Is Set on the Keyboard Itself
+
+    /// The blend slider, moved on the keyboard. It is the same one as in the Studio, and is
+    /// saved there; under a profile, or without Full Access, it holds for as long as the
+    /// keyboard is up.
+    func setBlend(_ blend: Double?) {
+        guard keyboardPreferences.customization.fusion.blend != blend else { return }
+        let previous = keyboardPreferences
+        let isSaved = profileOverride == nil
+        if isSaved {
+            savedKeyboardPreferences.customization.fusion.blend = blend
+            keyboardPreferences = Self.preferences(savedKeyboardPreferences, under: nil)
+        } else {
+            keyboardPreferences.customization.fusion.blend = blend
+            keyboardPreferences = keyboardPreferences.followingBlend
+        }
+        // An older read that is still on its way must not put the slider back.
+        keyboardPreferencesGeneration &+= 1
+        onKeyboardPreferencesChanged?(previous)
+        guard isSaved, hasFullAccess else { return }
+        blendSave?.cancel()
+        let store = self.store
+        let ioQueue = self.ioQueue
+        blendSave = Task { @MainActor in
+            // A finger on the slider sets it many times a second.
+            try? await Task.sleep(for: .milliseconds(250))
+            guard !Task.isCancelled else { return }
+            ioQueue.async { _ = store.updateKeyboardPreferences { $0.customization.fusion.blend = blend } }
+        }
+    }
+
+    private var blendSave: Task<Void, Never>?
+
+    /// The bar was pulled down to Reed, or back up. The Studio's switch says the same
+    /// afterwards. Returns whether anything will: without Full Access nothing can be saved.
+    func reedPulled(_ isReed: Bool) -> Bool {
+        // The user wanted it another way for now. Their own setting, and the profile, stand.
+        guard profileOverride == nil else { return true }
+        guard hasFullAccess else { return false }
+        if isReed {
+            if !savedKeyboardPreferences.startsInReed { setBlend(YapKeyboardBlend.reed) }
+        } else if savedKeyboardPreferences.startsInReed {
+            // As the Studio's switch leaves it. For someone whose keyboard is the voice-only one
+            // that would take the letters away as well, so there it is the letters' end instead.
+            setBlend(savedKeyboardPreferences.defaultDeckMode == .abc ? nil : 1)
+        }
+        return true
     }
 
     /// Called ~220 ms after the keyboard appears. Starts listening only when the bridge is
@@ -835,17 +952,36 @@ final class KeyboardExtensionViewModel: ObservableObject {
         switch decision {
         case .insert:
             log("deliver", ["request": request.id, "decision": "insert", "chars": text.count])
-            deliver(text)
+            land(text)
         case .autoInsert:
             // Everything a keyboard can see says this is the field the user left to wake
             // Yap. It goes in, with Undo leading the bar in case it is not.
             log("deliver", ["request": request.id, "decision": "auto_insert", "chars": text.count])
-            deliver(text, offersUndo: true)
+            land(text, offersUndo: true)
         case .askFirst(let reason):
             log("deliver", ["request": request.id, "decision": "ask", "reason": reason.rawValue, "chars": text.count])
             pendingText = text
             showsResultActions = false
         }
+    }
+
+    /// A dictation that belongs at the cursor: by the Studio first, which may have it wait on
+    /// the bar, or find that it was one of the words offered there.
+    private func land(_ text: String, offersUndo: Bool = false) {
+        switch dictationArrives?(text) ?? .insert(text) {
+        case .insert(let text):
+            deliver(text, offersUndo: offersUndo)
+        case .taken:
+            // Nothing is in the field yet that could be sent.
+            stopTimingSend()
+            lastResult = text
+            lastDeliveryAt = Date()
+        }
+    }
+
+    /// Insert on the proof strip: it goes in as it stands there.
+    func insertProofed(_ text: String) {
+        deliver(text)
     }
 
     /// - Parameters:
@@ -1272,6 +1408,8 @@ final class KeyboardViewController: UIInputViewController {
     private var lexiconRequest = 0
     /// How often `textDidChange` may read the keyboard preferences again.
     private static let preferencesReloadInterval: TimeInterval = 1
+    /// What is left to go in of a dictation that lands a word at a time.
+    private var landing: (text: String, steps: ArraySlice<YapLandingStyle.Step>, task: Task<Void, Never>)?
 
     /// The keyboard's one root: both `view` and `inputView`, made in `loadView()`. The
     /// system shows `inputView`, so the surface, its edges and the height constraint all
@@ -1376,7 +1514,7 @@ final class KeyboardViewController: UIInputViewController {
         viewModel.hasFullAccess = hasFullAccess
         viewModel.insertText = { [weak self] text in
             guard let self, self.viewModel.isVisible else { return false }
-            self.insertTextTracked(text)
+            self.land(text)
             return true
         }
         viewModel.currentAnchor = { [weak self] in
@@ -1466,12 +1604,15 @@ final class KeyboardViewController: UIInputViewController {
             // On this keyboard's own store. Neither reads anything yet: the drawers wait to be
             // opened, and the Mac's chip for the field to be known.
             drawers: YapKeyboardDrawerModel(store: store, worker: Self.keptRunning(on: "app.yap.keyboard.drawers")),
-            macDraft: YapContinueFromMacModel(store: store, worker: Self.keptRunning(on: "app.yap.keyboard.mac"))
+            macDraft: YapContinueFromMacModel(store: store, worker: Self.keptRunning(on: "app.yap.keyboard.mac")),
+            keepsakes: store
         )
         // From here on every change to them reaches the session as it is made.
         viewModel.onKeyboardPreferencesChanged = { [weak self] previous in
             guard let self else { return }
             self.typing?.apply(self.viewModel.keyboardPreferences, replacing: previous)
+            // Taller keys, a row more, or Reed: the height is the settings' too.
+            self.updateHeight(animated: self.viewModel.isVisible)
         }
         typing.isPrivacyLocked = viewModel.settings.privacyLockEnabled
         viewModel.onPrivacyLockChanged = { [weak typing] isLocked in typing?.isPrivacyLocked = isLocked }
@@ -1483,6 +1624,7 @@ final class KeyboardViewController: UIInputViewController {
         typing.onMicHoldEnded = { [weak self] in self?.viewModel.voiceHoldEnded() }
         typing.onMicHoldCancelled = { [weak self] in self?.viewModel.voiceHoldInterrupted() }
         self.typing = typing
+        connectStudio(typing)
         isQwerty = typing.isDeckActive
         // The Mic keycap shows whether a press dictates here or first has to open Yap.
         typing.voicePhase = viewModel.phase
@@ -1526,6 +1668,7 @@ final class KeyboardViewController: UIInputViewController {
         ])
         surface.didMove(toParent: self)
         self.surface = surface
+        surface.deck.hardwareStyle = viewModel.settings.hardwareDeckStyle
 
         // Globe: every touch on the key goes to the system, which switches keyboard on a
         // tap and shows its list of keyboards on a long press.
@@ -1548,6 +1691,34 @@ final class KeyboardViewController: UIInputViewController {
         registerForTraitChanges([UITraitUserInterfaceStyle.self]) { (keyboard: Self, _: UITraitCollection) in
             keyboard.glassDidChangeAppearance()
         }
+    }
+
+    /// Reed and the Studio, to what only this controller can do for them.
+    private func connectStudio(_ typing: YapKeyboardTypingSession) {
+        let studio = typing.studio
+        studio.onDismiss = { [weak self] in self?.dismissKeyboard() }
+        studio.onUndo = { [weak self] in self?.performUndo() }
+        studio.onInsertDictation = { [weak self] text in self?.viewModel.insertProofed(text) }
+        studio.onBlendChange = { [weak self] blend in self?.viewModel.setBlend(blend) }
+        studio.onCatchUpOpen = { [weak self] in self?.viewModel.loadTurnsIfNeeded() }
+        studio.snippets = { [weak self] in self?.viewModel.settings.activeSnippets ?? [] }
+        typing.feedback.soundPack = viewModel.settings.soundPack
+        typing.reed.onPulled = { [weak self] isReed in self?.viewModel.reedPulled(isReed) ?? false }
+        typing.reed.onTransition = { [weak self] posture in
+            guard let self else { return }
+            if posture == .dismissed {
+                self.dismissKeyboard()
+            } else {
+                self.updateHeight(animated: self.viewModel.isVisible)
+            }
+        }
+        // Another row over the letters, or none: another height.
+        typing.onLayoutOptionsChange = { [weak self] in self?.updateHeight(animated: false) }
+        viewModel.onKeyboardFilesChanged = { [weak studio] in studio?.reload() }
+        viewModel.onHeartbeat = { [weak studio] in studio?.refreshSurroundings() }
+        viewModel.dictationArrives = { [weak studio] text in studio?.receive(text) ?? .insert(text) }
+        // "Reset Keyboard Dictionary" may have been used while no keyboard was up.
+        typing.honorReset(generation: viewModel.keyboardPreferences.dictionaryResetGeneration)
     }
 
     private func glassDidChangeAppearance() {
@@ -1577,7 +1748,11 @@ final class KeyboardViewController: UIInputViewController {
         // the typing session starts on the field as it really is.
         documentBridge?.attach()
         typing?.drawers.hasStorage = fullAccess
+        surface?.deck.hardwareStyle = viewModel.settings.hardwareDeckStyle
+        typing?.feedback.soundPack = viewModel.settings.soundPack
         typing?.begin(field: currentField())
+        // A keypad has no rows over it, and a password has no Reed.
+        updateHeight(animated: false)
         if let typing { viewModel.cadenceField(typing.field) }
         loadLexicons()
     }
@@ -1603,6 +1778,7 @@ final class KeyboardViewController: UIInputViewController {
         super.viewWillDisappear(animated)
         autoListenWork?.cancel()
         autoListenWork = nil
+        finishLanding()
         // No finger, callout or repeat outlives the keyboard, and nothing typed is kept.
         surface?.cancelInteraction()
         // Nor does a dictation held on the bar's microphone: it ends as a lift would.
@@ -1630,6 +1806,7 @@ final class KeyboardViewController: UIInputViewController {
         viewModel.reloadKeyboardPreferences(minimumInterval: Self.preferencesReloadInterval)
         let field = currentField()
         typing?.hostDidChange(field: field)
+        updateHeight(animated: false)
         viewModel.cadenceField(field)
     }
 
@@ -1754,7 +1931,10 @@ final class KeyboardViewController: UIInputViewController {
             isQwerty: isQwerty,
             drawerOpen: drawerOpen,
             compact: isCompactHeight,
-            width: rootInputView?.bounds.width ?? 0
+            width: rootInputView?.bounds.width ?? 0,
+            keyboardType: typing?.field.keyboardType ?? .default,
+            options: typing?.studio.layoutOptions ?? .default,
+            isReed: typing?.reed.isShown ?? false
         )
     }
 
@@ -1792,6 +1972,49 @@ final class KeyboardViewController: UIInputViewController {
 
     // MARK: - Text
 
+    /// A dictation goes in as the Studio has it land: whole, or a word at a time with a tick for
+    /// each. It is one insertion either way, and Undo takes all of it back.
+    private func land(_ text: String) {
+        finishLanding()
+        let style = typing?.settings.customization.fusion.landing ?? .allAtOnce
+        let steps = style.steps(for: text, reducesMotion: UIAccessibility.isReduceMotionEnabled)
+        guard steps.count > 1 else {
+            insertTextTracked(text)
+            typing?.noteDictation(text)
+            return
+        }
+        viewModel.willInsertForSend(text, returnKeyType: currentReturnKeyType)
+        let task = Task { @MainActor [weak self] in
+            var last: TimeInterval = 0
+            for step in steps {
+                if step.delay > last { try? await Task.sleep(for: .seconds(step.delay - last)) }
+                last = step.delay
+                guard !Task.isCancelled, let self, self.landing != nil else { return }
+                self.textDocumentProxy.insertText(step.text)
+                self.typing?.feedback.selectionChanged(now: YapKeyboardTypingSession.now())
+                self.landing?.steps.removeFirst()
+            }
+            self?.landed(text)
+        }
+        landing = (text, steps[...], task)
+    }
+
+    /// The rest goes in at once: the keyboard is leaving, or something else is to be typed.
+    private func finishLanding() {
+        guard let landing else { return }
+        landing.task.cancel()
+        let rest = landing.steps.map(\.text).joined()
+        if !rest.isEmpty { textDocumentProxy.insertText(rest) }
+        landed(landing.text)
+    }
+
+    private func landed(_ text: String) {
+        landing = nil
+        viewModel.recordInsertion(text)
+        typing?.noteExternalEdit()
+        typing?.noteDictation(text)
+    }
+
     /// Text that did not come from a key: a dictation, a snippet, Catch-Up, the voice
     /// deck's own Space and Return.
     private func insertTextTracked(_ text: String) {
@@ -1822,6 +2045,7 @@ final class KeyboardViewController: UIInputViewController {
 
     /// A key on the letter deck typed `text`, by way of the typing engine.
     fileprivate func typeFromKeys(_ text: String) {
+        finishLanding()
         viewModel.willInsertForSend(text, returnKeyType: currentReturnKeyType)
         viewModel.timeTyping(text.count)
         textDocumentProxy.insertText(text)
@@ -1832,6 +2056,7 @@ final class KeyboardViewController: UIInputViewController {
 
     /// The typing engine deleted one character: Delete, or part of a correction.
     fileprivate func deleteFromKeys() {
+        finishLanding()
         viewModel.deletedForSend()
         viewModel.timeDeletion()
         textDocumentProxy.deleteBackward()

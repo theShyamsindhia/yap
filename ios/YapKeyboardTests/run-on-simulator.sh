@@ -1,6 +1,6 @@
 #!/bin/zsh
-# Runs YapKeyboardHostedLayoutTests: Yap Keyboard's real controller, laid out the way
-# the keyboard's host lays it out, on an iOS Simulator.
+# Runs YapKeyboardHostedLayoutTests and YapKeyboardStudioHostedTests: Yap Keyboard's real
+# controller, laid out the way the keyboard's host lays it out, on an iOS Simulator.
 #
 #   ios/YapKeyboardTests/run-on-simulator.sh <derived-data> [<simulator-udid>]
 #
@@ -48,6 +48,14 @@ sources=(
   Shared/Keyboard/YapKeyboardTypingSession.swift
   Shared/Keyboard/YapKeyboardSurfaceController.swift
   Shared/Keyboard/YapKeyboardDrawerViews.swift
+  Shared/Keyboard/YapReedStripView.swift
+  Shared/Keyboard/YapReedController.swift
+  Shared/Keyboard/YapKeyboardStudio.swift
+  Shared/Keyboard/YapKeyboardProfiles.swift
+  Shared/Keyboard/YapDeckGestures.swift
+  Shared/Keyboard/YapCommandBarViews.swift
+  Shared/Keyboard/YapKeycapCraftLayers.swift
+  Shared/Keyboard/YapKeySwitchPlayer.swift
   YapKeyboard/KeyboardViewController.swift
 )
 
@@ -86,6 +94,7 @@ xcrun --sdk iphonesimulator swiftc \
   -Xlinker -rpath -Xlinker "$platform/Developer/usr/lib" \
   -emit-library -o "$bundle/YapKeyboardTests" \
   "$ios/YapKeyboardTests/YapKeyboardHostedLayoutTests.swift" \
+  "$ios/YapKeyboardTests/YapKeyboardStudioHostedTests.swift" \
   "${sources[@]/#/$ios/}" \
   "$products/YapCore.o"
 codesign --force --sign - "$bundle" 2>/dev/null
@@ -113,6 +122,7 @@ before="$(app_group_settings)"
 tests=0
 SIMCTL_CHILD_CFFIXED_USER_HOME="$work/home" \
 SIMCTL_CHILD_YAP_KEYBOARD_TESTS_STORES="$work/stores" \
+SIMCTL_CHILD_YAP_KEYBOARD_TESTS_PICTURES="${YAP_KEYBOARD_TESTS_PICTURES:-}" \
   xcrun simctl spawn "$udid" "$platform/Developer/Library/Xcode/Agents/xctest" "$bundle" || tests=$?
 
 after="$(app_group_settings)"

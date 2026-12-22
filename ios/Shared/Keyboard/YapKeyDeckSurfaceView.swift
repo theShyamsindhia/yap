@@ -96,6 +96,26 @@ public final class YapKeyDeckSurfaceView: UIView {
     /// Behind the letter keys, while they are blank and there is something to show there.
     private(set) var canvas: YapBlankCanvasOverlayView?
 
+    // What the Customization Studio and Reed add. Made the first time they are needed.
+    private lazy var studioGestures = YapDeckGestures(host: self)
+    private var craftLayers: YapKeycapCraftLayers?
+    private var homing: YapHapticHoming?
+    /// Reed's strip, over the keys and in their place.
+    private(set) var reedView: YapReedStripView?
+    private(set) var isShowingReed = false
+    /// The hardware chosen in Appearance, which Reed is a piece of under a theme of Yap's own.
+    public var hardwareStyle = YapHardwareDeckStyle.default {
+        didSet { reedView?.deckStyle = hardwareStyle }
+    }
+    /// The Studio changed something: keys are counted, and more than the arbiter is asked.
+    private var isStudied = false
+    /// Where the finger that is being dealt with landed.
+    private var landing: (x: Double, radius: CGFloat, isReturn: Bool) = (0, 0, false)
+    /// Keys that were pressed while the microphone was live, and may have been held for it.
+    private var voiceHolds: [UInt64: (key: YapVoiceModifierKey, at: TimeInterval)] = [:]
+    /// The key each finger landed on, for the sound it makes coming up.
+    private var landedOn: [UInt64: YapKeySpec] = [:]
+
     /// Arbiter touch IDs for the fingers that are down.
     private var touchIDs: [ObjectIdentifier: UInt64] = [:]
     private var nextTouchID: UInt64 = 0
@@ -129,6 +149,7 @@ public final class YapKeyDeckSurfaceView: UIView {
         var layer: YapKeyboardLayer
         var returnKey: YapReturnKeyState
         var voicePhase: YapKeyboardVoicePhase
+        var isControlOn: Bool
     }
     /// How deep `apply` is nested: a key typed inside it comes back through `absorb`,
     /// which may have effects of its own. The deck is drawn once, when the outermost ends.
@@ -155,7 +176,8 @@ public final class YapKeyDeckSurfaceView: UIView {
             theme: session.settings.themeID,
             themeAppearance: session.settings.themeAppearance,
             blendsWithDock: session.settings.blendWithBottomDock,
-            glideTrailColor: session.settings.glideTrailColor
+            glideTrailColor: session.settings.glideTrailColor,
+            craft: session.settings.customization.craft
         )
         super.init(frame: .zero)
 
@@ -177,6 +199,12 @@ public final class YapKeyDeckSurfaceView: UIView {
         session.onHitboxContextChange = { [weak self] in self?.syncHitboxContext() }
         // The Mic keycap is drawn for what the voice key is doing: warm, cold or live.
         session.onVoicePhaseChange = { [weak self] in self?.voicePhaseDidChange() }
+        session.onVoiceLevelChange = { [weak self] in self?.voiceLevelDidChange() }
+        session.onReedBarYield = { [weak self] yields in self?.reedView?.yieldsBar = yields }
+        session.onGlideRead = { [weak self] anchors in self?.overlay?.bloom(anchors) }
+        session.reed.onPostureChange = { [weak self] in self?.syncReed() }
+        session.studio.onControlChange = { [weak self] in self?.controlDidChange() }
+        session.studio.onWearChange = { [weak self] in self?.redraw() }
         look.onChange = { [weak self] in self?.lookDidChange() }
         look.onLevel = { [weak self] level in self?.canvas?.setLevel(level) }
 
@@ -223,7 +251,7 @@ public final class YapKeyDeckSurfaceView: UIView {
     private func makeRequest() -> YapKeyLayoutRequest {
         let field = session.field
         let landscape = isCompactLandscape
-        return YapKeyLayoutRequest(
+        var request = YapKeyLayoutRequest(
             availableWidth: bounds.width,
             availableHeight: bounds.height,
             isCompactLandscape: landscape,
@@ -235,13 +263,19 @@ public final class YapKeyDeckSurfaceView: UIView {
             returnKeyEnabled: session.isReturnEnabled,
             showsGlobe: field.showsGlobe,
             showsMic: field.showsMic,
-            decimalSeparator: YapKeyLayoutEngine.decimalSeparator(for: .current)
+            decimalSeparator: YapKeyLayoutEngine.decimalSeparator(for: .current),
+            options: session.studio.layoutOptions
         )
+        // Folded, the letters keep the places they have on the whole deck: Reed is read off
+        // those, and not off a deck squeezed into its strip.
+        if session.reed.isShown { request.availableHeight = nil }
+        return request
     }
 
     public override func layoutSubviews() {
         super.layoutSubviews()
         syncLayout()
+        if let reedView, reedView.frame != bounds { reedView.frame = bounds }
     }
 
     public override func safeAreaInsetsDidChange() {
@@ -259,11 +293,17 @@ public final class YapKeyDeckSurfaceView: UIView {
         needsRender = true
         apply(effects, now: now, prior: [])
         let snapshot = arbiter.snapshot
+        if snapshot.layer == .letters { session.syncLetterKeys(snapshot) }
+        session.reed.deckDidLayOut(snapshot)
+        // Whether there are keys that act is only known once there are keys.
+        if isStudied { configureGestures() }
         session.surfaceDidLayout(barHeight: snapshot.accessoryBarFrame.height, width: snapshot.size.width)
         session.surfaceInsetsDidChange(left: snapshot.request.safeAreaLeft, right: snapshot.request.safeAreaRight)
     }
 
     private func renderIfNeeded() {
+        // Reed is up: the keys under it are drawn when they come back.
+        guard !isShowingReed else { return }
         let snapshot = arbiter.snapshot
         let scale = max(traitCollection.displayScale, 1)
         let state = DrawnState(
@@ -272,7 +312,8 @@ public final class YapKeyDeckSurfaceView: UIView {
             isUppercase: arbiter.isUppercase,
             layer: snapshot.layer,
             returnKey: snapshot.returnKey,
-            voicePhase: session.voicePhase
+            voicePhase: session.voicePhase,
+            isControlOn: session.studio.control.state != .off
         )
         let geometryChanged = lastRenderedSnapshot != snapshot
         let scaleChanged = lastRenderedScale != scale
@@ -290,7 +331,7 @@ public final class YapKeyDeckSurfaceView: UIView {
         lastRenderedSnapshot = snapshot
         lastRenderedScale = scale
 
-        let renderState = YapKeycapRenderState(
+        var renderState = YapKeycapRenderState(
             palette: palette,
             shiftState: session.shiftState,
             isShiftHeld: arbiter.isShiftHeld,
@@ -299,6 +340,12 @@ public final class YapKeyDeckSurfaceView: UIView {
             displayScale: scale,
             voicePhase: session.voicePhase
         )
+        if isStudied {
+            renderState.alphaLayout = snapshot.request.options.alphaLayout
+            renderState.legendOpacities = session.studio.legendOpacities
+            renderState.spaceLegend = palette.craft.spacebar.legend(language: session.language)
+            renderState.isControlOn = state.isControlOn
+        }
 
         if hadFullRender, let prev = previousDrawn, let prevSnap = previousSnapshot {
             if !geometryChanged {
@@ -306,13 +353,15 @@ public final class YapKeyDeckSurfaceView: UIView {
                     || state.isShiftHeld != prev.isShiftHeld
                     || state.isUppercase != prev.isUppercase
                 let voiceChanged = state.voicePhase != prev.voicePhase
-                if shiftChanged && !voiceChanged {
+                if state.isControlOn != prev.isControlOn {
+                    // Ctrl is on the deck only of someone who put it there: the whole is drawn.
+                } else if shiftChanged && !voiceChanged {
                     // Common 120Hz hot path: one-shot Shift arm/release updates ONLY Shift + letter labels.
                     renderer.updateShiftAndCase(snapshot, state: renderState)
                     accessibilityCache = nil
                     return
                 }
-                if voiceChanged && !shiftChanged {
+                else if voiceChanged && !shiftChanged {
                     // Voice phase transition updates ONLY the Mic slot.
                     renderer.updateKey(.mic, in: snapshot, state: renderState)
                     accessibilityCache = nil
@@ -337,6 +386,7 @@ public final class YapKeyDeckSurfaceView: UIView {
 
         syncCanvas()
         renderer.render(snapshot, state: renderState)
+        syncCraft(snapshot, scale: scale)
         if let globe = snapshot.key(.globe) {
             if globeControl.frame != globe.hitFrame {
                 globeControl.frame = globe.hitFrame
@@ -349,6 +399,12 @@ public final class YapKeyDeckSurfaceView: UIView {
     }
 
     private func refreshPalette() {
+        let systemIsDark = traitCollection.userInterfaceStyle == .dark
+        if session.systemIsDark != systemIsDark {
+            session.systemIsDark = systemIsDark
+            // The safelight may be for a dark keyboard only.
+            session.resolveFieldProfile()
+        }
         let resolved = YapKeyboardSurfacePalette.resolve(
             appearance: session.field.appearance,
             fallbackIsDark: traitCollection.userInterfaceStyle == .dark,
@@ -358,11 +414,14 @@ public final class YapKeyDeckSurfaceView: UIView {
             themeAppearance: session.settings.themeAppearance,
             blendsWithDock: session.settings.blendWithBottomDock,
             glideTrailColor: session.settings.glideTrailColor,
-            glideTrailStyle: look.choices.trail
+            glideTrailStyle: look.choices.trail,
+            craft: session.settings.customization.craft,
+            isSafelit: session.studio.profile?.isSafelit ?? false
         )
         guard resolved != palette else { return }
         palette = resolved
         overlay?.palette = resolved
+        reedView?.palette = resolved
         onPaletteChange?(resolved)
         needsRender = true
         needsFullRender = true
@@ -386,7 +445,7 @@ public final class YapKeyDeckSurfaceView: UIView {
     private func syncCanvas() {
         let snapshot = arbiter.snapshot
         let mode = look.choices.canvas
-        guard mode != .clean, palette.theme.hidesLetterLegends, snapshot.layer == .letters,
+        guard mode != .clean, !isShowingReed, palette.theme.hidesLetterLegends, snapshot.layer == .letters,
               !snapshot.letterKeyIndices.isEmpty else {
             canvas?.removeFromSuperview()
             canvas = nil
@@ -420,12 +479,146 @@ public final class YapKeyDeckSurfaceView: UIView {
         look.followsVoice = isListening && look.choices.canvas == .voiceWave && !palette.accessibility.reduceMotion
     }
 
+    // MARK: The Studio
+
+    /// Draws every key again with what is known now.
+    private func redraw() {
+        needsRender = true
+        needsFullRender = true
+        guard applyDepth == 0 else { return }
+        renderIfNeeded()
+    }
+
+    private func controlDidChange() {
+        needsRender = true
+        guard applyDepth == 0 else { return }
+        renderIfNeeded()
+    }
+
+    /// Puts the Studio's layers over the caps, or takes them away: a keyboard nobody has
+    /// changed has none.
+    private func syncCraft(_ snapshot: YapKeyLayoutSnapshot, scale: CGFloat) {
+        guard YapKeycapCraftLayers.isNeeded(for: palette.craft) else {
+            craftLayers?.overCaps.removeFromSuperlayer()
+            craftLayers?.underCaps.removeFromSuperlayer()
+            craftLayers = nil
+            return
+        }
+        let layers = craftLayers ?? {
+            let made = YapKeycapCraftLayers()
+            layer.insertSublayer(made.overCaps, above: renderer.capsContainer)
+            layer.insertSublayer(made.underCaps, below: renderer.capsContainer)
+            craftLayers = made
+            return made
+        }()
+        layers.render(snapshot, palette: palette, scale: scale) { session.studio.shine(for: $0) }
+        layers.showVoice(phase: session.voicePhase, level: session.voiceLevel)
+    }
+
+    private func voiceLevelDidChange() {
+        craftLayers?.showVoice(phase: session.voicePhase, level: session.voiceLevel)
+    }
+
+    private func studioDidChange() {
+        let customization = session.settings.customization
+        isStudied = customization != .default
+        homing = customization.craft.hapticHoming ? YapHapticHoming(layout: customization.layout.alphaLayout) : nil
+        configureGestures()
+        // The slider fades the letters out on their way to the microphone.
+        let shows = customization.fusion.blend.map { max(YapVoiceKeyBlend.layout($0).keysOpacity, 0.45) } ?? 1
+        if alpha != CGFloat(shows) { alpha = CGFloat(shows) }
+        needsFullRender = true
+    }
+
+    private func configureGestures() {
+        studioGestures.configure(
+            session.settings.customization, hasActionKeys: arbiter.snapshot.keys.contains { $0.action != nil }
+        )
+    }
+
+    /// The key under a finger that is gliding or moving the cursor: a tick on the home keys.
+    private func home(at point: CGPoint, now: TimeInterval) {
+        guard homing != nil else { return }
+        let key = arbiter.snapshot.visualKey(at: point).flatMap { $0.isLetter ? $0.output : nil }
+        if homing?.moved(over: key, at: now) == true { session.feedback.homingTick() }
+    }
+
+    private func noteKey(_ id: YapKeyID) {
+        guard isStudied, let key = arbiter.snapshot.key(id) else { return }
+        session.studio.noteKey(key)
+    }
+
+    // MARK: Reed
+
+    /// Reed's strip is up, or the keys are.
+    private func syncReed() {
+        let shows = session.reed.isShown
+        if shows, reedView == nil {
+            let made = YapReedStripView(session: session, palette: palette)
+            made.deckStyle = hardwareStyle
+            made.yieldsBar = session.yieldsReedBar
+            made.frame = bounds
+            addSubview(made)
+            reedView = made
+        }
+        guard isShowingReed != shows else {
+            reedView?.refresh()
+            return
+        }
+        cancelInteraction()
+        isShowingReed = shows
+        if shows {
+            _ = arbiter.setLayer(.letters)
+            globeControl.isHidden = true
+        }
+        reedView?.isHidden = !shows
+        for keys in [renderer.capsContainer, renderer.glyphContainer, craftLayers?.overCaps, craftLayers?.underCaps] {
+            keys?.isHidden = shows
+        }
+        accessibilityCache = nil
+        lastRenderedSnapshot = nil
+        needsFullRender = true
+        syncCanvas()
+        setNeedsLayout()
+        if window != nil { layoutIfNeeded() }
+        UIAccessibility.post(notification: .layoutChanged, argument: nil)
+    }
+
+    /// Presses the keys down toward the bottom edge by as much as the bar over them has come
+    /// down. 0 lets them up again.
+    func fold(by drop: CGFloat) {
+        let height = bounds.height, bar = arbiter.snapshot.accessoryBarFrame.height
+        guard drop > 0, height - bar > drop else {
+            layer.sublayerTransform = CATransform3DIdentity
+            return
+        }
+        // About the bottom edge: a layer's sublayers are transformed about its middle.
+        let share = (height - bar - drop) / (height - bar)
+        var fold = CATransform3DMakeTranslation(0, height / 2, 0)
+        fold = CATransform3DScale(fold, 1, share, 1)
+        layer.sublayerTransform = CATransform3DTranslate(fold, 0, -height / 2, 0)
+    }
+
+    private func passToReed(_ touches: Set<UITouch>, _ phase: YapReedController.TouchPhase) {
+        for touch in touches.sorted(by: { $0.timestamp < $1.timestamp }) {
+            let known = ObjectIdentifier(touch)
+            if phase == .began {
+                nextTouchID &+= 1
+                touchIDs[known] = nextTouchID
+            }
+            guard let id = touchIDs[known] else { continue }
+            if phase == .ended || phase == .cancelled { touchIDs.removeValue(forKey: known) }
+            session.reed.touch(id, phase, at: touch.location(in: self), time: touch.timestamp)
+        }
+    }
+
     // MARK: Hit testing
 
     /// The bar's strip belongs to the SwiftUI controls underneath, all but its last few
     /// points in portrait: the bar is drawn right down to the keys, and a thumb that lands
     /// just over a key means the key. The arbiter pulls such a touch down onto the top row.
     public override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
+        if isShowingReed { return reedView?.claims(point) ?? false }
         let snapshot = arbiter.snapshot
         guard !snapshot.isCollapsed, bounds.contains(point) else { return false }
         return point.y >= snapshot.touchTop
@@ -449,13 +642,49 @@ public final class YapKeyDeckSurfaceView: UIView {
         fingersCancelled(touches)
     }
 
+    /// Looks at a finger as it lands, before the arbiter does. Returns whether it is one the
+    /// Studio's gestures keep.
+    private func studioTakes(_ event: YapTouchEvent, radius: CGFloat) -> Bool {
+        guard isStudied else { return false }
+        let key = arbiter.snapshot.hitKey(at: event.point)
+        let width = max(bounds.width, 1)
+        landing = (Double(event.point.x / width) * 2 - 1, radius, key?.role == .return)
+        landedOn[event.touchID] = key
+        if session.voicePhase.isListening, session.settings.customization.fusion.modifiers.isEnabled,
+           let held = key.flatMap(YapDeckGestures.voiceKey(for:)) {
+            voiceHolds[event.touchID] = (held, event.timestamp)
+        }
+        return studioGestures.began(event.touchID, at: event.point, time: event.timestamp) == .taken
+    }
+
+    /// The finger lifted: what the Studio makes of that. Returns whether the arbiter is not to
+    /// be told, or was told otherwise.
+    private func studioFinishes(_ event: YapTouchEvent, prior: [YapActiveTouch]) -> Bool {
+        guard isStudied else { return false }
+        if let key = landedOn.removeValue(forKey: event.touchID) {
+            session.feedback.keyUp(key.role, x: YapKeySwitchAudioEngine.panPosition(of: key, in: arbiter.snapshot))
+        }
+        if let held = voiceHolds.removeValue(forKey: event.touchID),
+           event.timestamp - held.at >= YapDeckGestures.voiceKeyHold,
+           prior.first(where: { $0.id == event.touchID })?.modifierConsumed == false {
+            // It was held for what was being said. Shift is not armed by it, and the letters
+            // are back under `123`.
+            session.studio.voiceKeyHeld(held.key)
+            apply(arbiter.touchCancelled(event), now: event.timestamp, prior: prior)
+            return true
+        }
+        return studioGestures.ended(event.touchID, at: event.point, time: event.timestamp) == .taken
+    }
+
     fileprivate func fingersBegan(_ touches: Set<UITouch>) {
+        if isShowingReed { return passToReed(touches, .began) }
         if touches.count == 1, let touch = touches.first {
             nextTouchID &+= 1
             touchIDs[ObjectIdentifier(touch)] = nextTouchID
             let event = YapTouchEvent(
                 touchID: nextTouchID, point: touch.location(in: self), timestamp: touch.timestamp
             )
+            if studioTakes(event, radius: touch.majorRadius) { return reschedule() }
             let prior = arbiter.touches
             apply(arbiter.touchBegan(event), now: touch.timestamp, prior: prior)
             return
@@ -465,18 +694,29 @@ public final class YapKeyDeckSurfaceView: UIView {
         for touch in touches.sorted(by: { $0.timestamp < $1.timestamp }) {
             nextTouchID &+= 1
             touchIDs[ObjectIdentifier(touch)] = nextTouchID
-            events.append(YapTouchEvent(
+            let event = YapTouchEvent(
                 touchID: nextTouchID, point: touch.location(in: self), timestamp: touch.timestamp
-            ))
+            )
+            if !isStudied {
+                events.append(event)
+            } else if !studioTakes(event, radius: touch.majorRadius) {
+                // One at a time: the second of two may take the first back.
+                let prior = arbiter.touches
+                apply(arbiter.touchBegan(event), now: event.timestamp, prior: prior)
+            }
         }
-        guard let now = events.last?.timestamp else { return }
+        guard let now = events.last?.timestamp else { return reschedule() }
         let prior = arbiter.touches
         apply(arbiter.touchesBegan(events), now: now, prior: prior)
     }
 
     fileprivate func fingersMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
+        if isShowingReed { return passToReed(touches, .moved) }
         for touch in touches {
             guard let touchID = touchIDs[ObjectIdentifier(touch)] else { continue }
+            if isStudied, studioGestures.moved(touchID, to: touch.location(in: self), time: touch.timestamp) == .taken {
+                continue
+            }
             // A finger that is gliding, or may be, is followed point by point: the system
             // folds the touches it could not deliver in time into the next event, and a
             // path read from the events alone would have its corners cut off whenever the
@@ -499,14 +739,22 @@ public final class YapKeyDeckSurfaceView: UIView {
     }
 
     fileprivate func fingersEnded(_ touches: Set<UITouch>) {
+        if isShowingReed {
+            passToReed(touches, .ended)
+            session.feedback.prepareSoon()
+            return
+        }
         if touches.count == 1, let touch = touches.first {
             if let touchID = touchIDs.removeValue(forKey: ObjectIdentifier(touch)) {
                 let prior = arbiter.touches
                 let event = YapTouchEvent(touchID: touchID, point: touch.location(in: self), timestamp: touch.timestamp)
-                liftedTouchIDs.insert(touchID)
-                apply(arbiter.touchEnded(event), now: touch.timestamp, prior: prior)
-                liftedTouchIDs.remove(touchID)
+                if !studioFinishes(event, prior: prior) {
+                    liftedTouchIDs.insert(touchID)
+                    apply(arbiter.touchEnded(event), now: touch.timestamp, prior: prior)
+                    liftedTouchIDs.remove(touchID)
+                }
                 setPressed(nil, for: touchID)
+                if isStudied { reschedule() }
             }
             // After the character and the keycap's release, not before them: warming the
             // haptics is for the next key, and it waits a turn of the run loop.
@@ -517,19 +765,26 @@ public final class YapKeyDeckSurfaceView: UIView {
             guard let touchID = touchIDs.removeValue(forKey: ObjectIdentifier(touch)) else { continue }
             let prior = arbiter.touches
             let event = YapTouchEvent(touchID: touchID, point: touch.location(in: self), timestamp: touch.timestamp)
-            liftedTouchIDs.insert(touchID)
-            apply(arbiter.touchEnded(event), now: touch.timestamp, prior: prior)
-            liftedTouchIDs.remove(touchID)
+            if !studioFinishes(event, prior: prior) {
+                liftedTouchIDs.insert(touchID)
+                apply(arbiter.touchEnded(event), now: touch.timestamp, prior: prior)
+                liftedTouchIDs.remove(touchID)
+            }
             setPressed(nil, for: touchID)
         }
+        if isStudied { reschedule() }
         // After the character and the keycap's release, not before them: warming the
         // haptics is for the next key, and it waits a turn of the run loop.
         session.feedback.prepareSoon()
     }
 
     fileprivate func fingersCancelled(_ touches: Set<UITouch>) {
+        if isShowingReed { return passToReed(touches, .cancelled) }
         for touch in touches {
             guard let touchID = touchIDs.removeValue(forKey: ObjectIdentifier(touch)) else { continue }
+            landedOn[touchID] = nil
+            voiceHolds[touchID] = nil
+            if isStudied, studioGestures.cancelled(touchID) == .taken { continue }
             let prior = arbiter.touches
             let event = YapTouchEvent(touchID: touchID, point: touch.location(in: self), timestamp: touch.timestamp)
             apply(arbiter.touchCancelled(event), now: touch.timestamp, prior: prior)
@@ -550,7 +805,11 @@ public final class YapKeyDeckSurfaceView: UIView {
         for effect in effects {
             switch effect {
             case .feedback(.keyDown(let kind)):
-                session.feedback.keyDown(kind)
+                if isStudied {
+                    session.feedback.keyDown(kind, x: landing.x, radius: landing.radius, isReturn: landing.isReturn)
+                } else {
+                    session.feedback.keyDown(kind)
+                }
             case .feedback(.trackpadActivated):
                 if settings.spacebarTrackpad { session.feedback.trackpadActivated() }
             case .feedback(.alternateSelectionChanged):
@@ -581,9 +840,11 @@ public final class YapKeyDeckSurfaceView: UIView {
             case .commitCharacter(let commit):
                 type(commit, now: now, prior: prior)
             case .commitSpace:
+                noteKey(.space)
                 canvas?.noteKeystroke(at: now)
                 session.space(now: now)
             case .commitReturn:
+                noteKey(.return)
                 session.returnKey(now: now)
 
             case .shiftHoldBegan:
@@ -600,10 +861,12 @@ public final class YapKeyDeckSurfaceView: UIView {
                 needsRender = true
 
             case .backspaceDown:
+                noteKey(.delete)
                 let result = session.backspaceDown(now: now)
                 backspaceDeadline = result.nextBackspaceDelay.map { now + $0 }
             case .backspaceUp:
                 session.backspaceUp(now: now)
+                session.feedback.deleteEnded()
                 backspaceDeadline = nil
 
             case .trackpadBegan:
@@ -634,6 +897,7 @@ public final class YapKeyDeckSurfaceView: UIView {
                 session.glideBegan()
             case .glideMoved(_, let point):
                 overlay?.extendTrail(to: point, at: now)
+                home(at: point, now: now)
             case .glideEnded(_, let points, let fallback):
                 overlay?.endTrail()
                 // The layout the finger drew on: a glide never changes the layer.
@@ -644,8 +908,11 @@ public final class YapKeyDeckSurfaceView: UIView {
                 }
             case .glideCancelled:
                 overlay?.endTrail()
-            case .trackpadMoved(_, let deltaX):
+            case .trackpadMoved(let touchID, let deltaX):
                 guard trackpadIsLive else { break }
+                if homing != nil, let finger = arbiter.touches.first(where: { $0.id == touchID }) {
+                    home(at: finger.currentPoint, now: now)
+                }
                 let result = session.trackpadMoved(deltaX: deltaX, now: now)
                 if result.trackpadStep?.firesSelectionHaptic == true {
                     session.feedback.selectionChanged(now: now)
@@ -706,6 +973,8 @@ public final class YapKeyDeckSurfaceView: UIView {
             text = arbiter.snapshot.key(commit.key)?.output ?? commit.base
         }
         canvas?.noteKeystroke(at: now)
+        noteKey(commit.key)
+        if isStudied, session.studio.underControl(text) { return }
         session.character(text, isShiftChord: commit.isShiftChord, now: now)
     }
 
@@ -749,6 +1018,27 @@ public final class YapKeyDeckSurfaceView: UIView {
         if let key {
             renderer.setPressed(true, keyID: key)
         }
+        guard isStudied else { return }
+        craft(previous, key)
+    }
+
+    /// The Studio's part of a press: ink that comes up, a key that travels, and the small mark
+    /// over a letter that only shows while it is held.
+    private func craft(_ released: YapKeyID?, _ pressed: YapKeyID?) {
+        if let craftLayers {
+            if let pressed {
+                craftLayers.pressed(pressed, shine: arbiter.snapshot.key(pressed).map {
+                    session.studio.shine(for: YapKeycapCraftLayers.wearName(of: $0))
+                } ?? 0)
+            }
+            if renderer.pressTravel > 0 {
+                if let released, !pressedKeys.values.contains(released) { craftLayers.setPressTravel(0, for: released) }
+                if let pressed { craftLayers.setPressTravel(renderer.pressTravel, for: pressed) }
+            }
+        }
+        guard palette.craft.subLegends == .onHold, !isShowingReed else { return }
+        // The whole deck is drawn from what is remembered of it, so this costs two keys.
+        redraw()
     }
 
     /// With the automatic return to letters switched off, puts back the layer Space,
@@ -781,6 +1071,7 @@ public final class YapKeyDeckSurfaceView: UIView {
             }
         }
         syncHitboxContext()
+        session.reed.absorb(result)
         if !result.events.isEmpty, !result.contains(.ignored) {
             idleDeadline = now + YapTextShadowEngine.idleReconcileInterval
         }
@@ -799,6 +1090,7 @@ public final class YapKeyDeckSurfaceView: UIView {
     /// is redrawn. Nothing moves, so no finger is dropped.
     private func voicePhaseDidChange() {
         syncCanvasVoice()
+        craftLayers?.showVoice(phase: session.voicePhase, level: session.voiceLevel)
         guard !isHidden, window != nil else {
             needsRender = true
             return
@@ -825,11 +1117,14 @@ public final class YapKeyDeckSurfaceView: UIView {
     private func fieldDidChange(documentChanged: Bool) {
         refreshPalette()
         syncGestures()
+        studioDidChange()
         if documentChanged {
             cancelInteraction()
             // A new field opens on its own first layer.
             _ = arbiter.setLayer(session.field.keyboardType.initialLayer)
         }
+        session.reed.fieldDidChange(isNewDocument: documentChanged)
+        syncReed()
         needsRender = true
         setNeedsLayout()
         if window != nil { layoutIfNeeded() }
@@ -857,6 +1152,7 @@ public final class YapKeyDeckSurfaceView: UIView {
         var earliest = arbiter.nextDeadline
         if let d = backspaceDeadline, earliest == nil || d < earliest! { earliest = d }
         if let d = idleDeadline, earliest == nil || d < earliest! { earliest = d }
+        if isStudied, let d = studioGestures.nextDeadline, earliest == nil || d < earliest! { earliest = d }
         if let d = overlay?.nextDeadline, earliest == nil || d < earliest! { earliest = d }
         guard let earliest else {
             timer?.fireDate = .distantFuture
@@ -887,6 +1183,7 @@ public final class YapKeyDeckSurfaceView: UIView {
             idleDeadline = nil
             session.idle(now: now)
         }
+        if isStudied { studioGestures.tick(now: now) }
         overlay?.expire(now: now)
         reschedule()
     }
@@ -897,6 +1194,11 @@ public final class YapKeyDeckSurfaceView: UIView {
     /// away, the field changing and the deck being hidden.
     public func cancelInteraction() {
         let now = YapKeyboardTypingSession.now()
+        if isStudied { studioGestures.cancelAll() }
+        landedOn.removeAll()
+        voiceHolds.removeAll()
+        homing?.lifted()
+        session.feedback.deleteEnded()
         apply(arbiter.cancelAll(), now: now, prior: [])
         touchIDs.removeAll()
         liftedTouchIDs.removeAll()
@@ -921,6 +1223,8 @@ public final class YapKeyDeckSurfaceView: UIView {
         syncGestures()
         syncShiftMode()
         syncHitboxContext()
+        studioDidChange()
+        syncReed()
         needsRender = true
         setNeedsLayout()
         session.feedback.prepare()
@@ -932,6 +1236,7 @@ public final class YapKeyDeckSurfaceView: UIView {
     public func purgeCaches() {
         YapKeyLayoutEngine.purgeLayoutCache()
         renderer.purge()
+        YapArtisanKeycap.purge()
         overlay?.purge()
         accessibilityCache = nil
         needsRender = true
@@ -967,8 +1272,9 @@ public final class YapKeyDeckSurfaceView: UIView {
 
     public override var accessibilityElements: [Any]? {
         get {
+            if isShowingReed { return reedView?.accessibilityElements }
             if let accessibilityCache { return accessibilityCache }
-            let elements = arbiter.snapshot.keys.filter { $0.role != .blank }.map { key -> YapKeyAccessibilityElement in
+            let elements = arbiter.snapshot.keys.filter(\.isDrawn).map { key -> YapKeyAccessibilityElement in
                 let element = YapKeyAccessibilityElement(accessibilityContainer: self)
                 element.keyID = key.id
                 element.deck = self
@@ -1003,13 +1309,39 @@ public final class YapKeyDeckSurfaceView: UIView {
             case .numberPad: return "Numbers"
             }
         case .character, .blank:
-            return key.label(shifted: uppercase)
+            return key.action.map(accessibilityLabel(for:)) ?? key.label(shifted: uppercase)
+        }
+    }
+
+    private static func accessibilityLabel(for action: YapKeyAction) -> String {
+        switch action {
+        case .escape: return "Escape"
+        case .tab: return "Tab"
+        case .control: return "Control"
+        case .arrowLeft: return "Left Arrow"
+        case .arrowRight: return "Right Arrow"
+        case .arrowUp: return "Up Arrow"
+        case .arrowDown: return "Down Arrow"
+        case .emoji: return "Emoji"
+        case .undo: return "Undo"
+        case .snippet: return "Snippets"
+        case .radialPunctuation: return "Punctuation"
+        case .timestamp: return "Time"
         }
     }
 
     /// A key activated by VoiceOver or Switch Control: one complete tap at its centre.
     fileprivate func activateKey(_ keyID: YapKeyID) -> Bool {
         guard let key = arbiter.snapshot.key(keyID), key.isEnabled else { return false }
+        if let action = key.action {
+            // One tap of the radial key is the mark in its middle.
+            if action == .radialPunctuation {
+                session.character(session.settings.customization.layout.radialKey.center, isShiftChord: false, now: YapKeyboardTypingSession.now())
+            } else {
+                session.studio.perform(action)
+            }
+            return true
+        }
         nextTouchID &+= 1
         let touchID = nextTouchID
         let point = CGPoint(x: key.visualFrame.midX, y: key.visualFrame.midY)
@@ -1028,5 +1360,37 @@ public final class YapKeyDeckSurfaceView: UIView {
         liftedTouchIDs.remove(touchID)
         setPressed(nil, for: touchID)
         return true
+    }
+}
+
+// MARK: - What the Studio's Gestures Ask of the Deck
+
+extension YapKeyDeckSurfaceView: YapDeckGestureHost {
+    func withdraw(_ touchID: UInt64, at time: TimeInterval) {
+        let prior = arbiter.touches
+        apply(arbiter.touchCancelled(YapTouchEvent(touchID: touchID, point: .zero, timestamp: time)), now: time, prior: prior)
+        setPressed(nil, for: touchID)
+    }
+
+    func replay(_ touchID: UInt64, at point: CGPoint, began: TimeInterval, ended: (point: CGPoint, time: TimeInterval)?) {
+        var prior = arbiter.touches
+        apply(arbiter.touchBegan(YapTouchEvent(touchID: touchID, point: point, timestamp: began)), now: began, prior: prior)
+        guard let ended else { return }
+        prior = arbiter.touches
+        liftedTouchIDs.insert(touchID)
+        apply(
+            arbiter.touchEnded(YapTouchEvent(touchID: touchID, point: ended.point, timestamp: ended.time)),
+            now: ended.time, prior: prior
+        )
+        liftedTouchIDs.remove(touchID)
+        setPressed(nil, for: touchID)
+    }
+
+    func show(_ key: YapKeyID?, pressedBy touchID: UInt64) {
+        setPressed(key, for: touchID)
+    }
+
+    func show(_ wheel: YapRadialWheel?) {
+        overlay?.showWheel(wheel)
     }
 }

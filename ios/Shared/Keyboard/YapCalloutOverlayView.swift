@@ -540,6 +540,8 @@ public final class YapCalloutOverlayView: UIView {
         /// When a lingering callout goes away, on the uptime clock.
         var dismissAt: TimeInterval?
         var cornerRadius: CGFloat = YapKeyLayoutEngine.calloutCornerRadius
+        /// The line a split flap turns on.
+        var hinge: YapStaticLayer?
     }
 
     @MainActor
@@ -559,8 +561,14 @@ public final class YapCalloutOverlayView: UIView {
     /// Made the first time a finger glides.
     private var trail: YapGlideTrailLayer?
 
+    /// The palette of the bubble the Studio chose. The theme's own for a plain balloon.
+    private var calloutPalette: YapKeyboardSurfacePalette
+    private var wheel: Wheel?
+    private var nodes: [CAShapeLayer] = []
+
     public init(palette: YapKeyboardSurfacePalette) {
         self.palette = palette
+        calloutPalette = Self.dressed(palette)
         super.init(frame: .zero)
         isUserInteractionEnabled = false
         clipsToBounds = false
@@ -582,6 +590,10 @@ public final class YapCalloutOverlayView: UIView {
 
     /// Shows the bubble for a finger, or moves the one it already has.
     public func showCallout(touchID: UInt64, geometry: YapCalloutGeometry, label: String) {
+        let style = palette.craft.callout
+        guard style.showsCallout else { return }
+        let geometry = Self.shaped(geometry, for: style)
+        let palette = calloutPalette
         let callout = callouts.first { $0.touchID == touchID }
             ?? callouts.first { $0.touchID == nil }
             ?? makeCallout()
@@ -596,7 +608,72 @@ public final class YapCalloutOverlayView: UIView {
             in: CGRect(origin: .zero, size: geometry.bubbleFrame.size),
             color: palette.label
         )
+        if style != .balloon || callout.hinge != nil { finish(callout, as: style) }
         if callout.plate.isHidden { callout.plate.isHidden = false }
+    }
+
+    // MARK: What rises over a key
+
+    /// The bubble as the Studio has it: a loupe is round, a flap and a tube are upright.
+    private static func shaped(_ geometry: YapCalloutGeometry, for style: YapKeyCalloutStyle) -> YapCalloutGeometry {
+        var shaped = geometry
+        let bubble = geometry.bubbleFrame
+        switch style {
+        case .balloon, .noneDeepTravel: break
+        case .roundLoupe:
+            let side = min(bubble.width, bubble.height)
+            shaped.bubbleFrame = CGRect(x: bubble.midX - side / 2, y: bubble.maxY - side, width: side, height: side)
+            shaped.cornerRadius = side / 2
+            shaped.glyphPointSize = min(geometry.glyphPointSize, side * 0.6)
+        case .splitFlap:
+            shaped.bubbleFrame = bubble.insetBy(dx: 4, dy: 0)
+            shaped.cornerRadius = 5
+        case .nixie:
+            shaped.bubbleFrame = bubble.insetBy(dx: 5, dy: 0)
+            shaped.cornerRadius = 16
+        }
+        return shaped
+    }
+
+    /// The flap is a departure board's, and the tube glows, whatever the theme.
+    private static func dressed(_ palette: YapKeyboardSurfacePalette) -> YapKeyboardSurfacePalette {
+        var dressed = palette
+        func paint(plate: UInt32, ink: UInt32) {
+            dressed.plateFill = UIColor(YapThemeColor(plate))
+            dressed.plateStroke = UIColor(white: 1, alpha: 0.12)
+            dressed.label = UIColor(YapThemeColor(ink))
+            dressed.usesGlassPlates = false
+        }
+        switch palette.craft.callout {
+        case .balloon, .noneDeepTravel: break
+        case .roundLoupe: dressed.plateStroke = palette.label.withAlphaComponent(0.35)
+        case .splitFlap: paint(plate: 0x1C1D20, ink: 0xF4EFE3)
+        case .nixie: paint(plate: 0x1A100B, ink: 0xFFB27A)
+        }
+        return dressed
+    }
+
+    private func finish(_ callout: Callout, as style: YapKeyCalloutStyle) {
+        let glyph = callout.glyph
+        let glows = style == .nixie
+        glyph.shadowOpacity = glows ? 0.9 : 0
+        glyph.shadowRadius = 5
+        glyph.shadowOffset = .zero
+        glyph.shadowColor = UIColor(YapThemeColor(0xFF7A2E)).cgColor
+        guard style == .splitFlap else {
+            callout.hinge?.isHidden = true
+            return
+        }
+        let hinge = callout.hinge ?? {
+            let made = YapStaticLayer()
+            made.backgroundColor = UIColor.black.cgColor
+            callout.plate.contentLayer.addSublayer(made)
+            callout.hinge = made
+            return made
+        }()
+        let size = callout.plate.bounds.size
+        hinge.frame = CGRect(x: 0, y: size.height / 2 - 0.75, width: size.width, height: 1.5)
+        hinge.isHidden = false
     }
 
     /// Takes a finger's bubble away now, or at `deadline` on the uptime clock.
@@ -702,6 +779,120 @@ public final class YapCalloutOverlayView: UIView {
         return trail
     }
 
+    // MARK: Glide nodes
+
+    /// Rings open where the path answered to each letter of the word it was read as, one after
+    /// the other as the finger came to them. Core Animation runs all of it by itself.
+    func bloom(_ anchors: [YapGlideLetterAnchor]) {
+        guard palette.craft.glideTrailNodes, !anchors.isEmpty else { return }
+        let still = palette.accessibility.reduceMotion
+        let start = CACurrentMediaTime()
+        while nodes.count < anchors.count {
+            let node = CAShapeLayer()
+            node.path = CGPath(ellipseIn: CGRect(x: -6, y: -6, width: 12, height: 12), transform: nil)
+            node.fillColor = nil
+            node.lineWidth = 1.5
+            node.opacity = 0
+            node.actions = ["position": NSNull(), "strokeColor": NSNull(), "opacity": NSNull()]
+            layer.insertSublayer(node, at: 0)
+            nodes.append(node)
+        }
+        for (node, anchor) in zip(nodes, anchors) {
+            node.position = anchor.pathPoint
+            node.strokeColor = palette.glideTrailFill.withAlphaComponent(1).cgColor
+            node.removeAllAnimations()
+            let fade = CABasicAnimation(keyPath: "opacity")
+            fade.fromValue = 0.75
+            fade.toValue = 0
+            let grow = CABasicAnimation(keyPath: "transform.scale")
+            grow.fromValue = still ? 1 : 0.7
+            grow.toValue = still ? 1 : 2.2
+            let bloom = CAAnimationGroup()
+            bloom.animations = [fade, grow]
+            bloom.duration = 0.34
+            bloom.beginTime = start + (still ? 0 : anchor.progress * 0.12)
+            bloom.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            node.add(bloom, forKey: "yap.node")
+        }
+    }
+
+    // MARK: The radial key
+
+    @MainActor
+    private final class Wheel {
+        let plate = YapOverlayPlateView()
+        let chosen = YapStaticLayer()
+        /// The eight round it, clockwise from the top, and the one in the middle.
+        let marks = (0...YapRadialPunctuationKey.sectorCount).map { _ in YapStaticTextLayer() }
+        var shown: YapRadialWheel?
+    }
+
+    private static let wheelSide: CGFloat = 148
+    private static let wheelReach: CGFloat = 52
+
+    /// The marks round the radial key, over the keys. `nil` takes them away.
+    func showWheel(_ shown: YapRadialWheel?) {
+        guard let shown else {
+            wheel?.plate.isHidden = true
+            wheel?.shown = nil
+            return
+        }
+        let wheel = self.wheel ?? makeWheel()
+        guard wheel.shown != shown else { return }
+        wheel.shown = shown
+        let side = Self.wheelSide
+        // Over the key, and all of it inside the keyboard: what is outside is not drawn.
+        let x = min(max(shown.keyFrame.midX, side / 2 + 4), bounds.width - side / 2 - 4)
+        let y = min(max(shown.keyFrame.minY - side / 2 + 10, side / 2 + 2), bounds.height - side / 2 - 2)
+        wheel.plate.apply(palette, cornerRadius: side / 2, displayScale: displayScale)
+        wheel.plate.place(at: CGRect(x: x - side / 2, y: y - side / 2, width: side, height: side))
+
+        let sectors = YapRadialPunctuationKey.sectorCount
+        func center(of index: Int) -> CGPoint {
+            guard index < sectors else { return CGPoint(x: side / 2, y: side / 2) }
+            let angle = CGFloat(index) / CGFloat(sectors) * 2 * .pi
+            return CGPoint(x: side / 2 + sin(angle) * Self.wheelReach, y: side / 2 - cos(angle) * Self.wheelReach)
+        }
+        var selected: Int?
+        switch shown.selection {
+        case .center: selected = sectors
+        case .sector(let index): selected = index
+        case .cancelled: selected = nil
+        }
+        for (index, glyph) in wheel.marks.enumerated() {
+            let text = index < sectors ? shown.key.marks[index] : shown.key.center
+            let font = palette.legendFont(ofSize: 21, weight: index == selected ? .semibold : palette.fontWeight)
+            let height = ceil(font.lineHeight), middle = center(of: index)
+            glyph.string = text
+            glyph.font = font as CTFont
+            glyph.fontSize = font.pointSize
+            glyph.contentsScale = displayScale
+            glyph.foregroundColor = (index == selected ? palette.selectionLabel : palette.label).cgColor
+            glyph.frame = CGRect(x: middle.x - 18, y: middle.y - height / 2, width: 36, height: height)
+        }
+        wheel.chosen.isHidden = selected == nil
+        if let selected {
+            let middle = center(of: selected)
+            wheel.chosen.frame = CGRect(x: middle.x - 17, y: middle.y - 17, width: 34, height: 34)
+            wheel.chosen.backgroundColor = palette.selectionFill.cgColor
+        }
+        wheel.plate.isHidden = false
+    }
+
+    private func makeWheel() -> Wheel {
+        let made = Wheel()
+        made.plate.isHidden = true
+        made.chosen.cornerRadius = 17
+        made.plate.contentLayer.addSublayer(made.chosen)
+        for glyph in made.marks {
+            configure(glyph)
+            made.plate.contentLayer.addSublayer(glyph)
+        }
+        addSubview(made.plate)
+        wheel = made
+        return made
+    }
+
     // MARK: Alternates
 
     /// Opens the row of alternates for a finger.
@@ -785,6 +976,7 @@ public final class YapCalloutOverlayView: UIView {
         if let ribbon, let touchID = ribbon.touchID {
             dismissRibbon(touchID: touchID)
         }
+        showWheel(nil)
     }
 
     /// Drops the pooled plates. They are rebuilt on the next key press.
@@ -799,17 +991,27 @@ public final class YapCalloutOverlayView: UIView {
         callouts.removeAll()
         ribbon?.plate.removeFromSuperview()
         ribbon = nil
+        wheel?.plate.removeFromSuperview()
+        wheel = nil
+        nodes.forEach { $0.removeFromSuperlayer() }
+        nodes.removeAll()
         fontCache.removeAll()
     }
 
     private func restyle() {
+        calloutPalette = Self.dressed(palette)
+        // Another face may be behind the same size and weight.
+        fontCache.removeAll(keepingCapacity: true)
         // The theme or its appearance changed: a trail under a finger changes with it.
         if let trail { dress(trail) }
-        for callout in callouts where callout.touchID != nil {
-            callout.plate.apply(palette, cornerRadius: callout.cornerRadius, displayScale: displayScale)
-            callout.glyph.foregroundColor = palette.label.cgColor
-            callout.glyphCache.color = palette.label
+        for callout in callouts {
+            callout.glyphCache = GlyphCache()
+            guard callout.touchID != nil else { continue }
+            callout.plate.apply(calloutPalette, cornerRadius: callout.cornerRadius, displayScale: displayScale)
+            callout.glyph.foregroundColor = calloutPalette.label.cgColor
+            callout.glyphCache.color = calloutPalette.label
         }
+        if let ribbon { ribbon.cellCaches = ribbon.cellCaches.map { _ in GlyphCache() } }
         if let ribbon, let geometry = ribbon.geometry, let index = ribbon.selectedIndex {
             ribbon.plate.apply(palette, cornerRadius: geometry.cornerRadius, displayScale: displayScale)
             select(index, in: ribbon)

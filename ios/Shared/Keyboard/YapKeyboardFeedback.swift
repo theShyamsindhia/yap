@@ -24,7 +24,22 @@ public final class YapKeyboardFeedbackController {
     /// Clicks while Delete repeats come no closer together than this.
     public static let repeatClickInterval: TimeInterval = 0.085
 
-    public var settings: YapKeyboardRuntimeSettings
+    public var settings: YapKeyboardRuntimeSettings {
+        didSet { if settings.customization.switchVoice != oldValue.customization.switchVoice { voiceDidChange() } }
+    }
+    /// What Yap has the microphone for just now. The keys' own voices are not heard over it.
+    public var conditions = YapKeySoundGate.Conditions()
+    /// The sound pack chosen for the rest of Yap, for a keyboard that has none of its own.
+    public var soundPack = YapSoundPack.default {
+        didSet { if soundPack != oldValue { voiceDidChange() } }
+    }
+
+    /// Plays the keys' own voices. Made when the user first asks for them.
+    private var player: YapKeySwitchPlayer?
+    private var flow = YapFlowFade()
+    private var take = 0
+    private var geiger: Task<Void, Never>?
+    private var deleteWentDownAt: TimeInterval?
 
     private let light = UIImpactFeedbackGenerator(style: .light)
     private let medium = UIImpactFeedbackGenerator(style: .medium)
@@ -35,11 +50,35 @@ public final class YapKeyboardFeedbackController {
 
     public init(settings: YapKeyboardRuntimeSettings = .default) {
         self.settings = settings
+        voiceDidChange()
+    }
+
+    private var voice: YapKeySwitchVoiceConfig { settings.customization.switchVoice }
+
+    /// The Studio's switch voices were turned on or off, or changed. The commonest strokes are
+    /// made ahead of the first key, off the main thread.
+    private func voiceDidChange() {
+        flow.reset()
+        guard voice.isEnabled else {
+            player = nil
+            return
+        }
+        let player = player ?? YapKeySwitchPlayer()
+        self.player = player
+        player.prepare(pack: voice.pack ?? soundPack, config: voice)
+    }
+
+    /// The keyboard is going away: no tick outlives it, and no sound is held.
+    func rest() {
+        deleteEnded()
+        flow.reset()
+        player?.release()
     }
 
     /// Warms the generators. Call when the keyboard appears, after a finger lifts or is
     /// cancelled, and before a burst such as the trackpad or a row of alternates.
     public func prepare() {
+        player?.prepare(pack: voice.pack ?? soundPack, config: voice)
         if settings.effectiveKeyPressHaptics || settings.effectiveModifierHaptics {
             light.prepare()
         }
@@ -63,13 +102,107 @@ public final class YapKeyboardFeedbackController {
     }
 
     /// A key went down: one click and one light tap.
-    public func keyDown(_ kind: YapKeyFeedbackKind) {
-        click()
+    ///
+    /// - Parameters:
+    ///   - x: where the key is across the deck, -1 to 1: a key on the left is heard there.
+    ///   - radius: `UITouch.majorRadius`, which says something of how hard it was hit.
+    ///   - isReturn: Return sounds longer than the other keys that do not type.
+    public func keyDown(_ kind: YapKeyFeedbackKind, x: Double = 0, radius: CGFloat? = nil, isReturn: Bool = false) {
+        if kind == .delete { deleteWentDownAt = ProcessInfo.processInfo.systemUptime }
+        // Steady typing is felt and heard less and less, where the user asked for that.
+        let level = voice.flowFade
+            ? flow.keyPressed(at: ProcessInfo.processInfo.systemUptime, isCorrection: kind == .delete) : 1
+        click(isReturn ? .return : Self.zone(of: kind), x: x, level: level)
+        let strike = voice.strikeProxy ? radius.map { YapStrikeProxy.intensity(majorRadius: Double($0)) } : nil
+        if strike != nil || level < 1 {
+            let isFelt = kind == .character || kind == .space
+                ? settings.effectiveKeyPressHaptics : settings.effectiveModifierHaptics
+            if isFelt { light.impactOccurred(intensity: CGFloat((strike ?? 1) * level)) }
+            return
+        }
         switch kind {
         case .character, .space:
             if settings.effectiveKeyPressHaptics { light.impactOccurred() }
         case .delete, .modifier:
             if settings.effectiveModifierHaptics { light.impactOccurred() }
+        }
+    }
+
+    /// The key came up again: a quieter sound, where the keys have voices of their own.
+    func keyUp(_ role: YapKeyRole, x: Double) {
+        guard voice.playsUpStroke, isVoiceAudible else { return }
+        player?.play(YapKeySwitchPlayer.Stroke(zone: YapKeyZone(role: role), stroke: .up, x: x, level: flow.level, take: nextTake()))
+    }
+
+    private static func zone(of kind: YapKeyFeedbackKind) -> YapKeyZone {
+        switch kind {
+        case .character: return .alphas
+        case .space: return .space
+        case .delete: return .delete
+        case .modifier: return .modifiers
+        }
+    }
+
+    // MARK: What the Studio adds
+
+    /// Reed was not sure of the word it put in: two quick taps, worth a glance at the bar.
+    func confidenceTick() {
+        click(.space)
+        guard settings.effectiveKeyPressHaptics else { return }
+        light.impactOccurred(intensity: 0.7)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.07) { [weak self] in
+            guard let self, self.settings.effectiveKeyPressHaptics else { return }
+            self.light.impactOccurred(intensity: 0.9)
+        }
+    }
+
+    /// Reed's Loupe opened under a finger.
+    func loupeOpened() {
+        if settings.effectiveTrackpadHaptics { medium.impactOccurred(intensity: 0.7) }
+        selection.prepare()
+    }
+
+    /// A gesture of the user's own was made, and does its work now.
+    func gestureRecognized() {
+        guard settings.effectiveModifierHaptics else { return }
+        medium.impactOccurred(intensity: 0.8)
+        light.prepare()
+    }
+
+    /// Asked for something that cannot be done here: a dull tap, and nothing changed.
+    func refused() {
+        guard settings.effectiveModifierHaptics else { return }
+        medium.impactOccurred(intensity: 0.4)
+    }
+
+    /// The finger passed over one of the two home keys.
+    func homingTick() {
+        guard settings.effectiveTrackpadHaptics else { return }
+        light.impactOccurred(intensity: 0.45)
+        light.prepare()
+    }
+
+    /// Delete was let go of.
+    func deleteEnded() {
+        geiger?.cancel()
+        geiger = nil
+        deleteWentDownAt = nil
+    }
+
+    /// A held Delete ticks by itself, faster and higher the longer it is held, at a rate of its
+    /// own and not that of the letters going.
+    private func startGeiger() {
+        guard geiger == nil, let began = deleteWentDownAt else { return }
+        geiger = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                guard let self, self.isVoiceAudible else { return }
+                let held = ProcessInfo.processInfo.systemUptime - began
+                let tick = YapDeleteGeiger.tick(at: held)
+                self.player?.play(YapKeySwitchPlayer.Stroke(
+                    zone: .delete, stroke: .down, x: 0.8, level: tick.level, pitchFactor: tick.pitch
+                ))
+                try? await Task.sleep(for: .seconds(YapDeleteGeiger.interval(held: held)))
+            }
         }
     }
 
@@ -109,7 +242,7 @@ public final class YapKeyboardFeedbackController {
 
     /// A Delete swipe took out one more word: a selection tick and a click, like a key.
     public func sweepDeleted() {
-        click()
+        click(.delete, x: 0.8)
         guard settings.effectiveModifierHaptics else { return }
         selection.selectionChanged()
         selection.prepare()
@@ -133,9 +266,11 @@ public final class YapKeyboardFeedbackController {
     /// Delete repeated. Clicks are rate-limited, and only a move from letters to whole
     /// words is felt.
     public func deleteRepeated(now: TimeInterval, isWordTransition: Bool) {
-        if now - lastRepeatClickAt >= Self.repeatClickInterval {
+        if voice.deleteGeiger, isVoiceAudible {
+            startGeiger()
+        } else if now - lastRepeatClickAt >= Self.repeatClickInterval {
             lastRepeatClickAt = now
-            click()
+            click(.delete, x: 0.8)
         }
         if isWordTransition, settings.effectiveModifierHaptics {
             light.impactOccurred()
@@ -143,8 +278,24 @@ public final class YapKeyboardFeedbackController {
         }
     }
 
-    private func click() {
+    /// Whether the keys' own voices may be heard now.
+    ///
+    /// Which way the sound goes is only known to an audio framework this keyboard does not
+    /// link, so with "Headphones Only" on it is never known to be headphones, and is silent.
+    private var isVoiceAudible: Bool { YapKeySoundGate.isAudible(voice, in: conditions) }
+
+    private func click(_ zone: YapKeyZone = .modifiers, x: Double = 0, level: Double = 1) {
+        if voice.isEnabled {
+            guard isVoiceAudible else { return }
+            player?.play(YapKeySwitchPlayer.Stroke(zone: zone, stroke: .down, x: x, level: level, take: nextTake()))
+            return
+        }
         guard settings.keyboardClicks else { return }
         UIDevice.current.playInputClick()
+    }
+
+    private func nextTake() -> Int {
+        take = voice.humanizesPitch ? (take + 1) % YapKeySwitchPlayer.takes : 0
+        return take
     }
 }

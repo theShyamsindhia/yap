@@ -14,6 +14,8 @@ import YapCore
 /// What takes the keys' place while a drawer is open.
 struct YapKeyboardDrawerPanel: View {
     @ObservedObject var model: YapKeyboardDrawerModel
+    /// The drawers to offer, in the user's order.
+    let tabs: [YapKeyboardDrawer]
     let thumbnails: YapStickerThumbnails
     let palette: YapKeyboardPalette
     let feedback: YapKeyboardFeedbackController
@@ -71,7 +73,7 @@ struct YapKeyboardDrawerPanel: View {
                 .accessibilityLabel("Letters")
                 .accessibilityIdentifier("yap_keyboard_drawer_abc")
             }
-            ForEach(model.available) { drawer in
+            ForEach(tabs) { drawer in
                 YapDrawerTab(
                     symbolName: drawer.symbolName, title: drawer.title, isOn: model.open == drawer,
                     height: stripHeight, palette: palette

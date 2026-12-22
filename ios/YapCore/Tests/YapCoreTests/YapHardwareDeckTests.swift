@@ -1294,6 +1294,43 @@ final class YapHardwareDeckTests: XCTestCase {
             project.components(separatedBy: .newlines).filter { $0.contains("/* YapMeetingsRecorderDeckView.swift") }.count, 4)
     }
 
+    /// The Meetings tab stays mounted behind the others, and Ambient Listening keeps the meter
+    /// going all day: a recorder nobody is recording with, or looking at, must cost nothing.
+    func testTheRecorderDeckIsStillUnlessItIsRecordingInFrontOfSomeone() throws {
+        let view = try source("Yap/Views/YapMeetingsRecorderDeckView.swift")
+        let canRun = block(in: view, from: "private var canRun: Bool {")
+        for condition in [
+            "isRecording", "!model.isMeetingPaused", "isTabShown", "isOnScreen", "scenePhase != .background",
+            "!visual.isCameraPresented",
+        ] {
+            XCTAssertTrue(canRun.contains(condition), condition)
+        }
+        XCTAssertTrue(view.contains("@Environment(\\.yapIsTabShown) private var isTabShown"))
+        XCTAssertTrue(block(in: view, from: "private var isRunning: Bool {").contains("isAppeared && canRun"))
+
+        // The meter is told once each way, and let go of when the deck leaves the screen.
+        let watch = block(in: view, from: "private func watchMeter(_ watching: Bool) {")
+        XCTAssertTrue(watch.contains("guard watching != isWatchingMeter else { return }"))
+        XCTAssertEqual(view.components(separatedBy: "YapDeckMeter.shared.watch()").count - 1, 1)
+        XCTAssertEqual(view.components(separatedBy: "YapDeckMeter.shared.unwatch()").count - 1, 1)
+        XCTAssertTrue(view.contains(".onChange(of: isRunning) { _, running in watchMeter(running) }"))
+        XCTAssertTrue(block(in: view, from: ".onDisappear {").contains("watchMeter(false)"))
+
+        // One timeline, and only while running.
+        XCTAssertEqual(view.components(separatedBy: "TimelineView(").count - 1, 1)
+        let beat = block(in: view, from: "private struct YapRecorderBeat<Schedule: TimelineSchedule, Content: View>: View {")
+        XCTAssertTrue(block(in: beat, from: "if isRunning {").contains("TimelineView(schedule)"))
+
+        // One view hears the meter, and it is only made while running: observing it anywhere
+        // else would redraw this deck for as long as Ambient's is watching.
+        XCTAssertEqual(view.components(separatedBy: "@ObservedObject private var meter").count - 1, 1)
+        XCTAssertEqual(view.components(separatedBy: "YapRecorderMeterReader {").count - 1, 2)
+        let level = block(in: view, from: "private struct YapRecorderLevel: View {")
+        XCTAssertTrue(block(in: level, from: "if isRunning {").contains("YapRecorderMeterReader {"))
+        let halo = block(in: view, from: "private struct YapRecorderHaloPlatter: View {")
+        XCTAssertTrue(block(in: halo, from: "if isRunning, !reduceMotion {").contains("YapRecorderMeterReader {"))
+    }
+
     // MARK: - Restraint
 
     /// What the decks used to say about themselves, and a second and third Play.

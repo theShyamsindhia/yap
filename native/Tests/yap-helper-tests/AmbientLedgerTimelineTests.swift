@@ -538,4 +538,63 @@ final class AmbientLedgerTimelineTests: XCTestCase {
         try render(Self.store(open: "amb-review", locked: true), CGSize(width: 1080, height: 720), dark: true, "locked_dark")
         try render(Self.store(locked: true), CGSize(width: 1080, height: 720), dark: false, "locked_light")
     }
+
+    func testLockedMomentWithholdsCuesOpenLoopsAndSearchMatches() {
+        let start = Self.at(10, 0)
+        let rec = Self.record("amb-secret", "Confidential review", start, minutes: 15, "Top secret salary figures", ["Priya"], encrypted: true)
+        let loop = AmbientOpenLoop(
+            id: "l-secret", text: "Send confidential offer letter", withSpeaker: "Priya",
+            sessionId: "amb-secret", sessionTitle: "Confidential review", timestampSeconds: 30,
+            createdAt: Self.iso.string(from: start), completed: false)
+        let moment = AmbientTimelineStore.moments(from: [rec], loops: [loop]).first!
+        let tiedCue = AmbientTimelineCue(
+            id: "c-tied", kind: "applause", symbol: "hands.clap", title: "Applause",
+            detail: "Secret celebration detail", at: start.addingTimeInterval(60),
+            sessionId: "amb-secret", confidence: 0.9)
+        let spanCue = AmbientTimelineCue(
+            id: "c-span", kind: "doorKnock", symbol: "door.left.hand.closed", title: "Knock",
+            detail: "Room knock during secret talk", at: start.addingTimeInterval(120),
+            sessionId: nil, confidence: 0.8)
+        let outsideCue = AmbientTimelineCue(
+            id: "c-outside", kind: "doorKnock", symbol: "door.left.hand.closed", title: "Delivery",
+            detail: "Lobby bell", at: Self.at(14, 0), sessionId: nil, confidence: 0.85)
+        let cues = [tiedCue, spanCue, outsideCue]
+
+        // Locked: cues tied to or during the locked moment are withheld, search matches nothing from it,
+        // and stats do not expose its open loops.
+        let lockedCues = AmbientTimelineStore.visibleCues(cues, moments: [moment], unlockedSessionId: nil)
+        XCTAssertEqual(lockedCues.map(\.id), ["c-outside"])
+        XCTAssertTrue(AmbientTimelineView.search("confidential", moments: [moment], cues: cues, calendar: Self.calendar, unlockedSessionId: nil).isEmpty)
+        XCTAssertTrue(AmbientTimelineView.search("celebration", moments: [moment], cues: cues, calendar: Self.calendar, unlockedSessionId: nil).isEmpty)
+        XCTAssertTrue(AmbientTimelineView.search("Room knock", moments: [moment], cues: cues, calendar: Self.calendar, unlockedSessionId: nil).isEmpty)
+        XCTAssertEqual(AmbientTimelineView.search("Lobby", moments: [moment], cues: cues, calendar: Self.calendar, unlockedSessionId: nil).count, 1)
+        let lockedStats = AmbientTimelineStore.stats(for: [.moment(moment)], unlockedSessionId: nil)
+        XCTAssertEqual(lockedStats.openLoops, 0)
+
+        // Unlocked: cues, search and open loop count become visible for that session.
+        let unlockedCues = AmbientTimelineStore.visibleCues(cues, moments: [moment], unlockedSessionId: "amb-secret")
+        XCTAssertEqual(unlockedCues.map(\.id), ["c-tied", "c-span", "c-outside"])
+        XCTAssertEqual(AmbientTimelineView.search("confidential", moments: [moment], cues: cues, calendar: Self.calendar, unlockedSessionId: "amb-secret").count, 1)
+        let unlockedStats = AmbientTimelineStore.stats(for: [.moment(moment)], unlockedSessionId: "amb-secret")
+        XCTAssertEqual(unlockedStats.openLoops, 1)
+    }
+
+    func testDayCoverExcludesEncryptedAndSealingMoments() {
+        let start = Self.at(11, 0)
+        let pub = Self.moment(Self.record("amb-open", "Coffee walk", start, minutes: 10, "Walked to the park", ["You"], encrypted: false))
+        let locked = Self.moment(Self.record("amb-locked", "Private diagnosis", Self.at(12, 0), minutes: 20, "Medical details", ["Doctor"], encrypted: true))
+
+        XCTAssertTrue(AmbientTimelineView.dayHasLockedOrSealingMoment([pub, locked]))
+        XCTAssertTrue(AmbientTimelineView.dayHasLockedOrSealingMoment([pub], sealing: ["amb-open"]))
+        XCTAssertFalse(AmbientTimelineView.dayHasLockedOrSealingMoment([pub]))
+        XCTAssertEqual(AmbientTimelineView.dayMomentsPermittedForCover([pub, locked]).map(\.id), ["amb-open"])
+        XCTAssertTrue(AmbientTimelineView.dayMomentsPermittedForCover([pub], sealing: ["amb-open"]).isEmpty)
+
+        let input = AmbientTimelineView.dayArtInput(
+            selectedDay: start, calendar: Self.calendar, rowInfo: [:],
+            dayMoments: [locked, pub], previousBrief: nil)
+        XCTAssertEqual(input.topics, ["Coffee walk"])
+        XCTAssertEqual(input.words, 240)
+        XCTAssertEqual(input.speakers, 1)
+    }
 }

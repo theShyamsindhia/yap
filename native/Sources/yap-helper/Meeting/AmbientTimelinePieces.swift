@@ -1200,6 +1200,9 @@ struct AmbientDayScrubber: View {
         case .moment(let m):
             let x0 = x(m.start)
             let w = max(3, x(m.end) - x0)
+            let helpLine = m.record.isEncrypted
+                ? "\(AmbientFormat.time.string(from: m.start)) · \(AmbientFormat.duration(m.durationSeconds)) · Locked moment"
+                : "\(AmbientFormat.time.string(from: m.start)) · \(AmbientFormat.duration(m.durationSeconds)) · \(m.record.previewText)"
             Button { onSelectMoment(m.id) } label: {
                 Capsule(style: .continuous)
                     .fill(accentColor)
@@ -1208,10 +1211,10 @@ struct AmbientDayScrubber: View {
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .help("\(AmbientFormat.time.string(from: m.start)) · \(AmbientFormat.duration(m.durationSeconds)) · \(m.record.previewText)")
+            .help(helpLine)
             .accessibilityLabel("Moment at \(AmbientFormat.time.string(from: m.start))")
             .offset(x: x0 - 3, y: Self.baselineY - Self.hitHeight / 2)
-            if !m.openLoops.isEmpty {
+            if !m.record.isEncrypted, !m.openLoops.isEmpty {
                 Rectangle()
                     .fill(VibePalette.mood(.surprised, scheme))
                     .frame(width: 1, height: 4)

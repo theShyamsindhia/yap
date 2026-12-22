@@ -520,10 +520,11 @@ enum AmbientTimelineStore {
     }
 
     /// The day's totals. `photosByMoment` (see `photoIndex`) adds the photos shown inside the
-    /// day's moments to the ones standing on its rail.
+    /// day's moments to the ones standing on its rail. Locked moments never leak open-loop counts.
     static func stats(
         for items: [AmbientTimelineItem], photosByMoment: [String: [AmbientSyncedPhoto]] = [:],
-        attachmentsByMoment: [String: [AmbientLocalAttachment]] = [:]
+        attachmentsByMoment: [String: [AmbientLocalAttachment]] = [:],
+        unlockedSessionId: String? = nil
     ) -> AmbientDayStats {
         var s = AmbientDayStats()
         for item in items {
@@ -537,7 +538,9 @@ enum AmbientTimelineStore {
                 s.attachments += attachmentsByMoment[m.id]?.count ?? 0
                 s.moments += 1
                 s.speechSeconds += m.durationSeconds
-                s.openLoops += m.openLoops.count
+                if !m.record.isEncrypted || m.id == unlockedSessionId {
+                    s.openLoops += m.openLoops.count
+                }
             case .cue:
                 s.cues += 1
             case .quiet(let q):
@@ -1212,6 +1215,20 @@ extension AmbientTimelineStore {
             guard locked.contains(where: { photoSpan(around: $0.start...$0.end).contains(photo.capturedAt) })
             else { return true }
             return owner(of: photo, in: moments).map { !lockedIds.contains($0.id) } ?? true
+        }
+    }
+
+    /// Room cues that may be shown: any cue tied to or heard during a locked moment is withheld
+    /// so locked moments never leak room metadata or card tooltips.
+    static func visibleCues(
+        _ cues: [AmbientTimelineCue], moments: [AmbientTimelineMoment], unlockedSessionId: String?
+    ) -> [AmbientTimelineCue] {
+        let locked = moments.filter { $0.record.isEncrypted && $0.id != unlockedSessionId }
+        guard !cues.isEmpty, !locked.isEmpty else { return cues }
+        let lockedIds = Set(locked.map(\.id))
+        return cues.filter { cue in
+            if let session = cue.sessionId, lockedIds.contains(session) { return false }
+            return !locked.contains { ($0.start...$0.end).contains(cue.at) }
         }
     }
 }

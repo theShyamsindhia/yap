@@ -75,6 +75,9 @@ struct AmbientTimelineView: View {
     @State private var activeDayCaptionLine: String = ""
     @State private var dayCoverManifest: AmbientDayCoverManifest? = nil
     @State private var dayCoverRevision = 0
+    @State private var dayCoverGenerationToken = 0
+    @State private var manualDayCoverTask: Task<Void, Never>? = nil
+    @State private var sealingMomentIds: Set<String> = []
     @State private var isGeneratingDayCover = false
     @State private var showDayCoverPopover = false
     @State private var lastObservedSpeechEndedAt: Date = .distantPast
@@ -186,7 +189,7 @@ struct AmbientTimelineView: View {
         var visuals: [DeckVisual] = []
     }
 
-    private struct RowInfo {
+    struct RowInfo {
         let speakers: [AmbientSpeakerInfo]
         let mood: MeetingEmotion?
         let glyphs: [(symbol: String, label: String)]
@@ -234,23 +237,25 @@ struct AmbientTimelineView: View {
     /// Search runs across every day, grouped by day, without quiet notes or meeting markers.
     private var searchGroups: [DayGroup] { page.search }
 
-    /// `photos` holds only what may be shown: a locked moment's photos are not in it, so a
-    /// search never finds a moment by a picture it is not allowed to show.
+    /// `photos` and `cues` hold only what may be shown: a locked moment's photos, open loops,
+    /// cues and transcript preview are never searched while sealed.
     nonisolated static func search(_ q: String, moments: [AmbientTimelineMoment],
                                    cues: [AmbientTimelineCue], photos: AmbientPhotoIndex = AmbientPhotoIndex(),
-                                   calendar: Calendar) -> [DayGroup] {
+                                   calendar: Calendar, unlockedSessionId: String? = nil) -> [DayGroup] {
         guard !q.isEmpty else { return [] }
         let lower = q.lowercased()
+        let visibleCues = AmbientTimelineStore.visibleCues(cues, moments: moments, unlockedSessionId: unlockedSessionId)
         var items: [AmbientTimelineItem] = []
         for m in moments {
             if Task.isCancelled { return [] }
+            if m.record.isEncrypted && m.id != unlockedSessionId { continue }
             if MeetingStore.searchMatch(query: q, in: m.record) != nil
                 || m.openLoops.contains(where: { $0.text.lowercased().contains(lower) })
                 || (photos.byMoment[m.id]?.contains(where: { $0.matches(lower) }) ?? false) {
                 items.append(.moment(m))
             }
         }
-        for c in cues where c.title.lowercased().contains(lower) || c.detail.lowercased().contains(lower) {
+        for c in visibleCues where c.title.lowercased().contains(lower) || c.detail.lowercased().contains(lower) {
             items.append(.cue(c))
         }
         for p in photos.standalone where p.matches(lower) {
@@ -660,11 +665,17 @@ struct AmbientTimelineView: View {
             }
             .task(id: "\(watchKey)|\(docsGeneration)|\(docsReloadNonce)") {
                 guard activity.isActive, shouldShowDaySleeve(dayMoments: dayMoments) else { return }
+                let safeMoments = Self.dayMomentsPermittedForCover(dayMoments, sealing: sealingMomentIds)
+                guard !safeMoments.isEmpty,
+                      !Self.dayHasLockedOrSealingMoment(dayMoments, sealing: sealingMomentIds) else {
+                    fallbackBrief = nil
+                    return
+                }
                 let day = selectedDay, calendar = calendar, info = rowInfo
                 let fallback = await PageLoading.run {
                     CoverArtDirector.fallbackBrief(for: Self.dayArtInput(
                         selectedDay: day, calendar: calendar, rowInfo: info,
-                        dayMoments: dayMoments, previousBrief: nil))
+                        dayMoments: safeMoments, previousBrief: nil))
                 }
                 if !Task.isCancelled { fallbackBrief = fallback }
             }
@@ -781,6 +792,7 @@ struct AmbientTimelineView: View {
 
     private func showLedger(_ kind: AmbientLedgerKind) {
         guard kind != shownKind else { return }
+        ledgerPick = nil
         setFilter(kind == .saved ? .saved : .all)
         if kind != .saved { ledgerKind = kind }
     }
@@ -1131,7 +1143,8 @@ struct AmbientTimelineView: View {
     }
 
     private var pickedMeeting: MeetingSessionRecord? {
-        guard let ledgerPick, ledgerPick.hasPrefix("mtg-") else { return nil }
+        guard shownKind == .all || shownKind == .meetings,
+              let ledgerPick, ledgerPick.hasPrefix("mtg-") else { return nil }
         return store.meetingSessions.first { "mtg-\($0.id)" == ledgerPick && !$0.isAmbient }
     }
 
@@ -1346,7 +1359,9 @@ struct AmbientTimelineView: View {
     private func shouldShowDaySleeve(dayMoments: [AmbientTimelineMoment]) -> Bool {
         guard filter == .all, !isSearching, store.config.ambientAlbumArtEnabled else { return false }
         guard !dayMoments.isEmpty else { return false }
-        return activeDayCoverImage != nil || store.imageModelAvailable || store.ambientPreview?.coverImageURL != nil
+        if store.ambientPreview?.coverImageURL != nil { return true }
+        guard !Self.dayHasLockedOrSealingMoment(dayMoments, sealing: sealingMomentIds) else { return false }
+        return activeDayCoverImage != nil || store.imageModelAvailable
     }
 
     private func dateStack(
@@ -1489,37 +1504,51 @@ struct AmbientTimelineView: View {
     private func dayCoverWatchKey(dayMoments: [AmbientTimelineMoment]) -> String {
         let dayID = LocalImageGenerator.dayKey(for: selectedDay, calendar: calendar)
         let latestId = dayMoments.first?.id ?? "none"
-        return "\(dayID)|\(dayMoments.count)|\(latestId)|\(snap.isCapturing)|\(snap.pendingSlicesCount)|\(store.config.ambientAlbumArtEnabled)"
+        let lockedCount = dayMoments.reduce(0) { $0 + ($1.record.isEncrypted ? 1 : 0) }
+        return "\(dayID)|\(dayMoments.count)|\(lockedCount)|\(sealingMomentIds.count)|\(dayCoverGenerationToken)|\(latestId)|\(snap.isCapturing)|\(snap.pendingSlicesCount)|\(store.config.ambientAlbumArtEnabled)"
     }
 
-    nonisolated private static func dayArtInput(
+    nonisolated static func dayMomentsPermittedForCover(
+        _ dayMoments: [AmbientTimelineMoment], sealing: Set<String> = []
+    ) -> [AmbientTimelineMoment] {
+        dayMoments.filter { !$0.record.isEncrypted && !sealing.contains($0.id) }
+    }
+
+    nonisolated static func dayHasLockedOrSealingMoment(
+        _ dayMoments: [AmbientTimelineMoment], sealing: Set<String> = []
+    ) -> Bool {
+        dayMoments.contains { $0.record.isEncrypted || sealing.contains($0.id) }
+    }
+
+    nonisolated static func dayArtInput(
         selectedDay: Date, calendar: Calendar, rowInfo: [String: RowInfo],
         dayMoments: [AmbientTimelineMoment],
         previousBrief: CoverArtBrief?
     ) -> CoverArtInput {
+        let safeMoments = dayMoments.filter { !$0.record.isEncrypted }
         let dayID = LocalImageGenerator.dayKey(for: selectedDay, calendar: calendar)
-        let topics: [String] = dayMoments.prefix(5).compactMap { m in
+        let topics: [String] = safeMoments.prefix(5).compactMap { m in
             let t = m.record.title.trimmingCharacters(in: .whitespacesAndNewlines)
             if !t.isEmpty && !t.hasPrefix("Ambient — ") { return t }
             let preview = m.record.previewText.trimmingCharacters(in: .whitespacesAndNewlines)
             return preview.isEmpty ? nil : String(preview.prefix(48))
         }
-        let totalDuration = dayMoments.reduce(0.0) { $0 + $1.durationSeconds }
-        let totalWords = dayMoments.reduce(0) { $0 + $1.record.wordCount }
-        let speakerSet = Set(dayMoments.flatMap(\.record.speakerNames))
+        let totalDuration = safeMoments.reduce(0.0) { $0 + $1.durationSeconds }
+        let totalWords = safeMoments.reduce(0) { $0 + $1.record.wordCount }
+        let speakerSet = Set(safeMoments.flatMap(\.record.speakerNames))
         var moodCounts: [String: Double] = [:]
-        for m in dayMoments {
+        for m in safeMoments {
             if let dom = rowInfo[m.id]?.mood {
                 moodCounts[dom.label.lowercased(), default: 0] += 1
             }
         }
         if moodCounts.isEmpty {
-            moodCounts = dayMoments.count >= 6 ? ["social": 0.6, "warm": 0.4] : ["calm": 1.0]
+            moodCounts = safeMoments.count >= 6 ? ["social": 0.6, "warm": 0.4] : ["calm": 1.0]
         } else {
             let sum = max(1.0, moodCounts.values.reduce(0, +))
             for k in moodCounts.keys { moodCounts[k] = (moodCounts[k] ?? 0) / sum }
         }
-        let refTime = dayMoments.first?.start ?? Date()
+        let refTime = safeMoments.first?.start ?? Date()
         return CoverArtInput(
             kind: .day,
             id: "day-\(dayID)",
@@ -1589,10 +1618,26 @@ struct AmbientTimelineView: View {
     }
 
     @MainActor
+    private func clearDayCoverState() {
+        activeDayCoverDayKey = nil
+        activeDayCoverImage = nil
+        activeDayCoverPath = nil
+        activeDayPalette = nil
+        activeDayCaptionLine = ""
+        dayCoverManifest = nil
+        fallbackBrief = nil
+        showDayCoverPopover = false
+        pushWindowBackdrop()
+    }
+
+    @MainActor
     private func applyDayCover(dayKey: String?, url: URL, caption: String, manifest: AmbientDayCoverManifest?) async {
+        let expectedToken = dayCoverGenerationToken
         let dur = reduceMotion ? 0.2 : 0.6
         let asset = await PageLoading.run { CoverAsset.load(url) }
-        guard !Task.isCancelled, dayKey == LocalImageGenerator.dayKey(for: selectedDay, calendar: calendar) else { return }
+        guard !Task.isCancelled,
+              dayCoverGenerationToken == expectedToken,
+              dayKey == LocalImageGenerator.dayKey(for: selectedDay, calendar: calendar) else { return }
         let loadedImage = asset?.image
         let loadedPalette = asset?.palette
         withAnimation(.easeInOut(duration: dur)) {
@@ -1639,19 +1684,22 @@ struct AmbientTimelineView: View {
         }
 
         guard store.config.ambientAlbumArtEnabled else {
-            activeDayCoverDayKey = nil
-            activeDayCoverImage = nil
-            activeDayCoverPath = nil
-            activeDayPalette = nil
-            dayCoverManifest = nil
-            pushWindowBackdrop()
+            clearDayCoverState()
             return
         }
 
+        // Reject any existing day-cover manifest or evolution if any moment on this day is locked
+        // or currently sealing so pre-lock plaintext cannot be retained or reapplied.
+        if Self.dayHasLockedOrSealingMoment(dayMoments, sealing: sealingMomentIds) {
+            clearDayCoverState()
+            return
+        }
+
+        let safeMoments = Self.dayMomentsPermittedForCover(dayMoments, sealing: sealingMomentIds)
         let dayID = LocalImageGenerator.dayKey(for: selectedDay, calendar: calendar)
         let todayID = LocalImageGenerator.dayKey(for: Date(), calendar: calendar)
         var manifest = await PageLoading.run { AmbientDayCoverEvolution.loadManifest(dayKey: dayID, todayKey: todayID) }
-        guard !Task.isCancelled else { return }
+        guard !Task.isCancelled, !Self.dayHasLockedOrSealingMoment(dayMoments, sealing: sealingMomentIds) else { return }
 
         let currentURL = manifest.currentEntry.map { LocalImageGenerator.ambientCoversDirectory.appendingPathComponent($0.fileName) }
         let exists = await PageLoading.run { currentURL.map { FileManager.default.fileExists(atPath: $0.path) } ?? false }
@@ -1676,7 +1724,7 @@ struct AmbientTimelineView: View {
             pushWindowBackdrop()
         }
 
-        guard !Task.isCancelled, !dayMoments.isEmpty, await PageLoading.run({ LocalImageGenerator.isCached }), !Task.isCancelled else { return }
+        guard !Task.isCancelled, !safeMoments.isEmpty, await PageLoading.run({ LocalImageGenerator.isCached }), !Task.isCancelled else { return }
         let isToday = calendar.isDateInToday(selectedDay)
 
         // Past days freeze at local midnight (only show existing frozen cover, never auto-evolve).
@@ -1685,14 +1733,18 @@ struct AmbientTimelineView: View {
         // Debounce loop: waits cleanly for quiet speech (90s), hotkey cooldown (10s),
         // pendingSlicesCount == 0, and 10 min run cooldown; never preempts dictation.
         while !Task.isCancelled {
+            guard !Self.dayHasLockedOrSealingMoment(dayMoments, sealing: sealingMomentIds) else {
+                clearDayCoverState()
+                return
+            }
             let now = Date()
-            let latestMomentEnd = dayMoments.map(\.end).max() ?? .distantPast
+            let latestMomentEnd = safeMoments.map(\.end).max() ?? .distantPast
             let speechRef = max(lastObservedSpeechEndedAt, max(snap.lastSealedAt ?? .distantPast, latestMomentEnd))
             let ctx = AmbientDayCoverEvolution.DebounceContext(
                 now: now,
                 isToday: calendar.isDateInToday(selectedDay),
-                momentCount: dayMoments.count,
-                latestMomentId: dayMoments.first?.id,
+                momentCount: safeMoments.count,
+                latestMomentId: safeMoments.first?.id,
                 secondsSinceLastSpeech: max(0, now.timeIntervalSince(speechRef)),
                 isCurrentlySpeaking: snap.isCapturing,
                 secondsSinceLastDictationHotkey: LocalImageGenerator.secondsSinceLastDictationHotkey(now: now),
@@ -1731,11 +1783,20 @@ struct AmbientTimelineView: View {
     @MainActor
     private func regenerateDayCoverManually(items: [AmbientTimelineItem], dayMoments: [AmbientTimelineMoment]) {
         guard !isGeneratingDayCover, store.imageModelAvailable else { return }
+        guard !Self.dayHasLockedOrSealingMoment(dayMoments, sealing: sealingMomentIds) else {
+            clearDayCoverState()
+            return
+        }
         let dayID = LocalImageGenerator.dayKey(for: selectedDay, calendar: calendar)
         let todayID = LocalImageGenerator.dayKey(for: Date(), calendar: calendar)
-        Task {
+        let expectedToken = dayCoverGenerationToken
+        manualDayCoverTask?.cancel()
+        manualDayCoverTask = Task {
             let manifest = await PageLoading.run { AmbientDayCoverEvolution.loadManifest(dayKey: dayID, todayKey: todayID) }
-            guard LocalImageGenerator.dayKey(for: selectedDay, calendar: calendar) == dayID else { return }
+            guard !Task.isCancelled,
+                  dayCoverGenerationToken == expectedToken,
+                  !Self.dayHasLockedOrSealingMoment(dayMoments, sealing: sealingMomentIds),
+                  LocalImageGenerator.dayKey(for: selectedDay, calendar: calendar) == dayID else { return }
             await runDayEvolutionStep(
                 manifest: manifest,
                 items: items,
@@ -1753,6 +1814,13 @@ struct AmbientTimelineView: View {
         forceRegenerate: Bool
     ) async {
         guard !isGeneratingDayCover else { return }
+        guard !Self.dayHasLockedOrSealingMoment(dayMoments, sealing: sealingMomentIds) else {
+            clearDayCoverState()
+            return
+        }
+        let expectedToken = dayCoverGenerationToken
+        let safeMoments = Self.dayMomentsPermittedForCover(dayMoments, sealing: sealingMomentIds)
+        guard !safeMoments.isEmpty else { return }
         isGeneratingDayCover = true
         defer { isGeneratingDayCover = false }
 
@@ -1762,11 +1830,11 @@ struct AmbientTimelineView: View {
         let previous = forceRegenerate ? nil : manifest.lastBrief
         let input = await PageLoading.run {
             Self.dayArtInput(selectedDay: day, calendar: calendar, rowInfo: info,
-                             dayMoments: dayMoments, previousBrief: previous)
+                             dayMoments: safeMoments, previousBrief: previous)
         }
-        guard !Task.isCancelled else { return }
+        guard !Task.isCancelled, dayCoverGenerationToken == expectedToken else { return }
         let brief = await CoverArtDirector.direct(input: input)
-        if Task.isCancelled { return }
+        guard !Task.isCancelled, dayCoverGenerationToken == expectedToken else { return }
 
         // Cheap LLM keep decision: skip the 12s image render if the day hasn't shifted.
         if !forceRegenerate && brief.change == .keep && !manifest.versions.isEmpty {
@@ -1802,9 +1870,10 @@ struct AmbientTimelineView: View {
                 version: nextVersion,
                 recordHistory: true
             )
-            if Task.isCancelled { return }
+            if Task.isCancelled || dayCoverGenerationToken != expectedToken { return }
             let now = Date()
             let palette = await PageLoading.run { CoverColorPalette.loadOrExtract(forImageAt: destURL) }
+            if Task.isCancelled || dayCoverGenerationToken != expectedToken { return }
             let entry = CoverVersionEntry(
                 version: nextVersion,
                 fileName: destURL.lastPathComponent,
@@ -1970,6 +2039,7 @@ struct AmbientTimelineView: View {
         withAnimation(.easeOut(duration: 0.16)) {
             filter = next
             expandedId = nil
+            ledgerPick = nil
         }
     }
 
@@ -2351,8 +2421,14 @@ struct AmbientTimelineView: View {
         AmbientAttachmentThumbnailCache.evict(hiddenFiles)
         dropVisuals(photos: hidden, attachments: hiddenFiles)
         AttachmentQuickLook.shared.close()
-        // So does a day cover made from one of them: off Home now, and not read while sealing.
+        // So does a day cover made from one of them: cancel any cover task, clear active cover
+        // immediately, and keep it withheld while sealing.
         let sealing: Set<String> = [m.id]
+        sealingMomentIds.formUnion(sealing)
+        manualDayCoverTask?.cancel()
+        manualDayCoverTask = nil
+        dayCoverGenerationToken &+= 1
+        clearDayCoverState()
         store.ambientMomentsWillSeal(sealing)
         Task.detached(priority: .userInitiated) {
             do {
@@ -2361,6 +2437,7 @@ struct AmbientTimelineView: View {
                 Log.info("vault: could not seal an Ambient moment (code=\(AmbientVault.failureCode(error)))")
             }
             await MainActor.run {
+                sealingMomentIds.subtract(sealing)
                 store.meetingsRevision &+= 1
                 store.reloadMeetings()
                 // Sealed now: the photos kept with it are no longer read.
@@ -2451,7 +2528,7 @@ struct AmbientTimelineView: View {
                     .padding(.top, 1)
                 }
 
-                if let loop = m.openLoops.first {
+                if !isLocked, let loop = m.openLoops.first {
                     Button { openFocus(m, at: loop.timestampSeconds) } label: {
                     HStack(spacing: 5) {
                         // An open ring: a loop that is still open.
@@ -3097,20 +3174,21 @@ struct AmbientTimelineView: View {
         let previous = page.revision == revision ? page : nil
         let next = await PageLoading.run {
             let moments = previous?.moments ?? AmbientTimelineStore.moments(from: sessions, loops: loops)
-            // A sealed moment that is not unlocked shows none of its photos, anywhere below.
+            // A sealed moment that is not unlocked shows none of its photos, attachments, or cues.
             let photos = AmbientTimelineStore.visiblePhotos(synced, moments: moments, unlockedSessionId: unlockedId)
             let photoIndex = AmbientTimelineStore.photoIndex(photos: photos, moments: moments)
+            let visibleCues = AmbientTimelineStore.visibleCues(cues, moments: moments, unlockedSessionId: unlockedId)
             // What was attached on this Mac follows the same rule: a locked moment shows none.
             let attachments = AmbientTimelineStore.visibleAttachments(
                 attached, moments: moments, unlockedSessionId: unlockedId)
             let attachmentIndex = AmbientTimelineStore.attachmentIndex(attachments: attachments, moments: moments)
             var days = Set(AmbientTimelineStore.activeDays(
-                moments: moments, cues: cues, photos: photos, attachments: attachments, calendar: calendar))
+                moments: moments, cues: visibleCues, photos: photos, attachments: attachments, calendar: calendar))
             let today = calendar.startOfDay(for: Date())
             days.insert(today)
             days.insert(day)
             let items = AmbientTimelineStore.dayItems(
-                for: day, moments: moments, cues: cues, meetings: sessions, photos: photos,
+                for: day, moments: moments, cues: visibleCues, meetings: sessions, photos: photos,
                 attachments: attachments, calendar: calendar)
             let todayMoments = moments.filter { calendar.isDate($0.start, inSameDayAs: today) }
                 .sorted { $0.start > $1.start }
@@ -3122,11 +3200,13 @@ struct AmbientTimelineView: View {
                 $0 + ($1.record.isPinned ? 1 : 0) + $1.record.momentCount
             }
             return TimelinePage(day: day, moments: moments, days: days.sorted(by: >), items: items,
-                                search: Self.search(query, moments: moments, cues: cues, photos: photoIndex, calendar: calendar),
+                                search: Self.search(query, moments: moments, cues: visibleCues, photos: photoIndex,
+                                                    calendar: calendar, unlockedSessionId: unlockedId),
                                 query: query,
                                 stats: AmbientTimelineStore.stats(
                                     for: items, photosByMoment: photoIndex.byMoment,
-                                    attachmentsByMoment: attachmentIndex.byMoment),
+                                    attachmentsByMoment: attachmentIndex.byMoment,
+                                    unlockedSessionId: unlockedId),
                                 dayMoments: dayMoments, savedCount: count, revision: revision, photos: photoIndex,
                                 attachments: attachmentIndex, todayMoments: todayMoments,
                                 dayCounts: AmbientLedgerDays.counts(

@@ -363,9 +363,8 @@ actor Transcriber {
     /// while the hotkey is held so `finishStreaming(generation:)` only flushes the remaining tail.
     private var streaming: StreamingUnifiedAsrManager?
     /// Forkable streaming engine with native Accelerate RNNT so a final flush can be computed
-    /// speculatively while the hotkey is still held. Keep this experimental path opt-in; the
-    /// supported FluidAudio streaming decoder is the default for real dictation.
-    static let labSpeculate = ProcessInfo.processInfo.environment["YAP_LAB_SPECULATE"] == "1"
+    /// speculatively while the hotkey is still held. Enabled by default; set `YAP_LAB_SPECULATE=0` to disable.
+    static let labSpeculate = ProcessInfo.processInfo.environment["YAP_LAB_SPECULATE"] != "0"
     private var lab: LabStream?
     private var streamingGeneration: UInt64 = 0
     private var activeStreamingGeneration: UInt64?

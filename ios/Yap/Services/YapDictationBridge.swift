@@ -47,6 +47,7 @@ enum YapSettingsRoute: String, Hashable, CaseIterable {
     case models
     case shortcuts
     case privacy
+    case sounds
 
     /// The pages on the way to this one, ending with it.
     var path: [YapSettingsRoute] {
@@ -66,6 +67,7 @@ enum YapSettingsRoute: String, Hashable, CaseIterable {
         case "sync", "macsync", "mac_sync": self = .macSync
         case "speech-models", "storage": self = .models
         case "widgets", "controls", "action-button": self = .shortcuts
+        case "sound-effects", "sound-pack": self = .sounds
         default:
             guard let route = YapSettingsRoute(rawValue: linkName.lowercased()) else { return nil }
             self = route
@@ -257,6 +259,10 @@ final class YapAppModel: ObservableObject {
     private let moodAnalyzer = YapMoodAnalyzer()
     /// Remembers when each Ambient Alert rule last fired.
     private var alertEngine = YapAmbientAlertEngine()
+
+    /// The dictation, or the meeting, being recorded began with a sound, so it ends with one.
+    private var dictationStartWasHeard = false
+    private var meetingStartWasHeard = false
 
     private struct DictationContext {
         var source: YapDictationSource
@@ -1128,6 +1134,7 @@ final class YapAppModel: ObservableObject {
             isIsland: isIsland
         )
         finishCountdown = nil
+        dictationStartWasHeard = false
         isDictating = true
         activeDictationSource = source
         activeTrigger = trigger
@@ -1198,9 +1205,13 @@ final class YapAppModel: ObservableObject {
                 if source == .actionButton {
                     YapHaptics.medium()
                 }
+                self.dictationStartWasHeard = self.playSound(.start(source: source, trigger: trigger))
             },
             onFinishing: { [weak self] in
                 self?.islandDictationIsFinishing()
+            },
+            onCaptureStopped: { [weak self] in
+                self?.playDictationStopSound()
             },
             onCountdown: { [weak self] seconds in
                 guard let self, self.context?.source == .actionButton || seconds == nil else { return }
@@ -1261,6 +1272,7 @@ final class YapAppModel: ObservableObject {
     /// Stops listening and discards the audio.
     func cancelDictation() {
         guard isDictating else { return }
+        playDictationStopSound()
         speechService.cancelDictation()
         YapOnDeviceRewriter.discardPrewarmedSession()
         let requestId = context?.requestId
@@ -2464,6 +2476,8 @@ final class YapAppModel: ObservableObject {
         publishMeetingActivity(true)
         // Ambient Listening, if on, carries on underneath: its control stays lit.
         renewAmbientActivity(force: true)
+        // Heard at once when the microphone is already on. Otherwise once it is.
+        meetingStartWasHeard = playSound(.press)
         return true
     }
 
@@ -2516,6 +2530,11 @@ final class YapAppModel: ObservableObject {
         // And its audio ends here with it.
         YapMeetingAudioRecorder.shared.end(meeting: meeting.id)
         YapMeetingAudioRecorder.shared.prune(meetings: Set(meetings.map(\.id)))
+        // Not in the recording, and before the microphone and its audio session go.
+        if meetingStartWasHeard {
+            meetingStartWasHeard = false
+            playSound(.release)
+        }
         stopConversationCaptureIfIdle()
 
         finishingMeeting = FinishingMeeting(meeting: meeting, clock: stoppedClock, waveform: meetingWaveform.bars)
@@ -3090,6 +3109,9 @@ final class YapAppModel: ObservableObject {
             // has already called the start off; this makes sure of it.
             speechService.stopAmbientCapture()
         }
+        if failure == nil, activeMeeting != nil, !meetingStartWasHeard {
+            meetingStartWasHeard = playSound(.press)
+        }
         return failure
     }
     #endif
@@ -3416,6 +3438,53 @@ final class YapAppModel: ObservableObject {
         settings.hardwareDeckStyle = style
         saveSettings()
         yapLog(.app, "deck.style", ["style": style.rawValue])
+    }
+
+    // MARK: - Sound Effects
+
+    /// Chooses the sounds Yap makes, and plays the first of them.
+    func setSoundPack(_ pack: YapSoundPack) {
+        if settings.soundPack != pack {
+            settings.soundPack = pack
+            saveSettings()
+            yapLog(.app, "sound.pack", ["pack": pack.rawValue])
+        }
+        previewSound(.press)
+    }
+
+    /// Plays a sound of the chosen pack, from Settings.
+    func previewSound(_ cue: YapSoundCue) {
+        playSound(cue, isPreview: true)
+    }
+
+    /// Plays a sound if they are on and it would not get in the way of a recording. Returns
+    /// whether it was played.
+    @discardableResult
+    private func playSound(_ cue: YapSoundCue, isPreview: Bool = false) -> Bool {
+        let route = YapSoundRoute.resolve(
+            isEnabled: settings.soundEffectsEnabled,
+            isSessionRunning: isMicrophoneRunning || speechService.isSpeakingCatchUp
+                || YapMeetingPlayback.isUsingAudioSession,
+            isMicrophoneWanted: speechService.isEngineWanted || YapVisualCaptureService.shared.isMicrophoneInUse,
+            isPreview: isPreview
+        )
+        return YapSoundEffects.shared.play(cue, in: settings.soundPack, through: route)
+    }
+
+    /// The Simulator has no microphone, and takes a meeting or a dictation as recorded without.
+    private var isMicrophoneRunning: Bool {
+        #if targetEnvironment(simulator)
+        return isDictating || activeMeeting != nil || speechService.isEngineHot
+        #else
+        return speechService.isEngineHot
+        #endif
+    }
+
+    /// The sound a dictation ends with. Only for one that was heard to start.
+    private func playDictationStopSound() {
+        guard dictationStartWasHeard else { return }
+        dictationStartWasHeard = false
+        playSound(.release)
     }
 
     /// The housing every deck is drawn as right now.

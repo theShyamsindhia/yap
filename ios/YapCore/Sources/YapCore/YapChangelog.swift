@@ -210,6 +210,19 @@ public enum YapChangelog {
     public static let entries: [YapChangelogEntry] = [
         YapChangelogEntry(
             version: "0.1.87",
+            build: 14,
+            date: "2026-12-22",
+            headline: "Native Keyboard is now the default, alongside Keyboard Studio, Reed one-row compact mode, minimal swipe trails, Blank Canvas backdrops, and Shortcuts keyboard profiles.",
+            highlights: [
+                YapChangelogHighlight("Native Keyboard by Default", "Native Keyboard graduates out of beta as the default keyboard mode, while Voice-Only remains one tap away in Settings.", category: .keyboard),
+                YapChangelogHighlight("Keyboard Studio and Alternate Layouts", "Customize keycap craft, patina wear, Colemak-DH, Dvorak, Workman, AZERTY, QWERTZ, Ortholinear, Thumb Arc calibration, programmer rows, modular command bar, gestures, and procedural switch voices with a live preview.", category: .design),
+                YapChangelogHighlight("Reed One-Row Mode", "Pull down on the command bar to fold the full deck into Reed, a compact one-row strip with predictive tap decoding, flick gestures, precision loupe, and automatic expansion in password and URL fields.", category: .keyboard),
+                YapChangelogHighlight("Minimal Trails, Phantom Parity and Blank Canvas", "Five subtle swipe trails, full Glass Blank utility-key parity on Phantom, and six Blank Canvas backdrops.", category: .design),
+                YapChangelogHighlight("Shortcuts and Focus Keyboard Profiles", "Switch or reset your keyboard profile automatically from Shortcuts or Focus filters.", category: .shortcuts)
+            ]
+        ),
+        YapChangelogEntry(
+            version: "0.1.87",
             build: 13,
             date: "2026-12-22",
             headline: "Keyboard drawers, searchable Settings, more sound packs, a brief before each meeting, and closer teamwork with your Mac.",

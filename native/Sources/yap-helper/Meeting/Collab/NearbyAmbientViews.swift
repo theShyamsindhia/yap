@@ -1135,8 +1135,7 @@ final class NearbyAmbientToastController {
     private func showPanel() {
         let panel = panel ?? makePanel()
         self.panel = panel
-        let screen = NSScreen.main ?? NSScreen.screens.first
-        let visible = screen?.visibleFrame ?? .zero
+        let visible = FloatingOverlaySpaces.activeScreen()?.visibleFrame ?? .zero
         panel.setFrameOrigin(NSPoint(
             x: visible.maxX - panel.frame.width - 14,
             y: visible.maxY - panel.frame.height - 10
@@ -1144,7 +1143,7 @@ final class NearbyAmbientToastController {
         panel.orderFrontRegardless()
     }
 
-    private func makePanel() -> NSPanel {
+    func makePanel() -> NSPanel {
         let panel = NearbyAmbientFloatingPanel(
             contentRect: NSRect(origin: .zero, size: NearbyAmbientToastView.size),
             styleMask: [.borderless, .nonactivatingPanel],
@@ -1154,11 +1153,10 @@ final class NearbyAmbientToastController {
         panel.isOpaque = false
         panel.backgroundColor = .clear
         panel.hasShadow = true
-        panel.level = .floating
-        panel.hidesOnDeactivate = false
+        // Sets the level too, so it comes before `adopt`.
         panel.isFloatingPanel = true
         panel.becomesKeyOnlyIfNeeded = true
-        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        FloatingOverlaySpaces.shared.adopt(panel, as: .chip)
         let view = NearbyAmbientToastView(
             model: model,
             onMute: { [weak self] peerId in

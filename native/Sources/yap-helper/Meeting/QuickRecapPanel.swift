@@ -34,7 +34,7 @@ final class QuickRecapPanelModel: ObservableObject {
 
 // MARK: - Non-Activating Key-Capable Floating Panel
 
-private final class QuickRecapFloatingPanel: NSPanel {
+final class QuickRecapFloatingPanel: NSPanel {
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
 }
@@ -93,8 +93,8 @@ final class QuickRecapController {
 
         let p = ensurePanel()
         hasPositionedOnce = false
-        p.orderFrontRegardless()
         resizeAndPositionPanel(anchorTop: false)
+        p.orderFrontRegardless()
         installEventMonitors()
         load(window: window)
     }
@@ -255,7 +255,7 @@ final class QuickRecapController {
 
     // MARK: - Panel Lifecycle & Positioning
 
-    private func ensurePanel() -> QuickRecapFloatingPanel {
+    func ensurePanel() -> QuickRecapFloatingPanel {
         if let existing = panel { return existing }
         let host = FirstClickHostingView(rootView: QuickRecapPanelView(model: model))
         let p = QuickRecapFloatingPanel(
@@ -267,28 +267,20 @@ final class QuickRecapController {
         p.isOpaque = false
         p.backgroundColor = .clear
         p.hasShadow = true
-        p.level = .floating
-        p.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary, .transient]
         // Moved by the `WindowDragArea` in the view.
         p.isMovable = true
-        p.hidesOnDeactivate = false
         p.contentView = host
+        FloatingOverlaySpaces.shared.adopt(p, as: .card)
         self.hostingView = host
         self.panel = p
         return p
     }
 
-    private func activeScreen() -> NSScreen? {
-        let mouse = NSEvent.mouseLocation
-        return NSScreen.screens.first(where: { NSMouseInRect(mouse, $0.frame, false) })
-            ?? NSScreen.main
-            ?? NSScreen.screens.first
-    }
-
     private func resizeAndPositionPanel(anchorTop: Bool) {
         guard let panel, let host = hostingView else { return }
         host.layoutSubtreeIfNeeded()
-        let screen = panel.screen ?? activeScreen()
+        // Opened again, it comes to the display in use, not the one it was last on.
+        let screen = (hasPositionedOnce ? panel.screen : nil) ?? FloatingOverlaySpaces.activeScreen()
         guard let visible = screen?.visibleFrame else { return }
 
         let maxHeight = max(240, visible.height - 64)

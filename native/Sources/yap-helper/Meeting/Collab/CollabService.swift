@@ -1697,8 +1697,7 @@ final class CollabApprovalPanel {
     func show(store: AppStore) {
         let panel = panel ?? makePanel(store: store)
         self.panel = panel
-        let screen = NSScreen.main ?? NSScreen.screens.first
-        let visible = screen?.visibleFrame ?? .zero
+        let visible = FloatingOverlaySpaces.activeScreen()?.visibleFrame ?? .zero
         panel.setFrameOrigin(NSPoint(x: visible.maxX - panel.frame.width - 14, y: visible.maxY - panel.frame.height - 10))
         panel.orderFrontRegardless()
     }
@@ -1707,18 +1706,17 @@ final class CollabApprovalPanel {
         panel?.orderOut(nil)
     }
 
-    private func makePanel(store: AppStore) -> NSPanel {
+    func makePanel(store: AppStore) -> NSPanel {
         let panel = CollabPromptPanel(
             contentRect: NSRect(origin: .zero, size: CollabPairingPromptView.size),
             styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         panel.isOpaque = false
         panel.backgroundColor = .clear
         panel.hasShadow = true
-        panel.level = .floating
-        panel.hidesOnDeactivate = false
+        // Sets the level too, so it comes before `adopt`.
         panel.isFloatingPanel = true
         panel.becomesKeyOnlyIfNeeded = true
-        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        FloatingOverlaySpaces.shared.adopt(panel, as: .chip)
         let host = CollabFirstClickHostingView(rootView: CollabPairingPromptView(store: store))
         host.sizingOptions = []
         panel.contentView = host

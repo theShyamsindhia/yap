@@ -18,7 +18,9 @@
   - Ambient no longer labels a voice as you without real evidence.
   - Yap's own sounds stay out of calls when they would play through the built-in speakers.
 - **iPhone and Mac:** Sync is end-to-end encrypted when both devices support it. A paired iPhone can turn Ambient on, a meeting open on your iPhone can be picked up at the same spot on your Mac, and **Settings → Resources** shows what Yap uses on the iPhone.
-- **Fixes:** The Quick Catch-Up and Speak an Image panels now move when you drag them by the header or any empty space.
+- **Fixes:**
+  - The dictation pill, the meeting chip and Yap's floating panels stay with you on every Desktop and over full-screen apps, also while Yap's window is open on another Desktop. Yap no longer shows a Dock icon while its window is open; open it from the menu bar, and it comes to the Desktop you are on.
+  - The Quick Catch-Up and Speak an Image panels now move when you drag them by the header or any empty space.
 - **Yap for iOS `0.1.87` (Builds 8–13):**
   - **Keyboard:** A full QWERTY keyboard with swipe typing, a spacebar trackpad, Light and Dark themes, a minimal glass look, and drawers for extra tools.
   - **Meetings and Ambient:** Meetings opens first, with a recorder deck, speakers told apart on the device, a cover for every meeting, and audio kept by default for playback.

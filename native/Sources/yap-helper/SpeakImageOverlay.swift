@@ -70,7 +70,7 @@ final class SpeakImageOverlay {
         model.palette = nil
     }
 
-    private func ensurePanel() -> NSPanel {
+    func ensurePanel() -> NSPanel {
         if let existing = panel { return existing }
         let hosting = FirstClickHostingView(rootView: SpeakImageOverlayView(model: model))
         let p = NSPanel(
@@ -82,22 +82,16 @@ final class SpeakImageOverlay {
         p.isOpaque = false
         p.backgroundColor = .clear
         p.hasShadow = true
-        p.level = .floating
-        p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
         // Moved by the `WindowDragArea`s in the view.
         p.isMovable = true
-        p.hidesOnDeactivate = false
         p.contentView = hosting
+        FloatingOverlaySpaces.shared.adopt(p, as: .card)
         self.panel = p
         return p
     }
 
     private func positionOnActiveScreen(_ panel: NSPanel) {
-        let mouse = NSEvent.mouseLocation
-        let screen = NSScreen.screens.first(where: { NSMouseInRect(mouse, $0.frame, false) })
-            ?? NSScreen.main
-            ?? NSScreen.screens.first
-        guard let visible = screen?.visibleFrame else { return }
+        guard let visible = FloatingOverlaySpaces.activeScreen()?.visibleFrame else { return }
 
         panel.layoutIfNeeded()
         let width: CGFloat = 392

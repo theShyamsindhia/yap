@@ -4,7 +4,7 @@ import SwiftUI
 
 // MARK: - Quick Capture (floating panel: camera, screen region, a pocket for dropped files)
 
-private final class QuickCaptureFloatingPanel: NSPanel {
+final class QuickCaptureFloatingPanel: NSPanel {
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
 }
@@ -31,7 +31,9 @@ final class QuickCaptureController {
 
     func show(store: AppStore) {
         let panel = ensurePanel(store: store)
-        if !hasPositioned {
+        // Where the user left it, unless they are on another display now.
+        let center = NSPoint(x: panel.frame.midX, y: panel.frame.midY)
+        if !hasPositioned || FloatingOverlaySpaces.activeScreen()?.frame.contains(center) != true {
             position(panel)
             hasPositioned = true
         }
@@ -55,7 +57,7 @@ final class QuickCaptureController {
         panel.orderFrontRegardless()
     }
 
-    private func ensurePanel(store: AppStore) -> QuickCaptureFloatingPanel {
+    func ensurePanel(store: AppStore) -> QuickCaptureFloatingPanel {
         if let panel { return panel }
         let root = QuickCapturePanelView(
             store: store, attachments: store.attachments, camera: camera,
@@ -71,21 +73,17 @@ final class QuickCaptureController {
         panel.isOpaque = false
         panel.backgroundColor = .clear
         panel.hasShadow = true
-        panel.level = .floating
-        panel.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
         // Moved by the `WindowDragArea`s in the view.
         panel.isMovable = true
-        panel.hidesOnDeactivate = false
         panel.isReleasedWhenClosed = false
         panel.contentView = host
+        FloatingOverlaySpaces.shared.adopt(panel, as: .card)
         self.panel = panel
         return panel
     }
 
     private func position(_ panel: NSPanel) {
-        let mouse = NSEvent.mouseLocation
-        let screen = NSScreen.screens.first(where: { NSMouseInRect(mouse, $0.frame, false) }) ?? NSScreen.main
-        guard let visible = screen?.visibleFrame else { return }
+        guard let visible = FloatingOverlaySpaces.activeScreen()?.visibleFrame else { return }
         let size = Self.panelSize
         let height = min(size.height, visible.height - 24)
         let x = visible.maxX - size.width - 28

@@ -13,7 +13,7 @@ final class TypingShimmerOverlay {
     /// Duration (seconds) of each per-word Liquid Ink Shimmer sweep.
     static let wordShimmerDuration: CFTimeInterval = 0.32
 
-    private let panel: ShimmerOverlayPanel
+    let panel: ShimmerOverlayPanel
     private let rootLayer: CALayer
     private var currentScreenFrame: CGRect = .zero
     private var currentScale: CGFloat = 2.0
@@ -31,13 +31,12 @@ final class TypingShimmerOverlay {
         panel.isOpaque = false
         panel.backgroundColor = .clear
         panel.hasShadow = false
-        panel.level = .floating
         panel.ignoresMouseEvents = true
-        panel.hidesOnDeactivate = false
         // Critical: exclude overlay from ScreenCaptureKit / Tier 3 SCStream so pixel-diff never
         // mistakes Yap's own shimmer for newly typed text!
         panel.sharingType = .none
-        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient, .ignoresCycle]
+        // Below the chips. It covers a whole display and is placed again for every word.
+        FloatingOverlaySpaces.shared.adopt(panel, as: .card, reposition: {})
         panel.isReleasedWhenClosed = false
 
         let hostView = NSView(frame: NSRect(origin: .zero, size: initialFrame.size))
@@ -322,7 +321,7 @@ final class TypingShimmerOverlay {
                 rootLayer.contentsScale = targetScale
             }
         }
-        if !panel.isVisible {
+        if !panel.isVisible || !panel.isOnActiveSpace {
             panel.orderFrontRegardless()
         }
     }
@@ -349,7 +348,7 @@ final class TypingShimmerOverlay {
     }
 }
 
-private final class ShimmerOverlayPanel: NSPanel {
+final class ShimmerOverlayPanel: NSPanel {
     override var canBecomeKey: Bool { false }
     override var canBecomeMain: Bool { false }
 }

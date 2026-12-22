@@ -260,7 +260,7 @@ final class HUD {
     }
 
     private let model = HUDModel()
-    private let panel: NSPanel
+    let panel: NSPanel
     private var hideWorkItem: DispatchWorkItem?
     private var activeLatencyPhase: LatencyPhase?
     private var latencyCheckWorkItems: [DispatchWorkItem] = []
@@ -278,26 +278,27 @@ final class HUD {
         panel.isOpaque = false
         panel.backgroundColor = .clear
         panel.hasShadow = false
-        panel.level = .statusBar
         panel.ignoresMouseEvents = true
-        panel.hidesOnDeactivate = false
         panel.allowsToolTipsWhenApplicationIsInactive = true
-        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
 
         let host = FirstClickHostingView(rootView: HUDView(model: model))
         host.sizingOptions = []
         panel.contentView = host
+        FloatingOverlaySpaces.shared.adopt(panel, as: .chip) { [weak self] in self?.placeOnActiveScreen() }
+    }
+
+    /// The pill sits at the bottom of whichever display the user is working on.
+    private func placeOnActiveScreen() {
+        guard let visible = FloatingOverlaySpaces.activeScreen()?.visibleFrame else { return }
+        let origin = NSPoint(x: visible.midX - panel.frame.width / 2, y: visible.minY + 6)
+        if panel.frame.origin != origin { panel.setFrameOrigin(origin) }
     }
 
     func show(_ content: Content) {
         hideWorkItem?.cancel()
-        if !panel.isVisible {
-            // Follow the pointer to whichever display the user is working on.
-            let screen = NSScreen.screens.first { $0.frame.contains(NSEvent.mouseLocation) } ?? NSScreen.main
-            let visible = screen?.visibleFrame ?? .zero
-            panel.setFrameOrigin(NSPoint(x: visible.midX - panel.frame.width / 2, y: visible.minY + 6))
-            panel.orderFrontRegardless()
-        }
+        // Also while it is showing: the user may have moved to another display since.
+        placeOnActiveScreen()
+        if !panel.isVisible || !panel.isOnActiveSpace { panel.orderFrontRegardless() }
         // Clicks pass through the pill except when it has interactive buttons.
         let isInteractive: Bool
         switch content {
@@ -1446,7 +1447,7 @@ final class MeetingHUD {
     static let composerPanelSize = NSSize(width: 324, height: 108)
 
     private let model = MeetingHUDModel()
-    private let panel: MeetingHUDPanel
+    let panel: MeetingHUDPanel
     private var compactSize: NSSize = MeetingHUD.compactPanelSize
     private var savedOrigin: NSPoint?
     private var dragStartMouse: NSPoint?
@@ -1460,13 +1461,11 @@ final class MeetingHUD {
         panel.isOpaque = false
         panel.backgroundColor = .clear
         panel.hasShadow = false
-        panel.level = .statusBar
         panel.ignoresMouseEvents = true
-        panel.hidesOnDeactivate = false
         panel.allowsToolTipsWhenApplicationIsInactive = true
         // Handled explicitly via screen-coordinate drag gesture so click-to-open and smooth drag never conflict.
         panel.isMovableByWindowBackground = false
-        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
+        FloatingOverlaySpaces.shared.adopt(panel, as: .chip) { [weak self] in self?.keepOnScreen() }
         panel.onEscapeKey = { [weak self] in
             guard let self else { return }
             if self.model.composer != nil {
@@ -1589,17 +1588,10 @@ final class MeetingHUD {
         model.visible = true
         panel.ignoresMouseEvents = false
         if !panel.isVisible {
-            let visibleFrames = NSScreen.screens.map(\.visibleFrame)
-            let size = currentPanelSize()
-            if let compactOrigin = savedOrigin {
-                let compactRect = NSRect(origin: compactOrigin, size: compactSize)
-                let clamped = (model.notesExpanded || model.composer != nil)
-                    ? Self.anchoredOrigin(from: compactRect, to: size, visibleFrames: visibleFrames)
-                    : Self.clampedOrigin(compactOrigin, panelSize: size, visibleFrames: visibleFrames)
-                panel.setFrame(NSRect(origin: clamped, size: size), display: true)
-            } else {
-                let screen = NSScreen.screens.first { $0.frame.contains(NSEvent.mouseLocation) } ?? NSScreen.main
-                let visible = screen?.visibleFrame ?? .zero
+            if !placeAtSavedOrigin() {
+                let visibleFrames = NSScreen.screens.map(\.visibleFrame)
+                let size = currentPanelSize()
+                let visible = FloatingOverlaySpaces.activeScreen()?.visibleFrame ?? .zero
                 // Sit slightly below top-right macOS Notification Center banners.
                 let defaultOrigin = NSPoint(
                     x: visible.maxX - size.width - 14,
@@ -1614,7 +1606,33 @@ final class MeetingHUD {
                 panel.allowsKeyFocus = false
                 panel.orderFrontRegardless()
             }
+        } else if !panel.isOnActiveSpace {
+            // This runs every second of a meeting, so it never takes the keyboard.
+            keepOnScreen()
+            panel.orderFrontRegardless()
         }
+    }
+
+    /// Puts the chip where the user last dragged it, or as near as the displays allow. False when
+    /// they never moved it.
+    private func placeAtSavedOrigin() -> Bool {
+        guard let compactOrigin = savedOrigin else { return false }
+        let visibleFrames = NSScreen.screens.map(\.visibleFrame)
+        let size = currentPanelSize()
+        let compactRect = NSRect(origin: compactOrigin, size: compactSize)
+        let clamped = (model.notesExpanded || model.composer != nil)
+            ? Self.anchoredOrigin(from: compactRect, to: size, visibleFrames: visibleFrames)
+            : Self.clampedOrigin(compactOrigin, panelSize: size, visibleFrames: visibleFrames)
+        panel.setFrame(NSRect(origin: clamped, size: size), display: true)
+        return true
+    }
+
+    /// After a Space or display change: back to its own place, or just inside the nearest display.
+    /// The chip stays on the display the user keeps it on; it is on every Space there.
+    private func keepOnScreen() {
+        guard dragStartMouse == nil, !placeAtSavedOrigin() else { return }
+        panel.setFrameOrigin(Self.clampedOrigin(
+            panel.frame.origin, panelSize: panel.frame.size, visibleFrames: NSScreen.screens.map(\.visibleFrame)))
     }
 
     /// Synchronizes external note edits (e.g. from the main Yap window) into the floating HUD overlay.
@@ -1770,7 +1788,7 @@ final class MeetingHUD {
     }
 }
 
-private final class MeetingHUDPanel: NSPanel {
+final class MeetingHUDPanel: NSPanel {
     var allowsKeyFocus = false
     var onEscapeKey: (() -> Void)?
     override var canBecomeKey: Bool { allowsKeyFocus }

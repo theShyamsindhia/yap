@@ -209,6 +209,8 @@ final class AmbientSearchChip {
     var onDismiss: (() -> Void)?
     var canExpand: ((AmbientSearchHit) -> Bool)?
     private var panel: NSPanel?
+    /// The match the chip was last placed for: a new one shows on the display in use.
+    private var placed: (hit: AmbientSearchHit, screen: NSScreen)?
     private(set) var expanded = false
     private var latest: AmbientSearchHit?
     private(set) var current: AmbientSearchHit?
@@ -255,10 +257,11 @@ final class AmbientSearchChip {
         panel?.orderOut(nil)
         panel?.contentView = nil
         panel = nil
+        placed = nil
     }
 
     private func draw() {
-        guard let hit = current, let screen = NSScreen.main else { hide(); return }
+        guard let hit = current, let screen = screen(for: hit) else { hide(); return }
         let card = AmbientSearchCard(hit: hit, expanded: expanded, toggle: { [weak self] in
             guard let self, self.current == hit, self.canExpand?(hit) == true else { self?.hide(); return }
             self.expanded.toggle()
@@ -275,19 +278,31 @@ final class AmbientSearchChip {
         let host = FirstClickHostingView(rootView: card)
         let size = host.fittingSize
         let frame = screen.visibleFrame
-        let window = panel ?? NSPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel],
-                                      backing: .buffered, defer: false)
-        window.isReleasedWhenClosed = false
-        window.hidesOnDeactivate = false
-        window.backgroundColor = .clear
-        window.isOpaque = false
-        window.sharingType = .none
-        window.level = .floating
-        window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
+        let window = panel ?? Self.makePanel()
         window.contentView = host
         window.setFrame(NSRect(x: frame.maxX - size.width - 18, y: frame.minY + 18,
                                width: size.width, height: size.height), display: true)
         window.orderFrontRegardless()
         panel = window
+        placed = (hit, screen)
+    }
+
+    /// The display the pointer is on, but a chip that is already up does not jump between displays
+    /// while it is being read or its answer comes in.
+    private func screen(for hit: AmbientSearchHit) -> NSScreen? {
+        if panel?.isVisible == true, let placed, expanded || placed.hit == hit,
+           NSScreen.screens.contains(placed.screen) { return placed.screen }
+        return FloatingOverlaySpaces.activeScreen()
+    }
+
+    static func makePanel() -> NSPanel {
+        let panel = NSPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel],
+                            backing: .buffered, defer: false)
+        panel.isReleasedWhenClosed = false
+        panel.backgroundColor = .clear
+        panel.isOpaque = false
+        panel.sharingType = .none
+        FloatingOverlaySpaces.shared.adopt(panel, as: .chip)
+        return panel
     }
 }

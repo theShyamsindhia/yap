@@ -301,7 +301,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         ResourceUsageMonitor.shared.start()
         CallAudioGuard.startWatching()
         DictationAudioStore.startRetention()
-        installMainMenu()
+        NSApp.mainMenu = Self.makeMainMenu(target: self)
         installSignalHandlers()
         // Writing to a hook that already exited must never take the daemon down.
         signal(SIGPIPE, SIG_IGN)
@@ -1187,7 +1187,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         configurePhoneSync(store: store)
 
         windowController = SettingsWindowController(store: store) { [weak self] isOpen in
-            NSApp.setActivationPolicy(isOpen ? .regular : .accessory)
+            // Yap stays an accessory app with its window open: see `FloatingOverlaySpaces`.
             if isOpen { self?.nearbyAmbientToast.dismiss() }
             self?.windowIsOpen = isOpen
             self?.updatePanelWatcher()
@@ -1283,25 +1283,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         }
     }
 
-    private func installMainMenu() {
+    /// An accessory app shows no menu bar, but its shortcuts still come from this menu: without it
+    /// ⌘C, ⌘V, ⌘W and ⌘Q would do nothing in Yap's window.
+    static func makeMainMenu(target: AppDelegate?) -> NSMenu {
         let mainMenu = NSMenu()
 
         let appItem = NSMenuItem()
         let appMenu = NSMenu()
         appMenu.addItem(withTitle: "About Yap", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
         let updatesItem = NSMenuItem(title: "Check for Updates…", action: #selector(checkForUpdates), keyEquivalent: "")
-        updatesItem.target = self
-        appMenu.addItem(menuItem("Changelog…", action: #selector(showChangelog)))
+        updatesItem.target = target
+        let changelogItem = NSMenuItem(title: "Changelog…", action: #selector(showChangelog), keyEquivalent: "")
+        changelogItem.target = target
+        appMenu.addItem(changelogItem)
         appMenu.addItem(updatesItem)
         appMenu.addItem(.separator())
         let settingsItem = NSMenuItem(title: "Settings…", action: #selector(openSettingsTab), keyEquivalent: ",")
-        settingsItem.target = self
+        settingsItem.target = target
         appMenu.addItem(settingsItem)
         appMenu.addItem(.separator())
         appMenu.addItem(withTitle: "Hide Yap", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
         appMenu.addItem(.separator())
         let quitItem = NSMenuItem(title: "Quit Yap", action: #selector(quit), keyEquivalent: "q")
-        quitItem.target = self
+        quitItem.target = target
         appMenu.addItem(quitItem)
         appItem.submenu = appMenu
         mainMenu.addItem(appItem)
@@ -1321,11 +1325,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         let viewItem = NSMenuItem()
         let viewMenu = NSMenu(title: "View")
         let homeNav = NSMenuItem(title: "Home", action: #selector(openHomeTab), keyEquivalent: "1")
-        homeNav.target = self
+        homeNav.target = target
         let historyNav = NSMenuItem(title: "History", action: #selector(openHistoryTab), keyEquivalent: "2")
-        historyNav.target = self
+        historyNav.target = target
         let settingsNav = NSMenuItem(title: "Settings", action: #selector(openSettingsTab), keyEquivalent: "3")
-        settingsNav.target = self
+        settingsNav.target = target
         viewMenu.addItem(homeNav)
         viewMenu.addItem(historyNav)
         viewMenu.addItem(settingsNav)
@@ -1339,7 +1343,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         windowItem.submenu = windowMenu
         mainMenu.addItem(windowItem)
 
-        NSApp.mainMenu = mainMenu
+        return mainMenu
     }
 
     /// Parses every configured hotkey, skipping ones that do not parse; with none left, fn.

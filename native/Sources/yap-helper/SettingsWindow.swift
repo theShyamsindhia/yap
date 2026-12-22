@@ -2579,9 +2579,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
 
         if let window {
             onVisibilityChange(true)
-            window.makeKeyAndOrderFront(nil)
-            NSApp.activate(ignoringOtherApps: true)
-            syncWindowVisibilityState()
+            bringToFront(window)
             return
         }
 
@@ -2605,8 +2603,15 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         self.window = window
 
         onVisibilityChange(true)
-        window.makeKeyAndOrderFront(nil)
+        bringToFront(window)
+    }
+
+    /// Yap has no Dock icon to bring its window back with, so this does all of it: out of the
+    /// Dock when minimized, active, and in front.
+    private func bringToFront(_ window: NSWindow) {
+        if window.isMiniaturized { window.deminiaturize(nil) }
         NSApp.activate(ignoringOtherApps: true)
+        window.makeKeyAndOrderFront(nil)
         syncWindowVisibilityState()
     }
 
@@ -2633,6 +2638,8 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         window.backgroundColor = .clear
         // The green button zooms; a full-screen window would only stretch a compact layout.
         window.collectionBehavior.insert(.fullScreenNone)
+        // Opened from another Desktop, the window comes to the user, not the user to the window.
+        window.collectionBehavior.insert(.moveToActiveSpace)
         window.layoutIfNeeded()
         return window
     }

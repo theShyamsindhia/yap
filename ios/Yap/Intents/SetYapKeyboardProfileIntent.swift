@@ -43,7 +43,7 @@ enum YapKeyboardProfileOption: String, AppEnum {
 
 /// "Set Yap Keyboard Profile": for good, or for some minutes.
 struct SetYapKeyboardProfileIntent: AppIntent {
-    static let title: LocalizedStringResource = "Set Yap Keyboard Profile"
+    static let title: LocalizedStringResource = "Set Keyboard Profile"
     static let description = IntentDescription(
         "Switches the keyboard to a profile, for a while or until it’s changed. Your own keyboard settings stay as they are.",
         categoryName: "Keyboard"
@@ -62,7 +62,7 @@ struct SetYapKeyboardProfileIntent: AppIntent {
     var minutes: Int
 
     static var parameterSummary: some ParameterSummary {
-        Summary("Set Yap Keyboard Profile to \(\.$profile)") {
+        Summary("Set Keyboard Profile to \(\.$profile)") {
             \.$minutes
         }
     }
@@ -86,7 +86,7 @@ struct SetYapKeyboardProfileIntent: AppIntent {
 
 /// "Reset Yap Keyboard Profile": back to the user's own settings, whoever set the profile.
 struct ClearYapKeyboardProfileIntent: AppIntent {
-    static let title: LocalizedStringResource = "Reset Yap Keyboard Profile"
+    static let title: LocalizedStringResource = "Reset Keyboard Profile"
     static let description = IntentDescription(
         "Ends any keyboard profile that a shortcut or a Focus has set, and goes back to your own keyboard settings.",
         categoryName: "Keyboard"
@@ -110,7 +110,7 @@ struct ClearYapKeyboardProfileIntent: AppIntent {
 /// default when a Focus without this filter follows or none does. With nothing chosen it
 /// therefore takes back what the last Focus set, and leaves a shortcut's profile alone.
 struct YapKeyboardFocusFilter: SetFocusFilterIntent {
-    static let title: LocalizedStringResource = "Set Yap Keyboard Profile"
+    static let title: LocalizedStringResource = "Keyboard Profile"
     static let description: IntentDescription? = IntentDescription(
         "Chooses a keyboard profile, the deep red night look, or silent keys while this Focus is on.",
         categoryName: "Keyboard"

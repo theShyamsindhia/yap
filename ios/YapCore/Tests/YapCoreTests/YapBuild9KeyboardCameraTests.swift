@@ -2148,8 +2148,9 @@ final class YapBuild9KeyboardCameraTests: XCTestCase {
         )
         let phrases = exportedLiterals(in: shortcuts).filter { $0.contains("applicationName") }
         // Three for Quick Dictate, two each for Dictate in App and Catch Up, three each
-        // for Ambient Listening, Record Meeting and Snap Whiteboard.
-        XCTAssertEqual(phrases.count, 16)
+        // for Ambient Listening, Record Meeting, Snap Whiteboard and Set Keyboard Profile,
+        // and two for Reset Keyboard Profile.
+        XCTAssertEqual(phrases.count, 21)
         for phrase in phrases {
             XCTAssertFalse(phrase.replacingOccurrences(of: "\\(.applicationName)", with: "").contains("Yap"), phrase)
         }

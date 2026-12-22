@@ -359,7 +359,9 @@ public struct YapGlideDecoder: Sendable {
     /// A correction only counts where the swipe would have been read as the word it
     /// corrects: "pit" put right to "put" says nothing about a swipe that reads as "pout".
     /// It is followed from the winner on, so a correction of a corrected word holds too.
-    private static func personalize(
+    ///
+    /// `YapReedDecoder` weighs its words the same way.
+    static func personalize(
         _ results: inout [YapGlideCandidate],
         with personalization: any YapGlidePersonalizing,
         previousWord: String?

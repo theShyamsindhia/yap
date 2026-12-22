@@ -113,10 +113,18 @@ public final class YapGlideLexicon: @unchecked Sendable {
     /// Lets the parsed English list go: when memory is short, when the keyboard goes
     /// away, and in a field where nothing is glided. It is freed once the last decoder
     /// made with it is gone, and parsed again by the next `english`.
+    ///
+    /// Reed's index of the same list goes with it.
     public static func purgeCache() {
         cache.lock.lock()
         cache.lexicon = nil
         cache.epoch &+= 1
+        cache.lock.unlock()
+        // With this lock let go of: Reed takes its own first, then this one.
+        YapReedLexiconIndex.purgeCache()
+        // An index that was being made just then may have asked for the list again.
+        cache.lock.lock()
+        cache.lexicon = nil
         cache.lock.unlock()
     }
 

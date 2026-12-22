@@ -435,9 +435,12 @@ public enum YapKeyLayoutEngine {
             self.sag = sag
             let deckTop = metrics.accessoryBarHeight + metrics.topReserve
             let extraHeight = metrics.keyHeight * YapExtraKeyRow.heightFraction
-            let firstTop = deckTop + CGFloat(extraRows) * (extraHeight + metrics.rowGap) + sag
-            let tops = (0..<extraRows).map { deckTop + CGFloat($0) * (extraHeight + metrics.rowGap) }
-                + (0..<4).map { firstTop + CGFloat($0) * (metrics.keyHeight + metrics.rowGap) }
+            let extraPitch = extraHeight + metrics.rowGap
+            let letterPitch = metrics.keyHeight + metrics.rowGap
+            let firstTop = deckTop + CGFloat(extraRows) * extraPitch + sag
+            let extraTops: [CGFloat] = (0..<extraRows).map { deckTop + CGFloat($0) * extraPitch }
+            let letterTops: [CGFloat] = (0..<4).map { firstTop + CGFloat($0) * letterPitch }
+            let tops = extraTops + letterTops
             let heights = [CGFloat](repeating: extraHeight, count: extraRows)
                 + [CGFloat](repeating: metrics.keyHeight, count: 4)
             rowTops = tops

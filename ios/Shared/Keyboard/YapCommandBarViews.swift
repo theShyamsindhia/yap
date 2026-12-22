@@ -204,21 +204,7 @@ struct YapToneDialView: View {
                 .lineLimit(1)
                 .minimumScaleFactor(0.8)
             Canvas { context, size in
-                // Ribs closer together toward the ends: the wheel turns away from the eye there.
-                let count = 15
-                for index in 0..<count {
-                    let turn = (CGFloat(index) + (drift / 6).truncatingRemainder(dividingBy: 1)) / CGFloat(count) * .pi
-                    let x = size.width / 2 - cos(turn) * size.width / 2
-                    context.fill(
-                        Path(CGRect(x: x - 0.5, y: 0, width: 1, height: size.height)),
-                        with: .color(palette.label.opacity(0.15 + 0.45 * sin(turn)))
-                    )
-                }
-                let index = CGFloat(YapToneDialSetting.allCases.firstIndex(of: tone) ?? 0)
-                let share = index / CGFloat(max(YapToneDialSetting.allCases.count - 1, 1))
-                context.fill(
-                    Path(CGRect(x: 3 + share * (size.width - 8), y: 0, width: 2, height: size.height)), with: .color(YapTheme.accent)
-                )
+                Self.drawDial(in: &context, size: size, tone: tone, drift: drift, labelColor: palette.label)
             }
             .frame(height: 9)
             .background(palette.functionKey, in: RoundedRectangle(cornerRadius: 3))
@@ -254,6 +240,29 @@ struct YapToneDialView: View {
             if next != index { onTurn(all[next], 1) }
         }
         .accessibilityIdentifier("yap_bar_tone_dial")
+    }
+
+    private static func drawDial(
+        in context: inout GraphicsContext, size: CGSize, tone: YapToneDialSetting, drift: CGFloat, labelColor: Color
+    ) {
+        // Ribs closer together toward the ends: the wheel turns away from the eye there.
+        let count = 15
+        let driftOffset = (drift / 6).truncatingRemainder(dividingBy: 1)
+        let halfWidth = size.width / 2
+        for index in 0..<count {
+            let fraction = (CGFloat(index) + driftOffset) / CGFloat(count)
+            let turn = fraction * .pi
+            let x = halfWidth - cos(turn) * halfWidth
+            let opacity = 0.15 + 0.45 * sin(turn)
+            let rect = CGRect(x: x - 0.5, y: 0, width: 1, height: size.height)
+            context.fill(Path(rect), with: .color(labelColor.opacity(opacity)))
+        }
+        let toneIndex = CGFloat(YapToneDialSetting.allCases.firstIndex(of: tone) ?? 0)
+        let maxIndex = CGFloat(max(YapToneDialSetting.allCases.count - 1, 1))
+        let share = toneIndex / maxIndex
+        let markerX = 3 + share * (size.width - 8)
+        let markerRect = CGRect(x: markerX, y: 0, width: 2, height: size.height)
+        context.fill(Path(markerRect), with: .color(YapTheme.accent))
     }
 }
 

@@ -12,21 +12,41 @@ import YapCore
 // Ready, the display takes a title and the keys are Record and Camera. Recording, the same
 // display is the clock and the level, and Record has come apart into Stop, Pause and Mark.
 // Camera stays where it was. The deck is as tall either way: the list under it does not move.
+//
+// It is mounted for as long as Yap is open, so what moves on it is there only while a meeting
+// is recording in front of someone (`isRunning`). Ready, paused, scrolled away or behind
+// another tab it is a still picture: no timeline, and nothing that hears the meter.
 
 /// The Meetings tab's recorder deck.
 struct YapMeetingsRecorderDeckView: View {
     @Binding var path: [YapMeetingsRoute]
-    /// Scrolled away, nothing on it has to turn.
+    /// Not scrolled away.
     let isOnScreen: Bool
 
     @EnvironmentObject private var model: YapAppModel
     @ObservedObject private var visual = YapVisualCaptureService.shared
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.yapIsTabShown) private var isTabShown
+    @Environment(\.scenePhase) private var scenePhase
     @State private var title = ""
     @FocusState private var titleFocused: Bool
+    /// `false` under the live meeting's own page, which leaves this one mounted.
+    @State private var isAppeared = false
+    @State private var isWatchingMeter = false
 
     private var isRecording: Bool {
         model.activeMeeting != nil
+    }
+
+    /// A meeting is being taken in, and this is where it can be seen.
+    private var canRun: Bool {
+        isRecording && !model.isMeetingPaused
+            && isTabShown && isOnScreen && scenePhase != .background && !visual.isCameraPresented
+    }
+
+    /// The clock counts, the platter turns and the level moves. Otherwise nothing does.
+    private var isRunning: Bool {
+        isAppeared && canRun
     }
 
     var body: some View {
@@ -54,10 +74,28 @@ struct YapMeetingsRecorderDeckView: View {
         .yapDeckSurface(deck)
         .animation(reduceMotion ? nil : .snappy(duration: 0.25), value: isRecording)
         .animation(reduceMotion ? nil : .snappy(duration: 0.2), value: model.isMeetingPaused)
-        .onAppear { YapDeckMeter.shared.watch() }
-        .onDisappear { YapDeckMeter.shared.unwatch() }
+        .onAppear {
+            isAppeared = true
+            watchMeter(canRun)
+        }
+        .onChange(of: isRunning) { _, running in watchMeter(running) }
+        .onDisappear {
+            isAppeared = false
+            watchMeter(false)
+        }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("meetings_recorder_deck")
+    }
+
+    /// One `watch` to one `unwatch`, however often and in whatever order this is asked.
+    private func watchMeter(_ watching: Bool) {
+        guard watching != isWatchingMeter else { return }
+        isWatchingMeter = watching
+        if watching {
+            YapDeckMeter.shared.watch()
+        } else {
+            YapDeckMeter.shared.unwatch()
+        }
     }
 
     /// On an iPad or a phone on its side the deck's parts stay within reach of each other.
@@ -71,7 +109,7 @@ struct YapMeetingsRecorderDeckView: View {
         switch deck.style {
         case .monolith:
             beside(deck, platter: YapRecorderMonoPlatter(
-                deck: deck, size: Self.platter, isRecording: isRecording, isPaused: model.isMeetingPaused, isOnScreen: isOnScreen
+                deck: deck, size: Self.platter, isRecording: isRecording, isRunning: isRunning
             )) {
                 YapDeckOLED(radius: 10) {
                     Group {
@@ -79,7 +117,7 @@ struct YapMeetingsRecorderDeckView: View {
                             HStack(spacing: 8) {
                                 lamp(deck)
                                 YapDeckLegend(status, size: 13, color: YapDeckInk.glass.opacity(0.8))
-                                YapRecorderLevel(isPaused: model.isMeetingPaused)
+                                YapRecorderLevel(isRunning: isRunning)
                                     .frame(height: 20)
                             }
                         } else {
@@ -93,16 +131,15 @@ struct YapMeetingsRecorderDeckView: View {
             }
         case .alabaster:
             beside(deck, platter: YapRecorderHaloPlatter(
-                deck: deck, size: Self.platter, status: isRecording ? status : nil,
-                isPaused: model.isMeetingPaused, isOnScreen: isOnScreen
+                deck: deck, size: Self.platter, status: isRecording ? status : nil, isRunning: isRunning
             )) {
                 Group {
                     if isRecording {
                         HStack(spacing: 10) {
-                            YapRecorderClock { YapDeckRecessedPill(text: $0, pitch: 2.7, height: 44, lamp: lampColor) }
+                            YapRecorderClock(isRunning: isRunning) { YapDeckRecessedPill(text: $0, pitch: 2.7, height: 44, lamp: lampColor) }
                             if reduceMotion {
                                 // The ring round the platter travels: this one stands still.
-                                YapRecorderLevel(isPaused: model.isMeetingPaused)
+                                YapRecorderLevel(isRunning: isRunning)
                             }
                         }
                     } else {
@@ -180,7 +217,7 @@ struct YapMeetingsRecorderDeckView: View {
             .frame(height: 40)
             Spacer(minLength: 0)
             HStack(alignment: .center, spacing: 18) {
-                YapRecorderClock { clock in
+                YapRecorderClock(isRunning: isRunning) { clock in
                     Text(clock)
                         .font(.system(size: 46, weight: .light).monospacedDigit())
                         .foregroundStyle(YapDeckInk.glass.opacity(isRecording ? 1 : 0.4))
@@ -188,7 +225,7 @@ struct YapMeetingsRecorderDeckView: View {
                         .minimumScaleFactor(0.5)
                 }
                 .layoutPriority(1)
-                YapRecorderLevel(isPaused: model.isMeetingPaused, barWidth: 2.5)
+                YapRecorderLevel(isRunning: isRunning, barWidth: 2.5)
                     .frame(height: 38)
                     .frame(minWidth: 60)
             }
@@ -385,58 +422,100 @@ struct YapMeetingsRecorderDeckView: View {
 
 // MARK: - Readings
 
-/// The meeting's clock, `0:00` until there is one, kept up to date once a second.
-private struct YapRecorderClock<Content: View>: View {
-    @ViewBuilder var content: (String) -> Content
+/// Something drawn from how long the meeting has been recorded. While the deck is running it
+/// is drawn again on every beat of `schedule`; otherwise there is no timeline, and it is drawn
+/// once for where the clock stands.
+private struct YapRecorderBeat<Schedule: TimelineSchedule, Content: View>: View {
+    let schedule: Schedule
+    let isRunning: Bool
+    @ViewBuilder let content: (TimeInterval) -> Content
 
     @EnvironmentObject private var model: YapAppModel
 
     var body: some View {
-        TimelineView(YapDeckTick.second) { context in
-            content(YapEditorialFormat.clock(model.meetingElapsed(at: context.date) ?? 0))
+        // The one takes the other's place unseen: a clock that is paused does not blink.
+        if isRunning {
+            TimelineView(schedule) { context in
+                content(model.meetingElapsed(at: context.date) ?? 0)
+            }
+            .transition(.identity)
+        } else {
+            content(model.meetingElapsed() ?? 0)
+                .transition(.identity)
         }
+    }
+}
+
+/// The meeting's clock, `0:00` until there is one, kept up to date once a second.
+private struct YapRecorderClock<Content: View>: View {
+    let isRunning: Bool
+    @ViewBuilder let content: (String) -> Content
+
+    var body: some View {
+        YapRecorderBeat(schedule: YapDeckTick.second, isRunning: isRunning) { elapsed in
+            content(YapEditorialFormat.clock(elapsed))
+        }
+    }
+}
+
+/// Hands on the levels the microphone has heard, five times a second. The meter tells
+/// everything that observes it whenever any deck is watching, Ambient's too, so this is only
+/// ever there while the recorder is running.
+private struct YapRecorderMeterReader<Content: View>: View {
+    @ViewBuilder let content: (YapDeckMeter) -> Content
+
+    @ObservedObject private var meter = YapDeckMeter.shared
+
+    var body: some View {
+        content(meter)
     }
 }
 
 /// The microphone's level: bars that travel, or with Reduce Motion a row of segments that
 /// stays where it is and is lit as far as the level goes.
 private struct YapRecorderLevel: View {
-    let isPaused: Bool
+    /// Ambient Listening may be on with no meeting: what it hears is not this recorder's.
+    let isRunning: Bool
     var barWidth: CGFloat = 2
 
-    @EnvironmentObject private var model: YapAppModel
-    @ObservedObject private var meter = YapDeckMeter.shared
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        // Ambient Listening may be on with no meeting: what it hears is not this recorder's.
-        let isLive = model.activeMeeting != nil && !isPaused
-        if reduceMotion {
-            YapLiveLevelBar(level: meter.level, isActive: isLive, segments: 10, tint: YapDeckInk.orange)
+        if isRunning {
+            YapRecorderMeterReader { bars(level: $0.level, levels: $0.history.levels) }
+                .transition(.identity)
         } else {
-            YapDeckLevelBars(levels: isLive ? meter.history.levels : [], color: YapDeckInk.glass, barWidth: barWidth, gap: barWidth)
+            bars(level: 0, levels: [])
+                .transition(.identity)
+        }
+    }
+
+    @ViewBuilder
+    private func bars(level: Double, levels: [Double]) -> some View {
+        if reduceMotion {
+            YapLiveLevelBar(level: level, isActive: isRunning, segments: 10, tint: YapDeckInk.orange)
+        } else {
+            YapDeckLevelBars(levels: levels, color: YapDeckInk.glass, barWidth: barWidth, gap: barWidth)
         }
     }
 }
 
 /// A platter's second hand: a dot that goes round once a minute while the meeting records,
-/// and stands where it is while it is paused. With Reduce Motion it moves once a second.
+/// and stands where it is while it is paused. With Reduce Motion it stays at the top.
 private struct YapRecorderIndex: View {
     let radius: CGFloat
     var size: CGFloat = 5
-    let isTurning: Bool
+    let isRunning: Bool
 
-    @EnvironmentObject private var model: YapAppModel
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        TimelineView(.animation(minimumInterval: reduceMotion ? 1 : 1 / 15, paused: !isTurning)) { context in
-            let elapsed = model.meetingElapsed(at: context.date) ?? 0
+        YapRecorderBeat(schedule: .animation(minimumInterval: 1 / 15), isRunning: isRunning && !reduceMotion) { elapsed in
             Circle()
                 .fill(YapDeckInk.orange)
                 .frame(width: size, height: size)
                 .offset(y: -radius)
-                .rotationEffect(.degrees(elapsed.truncatingRemainder(dividingBy: 60) * 6))
+                .rotationEffect(.degrees(reduceMotion ? 0 : elapsed.truncatingRemainder(dividingBy: 60) * 6))
         }
         .accessibilityHidden(true)
     }
@@ -450,28 +529,24 @@ private struct YapRecorderMonoPlatter: View {
     let deck: YapDeck
     let size: CGFloat
     let isRecording: Bool
-    let isPaused: Bool
-    let isOnScreen: Bool
-
-    @EnvironmentObject private var model: YapAppModel
-    @ObservedObject private var meter = YapDeckMeter.shared
+    let isRunning: Bool
 
     var body: some View {
         let hub = size * 0.46
-        TimelineView(YapDeckTick.second) { context in
-            let elapsed = model.meetingElapsed(at: context.date) ?? 0
+        YapRecorderBeat(schedule: YapDeckTick.second, isRunning: isRunning) { elapsed in
             YapDeckMonoPlatter(
                 deck: deck,
                 size: size,
                 sweep: YapDeckHourRing.sweep(at: Date(timeIntervalSince1970: elapsed)),
                 hub: hub,
                 quarters: nil,
-                outer: isRecording ? meter.meeting.buckets : [],
+                // Read on the clock's beat: a lamp is forty seconds of the meeting.
+                outer: isRecording ? YapDeckMeter.shared.meeting.buckets : [],
                 inner: []
             ) {
                 ZStack {
                     if isRecording {
-                        YapRecorderIndex(radius: hub / 2 - 5, size: 4, isTurning: isOnScreen && !isPaused)
+                        YapRecorderIndex(radius: hub / 2 - 5, size: 4, isRunning: isRunning)
                     }
                     YapDeckLegend(
                         YapEditorialFormat.clock(elapsed), size: 16,
@@ -491,28 +566,31 @@ private struct YapRecorderHaloPlatter: View {
     let size: CGFloat
     /// `nil` while no meeting is being recorded.
     let status: String?
-    let isPaused: Bool
-    let isOnScreen: Bool
+    let isRunning: Bool
 
-    @ObservedObject private var meter = YapDeckMeter.shared
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        let isLive = status != nil && !isPaused
         ZStack {
-            YapDeckHaloDisc(
-                deck: deck, size: size, label: status,
-                levels: isLive && !reduceMotion ? meter.history.bars(112) : [],
-                isLive: isLive
-            ) {
-                YapDeckHaloPin()
+            if isRunning, !reduceMotion {
+                YapRecorderMeterReader { disc(levels: $0.history.bars(112)) }
+                    .transition(.identity)
+            } else {
+                disc(levels: [])
+                    .transition(.identity)
             }
             if status != nil {
                 // Where the playhead's knob runs when a meeting is played back.
-                YapRecorderIndex(radius: 76 * size / 296, isTurning: isOnScreen && !isPaused)
+                YapRecorderIndex(radius: 76 * size / 296, isRunning: isRunning)
             }
         }
         .accessibilityHidden(true)
+    }
+
+    private func disc(levels: [Double]) -> some View {
+        YapDeckHaloDisc(deck: deck, size: size, label: status, levels: levels, isLive: isRunning) {
+            YapDeckHaloPin()
+        }
     }
 }
 

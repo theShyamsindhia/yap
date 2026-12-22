@@ -292,7 +292,10 @@ final class YapKeyboardUnifiedTests: XCTestCase {
         XCTAssertFalse(runtime.gboardGestures)
         XCTAssertEqual(runtime.themeID, .blank)
         XCTAssertEqual(runtime.themeAppearance, .dark)
-        XCTAssertEqual(Mirror(reflecting: runtime).children.count, YapKeyboardPreferences.userConfigurableCount)
+        XCTAssertEqual(
+            Mirror(reflecting: runtime).children.count, YapKeyboardPreferences.userConfigurableCount + 1,
+            "one field for each setting, and the Customization Studio's one value"
+        )
 
         // A change of theme while the keyboard is up is a change to its settings and to
         // nothing else: the letters stay up, and nothing typed is forgotten.

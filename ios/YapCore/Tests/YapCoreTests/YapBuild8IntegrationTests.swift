@@ -253,8 +253,11 @@ final class YapBuild8IntegrationTests: XCTestCase {
     }
 
     func testTheRuntimeSettingsStore27FieldsOneForEachSetting() {
-        // What the struct stores, read off it and not off a list kept here: 27, no more.
-        let stored = Mirror(reflecting: YapKeyboardRuntimeSettings.default).children.compactMap(\.label)
+        // What the struct stores, read off it and not off a list kept here: 27, no more, and
+        // the Customization Studio's one value after them.
+        let fields = Mirror(reflecting: YapKeyboardRuntimeSettings.default).children.compactMap(\.label)
+        XCTAssertEqual(fields.last, "customization")
+        let stored = Array(fields.dropLast())
         XCTAssertEqual(stored.count, 27)
         XCTAssertEqual(stored.count, YapKeyboardPreferences.userConfigurableCount)
         XCTAssertEqual(stored, Self.storedRuntimeFieldNames)

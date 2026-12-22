@@ -10,11 +10,15 @@ public struct YapGlideCandidate: Equatable, Sendable {
     /// How far the path is from the word's own, in key widths: zero for a path drawn
     /// exactly through the middle of every key.
     public var distance: Double
+    /// Where the path answers to each letter of the word, for a trail to show. Only on what
+    /// `decode` returns.
+    public var anchors: [YapGlideLetterAnchor]
 
-    public init(word: String, score: Double, distance: Double) {
+    public init(word: String, score: Double, distance: Double, anchors: [YapGlideLetterAnchor] = []) {
         self.word = word
         self.score = score
         self.distance = distance
+        self.anchors = anchors
     }
 }
 
@@ -25,30 +29,34 @@ public struct YapGlideKeyboardGeometry: Equatable, Sendable {
     /// From the middle of one letter key to the middle of the next: the unit every
     /// distance is measured in, so the same word reads the same on any width of deck.
     public let keyPitch: CGFloat
+    /// From one row of letters to the next.
+    public let rowPitch: CGFloat
 
-    public init(centers: [CGPoint], keyPitch: CGFloat) {
+    /// - Parameter rowPitch: `keyPitch` unless given.
+    public init(centers: [CGPoint], keyPitch: CGFloat, rowPitch: CGFloat? = nil) {
         precondition(centers.count == 26, "one centre for each letter")
         self.centers = centers
         self.keyPitch = keyPitch
+        self.rowPitch = rowPitch ?? keyPitch
     }
 
-    /// The letter keys of a laid-out deck. `nil` unless it is the letters layer with all
-    /// 26 on it.
+    /// The letter keys of a laid-out deck, whichever letters are where. `nil` unless it is
+    /// the letters layer with all 26 on it.
     public init?(snapshot: YapKeyLayoutSnapshot) {
         guard snapshot.layer == .letters, !snapshot.isCollapsed else { return nil }
         var centers = [CGPoint](repeating: .zero, count: 26)
         var found = 0
-        for key in snapshot.keys where key.isLetter {
+        for index in snapshot.letterKeyIndices where YapLetterPitch.isMain(snapshot.keys[index]) {
+            let key = snapshot.keys[index]
             guard let scalar = key.output?.unicodeScalars.first, scalar.value >= 97, scalar.value <= 122
             else { continue }
             centers[Int(scalar.value - 97)] = CGPoint(x: key.visualFrame.midX, y: key.visualFrame.midY)
             found += 1
         }
-        // `q` and `w` are neighbours on the top row.
-        let pitch = centers[22].x - centers[16].x
-        guard found == 26, pitch > 1 else { return nil }
+        guard found == 26, let pitch = snapshot.letterPitch else { return nil }
         self.centers = centers
         keyPitch = pitch
+        rowPitch = YapLetterPitch.vertical(keys: snapshot.keys, letters: snapshot.letterKeyIndices) ?? pitch
     }
 
     /// The straight-line path through the middle of each of `word`'s keys: what a perfect
@@ -207,6 +215,7 @@ public struct YapGlideDecoder: Sendable {
         limit: Int = 3
     ) -> [YapGlideCandidate] {
         guard limit > 0 else { return [] }
+        let drawn = geometry
         let geometry = personalization.map { geometry.adapted(by: $0.glideThumbDrift) } ?? geometry
         guard let stroke = YapGlideStroke(path: path, geometry: geometry) else { return [] }
 
@@ -239,6 +248,9 @@ public struct YapGlideDecoder: Sendable {
             if let best = unique.first, best.score - candidate.score > reach[candidate.word] ?? 0 { continue }
             unique.append(candidate)
             if unique.count == limit { break }
+        }
+        for index in unique.indices {
+            unique[index].anchors = YapGlideLetterAnchor.anchors(of: unique[index].word, along: path, geometry: drawn)
         }
         return unique
     }

@@ -112,6 +112,9 @@ struct YapTypingLearner {
         nonmutating set { held.set(\.replaced, to: newValue) }
     }
 
+    /// Where the letters are, for telling which swipes are alike.
+    var letterKeys = YapLetterKeyMap.qwerty
+
     init() {}
 
     /// Whether what is typed now may be noted. Everything that notes something asks this
@@ -416,7 +419,7 @@ struct YapTypingLearner {
             keepsSpelling: isCapsLockActive || isCapitalGiven,
             touches: touches,
             swipedAs: swipedAs,
-            refusedSwipes: refusedSwipes.filter { $0 != swipedAs && Self.couldBeOneSwipe($0, word) }
+            refusedSwipes: refusedSwipes.filter { $0 != swipedAs && Self.couldBeOneSwipe($0, word, on: letterKeys) }
         )
     }
 
@@ -431,13 +434,13 @@ struct YapTypingLearner {
     /// Whether one path could have been drawn for either word: they start and end on the
     /// same keys or on neighbours. A swipe taken back and followed by some other word
     /// altogether was a change of mind, and says nothing about the swipe.
-    static func couldBeOneSwipe(_ first: String, _ second: String) -> Bool {
+    static func couldBeOneSwipe(_ first: String, _ second: String, on keys: YapLetterKeyMap = .qwerty) -> Bool {
         guard let a = YapGlideLexicon.keyPath(of: first), let b = YapGlideLexicon.keyPath(of: second),
               let aStart = a.first, let bStart = b.first, let aEnd = a.last, let bEnd = b.last
         else { return false }
         func near(_ x: UInt8, _ y: UInt8) -> Bool {
             x == y || YapKeyboardEditDistance.areAdjacent(
-                Character(UnicodeScalar(x + 97)), Character(UnicodeScalar(y + 97))
+                Character(UnicodeScalar(x + 97)), Character(UnicodeScalar(y + 97)), on: keys
             )
         }
         return near(aStart, bStart) && near(aEnd, bEnd)

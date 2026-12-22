@@ -40,11 +40,7 @@ public enum YapKeyLayoutEngine {
     /// How far a default cell's middle may be from its key's and still count as centred.
     public static let ribbonCentringTolerance: CGFloat = 0.01
 
-    static let letterRows: [[String]] = [
-        ["q", "w", "e", "r", "t", "y", "u", "i", "o", "p"],
-        ["a", "s", "d", "f", "g", "h", "j", "k", "l"],
-        ["z", "x", "c", "v", "b", "n", "m"]
-    ]
+    /// The letters are the user's to choose: `YapKeyboardAlphaLayout.rows`.
     static let numberRows: [[String]] = [
         ["1", "2", "3", "4", "5", "6", "7", "8", "9", "0"],
         ["-", "/", ":", ";", "(", ")", "$", "&", "@", "\""],
@@ -114,13 +110,21 @@ public enum YapKeyLayoutEngine {
     private static func computeLayout(_ request: YapKeyLayoutRequest) -> YapKeyLayoutSnapshot {
         let width = max(request.availableWidth, 0)
         let layer = request.keyboardType.resolvedLayer(request.layer)
-        var metrics = YapKeyboardMetrics.resolve(availableWidth: width, isCompactLandscape: request.isCompactLandscape)
+        var metrics = request.options.applied(
+            to: YapKeyboardMetrics.resolve(availableWidth: width, isCompactLandscape: request.isCompactLandscape)
+        )
+        let isKeypad = layer == .numberPad
+        let extraRows = request.options.rowsShown(isKeypad: isKeypad, isCompactLandscape: request.isCompactLandscape)
+        let arc = request.options.arc(
+            availableWidth: width, isCompactLandscape: request.isCompactLandscape, isKeypad: isKeypad
+        )
+        var sag = arc?.sag(width: width) ?? 0
         let returnKey = YapReturnKeyState(
             type: request.returnKeyType, keyboardType: request.keyboardType,
             isEnabled: request.returnKeyEnabled, compact: metrics.isCompact
         )
 
-        let naturalHeight = metrics.naturalHeight
+        let naturalHeight = Self.naturalHeight(metrics, extraRows: extraRows.count, sag: sag)
         let height = max(request.availableHeight ?? naturalHeight, 0)
         if width < 1 || height < minimumDeckHeight {
             let barHeight = min(height, metrics.accessoryBarHeight)
@@ -134,12 +138,33 @@ public enum YapKeyLayoutEngine {
         }
         if height < naturalHeight {
             metrics = metrics.scaledVertically(by: height / naturalHeight)
+            sag *= height / naturalHeight
         }
 
-        let frame = Frame(request: request, metrics: metrics, width: width, height: height)
+        let frame = Frame(
+            request: request, metrics: metrics, width: width, height: height, extraRows: extraRows.count, sag: sag
+        )
         var keys: [YapKeySpec] = []
-        for (row, drafts) in rowDrafts(request: request, layer: layer, returnKey: returnKey, frame: frame).enumerated() {
-            keys.append(contentsOf: resolve(drafts, row: row, frame: frame))
+        for (row, extra) in extraRows.enumerated() {
+            keys.append(contentsOf: resolve(extraDrafts(extra, index: row, frame: frame), row: row, frame: frame))
+        }
+        if request.options.isSplit(
+            availableWidth: width, isCompactLandscape: request.isCompactLandscape, isKeypad: isKeypad
+        ) {
+            keys.append(contentsOf: splitKeys(request: request, layer: layer, frame: frame))
+            keys.append(contentsOf: resolve(
+                bottomRow(request: request, layer: layer, returnKey: returnKey, frame: frame),
+                row: extraRows.count + 3, frame: frame
+            ))
+        } else {
+            for (row, drafts) in rowDrafts(request: request, layer: layer, returnKey: returnKey, frame: frame).enumerated() {
+                keys.append(contentsOf: resolve(
+                    drafts, row: extraRows.count + row, frame: frame, bias: layer == .letters ? request.options.keySizeBias : [:]
+                ))
+            }
+        }
+        if let arc, sag > 0 {
+            keys = bent(keys, along: arc, frame: frame)
         }
         return YapKeyLayoutSnapshot(
             request: request, metrics: metrics, layer: layer,
@@ -159,6 +184,30 @@ public enum YapKeyLayoutEngine {
     /// The height the keyboard view should ask for at this width.
     public static func preferredHeight(availableWidth: CGFloat, isCompactLandscape: Bool) -> CGFloat {
         YapKeyboardMetrics.resolve(availableWidth: availableWidth, isCompactLandscape: isCompactLandscape).naturalHeight
+    }
+
+    /// The same for a deck the user has changed: taller or shorter keys, rows over the
+    /// letters, space under them, and room for the letters to bend.
+    public static func preferredHeight(
+        availableWidth: CGFloat, isCompactLandscape: Bool, keyboardType: YapKeyboardType = .default,
+        options: YapKeyLayoutOptions
+    ) -> CGFloat {
+        let metrics = options.applied(
+            to: YapKeyboardMetrics.resolve(availableWidth: availableWidth, isCompactLandscape: isCompactLandscape)
+        )
+        let isKeypad = keyboardType.isKeypad
+        return naturalHeight(
+            metrics,
+            extraRows: options.rowsShown(isKeypad: isKeypad, isCompactLandscape: isCompactLandscape).count,
+            sag: options.arc(
+                availableWidth: availableWidth, isCompactLandscape: isCompactLandscape, isKeypad: isKeypad
+            )?.sag(width: availableWidth) ?? 0
+        )
+    }
+
+    private static func naturalHeight(_ metrics: YapKeyboardMetrics, extraRows: Int, sag: CGFloat) -> CGFloat {
+        metrics.naturalHeight + sag
+            + CGFloat(extraRows) * (metrics.keyHeight * YapExtraKeyRow.heightFraction + metrics.rowGap)
     }
 
     // MARK: Callout
@@ -354,13 +403,21 @@ public enum YapKeyLayoutEngine {
         /// Width of a letter key.
         let unit: CGFloat
         let keyHeight: CGFloat
+        /// Rows over the letters.
+        let extraRows: Int
+        /// How far the letters can move up from `rowTops` to follow a thumb.
+        let sag: CGFloat
         /// Top of each row's keycaps.
         let rowTops: [CGFloat]
+        let rowHeights: [CGFloat]
         /// Where one row's touch area ends and the next begins; first and last are the
         /// deck's top and bottom.
         let rowBoundaries: [CGFloat]
 
-        init(request: YapKeyLayoutRequest, metrics: YapKeyboardMetrics, width: CGFloat, height: CGFloat) {
+        init(
+            request: YapKeyLayoutRequest, metrics: YapKeyboardMetrics, width: CGFloat, height: CGFloat,
+            extraRows: Int = 0, sag: CGFloat = 0
+        ) {
             self.width = width
             self.height = height
             let insetLeft = request.isCompactLandscape ? max(request.safeAreaLeft, 0) : 0
@@ -374,12 +431,22 @@ public enum YapKeyLayoutEngine {
             widenedGutter = metrics.widenedGutter
             unit = max((contentRight - contentLeft - 2 * gutter - 9 * gap) / 10, 1)
             keyHeight = metrics.keyHeight
-            let firstTop = metrics.accessoryBarHeight + metrics.topReserve
-            let tops = (0..<4).map { firstTop + CGFloat($0) * (metrics.keyHeight + metrics.rowGap) }
+            self.extraRows = extraRows
+            self.sag = sag
+            let deckTop = metrics.accessoryBarHeight + metrics.topReserve
+            let extraHeight = metrics.keyHeight * YapExtraKeyRow.heightFraction
+            let firstTop = deckTop + CGFloat(extraRows) * (extraHeight + metrics.rowGap) + sag
+            let tops = (0..<extraRows).map { deckTop + CGFloat($0) * (extraHeight + metrics.rowGap) }
+                + (0..<4).map { firstTop + CGFloat($0) * (metrics.keyHeight + metrics.rowGap) }
+            let heights = [CGFloat](repeating: extraHeight, count: extraRows)
+                + [CGFloat](repeating: metrics.keyHeight, count: 4)
             rowTops = tops
+            rowHeights = heights
             var boundaries: [CGFloat] = [metrics.accessoryBarHeight]
-            for row in 0..<3 {
-                boundaries.append((tops[row] + metrics.keyHeight + tops[row + 1]) / 2)
+            for row in 0..<(tops.count - 1) {
+                // The space the letters bend into is theirs.
+                let next = row == extraRows - 1 ? tops[row + 1] - sag : tops[row + 1]
+                boundaries.append((tops[row] + heights[row] + next) / 2)
             }
             boundaries.append(height)
             rowBoundaries = boundaries
@@ -411,6 +478,7 @@ public enum YapKeyLayoutEngine {
         /// Shift, Delete and the keys in their place give up most of the wide gap beside
         /// them to the letter next door.
         var yieldsGutter = false
+        var action: YapKeyAction?
     }
 
     private static func character(
@@ -436,7 +504,8 @@ public enum YapKeyLayoutEngine {
         case .numberPad:
             return keypadDrafts(request: request, frame: frame)
         case .letters:
-            return characterRows(letterRows, thirdRowLeft: shiftDraft, frame: frame)
+            let letters = request.options.alphaLayout
+            return characterRows(letters.rows, thirdRowLeft: shiftDraft, frame: frame, isGrid: letters.isGrid)
                 + [bottomRow(request: request, layer: layer, returnKey: returnKey, frame: frame)]
         case .numbers:
             return characterRows(numberRows, thirdRowLeft: { x, width in
@@ -456,9 +525,10 @@ public enum YapKeyLayoutEngine {
     }
 
     /// The three rows above the bottom row. The third has a function key at each end and
-    /// its characters share the span seven letters take.
+    /// its characters share the span seven letters take. More than seven of them, as Dvorak
+    /// has, take what narrower function keys leave.
     private static func characterRows(
-        _ rows: [[String]], thirdRowLeft: (CGFloat, CGFloat) -> Draft, frame: Frame
+        _ rows: [[String]], thirdRowLeft: (CGFloat, CGFloat) -> Draft, frame: Frame, isGrid: Bool = false
     ) -> [[Draft]] {
         let step = frame.unit + frame.gap
         let top = rows[0].enumerated().map { index, output in
@@ -469,6 +539,9 @@ public enum YapKeyLayoutEngine {
             character(output, x: middleStart + CGFloat(index) * step, width: frame.unit)
         }
 
+        if isGrid || rows[2].count > 7 {
+            return [top, middle, wideThirdRow(rows[2], left: thirdRowLeft, frame: frame, isGrid: isGrid)]
+        }
         let lettersStart = frame.centredStart(count: 7)
         let lettersEnd = lettersStart + 7 * frame.unit + 6 * frame.gap
         let functionWidth = max(lettersStart - frame.widenedGutter - frame.rowLeft, frame.unit * 0.75)
@@ -485,9 +558,175 @@ public enum YapKeyLayoutEngine {
         return [top, middle, third]
     }
 
+    /// A third row the usual one has no place for. On a grid Shift has the first column, the
+    /// letters the next ones, and Delete the rest. Otherwise the letters share what Shift and
+    /// Delete, a fifth wider than a letter, leave.
+    private static func wideThirdRow(
+        _ outputs: [String], left: (CGFloat, CGFloat) -> Draft, frame: Frame, isGrid: Bool
+    ) -> [Draft] {
+        let gap = frame.gap
+        let shiftWidth = isGrid ? frame.unit : frame.unit * 1.2
+        let start = frame.rowLeft + shiftWidth + gap
+        let count = CGFloat(outputs.count)
+        let cell = isGrid
+            ? frame.unit
+            : max((frame.rowRight - shiftWidth - gap - start - (count - 1) * gap) / count, 1)
+        var row = [left(frame.rowLeft, shiftWidth)]
+        for (index, output) in outputs.enumerated() {
+            row.append(character(output, x: start + CGFloat(index) * (cell + gap), width: cell))
+        }
+        let deleteStart = start + count * (cell + gap)
+        row.append(Draft(
+            id: .delete, label: "delete", role: .delete,
+            x: deleteStart, width: max(frame.rowRight - deleteStart, 1), yieldsGutter: true
+        ))
+        return row
+    }
+
+    // MARK: Rows over the letters
+
+    /// Keys of one width from side to side.
+    private static func extraDrafts(_ row: YapExtraKeyRow, index: Int, frame: Frame) -> [Draft] {
+        let keys = row.keys
+        let count = CGFloat(max(keys.count, 1))
+        let cell = max((frame.rowRight - frame.rowLeft - (count - 1) * frame.gap) / count, 1)
+        return keys.enumerated().map { column, key in
+            let x = frame.rowLeft + CGFloat(column) * (cell + frame.gap)
+            switch key {
+            case .text(let text):
+                return character(
+                    text, x: x, width: cell, id: YapKeyID("extra\(index):" + text),
+                    alternates: text.count == 1 ? nil : []
+                )
+            case .action(let action):
+                return actionDraft(action, id: "extra\(index):" + action.rawValue, x: x, width: cell)
+            }
+        }
+    }
+
+    private static func actionDraft(_ action: YapKeyAction, id: String, x: CGFloat, width: CGFloat) -> Draft {
+        Draft(id: YapKeyID(id), label: action.label, role: .blank, x: x, width: width, action: action)
+    }
+
+    // MARK: Split deck
+
+    /// The three rows of a split deck: five columns under each thumb and, between them, a
+    /// dictation pad as tall as all three.
+    private static func splitKeys(
+        request: YapKeyLayoutRequest, layer: YapKeyboardLayer, frame: Frame
+    ) -> [YapKeySpec] {
+        let rows: [[String]]
+        let columns: [Int]
+        let left: Draft
+        switch layer {
+        case .letters, .numberPad:
+            rows = request.options.alphaLayout.rows
+            columns = request.options.alphaLayout.splitColumns
+            left = shiftDraft(x: 0, width: 0)
+        case .numbers:
+            rows = numberRows
+            columns = [5, 5, 3]
+            left = Draft(id: .symbolToggle, label: "#+=", role: .layerToggle(target: .symbols), x: 0, width: 0, yieldsGutter: true)
+        case .symbols:
+            rows = symbolRows
+            columns = [5, 5, 3]
+            left = Draft(id: .symbolToggle, label: "123", role: .layerToggle(target: .numbers), x: 0, width: 0, yieldsGutter: true)
+        }
+        let delete = Draft(id: .delete, label: "delete", role: .delete, x: 0, width: 0, yieldsGutter: true)
+
+        let gap = frame.gap
+        let content = frame.rowRight - frame.rowLeft
+        let padWidth = min(max(content * 0.16, 56), 140)
+        let half = (content - padWidth - 2 * gap) / 2
+        let padLeft = frame.rowLeft + half + gap
+        let unit = max((half - 4 * gap) / 5, 1)
+
+        /// Keys side by side in one half, centred when they do not fill it.
+        func letterRow(_ outputs: ArraySlice<String>, from start: CGFloat) -> [Draft] {
+            let span = CGFloat(outputs.count) * (unit + gap) - gap
+            return outputs.enumerated().map { index, output in
+                character(output, x: start + (half - span) / 2 + CGFloat(index) * (unit + gap), width: unit)
+            }
+        }
+        /// The same with a function key at one end, which has what the letters leave and is
+        /// never narrower than they are.
+        func functionRow(_ outputs: ArraySlice<String>, function: Draft, isLeading: Bool, from start: CGFloat) -> [Draft] {
+            let count = CGFloat(outputs.count)
+            let cell = min(unit, (half - count * gap) / (count + 1.2))
+            let functionWidth = min(half - count * (cell + gap), unit * 2.2)
+            var function = function
+            function.width = functionWidth
+            function.x = isLeading ? start : start + half - functionWidth
+            // The letters are against the pad, where the thumb is.
+            let lettersStart = isLeading ? start + half - count * (cell + gap) + gap : start
+            let letters = outputs.enumerated().map { index, output in
+                character(output, x: lettersStart + CGFloat(index) * (cell + gap), width: cell)
+            }
+            return isLeading ? [function] + letters : letters + [function]
+        }
+
+        let rightStart = padLeft + padWidth + gap
+        let first = frame.extraRows
+        let hitLeft = padLeft - gap / 2
+        let hitRight = padLeft + padWidth + gap / 2
+        var keys: [YapKeySpec] = []
+        for (index, outputs) in rows.enumerated() {
+            let split = min(columns[index], outputs.count)
+            let near = outputs[..<split], far = outputs[split...]
+            let isThird = index == 2
+            let leftDrafts = isThird ? functionRow(near, function: left, isLeading: true, from: frame.rowLeft)
+                : letterRow(near, from: frame.rowLeft)
+            let rightDrafts = isThird ? functionRow(far, function: delete, isLeading: false, from: rightStart)
+                : letterRow(far, from: rightStart)
+            let bias = layer == .letters ? request.options.keySizeBias : [:]
+            keys += resolve(leftDrafts, row: first + index, frame: frame, bias: bias, span: 0...hitLeft)
+            if index == 0 {
+                let top = frame.rowTops[first], bottom = frame.rowTops[first + 2] + frame.rowHeights[first + 2]
+                let hitTop = frame.rowBoundaries[first], hitBottom = frame.rowBoundaries[first + 3]
+                keys.append(YapKeySpec(
+                    id: .mic, label: "mic", role: .mic,
+                    visualFrame: CGRect(x: padLeft, y: top, width: padWidth, height: bottom - top),
+                    hitFrame: CGRect(x: hitLeft, y: hitTop, width: hitRight - hitLeft, height: hitBottom - hitTop),
+                    edgeFlags: first == 0 ? .top : [], row: first, column: leftDrafts.count
+                ))
+            }
+            keys += resolve(
+                rightDrafts, row: first + index, frame: frame, bias: bias, span: hitRight...frame.width,
+                firstColumn: leftDrafts.count + (index == 0 ? 1 : 0)
+            )
+        }
+        return keys
+    }
+
+    // MARK: Thumb arc
+
+    /// The three rows of letters moved up to where the thumb is over each of them. The keys
+    /// at the ends of its reach stay where they were.
+    private static func bent(_ keys: [YapKeySpec], along arc: YapThumbArcGeometry, frame: Frame) -> [YapKeySpec] {
+        let first = frame.extraRows, third = first + 2
+        return keys.map { key in
+            guard (first...third).contains(key.row) else { return key }
+            let lift = frame.sag * CGFloat(arc.lift(atX: key.visualFrame.midX, width: frame.width))
+            var moved = key
+            moved.visualFrame = key.visualFrame.offsetBy(dx: 0, dy: -lift)
+            // The top row still reaches the top of the letters' part of the deck, and the
+            // third the bottom row, whatever is between.
+            let top = key.row == first ? frame.rowBoundaries[first] : key.hitFrame.minY - lift
+            let bottom = key.row == third ? frame.rowBoundaries[third + 1] : key.hitFrame.maxY - lift
+            moved.hitFrame = CGRect(x: key.hitFrame.minX, y: top, width: key.hitFrame.width, height: bottom - top)
+            return moved
+        }
+    }
+
     private enum BottomItem {
         case flexible(Draft)
         case fixed(Draft)
+
+        var draft: Draft {
+            switch self {
+            case .flexible(let draft), .fixed(let draft): return draft
+            }
+        }
     }
 
     /// `123`, then Globe and Mic when asked for, then what the field's type calls for, then
@@ -508,7 +747,9 @@ public enum YapKeyLayoutEngine {
         if request.showsGlobe {
             leading.append(Draft(id: .globe, label: "globe", role: .globe, x: 0, width: 0))
         }
-        if request.showsMic, type.allowsMicKey {
+        // A split deck has its dictation pad.
+        let hasPad = request.options.isSplit(availableWidth: frame.width, isCompactLandscape: request.isCompactLandscape)
+        if request.showsMic, type.allowsMicKey, !hasPad {
             leading.append(Draft(id: .mic, label: "mic", role: .mic, x: 0, width: 0))
         }
         func typing(_ output: String, alternates: [String]? = nil) -> Draft {
@@ -548,6 +789,13 @@ public enum YapKeyLayoutEngine {
             case .flexible: flexibleCount += 1
             }
         }
+        if let slots = slotsBesideSpace(
+            request: request, existing: items, room: frame.rowRight - frame.rowLeft - fixedTotal, small: small, frame: frame
+        ), let place = items.firstIndex(where: { $0.draft.role == .space }) {
+            if let right = slots.right { items.insert(.fixed(right), at: place + 1) }
+            if let left = slots.left { items.insert(.fixed(left), at: place) }
+            fixedTotal += small * CGFloat((slots.left == nil ? 0 : 1) + (slots.right == nil ? 0 : 1))
+        }
         let gaps = CGFloat(items.count - 1) * frame.gap
         let flexibleWidth = max((frame.rowRight - frame.rowLeft - fixedTotal - gaps) / max(flexibleCount, 1), 1)
 
@@ -566,6 +814,33 @@ public enum YapKeyLayoutEngine {
             drafts.append(draft)
         }
         return drafts
+    }
+
+    /// The user's keys on either side of Space. One the row has already is left out, and so is
+    /// one there is no room for: Space keeps the width of two letters.
+    private static func slotsBesideSpace(
+        request: YapKeyLayoutRequest, existing: [BottomItem], room: CGFloat, small: CGFloat, frame: Frame
+    ) -> (left: Draft?, right: Draft?)? {
+        let options = request.options
+        guard options.leftOfSpace != nil || options.rightOfSpace != nil else { return nil }
+        var taken = Set(existing.map(\.draft.id))
+        var space = room - CGFloat(existing.count - 1) * frame.gap
+        func draft(_ slot: YapBottomRowSlot?) -> Draft? {
+            guard let slot else { return nil }
+            let made: Draft
+            if let action = slot.action {
+                made = actionDraft(action, id: "bottom:" + action.rawValue, x: 0, width: small)
+            } else if let output = slot.output {
+                made = character(output, x: 0, width: small, id: .bottomRow(output))
+            } else {
+                return nil
+            }
+            guard space - small - frame.gap >= 2 * frame.unit, taken.insert(made.id).inserted else { return nil }
+            space -= small + frame.gap
+            return made
+        }
+        let left = draft(options.leftOfSpace)
+        return (left, draft(options.rightOfSpace))
     }
 
     /// Digits 1 to 9 in three rows, then whatever the pad puts beside `0`, then Delete.
@@ -604,9 +879,17 @@ public enum YapKeyLayoutEngine {
 
     /// Gives every key of a row its touch area: from the deck's side to the first boundary,
     /// boundary to boundary between keys, and out to the other side.
-    private static func resolve(_ drafts: [Draft], row: Int, frame: Frame) -> [YapKeySpec] {
+    ///
+    /// - Parameters:
+    ///   - bias: how much each letter is missed: see `YapKeySizeBias`.
+    ///   - span: the part of the deck these keys share. All of it unless given.
+    private static func resolve(
+        _ drafts: [Draft], row: Int, frame: Frame, bias: [String: Double] = [:],
+        span: ClosedRange<CGFloat>? = nil, firstColumn: Int = 0
+    ) -> [YapKeySpec] {
         guard !drafts.isEmpty, row < frame.rowTops.count else { return [] }
-        var boundaries: [CGFloat] = [0]
+        let span = span ?? 0...frame.width
+        var boundaries: [CGFloat] = [span.lowerBound]
         for index in 0..<(drafts.count - 1) {
             let left = drafts[index]
             let right = drafts[index + 1]
@@ -618,17 +901,22 @@ public enum YapKeyLayoutEngine {
                 boundaries.append(right.x - gap * functionKeyGutterShare)
             } else {
                 boundaries.append(leftEdge + gap / 2)
+                if !bias.isEmpty {
+                    boundaries[boundaries.count - 1] += YapKeySizeBias.shift(
+                        left: left.output.flatMap { bias[$0] } ?? 0, right: right.output.flatMap { bias[$0] } ?? 0, gap: gap
+                    )
+                }
             }
         }
-        boundaries.append(frame.width)
+        boundaries.append(span.upperBound)
 
         let hitTop = frame.rowBoundaries[row]
         let hitBottom = frame.rowBoundaries[row + 1]
         let lastRow = frame.rowTops.count - 1
         return drafts.enumerated().map { index, draft in
             var edges: YapKeyEdgeFlags = []
-            if index == 0 { edges.insert(.left) }
-            if index == drafts.count - 1 { edges.insert(.right) }
+            if index == 0, span.lowerBound == 0 { edges.insert(.left) }
+            if index == drafts.count - 1, span.upperBound == frame.width { edges.insert(.right) }
             if row == 0 { edges.insert(.top) }
             if row == lastRow { edges.insert(.bottom) }
             return YapKeySpec(
@@ -638,7 +926,7 @@ public enum YapKeyLayoutEngine {
                 secondaryLabel: draft.secondaryLabel,
                 output: draft.output,
                 role: draft.role,
-                visualFrame: CGRect(x: draft.x, y: frame.rowTops[row], width: draft.width, height: frame.keyHeight),
+                visualFrame: CGRect(x: draft.x, y: frame.rowTops[row], width: draft.width, height: frame.rowHeights[row]),
                 hitFrame: CGRect(
                     x: boundaries[index], y: hitTop,
                     width: boundaries[index + 1] - boundaries[index], height: hitBottom - hitTop
@@ -647,8 +935,9 @@ public enum YapKeyLayoutEngine {
                 alternates: draft.alternates,
                 defaultAlternateIndex: 0,
                 row: row,
-                column: index,
-                isEnabled: draft.isEnabled
+                column: firstColumn + index,
+                isEnabled: draft.isEnabled,
+                action: draft.action
             )
         }
     }

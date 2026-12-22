@@ -8,9 +8,9 @@ import Foundation
 ///
 ///     session.settings = YapKeyboardRuntimeSettings(preferences: store.loadKeyboardPreferences())
 ///
-/// Each of the 27 settings in `YapKeyboardPreferences` has a field of its own here, 27 in
-/// all, and `init(preferences:)` copies it as it was set: nothing is folded into anything
-/// else. It lives in YapCore, next to the preferences, so that mapping is unit tested; the
+/// Each of the 27 settings in `YapKeyboardPreferences` has a field of its own here, and
+/// `init(preferences:)` copies it as it was set: nothing is folded into anything else. What
+/// the Customization Studio changes comes along whole, as `customization`. It lives in YapCore, next to the preferences, so that mapping is unit tested; the
 /// keyboard extension and the in-app sandbox both read it from there.
 ///
 /// The haptics are four of them: the master switch and the three kinds it stands over. What
@@ -93,6 +93,10 @@ public struct YapKeyboardRuntimeSettings: Equatable, Sendable {
     /// The color of the trail behind a gliding finger.
     public var glideTrailColor: YapGlideTrailColor
 
+    // MARK: Customization Studio
+
+    public var customization: YapKeyboardCustomization
+
     public init(
         autoCapitalization: Bool = true,
         autoCorrection: Bool = true,
@@ -120,7 +124,8 @@ public struct YapKeyboardRuntimeSettings: Equatable, Sendable {
         themeID: YapKeyboardThemeID = YapKeyboardThemeID.defaultTheme,
         themeAppearance: YapKeyboardThemeAppearance = YapKeyboardThemeAppearance.defaultAppearance,
         blendWithBottomDock: Bool = true,
-        glideTrailColor: YapGlideTrailColor = .themeAccent
+        glideTrailColor: YapGlideTrailColor = .themeAccent,
+        customization: YapKeyboardCustomization = .default
     ) {
         self.autoCapitalization = autoCapitalization
         self.autoCorrection = autoCorrection
@@ -149,6 +154,7 @@ public struct YapKeyboardRuntimeSettings: Equatable, Sendable {
         self.themeAppearance = themeAppearance
         self.blendWithBottomDock = blendWithBottomDock
         self.glideTrailColor = glideTrailColor
+        self.customization = customization
     }
 
     public static let `default` = YapKeyboardRuntimeSettings()
@@ -223,7 +229,8 @@ public extension YapKeyboardRuntimeSettings {
             themeID: preferences.themeID,
             themeAppearance: preferences.themeAppearance,
             blendWithBottomDock: preferences.blendWithBottomDock,
-            glideTrailColor: preferences.glideTrailColor
+            glideTrailColor: preferences.glideTrailColor,
+            customization: preferences.customization
         )
     }
 }

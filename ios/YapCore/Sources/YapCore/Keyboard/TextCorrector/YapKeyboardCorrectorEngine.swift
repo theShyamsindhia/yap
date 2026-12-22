@@ -231,7 +231,53 @@ public struct YapCorrectionDecision: Equatable, Sendable {
 
 // MARK: - Keyboard-aware edit distance
 
-/// A weighted edit distance over the QWERTY layout (spec section 3.6.3).
+/// Where the letters are on the deck, in key widths across and rows down: which of them a
+/// thumb can slip between. QWERTY until the keyboard says otherwise.
+public struct YapLetterKeyMap: Equatable, Sendable {
+    /// `a` to `z`.
+    let x: [Double]
+    let y: [Double]
+    /// Two keys no further apart than this are neighbours: one key across, or a row down and
+    /// up to one key across.
+    static let neighborDistance = 1.45
+
+    public static let qwerty = YapLetterKeyMap(rows: [
+        // Each row is centred under the ten keys of the top row.
+        ("qwertyuiop".map(String.init), 0.5), ("asdfghjkl".map(String.init), 1.0), ("zxcvbnm".map(String.init), 2.0)
+    ]) ?? YapLetterKeyMap(x: [], y: [])
+
+    private init(x: [Double], y: [Double]) {
+        self.x = x
+        self.y = y
+    }
+
+    /// The middle of each letter's key, `a` to `z`. `nil` unless there are 26 of them.
+    public init?(centers: [(x: Double, y: Double)]) {
+        guard centers.count == 26, centers.allSatisfy({ $0.x.isFinite && $0.y.isFinite }) else { return nil }
+        self.init(x: centers.map(\.x), y: centers.map(\.y))
+    }
+
+    /// Rows of keys one key width apart, each from the middle of its first key. Keys that are
+    /// not letters only take their place. `nil` unless all 26 letters are there.
+    public init?(rows: [(keys: [String], start: Double)]) {
+        var centers = [(x: Double, y: Double)](repeating: (.nan, .nan), count: 26)
+        for (row, entry) in rows.enumerated() {
+            for (column, key) in entry.keys.enumerated() {
+                guard key.utf8.count == 1, let ascii = key.utf8.first, (97...122).contains(ascii) else { continue }
+                centers[Int(ascii) - 97] = (Double(column) + entry.start, Double(row))
+            }
+        }
+        self.init(centers: centers)
+    }
+
+    @inline(__always)
+    func areNeighbors(_ first: Int, _ second: Int) -> Bool {
+        let dx = x[first] - x[second], dy = y[first] - y[second]
+        return dx * dx + dy * dy <= Self.neighborDistance * Self.neighborDistance
+    }
+}
+
+/// A weighted edit distance over the letters as they are on the deck (spec section 3.6.3).
 ///
 /// A slip onto a neighbouring key costs far less than a substitution across the keyboard,
 /// and a missing apostrophe costs almost nothing.
@@ -251,20 +297,6 @@ public enum YapKeyboardEditDistance {
     /// Only the checker's first guesses are considered, weighted by rank.
     public static let rankFactors = [1.0, 0.85, 0.72]
 
-    private static let keyCenters: [(x: Double, y: Double)] = {
-        var centers = Array(repeating: (x: Double.nan, y: Double.nan), count: 26)
-        // Each row is centred under the ten keys of the top row.
-        let rows: [(keys: String, offset: Double)] = [
-            ("qwertyuiop", 0.5), ("asdfghjkl", 1.0), ("zxcvbnm", 2.0)
-        ]
-        for (row, entry) in rows.enumerated() {
-            for (column, ascii) in entry.keys.utf8.enumerated() {
-                centers[Int(ascii) - 97] = (Double(column) + entry.offset, Double(row))
-            }
-        }
-        return centers
-    }()
-
     @inline(__always)
     private static func asciiLetterIndex(_ character: Character) -> Int? {
         guard let ascii = character.asciiValue else { return nil }
@@ -273,22 +305,22 @@ public enum YapKeyboardEditDistance {
         return nil
     }
 
-    /// Whether two letters sit on neighbouring keys.
-    public static func areAdjacent(_ first: Character, _ second: Character) -> Bool {
+    /// Whether two letters sit on neighbouring keys of the deck.
+    public static func areAdjacent(
+        _ first: Character, _ second: Character, on keys: YapLetterKeyMap = .qwerty
+    ) -> Bool {
         guard first != second,
               let ai = asciiLetterIndex(first),
               let bi = asciiLetterIndex(second)
         else { return false }
-        let a = keyCenters[ai]
-        let b = keyCenters[bi]
-        let dx = a.x - b.x
-        let dy = a.y - b.y
-        return dx * dx + dy * dy <= 1.45 * 1.45
+        return keys.areNeighbors(ai, bi)
     }
 
     /// The cost of turning what was typed into `candidate`. Case and apostrophe style are
     /// ignored.
-    public static func cost(typed: String, candidate: String) -> Double {
+    ///
+    /// - Parameter keys: the deck it was typed on.
+    public static func cost(typed: String, candidate: String, on keys: YapLetterKeyMap = .qwerty) -> Double {
         let normA = normalized(typed)
         let normB = normalized(candidate)
         if normA == normB { return 0 }
@@ -321,7 +353,7 @@ public enum YapKeyboardEditDistance {
                 let substitution: Double
                 if typedCharacter == wanted {
                     substitution = 0
-                } else if areAdjacent(typedCharacter, wanted) {
+                } else if areAdjacent(typedCharacter, wanted, on: keys) {
                     substitution = adjacentSubstitutionCost
                 } else {
                     substitution = distantSubstitutionCost
@@ -448,6 +480,8 @@ public struct YapKeyboardCorrectorEngine {
     public var emojiPredictor: YapEmojiPredictionEngine?
     /// Offers the answer after a sum that ends in `=`.
     public var offersInlineMath = false
+    /// Where the letters are, for telling a slip onto the next key from another word.
+    public var letterKeys = YapLetterKeyMap.qwerty
 
     private var lexiconBox: YapCorrectorLexiconBox = .empty
     private var sessionBox: YapCorrectorSessionBox = .empty
@@ -855,7 +889,7 @@ public struct YapKeyboardCorrectorEngine {
                   guess.allSatisfy({ $0.isLetter || YapTextClass.isApostrophe($0) }),
                   guess.contains(where: \.isLetter)
             else { continue }
-            let cost = YapKeyboardEditDistance.cost(typed: text, candidate: guess)
+            let cost = YapKeyboardEditDistance.cost(typed: text, candidate: guess, on: letterKeys)
             result.append(ScoredGuess(
                 word: guess,
                 score: YapKeyboardEditDistance.score(cost: cost, length: text.count, rank: rank)

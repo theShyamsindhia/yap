@@ -83,21 +83,6 @@ public struct YapThumbDriftProfile: Equatable, Sendable {
     }
 }
 
-extension YapKeyLayoutSnapshot {
-    /// From the middle of `q` to the middle of `w`: one key width, as the glide decoder
-    /// measures it. `nil` where the two are not on the deck.
-    var letterPitch: CGFloat? {
-        var q: CGFloat?
-        var w: CGFloat?
-        for index in letterKeyIndices {
-            if keys[index].output == "q" { q = keys[index].visualFrame.midX }
-            if keys[index].output == "w" { w = keys[index].visualFrame.midX }
-            if let q, let w { return w - q > 1 ? w - q : nil }
-        }
-        return nil
-    }
-}
-
 extension YapGlideKeyboardGeometry {
     /// The same keys, each centre moved to where this user's thumb takes it.
     public func adapted(by profile: YapThumbDriftProfile) -> YapGlideKeyboardGeometry {
@@ -108,6 +93,6 @@ extension YapGlideKeyboardGeometry {
                 x: center.x + CGFloat(drift.dx) * keyPitch, y: center.y + CGFloat(drift.dy) * keyPitch
             )
         }
-        return YapGlideKeyboardGeometry(centers: moved, keyPitch: keyPitch)
+        return YapGlideKeyboardGeometry(centers: moved, keyPitch: keyPitch, rowPitch: rowPitch)
     }
 }

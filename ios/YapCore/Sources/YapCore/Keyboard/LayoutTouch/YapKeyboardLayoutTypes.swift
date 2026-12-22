@@ -341,6 +341,8 @@ public struct YapKeySpec: Equatable, Sendable {
     public var column: Int
     /// False for a disabled Return and for a blank cell.
     public var isEnabled: Bool
+    /// What a key of the user's own does instead of typing. Its role is `.blank`.
+    public var action: YapKeyAction?
 
     public init(
         id: YapKeyID,
@@ -356,7 +358,8 @@ public struct YapKeySpec: Equatable, Sendable {
         defaultAlternateIndex: Int = 0,
         row: Int = 0,
         column: Int = 0,
-        isEnabled: Bool = true
+        isEnabled: Bool = true,
+        action: YapKeyAction? = nil
     ) {
         self.id = id
         self.label = label
@@ -372,6 +375,7 @@ public struct YapKeySpec: Equatable, Sendable {
         self.row = row
         self.column = column
         self.isEnabled = isEnabled
+        self.action = action
     }
 
     /// A key that types one letter: the only kind Shift changes.
@@ -565,6 +569,8 @@ public struct YapKeyLayoutRequest: Equatable, Hashable, Sendable {
     public var showsMic: Bool
     /// The locale's decimal separator, for the decimal pad.
     public var decimalSeparator: String
+    /// Which letters are where, and what else the user has changed about the deck.
+    public var options: YapKeyLayoutOptions
 
     public init(
         availableWidth: CGFloat,
@@ -578,7 +584,8 @@ public struct YapKeyLayoutRequest: Equatable, Hashable, Sendable {
         returnKeyEnabled: Bool = true,
         showsGlobe: Bool = false,
         showsMic: Bool = false,
-        decimalSeparator: String = "."
+        decimalSeparator: String = ".",
+        options: YapKeyLayoutOptions = .default
     ) {
         self.availableWidth = availableWidth
         self.availableHeight = availableHeight
@@ -592,6 +599,7 @@ public struct YapKeyLayoutRequest: Equatable, Hashable, Sendable {
         self.showsGlobe = showsGlobe
         self.showsMic = showsMic
         self.decimalSeparator = decimalSeparator
+        self.options = options
     }
 
     /// Whether two requests put the same keys in the same places. Return's label and
@@ -628,6 +636,12 @@ public struct YapKeyLayoutSnapshot: Equatable, Sendable {
     private let indexByID: [YapKeyID: Int]
     /// Indices into `keys` for all letter keys, precomputed once per layout snapshot.
     public let letterKeyIndices: [Int]
+    /// From the middle of one letter key to the middle of the next: one key width, as the
+    /// glide decoder measures it. `nil` on a deck with no two letters side by side.
+    let letterPitch: CGFloat?
+    /// The letters bend with a thumb, so two rows' touch areas can overlap or leave a sliver
+    /// between them. `hitKey` settles those by the nearest keycap.
+    let isCurved: Bool
 
     public init(
         request: YapKeyLayoutRequest,
@@ -664,6 +678,11 @@ public struct YapKeyLayoutSnapshot: Equatable, Sendable {
         self.indexByID = index
         self.rows = rows
         self.letterKeyIndices = letterIndices
+        self.letterPitch = YapLetterPitch.horizontal(keys: keys, letters: letterIndices)
+        self.isCurved = !isCollapsed && request.options.arc(
+            availableWidth: request.availableWidth, isCompactLandscape: request.isCompactLandscape,
+            isKeypad: layer == .numberPad
+        ) != nil
     }
 
     public var keyboardType: YapKeyboardType { request.keyboardType }
@@ -711,6 +730,13 @@ public struct YapKeyLayoutSnapshot: Equatable, Sendable {
     public func hitKey(at point: CGPoint) -> YapKeySpec? {
         guard !keys.isEmpty else { return nil }
         let clamped = clampedToDeck(point)
+        if isCurved {
+            if let key = visualKey(at: clamped) { return key }
+            let holding = keys.filter { $0.hitFrame.contains(clamped) }
+            return (holding.isEmpty ? keys : holding).min {
+                Self.distanceSquared(from: clamped, to: $0.visualFrame) < Self.distanceSquared(from: clamped, to: $1.visualFrame)
+            }
+        }
         if let key = keys.first(where: { $0.hitFrame.contains(clamped) }) {
             return key
         }
@@ -734,6 +760,56 @@ public struct YapKeyLayoutSnapshot: Equatable, Sendable {
         let dx = max(rect.minX - point.x, 0, point.x - rect.maxX)
         let dy = max(rect.minY - point.y, 0, point.y - rect.maxY)
         return dx * dx + dy * dy
+    }
+}
+
+/// How far apart the letter keys of a deck are, whichever letters are on it.
+enum YapLetterPitch {
+    /// One key width: from the middle of a letter to the middle of the one beside it, on the
+    /// row with the most letters. Two halves of a split deck are not beside each other.
+    static func horizontal(keys: [YapKeySpec], letters: [Int]) -> CGFloat? {
+        var best: [CGFloat] = []
+        var steps: [CGFloat] = []
+        var previous: YapKeySpec?
+        for index in letters {
+            let key = keys[index]
+            guard isMain(key) else { continue }
+            if let last = previous, last.row == key.row {
+                if abs(key.hitFrame.minX - last.hitFrame.maxX) < 0.5 {
+                    steps.append(key.visualFrame.midX - last.visualFrame.midX)
+                }
+            } else {
+                if steps.count > best.count { best = steps }
+                steps = []
+            }
+            previous = key
+        }
+        if steps.count > best.count { best = steps }
+        guard !best.isEmpty else { return nil }
+        let middle = best.sorted()[(best.count - 1) / 2]
+        guard middle > 1 else { return nil }
+        // The first that is as good as the middle one, so a row of equal keys is measured on
+        // its first two and a rounding step elsewhere in it changes nothing.
+        return best.first { abs($0 - middle) <= middle * 0.01 } ?? middle
+    }
+
+    /// From one row of letters to the next. `nil` on a deck with fewer than two.
+    static func vertical(keys: [YapKeySpec], letters: [Int]) -> CGFloat? {
+        var rows: [Int: (sum: CGFloat, count: CGFloat)] = [:]
+        for index in letters where isMain(keys[index]) {
+            let key = keys[index]
+            rows[key.row, default: (0, 0)].sum += key.visualFrame.midY
+            rows[key.row, default: (0, 0)].count += 1
+        }
+        guard rows.count > 1, let top = rows.keys.min(), let bottom = rows.keys.max(),
+              let first = rows[top], let last = rows[bottom] else { return nil }
+        let pitch = (last.sum / last.count - first.sum / first.count) / CGFloat(bottom - top)
+        return pitch > 1 ? pitch : nil
+    }
+
+    /// One of the 26, and not the same letter pinned to a row of its own.
+    static func isMain(_ key: YapKeySpec) -> Bool {
+        key.output.map { key.id == .character($0) } ?? false
     }
 }
 

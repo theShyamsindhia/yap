@@ -130,6 +130,13 @@ public struct YapKeyboardPreferences: Codable, Equatable, Sendable {
     /// the presets, or any color.
     public var glideTrailColor: YapGlideTrailColor
 
+    // MARK: - Customization Studio
+
+    /// Keycaps, layouts, the bar, gestures, sound, fields and voice: one value with a default
+    /// of its own, not one of the settings counted below. Saved only once something in it was
+    /// changed, so what a keyboard nobody customized saves is what it always was.
+    public var customization: YapKeyboardCustomization
+
     // MARK: - Dictionary Reset
 
     /// Goes up by one each time "Reset Keyboard Dictionary" is used. The keyboard keeps the
@@ -138,8 +145,8 @@ public struct YapKeyboardPreferences: Codable, Equatable, Sendable {
     /// When that last happened.
     public var dictionaryResetAt: Date?
 
-    /// How many of the fields above are settings the user sees. The two that follow the
-    /// dictionary reset are not.
+    /// How many of the fields above are settings the user sees in Settings → Keyboard. The
+    /// studio's `customization` and the two that follow the dictionary reset are not.
     public static let userConfigurableCount = 27
 
     public init(
@@ -170,6 +177,7 @@ public struct YapKeyboardPreferences: Codable, Equatable, Sendable {
         themeAppearance: YapKeyboardThemeAppearance = YapKeyboardThemeAppearance.defaultAppearance,
         blendWithBottomDock: Bool = true,
         glideTrailColor: YapGlideTrailColor = .themeAccent,
+        customization: YapKeyboardCustomization = .default,
         dictionaryResetGeneration: Int = 0,
         dictionaryResetAt: Date? = nil
     ) {
@@ -200,8 +208,76 @@ public struct YapKeyboardPreferences: Codable, Equatable, Sendable {
         self.themeAppearance = themeAppearance
         self.blendWithBottomDock = blendWithBottomDock
         self.glideTrailColor = glideTrailColor
+        self.customization = customization
         self.dictionaryResetGeneration = dictionaryResetGeneration
         self.dictionaryResetAt = dictionaryResetAt
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case autoCapitalization
+        case autoCorrection
+        case checkSpelling
+        case predictiveTextBar
+        case enableCapsLock
+        case smartPunctuation
+        case periodShortcut
+        case adaptiveHitboxes
+        case keyboardClicks
+        case hapticFeedbackEnabled
+        case hapticKeyPress
+        case hapticModifiers
+        case hapticTrackpad
+        case keyPressCallouts
+        case spacebarTrackpad
+        case longPressAlternates
+        case slideChords
+        case glideTyping
+        case gboardGestures
+        case defaultDeckMode
+        case autoListenOnKeyboardOpen
+        case showToolbarExtras
+        case autoReturnToLetters
+        case themeID
+        case themeAppearance
+        case blendWithBottomDock
+        case glideTrailColor
+        case customization
+        case dictionaryResetGeneration
+        case dictionaryResetAt
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(autoCapitalization, forKey: .autoCapitalization)
+        try c.encode(autoCorrection, forKey: .autoCorrection)
+        try c.encode(checkSpelling, forKey: .checkSpelling)
+        try c.encode(predictiveTextBar, forKey: .predictiveTextBar)
+        try c.encode(enableCapsLock, forKey: .enableCapsLock)
+        try c.encode(smartPunctuation, forKey: .smartPunctuation)
+        try c.encode(periodShortcut, forKey: .periodShortcut)
+        try c.encode(adaptiveHitboxes, forKey: .adaptiveHitboxes)
+        try c.encode(keyboardClicks, forKey: .keyboardClicks)
+        try c.encode(hapticFeedbackEnabled, forKey: .hapticFeedbackEnabled)
+        try c.encode(hapticKeyPress, forKey: .hapticKeyPress)
+        try c.encode(hapticModifiers, forKey: .hapticModifiers)
+        try c.encode(hapticTrackpad, forKey: .hapticTrackpad)
+        try c.encode(keyPressCallouts, forKey: .keyPressCallouts)
+        try c.encode(spacebarTrackpad, forKey: .spacebarTrackpad)
+        try c.encode(longPressAlternates, forKey: .longPressAlternates)
+        try c.encode(slideChords, forKey: .slideChords)
+        try c.encode(glideTyping, forKey: .glideTyping)
+        try c.encode(gboardGestures, forKey: .gboardGestures)
+        try c.encode(defaultDeckMode, forKey: .defaultDeckMode)
+        try c.encode(autoListenOnKeyboardOpen, forKey: .autoListenOnKeyboardOpen)
+        try c.encode(showToolbarExtras, forKey: .showToolbarExtras)
+        try c.encode(autoReturnToLetters, forKey: .autoReturnToLetters)
+        try c.encode(themeID, forKey: .themeID)
+        try c.encode(themeAppearance, forKey: .themeAppearance)
+        try c.encode(blendWithBottomDock, forKey: .blendWithBottomDock)
+        try c.encode(glideTrailColor, forKey: .glideTrailColor)
+        if customization != .default { try c.encode(customization, forKey: .customization) }
+        try c.encode(dictionaryResetGeneration, forKey: .dictionaryResetGeneration)
+        try c.encodeIfPresent(dictionaryResetAt, forKey: .dictionaryResetAt)
     }
 
     public init(from decoder: Decoder) throws {
@@ -248,6 +324,8 @@ public struct YapKeyboardPreferences: Codable, Equatable, Sendable {
         blendWithBottomDock = flag(.blendWithBottomDock, d.blendWithBottomDock)
         // Added after it: the theme's own color, which is what the trail always had.
         glideTrailColor = (try? c.decodeIfPresent(YapGlideTrailColor.self, forKey: .glideTrailColor)) ?? d.glideTrailColor
+        // Added after Build 13: the keyboard as it was for everyone who has not customized it.
+        customization = (try? c.decodeIfPresent(YapKeyboardCustomization.self, forKey: .customization)) ?? d.customization
         dictionaryResetGeneration = max(
             0,
             (try? c.decodeIfPresent(Int.self, forKey: .dictionaryResetGeneration)) ?? d.dictionaryResetGeneration

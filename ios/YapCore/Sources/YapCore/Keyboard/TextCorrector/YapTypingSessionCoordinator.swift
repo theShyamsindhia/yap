@@ -118,6 +118,14 @@ public final class YapTypingSessionCoordinator {
             corrector.emojiPredictor = superpowers.contains(.predictsEmoji) ? YapEmojiPredictionEngine() : nil
         }
     }
+    /// Where the letters are on the deck: `YapKeyboardAlphaLayout.letterKeys`, or
+    /// `YapLetterKeyMap(snapshot:)` for the deck as it is laid out.
+    public var letterKeys = YapLetterKeyMap.qwerty {
+        didSet {
+            corrector.letterKeys = letterKeys
+            learner.letterKeys = letterKeys
+        }
+    }
     /// What `.expandsTriggers` expands: Yap's dates, the user's own triggers and iOS's.
     public var triggerExpander = YapTriggerExpander()
     /// The date `/today` and the others are worked out from.

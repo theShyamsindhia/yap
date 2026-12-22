@@ -5,11 +5,13 @@ import YapCore
 /// Settings → Keyboard: everything about Yap Keyboard in one place, laid out like the
 /// system's own keyboard settings.
 ///
+///   Keyboard Studio           the keyboard as it is now, and the way to change all of it;
+///                             under Setup for as long as there is something to set up
 ///   Setup                     whether the keyboard is added and has Full Access
 ///   Keyboard Sandbox          the keyboard itself, full screen, to try out
 ///   Keyboard Mode             Voice-Only, the default, or Native Keyboard (Beta)
-///   Theme                     what the keys look like, in Light and in Dark, and the
-///                             color of the trail behind a swipe
+///   Theme                     what the keys look like, in Light and in Dark, the trail
+///                             behind a swipe, and what a blank keyboard shows
 ///   Preset                    six of the switches below, set together in one tap
 ///   Typing & Autocorrect      what happens to the letters as they are typed
 ///   Touch, Sound & Feedback   clicks, haptics, and the gestures on the keys
@@ -27,6 +29,8 @@ struct KeyboardSettingsView: View {
 
     @State private var isConfirmingDictionaryReset = false
     @State private var isConfirmingSettingsReset = false
+    /// The trail's shape and the canvas, in words: they are kept beside the preferences.
+    @State private var canvasAndTrail = ""
 
     private var prefs: YapKeyboardPreferences {
         model.keyboardPreferences
@@ -34,7 +38,13 @@ struct KeyboardSettingsView: View {
 
     var body: some View {
         List {
-            setupSection
+            if model.keyboardSetup.isReady {
+                studioSection
+                setupSection
+            } else {
+                setupSection
+                studioSection
+            }
             sandboxSection
             modeSection
             themeSection
@@ -52,12 +62,23 @@ struct KeyboardSettingsView: View {
         .animation(motion.curve(for: .haptics).map(Animation.init), value: prefs.hapticFeedbackEnabled)
         .onAppear {
             model.refreshKeyboardSetup()
+            let trail = model.store.loadKeyboardPowerPackPreferences().glideTrail.shape.title
+            canvasAndTrail = "\(model.store.blankCanvasMode.title) · \(trail)"
         }
         .onChange(of: scenePhase) { _, phase in
             // Back from the Settings app: it may be set up now.
             if phase == .active {
                 model.refreshKeyboardSetup()
             }
+        }
+    }
+
+    // MARK: - Keyboard Studio
+
+    private var studioSection: some View {
+        Section {
+            YapKeyboardStudioHero()
+                .yapSettingRow("keyboard_studio")
         }
     }
 
@@ -225,6 +246,19 @@ struct KeyboardSettingsView: View {
                 isGlideOn: prefs.glideTyping
             )
             .yapSettingRow("keyboard_pref_trail_color")
+
+            NavigationLink {
+                YapStudioCanvasView()
+            } label: {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Blank Canvas & Trails")
+                        .foregroundStyle(YapTheme.textPrimary)
+                    Text(canvasAndTrail)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .accessibilityIdentifier("keyboard_canvas_and_trails")
 
             toggle("Blend with Bottom Dock", \.blendWithBottomDock, id: "blend_dock")
         } footer: {

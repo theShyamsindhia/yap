@@ -5,6 +5,7 @@ import YapCore
 /// Settings → Keyboard → Theme: what the letter keys look like.
 ///
 ///   Preview       the keys themselves, at their real size, to press
+///   Canvas        what the open space shows, under a theme that prints no letters
 ///   Appearance    Auto, Light or Dark: follow the field, or hold the theme to one
 ///   Themes        all of them, two to a row, each drawn as its own keycaps
 ///
@@ -17,6 +18,7 @@ import YapCore
 struct KeyboardThemePickerView: View {
     @EnvironmentObject private var model: YapAppModel
     @Environment(\.colorScheme) private var colorScheme
+    @State private var canvas = YapBlankCanvasMode.clean
 
     private var prefs: YapKeyboardPreferences {
         model.keyboardPreferences
@@ -36,6 +38,9 @@ struct KeyboardThemePickerView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 20) {
                 preview
+                if YapKeyboardTheme.variant(prefs.themeID, isDark: showsDark).hidesLetterLegends {
+                    canvasPicker
+                }
                 appearancePicker
                 LazyVGrid(columns: columns, spacing: 12) {
                     ForEach(YapKeyboardThemeID.allCases) { theme in
@@ -56,6 +61,26 @@ struct KeyboardThemePickerView: View {
         .navigationTitle("Theme")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar(.hidden, for: .tabBar)
+        .onAppear { canvas = model.store.blankCanvasMode }
+    }
+
+    // MARK: - Blank Canvas
+
+    /// What shows where the letters would be. Saved at once, as a theme is.
+    private var canvasPicker: some View {
+        YapBlankCanvasStrip(
+            look: YapStudioLook(customization: prefs.customization, theme: prefs.themeID, isDark: showsDark),
+            mode: Binding(
+                get: { canvas },
+                set: { mode in
+                    model.store.blankCanvasMode = mode
+                    canvas = model.store.blankCanvasMode
+                }
+            )
+        )
+        .padding(12)
+        .background(YapTheme.surface, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .accessibilityIdentifier("keyboard_theme_canvas")
     }
 
     // MARK: - Preview

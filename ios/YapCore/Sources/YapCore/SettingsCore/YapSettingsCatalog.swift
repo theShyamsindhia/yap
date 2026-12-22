@@ -6,9 +6,9 @@ public enum YapSettingsCatalog {
 
     /// Every setting there is a place to save, shown or not.
     public static let registry = YapSettingsRegistry<State>(
-        settings: lookAndFeel + sound + keyboard + keyboardFineTune + dictation
+        settings: lookAndFeel + sound + keyboard + keyboardFineTune + keyboardStudio + dictation
             + ambientAndMeetings + vibes + mac + privacyAndStorage,
-        destinations: pages + destinations,
+        destinations: pages + destinations + studioDestinations,
         sections: targets.compactMapValues(\.section)
     )
 
@@ -162,6 +162,116 @@ public enum YapSettingsCatalog {
         fineTune("keyboard.slideChords", "One-Shot 123 & Shift Chords", ["numbers", "symbols"], \.slideChords),
         fineTune("keyboard.toolbarExtras", "Show Catch-Up & Snippets Bar", ["toolbar"], \.showToolbarExtras),
         fineTune("keyboard.autoReturn", "Auto-Return 123 to ABC", ["numbers", "letters"], \.autoReturnToLetters)
+    ]
+
+    // MARK: - Keyboard Studio
+
+    /// What the Studio keeps in `YapKeyboardCustomization`. The Studio's own pages show them, and
+    /// they are on the keyboard's page in everything else: its count of changes and its reset.
+    private static let keyboardStudio: [AnyYapSetting<State>] = [
+        studio("profile", "Cap Profile", ["keycaps", "shape", "flat glass", "sculpted", "bevel", "pbt", "dish", "hairline"], \.craft.profile),
+        studio("rowSculpt", "Row Sculpt", ["keycaps", "tilt", "angle", "cherry", "sculpted"], \.craft.rowSculpt),
+        studio("seams", "Seams & Corners", ["key gap", "spacing", "corner radius", "frost", "tint", "rounded"], \.craft.seams),
+        studio("legendPack", "Legend Pack", ["font", "typeface", "letters", "monospaced", "rounded", "serif", "condensed", "din"], \.craft.legendFont),
+        studio("letterCase", "Letter Case", ["capitals", "uppercase", "lowercase", "small caps", "legends"], \.craft.caseBehavior),
+        studio("subLegends", "Sub-Legends", ["numbers", "symbols", "corner", "density", "hints"], \.craft.subLegends),
+        studio("artisans", "Artisan Keys", ["brass", "resin", "shutter", "keycap", "knurled"], \.craft.artisans),
+        studio("accents", "Edition Accents", ["color", "colour", "action key", "space", "delete"], \.craft.accents),
+        studio("reactiveInk", "Reactive Ink", ["bleed", "afterglow", "phosphor", "glow", "press"], \.craft.reactiveInk),
+        studio("underglow", "Underglow", ["backlight", "light", "rgb", "glow", "listening"], \.craft.underglow),
+        studio("spacebar", "Engraved Spacebar", ["space bar", "text", "language", "name", "hairline"], \.craft.spacebar),
+        studio("callout", "Callout Style", ["popup", "balloon", "loupe", "split-flap", "nixie", "deep travel"], \.craft.callout),
+        studio("suggestionDress", "Suggestion Bar Dress", ["pills", "underlines", "label maker", "predictive"], \.craft.suggestionDress),
+        studio("hapticHoming", "Haptic Homing", ["home row", "f", "j", "bump", "tick"], \.craft.hapticHoming),
+        studio("trailNodes", "Glide Trail Nodes", ["swipe", "slide to type", "letters", "bloom"], \.craft.glideTrailNodes),
+
+        studio("blend", "Voice and Keys Blend", ["reed", "voice-only", "full qwerty", "slider", "posture"], \.fusion.blend),
+        studio("letterLayout", "Letter Layout", ["alternate layouts", "alpha"] + YapKeyboardAlphaLayout.allCases.map(\.title), \.layout.alphaLayout),
+        studio("thumbArc", "Thumb Arc", ["calibrate", "curve", "reach", "sweep", "one-handed", "ergonomic"], \.layout.thumbArc),
+        studio("splitDeck", "Split Deck", ["pro max", "landscape", "center mic", "two thumbs", "ergonomic"], \.layout.splitsDeck),
+        studio("height", "Keyboard Height", ["tall", "short", "size", "bigger keys"], \.layout.heightScale),
+        studio("chinLift", "Chin-Lift", ["raise", "bottom", "space under", "height"], \.layout.chinLiftPt),
+        studio("keySizeBias", "Key-Size Bias", ["touch area", "missed keys", "targets", "bigger"], \.layout.keySizeBias),
+        studio("radialKey", "Radial Punctuation Key", ["8-way", "eight", "flick", "marks"], \.layout.radialKey),
+
+        studio("waveform", "Waveform Instrument", ["vu needle", "led ladder", "dot matrix", "oscilloscope", "platter", "meter"], \.commandBar.waveform),
+        studio("breathingBar", "Breathing Bar", ["slim", "shrink", "command bar"], \.commandBar.breathes),
+        studio("selectionPills", "Selection Pills", ["cut", "copy", "bold", "selected text", "command bar"], \.commandBar.selectionPills),
+        studio("drawerTabs", "Drawer Tabs", ["emoji", "kaomoji", "clipboard", "stickers", "order"], \.commandBar.drawerTabs),
+        studio("gestureMap", "Gesture Map", ["flick", "two-finger", "undo", "redo", "sentence", "power gestures"], \.gestures),
+        studio("spaceLeader", "Space-Leader Chords", ["macro", "hold space", "shortcut", "email", "address"], \.spaceLeader),
+
+        studio("switchVoices", "Switch Voices", ["key sounds", "mechanical", "click", "typing sound"], \.switchVoice.isEnabled),
+        studio("zoneMixer", "Zone Mixer", ["volume", "pitch", "level", "key sounds", "stereo pan"], \.switchVoice.mixer),
+        studio("hush", "Recording-Aware Hush", ["silent", "meeting", "key sounds", "mute"], \.switchVoice.hushesWhileRecording),
+        studio("headphonesOnly", "Headphones Only", ["key sounds", "airpods", "private"], \.switchVoice.headphonesOnly),
+        studio("deleteGeiger", "Delete Geiger", ["backspace", "ticks", "hold delete"], \.switchVoice.deleteGeiger),
+        studio("flowFade", "Flow Fade", ["softer", "quiet", "steady typing"], \.switchVoice.flowFade),
+        studio("strikeProxy", "Strike Proxy", ["pressure", "force", "how hard"], \.switchVoice.strikeProxy),
+
+        studio("fieldProfiles", "Suit the Field", ["field fingerprints", "chat", "search", "send", "relaxed"], \.fields.returnKeyProfiles),
+        studio("meetingNotes", "Meeting-Notes Profile", ["bullets", "timestamp", "notes"], \.fields.meetingNotesProfile),
+        studio("learningLamp", "Learning Lamp", ["privacy", "indicator", "light"], \.fields.showsLearningLamp),
+        studio("darkroom", "Darkroom Safelight", ["red", "night", "schedule", "dark"], \.fields.darkroom),
+        studio("micShutter", "Close the Shutter with Privacy Lock", ["microphone", "mic cap"], \.fields.closesShutterWhenLocked),
+
+        studio("voiceModifiers", "Voice Modifiers", ["hold shift", "title case", "digits", "code", "emoji", "speaking"], \.fusion.modifiers),
+        studio("speakToPick", "Speak-to-Pick", ["choose", "suggestion", "say"], \.fusion.speakToPick),
+        studio("toneDial", "Tone Dial", ["verbatim", "clean", "polished", "bullets", "knurled"], \.fusion.tone),
+        studio("landing", "Dictation Landing", ["insert", "word by word", "proof strip", "all at once"], \.fusion.landing),
+        studio("micCap", "Mic Cap", ["microphone", "record button", "shutter release", "lamp ring"], \.fusion.micCap),
+
+        // Two values and a part of another, each one row.
+        YapSetting<State, [YapBottomRowSlot?]>(
+            id: "studio.spaceSlots", title: "Keys Beside Space",
+            keywords: ["flanking", "bottom row", "comma", "period", "emoji", "undo", "timestamp"], page: .keyboard,
+            get: { [$0.keyboard.customization.layout.leftOfSpace, $0.keyboard.customization.layout.rightOfSpace] },
+            set: {
+                $0.keyboard.customization.layout.leftOfSpace = $1.first ?? nil
+                $0.keyboard.customization.layout.rightOfSpace = $1.last ?? nil
+            }
+        ).erased(),
+        YapSetting<State, YapLegendStyle?>(
+            id: "studio.legendPosition", title: "Legend Position",
+            keywords: ["letters", "center", "top left", "cherry", "bottom", "side print", "front print"], page: .keyboard,
+            keyPath: \State.keyboard.customization.craft.legendStyle
+        ).erased(),
+        YapSetting<State, [YapCommandBarSlot]>(
+            id: "studio.modules", title: "Command Bar Modules",
+            keywords: ["rail", "reorder", "toolbar", "tape undo", "cursor nudge", "math result", "clipboard peek"], page: .keyboard,
+            get: { $0.keyboard.customization.commandBar.slots },
+            set: { state, slots in
+                for (index, slot) in slots.enumerated() {
+                    state.keyboard.customization.commandBar.move(slot.module, to: index)
+                    state.keyboard.customization.commandBar.set(slot.module, isOn: slot.isOn)
+                }
+            }
+        ).erased()
+    ]
+
+    /// The rest of the Studio: what is kept somewhere else, is one side of a setting above, or
+    /// does more than change a value.
+    private static let studioDestinations: [YapSettingsDestination] = [
+        .init(id: "studio", title: "Keyboard Studio",
+              keywords: ["customize", "customise", "personalize", "keycaps", "design"], page: .keyboard),
+        .init(id: "studio.colorway", title: "Colorway", keywords: ["colourway", "colors", "colours", "keycaps"], page: .keyboard),
+        .init(id: "studio.patina", title: "Patina", keywords: ["shine", "wear", "worn", "keycaps"], page: .keyboard),
+        .init(id: "studio.graduatedBlank", title: "Graduated Blank", keywords: ["fade", "learn", "touch type", "legends"], page: .keyboard),
+        .init(id: "studio.canvas", title: "Blank Canvas",
+              keywords: ["pure blank", "voice hairline", "vibes cover wash", "minimal clock", "typing rhythm", "topographic", "no letters"],
+              page: .keyboard),
+        .init(id: "studio.trailStyle", title: "Swipe Trail Style",
+              keywords: ["glide", "slide to type", "minimal"] + YapGlideTrailShape.allCases.map(\.title), page: .keyboard),
+        .init(id: "studio.trailSubtle", title: "Make the Trail Subtle", keywords: ["swipe", "quiet", "faint", "minimal"], page: .keyboard),
+        .init(id: "studio.trailPhysics", title: "Trail Opacity, Decay & Taper", keywords: ["swipe", "glide", "fade", "length"], page: .keyboard),
+        .init(id: "studio.reed", title: "Reed One-Row Mode", keywords: ["small keyboard", "compact", "one row", "strip"], page: .keyboard),
+        .init(id: "studio.topRow", title: "Top Row",
+              keywords: ["number row", "programmer row", "terminal row", "pinned keys", "extra row", "arrows", "escape"], page: .keyboard),
+        .init(id: "studio.proofStrip", title: "Proof Strip", keywords: ["review", "dictation", "before inserting"], page: .keyboard),
+        .init(id: "studio.profileOverride", title: "Shortcut or Focus Profile", keywords: ["override", "active", "automation"], page: .keyboard),
+        .init(id: "studio.rememberedFields", title: "Remembered Fields",
+              keywords: ["field fingerprints", "fields like this", "clear", "forget"], page: .keyboard),
+        .init(id: "studio.reset", title: "Reset Keyboard Studio", keywords: ["defaults", "restore"], page: .keyboard, isDestructive: true)
     ]
 
     // MARK: - Dictation
@@ -332,6 +442,14 @@ public enum YapSettingsCatalog {
         return YapSetting(
             id: id, title: title, keywords: keywords, page: .keyboard, tier: .fineTune, keyPath: path
         ).erased()
+    }
+
+    private static func studio<Value: Equatable>(
+        _ name: String, _ title: String, _ keywords: [String],
+        _ keyPath: WritableKeyPath<YapKeyboardCustomization, Value>
+    ) -> AnyYapSetting<State> {
+        let path = (\State.keyboard.customization).appending(path: keyPath)
+        return YapSetting(id: "studio.\(name)", title: title, keywords: keywords, page: .keyboard, keyPath: path).erased()
     }
 
     /// A value the feel preset decides: unchanged at what the chosen preset says.

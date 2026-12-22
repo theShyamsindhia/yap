@@ -143,6 +143,18 @@ struct SettingsTabView: View {
             LearnedCorrectionsView()
         case .snippets:
             SnippetsSettingsView()
+        case .keyboardStudio:
+            YapKeyboardStudioView()
+        case .studioKeycaps:
+            YapStudioCraftView()
+        case .studioCanvas:
+            YapStudioCanvasView()
+        case .studioErgonomics:
+            YapStudioErgonomicsView()
+        case .studioCommandBar:
+            YapStudioCommandBarView()
+        case .studioVoice:
+            YapStudioVoiceView()
         case .whatsNew:
             YapChangelogView(
                 runningVersion: YapChangelogView.bundleVersion, runningBuild: YapChangelogView.bundleBuild,

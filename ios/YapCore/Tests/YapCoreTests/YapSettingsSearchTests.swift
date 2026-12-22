@@ -43,6 +43,48 @@ final class YapSettingsSearchTests: XCTestCase {
         }
     }
 
+    /// Keyboard Studio is deep, and search is the short way in.
+    func testSearchFindsTheStudio() throws {
+        let expected = [
+            "keyboard studio": "studio",
+            "reed": "studio.reed",
+            "colemak": "studio.letterLayout",
+            "dvorak": "studio.letterLayout",
+            "patina": "studio.patina",
+            "thumb arc": "studio.thumbArc",
+            "blank canvas": "studio.canvas",
+            "darkroom": "studio.darkroom",
+            "whisper dots": "studio.trailStyle",
+            "key wake": "studio.trailStyle",
+            "tone dial": "studio.toneDial",
+            "proof strip": "studio.proofStrip"
+        ]
+        for (query, id) in expected { XCTAssertEqual(first(query), id, query) }
+        // A shape of keycap, a trail, a line on the canvas and one on Space.
+        let hairlines = Set(shown.search(query: "hairline").map(\.id))
+        XCTAssertTrue(hairlines.isSuperset(of: ["studio.profile", "studio.trailStyle", "studio.canvas", "studio.spacebar"]))
+        let arc = try XCTUnwrap(shown.search(query: "thumb arc").first)
+        XCTAssertEqual(arc.location, "Keyboard · Ergonomics, Reed & Layouts")
+    }
+
+    /// What is changed in the Studio is counted, reset and brought back like any other setting.
+    func testTheStudiosSettingsResetAndComeBack() throws {
+        var state = defaults
+        state.keyboard.customization.craft.profile = .pbtDish
+        state.keyboard.customization.craft.legendStyle = .sidePrint
+        state.keyboard.customization.layout.alphaLayout = .colemakDH
+        state.keyboard.customization.layout.leftOfSpace = .emoji
+        state.keyboard.customization.commandBar.move(.toneDial, to: 0)
+        state.keyboard.customization.commandBar.set(.toneDial, isOn: true)
+        state.keyboard.customization.fields.darkroom.isEnabled = true
+        let changed = state
+        XCTAssertEqual(shown.changedCount(for: .keyboard, in: state, comparedTo: defaults), 6)
+        let undo = try XCTUnwrap(shown.reset(page: .keyboard, in: &state, to: defaults))
+        XCTAssertEqual(state, defaults)
+        XCTAssertTrue(undo.undo(in: &state))
+        XCTAssertEqual(state, changed)
+    }
+
     func testSearchReadsTheLineUnderTheTitle() throws {
         let trail = try XCTUnwrap(shown.search(query: "swipe trail color").first)
         XCTAssertEqual(trail.location, "Keyboard · Theme")
@@ -134,7 +176,9 @@ final class YapSettingsSearchTests: XCTestCase {
         let files: [YapSettingsScreen: String] = [
             .hub: "SettingsTabView", .keyboard: "KeyboardSettingsView", .dictation: "DictationSettingsView",
             .ambient: "AmbientSettingsView", .alerts: "SettingsDetailViews", .vibes: "VibesSettingsView",
-            .compute: "ComputeSettingsView", .privacy: "PrivacySettingsView"
+            .compute: "ComputeSettingsView", .privacy: "PrivacySettingsView",
+            .keyboardStudio: "YapKeyboardStudioView", .studioKeycaps: "YapStudioCraftView", .studioCanvas: "YapStudioCraftView",
+            .studioErgonomics: "YapStudioDeckView", .studioCommandBar: "YapStudioDeckView", .studioVoice: "YapStudioVoiceView"
         ]
         for id in ids {
             let target = try XCTUnwrap(YapSettingsCatalog.target(for: id), id)

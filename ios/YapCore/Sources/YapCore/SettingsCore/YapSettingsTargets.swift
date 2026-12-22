@@ -28,12 +28,21 @@ public enum YapSettingsScreen: String, CaseIterable, Sendable {
     case vocabulary
     case learnedCorrections
     case snippets
+    /// Keyboard Studio, and the pages in it.
+    case keyboardStudio
+    case studioKeycaps
+    case studioCanvas
+    case studioErgonomics
+    case studioCommandBar
+    case studioVoice
     case whatsNew
     case setupGuide
 
     public var hasRoute: Bool {
         switch self {
-        case .hub, .alerts, .vocabulary, .learnedCorrections, .snippets, .whatsNew, .setupGuide: return false
+        case .hub, .alerts, .vocabulary, .learnedCorrections, .snippets, .whatsNew, .setupGuide,
+             .keyboardStudio, .studioKeycaps, .studioCanvas, .studioErgonomics, .studioCommandBar, .studioVoice:
+            return false
         default: return true
         }
     }
@@ -62,12 +71,25 @@ public extension YapSettingsCatalog {
         shown.settings.first { $0.tier == .fineTune && target(for: $0.id)?.row == row }?.page
     }
 
+    private static let studioPages: [YapSettingsScreen: String] = [
+        .keyboardStudio: "Keyboard Studio",
+        .studioKeycaps: "Keycap Craft & Legends",
+        .studioCanvas: "Blank Canvas & Trails",
+        .studioErgonomics: "Ergonomics, Reed & Layouts",
+        .studioCommandBar: "Command Bar & Gestures",
+        .studioVoice: "Sound, Context & Voice"
+    ]
+
     internal static let targets: [String: YapSettingsTarget] = {
         let appearance = "Appearance", typing = "Typing & Autocorrect", touch = "Touch, Sound & Feedback"
         let layout = "Voice & Layout", delivery = "Output & Delivery", cleanup = "Formatting & Repair"
         let covers = "Day Covers & Visual Capture", audio = "Audio Intelligence"
         func key(_ name: String, _ section: String?) -> YapSettingsTarget {
             YapSettingsTarget(.keyboard, "keyboard_pref_\(name)", section: section)
+        }
+        // The heading is the page in the Studio, which says more than the one on that page.
+        func studio(_ screen: YapSettingsScreen, _ name: String) -> YapSettingsTarget {
+            YapSettingsTarget(screen, "studio_\(name)", section: studioPages[screen])
         }
         return [
             "page.keyboard": .init(.keyboard),
@@ -80,6 +102,75 @@ public extension YapSettingsCatalog {
             "look.set": .init(.hub, "settings_hardware_set", section: appearance),
             "sound.effects": .init(.hub, "settings_sound_effects", section: "Sound Effects"),
             "sound.pack": .init(.sounds),
+
+            "studio": .init(.keyboardStudio),
+            "studio.reset": studio(.keyboardStudio, "reset"),
+
+            "studio.colorway": studio(.studioKeycaps, "colorway"),
+            "studio.profile": studio(.studioKeycaps, "cap_profile"),
+            "studio.rowSculpt": studio(.studioKeycaps, "row_sculpt"),
+            "studio.seams": studio(.studioKeycaps, "seams"),
+            "studio.patina": studio(.studioKeycaps, "patina"),
+            "studio.legendPack": studio(.studioKeycaps, "legend_pack"),
+            "studio.legendPosition": studio(.studioKeycaps, "legend_position"),
+            "studio.letterCase": studio(.studioKeycaps, "letter_case"),
+            "studio.subLegends": studio(.studioKeycaps, "sub_legends"),
+            "studio.graduatedBlank": studio(.studioKeycaps, "graduated_blank"),
+            "studio.artisans": studio(.studioKeycaps, "artisans"),
+            "studio.accents": studio(.studioKeycaps, "accents"),
+            "studio.reactiveInk": studio(.studioKeycaps, "reactive_ink"),
+            "studio.underglow": studio(.studioKeycaps, "underglow"),
+            "studio.spacebar": studio(.studioKeycaps, "spacebar"),
+            "studio.callout": studio(.studioKeycaps, "callout"),
+            "studio.suggestionDress": studio(.studioKeycaps, "suggestion_dress"),
+            "studio.hapticHoming": studio(.studioKeycaps, "haptic_homing"),
+
+            "studio.canvas": studio(.studioCanvas, "blank_canvas"),
+            "studio.trailStyle": studio(.studioCanvas, "trail_style"),
+            "studio.trailSubtle": studio(.studioCanvas, "trail_subtle"),
+            "studio.trailPhysics": studio(.studioCanvas, "trail_physics"),
+            "studio.trailNodes": studio(.studioCanvas, "trail_nodes"),
+
+            "studio.reed": studio(.studioErgonomics, "reed"),
+            "studio.blend": studio(.studioErgonomics, "blend"),
+            "studio.letterLayout": studio(.studioErgonomics, "letter_layout"),
+            "studio.topRow": studio(.studioErgonomics, "top_row"),
+            "studio.thumbArc": studio(.studioErgonomics, "thumb_arc"),
+            "studio.splitDeck": studio(.studioErgonomics, "split_deck"),
+            "studio.height": studio(.studioErgonomics, "height"),
+            "studio.chinLift": studio(.studioErgonomics, "chin_lift"),
+            "studio.keySizeBias": studio(.studioErgonomics, "key_size_bias"),
+            "studio.spaceSlots": studio(.studioErgonomics, "space_slots"),
+            "studio.radialKey": studio(.studioErgonomics, "radial_key"),
+
+            "studio.modules": studio(.studioCommandBar, "modules"),
+            "studio.waveform": studio(.studioCommandBar, "waveform"),
+            "studio.proofStrip": studio(.studioCommandBar, "proof_strip"),
+            "studio.breathingBar": studio(.studioCommandBar, "breathing_bar"),
+            "studio.selectionPills": studio(.studioCommandBar, "selection_pills"),
+            "studio.drawerTabs": studio(.studioCommandBar, "drawer_tabs"),
+            "studio.gestureMap": studio(.studioCommandBar, "gesture_map"),
+            "studio.spaceLeader": studio(.studioCommandBar, "space_leader"),
+
+            "studio.switchVoices": studio(.studioVoice, "switch_voices"),
+            "studio.zoneMixer": studio(.studioVoice, "zone_mixer"),
+            "studio.hush": studio(.studioVoice, "hush"),
+            "studio.headphonesOnly": studio(.studioVoice, "headphones_only"),
+            "studio.deleteGeiger": studio(.studioVoice, "delete_geiger"),
+            "studio.flowFade": studio(.studioVoice, "flow_fade"),
+            "studio.strikeProxy": studio(.studioVoice, "strike_proxy"),
+            "studio.profileOverride": studio(.studioVoice, "profile_override"),
+            "studio.fieldProfiles": studio(.studioVoice, "field_profiles"),
+            "studio.rememberedFields": studio(.studioVoice, "remembered_fields"),
+            "studio.meetingNotes": studio(.studioVoice, "meeting_notes"),
+            "studio.learningLamp": studio(.studioVoice, "learning_lamp"),
+            "studio.darkroom": studio(.studioVoice, "darkroom"),
+            "studio.voiceModifiers": studio(.studioVoice, "voice_modifiers"),
+            "studio.speakToPick": studio(.studioVoice, "speak_to_pick"),
+            "studio.toneDial": studio(.studioVoice, "tone_dial"),
+            "studio.landing": studio(.studioVoice, "landing"),
+            "studio.micCap": studio(.studioVoice, "mic_cap"),
+            "studio.micShutter": studio(.studioVoice, "mic_shutter"),
 
             "keyboard.sandbox": .init(.keyboardSandbox),
             "keyboard.mode": key("default_mode", nil),

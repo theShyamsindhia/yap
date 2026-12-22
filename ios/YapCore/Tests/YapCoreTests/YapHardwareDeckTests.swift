@@ -1251,6 +1251,49 @@ final class YapHardwareDeckTests: XCTestCase {
         }
     }
 
+    // MARK: - Meetings Recorder
+
+    func testTheMeetingsTabOpensOnTheRecorderDeck() throws {
+        let tab = try source("Yap/Views/MeetingsTabView.swift")
+        let library = block(in: tab, from: "private struct MeetingsLibraryView: View {")
+        XCTAssertFalse(tab.contains("MeetingRecordComposerCard"))
+        // Outside the lazy stack, or a quick scroll could leave the bar in the housing's
+        // colour over the list.
+        let deck = try XCTUnwrap(library.range(of: "YapMeetingsRecorderDeckView(path: $path"))
+        let list = try XCTUnwrap(library.range(of: "LazyVStack("))
+        XCTAssertLessThan(deck.lowerBound, list.lowerBound)
+        XCTAssertTrue(library.contains(".yapDeckHeadBar(deck, isDeckUnderBar: isDeckUnderBar)"))
+        // The tab bar has the list behind it, never the deck.
+        XCTAssertFalse(library.contains("yapDeckTabBar"))
+        XCTAssertFalse(library.contains("yapDeckBars("))
+        for id in ["meetings_search_button", "meetings_status_message"] {
+            XCTAssertTrue(library.contains("\"\(id)\""), id)
+        }
+        XCTAssertTrue(tab.contains("\"meetings_segment_picker\""))
+    }
+
+    func testTheRecorderDeckIsDrawnInEveryHousingWithItsKeys() throws {
+        let view = try source("Yap/Views/YapMeetingsRecorderDeckView.swift")
+        let display = block(in: view, from: "private func display(_ deck: YapDeck) -> some View {")
+        for style in YapHardwareDeckStyle.allCases {
+            XCTAssertTrue(display.contains("case .\(style):"), "\(style)")
+        }
+        for id in [
+            "meetings_title_field", "meeting_toggle_button", "meetings_snap_button", "meetings_open_live_button",
+            "meetings_route_caption", "meeting_pause_button", "ambient_mark_moment_button",
+        ] {
+            XCTAssertTrue(view.contains("\"\(id)\""), id)
+        }
+        XCTAssertTrue(view.contains("accessibilityReduceMotion"))
+        // It has nothing of what was said on it, so there is nothing for Privacy Lock to hide.
+        XCTAssertFalse(view.contains("model.turns"))
+        XCTAssertFalse(view.contains("yapLog("))
+        // In the app, by all four entries of the project.
+        let project = try source("Yap.xcodeproj/project.pbxproj")
+        XCTAssertEqual(
+            project.components(separatedBy: .newlines).filter { $0.contains("/* YapMeetingsRecorderDeckView.swift") }.count, 4)
+    }
+
     // MARK: - Restraint
 
     /// What the decks used to say about themselves, and a second and third Play.
@@ -1258,6 +1301,7 @@ final class YapHardwareDeckTests: XCTestCase {
         let files = [
             "YapAmbientDeckView", "YapLiveMeetingDeck", "YapPlaybackDeckView", "YapCameraDecks", "YapDeckKit",
             "YapDeckPlatters", "YapDeckStylePicker", "LiveMeetingView", "YapCameraCaptureView", "SettingsTabView",
+            "YapMeetingsRecorderDeckView",
         ]
         let all = try files.map { try source("Yap/Views/\($0).swift") }.joined(separator: "\n")
         for phrase in [

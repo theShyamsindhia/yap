@@ -2416,7 +2416,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                 self.applyConfig(next, persist: true)
                 self.ambientMarkCount = 0
             },
-            setMuted: { ambient.setPrivacyMuted($0, durationSeconds: $1) }
+            liftMute: { ambient.liftPrivacyMute() },
+            restoreMute: { ambient.restoreLiftedPrivacyMute() }
         ).run()
         // The same sound as a meeting an iPhone starts: this Mac's microphone was just opened.
         if outcome.ok, !wasEnabled { playSound(Click.press) }

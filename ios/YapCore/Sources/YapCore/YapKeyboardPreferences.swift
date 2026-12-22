@@ -3,27 +3,28 @@ import Foundation
 /// Which keyboard Yap Keyboard is: chosen in Settings → Keyboard, never on the keyboard
 /// itself. Neither has a key that switches to the other.
 public enum YapKeyboardDeckMode: String, Codable, CaseIterable, Identifiable, Sendable {
-    /// Voice-Only, the default: the dictation pad over one row of keys.
-    case voice
-    /// Native Keyboard, in beta: the letters, with a push-to-talk microphone on the bar.
-    /// Stored as `abc`, the name it had when it was a deck of the voice keyboard.
+    /// Native Keyboard, the default: the full letter keyboard, with a push-to-talk
+    /// microphone on the bar. Stored as `abc`, the name it had when it was a deck of the
+    /// voice keyboard.
     case abc
+    /// Voice-Only: the dictation pad over one row of keys.
+    case voice
 
     public var id: String { rawValue }
 
     /// The mode a keyboard is in until the user chooses otherwise.
-    public static let defaultMode: YapKeyboardDeckMode = .voice
+    public static let defaultMode: YapKeyboardDeckMode = .abc
 
-    /// Still being finished: named "(Beta)" wherever it is offered.
+    /// Native Keyboard is out of beta and is now the default.
     public var isBeta: Bool {
-        self == .abc
+        false
     }
 
-    /// The name without the beta mark.
+    /// The name without any beta mark.
     public var baseTitle: String {
         switch self {
-        case .voice: return "Voice-Only"
         case .abc: return "Native Keyboard"
+        case .voice: return "Voice-Only"
         }
     }
 
@@ -35,16 +36,16 @@ public enum YapKeyboardDeckMode: String, Codable, CaseIterable, Identifiable, Se
     /// The short name, for a segmented picker.
     public var shortTitle: String {
         switch self {
+        case .abc: return "Native"
         case .voice: return "Voice"
-        case .abc: return "Native (Beta)"
         }
     }
 
     /// One line under the name in Settings → Keyboard.
     public var summary: String {
         switch self {
-        case .voice: return "A dictation pad with Space, Return, Delete and quick punctuation."
         case .abc: return "A full letter keyboard. Hold the microphone over the keys to talk; they stay on screen."
+        case .voice: return "A dictation pad with Space, Return, Delete and quick punctuation."
         }
     }
 

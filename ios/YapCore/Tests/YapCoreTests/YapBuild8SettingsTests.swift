@@ -40,7 +40,7 @@ final class YapBuild8SettingsTests: XCTestCase {
         ] {
             XCTAssertTrue(isOn)
         }
-        XCTAssertEqual(prefs.defaultDeckMode, .voice)
+        XCTAssertEqual(prefs.defaultDeckMode, .abc)
         XCTAssertEqual(prefs.themeID, .systemGlass)
         XCTAssertEqual(prefs.themeAppearance, .automatic)
         XCTAssertEqual(prefs.glideTrailColor, .themeAccent)
@@ -69,7 +69,7 @@ final class YapBuild8SettingsTests: XCTestCase {
         ]
         XCTAssertEqual(settings.count, YapKeyboardPreferences.userConfigurableCount)
         XCTAssertEqual(Set(object.keys), settings.union(["dictionaryResetGeneration"]), "a nil date is left out")
-        XCTAssertEqual(object["defaultDeckMode"] as? String, "voice")
+        XCTAssertEqual(object["defaultDeckMode"] as? String, "abc")
         XCTAssertEqual(object["themeID"] as? String, "systemGlass")
         XCTAssertEqual(object["themeAppearance"] as? String, "automatic")
     }
@@ -80,7 +80,7 @@ final class YapBuild8SettingsTests: XCTestCase {
             enableCapsLock: false, smartPunctuation: false, periodShortcut: false, adaptiveHitboxes: false,
             keyboardClicks: false, hapticFeedbackEnabled: false, hapticKeyPress: false, hapticModifiers: false,
             hapticTrackpad: false, keyPressCallouts: false, spacebarTrackpad: false, longPressAlternates: false,
-            slideChords: false, glideTyping: false, gboardGestures: false, defaultDeckMode: .abc,
+            slideChords: false, glideTyping: false, gboardGestures: false, defaultDeckMode: .voice,
             autoListenOnKeyboardOpen: false, showToolbarExtras: false,
             autoReturnToLetters: false, themeID: .bramsOrange, themeAppearance: .light, blendWithBottomDock: false,
             dictionaryResetGeneration: 4, dictionaryResetAt: Date(timeIntervalSince1970: 1_800_000_000)
@@ -113,7 +113,7 @@ final class YapBuild8SettingsTests: XCTestCase {
             YapKeyboardPreferences.self,
             from: json(#"{"swipeTyping":true,"defaultDeckMode":"emoji","slideChords":false}"#)
         )
-        XCTAssertEqual(newer.defaultDeckMode, .voice)
+        XCTAssertEqual(newer.defaultDeckMode, .abc)
         XCTAssertFalse(newer.slideChords)
         XCTAssertTrue(newer.autoCorrection)
         // A value of the wrong kind costs that one setting, not the others.
@@ -160,10 +160,10 @@ final class YapBuild8SettingsTests: XCTestCase {
     }
 
     func testDeckModesAreNamedForThePicker() {
-        XCTAssertEqual(YapKeyboardDeckMode.allCases, [.voice, .abc])
-        // Renamed in Build 9: the letters are a keyboard of their own, and in beta.
+        XCTAssertEqual(YapKeyboardDeckMode.allCases, [.abc, .voice])
+        // Native Keyboard is the default and out of beta.
         XCTAssertEqual(YapKeyboardDeckMode.voice.displayTitle, "Voice-Only")
-        XCTAssertEqual(YapKeyboardDeckMode.abc.displayTitle, "Native Keyboard (Beta)")
+        XCTAssertEqual(YapKeyboardDeckMode.abc.displayTitle, "Native Keyboard")
         XCTAssertEqual(YapKeyboardDeckMode.abc.id, "abc")
     }
 

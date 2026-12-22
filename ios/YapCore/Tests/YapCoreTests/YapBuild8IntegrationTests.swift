@@ -178,7 +178,7 @@ final class YapBuild8IntegrationTests: XCTestCase {
         ("slideChords", { $0.slideChords = false }, [\Runtime.slideChords]),
         ("glideTyping", { $0.glideTyping = false }, [\Runtime.glideTyping]),
         ("gboardGestures", { $0.gboardGestures = false }, [\Runtime.gboardGestures]),
-        ("defaultDeckMode", { $0.defaultDeckMode = .abc }, [\Runtime.defaultToABC]),
+        ("defaultDeckMode", { $0.defaultDeckMode = .voice }, [\Runtime.defaultToABC]),
         ("autoListenOnKeyboardOpen", { $0.autoListenOnKeyboardOpen = false }, [\Runtime.autoListenOnOpen]),
         ("showToolbarExtras", { $0.showToolbarExtras = false }, [\Runtime.showToolbarExtras]),
         ("autoReturnToLetters", { $0.autoReturnToLetters = false }, [\Runtime.autoReturnToLetters]),
@@ -225,8 +225,8 @@ final class YapBuild8IntegrationTests: XCTestCase {
     func testTheDefaultPreferencesAreTheKeyboardsOwnDefaults() {
         XCTAssertEqual(YapKeyboardRuntimeSettings(preferences: .default), .default)
         XCTAssertEqual(YapKeyboardRuntimeSettings(preferences: .default), YapKeyboardRuntimeSettings())
-        // The voice deck first, as before the letters existed.
-        XCTAssertFalse(YapKeyboardRuntimeSettings.default.defaultToABC)
+        // Native Keyboard is the default.
+        XCTAssertTrue(YapKeyboardRuntimeSettings.default.defaultToABC)
     }
 
     func testEachOfThe27KeyboardSettingsMovesItsOwnRuntimeField() throws {
@@ -299,7 +299,7 @@ final class YapBuild8IntegrationTests: XCTestCase {
                 keyboardClicks: false, hapticFeedbackEnabled: false, keyPressHaptics: false, modifierHaptics: false,
                 trackpadHaptics: false, keyCallouts: false, spacebarTrackpad: false, longPressAlternates: false,
                 slideChords: false, glideTyping: false, gboardGestures: false, autoReturnToLetters: false,
-                defaultToABC: true, autoListenOnOpen: false, showToolbarExtras: false,
+                defaultToABC: false, autoListenOnOpen: false, showToolbarExtras: false,
                 themeID: .porcelainSculpt, themeAppearance: .dark, blendWithBottomDock: false,
                 glideTrailColor: .ocean
             )
@@ -419,7 +419,7 @@ final class YapBuild8IntegrationTests: XCTestCase {
         )
         XCTAssertEqual(extensionStore.loadKeyboardPreferences(), expected)
         let runtime = YapKeyboardRuntimeSettings(preferences: extensionStore.loadKeyboardPreferences())
-        XCTAssertTrue(runtime.defaultToABC)
+        XCTAssertFalse(runtime.defaultToABC)
         XCTAssertFalse(runtime.autoCorrection)
         XCTAssertFalse(runtime.showToolbarExtras)
 
@@ -449,13 +449,13 @@ final class YapBuild8IntegrationTests: XCTestCase {
         XCTAssertFalse(quiet.forgetsLearning)
 
         // "Default Deck" changed: that deck comes up, once.
-        var letters = clicksOff
-        letters.defaultDeckMode = .abc
-        XCTAssertEqual(YapKeyboardPreferenceUpdate.resolve(from: clicksOff, to: letters).switchesToABC, true)
-        XCTAssertNil(YapKeyboardPreferenceUpdate.resolve(from: letters, to: letters).switchesToABC)
-        var voice = letters
+        var voice = clicksOff
         voice.defaultDeckMode = .voice
-        XCTAssertEqual(YapKeyboardPreferenceUpdate.resolve(from: letters, to: voice).switchesToABC, false)
+        XCTAssertEqual(YapKeyboardPreferenceUpdate.resolve(from: clicksOff, to: voice).switchesToABC, false)
+        XCTAssertNil(YapKeyboardPreferenceUpdate.resolve(from: voice, to: voice).switchesToABC)
+        var letters = voice
+        letters.defaultDeckMode = .abc
+        XCTAssertEqual(YapKeyboardPreferenceUpdate.resolve(from: voice, to: letters).switchesToABC, true)
 
         // "Reset Keyboard Dictionary": what was learned goes, the settings stay.
         let reset = voice.resettingDictionary(now: Date(timeIntervalSince1970: 1_766_000_000))

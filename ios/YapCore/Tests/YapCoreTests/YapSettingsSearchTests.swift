@@ -120,7 +120,7 @@ final class YapSettingsSearchTests: XCTestCase {
     func testEveryKeyboardPreferenceIsInTheCatalog() throws {
         let saved = try XCTUnwrap(try object(YapKeyboardPreferences.default))
         let other: [String: Any] = [
-            "defaultDeckMode": YapKeyboardDeckMode.abc.rawValue,
+            "defaultDeckMode": YapKeyboardDeckMode.voice.rawValue,
             "themeID": YapKeyboardThemeID.glassBlank.rawValue,
             "themeAppearance": YapKeyboardThemeAppearance.dark.rawValue,
             "glideTrailColor": YapGlideTrailColor.ocean.storageValue

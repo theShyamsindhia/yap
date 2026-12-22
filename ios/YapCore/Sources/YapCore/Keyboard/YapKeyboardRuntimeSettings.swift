@@ -118,7 +118,7 @@ public struct YapKeyboardRuntimeSettings: Equatable, Sendable {
         glideTyping: Bool = true,
         gboardGestures: Bool = true,
         autoReturnToLetters: Bool = true,
-        defaultToABC: Bool = false,
+        defaultToABC: Bool = true,
         autoListenOnOpen: Bool = true,
         showToolbarExtras: Bool = true,
         themeID: YapKeyboardThemeID = YapKeyboardThemeID.defaultTheme,

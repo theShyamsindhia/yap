@@ -531,7 +531,7 @@ final class YapSettingsRegistryTests: XCTestCase {
         state.keyboard.autoCapitalization = false
         state.glideTrailWidth = 2
         state.keyboard.themeAppearance = .dark
-        state.keyboard.defaultDeckMode = .abc
+        state.keyboard.defaultDeckMode = .voice
         state.keyboard.keyboardClicks = false
         state.settings.soundEffectsEnabled = false
         state.settings.bridgeKeepWarmMinutes = 30

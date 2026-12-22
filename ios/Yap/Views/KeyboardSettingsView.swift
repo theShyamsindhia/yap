@@ -183,8 +183,8 @@ struct KeyboardSettingsView: View {
     // MARK: - Keyboard Mode
 
     /// Which keyboard Yap Keyboard is. Chosen here and nowhere else: neither keyboard has
-    /// a key that switches to the other. Voice-Only is the default; Native Keyboard is
-    /// marked Beta wherever it is named.
+    /// a key that switches to the other. Native Keyboard is the default; Voice-Only is
+    /// available for dictation-first use.
     private var modeSection: some View {
         Section {
             Picker(selection: model.keyboardBinding(\.defaultDeckMode)) {
@@ -207,7 +207,7 @@ struct KeyboardSettingsView: View {
         } header: {
             Text("Keyboard Mode")
         } footer: {
-            Text("Voice-Only is the default. Native Keyboard is in beta: a full letter keyboard with a push-to-talk microphone on the bar over the keys, so the letters never leave the screen. The typing and touch settings below apply to it.")
+            Text("Native Keyboard is the default: a full letter keyboard with a push-to-talk microphone on the bar over the keys, so the letters never leave the screen. Switch to Voice-Only for a dedicated dictation pad.")
         }
     }
 

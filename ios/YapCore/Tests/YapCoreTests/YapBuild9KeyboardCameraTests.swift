@@ -90,42 +90,37 @@ final class YapBuild9KeyboardCameraTests: XCTestCase {
         return literals
     }
 
-    // MARK: - Keyboard Mode: Voice-Only by Default, Native Keyboard in Beta
+    // MARK: - Keyboard Mode: Native Keyboard by Default
 
-    func testVoiceOnlyIsTheDefaultAndNativeKeyboardIsMarkedBeta() throws {
-        XCTAssertEqual(YapKeyboardDeckMode.defaultMode, .voice)
-        XCTAssertEqual(YapKeyboardPreferences.default.defaultDeckMode, .voice)
-        XCTAssertEqual(YapKeyboardPreferences().defaultDeckMode, .voice)
-        XCTAssertFalse(YapKeyboardRuntimeSettings.default.defaultToABC)
-        XCTAssertFalse(YapKeyboardRuntimeSettings(preferences: .default).defaultToABC)
+    func testNativeKeyboardIsTheDefaultAndOutOfBeta() throws {
+        XCTAssertEqual(YapKeyboardDeckMode.defaultMode, .abc)
+        XCTAssertEqual(YapKeyboardPreferences.default.defaultDeckMode, .abc)
+        XCTAssertEqual(YapKeyboardPreferences().defaultDeckMode, .abc)
+        XCTAssertTrue(YapKeyboardRuntimeSettings.default.defaultToABC)
+        XCTAssertTrue(YapKeyboardRuntimeSettings(preferences: .default).defaultToABC)
 
         XCTAssertEqual(YapKeyboardDeckMode.voice.displayTitle, "Voice-Only")
-        XCTAssertEqual(YapKeyboardDeckMode.abc.displayTitle, "Native Keyboard (Beta)")
+        XCTAssertEqual(YapKeyboardDeckMode.abc.displayTitle, "Native Keyboard")
         XCTAssertFalse(YapKeyboardDeckMode.voice.isBeta)
-        XCTAssertTrue(YapKeyboardDeckMode.abc.isBeta)
+        XCTAssertFalse(YapKeyboardDeckMode.abc.isBeta)
         XCTAssertEqual(YapKeyboardDeckMode.abc.baseTitle, "Native Keyboard")
-        XCTAssertEqual(YapKeyboardDeckMode.allCases.map(\.shortTitle), ["Voice", "Native (Beta)"])
-        // Every name of the beta one says so.
-        for mode in YapKeyboardDeckMode.allCases where mode.isBeta {
-            XCTAssertTrue(mode.displayTitle.hasSuffix("(Beta)"))
-            XCTAssertTrue(mode.shortTitle.contains("Beta"))
-        }
-        // Voice is listed first, so it is the first thing a picker offers.
-        XCTAssertEqual(YapKeyboardDeckMode.allCases.first, .voice)
+        XCTAssertEqual(YapKeyboardDeckMode.allCases.map(\.shortTitle), ["Native", "Voice"])
+        // Native Keyboard is listed first, so it is the first thing a picker offers.
+        XCTAssertEqual(YapKeyboardDeckMode.allCases.first, .abc)
 
         // What was saved before this build still reads: the raw values did not move.
         XCTAssertEqual(YapKeyboardDeckMode(rawValue: "voice"), .voice)
         XCTAssertEqual(YapKeyboardDeckMode(rawValue: "abc"), .abc)
-        let saved = try JSONDecoder().decode(YapKeyboardPreferences.self, from: Data(#"{"defaultDeckMode":"abc"}"#.utf8))
-        XCTAssertEqual(saved.defaultDeckMode, .abc)
-        // A mode this build does not know, or none at all, is Voice-Only.
+        let saved = try JSONDecoder().decode(YapKeyboardPreferences.self, from: Data(#"{"defaultDeckMode":"voice"}"#.utf8))
+        XCTAssertEqual(saved.defaultDeckMode, .voice)
+        // A mode this build does not know, or none at all, is Native Keyboard.
         let unknown = try JSONDecoder().decode(YapKeyboardPreferences.self, from: Data(#"{"defaultDeckMode":"swipe"}"#.utf8))
-        XCTAssertEqual(unknown.defaultDeckMode, .voice)
-        XCTAssertEqual(try JSONDecoder().decode(YapKeyboardPreferences.self, from: Data("{}".utf8)).defaultDeckMode, .voice)
-        // "Reset Keyboard Settings" goes back to Voice-Only.
-        var native = YapKeyboardPreferences.default
-        native.defaultDeckMode = .abc
-        XCTAssertEqual(native.resettingSettings().defaultDeckMode, .voice)
+        XCTAssertEqual(unknown.defaultDeckMode, .abc)
+        XCTAssertEqual(try JSONDecoder().decode(YapKeyboardPreferences.self, from: Data("{}".utf8)).defaultDeckMode, .abc)
+        // "Reset Keyboard Settings" goes back to Native Keyboard.
+        var voice = YapKeyboardPreferences.default
+        voice.defaultDeckMode = .voice
+        XCTAssertEqual(voice.resettingSettings().defaultDeckMode, .abc)
     }
 
     func testSettingsOffersTheTwoModesByTheirNames() throws {
@@ -135,8 +130,8 @@ final class YapBuild9KeyboardCameraTests: XCTestCase {
         XCTAssertTrue(section.contains("ForEach(YapKeyboardDeckMode.allCases) { mode in"))
         XCTAssertTrue(section.contains("Text(mode.displayTitle)"))
         XCTAssertTrue(section.contains("Text(\"Keyboard Mode\")"))
-        XCTAssertTrue(section.contains("Native Keyboard is in beta"))
-        XCTAssertTrue(section.contains("Voice-Only is the default."))
+        XCTAssertTrue(section.contains("Native Keyboard is the default:"))
+        XCTAssertTrue(section.contains("Voice-Only"))
         // One picker for it on the page, and it is in the page's list.
         XCTAssertEqual(count(of: "keyboardBinding(\\.defaultDeckMode)", in: settings), 1)
         let body = block(in: settings, from: "var body: some View {")

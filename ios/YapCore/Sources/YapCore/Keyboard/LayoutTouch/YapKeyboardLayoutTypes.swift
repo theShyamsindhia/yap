@@ -464,7 +464,16 @@ public struct YapKeyboardMetrics: Equatable, Sendable {
     ///
     /// The four rows match the system keyboard's key for key, as measured on an iPhone 16
     /// Pro on iOS 27. The glass sheet comes up 19 pt further than the system's, because the
-    /// system puts about 17 pt of its own over a keyboard's view.
+    /// system puts 17 pt of its own over a keyboard's view.
+    ///
+    /// Usually. Those 17 pt are the app's to add, not the keyboard's: on iOS 27.3 UIKit works
+    /// them out in the app's process from the *system* keyboard's layout (24 less that
+    /// layout's own padding of 7), and gets 0 when that layout has no padding to report, as
+    /// before it is loaded. The top row is then 50 pt under the sheet's rim and not 67. The
+    /// keys are at the same place on the screen in both: it is the rim that moves. The
+    /// keyboard cannot tell which it was given (its window, screen coordinates and safe area
+    /// read the same) and is clipped to its own view, so it can neither fill the band nor
+    /// make up for it. Judge a change to these two numbers against both.
     public static let portraitAccessoryBarHeight: CGFloat = 44
     public static let portraitTopReserve: CGFloat = 6
     /// How far up into the bar a touch still belongs to the top row of keys: a thumb that

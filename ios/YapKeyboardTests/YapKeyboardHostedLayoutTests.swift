@@ -242,6 +242,33 @@ final class YapKeyboardHostedLayoutTests: XCTestCase {
         }
     }
 
+    /// The host puts the keyboard 17 pt under the rim of its glass sheet, or right at it: an
+    /// iPhone on iOS 27 showed both, 25 seconds apart in one app. Whichever it is, none
+    /// of it is the keyboard's own: it asks for the same height, and its bar starts at the
+    /// very top of its view with the keys 50 pt under that.
+    func testTheKeyboardAddsNothingOverItsBarWhereverTheHostPutsIt() throws {
+        save(.abc)
+        let host = makeHost()
+        host.layOut(width: 402)
+        for gap: CGFloat in [17, 0, 17] {
+            let sheet = UIView(frame: CGRect(x: 0, y: 0, width: 402, height: gap + host.askedHeight + 75))
+            sheet.addSubview(host.container)
+            host.container.frame = CGRect(x: 0, y: gap, width: 402, height: host.askedHeight)
+            sheet.setNeedsLayout()
+            host.container.setNeedsLayout()
+            sheet.layoutIfNeeded()
+
+            XCTAssertEqual(host.askedHeight, 255, "\(gap)")
+            try assertFillsHost(host, width: 402, height: 255)
+            XCTAssertEqual(host.root.safeAreaInsets, .zero, "\(gap)")
+            let chrome = try XCTUnwrap(host.chrome)
+            XCTAssertEqual(chrome.convert(CGPoint.zero, to: sheet).y, gap)
+            let deck = try XCTUnwrap(host.surface).deck
+            let q = try XCTUnwrap(deck.snapshot.key(typing: "q"))
+            XCTAssertEqual(deck.convert(q.visualFrame, to: sheet).minY, gap + 50, accuracy: 0.01)
+        }
+    }
+
     /// What each input view style brings with it, for the record: printed, not asserted,
     /// since it is the system's to change. Neither paints over a clear root.
     func testWhatEachInputViewStyleAddsOfItsOwn() {

@@ -291,7 +291,18 @@ final class YapMeetingPlayback: NSObject, ObservableObject, AVAudioPlayerDelegat
     private var ticker: Timer?
     private var lastTick = Date()
     /// This player switched the audio session on, and switches it off again.
-    private var ownsSession = false
+    private var ownsSession = false {
+        didSet {
+            if ownsSession {
+                Self.sessionOwner = self
+            } else if Self.sessionOwner === self {
+                Self.sessionOwner = nil
+            }
+        }
+    }
+    private static weak var sessionOwner: YapMeetingPlayback?
+    /// A meeting is being played back, through a session of its own.
+    static var isUsingAudioSession: Bool { sessionOwner != nil }
     /// Whether Yap has the microphone right now.
     var isMicrophoneInUse: () -> Bool = { false }
     private let gate: YapMeetingPlaybackGate

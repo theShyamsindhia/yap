@@ -89,6 +89,8 @@
 		DC12A2000000000000000008 /* YapDeckMeter.swift in Sources */ = {isa = PBXBuildFile; fileRef = DC12A1000000000000000008 /* YapDeckMeter.swift */; };
 		DC12A2000000000000000009 /* YapMeetingAudio.swift in Sources */ = {isa = PBXBuildFile; fileRef = DC12A1000000000000000009 /* YapMeetingAudio.swift */; };
 		DC12A200000000000000000A /* YapClipRecorder.swift in Sources */ = {isa = PBXBuildFile; fileRef = DC12A100000000000000000A /* YapClipRecorder.swift */; };
+		50FD0A200000000000000002 /* SoundPackSettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 50FD0A100000000000000002 /* SoundPackSettingsView.swift */; };
+		50FD0A200000000000000001 /* YapSoundEffects.swift in Sources */ = {isa = PBXBuildFile; fileRef = 50FD0A100000000000000001 /* YapSoundEffects.swift */; };
 		C7A0A2000000000000000005 /* YapCameraCaptureIntent.swift in Sources */ = {isa = PBXBuildFile; fileRef = C7A0A1000000000000000005 /* YapCameraCaptureIntent.swift */; };
 		B5B0A2000000000000000003 /* VibesComponents.swift in Sources */ = {isa = PBXBuildFile; fileRef = B5B0A1000000000000000003 /* VibesComponents.swift */; };
 		B5B0A2000000000000000004 /* VibesTabView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B5B0A1000000000000000004 /* VibesTabView.swift */; };
@@ -324,6 +326,8 @@
 		DC12A1000000000000000008 /* YapDeckMeter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapDeckMeter.swift"; path = "Yap/Services/YapDeckMeter.swift"; sourceTree = "<group>"; };
 		DC12A1000000000000000009 /* YapMeetingAudio.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapMeetingAudio.swift"; path = "Yap/Services/YapMeetingAudio.swift"; sourceTree = "<group>"; };
 		DC12A100000000000000000A /* YapClipRecorder.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapClipRecorder.swift"; path = "Yap/Services/YapClipRecorder.swift"; sourceTree = "<group>"; };
+		50FD0A100000000000000002 /* SoundPackSettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "SoundPackSettingsView.swift"; path = "Yap/Views/SoundPackSettingsView.swift"; sourceTree = "<group>"; };
+		50FD0A100000000000000001 /* YapSoundEffects.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapSoundEffects.swift"; path = "Yap/Services/YapSoundEffects.swift"; sourceTree = "<group>"; };
 		C7A0A1000000000000000005 /* YapCameraCaptureIntent.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapCameraCaptureIntent.swift"; path = "Shared/YapCameraCaptureIntent.swift"; sourceTree = "<group>"; };
 		C7A0A1000000000000000006 /* YapVisualCaptureTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapVisualCaptureTests.swift"; path = "YapCore/Tests/YapCoreTests/YapVisualCaptureTests.swift"; sourceTree = "<group>"; };
 		B5B0A1000000000000000003 /* VibesComponents.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "VibesComponents.swift"; path = "Yap/Views/VibesComponents.swift"; sourceTree = "<group>"; };
@@ -552,6 +556,8 @@
 				DC12A1000000000000000008 /* YapDeckMeter.swift */,
 				DC12A1000000000000000009 /* YapMeetingAudio.swift */,
 				DC12A100000000000000000A /* YapClipRecorder.swift */,
+				50FD0A100000000000000002 /* SoundPackSettingsView.swift */,
+				50FD0A100000000000000001 /* YapSoundEffects.swift */,
 				5754EFC0A003438F832B1251 /* YapLiveActivityManager.swift */,
 				B617E31C4A12040BBDE41BB6 /* YapRemoteMacSessionService.swift */,
 				B8D2F1A36C4E5F7A9B0C1D2E /* YapAmbientCapture.swift */,
@@ -1010,6 +1016,8 @@
 				DC12A2000000000000000008 /* YapDeckMeter.swift in Sources */,
 				DC12A2000000000000000009 /* YapMeetingAudio.swift in Sources */,
 				DC12A200000000000000000A /* YapClipRecorder.swift in Sources */,
+				50FD0A200000000000000002 /* SoundPackSettingsView.swift in Sources */,
+				50FD0A200000000000000001 /* YapSoundEffects.swift in Sources */,
 				C7A0A2000000000000000005 /* YapCameraCaptureIntent.swift in Sources */,
 				0976391099E115FB26859414 /* YapLiveActivityManager.swift in Sources */,
 				A7C1E0F25B3D4E6F8A9B0C1D /* YapAmbientCapture.swift in Sources */,

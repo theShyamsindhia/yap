@@ -36,6 +36,11 @@ struct AmbientTimelinePreview {
     /// Fixed state for the hardware deck beside the timeline. Nil hides nothing: the deck then
     /// reads the store as the running app does.
     var deck: AmbientDeckPreview? = nil
+    /// Which layout to draw, whatever is kept in `UserDefaults`.
+    var layout: AmbientLayoutMode = .deck
+    /// What the timeline layout shows, and the picture or meeting open in its inspector.
+    var ledgerKind: AmbientLedgerKind = .all
+    var ledgerPick: String? = nil
 }
 
 /// A request to open a moment and start playing at one transcript time (a saved quote, a scrubber tap).
@@ -1083,6 +1088,10 @@ struct AmbientDayScrubber: View {
     var accentColor: Color = Palette.accent
     var secondaryAccentColor: Color? = nil
     var nowPillTextColor: Color = .white
+    /// Every picture and file of the day, each pinned above the rail at its minute. Empty draws only
+    /// the ones no moment holds, as small dots.
+    var pins: [DeckVisual] = []
+    var onSelectPin: (DeckVisual) -> Void = { _ in }
     let onSelectMoment: (String) -> Void
     let onSelectMeeting: (String) -> Void
 
@@ -1165,6 +1174,10 @@ struct AmbientDayScrubber: View {
                     mark(item, x: x, width: width, ink: ink)
                 }
 
+                ForEach(pins) { visual in
+                    pin(visual, at: min(width - 3, max(3, x(visual.capturedAt))), ink: ink)
+                }
+
                 if isLive {
                     TabVisibilityReader { isActiveTab, windowOnScreen in
                         if isActiveTab && windowOnScreen {
@@ -1228,6 +1241,8 @@ struct AmbientDayScrubber: View {
                 .contentShape(Rectangle())
                 .help("\(AmbientFormat.time.string(from: c.at)) · \(c.title)")
                 .offset(x: x(c.at) - 3.5, y: Self.baselineY - 4.5)
+        case .photo where !pins.isEmpty, .attachment where !pins.isEmpty:
+            EmptyView()
         case .photo(let p):
             // A photo no moment holds: a small dot just above the rail, where it was taken.
             Circle()
@@ -1251,6 +1266,24 @@ struct AmbientDayScrubber: View {
         case .quiet:
             EmptyView()
         }
+    }
+
+    /// A small print on a stem: something was captured at this minute.
+    private func pin(_ visual: DeckVisual, at px: CGFloat, ink: Color) -> some View {
+        Button { onSelectPin(visual) } label: {
+            VStack(spacing: 0) {
+                RoundedRectangle(cornerRadius: 1.25, style: .continuous)
+                    .fill(ink.opacity(scheme == .dark ? 0.78 : 0.66))
+                    .frame(width: 6, height: 5)
+                Rectangle().fill(ink.opacity(0.3)).frame(width: 1, height: 4)
+            }
+            .frame(width: 10, height: 12, alignment: .bottom)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help("\(AmbientFormat.time.string(from: visual.capturedAt)) · \(visual.kindLabel)")
+        .accessibilityLabel("\(visual.kindLabel) at \(AmbientFormat.time.string(from: visual.capturedAt))")
+        .offset(x: px - 5, y: Self.baselineY - 14)
     }
 
     private func nowPill(at nx: CGFloat, date: Date, width: CGFloat) -> some View {

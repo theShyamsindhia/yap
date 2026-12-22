@@ -75,8 +75,21 @@ final class QuickRecapController {
         panel?.isVisible ?? false
     }
 
+    /// How far back a button asked for, while it opens Quick Catch-Up.
+    private static var asked: QuickRecapWindow?
+
+    /// Opens Quick Catch-Up on `window` through `toggle`, which is what its hotkey runs: every rule
+    /// the hotkey keeps (paused, or mid-dictation) is kept here too.
+    static func open(_ window: QuickRecapWindow, through toggle: (() -> Void)?) {
+        asked = window
+        toggle?()
+        asked = nil
+    }
+
     func toggle(defaultWindow: QuickRecapWindow) {
-        if isVisible {
+        if let asked = Self.asked {
+            show(window: asked)
+        } else if isVisible {
             hide()
         } else {
             show(window: defaultWindow)

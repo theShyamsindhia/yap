@@ -44,6 +44,10 @@ struct AmbientMomentDrawer: View {
     /// Opens the focused conversation reader, at the playhead when this moment is playing.
     let onFocus: (_ transcriptTime: Double?) -> Void
     let scrollTo: (String) -> Void
+    /// Set for the timeline's narrow inspector: names above their words, glyphs for the actions,
+    /// and each picture as one line that opens it at the top of the inspector.
+    var stacked = false
+    var onSelectVisual: (DeckVisual) -> Void = { _ in }
 
     @Environment(\.colorScheme) private var scheme
     @State private var showAllTurns = false
@@ -159,8 +163,14 @@ struct AmbientMomentDrawer: View {
             ? clock.transcriptTime(forAudio: player.currentTime) : nil
 
         return VStack(alignment: .leading, spacing: 6) {
-            actionRow(clock: clock, playing: playing, loading: loading, noAudio: noAudio)
-                .disabled(doc != nil && derived.key.isEmpty)
+            Group {
+                if stacked {
+                    stackedActions(clock: clock, playing: playing, loading: loading, noAudio: noAudio)
+                } else {
+                    actionRow(clock: clock, playing: playing, loading: loading, noAudio: noAudio)
+                }
+            }
+            .disabled(doc != nil && derived.key.isEmpty)
 
             if let doc, !derived.key.isEmpty {
                 AmbientSeekStrip(
@@ -254,15 +264,7 @@ struct AmbientMomentDrawer: View {
             .help(noAudio ? "No audio kept for this moment" : (playing ? "Pause" : "Play this moment"))
 
             Button {
-                if let unlockedSession {
-                    var updated = unlockedSession.doc
-                    updated.isPinned = !saved
-                    try? unlockedSession.saveUpdatedTranscript(updated)
-                    store.meetingsRevision &+= 1
-                    store.reloadMeetings()
-                } else {
-                    store.onToggleAmbientSaved?(moment.id, !saved)
-                }
+                toggleSaved()
             } label: {
                 actionLabel(saved ? "Saved" : "Save", symbol: saved ? "bookmark.fill" : "bookmark", compact: compact)
             }
@@ -274,9 +276,7 @@ struct AmbientMomentDrawer: View {
                 .help("Copy the transcript")
 
             Button {
-                let head: Double? = isThis && player.isAvailable && player.currentTime > 0
-                    ? clock.transcriptTime(forAudio: player.currentTime) : nil
-                onFocus(head)
+                focus(clock: clock)
             } label: {
                 actionLabel("Focus", symbol: "arrow.up.left.and.arrow.down.right", compact: compact)
             }
@@ -310,6 +310,83 @@ struct AmbientMomentDrawer: View {
         .lineLimit(1)
     }
 
+    private func toggleSaved() {
+        let saved = moment.record.isPinned
+        if let unlockedSession {
+            var updated = unlockedSession.doc
+            updated.isPinned = !saved
+            try? unlockedSession.saveUpdatedTranscript(updated)
+            store.meetingsRevision &+= 1
+            store.reloadMeetings()
+        } else {
+            store.onToggleAmbientSaved?(moment.id, !saved)
+        }
+    }
+
+    private func focus(clock: AmbientMomentClock) {
+        let head: Double? = isThis && player.isAvailable && player.currentTime > 0
+            ? clock.transcriptTime(forAudio: player.currentTime) : nil
+        onFocus(head)
+    }
+
+    /// The same actions in the width of the inspector: play with its time, and a glyph for each of
+    /// the rest.
+    private func stackedActions(clock: AmbientMomentClock, playing: Bool, loading: Bool, noAudio: Bool) -> some View {
+        let saved = moment.record.isPinned
+        return HStack(spacing: 1) {
+            Button { togglePlay(clock: clock) } label: {
+                HStack(spacing: 6) {
+                    if loading {
+                        ProgressView().controlSize(.mini).scaleEffect(0.7).frame(width: 10, height: 10)
+                    } else {
+                        Image(systemName: playing ? "pause.fill" : "play.fill")
+                            .font(.system(size: 9.5))
+                            .foregroundStyle(noAudio ? Color.secondary : Palette.accent)
+                            .frame(width: 10)
+                    }
+                    Text(shortPosition(clock: clock))
+                        .onOneLine()
+                        .font(.system(size: 11, weight: .medium).monospacedDigit())
+                }
+                .padding(.horizontal, 9)
+                .frame(height: 24)
+                .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(Surface.control(scheme)))
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(noAudio)
+            .help(noAudio ? "No audio kept for this moment" : (playing ? "Pause" : "Play this moment"))
+            .accessibilityLabel(playing ? "Pause" : "Play")
+            .accessibilityValue(positionLabel(clock: clock))
+            Spacer(minLength: 4)
+            AmbientLedgerIconButton(
+                symbol: saved ? "bookmark.fill" : "bookmark", label: saved ? "Saved" : "Save",
+                help: saved ? "Saved: its audio is kept. Click to unsave (⌘D)" : "Keep this moment and its audio (⌘D)",
+                active: saved) { toggleSaved() }
+            AmbientLedgerIconButton(symbol: copied ? "checkmark" : "doc.on.doc", label: "Copy the transcript") { copy() }
+            AmbientLedgerIconButton(
+                symbol: "arrow.up.left.and.arrow.down.right", label: "Focus conversation",
+                help: "Focus conversation: read it on its own page") { focus(clock: clock) }
+            if unlockedSession != nil, let onLockNow {
+                AmbientLedgerIconButton(
+                    symbol: "lock.fill", label: "Lock",
+                    help: "Lock this moment immediately and clear decrypted data from memory", action: onLockNow)
+            } else if AmbientVault.isHardwareAvailable, !moment.record.isEncrypted, let onLockWithTouchID {
+                AmbientLedgerIconButton(
+                    symbol: "lock", label: "Lock", help: "Encrypt this moment with Touch ID (Secure Enclave)",
+                    action: onLockWithTouchID)
+            }
+            AmbientLedgerIconButton(
+                symbol: "trash", label: "Forget", help: "Permanently delete this moment", action: onForget)
+        }
+    }
+
+    /// Where it is while it plays, else how long it is.
+    private func shortPosition(clock: AmbientMomentClock) -> String {
+        guard isThis, player.isAvailable, player.isPlaying || player.currentTime > 0 else { return AmbientFormat.clock(clock.total) }
+        return AmbientFormat.clock(clock.display(clock.transcriptTime(forAudio: player.currentTime)))
+    }
+
     private func positionLabel(clock: AmbientMomentClock) -> String {
         let total = AmbientFormat.clock(clock.total)
         guard isThis, player.isAvailable else { return total }
@@ -325,7 +402,7 @@ struct AmbientMomentDrawer: View {
         let activeId: String? = playhead.flatMap { t in
             player.isPlaying ? derived.index.activeSegmentID(at: t) : nil
         }
-        LazyVStack(alignment: .leading, spacing: 4) {
+        LazyVStack(alignment: .leading, spacing: stacked ? 9 : 4) {
             ForEach(visible) { line in
                 switch line {
                 case .turn(let seg):
@@ -348,7 +425,8 @@ struct AmbientMomentDrawer: View {
                         onPlay: { play(fromTranscript: seg.start) },
                         onPause: { if isThis, player.isPlaying { player.togglePlayPause() } },
                         unlockedDoc: doc,
-                        unlockedSession: unlockedSession
+                        unlockedSession: unlockedSession,
+                        stacked: stacked
                     )
                     .equatable()
                     .id("turn-\(moment.id)-\(seg.id)")
@@ -410,6 +488,10 @@ struct AmbientMomentDrawer: View {
                             }
                         }
                     )
+                case .photo(let photo, let time) where stacked:
+                    inlineVisual(.photo(photo), at: clock.display(time))
+                case .attachment(let attachment, let time) where stacked:
+                    inlineVisual(.attachment(attachment), at: clock.display(time))
                 case .photo(let photo, let time):
                     AmbientInlinePhotoRow(
                         photo: photo,
@@ -434,10 +516,19 @@ struct AmbientMomentDrawer: View {
                     withAnimation(.easeOut(duration: 0.18)) { showAllTurns = true }
                 }
                 .buttonStyle(TimelineActionStyle())
-                .padding(.leading, AmbientTurnRow.textInset)
+                .padding(.leading, stacked ? 0 : AmbientTurnRow.textInset)
                 .padding(.top, 2)
             }
         }
+    }
+
+    private func inlineVisual(_ visual: DeckVisual, at seconds: Double) -> some View {
+        AmbientLedgerInlineVisual(
+            visual: visual, timeLabel: AmbientFormat.clock(seconds),
+            pictures: AmbientLedgerPictures(
+                photos: store.ambientPreview?.photoImages ?? [:], attachments: store.attachments.previewImages,
+                privacy: attachmentPrivacy)
+        ) { onSelectVisual(visual) }
     }
 
     /// Lines up to and including the `turns`-th spoken turn. A moment with no spoken turn at all
@@ -606,6 +697,8 @@ struct AmbientTurnRow: View, Equatable {
     var onPause: (() -> Void)? = nil
     var unlockedDoc: MeetingTranscriptDocument? = nil
     var unlockedSession: UnlockedAmbientSession? = nil
+    /// Name and time on one line and the words under them, for a narrow column.
+    var stacked = false
 
     /// The play / pause button at the very start of the row.
     static let playWidth: CGFloat = 16
@@ -619,6 +712,53 @@ struct AmbientTurnRow: View, Equatable {
     @State private var copied = false
 
     var body: some View {
+        Group {
+            if stacked { stackedRow } else { row }
+        }
+        .contentShape(Rectangle())
+        .onHover { hovering = $0 }
+    }
+
+    private var stackedRow: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            HStack(alignment: .firstTextBaseline, spacing: 5) {
+                name.lineLimit(1)
+                moodDot
+                Spacer(minLength: 4)
+                lineActions
+                AmbientPlayTimeButton(label: timeLabel, hasAudio: hasAudio, isActive: isActive) {
+                    if isActive, let onPause { onPause() } else { onPlay() }
+                }
+                .fixedSize()
+            }
+            words
+        }
+    }
+
+    private var name: some View {
+        AmbientSpeakerToken(
+            speaker: speaker,
+            sessionId: sessionId,
+            directory: directory,
+            store: store,
+            font: .system(size: 11, weight: .semibold),
+            color: speakerColor,
+            turn: segment.isProvisional || segment.isPeerMuted ? nil : (segment.id, timeLabel),
+            unlockedDoc: unlockedDoc,
+            unlockedSession: unlockedSession
+        )
+    }
+
+    private var words: some View {
+        Text(segment.text.trimmingCharacters(in: .whitespacesAndNewlines))
+            .font(.system(size: 11.5))
+            .foregroundStyle(.primary.opacity(isActive ? 1 : 0.85))
+            .textSelection(.enabled)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var row: some View {
         HStack(alignment: .firstTextBaseline, spacing: 0) {
             AmbientTurnPlayButton(
                 isPlaying: isActive, hasAudio: hasAudio, rowHovered: hovering, timeLabel: timeLabel,
@@ -631,63 +771,51 @@ struct AmbientTurnRow: View, Equatable {
             moodDot
                 .frame(width: Self.gutterWidth + 12, alignment: .center)
 
-            AmbientSpeakerToken(
-                speaker: speaker,
-                sessionId: sessionId,
-                directory: directory,
-                store: store,
-                font: .system(size: 11, weight: .semibold),
-                color: speakerColor,
-                turn: segment.isProvisional || segment.isPeerMuted ? nil : (segment.id, timeLabel),
-                unlockedDoc: unlockedDoc,
-                unlockedSession: unlockedSession
-            )
-            .frame(width: Self.speakerWidth, alignment: .leading)
-            .padding(.trailing, 8)
+            name
+                .frame(width: Self.speakerWidth, alignment: .leading)
+                .padding(.trailing, 8)
 
-            Text(segment.text.trimmingCharacters(in: .whitespacesAndNewlines))
-                .font(.system(size: 11.5))
-                .foregroundStyle(.primary.opacity(isActive ? 1 : 0.85))
-                .textSelection(.enabled)
-                .fixedSize(horizontal: false, vertical: true)
-                .frame(maxWidth: .infinity, alignment: .leading)
+            words
 
-            HStack(spacing: 7) {
-                Button {
-                    NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setString(segment.text.trimmingCharacters(in: .whitespacesAndNewlines), forType: .string)
-                    copied = true
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { copied = false }
-                } label: {
-                    Image(systemName: copied ? "checkmark" : "doc.on.doc")
-                        .font(.system(size: 9.5))
-                        .frame(width: 14, height: 14)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .foregroundStyle(.tertiary)
-                .opacity(hovering ? 1 : 0)
-                .help("Copy this line")
-                .accessibilityLabel("Copy line")
-
-                Button {
-                    store.toggleAmbientTurnBookmark(sessionId: sessionId, segment: segment, speakerName: speaker.name)
-                } label: {
-                    Image(systemName: isBookmarked ? "bookmark.fill" : "bookmark")
-                        .font(.system(size: 9.5))
-                        .frame(width: 14, height: 14)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .foregroundStyle(isBookmarked ? Color.primary.opacity(0.7) : Color.secondary.opacity(0.6))
-                .opacity(hovering || isBookmarked ? 1 : 0)
-                .help(isBookmarked ? "Saved quote. Click to remove" : "Save this line")
-                .accessibilityLabel(isBookmarked ? "Remove saved quote" : "Save quote")
-            }
-            .padding(.leading, 8)
+            lineActions
+                .padding(.leading, 8)
         }
-        .contentShape(Rectangle())
-        .onHover { hovering = $0 }
+    }
+
+    /// Copy and bookmark, under the pointer.
+    private var lineActions: some View {
+        HStack(spacing: 7) {
+            Button {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(segment.text.trimmingCharacters(in: .whitespacesAndNewlines), forType: .string)
+                copied = true
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { copied = false }
+            } label: {
+                Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                    .font(.system(size: 9.5))
+                    .frame(width: 14, height: 14)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(.tertiary)
+            .opacity(hovering ? 1 : 0)
+            .help("Copy this line")
+            .accessibilityLabel("Copy line")
+
+            Button {
+                store.toggleAmbientTurnBookmark(sessionId: sessionId, segment: segment, speakerName: speaker.name)
+            } label: {
+                Image(systemName: isBookmarked ? "bookmark.fill" : "bookmark")
+                    .font(.system(size: 9.5))
+                    .frame(width: 14, height: 14)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(isBookmarked ? Color.primary.opacity(0.7) : Color.secondary.opacity(0.6))
+            .opacity(hovering || isBookmarked ? 1 : 0)
+            .help(isBookmarked ? "Saved quote. Click to remove" : "Save this line")
+            .accessibilityLabel(isBookmarked ? "Remove saved quote" : "Save quote")
+        }
     }
 
     @ViewBuilder

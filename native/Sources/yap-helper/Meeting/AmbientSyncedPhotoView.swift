@@ -76,12 +76,14 @@ struct AmbientPhotoThumbnail: View {
     var cornerRadius: CGFloat = 5
     /// A picture supplied by a preview, so an off-screen render never reads a file.
     var previewImage: NSImage? = nil
+    /// How sharp to read it: one of the cache's own sizes, so that locking its moment evicts it.
+    var maxPixels = AmbientPhotoImageCache.thumbnailPixels
 
     @Environment(\.colorScheme) private var scheme
     @State private var image: NSImage?
 
     private var shown: NSImage? {
-        previewImage ?? image ?? AmbientPhotoImageCache.cached(photo, maxPixels: AmbientPhotoImageCache.thumbnailPixels)
+        previewImage ?? image ?? AmbientPhotoImageCache.cached(photo, maxPixels: maxPixels)
     }
 
     var body: some View {
@@ -109,8 +111,9 @@ struct AmbientPhotoThumbnail: View {
         )
         .task(id: photo.id) {
             guard previewImage == nil else { return }
-            let loaded = await AmbientPhotoImageCache.image(
-                for: photo, maxPixels: AmbientPhotoImageCache.thumbnailPixels)
+            // Another photo's picture never stands in for this one while it loads.
+            image = nil
+            let loaded = await AmbientPhotoImageCache.image(for: photo, maxPixels: maxPixels)
             if !Task.isCancelled { image = loaded }
         }
         .accessibilityHidden(true)

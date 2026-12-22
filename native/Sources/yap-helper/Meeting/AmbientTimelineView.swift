@@ -82,8 +82,20 @@ struct AmbientTimelineView: View {
     @AppStorage(HardwareDeckStyle.storageKey) private var deckStyleRaw = HardwareDeckStyle.default.rawValue
     /// The deck folded down to a rail by hand.
     @AppStorage("yap.hardwareDeck.folded") private var deckFolded = false
-    /// The microphone's level, sampled only while the deck is on screen and Ambient is listening.
-    @StateObject private var levelFeed = DeckLevelFeed()
+    /// The microphone's level, sampled only while its meters are on screen and Ambient is listening.
+    /// Held, not observed: ten times a second only the meters redraw, never the page around them.
+    @State private var levelFeed = DeckLevelFeed()
+    /// The contact-sheet timeline, or the classic deck.
+    @AppStorage(AmbientLayoutMode.storageKey) private var layoutRaw = AmbientLayoutMode.timeline.rawValue
+    /// The timeline's rail of days folded away by hand.
+    @AppStorage("yap.ambient.railFolded") private var railFolded = false
+    /// The rail opened over the page, while the window is too narrow to keep it there.
+    @State private var railShown = false
+    /// What the timeline shows of the day. `filter` holds Saved, which spans every day.
+    @State private var ledgerKind: AmbientLedgerKind = .all
+    /// The picture or meeting open in the inspector (`AmbientLedgerCard.id`). A picture of an open
+    /// moment is the one at the top of it.
+    @State private var ledgerPick: String?
     @State private var timelineDropTargeted = false
     /// A row the deck's jog dial asked the stream to scroll to.
     @State private var deckScrollTarget: String?
@@ -125,6 +137,8 @@ struct AmbientTimelineView: View {
         _savedItems = State(initialValue: preview?.savedItems ?? [])
         _query = State(initialValue: preview?.searchQuery ?? "")
         _searchOpen = State(initialValue: preview?.searchQuery != nil)
+        _ledgerKind = State(initialValue: preview?.ledgerKind ?? .all)
+        _ledgerPick = State(initialValue: preview?.ledgerPick)
         // An Open Loop jump that switched tabs lands on its moment from the very first frame.
         if let jump = store.pendingAmbientJump,
            let rec = store.meetingSessions.first(where: { $0.id == jump.sessionId && $0.isAmbient && !$0.isEncrypted })
@@ -166,6 +180,10 @@ struct AmbientTimelineView: View {
         var attachments = AmbientAttachmentIndex()
         /// Today's moments, newest first, whichever day is in view: what the deck reads.
         var todayMoments: [AmbientTimelineMoment] = []
+        /// How much was kept each day, for the timeline's rail.
+        var dayCounts: [Date: Int] = [:]
+        /// Every picture and file that may be shown, oldest first.
+        var visuals: [DeckVisual] = []
     }
 
     private struct RowInfo {
@@ -293,6 +311,9 @@ struct AmbientTimelineView: View {
                 conversation(m, focus: focus)
                     .id(focus.nonce)
                     .transition(.opacity)
+            } else if layoutMode == .timeline {
+                ledger
+                    .transition(.opacity)
             } else {
                 timelineWithDeck
                     .transition(.opacity)
@@ -330,6 +351,7 @@ struct AmbientTimelineView: View {
                     } else {
                         searchFocused = false
                         showDayCoverPopover = false
+                        railShown = false
                         lightboxPhoto = nil
                         unlockRequest = nil
                         AttachmentQuickLook.shared.close()
@@ -523,6 +545,8 @@ struct AmbientTimelineView: View {
         searchFocused = false
         searchOpen = false
         filter = .all
+        ledgerKind = .all
+        ledgerPick = nil
         selectedDay = calendar.startOfDay(for: m.start)
         if m.record.isEncrypted, unlockedSession?.sessionId != m.id {
             unlockMoment(
@@ -543,68 +567,43 @@ struct AmbientTimelineView: View {
         let daySecondaryAccent = activeDayPalette?.secondaryAccentColor(for: scheme)
         let nowTextColor = activeDayPalette?.playGlyphColor(for: scheme) ?? .white
         let dayMoments = page.day == selectedDay ? page.dayMoments : []
-        let watchKey = dayCoverWatchKey(dayMoments: dayMoments)
 
         return ScrollViewReader { proxy in
             VStack(alignment: .leading, spacing: 0) {
-                VStack(alignment: .leading, spacing: 0) {
-                    header(items: items, dayMoments: dayMoments)
-                        .padding(.horizontal, 22)
-                        .padding(.top, 10)
-                        .padding(.bottom, showsScrubber ? 6 : 12)
+                keepingDayCover(items: items, dayMoments: dayMoments) {
+                    VStack(alignment: .leading, spacing: 0) {
+                        header(items: items, dayMoments: dayMoments)
+                            .padding(.horizontal, 22)
+                            .padding(.top, 10)
+                            .padding(.bottom, showsScrubber ? 6 : 12)
 
-                    if showsScrubber {
-                        AmbientDayScrubber(
-                            day: selectedDay,
-                            items: items,
-                            isLive: snap.isEnabled && calendar.isDateInToday(selectedDay),
-                            scheme: scheme,
-                            accentColor: dayAccent,
-                            secondaryAccentColor: daySecondaryAccent,
-                            nowPillTextColor: nowTextColor,
-                            onSelectMoment: { id in
-                                if let m = allMoments.first(where: { $0.id == id }), m.record.isEncrypted, unlockedSession?.sessionId != id {
-                                    unlockMoment(m)
-                                } else {
-                                    withAnimation(.snappy(duration: 0.22)) { expandedId = id }
+                        if showsScrubber {
+                            AmbientDayScrubber(
+                                day: selectedDay,
+                                items: items,
+                                isLive: snap.isEnabled && calendar.isDateInToday(selectedDay),
+                                scheme: scheme,
+                                accentColor: dayAccent,
+                                secondaryAccentColor: daySecondaryAccent,
+                                nowPillTextColor: nowTextColor,
+                                onSelectMoment: { id in
+                                    if let m = allMoments.first(where: { $0.id == id }), m.record.isEncrypted, unlockedSession?.sessionId != id {
+                                        unlockMoment(m)
+                                    } else {
+                                        withAnimation(.snappy(duration: 0.22)) { expandedId = id }
+                                    }
+                                    withAnimation(.easeOut(duration: 0.3)) { proxy.scrollTo("m-\(id)", anchor: .center) }
+                                },
+                                onSelectMeeting: { id in
+                                    withAnimation(.easeOut(duration: 0.3)) { proxy.scrollTo("mtg-\(id)", anchor: .center) }
                                 }
-                                withAnimation(.easeOut(duration: 0.3)) { proxy.scrollTo("m-\(id)", anchor: .center) }
-                            },
-                            onSelectMeeting: { id in
-                                withAnimation(.easeOut(duration: 0.3)) { proxy.scrollTo("mtg-\(id)", anchor: .center) }
-                            }
-                        )
-                        .frame(height: 40)
-                        .padding(.horizontal, 22)
-                        .padding(.bottom, 8)
+                            )
+                            .frame(height: 40)
+                            .padding(.horizontal, 22)
+                            .padding(.bottom, 8)
+                        }
                     }
                 }
-                .onChange(of: snap.isCapturing) { wasCapturing, isNowCapturing in
-                    if wasCapturing && !isNowCapturing {
-                        lastObservedSpeechEndedAt = Date()
-                    }
-                }
-                .task(id: "\(watchKey)|\(page.day.timeIntervalSince1970)|\(docsReloadNonce)") {
-                    guard activity.isActive, page.day == selectedDay else {
-                        if !activity.isActive { activity.isDirty = true }
-                        return
-                    }
-                    await syncAndEvolveDayCover(items: items, dayMoments: dayMoments)
-                }
-                .task(id: "\(watchKey)|\(docsGeneration)|\(docsReloadNonce)") {
-                    guard activity.isActive, shouldShowDaySleeve(dayMoments: dayMoments) else { return }
-                    let day = selectedDay, calendar = calendar, info = rowInfo
-                    let fallback = await PageLoading.run {
-                        CoverArtDirector.fallbackBrief(for: Self.dayArtInput(
-                            selectedDay: day, calendar: calendar, rowInfo: info,
-                            dayMoments: dayMoments, previousBrief: nil))
-                    }
-                    if !Task.isCancelled { fallbackBrief = fallback }
-                }
-                .onChange(of: filter) { _, _ in pushWindowBackdrop() }
-                .onChange(of: isSearching) { _, _ in pushWindowBackdrop() }
-                .onChange(of: store.config.ambientAlbumArtEnabled) { _, _ in pushWindowBackdrop() }
-                .onAppear { pushWindowBackdrop() }
 
                 AmbientHeaderHairline(
                     isFinalizing: snap.pendingSlicesCount > 0, scheme: scheme, animate: !reduceMotion)
@@ -638,6 +637,502 @@ struct AmbientTimelineView: View {
             }
             .animation(.easeOut(duration: 0.15), value: timelineDropTargeted)
         }
+    }
+
+    /// The day's cover follows the day whichever layout shows it: loaded, evolved while today goes
+    /// on, and handed to the window as the faint wash behind it.
+    private func keepingDayCover<Content: View>(
+        items: [AmbientTimelineItem], dayMoments: [AmbientTimelineMoment], @ViewBuilder content: () -> Content
+    ) -> some View {
+        let watchKey = dayCoverWatchKey(dayMoments: dayMoments)
+        return content()
+            .onChange(of: snap.isCapturing) { wasCapturing, isNowCapturing in
+                if wasCapturing && !isNowCapturing {
+                    lastObservedSpeechEndedAt = Date()
+                }
+            }
+            .task(id: "\(watchKey)|\(page.day.timeIntervalSince1970)|\(docsReloadNonce)") {
+                guard activity.isActive, page.day == selectedDay else {
+                    if !activity.isActive { activity.isDirty = true }
+                    return
+                }
+                await syncAndEvolveDayCover(items: items, dayMoments: dayMoments)
+            }
+            .task(id: "\(watchKey)|\(docsGeneration)|\(docsReloadNonce)") {
+                guard activity.isActive, shouldShowDaySleeve(dayMoments: dayMoments) else { return }
+                let day = selectedDay, calendar = calendar, info = rowInfo
+                let fallback = await PageLoading.run {
+                    CoverArtDirector.fallbackBrief(for: Self.dayArtInput(
+                        selectedDay: day, calendar: calendar, rowInfo: info,
+                        dayMoments: dayMoments, previousBrief: nil))
+                }
+                if !Task.isCancelled { fallbackBrief = fallback }
+            }
+            .onChange(of: filter) { _, _ in pushWindowBackdrop() }
+            .onChange(of: isSearching) { _, _ in pushWindowBackdrop() }
+            .onChange(of: store.config.ambientAlbumArtEnabled) { _, _ in pushWindowBackdrop() }
+            .onAppear { pushWindowBackdrop() }
+    }
+
+    // MARK: Timeline layout (ledger with a contact sheet)
+
+    /// An off-screen render says which layout it draws; the app keeps the user's.
+    private var layoutMode: AmbientLayoutMode {
+        store.ambientPreview?.layout ?? AmbientLayoutMode.resolve(layoutRaw)
+    }
+
+    private var layoutBinding: Binding<AmbientLayoutMode> {
+        Binding(get: { layoutMode }, set: { layoutRaw = $0.rawValue })
+    }
+
+    /// Sealed, and not the one unlocked right now: nothing of what was said or seen in it is shown.
+    private func isLocked(_ m: AmbientTimelineMoment) -> Bool {
+        m.record.isEncrypted && unlockedSession?.sessionId != m.id
+    }
+
+    /// The pictures and files of a moment, oldest first. None of a locked one.
+    private func visuals(in m: AmbientTimelineMoment) -> [DeckVisual] {
+        DeckVisual.merged(photos: photos(in: m), attachments: attachments(in: m))
+    }
+
+    private var shownKind: AmbientLedgerKind { filter == .saved ? .saved : ledgerKind }
+
+    private var ledger: some View {
+        let items = dayItems
+        let dayMoments = page.day == selectedDay ? page.dayMoments : []
+        return ScrollViewReader { proxy in
+            AmbientLedgerTimelineView(railFolded: railFolded && store.ambientPreview == nil) {
+                ledgerRail
+            } canvas: { metrics in
+                VStack(alignment: .leading, spacing: 0) {
+                    keepingDayCover(items: items, dayMoments: dayMoments) {
+                        VStack(alignment: .leading, spacing: 8) {
+                            ledgerHeader(items: items, dayMoments: dayMoments, metrics: metrics)
+                            if filter == .all, !isSearching {
+                                ledgerScrubber(items: items, dayMoments: dayMoments, proxy: proxy)
+                            }
+                        }
+                        .padding(.horizontal, metrics.margin)
+                        .padding(.top, 10)
+                        .padding(.bottom, 6)
+                    }
+                    AmbientHeaderHairline(isFinalizing: snap.pendingSlicesCount > 0, scheme: scheme, animate: !reduceMotion)
+                    ledgerSheet(items: items, metrics: metrics)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+                        .overlay {
+                            if ledgerDropTargeted {
+                                DeckDropHighlight(label: "Drop to attach at \(AmbientFormat.time.string(from: deckPreview?.now ?? Date()))")
+                                    .padding(10)
+                            }
+                        }
+                }
+            } inspector: {
+                ledgerInspector
+            }
+            .onChange(of: deckScrollTarget) { _, target in
+                guard let target else { return }
+                deckScrollTarget = nil
+                scrollLedger(to: target, items: items, proxy: proxy)
+            }
+        }
+        // Files dropped anywhere on the page are attached at the time they land.
+        .onDrop(of: AttachmentDrop.types, isTargeted: $timelineDropTargeted) { providers in
+            AttachmentDrop.handle(providers) { urls in store.attachToLive(urls: urls) }
+        }
+        .animation(.easeOut(duration: 0.15), value: timelineDropTargeted)
+        .overlay(alignment: .bottomTrailing) { MeetingAttachmentNotice(attachments: attachmentsModel) }
+    }
+
+    private var ledgerDropTargeted: Bool { timelineDropTargeted || deckPreview?.isDropTargeted == true }
+
+    private var ledgerRail: some View {
+        let stats = page.day == selectedDay ? page.stats : AmbientDayStats()
+        let deck = deckContent
+        let synced = store.phoneSync.snapshot.devices.compactMap(\.lastSyncedAt).max().map(Date.init(timeIntervalSince1970:))
+        let seen = [deck.phoneTimes.max(), store.ambientPreview == nil ? synced : nil].compactMap { $0 }.max()
+        return AmbientLedgerRail(
+            content: AmbientLedgerRailContent(
+                selectedDay: selectedDay, days: days, counts: page.dayCounts, kind: shownKind,
+                kindCounts: [
+                    .all: AmbientLedgerDays.total(stats), .visuals: stats.photos + stats.attachments,
+                    .meetings: stats.meetings, .saved: savedCount,
+                ],
+                deck: deck, phoneLastSeen: seen, listeners: store.nearbyAmbientListeners,
+                mutedPeers: effectiveMutedPeerSummaries),
+            feed: levelFeed,
+            onSelectDay: { day in
+                railShown = false
+                showLedger(shownKind == .saved ? .all : ledgerKind)
+                closeSearch()
+                if day != selectedDay {
+                    ledgerPick = nil
+                    stepDay(to: day)
+                }
+            },
+            onSelectKind: { kind in
+                railShown = false
+                closeSearch()
+                showLedger(kind)
+            },
+            onMute: { store.requestMuteSelfFromAmbient(peerIds: [$0.peerId], scope: $1) },
+            onUnmute: { store.onUnmuteSelfFromAmbient?($0.peerId) },
+            onErase: { store.onEraseLastAmbientMinutes?($0.peerId, 5) })
+    }
+
+    private func showLedger(_ kind: AmbientLedgerKind) {
+        guard kind != shownKind else { return }
+        setFilter(kind == .saved ? .saved : .all)
+        if kind != .saved { ledgerKind = kind }
+    }
+
+    private func ledgerHeader(
+        items: [AmbientTimelineItem], dayMoments: [AmbientTimelineMoment], metrics: AmbientLedgerMetrics
+    ) -> some View {
+        let saved = filter == .saved
+        let stats = page.day == selectedDay ? page.stats : AmbientDayStats()
+        let relative = calendar.isDateInToday(selectedDay) || calendar.isDateInYesterday(selectedDay)
+        let monthDay = AmbientFormat.monthDay.string(from: selectedDay)
+        let sameYear = calendar.isDate(selectedDay, equalTo: Date(), toGranularity: .year)
+        let title = relative ? dayKicker(selectedDay) : AmbientFormat.weekday.string(from: selectedDay)
+        let date = relative
+            ? AmbientFormat.shortDay.string(from: selectedDay)
+            : sameYear ? monthDay : "\(monthDay), \(AmbientFormat.year.string(from: selectedDay))"
+        var summaries: [String]
+        if isSearching {
+            let found = searchGroups.reduce(0) { $0 + $1.items.count }
+            summaries = [found == 1 ? "1 result" : "\(found) results"]
+        } else if saved {
+            summaries = [savedStatsLine]
+        } else {
+            summaries = [3, 2, 1].map { AmbientLedgerDays.summary(stats, parts: $0) }
+        }
+        var actions = AmbientLedgerHeaderActions()
+        actions.toggleRail = {
+            if metrics.railForcedAway { railShown.toggle() } else {
+                withAnimation(.easeOut(duration: 0.18)) { railFolded.toggle() }
+            }
+        }
+        if !saved, !isSearching {
+            actions.earlierDay = previousDay.map { day in { stepLedgerDay(to: day) } }
+            actions.laterDay = nextDay.map { day in { stepLedgerDay(to: day) } }
+        }
+        actions.openSearch = { openSearch() }
+        actions.catchUp = { QuickRecapController.open($0, through: store.onToggleQuickRecap) }
+        actions.forget = { store.onForgetAmbient?($0) }
+        let showsSleeve = shouldShowDaySleeve(dayMoments: dayMoments) && metrics.canvasWidth >= 420
+        return AmbientLedgerHeader(
+            title: saved ? "Saved" : title, date: saved ? "" : date,
+            shortTitle: saved ? "Saved" : relative ? title : monthDay, summaries: summaries,
+            railVisible: metrics.showsRail, showsDayArrows: !metrics.showsRail && !saved, isSearching: searchOpen,
+            actions: actions, mode: layoutBinding
+        ) {
+            if showsSleeve { daySleeve(items: items, dayMoments: dayMoments, size: 30, radius: 6) }
+        } search: {
+            searchField(maxWidth: 360)
+        }
+        .popover(isPresented: $railShown, arrowEdge: .bottom) {
+            ledgerRail.frame(width: 214, height: 500)
+        }
+    }
+
+    private func stepLedgerDay(to day: Date) {
+        ledgerPick = nil
+        stepDay(to: day)
+    }
+
+    private func ledgerScrubber(
+        items: [AmbientTimelineItem], dayMoments: [AmbientTimelineMoment], proxy: ScrollViewProxy
+    ) -> some View {
+        let standalone = items.compactMap { item -> DeckVisual? in
+            switch item {
+            case .photo(let photo): return .photo(photo)
+            case .attachment(let attachment): return .attachment(attachment)
+            default: return nil
+            }
+        }
+        // A locked moment is a span on the rail and nothing more: no mark for what was promised in it.
+        let marked = items.map { item -> AmbientTimelineItem in
+            guard case .moment(let m) = item, isLocked(m) else { return item }
+            return .moment(AmbientTimelineMoment(record: m.record, start: m.start, end: m.end, openLoops: []))
+        }
+        var owners: [String: AmbientTimelineMoment] = [:]
+        for m in dayMoments { for visual in visuals(in: m) { owners[visual.id] = m } }
+        return AmbientDayScrubber(
+            day: selectedDay, items: marked, isLive: snap.isEnabled && calendar.isDateInToday(selectedDay), scheme: scheme,
+            pins: (standalone + dayMoments.flatMap(visuals(in:))).sorted { $0.capturedAt < $1.capturedAt },
+            onSelectPin: { visual in
+                let owner = owners[visual.id]
+                openLedger(.visual(visual, owner: owner?.id), toggles: false)
+                scrollLedger(to: ledgerKind == .visuals ? visual.id : owner.map { "m-\($0.id)" } ?? visual.id, items: items, proxy: proxy)
+            },
+            onSelectMoment: { id in
+                guard let m = dayMoments.first(where: { $0.id == id }) else { return }
+                openLedger(.moment(m), toggles: false)
+                scrollLedger(to: "m-\(id)", items: items, proxy: proxy)
+            },
+            onSelectMeeting: { id in
+                guard let record = store.meetingSessions.first(where: { $0.id == id }) else { return }
+                openLedger(.meeting(record), toggles: false)
+                scrollLedger(to: "mtg-\(id)", items: items, proxy: proxy)
+            })
+        .frame(height: 40)
+    }
+
+    /// The sheet is lazy, so its section is brought in first and then the card inside it.
+    private func scrollLedger(to card: String, items: [AmbientTimelineItem], proxy: ScrollViewProxy) {
+        if let section = ledgerSections(items).first(where: { $0.cards.contains { $0.id == card } }) {
+            proxy.scrollTo(section.id, anchor: .top)
+        }
+        DispatchQueue.main.async {
+            withAnimation(.easeOut(duration: 0.25)) { proxy.scrollTo(card, anchor: .center) }
+        }
+    }
+
+    private func ledgerSections(_ items: [AmbientTimelineItem], kind: AmbientLedgerKind? = nil) -> [AmbientLedgerSection] {
+        // A knock heard during a conversation is in its transcript, not on a card of its own.
+        let folded = Set(items.compactMap { item -> String? in
+            guard case .cue(let cue) = item, AmbientCueClip.matchingMoment(for: cue, in: page.moments) != nil else { return nil }
+            return cue.id
+        })
+        let quiet = items.compactMap { item -> AmbientQuietGap? in
+            if case .quiet(let gap) = item { return gap }
+            return nil
+        }
+        let kind = kind ?? ledgerKind
+        return AmbientLedgerSections.sections(
+            AmbientLedgerSections.cards(items: items, kind: kind, foldedCues: folded) { visuals(in: $0) },
+            quiet: kind == .all ? quiet : [], calendar: calendar)
+    }
+
+    @ViewBuilder
+    private func ledgerSheet(items: [AmbientTimelineItem], metrics: AmbientLedgerMetrics) -> some View {
+        if page.day != selectedDay || (isSearching && page.query != trimmedQuery) {
+            ProgressView().controlSize(.small).frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else {
+            let sections = isSearching ? searchSections : filter == .saved ? savedSections : ledgerSections(items)
+            if sections.isEmpty {
+                emptyNote(ledgerEmptyText)
+            } else {
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 0) {
+                        AmbientLedgerSheet(sections: sections, cardHeight: metrics.cardHeight, context: ledgerContext)
+                    }
+                    .padding(.horizontal, metrics.margin)
+                    .padding(.top, 12)
+                }
+            }
+        }
+    }
+
+    private var searchSections: [AmbientLedgerSection] {
+        searchGroups.map { group in
+            AmbientLedgerSection(
+                id: "day-\(Int(group.day.timeIntervalSince1970))", label: dayHeadingText(group.day),
+                cards: AmbientLedgerSections.cards(items: group.items, kind: .all) { visuals(in: $0) }.reversed())
+        }
+    }
+
+    /// Every saved moment with its saved lines after it, day by day.
+    private var savedSections: [AmbientLedgerSection] {
+        savedGroups.map { group in
+            AmbientLedgerSection(
+                id: "day-\(Int(group.day.timeIntervalSince1970))", label: dayHeadingText(group.day),
+                cards: group.items.flatMap { item -> [AmbientLedgerCard] in
+                    let m = moment(for: item)
+                    return [.moment(m)] + (isLocked(m) ? [] : item.moments.map { .quote($0, in: m) })
+                })
+        }
+    }
+
+    private var ledgerEmptyText: String {
+        if isSearching { return "No moments match “\(trimmedQuery)”." }
+        switch shownKind {
+        case .saved:
+            return savedCount > 0
+                ? "Loading saved moments…"
+                : "Nothing saved yet.\nSave a moment, or bookmark a line inside one, and it stays here with its audio."
+        case .visuals: return "No pictures or files this day.\nSnap one, grab a region, or drop a file here."
+        case .meetings: return "No meetings this day."
+        case .all:
+            guard calendar.isDateInToday(selectedDay) else { return "Nothing heard this day." }
+            return snap.isEnabled
+                ? "Nothing heard yet today. Moments appear here once someone speaks."
+                : "Nothing heard today. Turn Ambient on to keep a private timeline."
+        }
+    }
+
+    private var ledgerPictures: AmbientLedgerPictures {
+        AmbientLedgerPictures(
+            photos: store.ambientPreview?.photoImages ?? [:], attachments: attachmentsModel.previewImages,
+            privacy: attachmentsModel.privacy)
+    }
+
+    private var ledgerContext: AmbientLedgerSheetContext {
+        AmbientLedgerSheetContext(
+            pictures: ledgerPictures,
+            openCard: expandedMoment.flatMap { isLocked($0) ? nil : "m-\($0.id)" } ?? ledgerPick,
+            openVisual: ledgerPick, unlockingId: unlockingId,
+            unlockError: unlockErrorId.map { ($0, unlockErrorMessage ?? "Touch ID unlock failed") },
+            face: { face(of: $0) }, visuals: { visuals(in: $0) },
+            opensCue: { AmbientCueClip.matchingMoment(for: $0, in: page.moments) != nil }, open: { openLedger($0) },
+            delete: { attachmentsModel.remove($0) })
+    }
+
+    private func momentTitle(_ m: AmbientTimelineMoment) -> String {
+        docs[m.id].map { $0.title.hasPrefix("Ambient — ") || $0.title.isEmpty ? "Conversation" : $0.title }
+            ?? displayTitle(m.record)
+    }
+
+    private func momentPeople(_ m: AmbientTimelineMoment) -> String {
+        let speakers = rowInfo[m.id]?.speakers ?? []
+        if docs[m.id] != nil, !speakers.isEmpty { return AmbientLedgerPeople.line(speakers.map(\.name)) }
+        return AmbientLedgerPeople.line(m.record.speakerNames.filter { !VibeAnalytics.isUnlabeledSpeakerName($0) })
+    }
+
+    private func face(of m: AmbientTimelineMoment) -> AmbientLedgerMomentFace {
+        guard !isLocked(m) else { return .locked(m) }
+        let quotes = quotesBySession[m.id] ?? []
+        return AmbientLedgerMomentFace(
+            time: AmbientFormat.time.string(from: m.start), duration: AmbientFormat.duration(m.durationSeconds),
+            isLive: snap.activeEpisodeId == m.id && snap.isActivelyListening, isSaved: m.record.isPinned,
+            title: momentTitle(m), snippet: previewText(m, doc: docs[m.id], quotes: quotes), people: momentPeople(m),
+            quotes: max(quotes.count, m.record.momentCount), openLoops: m.openLoops.count, mood: rowInfo[m.id]?.mood)
+    }
+
+    /// Opens a card in the inspector. The sheet stays where it is. Opening what is already open
+    /// closes it, unless it was asked for from the scrubber (`toggles` is false).
+    private func openLedger(_ card: AmbientLedgerCard, toggles: Bool = true) {
+        switch card {
+        case .moment(let m):
+            if isLocked(m) {
+                ledgerPick = nil
+                unlockMoment(m)
+            } else if expandedId == m.id, ledgerPick == nil, toggles {
+                expandedId = nil
+            } else {
+                ledgerPick = nil
+                expandedId = m.id
+            }
+        case .visual(let visual, let owner):
+            let isOpen = ledgerPick == visual.id
+            if let owner {
+                guard let m = lookup(owner), !isLocked(m) else { return }
+                expandedId = owner
+            } else {
+                expandedId = nil
+            }
+            ledgerPick = isOpen && toggles ? nil : visual.id
+        case .meeting:
+            expandedId = nil
+            ledgerPick = ledgerPick == card.id && toggles ? nil : card.id
+        case .quote(let quote, let m):
+            guard !isLocked(m) else { return unlockMoment(m) }
+            ledgerPick = nil
+            playRequest = AmbientPlayRequest(
+                sessionId: m.id, transcriptTime: quote.timestampSeconds, segmentId: quote.segmentId)
+            expandedId = m.id
+        case .cue(let cue):
+            if let m = AmbientCueClip.matchingMoment(for: cue, in: page.moments) { openCueConversation(cue, in: m) }
+        }
+    }
+
+    private func closeLedgerDetail() {
+        expandedId = nil
+        ledgerPick = nil
+    }
+
+    private func quickLook(_ visual: DeckVisual) {
+        switch visual {
+        case .photo(let photo): lightboxPhoto = photo
+        case .attachment(let attachment): AmbientAttachmentActions.quickLook(attachment, privacy: attachmentsModel.privacy)
+        }
+    }
+
+    /// The live controls, and under them whatever is open.
+    private var ledgerInspector: some View {
+        let content = deckContent
+        return VStack(spacing: 0) {
+            AmbientLedgerLiveCard(
+                content: content, actions: deckActions, note: ledgerNote(content), error: snap.lastFinalizeError, feed: levelFeed)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 12)
+            ScrollViewReader { proxy in
+                ScrollView {
+                    ledgerDetail(content: content, proxy: proxy)
+                        .frame(maxWidth: .infinity, alignment: .topLeading)
+                        .id("ledger-detail")
+                }
+                // A picture picked from the transcript shows at the top, so the top comes into view.
+                .onChange(of: ledgerPick) { _, pick in
+                    if pick != nil { withAnimation(.easeOut(duration: 0.2)) { proxy.scrollTo("ledger-detail", anchor: .top) } }
+                }
+                .id(expandedId ?? ledgerPick ?? "idle")
+            }
+        }
+        .frame(maxHeight: .infinity, alignment: .top)
+    }
+
+    /// What Ambient is doing, in a few words that hold nothing of what was said.
+    private func ledgerNote(_ content: AmbientDeckContent) -> String? {
+        let pending = snap.pendingSlicesCount
+        if pending > 0 { return "Transcribing \(pending) clip\(pending == 1 ? "" : "s")" }
+        switch snap.phase {
+        case .privacyMuted(let until): return until.map { "Until \(AmbientFormat.time.string(from: $0))" } ?? "Mic closed"
+        case .pausedForManualMeeting: return "Recording a meeting"
+        case .pausedClamshell: return "Lid closed"
+        case .sleeping, .finalizing, .off: return "Mic closed"
+        case .idleListening, .capturingEpisode:
+            return content.stats ?? AmbientFormat.compactRoute(snap.routeReason)
+        }
+    }
+
+    @ViewBuilder
+    private func ledgerDetail(content: AmbientDeckContent, proxy: ScrollViewProxy) -> some View {
+        if let m = expandedMoment, !isLocked(m) {
+            AmbientLedgerMomentDetail(
+                moment: m, title: momentTitle(m), people: momentPeople(m), visuals: visuals(in: m), picked: ledgerPick,
+                pictures: ledgerPictures, onPick: { ledgerPick = $0.id }, onQuickLook: { quickLook($0) },
+                onOpenLoop: { openFocus(m, at: $0.timestampSeconds) }, onClose: { closeLedgerDetail() }
+            ) {
+                momentDrawer(m, stacked: true) { id in
+                    withAnimation(.easeOut(duration: 0.3)) { proxy.scrollTo(id, anchor: .center) }
+                }
+            }
+        } else if let visual = pickedVisual {
+            AmbientLedgerVisualDetail(
+                visual: visual, pictures: ledgerPictures, onQuickLook: { quickLook(visual) },
+                onDelete: { attachmentsModel.remove($0) }, onClose: { closeLedgerDetail() })
+        } else if let record = pickedMeeting {
+            AmbientLedgerMeetingDetail(
+                record: record, onOpen: { store.openMeetingDetail(id: record.id) }, onClose: { closeLedgerDetail() })
+        } else {
+            AmbientLedgerIdlePane(
+                content: content, recent: Array(page.visuals.suffix(6).reversed()), withheld: attachmentsModel.withheld,
+                pictures: ledgerPictures, dropTargeted: ledgerDropTargeted,
+                onOpen: { visual in
+                    openLedger(.visual(visual, owner: owner(of: visual)?.id))
+                },
+                onChooseFiles: { store.chooseFilesToAttach() })
+        }
+    }
+
+    private func owner(of visual: DeckVisual) -> AmbientTimelineMoment? {
+        let photos = page.photos.byMoment, attachments = page.attachments.byMoment
+        return page.moments.first { m in
+            (photos[m.id]?.contains { DeckVisual.photo($0).id == visual.id } ?? false)
+                || (attachments[m.id]?.contains { DeckVisual.attachment($0).id == visual.id } ?? false)
+        }
+    }
+
+    /// The picture picked with no moment open. Gone the instant the vault stops showing it.
+    private var pickedVisual: DeckVisual? {
+        guard let ledgerPick else { return nil }
+        return page.visuals.first { $0.id == ledgerPick && owner(of: $0) == nil }
+    }
+
+    private var pickedMeeting: MeetingSessionRecord? {
+        guard let ledgerPick, ledgerPick.hasPrefix("mtg-") else { return nil }
+        return store.meetingSessions.first { "mtg-\($0.id)" == ledgerPick && !$0.isAmbient }
     }
 
     // MARK: Hardware deck
@@ -834,6 +1329,7 @@ struct AmbientTimelineView: View {
             HStack(spacing: 14) {
                 AmbientFilterToggle(title: "All", count: nil, selected: filter == .all) { setFilter(.all) }
                 AmbientFilterToggle(title: "Saved", count: savedCount, selected: filter == .saved) { setFilter(.saved) }
+                if !deckHidden { AmbientLayoutToggle(mode: layoutBinding).frame(height: 17) }
             }
             .layoutValue(key: AmbientHeaderLayout.Part.self, value: .filter)
             headerActions
@@ -859,60 +1355,14 @@ struct AmbientTimelineView: View {
         showsSleeve: Bool
     ) -> some View {
         let showsSaved = filter == .saved
-        let fallbackGradient = fallbackBrief.map { CoverFallbackGradient.colors(forBrief: $0) }
-            ?? CoverFallbackGradient.colors(forMeetingTitle: "Ambient", id: LocalImageGenerator.dayKey(for: selectedDay))
-        let dayAccent = activeDayPalette?.accentColor(for: scheme) ?? Palette.accent
         let dayLabel = AmbientFormat.monthDay.string(from: selectedDay)
-        let dayID = LocalImageGenerator.dayKey(for: selectedDay, calendar: calendar)
 
         return Group {
             if showsSleeve && !showsSaved {
                 HStack(spacing: 6) {
                     dayStepButton(symbol: "chevron.left", target: previousDay, help: "Earlier day")
 
-                    Button {
-                        showDayCoverPopover.toggle()
-                    } label: {
-                        FramelessAlbumSleeve(
-                            image: activeDayCoverImage,
-                            palette: activeDayPalette,
-                            fallbackColors: fallbackGradient,
-                            size: 44,
-                            cornerRadius: 7,
-                            glowStyle: .ambientSmall,
-                            isGenerating: isGeneratingDayCover,
-                            imageRevision: dayCoverRevision
-                        )
-                        // Aspect-fill crops the landscape art visually, but its hit area
-                        // otherwise extends across the adjacent Earlier day button.
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .help("Open \(dayLabel) cover")
-                    .accessibilityLabel("Open \(dayLabel) cover")
-                    .popover(isPresented: $showDayCoverPopover, arrowEdge: .bottom) {
-                        CoverArtPopover(
-                            image: activeDayCoverImage,
-                            fallbackColors: fallbackGradient,
-                            captionLine: activeDayCaptionLine.isEmpty
-                                ? (fallbackBrief?.line ?? dayLabel)
-                                : activeDayCaptionLine,
-                            accentColor: dayAccent,
-                            suggestedSaveName: "yap-day-\(dayID).png",
-                            versions: dayCoverManifest?.versions ?? [],
-                            activeVersion: dayCoverManifest?.activeVersion,
-                            versionDirectory: LocalImageGenerator.ambientCoversDirectory,
-                            isRegenerating: isGeneratingDayCover,
-                            canRegenerate: store.imageModelAvailable && store.ambientPreview == nil,
-                            isLandscape: true,
-                            onSelectVersion: { entry in
-                                selectDayCoverVersion(entry, dayKey: dayID)
-                            },
-                            onRegenerate: {
-                                regenerateDayCoverManually(items: items, dayMoments: dayMoments)
-                            }
-                        )
-                    }
+                    daySleeve(items: items, dayMoments: dayMoments, size: 44, radius: 7)
 
                     VStack(alignment: .leading, spacing: 2) {
                         Text(dayKicker(selectedDay))
@@ -954,6 +1404,60 @@ struct AmbientTimelineView: View {
             }
         }
         .accessibilityElement(children: .contain)
+    }
+
+    /// The day's cover as a small sleeve. Clicking it opens the cover and its earlier versions.
+    private func daySleeve(
+        items: [AmbientTimelineItem], dayMoments: [AmbientTimelineMoment], size: CGFloat, radius: CGFloat
+    ) -> some View {
+        let fallbackGradient = fallbackBrief.map { CoverFallbackGradient.colors(forBrief: $0) }
+            ?? CoverFallbackGradient.colors(forMeetingTitle: "Ambient", id: LocalImageGenerator.dayKey(for: selectedDay))
+        let dayAccent = activeDayPalette?.accentColor(for: scheme) ?? Palette.accent
+        let dayLabel = AmbientFormat.monthDay.string(from: selectedDay)
+        let dayID = LocalImageGenerator.dayKey(for: selectedDay, calendar: calendar)
+        return Button {
+            showDayCoverPopover.toggle()
+        } label: {
+            FramelessAlbumSleeve(
+                image: activeDayCoverImage,
+                palette: activeDayPalette,
+                fallbackColors: fallbackGradient,
+                size: size,
+                cornerRadius: radius,
+                glowStyle: .ambientSmall,
+                isGenerating: isGeneratingDayCover,
+                imageRevision: dayCoverRevision
+            )
+            // Aspect-fill crops the landscape art visually, but its hit area
+            // otherwise extends across the adjacent Earlier day button.
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help("Open \(dayLabel) cover")
+        .accessibilityLabel("Open \(dayLabel) cover")
+        .popover(isPresented: $showDayCoverPopover, arrowEdge: .bottom) {
+            CoverArtPopover(
+                image: activeDayCoverImage,
+                fallbackColors: fallbackGradient,
+                captionLine: activeDayCaptionLine.isEmpty
+                    ? (fallbackBrief?.line ?? dayLabel)
+                    : activeDayCaptionLine,
+                accentColor: dayAccent,
+                suggestedSaveName: "yap-day-\(dayID).png",
+                versions: dayCoverManifest?.versions ?? [],
+                activeVersion: dayCoverManifest?.activeVersion,
+                versionDirectory: LocalImageGenerator.ambientCoversDirectory,
+                isRegenerating: isGeneratingDayCover,
+                canRegenerate: store.imageModelAvailable && store.ambientPreview == nil,
+                isLandscape: true,
+                onSelectVersion: { entry in
+                    selectDayCoverVersion(entry, dayKey: dayID)
+                },
+                onRegenerate: {
+                    regenerateDayCoverManually(items: items, dayMoments: dayMoments)
+                }
+            )
+        }
     }
 
     private func dayStepButton(symbol: String, target: Date?, help: String) -> some View {
@@ -1487,7 +1991,7 @@ struct AmbientTimelineView: View {
     @ViewBuilder
     private var headerActions: some View {
         if searchOpen {
-            searchField
+            searchField()
         } else {
             ViewThatFits(in: .horizontal) {
                 actions(compact: false)
@@ -1565,7 +2069,7 @@ struct AmbientTimelineView: View {
     }
 
     /// Only in the view tree while search is open, so opening the tab never focuses a text field.
-    private var searchField: some View {
+    private func searchField(maxWidth: CGFloat = 230) -> some View {
         HStack(spacing: 6) {
             Image(systemName: "magnifyingglass")
                 .font(.system(size: 10.5, weight: .medium))
@@ -1586,7 +2090,7 @@ struct AmbientTimelineView: View {
             .help("Close search")
             .accessibilityLabel("Close search")
         }
-        .frame(minWidth: 120, maxWidth: 230)
+        .frame(minWidth: 120, maxWidth: maxWidth)
         .padding(.bottom, 3)
         .overlay(alignment: .bottom) {
             Rectangle()
@@ -1757,13 +2261,23 @@ struct AmbientTimelineView: View {
         }
         AmbientPhotoImageCache.evict(shown)
         // What was attached on this Mac during it leaves the same way: no name, no thumbnail.
-        AmbientAttachmentThumbnailCache.evict(page.attachments.byMoment.removeValue(forKey: unlocked.sessionId) ?? [])
+        let shownFiles = page.attachments.byMoment.removeValue(forKey: unlocked.sessionId) ?? []
+        AmbientAttachmentThumbnailCache.evict(shownFiles)
+        dropVisuals(photos: shown, attachments: shownFiles)
         AttachmentQuickLook.shared.close()
         unlockedSession = nil
         store.lockAmbientSyncedMedia()
         docsGeneration &+= 1
         // The page is worked out again with nothing unlocked.
         docsReloadNonce &+= 1
+    }
+
+    /// Takes a moment's pictures and files out of the recent captures this instant, before the page
+    /// is worked out again: with no moment to hold them they must not stand by themselves.
+    private func dropVisuals(photos: [AmbientSyncedPhoto], attachments: [AmbientLocalAttachment]) {
+        let gone = Set(DeckVisual.merged(photos: photos, attachments: attachments).map(\.id))
+        page.visuals.removeAll { gone.contains($0.id) }
+        if let pick = ledgerPick, gone.contains(pick) { ledgerPick = nil }
     }
 
     /// Prompts Touch ID via the Mac's Secure Enclave to decrypt ONE Ambient moment for this single view.
@@ -1833,7 +2347,9 @@ struct AmbientTimelineView: View {
         let hidden = page.photos.byMoment.removeValue(forKey: m.id) ?? []
         if let open = lightboxPhoto, hidden.contains(where: { $0.id == open.id }) { lightboxPhoto = nil }
         AmbientPhotoImageCache.evict(hidden)
-        AmbientAttachmentThumbnailCache.evict(page.attachments.byMoment.removeValue(forKey: m.id) ?? [])
+        let hiddenFiles = page.attachments.byMoment.removeValue(forKey: m.id) ?? []
+        AmbientAttachmentThumbnailCache.evict(hiddenFiles)
+        dropVisuals(photos: hidden, attachments: hiddenFiles)
         AttachmentQuickLook.shared.close()
         // So does a day cover made from one of them: off Home now, and not read while sealing.
         let sealing: Set<String> = [m.id]
@@ -1959,48 +2475,8 @@ struct AmbientTimelineView: View {
                 }
 
                 if expanded {
-                    if doc == nil && missingDocs.contains(m.id) {
-                        Text("This moment’s transcript isn’t on this Mac any more.")
-                            .font(.system(size: 11))
-                            .foregroundStyle(.tertiary)
-                            .padding(.vertical, 6)
-                    } else {
-                        AmbientMomentDrawer(
-                            moment: m,
-                            doc: doc,
-                            revision: docsGeneration,
-                            quotes: quotes,
-                            cues: AmbientTimelineStore.cues(inside: m, from: store.ambientCues),
-                            allCues: store.ambientCues,
-                            profiles: store.speakerProfiles,
-                            store: store,
-                            player: player,
-                            playhead: player.clock,
-                            playRequest: $playRequest,
-                            previewPlayback: store.ambientPreview?.playback,
-                            unlockedSession: unlockedSession?.sessionId == m.id ? unlockedSession : nil,
-                            hasAudioOnDisk: unlockedSession?.sessionId == m.id || store.ambientPreview != nil || sessionsWithAudio.contains(m.id),
-                            photos: momentPhotos,
-                            onOpenPhoto: { lightboxPhoto = $0 },
-                            attachments: momentAttachments,
-                            attachmentPrivacy: attachmentsModel.privacy,
-                            onDeleteAttachment: { attachmentsModel.remove($0) },
-                            onLockNow: {
-                                withAnimation(.snappy(duration: 0.22)) {
-                                    expandedId = nil
-                                    focus = nil
-                                }
-                                lockActiveUnlockedSession()
-                            },
-                            onLockWithTouchID: { lockPlaintextMoment(m) },
-                            onForget: { confirmForget = m },
-                            onFocus: { t in openFocus(m, at: t) },
-                            scrollTo: { id in
-                                withAnimation(.easeOut(duration: 0.3)) { proxy.scrollTo(id, anchor: .center) }
-                            }
-                        )
-                        .id("drawer-\(m.id)")
-                        .transition(.opacity)
+                    momentDrawer(m) { id in
+                        withAnimation(.easeOut(duration: 0.3)) { proxy.scrollTo(id, anchor: .center) }
                     }
                 }
             }
@@ -2021,6 +2497,56 @@ struct AmbientTimelineView: View {
                 }
             )
             .padding(.bottom, 6)
+        }
+    }
+
+    /// The player and the transcript of an open moment: under its row, or in the inspector (`stacked`).
+    @ViewBuilder
+    private func momentDrawer(
+        _ m: AmbientTimelineMoment, stacked: Bool = false, scrollTo: @escaping (String) -> Void
+    ) -> some View {
+        if docs[m.id] == nil && missingDocs.contains(m.id) {
+            Text("This moment’s transcript isn’t on this Mac any more.")
+                .font(.system(size: 11))
+                .foregroundStyle(.tertiary)
+                .padding(.vertical, 6)
+        } else {
+            AmbientMomentDrawer(
+                moment: m,
+                doc: docs[m.id],
+                revision: docsGeneration,
+                quotes: quotesBySession[m.id] ?? [],
+                cues: AmbientTimelineStore.cues(inside: m, from: store.ambientCues),
+                allCues: store.ambientCues,
+                profiles: store.speakerProfiles,
+                store: store,
+                player: player,
+                playhead: player.clock,
+                playRequest: $playRequest,
+                previewPlayback: store.ambientPreview?.playback,
+                unlockedSession: unlockedSession?.sessionId == m.id ? unlockedSession : nil,
+                hasAudioOnDisk: unlockedSession?.sessionId == m.id || store.ambientPreview != nil || sessionsWithAudio.contains(m.id),
+                photos: photos(in: m),
+                onOpenPhoto: { lightboxPhoto = $0 },
+                attachments: attachments(in: m),
+                attachmentPrivacy: attachmentsModel.privacy,
+                onDeleteAttachment: { attachmentsModel.remove($0) },
+                onLockNow: {
+                    withAnimation(.snappy(duration: 0.22)) {
+                        expandedId = nil
+                        focus = nil
+                    }
+                    lockActiveUnlockedSession()
+                },
+                onLockWithTouchID: { lockPlaintextMoment(m) },
+                onForget: { confirmForget = m },
+                onFocus: { t in openFocus(m, at: t) },
+                scrollTo: scrollTo,
+                stacked: stacked,
+                onSelectVisual: { ledgerPick = $0.id }
+            )
+            .id("drawer-\(m.id)")
+            .transition(.opacity)
         }
     }
 
@@ -2546,7 +3072,9 @@ struct AmbientTimelineView: View {
         let gone = page.photos.byMoment.removeValue(forKey: m.id) ?? []
         if let open = lightboxPhoto, gone.contains(where: { $0.id == open.id }) { lightboxPhoto = nil }
         AmbientPhotoImageCache.evict(gone)
-        AmbientAttachmentThumbnailCache.evict(page.attachments.byMoment.removeValue(forKey: m.id) ?? [])
+        let goneFiles = page.attachments.byMoment.removeValue(forKey: m.id) ?? []
+        AmbientAttachmentThumbnailCache.evict(goneFiles)
+        dropVisuals(photos: gone, attachments: goneFiles)
         AttachmentQuickLook.shared.close()
         loadedRevision = nil
         store.onForgetAmbientMoment?(m.id)
@@ -2600,7 +3128,10 @@ struct AmbientTimelineView: View {
                                     for: items, photosByMoment: photoIndex.byMoment,
                                     attachmentsByMoment: attachmentIndex.byMoment),
                                 dayMoments: dayMoments, savedCount: count, revision: revision, photos: photoIndex,
-                                attachments: attachmentIndex, todayMoments: todayMoments)
+                                attachments: attachmentIndex, todayMoments: todayMoments,
+                                dayCounts: AmbientLedgerDays.counts(
+                                    moments: moments, meetings: sessions, photos: photos, attachments: attachments, calendar: calendar),
+                                visuals: DeckVisual.merged(photos: photos, attachments: attachments))
         }
         guard !Task.isCancelled else { return }
         page = next

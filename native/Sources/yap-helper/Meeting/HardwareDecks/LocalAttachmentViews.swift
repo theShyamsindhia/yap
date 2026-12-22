@@ -9,6 +9,8 @@ import SwiftUI
 /// only ever made of an attachment that may be shown: one the Ambient Vault withholds has none.
 enum AmbientAttachmentThumbnailCache {
     static let thumbnailPixels = 320
+    /// Longest edge of the picture the timeline's inspector shows.
+    static let previewPixels = 1_100
 
     private static let cache: NSCache<NSString, NSImage> = {
         let cache = NSCache<NSString, NSImage>()
@@ -61,7 +63,9 @@ enum AmbientAttachmentThumbnailCache {
     /// Drops what was drawn for these attachments: removed, or locked again.
     static func evict(_ attachments: [AmbientLocalAttachment]) {
         for attachment in attachments {
-            cache.removeObject(forKey: key(attachment, maxPixels: thumbnailPixels))
+            for size in [thumbnailPixels, previewPixels] {
+                cache.removeObject(forKey: key(attachment, maxPixels: size))
+            }
         }
     }
 }
@@ -76,6 +80,8 @@ struct AmbientAttachmentThumbnail: View {
     var privacy: AmbientLocalAttachmentPrivacy = .open
     /// A picture supplied by a preview, so an off-screen render never reads a file.
     var previewImage: NSImage? = nil
+    /// How sharp to draw it: one of the cache's own sizes, so that locking it evicts it.
+    var maxPixels = AmbientAttachmentThumbnailCache.thumbnailPixels
 
     @Environment(\.colorScheme) private var scheme
     @State private var image: NSImage?
@@ -84,7 +90,8 @@ struct AmbientAttachmentThumbnail: View {
 
     private var shown: NSImage? {
         guard allowed else { return nil }
-        return previewImage ?? image ?? AmbientAttachmentThumbnailCache.cached(attachment, privacy: privacy)
+        return previewImage ?? image
+            ?? AmbientAttachmentThumbnailCache.cached(attachment, privacy: privacy, maxPixels: maxPixels)
     }
 
     var body: some View {
@@ -122,7 +129,9 @@ struct AmbientAttachmentThumbnail: View {
                 image = nil
                 return
             }
-            let loaded = await AmbientAttachmentThumbnailCache.image(for: attachment, privacy: privacy)
+            // Another file's picture never stands in for this one while it loads.
+            image = nil
+            let loaded = await AmbientAttachmentThumbnailCache.image(for: attachment, privacy: privacy, maxPixels: maxPixels)
             if !Task.isCancelled { image = loaded }
         }
         .accessibilityHidden(true)

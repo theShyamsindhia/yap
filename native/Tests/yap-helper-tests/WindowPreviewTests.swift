@@ -57,14 +57,14 @@ final class WindowPreviewTests: XCTestCase {
                     return copy
                 }
             }),
-            // Voice Vibes has its own Settings category: the layout picker and Mood Analysis.
-            ("settings-vibes", CGSize(width: 680, height: 1240), {
+            // Every look and sound in one place, the Vibes layouts among them.
+            ("settings-appearance", CGSize(width: 680, height: 1240), {
                 $0.selectedTab = .settings
-                $0.selectedSettingsCategory = .vibes
+                $0.selectedSettingsCategory = .appearance
             }),
-            ("settings-vibes-mood-ready", CGSize(width: 680, height: 1240), {
+            ("settings-meetings-mood-ready", CGSize(width: 680, height: 1240), {
                 $0.selectedTab = .settings
-                $0.selectedSettingsCategory = .vibes
+                $0.selectedSettingsCategory = .meetings
                 $0.enhancementModels = [.senseVoice: .ready, .localVqe: .notDownloaded, .campPlus: .ready]
             }),
             // A normal day: meeting marker, mood dot, sound glyphs, an unnamed speaker, saved + quotes.
@@ -669,9 +669,9 @@ final class WindowPreviewTests: XCTestCase {
                 $0.selectedTab = .settings
                 $0.selectedSettingsCategory = .dictation
             }),
-            ("settings-meetings-nearby", CGSize(width: 680, height: 820), { store in
+            ("settings-devices-nearby", CGSize(width: 680, height: 820), { store in
                 store.selectedTab = .settings
-                store.selectedSettingsCategory = .meetings
+                store.selectedSettingsCategory = .devices
                 store.nearbySnapshot = NearbySnapshot(
                     peers: [NearbyPeer(id: "yap-0a1b2c", status: .idle, protocolVersion: 1, displayName: "Sam", isTrusted: true)],
                     permissionDenied: true, isBrowsing: true, isAdvertising: true)
@@ -681,36 +681,55 @@ final class WindowPreviewTests: XCTestCase {
                     lastSeenAt: "2026-12-07T10:00:00Z", trustedAt: "2026-12-01T10:00:00Z")]
             }),
             // Mood + LocalVQE switched on: one model downloading, one ready; CAM++ waiting.
-            ("settings-meetings-enhancements", CGSize(width: 680, height: 820), { store in
+            ("settings-meetings-enhancements", CGSize(width: 680, height: 1560), { store in
                 store.selectedTab = .settings
                 store.selectedSettingsCategory = .meetings
                 store.config.meetingEmotionHeatmap = true
                 store.config.meetingDenoiseBeforeTranscribe = true
                 store.config.meetingSpeakerEmbedder = "campplus"
+                store.focusSettingsAnchor = "meetingAdvanced"
                 store.enhancementModels = [.senseVoice: .downloading(0.42), .localVqe: .ready, .campPlus: .notDownloaded]
+            }),
+            ("settings-ambient", CGSize(width: 680, height: 1180), {
+                $0.selectedTab = .settings
+                $0.selectedSettingsCategory = .ambient
+                $0.config.ambientEnabled = true
+                $0.config.ambientAgentContext = true
+            }),
+            ("settings-voice-ambient-off", CGSize(width: 680, height: 820), {
+                $0.selectedTab = .settings
+                $0.selectedSettingsCategory = .voice
+                $0.config.ambientEnabled = false
+            }),
+            ("settings-vocabulary-badge", CGSize(width: 680, height: 560), {
+                $0.selectedTab = .settings
+                $0.selectedSettingsCategory = .vocabulary
+                $0.config.vocabulary = (1...19).map { "Word \($0)" }
+                $0.config.replacements = [:]
+                $0.config.snippets = [:]
             }),
             ("settings-ai", CGSize(width: 680, height: 480), { store in
                 store.selectedTab = .settings
-                store.selectedSettingsCategory = .ai
+                store.selectedSettingsCategory = .agents
                 let sampleStatuses = Self.sampleAgentSkillStatuses()
                 store.setPreviewAgentSkills(sampleStatuses, canonicalState: .notInstalled, expandAdvanced: false)
             }),
             ("settings-ai-advanced", CGSize(width: 680, height: 860), { store in
                 store.selectedTab = .settings
-                store.selectedSettingsCategory = .ai
+                store.selectedSettingsCategory = .agents
                 let sampleStatuses = Self.sampleAgentSkillStatuses(installed: true)
                 store.setPreviewAgentSkills(sampleStatuses, canonicalState: .installed, expandAdvanced: true)
             }),
             ("settings-ai-with-hooks", CGSize(width: 680, height: 520), { store in
                 store.selectedTab = .settings
-                store.selectedSettingsCategory = .ai
+                store.selectedSettingsCategory = .agents
                 store.setPreviewAgentSkills(
                     Self.sampleAgentSkillStatuses(installed: true), canonicalState: .installed, expandAdvanced: false)
                 store.setPreviewHooks(Self.sampleHooksSnapshot())
             }),
-            ("settings-resources", CGSize(width: 680, height: 540), { store in
+            ("settings-resources", CGSize(width: 680, height: 1100), { store in
                 store.selectedTab = .settings
-                store.selectedSettingsCategory = .resources
+                store.selectedSettingsCategory = .models
                 let cal = Calendar.current
                 let todayStart = cal.startOfDay(for: Date())
                 let refNow = todayStart.addingTimeInterval(18 * 3600 + 30 * 60)
@@ -741,9 +760,9 @@ final class WindowPreviewTests: XCTestCase {
                 store.resourcePreviewNow = refNow
                 store.resourcePreviewMonitor = ResourceUsageMonitor.preview(samples: previewSamples, now: refNow)
             }),
-            ("settings-resources-iphone", CGSize(width: 680, height: 600), { store in
+            ("settings-resources-iphone", CGSize(width: 680, height: 1160), { store in
                 store.selectedTab = .settings
-                store.selectedSettingsCategory = .resources
+                store.selectedSettingsCategory = .models
                 let todayStart = Calendar.current.startOfDay(for: Date())
                 let refNow = todayStart.addingTimeInterval(18 * 3600 + 30 * 60)
                 // A day on a paired iPhone: idle, a dictation, a recorded meeting whose
@@ -979,37 +998,37 @@ final class WindowPreviewTests: XCTestCase {
         ]
     }
 
-    /// Voice Vibes lives in its own Settings category, right after Ambient.
+    /// The Vibes page is gone: its layout is with the other looks, and the mood model is with
+    /// Meetings. The links that led to the page still lead to them.
     @MainActor
-    func testVibesHasItsOwnSettingsCategory() {
+    func testVibesSettingsMovedToAppearanceAndMeetings() {
         typealias Category = AppStore.SettingsCategory
-        XCTAssertEqual(Category.forAnchor("vibes"), .vibes)
-        XCTAssertEqual(Category.forAnchor("vibesLayout"), .vibes)
-        XCTAssertEqual(Category.forAnchor("vibesMood"), .vibes)
-        XCTAssertEqual(Category.forAnchor("homeHeader"), .general)
+        XCTAssertEqual(Category.forAnchor("vibes"), .appearance)
+        XCTAssertEqual(Category.forAnchor("vibesLayout"), .appearance)
+        XCTAssertEqual(Category.forAnchor("vibesMood"), .meetings)
+        XCTAssertEqual(Category.forAnchor("homeHeader"), .appearance)
         XCTAssertEqual(Category.forAnchor("updates"), .general)
-        XCTAssertEqual(Category.vibes.title, "Vibes")
-        XCTAssertEqual(Category.vibes.symbol, "waveform.path.ecg")
-        let all = Category.allCases
-        XCTAssertEqual(all.firstIndex(of: .vibes), all.firstIndex(of: .ambient).map { $0 + 1 })
+        XCTAssertNil(Category(rawValue: "vibes"))
     }
 
+    /// The Resources page is gone too: the timeline closes the Models page.
     @MainActor
-    func testResourcesHasItsOwnSettingsCategory() {
+    func testResourcesSettingsMovedToTheEndOfModels() {
         typealias Category = AppStore.SettingsCategory
-        XCTAssertEqual(Category.forAnchor("resources"), .resources)
-        XCTAssertEqual(Category.forAnchor("usage"), .resources)
-        XCTAssertEqual(Category.forAnchor("performance"), .resources)
-        XCTAssertEqual(Category.forAnchor("telemetry"), .resources)
-        XCTAssertEqual(Category.resources.title, "Resources")
-        XCTAssertEqual(Category.resources.symbol, "chart.xyaxis.line")
+        for anchor in ["resources", "usage", "performance", "telemetry"] {
+            XCTAssertEqual(MacSettingsSection.forAnchor(anchor), .resources, anchor)
+            XCTAssertEqual(Category.forAnchor(anchor), .models, anchor)
+        }
+        XCTAssertNil(Category(rawValue: "resources"))
+        XCTAssertEqual(MacSettingsSection.allCases.last { $0.category == .models }, .resources)
     }
 
-    /// Zero hooks: Settings → Agents shows no hooks row at all.
+    /// Settings → Agents says how the hooks are doing, also when there are none.
     @MainActor
-    func testHooksRowStaysHiddenWithoutHooks() {
+    func testHooksSummarySaysWhatIsThere() {
         let store = Self.sampleStore()
         XCTAssertFalse(store.hooksSnapshot.hasAnything)
+        XCTAssertEqual(HookUIFormat.summary(store.hooksSnapshot), "No hooks yet")
         store.setPreviewHooks(Self.sampleHooksSnapshot())
         XCTAssertTrue(store.hooksSnapshot.hasAnything)
         XCTAssertEqual(store.hooksSnapshot.pendingHooks.map(\.id), ["standup-digest"])
@@ -1061,13 +1080,15 @@ final class WindowPreviewTests: XCTestCase {
         }
 
         // Resizing wider must keep the detail scroll view spanning the full detail pane width
-        // (1040pt window minus the subcategory sidebar) so scrolling works in the side margins.
+        // (1040pt window minus the page sidebar) so scrolling works in the side margins.
         window.setContentSize(NSSize(width: 1040, height: 600))
         window.layoutIfNeeded()
         window.displayIfNeeded()
         let wideScrollViews = findScrollViews(hosting.view)
         XCTAssertTrue(
-            wideScrollViews.contains { $0.convert($0.bounds, to: nil).width >= 1036 - SettingsSidebarRow.columnWidth },
+            wideScrollViews.contains {
+                $0.convert($0.bounds, to: nil).width >= 1036 - SettingsWindowController.settingsSidebarWidth
+            },
             "Expected Settings detail NSScrollView to span the full detail pane width"
         )
     }

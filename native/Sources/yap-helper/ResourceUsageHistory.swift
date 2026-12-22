@@ -597,7 +597,7 @@ final class ResourceUsageMonitor: ObservableObject, @unchecked Sendable {
     /// When `0`, background telemetry still writes JSONL on `queue` with zero main-thread SwiftUI redraws.
     private var uiObserverCount: Int = 0
 
-    /// Marks Settings → Resources as visible on screen and publishes the latest samples immediately.
+    /// Marks Settings → Models as visible on screen and publishes the latest samples immediately.
     func beginUIObserving() {
         queue.async { [weak self] in
             guard let self, !self.isPreviewMode else { return }
@@ -608,7 +608,7 @@ final class ResourceUsageMonitor: ObservableObject, @unchecked Sendable {
         }
     }
 
-    /// Marks Settings → Resources as hidden/occluded so background 30 s sampling causes zero UI redraws.
+    /// Marks Settings → Models as hidden/occluded so background 30 s sampling causes zero UI redraws.
     func endUIObserving() {
         queue.async { [weak self] in
             guard let self, !self.isPreviewMode else { return }
@@ -691,7 +691,7 @@ final class ResourceUsageMonitor: ObservableObject, @unchecked Sendable {
         captureBurstIfReady(tag: tag)
     }
 
-    /// Triggers an on-demand sample (e.g., while Settings → Resources is visible to keep `Current` fresh).
+    /// Triggers an on-demand sample (e.g., while Settings → Models is visible to keep `Current` fresh).
     func sampleNow(persist: Bool = false) {
         queue.async { [weak self] in
             guard let self, !self.isPreviewMode else { return }
@@ -981,7 +981,7 @@ struct PhoneResourceSample: Codable, Equatable, Sendable, Identifiable {
 ///
 /// What the iPhone is called is not here and is never written beside the samples: that is
 /// its owner's name as often as not ("Raj’s iPhone"), and this folder is measurements.
-/// Settings → Resources names an iPhone from this Mac's list of paired iPhones instead
+/// Settings → Models names an iPhone from this Mac's list of paired iPhones instead
 /// (`PhoneResourceTelemetryMonitor.displayName`).
 struct PhoneResourceDeviceInfo: Codable, Equatable, Identifiable, Sendable {
     var deviceId: String
@@ -1368,7 +1368,7 @@ final class PhoneResourceTelemetryStore: @unchecked Sendable {
     }
 }
 
-/// One paired iPhone's day, ready for Settings → Resources to draw.
+/// One paired iPhone's day, ready for Settings → Models to draw.
 struct PhoneResourceTimeline: Equatable, Identifiable, Sendable {
     var device: PhoneResourceDeviceInfo
     var samples: [ResourceSample]
@@ -1386,7 +1386,7 @@ struct PhoneResourceTimeline: Equatable, Identifiable, Sendable {
     }
 }
 
-/// What Settings → Resources knows of the paired iPhones. It reads the files when the page
+/// What Settings → Models knows of the paired iPhones. It reads the files when the page
 /// comes on screen and again when an iPhone sends more while the page is showing; with the
 /// page closed, telemetry arriving costs it nothing beyond remembering that it did.
 final class PhoneResourceTelemetryMonitor: ObservableObject, @unchecked Sendable {
@@ -1441,7 +1441,7 @@ final class PhoneResourceTelemetryMonitor: ObservableObject, @unchecked Sendable
         pairedNames[deviceId] ?? Self.unpairedName
     }
 
-    /// Settings → Resources came on screen.
+    /// Settings → Models came on screen.
     func beginUIObserving() {
         queue.async { [weak self] in
             guard let self, !self.isPreviewMode else { return }

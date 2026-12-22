@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// Settings → Resources: Today's resource usage card (`12 AM → Now`) with 4 KPI tiles,
+/// Settings → Models: Today's resource usage card (`12 AM → Now`) with 4 KPI tiles,
 /// an interactive dual-track SwiftUI `Canvas` timeline (Memory + CPU + colored activity spike markers),
 /// smooth pointer hover scrub, live refresh while open, and history clearing.
 ///

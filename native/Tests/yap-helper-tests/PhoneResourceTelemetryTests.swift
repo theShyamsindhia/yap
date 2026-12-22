@@ -364,7 +364,7 @@ final class PhoneResourceTelemetryTests: XCTestCase {
         XCTAssertEqual(device["osVersion"] as? String, "iOS 27.3")
         XCTAssertEqual(device["lastReceivedAt"] as? String, "2026-12-21T12:00:00Z")
 
-        // Settings → Resources is told, once, on the main thread's behalf.
+        // Settings → Models is told, once, on the main thread's behalf.
         XCTAssertEqual(rig.arrivals.devices.map(\.deviceId), [phoneID])
         XCTAssertEqual(
             Mirror(reflecting: try XCTUnwrap(rig.arrivals.devices.first)).children.compactMap(\.label),
@@ -1051,7 +1051,7 @@ final class PhoneResourceTelemetryTests: XCTestCase {
         let whileClosed = await timelines()
         XCTAssertEqual(whileClosed, [])
 
-        // Settings → Resources opens: the iPhone is there.
+        // Settings → Models opens: the iPhone is there.
         monitor.beginUIObserving()
         let opened = await timelines()
         XCTAssertEqual(opened.map(\.device.deviceId), [phoneID])

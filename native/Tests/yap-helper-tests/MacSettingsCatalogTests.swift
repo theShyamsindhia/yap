@@ -27,21 +27,195 @@ final class MacSettingsCatalogTests: XCTestCase {
         XCTAssertNil(AppStore.SettingsCategory.forAnchor("nowhere"))
     }
 
-    /// The page a result is said to be on is the one that draws its section.
+    /// The pages draw their sections from the catalog, so a result is always on the page it names.
     func testThePagesDrawTheSectionsTheCatalogGivesThem() throws {
         let text = try source("SettingsWindow.swift")
-        let start = try XCTUnwrap(text.range(of: "switch navigation.selectedCategory {"))
-        let end = try XCTUnwrap(text[start.upperBound...].range(of: ".formStyle(.grouped)"))
-        let pages = text[start.upperBound..<end.lowerBound].components(separatedBy: "\n                            case .").dropFirst()
-        XCTAssertEqual(pages.count, AppStore.SettingsCategory.allCases.count)
-        for page in pages {
-            let name = String(page.prefix { $0 != ":" })
-            let category = try XCTUnwrap(AppStore.SettingsCategory(rawValue: name), name)
-            let drawn = page.components(separatedBy: ".id(").dropFirst().map { part in
-                part.hasPrefix("Self.updatesAnchor") ? "updates" : String(part.dropFirst().prefix { $0 != "\"" })
-            }
-            XCTAssertEqual(drawn.sorted(), MacSettingsSection.allCases.filter { $0.category == category }.map(\.rawValue).sorted(), name)
+        let start = try XCTUnwrap(text.range(of: "private var pageSections: [MacSettingsSection] {"))
+        let body = text[start.upperBound...].prefix(400)
+        XCTAssertTrue(body.contains("MacSettingsSection.allCases.filter"))
+        XCTAssertTrue(body.contains("id.category == navigation.selectedCategory"))
+        XCTAssertTrue(text.contains("ForEach(pageSections) { id in"))
+        XCTAssertTrue(text.contains("section(id).id(id.rawValue)"))
+        // Sections and rows are both listed page by page, in the sidebar's order.
+        XCTAssertEqual(unique(MacSettingsSection.allCases.map(\.category)), AppStore.SettingsCategory.allCases)
+        XCTAssertEqual(unique(MacSettingsCatalog.entries.map(\.section)), MacSettingsSection.allCases)
+    }
+
+    // MARK: - Pages
+
+    func testTheSidebarHasFourGroupsOfPages() {
+        typealias Group = AppStore.SettingsGroup
+        XCTAssertEqual(Group.allCases.map(\.title), ["Dictate", "Listen & Speak", "Connect", "Yap"])
+        XCTAssertEqual(Group.allCases.map(\.categories), [
+            [.shortcuts, .dictation, .vocabulary], [.meetings, .ambient, .voice], [.devices, .agents],
+            [.appearance, .models, .general],
+        ])
+        XCTAssertEqual(Group.allCases.flatMap(\.categories), AppStore.SettingsCategory.allCases)
+        XCTAssertEqual(AppStore.SettingsCategory.allCases.map(\.title), [
+            "Shortcuts", "Dictation", "Vocabulary", "Meetings", "Ambient", "Read Aloud & LYLA", "iPhone & Nearby",
+            "Agents", "Appearance & Sound", "Models", "General",
+        ])
+        for page in AppStore.SettingsCategory.allCases {
+            XCTAssertNotNil(NSImage(systemSymbolName: page.symbol, accessibilityDescription: nil), page.symbol)
         }
+    }
+
+    /// Every page name fits the sidebar on one line, in the weight it has when selected, and so
+    /// does Vocabulary beside a three-digit count.
+    func testEveryPageNameFitsTheSidebar() {
+        func width(_ text: String, _ size: CGFloat) -> CGFloat {
+            (text as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: size, weight: .semibold)]).width
+        }
+        // The sidebar's and the row's side padding, the symbol, and the gaps round the spacer.
+        let room = SettingsWindowController.settingsSidebarWidth - 16 - 18 - 17 - 8 - 12
+        for page in AppStore.SettingsCategory.allCases {
+            let badge = page == .vocabulary ? width("888", 10) + 10 + 8 : 0
+            XCTAssertLessThanOrEqual(width(page.title, 12.5) + badge, room, page.title)
+        }
+    }
+
+    /// Where each of the 69 rows is. A row that moves has to be moved here too.
+    func testEveryRowIsOnItsPage() {
+        let expected: [(MacSettingsSection, AppStore.SettingsCategory, [String])] = [
+            (.hotkey, .shortcuts, ["hotkey-key"]),
+            (.meetingShortcuts, .shortcuts, ["hotkey-meeting", "hotkey-bookmark"]),
+            (.actionShortcuts, .shortcuts, ["hotkey-read", "hotkey-speak-image", "hotkey-catchup"]),
+            (.text, .dictation, ["dictation-deliver", "dictation-live-typing", "dictation-space", "dictation-clipboard"]),
+            (.cleanup, .dictation, ["dictation-format", "dictation-digits", "dictation-polish"]),
+            (.accuracy, .dictation, ["dictation-screen", "dictation-learn"]),
+            (.voicecommands, .dictation, ["dictation-voice-commands"]),
+            (.autosend, .dictation, ["dictation-autosend"]),
+            (.learned, .vocabulary, ["vocab-learned"]),
+            (.vocabulary, .vocabulary, ["vocab-words"]),
+            (.replacements, .vocabulary, ["vocab-replace"]),
+            (.snippets, .vocabulary, ["vocab-snippets"]),
+            (.meetings, .meetings, ["meetings-capture", "meetings-language", "meetings-exclude", "meetings-mic"]),
+            (.meetingSpeakers, .meetings, ["meetings-settings", "meetings-sensitivity"]),
+            (.meetingNotes, .meetings, ["meetings-brief", "meetings-reminders", "meetings-search"]),
+            (.vibesMood, .meetings, ["meetings-mood", "vibes-mood"]),
+            (.meetingStorage, .meetings, ["meetings-storage", "meetings-retention"]),
+            (.meetingAdvanced, .meetings, ["meetings-embedder", "meetings-denoise", "meetings-music"]),
+            (.ambient, .ambient, ["ambient-recording"]),
+            (.ambientPrivacy, .ambient, ["ambient-privacy", "ambient-vault", "ambient-presence"]),
+            (.ambientNotices, .ambient, ["ambient-alerts", "ambient-names", "ambient-loops", "ambient-search"]),
+            (.ambientPower, .ambient, ["ambient-defer"]),
+            (.tts, .voice, ["models-tts", "models-music"]),
+            (.lyla, .voice, ["lyla"]),
+            (.iphone, .devices, ["general-iphone", "general-iphone-paste", "general-iphone-compute"]),
+            (.nearby, .devices, ["meetings-nearby"]),
+            (.ai, .agents, ["ai-skills"]),
+            (.agentContext, .agents, ["ambient-agents"]),
+            (.hardwareDeck, .appearance, ["ambient-deck", "ambient-set"]),
+            (.sounds, .appearance, ["general-sounds"]),
+            (.homeHeader, .appearance, ["general-stats"]),
+            (.vibesLayout, .appearance, ["vibes-layout"]),
+            (.feedback, .appearance, ["general-feedback"]),
+            (.storage, .models, ["models-storage"]),
+            (.model, .models, ["models-speed"]),
+            (.localllm, .models, ["models-localllm"]),
+            (.imggen, .models, ["models-imggen"]),
+            (.resources, .models, ["resources-timeline"]),
+            (.updates, .general, ["general-updates"]),
+            (.history, .general, ["general-history"]),
+            (.app, .general, ["general-app"]),
+        ]
+        XCTAssertEqual(MacSettingsCatalog.entries.count, 69)
+        XCTAssertEqual(expected.flatMap(\.2), MacSettingsCatalog.entries.map(\.id))
+        XCTAssertEqual(expected.map(\.0), MacSettingsSection.allCases)
+        for (section, page, ids) in expected {
+            XCTAssertEqual(section.category, page, section.rawValue)
+            XCTAssertEqual(MacSettingsCatalog.entries.filter { $0.section == section }.map(\.id), ids, section.rawValue)
+        }
+    }
+
+    // MARK: - Links
+
+    /// Every name a link has ever used still leads somewhere, to the section that has it now.
+    func testOldLinksLeadToWhereThingsAreNow() {
+        let expected: [String: (MacSettingsSection, AppStore.SettingsCategory)] = [
+            "vibes": (.vibesLayout, .appearance), "usage": (.resources, .models), "performance": (.resources, .models),
+            "telemetry": (.resources, .models), "phonesync": (.iphone, .devices), "skills": (.ai, .agents),
+            "agents": (.ai, .agents), "ai": (.ai, .agents), "home": (.homeHeader, .appearance),
+            "dictation": (.text, .dictation), "general": (.updates, .general), "shortcuts": (.hotkey, .shortcuts),
+            "models": (.storage, .models), "voice": (.tts, .voice), "devices": (.iphone, .devices),
+            "appearance": (.hardwareDeck, .appearance), "nearby": (.nearby, .devices), "tts": (.tts, .voice),
+        ]
+        for (anchor, place) in expected {
+            XCTAssertEqual(MacSettingsSection.forAnchor(anchor), place.0, anchor)
+            XCTAssertEqual(AppStore.SettingsCategory.forAnchor(anchor), place.1, anchor)
+        }
+        for page in AppStore.SettingsCategory.allCases {
+            XCTAssertEqual(AppStore.SettingsCategory.forAnchor(page.rawValue), page, page.rawValue)
+        }
+    }
+
+    /// An old link scrolls to a section that is on the page, not to its own name.
+    @MainActor
+    func testAnOldLinkScrollsToTheSectionItNowMeans() {
+        let store = AppStore(config: Config(), state: DaemonState())
+        var search = "deck"
+        for (anchor, section) in [("vibes", MacSettingsSection.vibesLayout), ("usage", .resources), ("models", .storage)] {
+            store.focusSettingsAnchor = anchor
+            XCTAssertEqual(store.prepareSettingsNavigation(search: &search), section.rawValue, anchor)
+            XCTAssertEqual(store.selectedSettingsCategory, section.category, anchor)
+        }
+    }
+
+    /// With Ambient off, its page is only the switch, so everything about it leads there.
+    @MainActor
+    func testAmbientLinksLeadToTheSwitchWhileItIsOff() {
+        var config = Config()
+        var search = ""
+        for (enabled, place) in [(false, "ambient"), (true, "ambientPrivacy")] {
+            config.ambientEnabled = enabled
+            let store = AppStore(config: config, state: DaemonState())
+            store.focusSettingsAnchor = "ambientPrivacy"
+            XCTAssertEqual(store.prepareSettingsNavigation(search: &search), place)
+            XCTAssertEqual(store.selectedSettingsCategory, .ambient)
+        }
+    }
+
+    func testALinkOpensTheFoldedPartItLeadsInto() {
+        XCTAssertEqual(MacSettingsDisclosure.meetingAdvanced.sections, [.meetingAdvanced])
+        XCTAssertEqual(MacSettingsDisclosure.individualModels.sections, [.model, .localllm, .imggen])
+        XCTAssertEqual(MacSettingsDisclosure.holding(anchor: "meetingAdvanced"), .meetingAdvanced)
+        for anchor in ["model", "localllm", "imggen"] {
+            XCTAssertEqual(MacSettingsDisclosure.holding(anchor: anchor), .individualModels, anchor)
+        }
+        for anchor in [nil, "nowhere", "tts", "models", "storage", "resources", "meetings", "updates"] {
+            XCTAssertNil(MacSettingsDisclosure.holding(anchor: anchor), anchor ?? "nil")
+        }
+        for query in ["cam++", "localvqe", "suppression"] {
+            let section = MacSettingsCatalog.search(query).first?.section
+            XCTAssertEqual(MacSettingsDisclosure.holding(anchor: section?.rawValue), .meetingAdvanced, query)
+        }
+    }
+
+    /// Advanced in Meetings is drawn folded, and unfolded once a link leads inside.
+    @MainActor
+    func testAdvancedIsDrawnOpenOnlyWhenALinkLeadsInside() throws {
+        func height(_ anchor: String?) throws -> CGFloat {
+            let store = AppStore(config: Config(), state: DaemonState())
+            store.showOnboarding = false
+            store.selectedTab = .settings
+            store.selectedSettingsCategory = .meetings
+            store.focusSettingsAnchor = anchor
+            let host = NSHostingView(rootView: MainWindowView(store: store))
+            host.sizingOptions = []
+            host.frame = CGRect(x: 0, y: 0, width: 760, height: 520)
+            let window = NSWindow(contentRect: host.frame, styleMask: [.titled], backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            window.contentView = host
+            host.layoutSubtreeIfNeeded()
+            RunLoop.main.run(until: Date().addingTimeInterval(0.6))
+            host.layoutSubtreeIfNeeded()
+            func scrolls(_ view: NSView) -> [NSScrollView] {
+                (view as? NSScrollView).map { [$0] } ?? view.subviews.flatMap(scrolls)
+            }
+            let detail = scrolls(host).filter { $0.convert($0.bounds, to: nil).width > 400 }
+            return try XCTUnwrap(detail.compactMap { $0.documentView?.frame.height }.max())
+        }
+        XCTAssertGreaterThan(try height("meetingAdvanced"), try height(nil) + 80)
     }
 
     /// Each switch and menu in the window's own sections has a row in the catalog that its first
@@ -84,6 +258,14 @@ final class MacSettingsCatalogTests: XCTestCase {
         XCTAssertTrue(MacSettingsCatalog.search("sound pack").contains { $0.id == "ambient-set" })
     }
 
+    /// Rows that moved are still found by the page they used to be on.
+    func testMovedRowsAnswerToTheirOldPage() {
+        for (query, id) in [("ambient", "ambient-agents"), ("meetings", "meetings-nearby"), ("model", "models-tts"),
+                            ("model", "models-music")] {
+            XCTAssertTrue(MacSettingsCatalog.search(query).contains { $0.id == id }, "\(query): \(id)")
+        }
+    }
+
     func testTypingNarrowsAndTheOrderHolds() {
         XCTAssertTrue(MacSettingsCatalog.search("").isEmpty)
         XCTAssertTrue(MacSettingsCatalog.search("  · “” ").isEmpty)
@@ -102,8 +284,13 @@ final class MacSettingsCatalogTests: XCTestCase {
 
     @MainActor
     func testOpeningAResultLeavesSearchForItsPage() throws {
-        let store = AppStore(config: Config(), state: DaemonState())
-        for (query, category) in [("lyla", AppStore.SettingsCategory.ambient), ("voice commands", .dictation), ("vault", .ambient)] {
+        var config = Config()
+        config.ambientEnabled = true
+        let store = AppStore(config: config, state: DaemonState())
+        for (query, category) in [
+            ("lyla", AppStore.SettingsCategory.voice), ("voice commands", .dictation), ("vault", .ambient),
+            ("voice vibes", .appearance), ("cam++", .meetings), ("nearby", .devices), ("resources", .models),
+        ] {
             var search = query
             let entry = try XCTUnwrap(MacSettingsCatalog.search(search).first)
             store.focusSettingsAnchor = entry.section.rawValue
@@ -193,6 +380,10 @@ final class MacSettingsCatalogTests: XCTestCase {
     }
 
     // MARK: - Files
+
+    private func unique<T: Equatable>(_ values: [T]) -> [T] {
+        values.reduce(into: []) { if $0.last != $1 { $0.append($1) } }
+    }
 
     private var root: URL {
         URL(fileURLWithPath: #filePath)

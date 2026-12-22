@@ -4,7 +4,7 @@ import Foundation
 ///
 /// Supports auto-detecting installed coding agents via config directories (`~/`), macOS app bundles
 /// (`/Applications` and `~/Applications`), and CLI binaries on `$PATH`, while allowing every aspect
-/// of detection and targeting to be customized in `config.json` or the Settings → AI → Advanced UI.
+/// of detection and targeting to be customized in `config.json` or the Settings → Agents → Advanced UI.
 struct AgentSkillConfig: Codable, Equatable {
     enum InstallMethod: String, Codable, CaseIterable, Identifiable {
         case symlink
@@ -1163,7 +1163,7 @@ struct AgentSkillManager {
 
         ## LYLA hands-free commands (Beta)
 
-        Propose fixed actions when the user asks for voice automation. The user approves each new or changed command in **Settings → Ambient → LYLA assistant → Manage Commands**. Never enable listening or approve a proposal on someone’s behalf. Other voices and recordings can trigger approved commands. Avoid secrets in arguments and use a script with its own confirmation for sensitive effects.
+        Propose fixed actions when the user asks for voice automation. The user approves each new or changed command in **Settings → Read Aloud & LYLA → LYLA assistant → Manage Commands**. Never enable listening or approve a proposal on someone’s behalf. Other voices and recordings can trigger approved commands. Avoid secrets in arguments and use a script with its own confirmation for sensitive effects.
 
         ```bash
         yap lyla add --id calendar --phrase "open Calendar" --app Calendar --match semantic --threshold 0.94

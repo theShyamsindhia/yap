@@ -210,7 +210,7 @@ struct HomeRecordComposerCard: View {
                     .buttonStyle(MatteButtonStyle(prominent: true))
                     .help(
                         store.meetingHotkeyDisplay.map { "Start recording a meeting (\($0))" }
-                            ?? "Start recording a meeting (set a shortcut in Settings → Hotkey)"
+                            ?? "Start recording a meeting (set a shortcut in Settings → Shortcuts)"
                     )
                 }
                 .padding(.leading, 11)
@@ -1361,7 +1361,7 @@ struct HomeNotetakerView: View {
                 .buttonStyle(MatteButtonStyle(prominent: true))
                 .help(
                     store.meetingHotkeyDisplay.map { "Start recording a meeting (\($0))" }
-                        ?? "Start recording a meeting (set a shortcut in Settings → Hotkey)"
+                        ?? "Start recording a meeting (set a shortcut in Settings → Shortcuts)"
                 )
             }
             .padding(.horizontal, 12)

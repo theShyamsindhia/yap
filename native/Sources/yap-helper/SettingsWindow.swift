@@ -92,16 +92,18 @@ final class AppStore: ObservableObject {
         var showsNearbyAmbientRail: Bool { self == .home || self == .ambient }
     }
 
-    enum SettingsCategory: String, CaseIterable, Identifiable {
+    /// The pages of Settings, in the order the sidebar lists them.
+    enum SettingsCategory: String, CaseIterable, Identifiable, Sendable {
         case shortcuts
-        case models
         case dictation
         case vocabulary
         case meetings
         case ambient
-        case vibes
-        case ai
-        case resources
+        case voice
+        case devices
+        case agents
+        case appearance
+        case models
         case general
 
         var id: String { rawValue }
@@ -109,14 +111,15 @@ final class AppStore: ObservableObject {
         var title: String {
             switch self {
             case .shortcuts: return "Shortcuts"
-            case .models: return "Models"
             case .dictation: return "Dictation"
             case .vocabulary: return "Vocabulary"
             case .meetings: return "Meetings"
             case .ambient: return "Ambient"
-            case .vibes: return "Vibes"
-            case .ai: return "Agents"
-            case .resources: return "Resources"
+            case .voice: return "Read Aloud & LYLA"
+            case .devices: return "iPhone & Nearby"
+            case .agents: return "Agents"
+            case .appearance: return "Appearance & Sound"
+            case .models: return "Models"
             case .general: return "General"
             }
         }
@@ -124,33 +127,45 @@ final class AppStore: ObservableObject {
         var symbol: String {
             switch self {
             case .shortcuts: return "keyboard"
-            case .models: return "gauge.with.dots.needle.67percent"
             case .dictation: return "text.cursor"
             case .vocabulary: return "character.book.closed"
             case .meetings: return "person.2.wave.2"
             case .ambient: return "waveform.badge.mic"
-            case .vibes: return "waveform.path.ecg"
-            case .ai: return "sparkles"
-            case .resources: return "chart.xyaxis.line"
+            case .voice: return "speaker.wave.2"
+            case .devices: return "macbook.and.iphone"
+            case .agents: return "terminal"
+            case .appearance: return "paintpalette"
+            case .models: return "cpu"
             case .general: return "gearshape"
             }
         }
 
-        static func forAnchor(_ anchor: String) -> SettingsCategory? {
-            switch anchor {
-            case "hotkey": return .shortcuts
-            case "storage", "model", "localllm", "tts", "imggen": return .models
-            case "meetings", "nearby": return .meetings
-            case "ambient", "hardwareDeck": return .ambient
-            case "vibes", "vibesLayout", "vibesMood": return .vibes
-            case "ai", "skills", "agents": return .ai
-            case "resources", "usage", "performance", "telemetry": return .resources
-            case "dictation", "text", "autosend": return .dictation
-            case "vocabulary", "replacements", "snippets", "learned": return .vocabulary
-            case "updates", "general", "feedback", "sounds", "app", "home", "homeHeader", "iphone", "phonesync": return .general
-            default: return MacSettingsSection(rawValue: anchor)?.category
+        var group: SettingsGroup {
+            switch self {
+            case .shortcuts, .dictation, .vocabulary: return .dictate
+            case .meetings, .ambient, .voice: return .listenAndSpeak
+            case .devices, .agents: return .connect
+            case .appearance, .models, .general: return .yap
             }
         }
+
+        /// The page a link to `anchor` opens. Knows today's sections and pages, and the names
+        /// older links use.
+        static func forAnchor(_ anchor: String) -> SettingsCategory? {
+            MacSettingsSection.forAnchor(anchor)?.category
+        }
+    }
+
+    /// The headings the sidebar of Settings sorts its pages under.
+    enum SettingsGroup: String, CaseIterable, Identifiable, Sendable {
+        case dictate = "Dictate"
+        case listenAndSpeak = "Listen & Speak"
+        case connect = "Connect"
+        case yap = "Yap"
+
+        var id: String { rawValue }
+        var title: String { rawValue }
+        var categories: [SettingsCategory] { SettingsCategory.allCases.filter { $0.group == self } }
     }
 
     /// Dedicated tab-selection observable so switching tabs invalidates only window chrome and
@@ -753,10 +768,10 @@ final class AppStore: ObservableObject {
     /// Test/preview hook: transcripts, saved items and view state for the Ambient Timeline, so
     /// off-screen renders never read disk. Always nil in the running app.
     var ambientPreview: AmbientTimelinePreview?
-    /// Test/preview hook: deterministic resource timeline monitor & reference clock for Settings → Resources.
+    /// Test/preview hook: deterministic resource timeline monitor & reference clock for Settings → Models.
     var resourcePreviewMonitor: ResourceUsageMonitor?
     var resourcePreviewNow: Date?
-    /// Test/preview hook: paired iPhones' resource telemetry for Settings → Resources, and the
+    /// Test/preview hook: paired iPhones' resource telemetry for Settings → Models, and the
     /// iPhone the card opens on. Always nil in the running app.
     var resourcePreviewPhoneMonitor: PhoneResourceTelemetryMonitor?
     var resourcePreviewDeviceID: String?
@@ -1039,7 +1054,7 @@ final class AppStore: ObservableObject {
     var skipDiskMeetingReload: Bool = false
     /// Disables live filesystem agent probing in deterministic UI preview tests.
     var skipDiskAgentSkillRefresh: Bool = false
-    /// Preview hook to render the Settings → AI Advanced disclosure expanded.
+    /// Preview hook to render the Settings → Agents Advanced disclosure expanded.
     var previewExpandAIAdvanced: Bool = false
     /// Optional preview playback state for deterministic Multitrack UI rendering tests.
     var previewAudioState: (duration: Double, currentTime: Double, micBins: [Float], sysBins: [Float])? = nil
@@ -2125,14 +2140,14 @@ final class AppStore: ObservableObject {
 
     var pendingSettingsSection: String? { focusUpdatesPending ? "updates" : focusSettingsAnchor }
 
+    /// Opens the page the pending link leads to, and returns the section on it to scroll to.
     func prepareSettingsNavigation(search: inout String) -> String? {
         guard let target = pendingSettingsSection else { return nil }
         // A retained search can exclude the requested section from the Form entirely.
         search = ""
-        if let category = SettingsCategory.forAnchor(target), selectedSettingsCategory != category {
-            selectedSettingsCategory = category
-        }
-        return target
+        guard let section = MacSettingsSection.forAnchor(target) else { return target }
+        selectedSettingsCategory = section.category
+        return section.shown(ambientEnabled: config.ambientEnabled).rawValue
     }
 
     /// Shows the Updates section of Settings, banner and all.
@@ -2596,6 +2611,8 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
     }
 
     static let defaultSize = NSSize(width: 680, height: 400)
+    /// Wide enough for the longest page name on one line.
+    static let settingsSidebarWidth: CGFloat = 200
 
     /// The bare window: glass all the way to the edges, with the traffic lights over it.
     static func makeWindow() -> NSWindow {
@@ -4250,7 +4267,7 @@ private struct ShortcutsStage: View {
 
             Spacer(minLength: 0)
 
-            Text("Click any shortcut to change it, or customize anytime in Settings ▸ Hotkey.")
+            Text("Click any shortcut to change it, or customize anytime in Settings ▸ Shortcuts.")
                 .font(.system(size: 10.5))
                 .foregroundStyle(.tertiary)
         }
@@ -5993,7 +6010,8 @@ private struct SettingsView: View {
     @State private var newVoiceCommandAction: VoiceCommandRule.Action = .pressReturn
     @State private var newVoiceCommandShortcut = ""
     @State private var showMoreModels = false
-    @State private var showIndividualModels = false
+    @State private var openDisclosures: Set<MacSettingsDisclosure> = []
+    @State private var showDiagnostics = false
     @State private var searchQuery = ""
     @State private var editingLearned: LearnedEntry?
     @State private var confirmForgetAllLearned = false
@@ -6029,12 +6047,11 @@ private struct SettingsView: View {
     private func section(_ id: MacSettingsSection) -> some View {
         switch id {
         case .hotkey: hotkeySection
-        case .storage: ModelStorageSection(store: store)
-        case .model: modelSection
-        case .localllm: LocalLLMModelSection(store: store)
-        case .imggen: LocalImageModelSection(store: store)
-        case .tts: readAloudVoiceSection
+        case .meetingShortcuts: meetingShortcutsSection
+        case .actionShortcuts: actionShortcutsSection
         case .text: textSection
+        case .cleanup: cleanupSection
+        case .accuracy: accuracySection
         case .voicecommands: voiceCommandsSection
         case .autosend: autoSendSection
         case .learned: learnedSection
@@ -6042,20 +6059,99 @@ private struct SettingsView: View {
         case .replacements: replacementsSection
         case .snippets: snippetsSection
         case .meetings: meetingsSection
-        case .nearby: NearbySettingsSection(store: store)
-        case .hardwareDeck: hardwareDeckSection
-        case .lyla: LylaSettingsSection(store: store)
-        case .ambient: ambientSection
-        case .vibesLayout: vibesLayoutSection
+        case .meetingSpeakers: meetingSpeakersSection
+        case .meetingNotes: meetingNotesSection
         case .vibesMood: vibesMoodSection
-        case .ai: AISettingsSection(store: store)
-        case .resources: resourceTimelineSection
-        case .homeHeader: homeSection
-        case .feedback: feedbackSection
-        case .sounds: soundsSection
+        case .meetingStorage: meetingStorageSection
+        case .meetingAdvanced: meetingAdvancedSection
+        case .ambient: ambientSection
+        case .ambientPrivacy: ambientPrivacySection
+        case .ambientNotices: ambientNoticesSection
+        case .ambientPower: ambientPowerSection
+        case .tts: readAloudVoiceSection
+        case .lyla: LylaSettingsSection(store: store)
         case .iphone: PhoneSyncSettingsSection(store: store)
+        case .nearby: NearbySettingsSection(store: store)
+        case .ai: AISettingsSection(store: store)
+        case .agentContext: agentContextSection
+        case .hardwareDeck: hardwareDeckSection
+        case .sounds: soundsSection
+        case .homeHeader: homeSection
+        case .vibesLayout: vibesLayoutSection
+        case .feedback: feedbackSection
+        case .storage: ModelStorageSection(store: store)
+        case .model: modelSection
+        case .localllm: LocalLLMModelSection(store: store)
+        case .imggen: LocalImageModelSection(store: store)
+        case .resources: resourceTimelineSection
         case .updates: updatesSection
+        case .history: historySection
         case .app: appSection
+        }
+    }
+
+    /// The sections of the open page, in the catalog's order, without those that have nothing to
+    /// show right now.
+    private var pageSections: [MacSettingsSection] {
+        MacSettingsSection.allCases.filter { id in
+            id.category == navigation.selectedCategory
+                && id.shown(ambientEnabled: store.config.ambientEnabled) == id
+                && (id != .learned || showsLearnedSection)
+        }
+    }
+
+    /// The sections that answer the search: best match first, each once.
+    private var foundSections: [MacSettingsSection] {
+        var seen: Set<MacSettingsSection> = []
+        return MacSettingsCatalog.sections(of: searchMatches)
+            .map { $0.shown(ambientEnabled: store.config.ambientEnabled) }
+            .filter { seen.insert($0).inserted }
+    }
+
+    private func isOpen(_ disclosure: MacSettingsDisclosure) -> Bool {
+        openDisclosures.contains(disclosure)
+            || MacSettingsDisclosure.holding(anchor: navigation.focusSettingsAnchor) == disclosure
+    }
+
+    /// Unfolds the part of the page the pending link leads into, so it can be scrolled to.
+    private func openPendingDisclosure() {
+        if let disclosure = MacSettingsDisclosure.holding(anchor: navigation.focusSettingsAnchor) {
+            openDisclosures.insert(disclosure)
+        }
+    }
+
+    private func disclosureHeader(_ disclosure: MacSettingsDisclosure) -> some View {
+        let isExpanded = isOpen(disclosure)
+        return Section {
+            Button {
+                withAnimation(.easeInOut(duration: 0.18)) {
+                    if openDisclosures.remove(disclosure) == nil { openDisclosures.insert(disclosure) }
+                }
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .rotationEffect(.degrees(isExpanded ? 90 : 0))
+                        .frame(width: 12, alignment: .center)
+                    VStack(alignment: .leading, spacing: 1.5) {
+                        Text(disclosure.title)
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(.primary)
+                        Text(disclosure.detail)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Spacer(minLength: 6)
+                    Text(isExpanded ? "Hide" : "Show")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.vertical, 2)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
         }
     }
 
@@ -6077,8 +6173,7 @@ private struct SettingsView: View {
                 ScrollViewReader { proxy in
                     Form {
                         if !trimmedSearch.isEmpty {
-                            // Best match first, each section once.
-                            let sections = MacSettingsCatalog.sections(of: searchMatches)
+                            let sections = foundSections
                             if sections.isEmpty {
                                 VStack(spacing: 8) {
                                     Image(systemName: "magnifyingglass")
@@ -6097,48 +6192,13 @@ private struct SettingsView: View {
                                 }
                             }
                         } else {
-                            switch navigation.selectedCategory {
-                            case .shortcuts:
-                                hotkeySection.id("hotkey")
-                            case .models:
-                                ModelStorageSection(store: store).id("storage")
-                                individualModelsDisclosureSection
-                                if showIndividualModels || isIndividualModelAnchor(navigation.focusSettingsAnchor) {
-                                    modelSection.id("model")
-                                    LocalLLMModelSection(store: store).id("localllm")
-                                    LocalImageModelSection(store: store).id("imggen")
-                                    readAloudVoiceSection.id("tts")
+                            ForEach(pageSections) { id in
+                                if let disclosure = id.disclosure {
+                                    if disclosure.sections.first == id { disclosureHeader(disclosure) }
+                                    if isOpen(disclosure) { section(id).id(id.rawValue) }
+                                } else {
+                                    section(id).id(id.rawValue)
                                 }
-                            case .dictation:
-                                textSection.id("text")
-                                voiceCommandsSection.id("voicecommands")
-                                autoSendSection.id("autosend")
-                            case .vocabulary:
-                                if showsLearnedSection { learnedSection.id("learned") }
-                                vocabularySection.id("vocabulary")
-                                replacementsSection.id("replacements")
-                                snippetsSection.id("snippets")
-                            case .meetings:
-                                meetingsSection.id("meetings")
-                                NearbySettingsSection(store: store).id("nearby")
-                            case .ambient:
-                                hardwareDeckSection.id("hardwareDeck")
-                                LylaSettingsSection(store: store).id("lyla")
-                                ambientSection.id("ambient")
-                            case .vibes:
-                                vibesLayoutSection.id("vibesLayout")
-                                vibesMoodSection.id("vibesMood")
-                            case .ai:
-                                AISettingsSection(store: store).id("ai")
-                            case .resources:
-                                resourceTimelineSection.id("resources")
-                            case .general:
-                                homeSection.id("homeHeader")
-                                feedbackSection.id("feedback")
-                                soundsSection.id("sounds")
-                                PhoneSyncSettingsSection(store: store).id("iphone")
-                                updatesSection.id(Self.updatesAnchor)
-                                appSection.id("app")
                             }
                         }
                     }
@@ -6147,12 +6207,12 @@ private struct SettingsView: View {
                     .contentMargins(.horizontal, horizontalInset, for: .scrollContent)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .onAppear {
-                        if isIndividualModelAnchor(navigation.focusSettingsAnchor) { showIndividualModels = true }
+                        openPendingDisclosure()
                         scrollToPendingSection(proxy)
                     }
                     .onChange(of: navigation.focusUpdatesPending) { scrollToPendingSection(proxy) }
                     .onChange(of: navigation.focusSettingsAnchor) {
-                        if isIndividualModelAnchor(navigation.focusSettingsAnchor) { showIndividualModels = true }
+                        openPendingDisclosure()
                         scrollToPendingSection(proxy)
                     }
                 }
@@ -6208,24 +6268,31 @@ private struct SettingsView: View {
                 }
                 .scrollIndicators(.never)
             } else {
-                VStack(alignment: .leading, spacing: 2) {
-                    ForEach(AppStore.SettingsCategory.allCases) { category in
-                        SettingsSidebarRow(
-                            category: category,
-                            selected: navigation.selectedCategory == category,
-                            badgeCount: badgeCount(for: category),
-                            showAttentionDot: showsAttentionDot(for: category)
-                        ) {
-                            navigation.selectedCategory = category
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 12) {
+                        ForEach(AppStore.SettingsGroup.allCases) { group in
+                            VStack(alignment: .leading, spacing: 2) {
+                                SettingsSidebarHeader(title: group.title)
+                                ForEach(group.categories) { category in
+                                    SettingsSidebarRow(
+                                        category: category,
+                                        selected: navigation.selectedCategory == category,
+                                        badgeCount: badgeCount(for: category),
+                                        showAttentionDot: showsAttentionDot(for: category)
+                                    ) {
+                                        navigation.selectedCategory = category
+                                    }
+                                }
+                            }
                         }
                     }
                 }
+                .scrollIndicators(.never)
             }
-            Spacer(minLength: 0)
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 10)
-        .frame(width: SettingsSidebarRow.columnWidth, alignment: .topLeading)
+        .frame(width: SettingsWindowController.settingsSidebarWidth, alignment: .topLeading)
         .frame(maxHeight: .infinity, alignment: .topLeading)
     }
 
@@ -6259,13 +6326,12 @@ private struct SettingsView: View {
         }
     }
 
-    private static let updatesAnchor = "updates"
-
     private func scrollToPendingSection(_ proxy: ScrollViewProxy) {
+        let requested = store.pendingSettingsSection
         guard let target = store.prepareSettingsNavigation(search: &searchQuery) else { return }
         // After this layout pass, so the section has a place to scroll to.
         DispatchQueue.main.async {
-            guard store.pendingSettingsSection == target else { return }
+            guard store.pendingSettingsSection == requested else { return }
             withAnimation(.easeOut(duration: 0.25)) { proxy.scrollTo(target, anchor: .top) }
             store.focusUpdatesPending = false
             store.focusSettingsAnchor = nil
@@ -6309,6 +6375,17 @@ private struct SettingsView: View {
                 Text("Automatically excludes words you dictate with \(store.hotkeyDisplay) during a meeting.")
             }
 
+            Toggle(isOn: binding(\.meetingAutoMicSwitch)) {
+                Text("Move to a better microphone automatically")
+                Text("If yours sounds poor during a meeting, Yap switches in a pause and marks the spot in the transcript. A microphone you pick yourself stays.")
+            }
+        } header: {
+            Text("Capture")
+        }
+    }
+
+    private var meetingSpeakersSection: some View {
+        Section {
             LabeledContent {
                 if store.meetingModelsReady {
                     Label("Ready", systemImage: "checkmark.circle.fill")
@@ -6343,7 +6420,13 @@ private struct SettingsView: View {
                 Text("Speaker auto-identification sensitivity")
                 Text(speakerMatchSensitivityNote)
             }
+        } header: {
+            Text("Speakers")
+        }
+    }
 
+    private var meetingNotesSection: some View {
+        Section {
             Toggle(isOn: binding(\.meetingBrief)) {
                 Text("Write a brief when a meeting ends")
                 Text("Adds a summary, decisions, open questions, and action items to the side panel using the on-device model. Skipped when an agent has already written panels.")
@@ -6361,51 +6444,13 @@ private struct SettingsView: View {
                 Text("Live search for meeting questions · Beta")
                 Text("Looks for English questions from any speaker in live captions. Uses your local answer settings. Web searches require a click. Excludes Nearby rooms and saved conversations.")
             }
+        } header: {
+            Text("Notes & Follow-Ups")
+        }
+    }
 
-            Toggle(isOn: enhancementBinding(\.meetingEmotionHeatmap, model: .senseVoice)) {
-                Text("Show the mood of each turn on the timeline")
-                Text("Marks upbeat, excited, heated, and reflective moments with SenseVoice, on this Mac.")
-            }
-            if store.config.meetingEmotionHeatmap {
-                enhancementModelRow(.senseVoice, title: "Mood model")
-            }
-
-            Toggle(isOn: enhancementBinding(\.meetingDenoiseBeforeTranscribe, model: .localVqe)) {
-                Text("Clean noisy room audio before transcribing (LocalVQE)")
-                Text("Removes hum, echo, and reverb before finding speakers and words. Your recording stays untouched.")
-            }
-            if store.config.meetingDenoiseBeforeTranscribe {
-                enhancementModelRow(.localVqe, title: "Noise cleanup model")
-            }
-
-            Toggle(isOn: binding(\.meetingMusicSuppression)) {
-                Text("Leave music out of transcripts")
-                Text("Skips stretches where only music or singing is playing, in meetings and Ambient. Your recording keeps the music.")
-            }
-
-            Toggle(isOn: binding(\.meetingAutoMicSwitch)) {
-                Text("Move to a better microphone automatically")
-                Text("If yours sounds poor during a meeting, Yap switches in a pause and marks the spot in the transcript. A microphone you pick yourself stays.")
-            }
-
-            Picker(selection: Binding(
-                get: { MeetingSpeakerEmbedderChoice(configValue: store.config.meetingSpeakerEmbedder) },
-                set: { choice in
-                    store.updateConfig { $0.meetingSpeakerEmbedder = choice.rawValue }
-                    if choice == .campplus { store.downloadEnhancementModel(.campPlus) }
-                }
-            )) {
-                Text("Auto").tag(MeetingSpeakerEmbedderChoice.auto)
-                Text("CAM++ + WeSpeaker").tag(MeetingSpeakerEmbedderChoice.campplus)
-                Text("WeSpeaker only").tag(MeetingSpeakerEmbedderChoice.wespeaker)
-            } label: {
-                Text("Speaker matching in long meetings")
-                Text("CAM++ double-checks who is who across 10-minute slices. Saved Voice IDs are not affected.")
-            }
-            if MeetingSpeakerEmbedderChoice(configValue: store.config.meetingSpeakerEmbedder) != .wespeaker {
-                enhancementModelRow(.campPlus, title: "CAM++ speaker model", optional: true)
-            }
-
+    private var meetingStorageSection: some View {
+        Section {
             LabeledContent {
                 FlowLayout(spacing: 5) {
                     ForEach(MeetingRetentionManager.diskBudgetOptionsGB, id: \.self) { gb in
@@ -6438,103 +6483,195 @@ private struct SettingsView: View {
                 Text("Transcripts, notes, moments, and waveforms stay searchable even after old audio is evicted. Pinned meetings are never evicted.")
             }
         } header: {
-            Text("Meetings")
+            Text("Storage")
         }
     }
 
-    /// `Settings → Ambient`: every Always-On Ambient control, split out of Meetings.
+    /// Folded away under Advanced on its page. A search shows it on its own, so there it says
+    /// what it is.
+    private var meetingAdvancedSection: some View {
+        Section {
+            Picker(selection: Binding(
+                get: { MeetingSpeakerEmbedderChoice(configValue: store.config.meetingSpeakerEmbedder) },
+                set: { choice in
+                    store.updateConfig { $0.meetingSpeakerEmbedder = choice.rawValue }
+                    if choice == .campplus { store.downloadEnhancementModel(.campPlus) }
+                }
+            )) {
+                Text("Auto").tag(MeetingSpeakerEmbedderChoice.auto)
+                Text("CAM++ + WeSpeaker").tag(MeetingSpeakerEmbedderChoice.campplus)
+                Text("WeSpeaker only").tag(MeetingSpeakerEmbedderChoice.wespeaker)
+            } label: {
+                Text("Speaker matching in long meetings")
+                Text("CAM++ double-checks who is who across 10-minute slices. Saved Voice IDs are not affected.")
+            }
+            if MeetingSpeakerEmbedderChoice(configValue: store.config.meetingSpeakerEmbedder) != .wespeaker {
+                enhancementModelRow(.campPlus, title: "CAM++ speaker model", optional: true)
+            }
+
+            Toggle(isOn: enhancementBinding(\.meetingDenoiseBeforeTranscribe, model: .localVqe)) {
+                Text("Clean noisy room audio before transcribing (LocalVQE)")
+                Text("Removes hum, echo, and reverb before finding speakers and words. Your recording stays untouched.")
+            }
+            if store.config.meetingDenoiseBeforeTranscribe {
+                enhancementModelRow(.localVqe, title: "Noise cleanup model")
+            }
+
+            Toggle(isOn: binding(\.meetingMusicSuppression)) {
+                Text("Leave music out of transcripts")
+                Text("Skips stretches where only music or singing is playing, in meetings and Ambient. Your recording keeps the music.")
+            }
+        } header: {
+            if !trimmedSearch.isEmpty { Text("Advanced Meetings") }
+        }
+    }
+
+    /// The switch for Always-On Ambient. The rest of its page is there while it is on.
     private var ambientSection: some View {
         Section {
             Toggle(isOn: binding(\.ambientEnabled)) {
                 Text("Always-On Ambient Recording")
                 Text(ambientSubtitleText)
             }
+        } header: {
+            Text("Ambient")
+        }
+    }
 
-            if store.config.ambientEnabled {
-                LabeledContent {
-                    HStack(spacing: 6) {
-                        let isMuted: Bool = {
-                            if case .privacyMuted = store.ambientSnapshot.phase { return true }
-                            return false
-                        }()
-                        Button(isMuted ? "Resume Listening" : "Privacy Mute") {
-                            store.onSetAmbientPrivacyMute?(!isMuted, nil)
-                        }
-                        .buttonStyle(MatteButtonStyle())
-
-                        Menu("Snooze") {
-                            Button("15 minutes") { store.onSetAmbientPrivacyMute?(true, 15 * 60) }
-                            Button("1 hour") { store.onSetAmbientPrivacyMute?(true, 60 * 60) }
-                            Button("Until tomorrow 8 AM") {
-                                store.onSetAmbientPrivacyMute?(true, Self.secondsUntilTomorrow8AM())
-                            }
-                        }
-                        .menuStyle(.borderlessButton)
-                        .fixedSize()
-
-                        Menu("Forget") {
-                            Button("Last 15 minutes") { store.onForgetAmbient?(.last15Minutes) }
-                            Button("Last hour") { store.onForgetAmbient?(.lastHour) }
-                            Button("Current episode") { store.onForgetAmbient?(.currentEpisode) }
-                        }
-                        .menuStyle(.borderlessButton)
-                        .fixedSize()
+    private var ambientPrivacySection: some View {
+        Section {
+            LabeledContent {
+                HStack(spacing: 6) {
+                    let isMuted: Bool = {
+                        if case .privacyMuted = store.ambientSnapshot.phase { return true }
+                        return false
+                    }()
+                    Button(isMuted ? "Resume Listening" : "Privacy Mute") {
+                        store.onSetAmbientPrivacyMute?(!isMuted, nil)
                     }
+                    .buttonStyle(MatteButtonStyle())
+
+                    Menu("Snooze") {
+                        Button("15 minutes") { store.onSetAmbientPrivacyMute?(true, 15 * 60) }
+                        Button("1 hour") { store.onSetAmbientPrivacyMute?(true, 60 * 60) }
+                        Button("Until tomorrow 8 AM") {
+                            store.onSetAmbientPrivacyMute?(true, Self.secondsUntilTomorrow8AM())
+                        }
+                    }
+                    .menuStyle(.borderlessButton)
+                    .fixedSize()
+
+                    Menu("Forget") {
+                        Button("Last 15 minutes") { store.onForgetAmbient?(.last15Minutes) }
+                        Button("Last hour") { store.onForgetAmbient?(.lastHour) }
+                        Button("Current episode") { store.onForgetAmbient?(.currentEpisode) }
+                    }
+                    .menuStyle(.borderlessButton)
+                    .fixedSize()
+                }
+            } label: {
+                Text("Ambient privacy controls")
+                Text(store.ambientSnapshot.phase.label)
+            }
+
+            AmbientVaultSettingsRow(store: store)
+
+            Toggle(isOn: binding(\.broadcastAmbientPresence)) {
+                Text("Let nearby Yappers know when Ambient is listening")
+                Text("Advertises your active Ambient listening over local Wi-Fi so people near you can mute their own voice in one click.")
+            }
+
+            if store.config.ambientAgentContext {
+                Button {
+                    store.focusSettingsAnchor = MacSettingsSection.agentContext.rawValue
                 } label: {
-                    Text("Ambient privacy controls")
-                    Text(store.ambientSnapshot.phase.label)
-                }
-
-                AmbientVaultSettingsRow(store: store)
-
-                Toggle(isOn: binding(\.broadcastAmbientPresence)) {
-                    Text("Let nearby Yappers know when Ambient is listening")
-                    Text("Advertises your active Ambient listening over local Wi-Fi so people near you can mute their own voice in one click.")
-                }
-
-                Toggle(isOn: binding(\.ambientDeferOnBatteryThermal)) {
-                    Text("Defer processing on low battery or high heat")
-                    Text("Keeps capturing audio while postponing background transcription until plugged in or cool.")
-                }
-
-                AmbientSearchSettings(store: store)
-
-                Toggle(isOn: binding(\.ambientRoomAlerts)) {
-                    Text("Headphones-on room alerts")
-                    Text("Shows a quiet HUD alert for door knocks, phone rings, alarms, and someone calling your name while AirPods stay full quality.")
-                }
-
-                if store.config.ambientRoomAlerts {
-                    LabeledContent {
-                        TextField(
-                            "Names",
-                            text: Binding(
-                                get: { store.config.ambientAlertNames },
-                                set: { value in store.updateConfig { $0.ambientAlertNames = value } }
-                            ),
-                            prompt: Text(store.selfVoiceProfile?.name ?? store.config.resolvedCollabDisplayName)
-                        )
-                        .labelsHidden()
-                        .textFieldStyle(.roundedBorder)
-                        .frame(width: 200)
-                    } label: {
-                        Text("Call names")
-                        Text("Your Voice ID name is included automatically. Add extra nicknames separated by commas.")
+                    HStack(spacing: 5) {
+                        Text("Coding agents can read the last 15 minutes")
+                        Image(systemName: "arrow.right")
+                            .font(.system(size: 9, weight: .semibold))
                     }
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .contentShape(Rectangle())
                 }
+                .buttonStyle(.plain)
+                .help("Change this in Agents")
+            }
+        } header: {
+            Text("Privacy")
+        }
+    }
 
-                Toggle(isOn: binding(\.ambientExtractOpenLoops)) {
-                    Text("Capture open loops & promises")
-                    Text("Automatically surfaces commitments like “I’ll send…” or “Remind me to…” on Home with jump-to-audio.")
+    private var ambientNoticesSection: some View {
+        Section {
+            Toggle(isOn: binding(\.ambientRoomAlerts)) {
+                Text("Headphones-on room alerts")
+                Text("Shows a quiet HUD alert for door knocks, phone rings, alarms, and someone calling your name while AirPods stay full quality.")
+            }
+
+            if store.config.ambientRoomAlerts {
+                LabeledContent {
+                    TextField(
+                        "Names",
+                        text: Binding(
+                            get: { store.config.ambientAlertNames },
+                            set: { value in store.updateConfig { $0.ambientAlertNames = value } }
+                        ),
+                        prompt: Text(store.selfVoiceProfile?.name ?? store.config.resolvedCollabDisplayName)
+                    )
+                    .labelsHidden()
+                    .textFieldStyle(.roundedBorder)
+                    .frame(width: 200)
+                } label: {
+                    Text("Call names")
+                    Text("Your Voice ID name is included automatically. Add extra nicknames separated by commas.")
                 }
+            }
 
-                Toggle(isOn: binding(\.ambientAgentContext)) {
-                    Text("Share rolling 15m context with coding agents")
-                    Text("Writes the last 15 minutes of ambient speech to ~/.yap/ambient/recent.md. Immediately scrubbed on Privacy Mute or Forget.")
+            Toggle(isOn: binding(\.ambientExtractOpenLoops)) {
+                Text("Capture open loops & promises")
+                Text("Automatically surfaces commitments like “I’ll send…” or “Remind me to…” on Home with jump-to-audio.")
+            }
+
+            AmbientSearchSettings(store: store)
+        } header: {
+            Text("Alerts & Suggestions")
+        }
+    }
+
+    private var ambientPowerSection: some View {
+        Section {
+            Toggle(isOn: binding(\.ambientDeferOnBatteryThermal)) {
+                Text("Defer processing on low battery or high heat")
+                Text("Keeps capturing audio while postponing background transcription until plugged in or cool.")
+            }
+        } header: {
+            Text("Power")
+        }
+    }
+
+    /// What Ambient hears, shared with coding agents. It can be switched off while Ambient is off,
+    /// but there is nothing to share until Ambient is on.
+    private var agentContextSection: some View {
+        Section {
+            Toggle(isOn: binding(\.ambientAgentContext)) {
+                Text("Share rolling 15m context with coding agents")
+                Text("Writes the last 15 minutes of ambient speech to ~/.yap/ambient/recent.md. Immediately scrubbed on Privacy Mute or Forget.")
+            }
+            .disabled(!store.config.ambientEnabled && !store.config.ambientAgentContext)
+
+            if !store.config.ambientEnabled {
+                LabeledContent {
+                    Button("Open Ambient…") { store.focusSettingsAnchor = MacSettingsSection.ambient.rawValue }
+                        .buttonStyle(MatteButtonStyle())
+                } label: {
+                    Text("Requires Ambient")
+                    Text("Always-On Ambient Recording is off, so nothing is shared.")
                 }
             }
         } header: {
-            Text("Ambient")
+            Text("Ambient Context")
         }
     }
 
@@ -6607,7 +6744,28 @@ private struct SettingsView: View {
                 }
             }
             .pickerStyle(.segmented)
+        } header: {
+            Text("Dictation Shortcuts")
+        } footer: {
+            VStack(alignment: .leading, spacing: 4) {
+                if let error = store.hotkeyError {
+                    footnote(error, color: .red)
+                } else if store.fnKeyConflict {
+                    footnote("macOS is also using the fn key. Set “Press 🌐 key to” to Do Nothing in Keyboard settings.")
+                } else if store.config.mode == .hold && store.hotkeyIsModifierOnly {
+                    footnote("Tapping Space while holding \(store.hotkeyDisplay) also turns on hands-free. Esc cancels a take.")
+                } else if store.config.mode == .hold {
+                    footnote("Esc cancels a take.")
+                }
+                if !store.canAddHotkey {
+                    footnote("Yap listens for up to \(Config.maxHotkeys) keys. Remove one to add another.")
+                }
+            }
+        }
+    }
 
+    private var meetingShortcutsSection: some View {
+        Section {
             LabeledContent {
                 HotkeyKeysField(
                     keys: store.meetingHotkeyDisplay.map { [$0] } ?? [],
@@ -6655,7 +6813,13 @@ private struct SettingsView: View {
                 Text("Bookmark + note")
                 Text("Pin the clock and type a quick note while recording")
             }
+        } header: {
+            Text("Meeting Shortcuts")
+        }
+    }
 
+    private var actionShortcutsSection: some View {
+        Section {
             LabeledContent {
                 HotkeyKeysField(
                     keys: store.readClipboardHotkeyDisplay.map { [$0] } ?? [],
@@ -6718,62 +6882,7 @@ private struct SettingsView: View {
                 Text("Summarize what happened in Ambient or your active meeting over the last 5, 10, or 15 minutes. Supports single or double tap/click.")
             }
         } header: {
-            Text("Hotkey")
-        } footer: {
-            VStack(alignment: .leading, spacing: 4) {
-                if let error = store.hotkeyError {
-                    footnote(error, color: .red)
-                } else if store.fnKeyConflict {
-                    footnote("macOS is also using the fn key. Set “Press 🌐 key to” to Do Nothing in Keyboard settings.")
-                } else if store.config.mode == .hold && store.hotkeyIsModifierOnly {
-                    footnote("Tapping Space while holding \(store.hotkeyDisplay) also turns on hands-free. Esc cancels a take.")
-                } else if store.config.mode == .hold {
-                    footnote("Esc cancels a take.")
-                }
-                if !store.canAddHotkey {
-                    footnote("Yap listens for up to \(Config.maxHotkeys) keys. Remove one to add another.")
-                }
-            }
-        }
-    }
-
-    private func isIndividualModelAnchor(_ anchor: String?) -> Bool {
-        guard let anchor else { return false }
-        return anchor == "model" || anchor == "localllm" || anchor == "imggen" || anchor == "tts"
-    }
-
-    private var individualModelsDisclosureSection: some View {
-        let isExpanded = showIndividualModels || isIndividualModelAnchor(store.focusSettingsAnchor)
-        return Section {
-            Button {
-                withAnimation(.easeInOut(duration: 0.18)) {
-                    showIndividualModels.toggle()
-                }
-            } label: {
-                HStack(spacing: 8) {
-                    Image(systemName: "chevron.right")
-                        .font(.system(size: 10.5, weight: .semibold))
-                        .foregroundStyle(.secondary)
-                        .rotationEffect(.degrees(isExpanded ? 90 : 0))
-                        .frame(width: 12, alignment: .center)
-                    VStack(alignment: .leading, spacing: 1.5) {
-                        Text("Individual Models")
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(.primary)
-                        Text("Fine-grained controls for dictation ASR, local LLM, album art, Read Aloud voices, and background music")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                    Spacer(minLength: 6)
-                    Text(isExpanded ? "Hide" : "Show")
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(.secondary)
-                }
-                .padding(.vertical, 2)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
+            Text("Action Shortcuts")
         }
     }
 
@@ -6989,7 +7098,7 @@ private struct SettingsView: View {
     }
 
     private var textSection: some View {
-        Section("Text") {
+        Section {
             Picker(selection: Binding(
                 get: { store.config.paste },
                 set: { paste in store.updateConfig { $0.paste = paste } }
@@ -7022,6 +7131,15 @@ private struct SettingsView: View {
                 }
             }
 
+            Toggle("Add a space after each dictation", isOn: binding(\.trailingSpace))
+            Toggle("Put my clipboard back after pasting", isOn: binding(\.restoreClipboard))
+        } header: {
+            Text("Typing & Pasting")
+        }
+    }
+
+    private var cleanupSection: some View {
+        Section {
             Toggle(isOn: binding(\.format)) {
                 Text("Tidy up what I say")
                 Text("Drops filler words, follows “new line” and “scratch that”, and numbers spoken lists.")
@@ -7035,6 +7153,13 @@ private struct SettingsView: View {
                 Text("Polish & format with local AI")
                 Text(localPolishNote)
             }
+        } header: {
+            Text("Cleanup")
+        }
+    }
+
+    private var accuracySection: some View {
+        Section {
             Toggle(isOn: binding(\.screenContext)) {
                 Text("Use what’s on screen")
                 Text("Reads the names and terms in front of you, so they come out spelled right.")
@@ -7043,8 +7168,8 @@ private struct SettingsView: View {
                 Text("Learn from my corrections")
                 Text("Notices quick fixes you make after pasting and remembers them. Review them in Vocabulary.")
             }
-            Toggle("Add a space after each dictation", isOn: binding(\.trailingSpace))
-            Toggle("Put my clipboard back after pasting", isOn: binding(\.restoreClipboard))
+        } header: {
+            Text("Accuracy")
         }
     }
 
@@ -7138,7 +7263,7 @@ private struct SettingsView: View {
         } header: {
             Text("Hardware Deck")
         } footer: {
-            Text("Each deck brings its own sound pack, unless you chose another in General.")
+            Text("Each deck brings its own sound pack, unless you chose another below.")
         }
     }
 
@@ -7157,10 +7282,14 @@ private struct SettingsView: View {
         }
     }
 
-    /// The SenseVoice mood model behind Voice Vibes: its download while missing, and a rescan of
-    /// every saved meeting once it is on this Mac.
+    /// The mood on the timeline, and the SenseVoice model behind it and Voice Vibes: its download
+    /// while missing, and a rescan of every saved meeting once it is on this Mac.
     private var vibesMoodSection: some View {
         Section {
+            Toggle(isOn: enhancementBinding(\.meetingEmotionHeatmap, model: .senseVoice)) {
+                Text("Show the mood of each turn on the timeline")
+                Text("Marks upbeat, excited, heated, and reflective moments with SenseVoice, on this Mac.")
+            }
             enhancementModelRow(.senseVoice, title: "Mood model")
             if store.enhancementModelState(.senseVoice).isReady {
                 LabeledContent {
@@ -7187,6 +7316,11 @@ private struct SettingsView: View {
                 Text("Show floating indicators")
                 Text("Shows the dictation pill and the draggable meeting recording chip.")
             }
+        }
+    }
+
+    private var historySection: some View {
+        Section("Privacy & Data") {
             Toggle(isOn: binding(\.history)) {
                 Text("Keep a history")
                 Text("Saved on this Mac only. The recording of each dictation is kept for a day, except while Ambient is on Privacy Mute or encrypted with Touch ID.")
@@ -7546,29 +7680,34 @@ private struct SettingsView: View {
                 }
             }
 
-            LabeledContent("Files") {
-                HStack(spacing: 6) {
-                    Button("Config") {
-                        if !FileManager.default.fileExists(atPath: Paths.config.path) {
-                            store.config.save()
-                        }
-                        NSWorkspace.shared.open(Paths.config)
-                    }
-                    Button("Log") {
-                        if FileManager.default.fileExists(atPath: Paths.log.path) {
-                            NSWorkspace.shared.open(Paths.log)
-                        }
-                    }
-                    Button("Data Folder") {
-                        NSWorkspace.shared.activateFileViewerSelecting([Paths.support])
-                    }
-                }
-                .controlSize(.small)
-            }
-
             LabeledContent("Yap \(appVersion)") {
                 Button("Show the Walkthrough") { store.reopenOnboarding() }
                     .controlSize(.small)
+            }
+
+            DisclosureGroup(isExpanded: $showDiagnostics) {
+                LabeledContent("Files") {
+                    HStack(spacing: 6) {
+                        Button("Config") {
+                            if !FileManager.default.fileExists(atPath: Paths.config.path) {
+                                store.config.save()
+                            }
+                            NSWorkspace.shared.open(Paths.config)
+                        }
+                        Button("Log") {
+                            if FileManager.default.fileExists(atPath: Paths.log.path) {
+                                NSWorkspace.shared.open(Paths.log)
+                            }
+                        }
+                        Button("Data Folder") {
+                            NSWorkspace.shared.activateFileViewerSelecting([Paths.support])
+                        }
+                    }
+                    .controlSize(.small)
+                }
+            } label: {
+                Text("Diagnostics")
+                Text("Yap’s config, log and data folder.")
             }
         } header: {
             Text("App")
@@ -7725,10 +7864,26 @@ private struct SettingsSearchResultRow: View {
     }
 }
 
-struct SettingsSidebarRow: View {
-    /// The sidebar the rows stand in: room for the longest title beside a three-digit count.
-    static let columnWidth: CGFloat = 176
+/// A heading over a group of pages in the sidebar of Settings.
+private struct SettingsSidebarHeader: View {
+    let title: String
 
+    var body: some View {
+        Text(title)
+            .font(.system(size: 11.5, weight: .semibold).smallCaps())
+            .kerning(0.3)
+            .foregroundStyle(.secondary)
+            .lineLimit(1)
+            .fixedSize(horizontal: true, vertical: false)
+            .padding(.horizontal, 9)
+            .padding(.bottom, 1)
+            .accessibilityAddTraits(.isHeader)
+    }
+}
+
+struct SettingsSidebarRow: View {
+    /// The sidebar the rows stand in: room for "Appearance & Sound" and a three-digit count.
+    static var columnWidth: CGFloat { SettingsWindowController.settingsSidebarWidth }
     let category: AppStore.SettingsCategory
     let selected: Bool
     let badgeCount: Int?
@@ -7762,6 +7917,8 @@ struct SettingsSidebarRow: View {
                         .font(.system(size: 10, weight: .medium))
                         .monospacedDigit()
                         .foregroundStyle(selected ? Palette.accent : .secondary)
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                         .padding(.horizontal, 5.5)
                         .padding(.vertical, 1)
                         .frame(minWidth: 18)

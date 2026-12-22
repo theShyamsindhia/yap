@@ -727,7 +727,7 @@ private struct SyncChecklistRow: View {
     }
 }
 
-// MARK: - Settings ▸ Meetings ▸ Nearby
+// MARK: - Settings ▸ iPhone & Nearby ▸ Nearby
 
 struct LocalNetworkDeniedCard: View {
     @ObservedObject var store: AppStore
@@ -749,7 +749,7 @@ struct LocalNetworkDeniedCard: View {
     }
 }
 
-/// The Nearby group in Settings ▸ Meetings.
+/// The Nearby group in Settings ▸ iPhone & Nearby.
 struct NearbySettingsSection: View {
     @ObservedObject var store: AppStore
     @State private var draftName: String?
@@ -920,7 +920,7 @@ struct NearbyIntroStage: View {
             .toggleStyle(.switch)
             .controlSize(.small)
 
-            Text("Change it any time in Settings ▸ Meetings.")
+            Text("Change it any time in Settings ▸ iPhone & Nearby.")
                 .font(.system(size: 10.5))
                 .foregroundStyle(.tertiary)
         }

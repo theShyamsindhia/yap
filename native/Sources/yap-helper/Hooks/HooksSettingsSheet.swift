@@ -27,6 +27,7 @@ enum HookUIFormat {
     /// One line for the Settings → Agents summary row.
     static func summary(_ snapshot: HookEngineSnapshot, now: Date = Date()) -> String {
         if snapshot.failedClosed { return "hooks.json needs attention" }
+        if snapshot.document.hooks.isEmpty && snapshot.invalidEntryCount == 0 { return "No hooks yet" }
         let pending = snapshot.pendingHooks.count
         if pending > 0 {
             let base = pending == 1 ? "1 hook waiting for approval" : "\(pending) hooks waiting for approval"
@@ -567,7 +568,7 @@ struct HooksManagerSheet: View {
     }
 }
 
-/// Compact Settings → Agents row shown only when at least one hook exists (or needs attention).
+/// Settings → Agents row under the Event Hooks switch: how the hooks are doing, and a way to them.
 struct HooksSummaryRow: View {
     @ObservedObject var store: AppStore
     var onManage: () -> Void
@@ -581,15 +582,15 @@ struct HooksSummaryRow: View {
                 .fill(attention ? Palette.accent : Palette.ink(scheme).opacity(0.6))
                 .frame(width: 6, height: 6)
             VStack(alignment: .leading, spacing: 2) {
-                Text("Event Hooks")
-                    .font(.system(size: 13, weight: .semibold))
+                Text("Hooks")
+                    .font(.system(size: 13))
                 Text(HookUIFormat.summary(snapshot))
                     .font(.system(size: 11.5))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
             }
             Spacer(minLength: 8)
-            Button(snapshot.pendingHooks.isEmpty ? "Manage…" : "Review…", action: onManage)
+            Button(snapshot.pendingHooks.isEmpty ? "Manage Hooks…" : "Review…", action: onManage)
                 .buttonStyle(MatteButtonStyle(prominent: !snapshot.pendingHooks.isEmpty))
         }
         .padding(.vertical, 2)

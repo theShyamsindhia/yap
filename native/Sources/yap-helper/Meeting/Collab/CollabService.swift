@@ -637,7 +637,7 @@ final class CollabService: @unchecked Sendable {
         cancelRoomJoin()
         guard let store else { return }
         guard discoveryRunning, let identity, let trustedPeers, let manager = roomManager else {
-            store.roomJoinPhase = .failed("Turn on Nearby in Settings ▸ Meetings first.")
+            store.roomJoinPhase = .failed("Turn on Nearby in Settings ▸ iPhone & Nearby first.")
             return
         }
         guard let transport = dial(peerId: peerId) else {
@@ -1461,7 +1461,7 @@ final class CollabService: @unchecked Sendable {
         cancelVoiceprintSync()
         guard let store else { return }
         guard discoveryRunning, let identity, let trustedPeers else {
-            store.voiceprintSyncPhase = .failed("Turn on Nearby in Settings ▸ Meetings first.")
+            store.voiceprintSyncPhase = .failed("Turn on Nearby in Settings ▸ iPhone & Nearby first.")
             return
         }
         guard let endpoint = discovery.endpoint(for: peerId) else {

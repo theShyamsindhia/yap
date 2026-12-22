@@ -2228,11 +2228,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             parity: phoneSyncParityHost(),
             remote: phoneSyncRemoteHost(),
             selectionEnvironment: .live(),
-            // Settings → Resources shows an iPhone's samples as they come in.
+            // Settings → Models shows an iPhone's samples as they come in.
             phoneTelemetryReceived: { _ in PhoneResourceTelemetryMonitor.shared.telemetryArrived() }
         )
         let service = PhoneSyncService(host: host, model: store.phoneSync)
-        // Settings → Resources names an iPhone from the paired iPhones there are right now,
+        // Settings → Models names an iPhone from the paired iPhones there are right now,
         // so a rename or an unpairing shows at once and no name is kept with its samples.
         pairedPhoneNamesCancellable = store.phoneSync.$snapshot
             .map { PhoneResourceTelemetryMonitor.names(of: $0.devices) }

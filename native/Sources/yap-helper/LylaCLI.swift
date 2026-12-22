@@ -10,7 +10,7 @@ enum LylaCLI {
     yap lyla test "launch calendar"    (match only, includes pending proposals)
     yap lyla enable|disable|remove ID
     Say the whole phrase alone. Add --require-wake to require “Hey Lyla” for this command.
-    Approve new or changed commands in Settings → Ambient → LYLA → Manage Commands.
+    Approve new or changed commands in Settings → Read Aloud & LYLA → Manage Commands.
     """
 
     static func run(_ args: [String]) {
@@ -107,7 +107,7 @@ enum LylaCLI {
                                       requiresWake: options["--require-wake"] != nil, action: action.0,
                                       value: action.1, speaker: speaker)
             try store.saveLyla(trigger, id: id, replacing: prior, approve: false)
-            return ["id": id, "approval": "pending", "review": "Settings → Ambient → LYLA → Manage Commands"]
+            return ["id": id, "approval": "pending", "review": "Settings → Read Aloud & LYLA → Manage Commands"]
         case "enable", "disable", "remove":
             guard rest.count == 1, let id = rest.first else { throw badUsage }
             try store.mutate { doc in

@@ -6,7 +6,7 @@ struct LylaSettingsSection: View {
     @State private var showCommands = false
 
     private var guidance: String {
-        if !store.config.ambientEnabled { return "Turn on Ambient recording below to use voice commands." }
+        if !store.config.ambientEnabled { return "Turn on Ambient to use voice commands." }
         if !store.state.accessibility { return "Allow Yap in System Settings → Privacy & Security → Accessibility." }
         if !store.state.modelReady { return "Waiting for the local dictation model." }
         if !store.ambientSnapshot.isActivelyListening || !store.ambientSnapshot.activeMutedPeers.isEmpty {
@@ -22,6 +22,19 @@ struct LylaSettingsSection: View {
             })) {
                 Text("Listen for voice commands")
                 Text(store.config.lylaEnabled ? guidance : "Say a custom phrase directly, or use “Hey Lyla” to dictate or read aloud. Requires Ambient recording and Accessibility.")
+            }
+            if !store.config.ambientEnabled {
+                LabeledContent {
+                    HStack(spacing: 6) {
+                        Button("Open Ambient…") { store.focusSettingsAnchor = MacSettingsSection.ambient.rawValue }
+                            .buttonStyle(MatteButtonStyle())
+                        Button("Turn On") { store.updateConfig { $0.ambientEnabled = true } }
+                            .buttonStyle(MatteButtonStyle(prominent: true))
+                    }
+                } label: {
+                    Text("Requires Ambient")
+                    Text("LYLA hears you through Always-On Ambient Recording, which is off.")
+                }
             }
             LabeledContent {
                 Button("Manage Commands…") { showCommands = true }

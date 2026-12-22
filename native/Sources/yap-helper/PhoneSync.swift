@@ -2048,7 +2048,7 @@ final class PhoneSyncEngine: @unchecked Sendable {
         /// What is selected on this Mac, for Reach. Until the app supplies the real thing there
         /// is nothing to read.
         var selectionEnvironment: PhoneSyncSelectionEnvironment = .nowhere
-        /// A paired iPhone's resource samples were just kept, so Settings → Resources can
+        /// A paired iPhone's resource samples were just kept, so Settings → Models can
         /// show them.
         var phoneTelemetryReceived: @MainActor (PhoneResourceDeviceInfo) -> Void = { _ in }
         /// Take nothing in the clear from any paired iPhone, not even one that has never sealed

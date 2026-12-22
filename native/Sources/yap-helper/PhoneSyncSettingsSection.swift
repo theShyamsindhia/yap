@@ -1,7 +1,7 @@
 import AppKit
 import SwiftUI
 
-/// The iPhone Sync group in Settings ▸ General.
+/// The iPhone Sync group in Settings ▸ iPhone & Nearby.
 struct PhoneSyncSettingsSection: View {
     @ObservedObject var store: AppStore
     @ObservedObject private var model: PhoneSyncModel

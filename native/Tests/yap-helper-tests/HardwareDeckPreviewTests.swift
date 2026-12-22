@@ -600,7 +600,7 @@ final class HardwareDeckPreviewTests: XCTestCase {
         for dark in [false, true] {
             let store = Self.baseStore()
             store.selectedTab = .settings
-            store.selectedSettingsCategory = .ambient
+            store.selectedSettingsCategory = .appearance
             let rep = try render(
                 MainWindowView(store: store), size: CGSize(width: 900, height: 620), dark: dark,
                 name: "settings_hardware_deck_\(dark ? "dark" : "light")")

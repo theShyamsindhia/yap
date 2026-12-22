@@ -1,7 +1,7 @@
 import AppKit
 import SwiftUI
 
-/// Settings → AI section: dead-simple one-click global skill install by default,
+/// Settings → Agents section: dead-simple one-click global skill install by default,
 /// with a fully configurable detection & targeting engine tucked behind an opt-in Advanced disclosure.
 struct AISettingsSection: View {
     @ObservedObject var store: AppStore
@@ -63,18 +63,9 @@ struct AISettingsSection: View {
         return detected + rest
     }
 
-    /// The hooks row stays out of sight until a hook exists or something needs the user.
-    private var showsHooksRow: Bool {
-        store.hooksSnapshot.hasAnything
-    }
-
     var body: some View {
         primarySection
-        if showsHooksRow {
-            Section {
-                HooksSummaryRow(store: store) { showHooksSheet = true }
-            }
-        }
+        eventHooksSection
         advancedSection
     }
 
@@ -294,6 +285,29 @@ struct AISettingsSection: View {
                 .strokeBorder(Surface.faintHairline(scheme), lineWidth: 0.5)
         )
         .help("\(agent.displaySkillsPath)\(agent.detectedVia.map { " · Found via \($0)" } ?? "")")
+    }
+
+    // MARK: - Event Hooks
+
+    private var eventHooksSection: some View {
+        Section {
+            Toggle(isOn: Binding(
+                get: { store.hooksSnapshot.document.enabled && store.config.hooksEnabled },
+                set: { store.onSetHooksEnabled?($0) }
+            )) {
+                Text("Run event hooks")
+                Text("Local commands Yap runs when meetings and dictations happen. Nothing runs until you approve it.")
+            }
+            .disabled(store.hooksSnapshot.failedClosed)
+
+            HooksSummaryRow(store: store) { showHooksSheet = true }
+
+            if let error = store.hookActionError {
+                Text(error).font(.caption).foregroundStyle(.red)
+            }
+        } header: {
+            Text("Event Hooks")
+        }
     }
 
     // MARK: - Opt-in Advanced Configuration
@@ -744,10 +758,10 @@ struct AISettingsSection: View {
         }
     }
 
-    /// One quiet entry for event hooks: a pointer to the CLI when there are none, else a way in.
+    /// The file behind Event Hooks, and how to add to it from the terminal.
     private var eventHooksBlock: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text("Event hooks")
+            Text("Event hooks file")
                 .font(.system(size: 12, weight: .medium))
             Text(
                 store.hooksSnapshot.document.hooks.isEmpty
@@ -765,9 +779,6 @@ struct AISettingsSection: View {
                         DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { copiedHookExample = false }
                     }
                     .controlSize(.small)
-                } else {
-                    Button("Manage Hooks…") { showHooksSheet = true }
-                        .controlSize(.small)
                 }
                 Button("Open hooks.json") {
                     if FileManager.default.fileExists(atPath: Paths.hooks.path) {

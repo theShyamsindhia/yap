@@ -226,13 +226,13 @@ final class UltraLowResourceTests: XCTestCase {
         monitor.sampleNow(persist: true)
 
         // Drain background + main queues briefly: with 0 UI observers, `@Published samples` stays empty
-        // (zero SwiftUI redraws while Settings → Resources is closed).
+        // (zero SwiftUI redraws while Settings → Models is closed).
         let quietExp = expectation(description: "quiet background sample")
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { quietExp.fulfill() }
         wait(for: [quietExp], timeout: 2.0)
         XCTAssertTrue(monitor.samples.isEmpty, "must not publish @Published samples when no Resources UI is visible")
 
-        // Opening Settings → Resources calls `beginUIObserving()`, immediately publishing cached samples.
+        // Opening Settings → Models calls `beginUIObserving()`, immediately publishing cached samples.
         monitor.beginUIObserving()
         let visibleExp = expectation(description: "published once observed")
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { visibleExp.fulfill() }

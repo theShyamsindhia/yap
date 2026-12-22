@@ -1021,9 +1021,11 @@ public struct YapKeyboardView: View {
         chips.append(.init(
             id: "field_learning", title: isPaused ? "Learning Off" : "Learning On", symbol: isPaused ? "pause.circle" : "circle.fill"
         ) { studio.toggleLearning() })
+        let blocked = typing.policy.isRestricted || typing.isPrivacyLocked
         return YapBarChips(
-            heading: "Fields like this:", chips: typing.policy.isRestricted ? [] : chips,
-            emptyText: "Nothing is remembered of this field", palette: palette, height: barHeight, feedback: typing.feedback,
+            heading: "Fields like this:", chips: blocked ? [] : chips,
+            emptyText: typing.isPrivacyLocked ? "Privacy Lock is on" : "Nothing is remembered of this field",
+            palette: palette, height: barHeight, feedback: typing.feedback,
             onClose: { studio.panel = nil }
         )
     }

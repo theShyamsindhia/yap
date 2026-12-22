@@ -454,6 +454,9 @@ public final class YapReedController {
         }
     }
 
+    /// Bounds in-memory pending Reed touches under the ~48 MB extension Jetsam budget.
+    private static let maxUnsavedTouches = 512
+
     /// Something was typed after it, so the last word stood. Only then do its taps say
     /// anything about where this user's thumb lands.
     private func settleLearning() {
@@ -465,6 +468,15 @@ public final class YapReedController {
         touchModel.record(touches)
         decoder?.touchModel = touchModel
         unsaved += touches
+        if unsaved.count >= Self.maxUnsavedTouches {
+            if let touchStore {
+                let batch = unsaved
+                unsaved = []
+                queue.async { _ = try? touchStore.record(batch, profile: .thumb) }
+            } else {
+                unsaved = Array(unsaved.suffix(Self.maxUnsavedTouches))
+            }
+        }
     }
 
     private func loadTouchModel() {
@@ -493,6 +505,10 @@ public final class YapReedController {
         decoder = nil
         evidence = nil
         dictation = nil
+        guard session?.isPrivacyLocked != true else {
+            unsaved = []
+            return
+        }
         guard let touchStore, !unsaved.isEmpty else { return }
         let touches = unsaved
         unsaved = []
@@ -525,11 +541,15 @@ public final class YapReedController {
         loadEvidence()
     }
 
-    /// Privacy Lock went on.
+    /// Privacy Lock went on: clear dictation evidence and any unsaved or in-memory Reed learning.
     func forgetWhatWasSaid() {
         dictation = nil
         evidence = nil
+        unsettled = nil
+        unsaved = []
+        touchModel.reset()
         decoder?.voice = nil
+        decoder?.touchModel = touchModel
     }
 
     private func loadEvidence() {

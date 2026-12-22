@@ -226,7 +226,7 @@ public final class YapKeyboardStudio: ObservableObject {
     }
 
     private func changeBook(_ change: @escaping @Sendable (inout YapFieldProfile) -> Void) -> Bool {
-        guard let session, !isRestricted else { return false }
+        guard let session, !isRestricted, !isPrivacyLocked else { return false }
         let fingerprint = engineField(session.field, documentIdentifier: nil).fingerprint
         guard book.remember(.fieldsLikeThis, for: fingerprint, isSensitiveField: false, change) else { return false }
         session.resolveFieldProfile()
@@ -349,7 +349,11 @@ public final class YapKeyboardStudio: ObservableObject {
     /// Privacy Lock went on: nothing that was copied, said or taken out of the text is held.
     func forgetPrivateContent() {
         if clipboardPeek != nil { clipboardPeek = nil }
-        if panel == .catchUp { panel = nil }
+        if panel == .catchUp || panel == .fieldProfile { panel = nil }
+        unsavedPresses = [:]
+        unsavedHits = []
+        unsettledLetter = nil
+        deletedLetter = nil
         proof.reset()
         sentences.reset()
         tape.reset()
@@ -813,6 +817,11 @@ public final class YapKeyboardStudio: ObservableObject {
     private func saveWear() {
         unsettledLetter = nil
         deletedLetter = nil
+        guard !isPrivacyLocked else {
+            unsavedPresses = [:]
+            unsavedHits = []
+            return
+        }
         guard let store, hasFullAccess, !unsavedPresses.isEmpty || !unsavedHits.isEmpty else { return }
         let presses = unsavedPresses, hits = unsavedHits, countsPresses = customization.craft.patinaEnabled
         unsavedPresses = [:]

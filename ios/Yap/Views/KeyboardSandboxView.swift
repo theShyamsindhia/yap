@@ -286,9 +286,16 @@ final class KeyboardSandboxModel: ObservableObject {
         appearance.isDark(fallbackIsDark: fallback == .dark) ? .dark : .light
     }
 
-    /// The keyboard's height, from its own width.
+    /// The keyboard's height, from its own width and active Studio/Reed layout options.
     var keyboardHeight: CGFloat {
-        YapKeyboardMetrics.height(isQwerty: isQwerty, drawerOpen: drawerOpen, width: session.surfaceWidth)
+        YapKeyboardMetrics.height(
+            isQwerty: isQwerty,
+            drawerOpen: drawerOpen,
+            width: session.surfaceWidth,
+            keyboardType: field.keyboardType,
+            options: session.studio.layoutOptions,
+            isReed: session.reed.isShown
+        )
     }
 
     // MARK: Edits that do not come from the letter keys

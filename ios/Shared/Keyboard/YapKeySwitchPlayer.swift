@@ -44,6 +44,7 @@ final class YapKeySwitchPlayer: @unchecked Sendable {
     private var pack = YapSoundPack.default
     private var config = YapKeySwitchVoiceConfig.default
     private var sounds: [Stroke: SystemSoundID] = [:]
+    private var files: [Stroke: URL] = [:]
     private var order: [Stroke] = []
     private var folder: URL?
 
@@ -86,6 +87,7 @@ final class YapKeySwitchPlayer: @unchecked Sendable {
     private func drop() {
         for sound in sounds.values { AudioServicesDisposeSystemSoundID(sound) }
         sounds = [:]
+        files = [:]
         order = []
         if let folder { try? FileManager.default.removeItem(at: folder) }
         folder = nil
@@ -108,8 +110,10 @@ final class YapKeySwitchPlayer: @unchecked Sendable {
         if order.count >= Self.capacity {
             let oldest = order.removeFirst()
             if let sound = sounds.removeValue(forKey: oldest) { AudioServicesDisposeSystemSoundID(sound) }
+            if let oldFile = files.removeValue(forKey: oldest) { try? FileManager.default.removeItem(at: oldFile) }
         }
         sounds[stroke] = id
+        files[stroke] = file
         order.append(stroke)
         return id
     }

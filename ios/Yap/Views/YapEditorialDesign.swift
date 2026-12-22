@@ -172,42 +172,6 @@ struct YapHairline: View {
 
 // MARK: - Buttons
 
-/// The one button that starts a recording: caret orange, ink label, a lit top edge.
-struct YapRecordButtonStyle: ButtonStyle {
-    var height: CGFloat = 36
-
-    @Environment(\.isEnabled) private var isEnabled
-
-    func makeBody(configuration: Configuration) -> some View {
-        let shape = RoundedRectangle(cornerRadius: 9, style: .continuous)
-        configuration.label
-            .font(.yap(15, .semibold, relativeTo: .subheadline, limit: 1.2))
-            .foregroundStyle(YapEditorialPalette.accentInk)
-            .lineLimit(1)
-            .padding(.horizontal, 14)
-            .frame(minHeight: height)
-            .background {
-                shape.fill(YapEditorialPalette.accent)
-                shape.fill(Color.black.opacity(configuration.isPressed ? 0.12 : 0))
-            }
-            .overlay {
-                shape.strokeBorder(
-                    LinearGradient(
-                        colors: [Color.white.opacity(0.4), Color.white.opacity(0.04)],
-                        startPoint: .top,
-                        endPoint: .bottom
-                    ),
-                    lineWidth: 0.5
-                )
-            }
-            .shadow(color: .black.opacity(0.12), radius: 0.75, y: 0.5)
-            .opacity(isEnabled ? 1 : 0.4)
-            .contentShape(shape)
-            .scaleEffect(configuration.isPressed ? 0.98 : 1)
-            .animation(.snappy(duration: 0.12), value: configuration.isPressed)
-    }
-}
-
 /// A quiet button on a card: a soft fill and a hairline, the label in ink. `tint` colors
 /// the label only, for Stop.
 struct YapMatteButtonStyle: ButtonStyle {

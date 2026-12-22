@@ -6,13 +6,13 @@ import WidgetKit
 import YapCore
 import YapTelemetry
 
-/// The four tabs, in tab bar order: Ambient, Meetings, Vibes, Settings. Yap opens on
-/// Ambient. Dictation, which used to be a tab of its own (raw value `0`), is the second
+/// The four tabs, in tab bar order: Meetings, Ambient, Vibes, Settings. Yap opens on
+/// Meetings. Dictation, which used to be a tab of its own (raw value `0`), is the second
 /// half of the Meetings tab (`YapMeetingsSegment.dictation`). The keyboard's page, which
 /// used to be a tab too (raw value `2`), is in Settings (`YapSettingsRoute.keyboard`).
 enum YapTab: Int, Hashable, CaseIterable {
-    case ambient = 1
     case meetings = 0
+    case ambient = 1
     case vibes = 4
     case settings = 3
 }
@@ -101,7 +101,7 @@ final class YapAppModel: ObservableObject {
     /// Intent that starts Yap in the background, with no window, finds it ready.
     static let shared = YapAppModel()
 
-    @Published var selectedTab: YapTab = .ambient
+    @Published var selectedTab: YapTab = .meetings
     /// Which half of the Meetings tab is showing.
     @Published var meetingsSegment: YapMeetingsSegment = .meetings
     /// What is pushed in the Meetings tab. Kept here, like `settingsPath`, so a link can

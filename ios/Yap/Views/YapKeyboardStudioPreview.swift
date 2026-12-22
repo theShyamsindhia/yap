@@ -862,7 +862,9 @@ struct YapStudioPainter {
             let reach = rect.height * 1.15
             func tip(_ degrees: Double, _ length: CGFloat) -> CGPoint {
                 let angle = (degrees - 90) * .pi / 180
-                return CGPoint(x: pivot.x + cos(angle) * length, y: pivot.y + sin(angle) * length)
+                let across = CGFloat(cos(angle))
+                let down = CGFloat(sin(angle))
+                return CGPoint(x: pivot.x + across * length, y: pivot.y + down * length)
             }
             for step in 0...10 {
                 let degrees = -45 + 9 * Double(step)
@@ -912,9 +914,11 @@ struct YapStudioPainter {
             }
             context.fill(Path(ellipseIn: disc.insetBy(dx: side * 0.33, dy: side * 0.33)), with: .color(hot))
             let turn = (time * 200).truncatingRemainder(dividingBy: 360) * .pi / 180
+            let across = CGFloat(cos(turn))
+            let down = CGFloat(sin(turn))
             var marker = Path()
-            marker.move(to: CGPoint(x: disc.midX + cos(turn) * side * 0.2, y: disc.midY + sin(turn) * side * 0.2))
-            marker.addLine(to: CGPoint(x: disc.midX + cos(turn) * side * 0.46, y: disc.midY + sin(turn) * side * 0.46))
+            marker.move(to: CGPoint(x: disc.midX + across * side * 0.2, y: disc.midY + down * side * 0.2))
+            marker.addLine(to: CGPoint(x: disc.midX + across * side * 0.46, y: disc.midY + down * side * 0.46))
             context.stroke(marker, with: .color(.white.opacity(0.7)), lineWidth: 1)
         }
     }

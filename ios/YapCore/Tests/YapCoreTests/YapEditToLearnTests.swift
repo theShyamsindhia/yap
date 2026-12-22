@@ -54,6 +54,19 @@ final class YapEditToLearnTests: XCTestCase {
         assertLearns("deploy to cooper netties now", "deploy to Kubernetes now", "cooper netties", "Kubernetes", .medium)
     }
 
+    /// The keyboard's word list has names in it so they can be glided. They are still names.
+    func testANameInTheWordListIsNotOrdinaryEnglish() {
+        let english = YapGlideLexicon.english
+        for name in ["Claude", "GitHub", "Priya"] {
+            XCTAssertTrue(english.contains(name), name)
+            XCTAssertFalse(english.containsOrdinaryWord(name.lowercased()), name)
+        }
+        for word in ["cloud", "will", "mark", "monday", "january", "i'm"] where english.contains(word) {
+            XCTAssertTrue(english.containsOrdinaryWord(word), word)
+        }
+        assertLearnsNothing("see you on monday then", "see you on Monday then")
+    }
+
     func testLearnsFromAMessageThatIsOnlyTheName() {
         assertLearns("super base", "Supabase", "super base", "Supabase")
         assertLearns("clod", "Claude", "clod", "Claude")

@@ -81,6 +81,36 @@ class EmojiTest {
     }
 
     @Test
+    fun favouritesArePinsThenWhatYouUseMost() {
+        repeat(3) { EmojiHistory.used("🍕") }
+        repeat(2) { EmojiHistory.used("🔥") }
+        EmojiHistory.used("🐶")
+        assertEquals("most used first, not latest", listOf("🍕", "🔥", "🐶"), EmojiHistory.favourites(3))
+        assertTrue(EmojiHistory.togglePin("🎈"))
+        assertTrue(EmojiHistory.togglePin("🐶"))
+        assertEquals(listOf("🎈", "🐶", "🍕", "🔥"), EmojiHistory.favourites(4))
+        assertEquals("pins are in the drawer's first row too", listOf("🎈", "🐶"), EmojiHistory.shelf(8).take(2))
+        assertFalse(EmojiHistory.togglePin("🎈"))
+        assertEquals(listOf("🐶", "🍕", "🔥"), EmojiHistory.favourites(3))
+        val row = EmojiHistory.favourites(12)
+        assertEquals("the rest are everyone's", 12, row.toSet().size)
+    }
+
+    @Test
+    fun oldFavouritesFade() {
+        repeat(5) { EmojiHistory.used("🍕") }
+        repeat(80) { EmojiHistory.used(if (it % 2 == 0) "🔥" else "🐶") }
+        assertEquals(setOf("🔥", "🐶"), EmojiHistory.favourites(2).toSet())
+    }
+
+    @Test
+    fun theRowStartsBesideTheFinger() {
+        assertEquals(listOf(null, 1, 2, 3, 4), ribbonSlots(5, 0, listOf(1, 2, 3, 4, 5)))
+        assertEquals("what's over goes to the other side", listOf(4, null, 1, 2, 3), ribbonSlots(5, 1, listOf(1, 2, 3, 4)))
+        assertEquals(listOf(null, null, 1, 2, null), ribbonSlots(5, 1, listOf(1, 2)))
+    }
+
+    @Test
     fun deletesPlainCharactersOneAtATime() {
         assertEquals(1, DeleteScrubber.lastCharacter("hello"))
         assertEquals(1, DeleteScrubber.lastCharacter("👍 "))

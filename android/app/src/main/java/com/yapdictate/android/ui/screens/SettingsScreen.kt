@@ -25,12 +25,9 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Add
@@ -96,6 +93,7 @@ import com.yapdictate.android.service.YapQuickTileService
 import com.yapdictate.android.speech.OfflineSpeech
 import com.yapdictate.android.speech.YapSpeakers
 import com.yapdictate.android.speech.YapSpeechSupport
+import com.yapdictate.android.ui.components.scrollingPage
 import com.yapdictate.android.widget.YapDashboardWidgetReceiver
 import com.yapdictate.android.widget.YapQuickDictateWidgetReceiver
 import com.yapdictate.android.yap
@@ -194,8 +192,7 @@ private fun SettingsHub(
     Column(
         Modifier
             .fillMaxSize()
-            .statusBarsPadding()
-            .verticalScroll(rememberScrollState())
+            .scrollingPage()
             .padding(horizontal = 16.dp, vertical = 12.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
@@ -361,8 +358,7 @@ private fun SettingsSubPage(
     Column(
         Modifier
             .fillMaxSize()
-            .statusBarsPadding()
-            .verticalScroll(rememberScrollState())
+            .scrollingPage()
             .padding(horizontal = 16.dp, vertical = 12.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {

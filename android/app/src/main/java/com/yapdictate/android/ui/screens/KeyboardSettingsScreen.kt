@@ -1,9 +1,12 @@
 package com.yapdictate.android.ui.screens
 
 import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -13,6 +16,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -38,15 +42,21 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.yapdictate.android.MainActivity
 import com.yapdictate.android.SetupStatus
 import com.yapdictate.android.core.AdaptiveKeyMode
+import com.yapdictate.android.core.KeyboardCurve
 import com.yapdictate.android.ime.KeyReachStats
 import com.yapdictate.android.ime.YapKeyReachability
+import com.yapdictate.android.ime.outwardCurve
 import com.yapdictate.android.yap
 import kotlin.math.roundToInt
 
@@ -85,6 +95,21 @@ internal fun KeyboardSettingsContent(activity: MainActivity, setup: SetupStatus)
             OutlinedButton(onClick = activity::openKeyboardSettings, shapes = ButtonDefaults.shapes()) { Text("System settings") }
         }
         Spacer(Modifier.height(8.dp))
+    }
+
+    SettingsCard("Keyboard style") {
+        Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            for (curve in KeyboardCurve.entries) CurveTile(curve, settings.keyboardCurve == curve, Modifier.weight(1f)) {
+                app.haptics.lightClick()
+                repo.updateSettings { it.copy(keyboardCurve = curve) }
+            }
+        }
+        Text(
+            settings.keyboardCurve.subtitle,
+            style = MaterialTheme.typography.labelMedium,
+            color = colors.primary,
+            modifier = Modifier.padding(horizontal = 20.dp, vertical = 6.dp)
+        )
     }
 
     // 2. Organic Reachability Key Sizing + Visual Heatmap
@@ -185,7 +210,7 @@ internal fun KeyboardSettingsContent(activity: MainActivity, setup: SetupStatus)
             repo.updateSettings { it.copy(keyboardGlideTyping = v) }
         }
         Text(
-            "Tips: long-press top row for numbers, long-press comma for emoji, long-press period for ? ! ' \" - / @, drag spacebar to move cursor, drag left from delete to erase exactly what you want (slow for letters, fast for words), hold mic for push-to-talk.",
+            "Tips: long-press top row for numbers, hold comma or the emoji button and slide to a favourite (stay on one to pin it), long-press period for ? ! ' \" - / @, drag spacebar to move cursor, drag left from delete to erase exactly what you want (slow for letters, fast for words), hold mic for push-to-talk.",
             style = MaterialTheme.typography.bodySmall,
             color = colors.onSurfaceVariant,
             modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp)
@@ -313,4 +338,54 @@ internal fun SettingsSwitch(title: String, subtitle: String?, checked: Boolean, 
         colors = ListItemDefaults.colors(containerColor = Color.Transparent),
         modifier = Modifier.clip(RoundedCornerShape(20.dp))
     )
+}
+
+/** The keyboard under an app, in small, with its corners going the way [curve] does. */
+@Composable
+private fun CurveTile(curve: KeyboardCurve, chosen: Boolean, modifier: Modifier, onClick: () -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    val bend by animateFloatAsState(if (chosen) 1f else 0.7f, spring(dampingRatio = 0.4f, stiffness = 380f), label = "bend")
+    val ring by animateDpAsState(if (chosen) 2.5.dp else 0.dp, label = "ring")
+    val shape = RoundedCornerShape(20.dp)
+    Column(
+        modifier.clip(shape).selectable(chosen, role = Role.RadioButton, onClick = onClick),
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        Canvas(
+            Modifier.fillMaxWidth().height(104.dp).clip(shape).background(colors.surfaceContainerHighest)
+                .then(if (ring > 0.dp) Modifier.border(ring, colors.primary, shape) else Modifier)
+        ) {
+            val top = size.height * 0.46f
+            val radius = 20.dp.toPx() * bend
+            // A few lines of the app above it.
+            for (i in 0..1) drawRoundRect(
+                colors.onSurfaceVariant.copy(alpha = 0.35f), Offset(size.width * 0.24f, 14.dp.toPx() + i * 11.dp.toPx()),
+                Size(size.width * (if (i == 0) 0.52f else 0.34f), 5.dp.toPx()), CornerRadius(3.dp.toPx())
+            )
+            if (curve == KeyboardCurve.OUTWARD) {
+                outwardCurve(colors.primaryContainer, radius, top)
+                drawRect(colors.primaryContainer, Offset(0f, top), Size(size.width, size.height - top))
+            } else {
+                drawRoundRect(colors.primaryContainer, Offset(0f, top), Size(size.width, size.height), CornerRadius(radius))
+            }
+            val gap = 5.dp.toPx()
+            val side = 16.dp.toPx()
+            for (row in 0..1) {
+                val keys = 6 - row
+                val width = (size.width - 2 * side - gap * 5) / 6
+                val from = side + row * (width + gap) / 2
+                for (i in 0 until keys) drawRoundRect(
+                    colors.onPrimaryContainer.copy(alpha = 0.3f), Offset(from + i * (width + gap), top + 15.dp.toPx() + row * 17.dp.toPx()),
+                    Size(width, 12.dp.toPx()), CornerRadius(4.dp.toPx())
+                )
+            }
+        }
+        Text(
+            curve.label,
+            style = MaterialTheme.typography.labelLarge,
+            fontWeight = if (chosen) FontWeight.Bold else FontWeight.Medium,
+            color = if (chosen) colors.primary else colors.onSurfaceVariant,
+            modifier = Modifier.padding(vertical = 8.dp)
+        )
+    }
 }

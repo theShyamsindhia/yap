@@ -49,10 +49,17 @@ enum class YapCatchUpWindow(val minutes: Int, val shortLabel: String, val displa
     val millis: Long get() = minutes * 60_000L
 }
 
+enum class YapThemeGroup(val label: String, val about: String) {
+    ELECTRIC("Electric", "Colours that clash on purpose"),
+    SOAKED("Soaked", "One colour floods the whole screen"),
+    SOFTER("Softer", "Just as many colours, turned down a little"),
+    ORIGINAL("Originals", "One colour each, and your wallpaper's"),
+}
+
 @Serializable
-enum class YapThemeMode(val label: String) {
+enum class YapThemeMode(val label: String, val group: YapThemeGroup = YapThemeGroup.ORIGINAL) {
     // Names are saved in settings, so they stay put; labels are free to change.
-    YAP_ORANGE("Yap Signature"),
+    YAP_ORANGE("Signature"),
     DYNAMIC("Wallpaper"),
     OCEAN("Ocean"),
     MINT("Mint"),
@@ -60,6 +67,27 @@ enum class YapThemeMode(val label: String) {
     ROSE("Rose"),
     CITRUS("Citrus"),
     MONO("Mono"),
+
+    NEON("Neon", YapThemeGroup.ELECTRIC),
+    ACID("Acid", YapThemeGroup.ELECTRIC),
+    ARCADE("Arcade", YapThemeGroup.ELECTRIC),
+    VOLCANO("Volcano", YapThemeGroup.ELECTRIC),
+    AURORA("Aurora", YapThemeGroup.ELECTRIC),
+    MIAMI("Miami", YapThemeGroup.ELECTRIC),
+
+    COBALT("Cobalt", YapThemeGroup.SOAKED),
+    CHERRY("Cherry", YapThemeGroup.SOAKED),
+    JUNGLE("Jungle", YapThemeGroup.SOAKED),
+    ULTRAVIOLET("Ultraviolet", YapThemeGroup.SOAKED),
+    TANGERINE("Tangerine", YapThemeGroup.SOAKED),
+    LAGOON("Lagoon", YapThemeGroup.SOAKED),
+
+    BUBBLEGUM("Bubblegum", YapThemeGroup.SOFTER),
+    SUNSET("Sunset", YapThemeGroup.SOFTER),
+    SUNFLOWER("Sunflower", YapThemeGroup.SOFTER),
+    SHERBET("Sherbet", YapThemeGroup.SOFTER),
+    PEACOCK("Peacock", YapThemeGroup.SOFTER),
+    MATCHA("Matcha", YapThemeGroup.SOFTER),
 }
 
 @Serializable
@@ -71,6 +99,13 @@ data class YapLook(
     val brightness: YapBrightness = YapBrightness.SYSTEM,
     val trueBlack: Boolean = false,
 )
+
+/** Which way the keyboard's top corners go. */
+@Serializable
+enum class KeyboardCurve(val label: String, val subtitle: String) {
+    INWARD("Inward", "The keyboard's corners are rounded off"),
+    OUTWARD("Outward", "The keyboard curves up around the app"),
+}
 
 @Serializable
 enum class AdaptiveKeyMode(val label: String, val subtitle: String) {
@@ -178,6 +213,7 @@ data class YapSettings(
     val keyboardAutocorrect: Boolean = true,
     val keyboardGlideTyping: Boolean = true,
     val keyboardAdaptiveMode: AdaptiveKeyMode = AdaptiveKeyMode.ORGANIC,
+    val keyboardCurve: KeyboardCurve = KeyboardCurve.INWARD,
     val keyboardKeyPreview: Boolean = true,
     val keyboardClipboardStrip: Boolean = true,
     val aiPolishDictations: Boolean = true,

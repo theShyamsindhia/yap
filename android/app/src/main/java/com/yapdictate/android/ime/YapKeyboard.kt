@@ -29,6 +29,7 @@ import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.gestures.waitForUpOrCancellation
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
@@ -76,6 +77,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
@@ -90,6 +92,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshots.SnapshotStateList
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -112,15 +115,18 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInRoot
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.zIndex
 import com.yapdictate.android.core.AdaptiveKeyMode
+import com.yapdictate.android.core.KeyboardCurve
 import com.yapdictate.android.service.YapHaptic
 import com.yapdictate.android.speech.DictationState
 import com.yapdictate.android.ui.components.OrbMode
@@ -137,14 +143,23 @@ import kotlin.math.abs
 import kotlin.math.roundToInt
 import kotlin.math.sqrt
 
-internal const val PopupHeadroomDp = 24f
+/** Clear room kept over the keyboard for what rises out of it: a key's letter, an emoji you're sliding to. */
+internal const val PopupHeadroomDp = 46f
+/** A note has its own room over the keyboard. */
+internal const val NoteHeadroomDp = 24f
 
-private val PopupHeadroom = PopupHeadroomDp.dp
 private val KeyHeight = 52.dp
+/** Sideways there's little screen to share with the app you're typing in. */
+private val KeyHeightShort = 37.dp
+private val LocalKeyHeight = staticCompositionLocalOf { KeyHeight }
+private const val SHORT_SCREEN_DP = 480
+
+/** How tall the keyboard is on a screen [screenDp] tall, without the system's strip below it. */
+internal fun keyboardHeight(screenDp: Int) = ToolbarHeight + keysAreaHeight(if (screenDp < SHORT_SCREEN_DP) KeyHeightShort else KeyHeight)
 private val KeyHGap = 4.5.dp
 private val KeyVGap = 8.dp
 private val ToolbarHeight = 48.dp
-private val KeysAreaHeight = KeyHeight * 4 + KeyVGap * 3 + 14.dp
+private fun keysAreaHeight(key: Dp) = key * 4 + KeyVGap * 3 + 14.dp
 
 private val lettersRows = listOf("qwertyuiop", "asdfghjkl", "zxcvbnm")
 private val topRowDigits = mapOf(
@@ -155,7 +170,7 @@ private val periodAlternatives = listOf("?", "!", "'", "\"", "-", "/", "@")
 private val symbolRows = listOf("1234567890", "@#\$_&-+()/", "*\"':;!?")
 private val moreSymbolRows = listOf("~`|•√π÷×¶∆", "£¢€¥^°={}\\", "%©®™✓[]")
 
-private enum class KeyboardDeckMode { Keys, Voice, Emoji, Clipboard, Snippets, CatchUp }
+private enum class KeyboardDeckMode { Keys, Voice, Emoji, Clipboard, Notes, Snippets, CatchUp }
 
 @Composable
 fun YapKeyboard(ime: YapInputMethodService) {
@@ -165,6 +180,7 @@ fun YapKeyboard(ime: YapInputMethodService) {
         // Looking for an emoji by name needs the letters.
         ime.drawer == KeyboardDrawer.Emoji -> if (ime.emojiQuery == null) KeyboardDeckMode.Emoji else KeyboardDeckMode.Keys
         ime.drawer == KeyboardDrawer.Clipboard -> KeyboardDeckMode.Clipboard
+        ime.drawer == KeyboardDrawer.Notes -> KeyboardDeckMode.Notes
         ime.drawer == KeyboardDrawer.Snippets -> KeyboardDeckMode.Snippets
         ime.drawer == KeyboardDrawer.CatchUp -> KeyboardDeckMode.CatchUp
         else -> KeyboardDeckMode.Keys
@@ -175,6 +191,10 @@ fun YapKeyboard(ime: YapInputMethodService) {
     var keyPopup by remember { mutableStateOf<KeyPopupState?>(null) }
     var periodPopup by remember { mutableStateOf<PeriodPopupState?>(null) }
     var tonePopup by remember { mutableStateOf<TonePopupState?>(null) }
+    var dockLabel by remember { mutableStateOf<DockLabel?>(null) }
+    val ribbon = rememberEmojiRibbon(ime)
+    val top = if (ime.noteOpen) NoteHeadroomDp.dp + ime.noteSpace else PopupHeadroomDp.dp
+    val keyHeight = if (LocalConfiguration.current.screenHeightDp < SHORT_SCREEN_DP) KeyHeightShort else KeyHeight
 
     LaunchedEffect(deckMode) {
         if (deckMode != KeyboardDeckMode.Keys) {
@@ -183,6 +203,14 @@ fun YapKeyboard(ime: YapInputMethodService) {
         }
         if (deckMode != KeyboardDeckMode.Emoji) tonePopup = null
     }
+
+    val settings by ime.yap.repository.settings.collectAsState()
+    // 1 is rounded off, -1 is curved up and out; changing your mind bends it from one to the other.
+    val curve by animateFloatAsState(
+        if (settings.keyboardCurve == KeyboardCurve.OUTWARD) -1f else 1f,
+        spring(dampingRatio = 0.62f, stiffness = 260f), label = "curve"
+    )
+    val corner = EdgeRadius * curve.coerceIn(0f, 1.25f)
 
     // Outer unclipped Box includes transparent PopupHeadroom at the top so top-row key popups
     // rise cleanly past the keyboard's rounded edge without getting sheared off.
@@ -197,12 +225,13 @@ fun YapKeyboard(ime: YapInputMethodService) {
         Column(
             Modifier
                 .fillMaxWidth()
-                .padding(top = PopupHeadroom)
-                .clip(RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp))
+                .padding(top = top)
+                .drawBehind { outwardCurve(colors.surfaceContainer, EdgeRadius.toPx() * (-curve).coerceIn(0f, 1f)) }
+                .clip(RoundedCornerShape(topStart = corner, topEnd = corner))
                 .background(colors.surfaceContainer)
                 .padding(bottom = with(LocalDensity.current) { ime.bottomInsetPx.toDp() })
         ) {
-            KeyboardToolbar(ime, deckMode)
+            KeyboardToolbar(ime, deckMode, ribbon, onLabel = { dockLabel = it })
             AnimatedContent(
                 targetState = deckMode,
                 transitionSpec = {
@@ -214,22 +243,29 @@ fun YapKeyboard(ime: YapInputMethodService) {
                 },
                 label = "kbDeck"
             ) { mode ->
-                Box(Modifier.fillMaxWidth().height(KeysAreaHeight)) {
+                // Talking needs its whole panel; the rest fits or scrolls.
+                Box(Modifier.fillMaxWidth().height(keysAreaHeight(if (mode == KeyboardDeckMode.Voice) KeyHeight else keyHeight))) {
                     when (mode) {
-                        KeyboardDeckMode.Keys -> KeyGrid(
-                            ime = ime,
-                            onKeyPopup = { keyPopup = it },
-                            onPeriodPopup = { periodPopup = it },
-                        )
+                        KeyboardDeckMode.Keys -> CompositionLocalProvider(LocalKeyHeight provides keyHeight) {
+                            KeyGrid(
+                                ime = ime,
+                                ribbon = ribbon,
+                                onKeyPopup = { keyPopup = it },
+                                onPeriodPopup = { periodPopup = it },
+                            )
+                        }
                         KeyboardDeckMode.Voice -> VoicePanel(ime)
                         KeyboardDeckMode.Emoji -> EmojiDrawer(ime, onTones = { tonePopup = it })
                         KeyboardDeckMode.Clipboard -> ClipboardDrawer(ime)
+                        KeyboardDeckMode.Notes -> NotesDrawer(ime)
                         KeyboardDeckMode.Snippets -> SnippetsDrawer(ime)
                         KeyboardDeckMode.CatchUp -> CatchUpDrawer(ime)
                     }
                 }
             }
         }
+
+        if (ime.noteOpen) NoteCard(ime, bottom = top - NoteGap)
 
         // Rendered above the clipped keyboard Column so popups float freely into headroom.
         keyPopup?.let { popup ->
@@ -239,28 +275,21 @@ fun YapKeyboard(ime: YapInputMethodService) {
             PeriodQuickTray(tray = tray, origin = rootOrigin, maxWidthPx = rootWidthPx)
         }
         tonePopup?.let { ToneTray(tray = it, origin = rootOrigin, widthPx = rootWidthPx) }
+        dockLabel?.let { DockLabelBubble(it, rootOrigin, top = top - 25.dp) }
+        Box(Modifier.matchParentSize()) { EmojiRibbonRow(ribbon, rootOrigin) }
     }
 }
 
-@OptIn(ExperimentalMaterial3ExpressiveApi::class)
+/**
+ * One strip with one microphone in it. Before you type, the mic is in the middle with the tools
+ * either side; as soon as there are words to offer it moves over to the right and makes room.
+ */
 @Composable
-private fun KeyboardToolbar(ime: YapInputMethodService, deckMode: KeyboardDeckMode) {
-    val colors = MaterialTheme.colorScheme
+private fun KeyboardToolbar(ime: YapInputMethodService, deckMode: KeyboardDeckMode, ribbon: EmojiRibbon, onLabel: (DockLabel?) -> Unit) {
     val settings by ime.yap.repository.settings.collectAsState()
     val freshClip by ime.yap.clipboard.fresh.collectAsState()
-    val speechState by ime.speech.state.collectAsState()
     var dragDown by remember { mutableStateOf(0f) }
-
-    // Elapsed listening timer for live voice mode confidence.
-    var listenSeconds by remember { mutableIntStateOf(0) }
-    val isListening = speechState is DictationState.Listening
-    LaunchedEffect(isListening) {
-        listenSeconds = 0
-        while (isListening) {
-            delay(1_000)
-            listenSeconds++
-        }
-    }
+    val touch = remember { DockTouch() }
 
     // What you just copied gets a moment on top, then clears to show the controls. It comes back
     // each time the keyboard opens while it's fresh, and gives way as soon as you type.
@@ -279,7 +308,14 @@ private fun KeyboardToolbar(ime: YapInputMethodService, deckMode: KeyboardDeckMo
         clipShowing = false
     }
 
-    Row(
+    val strip = ime.strip
+    // Suggestions cover the controls; this brings them back until the next word.
+    var showControls by remember(strip) { mutableStateOf(false) }
+    val keys = deckMode == KeyboardDeckMode.Keys && emojiQuery == null && !ime.field.isPassword
+    val dock = keys && (strip == null || showControls)
+    val hasMic = !ime.field.isPassword && !ime.voiceMode && emojiQuery == null
+
+    BoxWithConstraints(
         Modifier
             .fillMaxWidth()
             .height(ToolbarHeight)
@@ -293,213 +329,168 @@ private fun KeyboardToolbar(ime: YapInputMethodService, deckMode: KeyboardDeckMo
                     }
                 )
             }
-            .padding(horizontal = 8.dp),
-        verticalAlignment = Alignment.CenterVertically
+            .padding(horizontal = 4.dp)
+            // The keys start a little below this strip: halfway between them and the top edge is lower than its middle.
+            .offset(y = ToolbarDrop)
     ) {
-        Box(Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
-            when {
-                ime.field.isPassword -> Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier.padding(start = 6.dp)
-                ) {
-                    Icon(Icons.Rounded.Lock, null, Modifier.size(15.dp), tint = colors.onSurfaceVariant)
-                    Spacer(Modifier.width(6.dp))
-                    Text(
-                        "Private field · voice & learning paused",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = colors.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
+        val centred = dock && !clipShowing
+        // Off in the middle, or at the end of the row, where it's out of the words' way.
+        val micX by animateDpAsState(if (centred) (maxWidth - MicSlot) / 2 else maxWidth - MicSlot, spring(dampingRatio = 0.74f, stiffness = 520f), label = "micX")
 
-                deckMode == KeyboardDeckMode.Voice -> {
-                    val livePreview = when (val s = speechState) {
-                        is DictationState.Listening -> s.text.takeLast(48)
-                        is DictationState.Finishing -> s.text.takeLast(48)
-                        else -> ""
-                    }
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier.fillMaxWidth().padding(start = 4.dp)
-                    ) {
-                        Box(
-                            Modifier
-                                .size(8.dp)
-                                .clip(CircleShape)
-                                .background(if (isListening) colors.primary else colors.onSurfaceVariant.copy(alpha = 0.4f))
-                        )
-                        Spacer(Modifier.width(8.dp))
-                        Text(
-                            text = livePreview.ifBlank {
-                                if (isListening) "Listening…" else "Voice mode"
-                            },
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = if (livePreview.isBlank()) colors.onSurfaceVariant else colors.onSurface,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f)
-                        )
-                        if (isListening) {
-                            Spacer(Modifier.width(8.dp))
-                            Text(
-                                "%d:%02d".format(listenSeconds / 60, listenSeconds % 60),
-                                style = MaterialTheme.typography.labelMedium,
-                                color = colors.onSurfaceVariant
-                            )
-                        }
-                    }
-                }
-
-                emojiQuery != null -> EmojiSearchRow(ime, emojiQuery)
-
-                deckMode == KeyboardDeckMode.Emoji -> EmojiSearchPill(ime)
-
-                deckMode != KeyboardDeckMode.Keys -> {
-                    Row(
-                        Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp)
-                    ) {
-                        ToolbarIconPill(
-                            icon = Icons.Rounded.Keyboard,
-                            contentDescription = "Back to keys",
-                            selected = false,
-                            onClick = { ime.closeDrawer() }
-                        )
-                        Spacer(Modifier.width(2.dp))
-                        Text(
-                            when (deckMode) {
-                                KeyboardDeckMode.Clipboard -> "Clipboard"
-                                KeyboardDeckMode.Snippets -> "Snippets"
-                                KeyboardDeckMode.CatchUp -> "Catch-Up"
-                                else -> ""
-                            },
-                            style = MaterialTheme.typography.titleSmall,
-                            color = colors.onSurface,
-                            modifier = Modifier.weight(1f)
-                        )
-                        if (deckMode == KeyboardDeckMode.Clipboard) {
-                            val hasUnpinned = ime.yap.repository.clipboardHistory.collectAsState().value.any { !it.pinned }
-                            if (hasUnpinned) {
-                                Text(
-                                    "Clear",
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = colors.primary,
-                                    modifier = Modifier
-                                        .clip(RoundedCornerShape(10.dp))
-                                        .clickable {
-                                            ime.yap.haptics.keyTick()
-                                            ime.yap.repository.clearUnpinnedClipboard()
-                                        }
-                                        .padding(horizontal = 10.dp, vertical = 6.dp)
-                                )
-                            }
-                        }
-                    }
-                }
-
-                else -> {
-                    val strip = ime.strip
-                    // Suggestions cover the controls; this brings them back until the next word.
-                    var showControls by remember(strip) { mutableStateOf(false) }
-                    val fadeMs = if (typing) 80 else CLIP_FADE_MS
-                    // What's underneath waits for the copied text to clear, so the two never tangle.
-                    val under by animateFloatAsState(
-                        if (clipShowing) 0f else 1f,
-                        if (clipShowing || typing) tween(80) else tween(CLIP_FADE_MS, delayMillis = CLIP_FADE_MS * 2 / 3),
-                        label = "under"
-                    )
-                    if (strip != null && !showControls) {
-                        Box(Modifier.fillMaxSize().graphicsLayer { alpha = under }) {
-                            SuggestionRow(ime, strip, onShowControls = {
-                                ime.yap.haptics.lightClick()
-                                showControls = true
-                            })
-                        }
-                    } else Row(
-                        // Clean, confident utility strip — zero junk text, zero loud orange logo.
-                        Modifier.fillMaxWidth().graphicsLayer { alpha = under },
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp)
-                    ) {
-                        if (strip != null) {
-                            ToolbarIconPill(
-                                icon = Icons.Rounded.ChevronLeft,
-                                contentDescription = "Back to suggestions",
-                                selected = false,
-                                onClick = {
-                                    ime.yap.haptics.lightClick()
-                                    showControls = false
-                                }
-                            )
-                        }
-                        ToolbarIconPill(
-                            icon = Icons.Rounded.Mood,
-                            contentDescription = "Emoji",
-                            selected = false,
-                            onClick = { ime.toggleDrawer(KeyboardDrawer.Emoji) }
-                        )
-                        ToolbarIconPill(
-                            icon = Icons.Rounded.ContentPaste,
-                            contentDescription = "Clipboard",
-                            selected = ime.drawer == KeyboardDrawer.Clipboard,
-                            onClick = { ime.toggleDrawer(KeyboardDrawer.Clipboard) }
-                        )
-                        ToolbarIconPill(
-                            icon = Icons.Rounded.Bolt,
-                            contentDescription = "Snippets",
-                            selected = ime.drawer == KeyboardDrawer.Snippets,
-                            onClick = { ime.toggleDrawer(KeyboardDrawer.Snippets) }
-                        )
-                        ToolbarIconPill(
-                            icon = Icons.Rounded.AutoAwesome,
-                            contentDescription = "Catch-Up",
-                            selected = ime.drawer == KeyboardDrawer.CatchUp,
-                            onClick = { ime.toggleDrawer(KeyboardDrawer.CatchUp) }
-                        )
-                        Spacer(Modifier.weight(1f))
-                        ToolbarIconPill(
-                            icon = Icons.Rounded.Tune,
-                            contentDescription = "Yap settings",
-                            selected = false,
-                            onClick = {
-                                ime.yap.haptics.lightClick()
-                                ime.openApp()
-                            }
-                        )
-                    }
-                    ClipFlash(clip = freshClip, visible = clipShowing, fadeMs = fadeMs, onPaste = { ime.pasteClip(it.pasteValue) })
-                }
+        val fadeMs = if (typing) 80 else CLIP_FADE_MS
+        // What's underneath waits for the copied text to clear, so the two never tangle.
+        val under by animateFloatAsState(
+            if (clipShowing) 0f else 1f,
+            if (clipShowing || typing) tween(80) else tween(CLIP_FADE_MS, delayMillis = CLIP_FADE_MS * 2 / 3),
+            label = "under"
+        )
+        if (dock) {
+            Box(Modifier.fillMaxSize().graphicsLayer { alpha = under }) {
+                if (!clipShowing) Dock(ime, touch, hasWords = strip != null, onWords = { showControls = false }, onLabel = onLabel, ribbon = ribbon)
             }
         }
+        Box(
+            Modifier.fillMaxSize().padding(start = 4.dp, end = if (hasMic) MicSlot + 2.dp else 0.dp),
+            contentAlignment = Alignment.CenterStart
+        ) {
+            when {
+                ime.field.isPassword -> PrivateNote()
+                deckMode == KeyboardDeckMode.Voice -> VoiceStatus(ime)
+                emojiQuery != null -> EmojiSearchRow(ime, emojiQuery)
+                deckMode == KeyboardDeckMode.Emoji -> EmojiSearchPill(ime)
+                deckMode != KeyboardDeckMode.Keys -> DrawerTitle(ime, deckMode)
+                strip != null && !showControls -> Box(Modifier.fillMaxSize().graphicsLayer { alpha = under }) {
+                    SuggestionRow(ime, strip, onShowControls = {
+                        ime.yap.haptics.lightClick()
+                        showControls = true
+                    })
+                }
+            }
+            if (keys) ClipFlash(clip = freshClip, visible = clipShowing, fadeMs = fadeMs, onPaste = { ime.pasteClip(it.pasteValue) })
+        }
+        if (hasMic) {
+            MicButton(ime, centred, touch, Modifier.align(Alignment.CenterStart).offset { IntOffset(micX.roundToPx(), 0) })
+        }
+    }
+}
 
+private val MicSlot = 48.dp
+private val ToolbarDrop = 3.dp
+
+@Composable
+private fun PrivateNote() {
+    val colors = MaterialTheme.colorScheme
+    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(start = 6.dp)) {
+        Icon(Icons.Rounded.Lock, null, Modifier.size(15.dp), tint = colors.onSurfaceVariant)
         Spacer(Modifier.width(6.dp))
+        Text(
+            "Private field · voice & learning paused",
+            style = MaterialTheme.typography.labelMedium,
+            color = colors.onSurfaceVariant,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+    }
+}
 
-        if (emojiQuery != null) {
-            // Its results need the width.
-        } else if (!ime.field.isPassword && !ime.voiceMode) {
-            MicActionButton(ime = ime)
-        } else if (ime.voiceMode) {
-            if (isListening) {
-                FilledIconButton(
-                    onClick = { ime.stopVoice() },
-                    shapes = IconButtonDefaults.shapes(),
-                    modifier = Modifier.size(38.dp)
-                ) {
-                    Icon(Icons.Rounded.Check, "Finish and insert", Modifier.size(20.dp))
-                }
-            } else {
-                IconButton(
-                    onClick = { ime.exitVoiceMode() },
-                    modifier = Modifier.size(38.dp)
-                ) {
-                    Icon(Icons.Rounded.KeyboardHide, "Back to keys", tint = colors.onSurfaceVariant)
-                }
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
+@Composable
+private fun VoiceStatus(ime: YapInputMethodService) {
+    val colors = MaterialTheme.colorScheme
+    val speechState by ime.speech.state.collectAsState()
+    val isListening = speechState is DictationState.Listening
+    var listenSeconds by remember { mutableIntStateOf(0) }
+    LaunchedEffect(isListening) {
+        listenSeconds = 0
+        while (isListening) {
+            delay(1_000)
+            listenSeconds++
+        }
+    }
+    val livePreview = when (val s = speechState) {
+        is DictationState.Listening -> s.text.takeLast(48)
+        is DictationState.Finishing -> s.text.takeLast(48)
+        else -> ""
+    }
+    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth().padding(start = 4.dp)) {
+        Box(
+            Modifier
+                .size(8.dp)
+                .clip(CircleShape)
+                .background(if (isListening) colors.primary else colors.onSurfaceVariant.copy(alpha = 0.4f))
+        )
+        Spacer(Modifier.width(8.dp))
+        Text(
+            text = livePreview.ifBlank { if (isListening) "Listening…" else "Voice mode" },
+            style = MaterialTheme.typography.bodyMedium,
+            color = if (livePreview.isBlank()) colors.onSurfaceVariant else colors.onSurface,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f)
+        )
+        if (isListening) {
+            Spacer(Modifier.width(8.dp))
+            Text(
+                "%d:%02d".format(listenSeconds / 60, listenSeconds % 60),
+                style = MaterialTheme.typography.labelMedium,
+                color = colors.onSurfaceVariant
+            )
+        }
+        Spacer(Modifier.width(6.dp))
+        if (isListening) {
+            FilledIconButton(onClick = { ime.stopVoice() }, shapes = IconButtonDefaults.shapes(), modifier = Modifier.size(38.dp)) {
+                Icon(Icons.Rounded.Check, "Finish and insert", Modifier.size(20.dp))
+            }
+        } else {
+            IconButton(onClick = { ime.exitVoiceMode() }, modifier = Modifier.size(38.dp)) {
+                Icon(Icons.Rounded.KeyboardHide, "Back to keys", tint = colors.onSurfaceVariant)
             }
         }
     }
 }
+
+@Composable
+private fun DrawerTitle(ime: YapInputMethodService, deckMode: KeyboardDeckMode) {
+    val colors = MaterialTheme.colorScheme
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+        ToolbarIconPill(
+            icon = Icons.Rounded.Keyboard,
+            contentDescription = "Back to keys",
+            selected = false,
+            onClick = { ime.closeDrawer() }
+        )
+        Spacer(Modifier.width(2.dp))
+        val removed = if (deckMode == KeyboardDeckMode.Notes) ime.notesRemoved.size else 0
+        Text(
+            if (removed == 1) "Note deleted" else if (removed > 1) "$removed notes deleted" else when (deckMode) {
+                KeyboardDeckMode.Clipboard -> "Clipboard"
+                KeyboardDeckMode.Notes -> "Notes"
+                KeyboardDeckMode.Snippets -> "Snippets"
+                KeyboardDeckMode.CatchUp -> "Catch-Up"
+                else -> ""
+            },
+            style = MaterialTheme.typography.titleSmall,
+            color = colors.onSurface,
+            modifier = Modifier.weight(1f)
+        )
+        if (removed > 0) TitleAction("Undo") { ime.undoDeleteNote() }
+        if (deckMode == KeyboardDeckMode.Clipboard) {
+            val hasUnpinned = ime.yap.repository.clipboardHistory.collectAsState().value.any { !it.pinned }
+            if (hasUnpinned) TitleAction("Clear") {
+                ime.yap.haptics.keyTick()
+                ime.yap.repository.clearUnpinnedClipboard()
+            }
+        }
+    }
+}
+
+@Composable
+private fun TitleAction(label: String, onClick: () -> Unit) = Text(
+    label,
+    style = MaterialTheme.typography.labelMedium,
+    color = MaterialTheme.colorScheme.primary,
+    modifier = Modifier.clip(RoundedCornerShape(10.dp)).clickable(onClick = onClick).padding(horizontal = 10.dp, vertical = 6.dp)
+)
 
 private const val CLIP_SHOWN_MS = 1_300L
 /** One-time codes stay up longer: you need to read them. */
@@ -566,61 +557,6 @@ private fun ToolbarIconPill(
             contentDescription,
             modifier = Modifier.size(20.dp),
             tint = if (selected) colors.onSecondaryContainer else colors.onSurfaceVariant
-        )
-    }
-}
-
-/**
- * Mic trigger supporting both:
- *  - Quick tap → hands-free voice mode
- *  - Hold (> 320ms) → push-to-talk (release to auto-finish & insert)
- */
-@Composable
-private fun MicActionButton(ime: YapInputMethodService) {
-    val colors = MaterialTheme.colorScheme
-    val scope = rememberCoroutineScope()
-    var pressed by remember { mutableStateOf(false) }
-    val scale by animateFloatAsState(
-        if (pressed) 1.12f else 1f,
-        spring(dampingRatio = 0.55f, stiffness = 2_400f),
-        label = "micScale"
-    )
-    Box(
-        Modifier
-            .size(38.dp)
-            .graphicsLayer {
-                scaleX = scale
-                scaleY = scale
-            }
-            .clip(CircleShape)
-            .background(if (pressed) colors.primary else colors.secondaryContainer)
-            .pointerInput(ime) {
-                awaitEachGesture {
-                    awaitFirstDown(requireUnconsumed = false)
-                    pressed = true
-                    var holdStarted = false
-                    val holdJob = scope.launch {
-                        delay(320)
-                        holdStarted = true
-                        ime.startVoice()
-                    }
-                    val up = waitForUpOrCancellation()
-                    pressed = false
-                    holdJob.cancel()
-                    if (holdStarted) {
-                        ime.stopVoice()
-                    } else if (up != null) {
-                        ime.startVoice()
-                    }
-                }
-            },
-        contentAlignment = Alignment.Center
-    ) {
-        Icon(
-            Icons.Rounded.Mic,
-            "Dictate (tap or hold)",
-            modifier = Modifier.size(20.dp),
-            tint = if (pressed) colors.onPrimary else colors.onSecondaryContainer
         )
     }
 }
@@ -790,6 +726,8 @@ private class Touch(val key: KeyState, val down: Offset, val downRoot: Offset) {
     var lastTime = 0L
     var altTriggered = false
     var periodPopupOpen = false
+    /** Held on the comma: this finger is choosing an emoji. */
+    var ribbon = false
     var periodSelected = 0
     var steps = 0
     var job: Job? = null
@@ -800,6 +738,7 @@ private class Touch(val key: KeyState, val down: Offset, val downRoot: Offset) {
 @Composable
 private fun KeyGrid(
     ime: YapInputMethodService,
+    ribbon: EmojiRibbon,
     onKeyPopup: (KeyPopupState?) -> Unit,
     onPeriodPopup: (PeriodPopupState?) -> Unit,
 ) {
@@ -838,6 +777,7 @@ private fun KeyGrid(
             .pointerInput(ime, registry) {
                 handleKeyTouches(
                     ime = ime,
+                    ribbon = ribbon,
                     registry = registry,
                     scope = scope,
                     trail = trail,
@@ -1055,6 +995,7 @@ private suspend fun PointerInputScope.handleKeyTouches(
     upper: () -> Boolean,
     onKeyPopup: (KeyPopupState?) -> Unit,
     onPeriodPopup: (PeriodPopupState?) -> Unit,
+    ribbon: EmojiRibbon,
 ) {
     val touches = HashMap<PointerId, Touch>()
     val slop = viewConfiguration.touchSlop
@@ -1159,11 +1100,14 @@ private suspend fun PointerInputScope.handleKeyTouches(
                                         }
                                     } else if (action.text == "," && !ime.field.isPassword && ime.emojiQuery == null) {
                                         t.job = scope.launch {
-                                            delay(300)
-                                            if (!t.done) {
-                                                t.done = true
-                                                ime.toggleDrawer(KeyboardDrawer.Emoji)
-                                            }
+                                            delay(HOLD_FOR_RIBBON_MS)
+                                            if (t.done) return@launch
+                                            t.done = true
+                                            // The whole row it's in, from the page key to Enter.
+                                            val beside = registry.keys.values.map { it.bounds }.filter { key.bounds.center.y in it.top..it.bottom }
+                                            val row = Rect(beside.minOf { it.left }, key.bounds.top, beside.maxOf { it.right }, key.bounds.bottom)
+                                            t.ribbon = ribbon.open(row, key.bounds.center.x, overKeys = true)
+                                            if (!t.ribbon) ime.toggleDrawer(KeyboardDrawer.Emoji)
                                         }
                                     } else if (action.altText != null) {
                                         t.job = scope.launch {
@@ -1201,6 +1145,11 @@ private suspend fun PointerInputScope.handleKeyTouches(
 
                         change.pressed -> {
                             val t = touches[id] ?: continue
+                            if (t.ribbon) {
+                                ribbon.move(change.position + registry.origin)
+                                change.consume()
+                                continue
+                            }
                             val delta = change.position - t.down
                             when (t.key.action) {
                                 is KeyAction.Type -> {
@@ -1265,6 +1214,7 @@ private suspend fun PointerInputScope.handleKeyTouches(
                             release(t)
                             if (touches.isEmpty()) onKeyPopup(null)
                             when {
+                                t.ribbon -> ribbon.lift(cancelled = change.isConsumed)
                                 t.periodPopupOpen -> {
                                     onPeriodPopup(null)
                                     ime.typeChar(periodAlternatives[t.periodSelected])
@@ -1300,6 +1250,7 @@ private suspend fun PointerInputScope.handleKeyTouches(
     } finally {
         // Torn down with fingers still down (drawer opened, keyboard hidden): leave nothing running.
         touches.values.forEach(::release)
+        if (touches.values.any { it.ribbon }) ribbon.lift(cancelled = true)
         ime.cancelDeleteScrub()
         onKeyPopup(null)
         onPeriodPopup(null)
@@ -1391,7 +1342,7 @@ private fun SuggestionRow(ime: YapInputMethodService, strip: SuggestionStrip, on
 @Composable
 private fun KeyRow(content: @Composable RowScope.() -> Unit) {
     Row(
-        Modifier.fillMaxWidth().height(KeyHeight),
+        Modifier.fillMaxWidth().height(LocalKeyHeight.current),
         horizontalArrangement = Arrangement.spacedBy(KeyHGap),
         content = content
     )

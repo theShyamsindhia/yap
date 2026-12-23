@@ -28,11 +28,9 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.AutoAwesome
@@ -94,6 +92,7 @@ import com.yapdictate.android.ui.components.OrbMode
 import com.yapdictate.android.ui.components.YapOrb
 import com.yapdictate.android.ui.components.YapWaveform
 import com.yapdictate.android.ui.components.orbMode
+import com.yapdictate.android.ui.components.scrollingPage
 import com.yapdictate.android.widget.YapWidgets
 import com.yapdictate.android.yap
 import kotlinx.coroutines.delay
@@ -146,8 +145,7 @@ fun DictateScreen(
     Column(
         Modifier
             .fillMaxSize()
-            .statusBarsPadding()
-            .verticalScroll(rememberScrollState())
+            .scrollingPage()
             .padding(horizontal = 20.dp),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {

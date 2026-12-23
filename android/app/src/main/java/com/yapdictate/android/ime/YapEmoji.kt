@@ -162,12 +162,19 @@ class EmojiCatalog(lines: List<String>, canDraw: (String) -> Boolean) {
     }
 }
 
-/** The emoji you've used, newest first, and the skin tone you use them in. Kept on the phone. */
+/** The emoji you've used, newest first, the ones you've pinned, and the skin tone you use them in. Kept on the phone. */
 object EmojiHistory {
     @Serializable
-    private data class Saved(val recent: List<String> = emptyList(), val tone: Int = 0)
+    private data class Saved(
+        val recent: List<String> = emptyList(),
+        val tone: Int = 0,
+        val pinned: List<String> = emptyList(),
+        /** How much you use each, with older uses counting for less and less. */
+        val uses: Map<String, Float> = emptyMap(),
+    )
 
     private const val LIMIT = 48
+    private const val FADE = 0.985f
     /** What most people reach for, until you have your own. */
     private val starters = listOf("😂", "❤️", "👍", "😭", "🙏", "🔥", "🥰", "😅", "🎉", "👀", "😊", "💀", "🤔", "👏", "✨", "🙌")
     private val json = Json { ignoreUnknownKeys = true }
@@ -177,14 +184,28 @@ object EmojiHistory {
 
     val recent: List<String> get() = saved.recent
     val tone: Int get() = saved.tone
+    val pinned: List<String> get() = saved.pinned
 
-    /** What the drawer opens on: yours, topped up to [atLeast] with everyone's favourites. */
-    fun shelf(atLeast: Int): List<String> = (recent + starters).distinct().take(maxOf(atLeast, recent.size))
+    /** What the drawer opens on: your pins, then yours, topped up to [atLeast] with everyone's favourites. */
+    fun shelf(atLeast: Int): List<String> = (pinned + recent + starters).distinct().take(maxOf(atLeast, recent.size))
+
+    /** The [count] to have at hand: your pins in the order you pinned them, then what you use most. */
+    fun favourites(count: Int): List<String> =
+        (pinned + saved.uses.entries.sortedByDescending { it.value }.map { it.key } + recent + starters).distinct().take(count)
 
     fun used(text: String) {
-        if (saved.recent.firstOrNull() == text) return
-        saved = saved.copy(recent = (listOf(text) + saved.recent).distinct().take(LIMIT))
+        val uses = saved.uses.mapValues { it.value * FADE }.filterValues { it > 0.05f }.toMutableMap()
+        uses[text] = (uses[text] ?: 0f) + 1f
+        saved = saved.copy(recent = (listOf(text) + saved.recent).distinct().take(LIMIT), uses = uses)
         dirty = true
+    }
+
+    /** Pins [text], or takes its pin out. Whether it's pinned now. */
+    fun togglePin(text: String): Boolean {
+        val on = text !in saved.pinned
+        saved = saved.copy(pinned = if (on) saved.pinned + text else saved.pinned - text)
+        dirty = true
+        return on
     }
 
     fun preferTone(tone: Int) {

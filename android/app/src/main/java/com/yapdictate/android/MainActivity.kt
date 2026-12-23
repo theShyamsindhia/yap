@@ -12,18 +12,37 @@ import androidx.activity.SystemBarStyle
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
-import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
-import androidx.compose.animation.scaleIn
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.consumeWindowInsets
-import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.asPaddingValues
+import androidx.compose.foundation.layout.calculateEndPadding
+import androidx.compose.foundation.layout.calculateStartPadding
+import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.isImeVisible
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.systemBars
+import androidx.compose.foundation.layout.union
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.StickyNote2
+import androidx.compose.material.icons.automirrored.rounded.StickyNote2
 import androidx.compose.material.icons.outlined.AutoAwesome
 import androidx.compose.material.icons.outlined.History
 import androidx.compose.material.icons.outlined.Mic
@@ -32,16 +51,12 @@ import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.Tune
-import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
-import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Scaffold
-import androidx.compose.material3.ShortNavigationBar
-import androidx.compose.material3.ShortNavigationBarItem
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
-import androidx.compose.material3.Text
+import androidx.compose.material3.Surface
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -49,15 +64,26 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.glance.action.ActionParameters
 import com.yapdictate.android.speech.YapSpeechEngine
 import com.yapdictate.android.speech.DictationState
 import com.yapdictate.android.core.LOCAL_NETWORK_PERMISSION
 import com.yapdictate.android.core.YapMacCompute
+import com.yapdictate.android.ui.components.DockRoom
+import com.yapdictate.android.ui.components.LocalPageRoom
+import com.yapdictate.android.ui.components.PageDock
+import com.yapdictate.android.ui.components.rememberPageDockState
+import com.yapdictate.android.ui.screens.freshNote
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import androidx.lifecycle.repeatOnLifecycle
@@ -68,12 +94,14 @@ import kotlinx.coroutines.CompletableDeferred
 import com.yapdictate.android.ui.screens.CatchUpScreen
 import com.yapdictate.android.ui.screens.DictateScreen
 import com.yapdictate.android.ui.screens.HistoryScreen
+import com.yapdictate.android.ui.screens.NotesScreen
 import com.yapdictate.android.ui.screens.SettingsScreen
 import com.yapdictate.android.ui.theme.YapTheme
 import com.yapdictate.android.ui.theme.isDark
 
 enum class YapTab(val label: String, val icon: ImageVector, val selectedIcon: ImageVector) {
     Dictate("Yap", Icons.Outlined.Mic, Icons.Rounded.Mic),
+    Notes("Notes", Icons.AutoMirrored.Outlined.StickyNote2, Icons.AutoMirrored.Rounded.StickyNote2),
     History("History", Icons.Outlined.History, Icons.Rounded.History),
     CatchUp("Catch-Up", Icons.Outlined.AutoAwesome, Icons.Rounded.AutoAwesome),
     Settings("Settings", Icons.Outlined.Tune, Icons.Rounded.Tune),
@@ -94,6 +122,7 @@ class MainActivity : ComponentActivity() {
         val TabKey = ActionParameters.Key<String>("yap.tab")
         const val TAB_CATCH_UP = "catchup"
         const val EXTRA_REQUEST_MIC = "yap.requestMic"
+        const val EXTRA_NOTE = "yap.note"
     }
 
     lateinit var engine: YapSpeechEngine
@@ -112,7 +141,8 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
         engine = YapSpeechEngine(this, preferOnDevice = { yap.repository.settings.value.preferOnDeviceRecognition }, tag = "app", mac = yap.macCompute)
-        handleIntent(intent)
+        // Turned round, it's the same intent as before: already dealt with.
+        if (savedInstanceState == null) handleIntent(intent)
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.RESUMED) {
                 while (true) {
@@ -146,6 +176,19 @@ class MainActivity : ComponentActivity() {
                 )
             }
         }
+    }
+
+    /** Turning the phone keeps you where you were. */
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putString("tab", tab.name)
+        outState.putString("note", openNote)
+    }
+
+    override fun onRestoreInstanceState(savedInstanceState: Bundle) {
+        super.onRestoreInstanceState(savedInstanceState)
+        savedInstanceState.getString("tab")?.let { name -> tab = YapTab.entries.firstOrNull { it.name == name } ?: tab }
+        openNote = savedInstanceState.getString("note")
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -212,9 +255,16 @@ class MainActivity : ComponentActivity() {
         super.onDestroy()
     }
 
+    /** The note on screen in the Notes tab, or none for all of them. */
+    var openNote by mutableStateOf<String?>(null)
+
     private fun handleIntent(intent: Intent?) {
         if (intent?.getStringExtra(TabKey.name) == TAB_CATCH_UP) tab = YapTab.CatchUp
         if (intent?.data?.host == "catchup") tab = YapTab.CatchUp
+        intent?.getStringExtra(EXTRA_NOTE)?.let {
+            tab = YapTab.Notes
+            openNote = it
+        }
         if (intent?.getBooleanExtra(EXTRA_REQUEST_MIC, false) == true) requestMic()
     }
 
@@ -248,7 +298,7 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-@OptIn(ExperimentalMaterial3ExpressiveApi::class)
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun YapRoot(
     tab: YapTab,
@@ -262,39 +312,72 @@ private fun YapRoot(
         activity.yap.events.collect { snackbar.showSnackbar(it) }
     }
 
-    Scaffold(
-        containerColor = MaterialTheme.colorScheme.surface,
-        snackbarHost = { SnackbarHost(snackbar) },
-        bottomBar = {
-            ShortNavigationBar(containerColor = MaterialTheme.colorScheme.surfaceContainer) {
-                YapTab.entries.forEach { t ->
-                    ShortNavigationBarItem(
-                        selected = t == tab,
-                        onClick = { onTab(t) },
-                        icon = { Icon(if (t == tab) t.selectedIcon else t.icon, null) },
-                        label = { Text(t.label) }
-                    )
+    val colors = MaterialTheme.colorScheme
+    val dock = rememberPageDockState()
+    val typing = WindowInsets.isImeVisible
+    // A note has the whole screen to itself.
+    val inNote = tab == YapTab.Notes && activity.openNote != null
+    val docked = !inNote && !typing
+    LaunchedEffect(tab) { dock.folded = false }
+
+    val edges = WindowInsets.systemBars.union(WindowInsets.displayCutout).asPaddingValues()
+    val way = LocalLayoutDirection.current
+    val room = PaddingValues(
+        start = edges.calculateStartPadding(way), end = edges.calculateEndPadding(way), top = edges.calculateTopPadding(),
+        bottom = if (typing) 12.dp else edges.calculateBottomPadding() + DockRoom
+    )
+
+    Surface(color = colors.surface, contentColor = colors.onSurface) {
+        Box(Modifier.fillMaxSize().nestedScroll(dock.scrolls)) {
+            CompositionLocalProvider(LocalPageRoom provides room) {
+                AnimatedContent(
+                    targetState = tab,
+                    transitionSpec = {
+                        // The way you went along the dock.
+                        val on = if (targetState > initialState) 1 else -1
+                        (fadeIn(tween(170)) + slideInHorizontally(spring(dampingRatio = 0.86f, stiffness = 520f)) { on * it / 9 })
+                            .togetherWith(fadeOut(tween(80)) + slideOutHorizontally(tween(120)) { -on * it / 16 })
+                    },
+                    label = "tab"
+                ) { t ->
+                    when (t) {
+                        YapTab.Dictate -> DictateScreen(activity, setup, onOpenHistory = { onTab(YapTab.History) })
+                        YapTab.Notes -> NotesScreen(activity, snackbar, activity.openNote, onOpen = { activity.openNote = it })
+                        YapTab.History -> HistoryScreen(activity, snackbar)
+                        YapTab.CatchUp -> CatchUpScreen(activity)
+                        YapTab.Settings -> SettingsScreen(activity, setup, resumeTick)
+                    }
                 }
             }
-        }
-    ) { padding ->
-        Box(Modifier.fillMaxSize().padding(padding).consumeWindowInsets(padding).imePadding()) {
-            AnimatedContent(
-                targetState = tab,
-                transitionSpec = {
-                    (fadeIn(spring(stiffness = Spring.StiffnessMediumLow)) +
-                        scaleIn(spring(dampingRatio = 0.8f, stiffness = Spring.StiffnessMediumLow), initialScale = 0.94f))
-                        .togetherWith(fadeOut(spring(stiffness = Spring.StiffnessHigh)))
+
+            // Off at once for a note, and back only when it's out of the way again.
+            val shade = if (inNote) tween<Float>(90) else tween(220, delayMillis = 280)
+            // What scrolls up behind the clock thins out, so the time stays readable.
+            val veil by animateFloatAsState(if (inNote) 0f else 1f, shade, label = "veil")
+            Box(
+                Modifier.fillMaxWidth().height(edges.calculateTopPadding() + 8.dp).graphicsLayer { alpha = veil }
+                    .background(Brush.verticalGradient(0f to colors.surface.copy(alpha = 0.94f), 0.55f to colors.surface.copy(alpha = 0.75f), 1f to colors.surface.copy(alpha = 0f)))
+            )
+
+            val under by animateFloatAsState(if (docked && !dock.folded) 1f else 0f, shade, label = "under")
+            Box(
+                Modifier.align(Alignment.BottomCenter).fillMaxWidth().height(edges.calculateBottomPadding() + DockRoom + 12.dp).graphicsLayer { alpha = under }
+                    .background(Brush.verticalGradient(0f to colors.surface.copy(alpha = 0f), 0.5f to colors.surface.copy(alpha = 0.7f), 1f to colors.surface.copy(alpha = 0.94f)))
+            )
+
+            val clear by animateDpAsState(if (docked) DockRoom else if (inNote) 60.dp else 8.dp, label = "clear")
+            SnackbarHost(
+                snackbar,
+                Modifier.align(Alignment.BottomCenter).windowInsetsPadding(WindowInsets.ime.union(WindowInsets.navigationBars)).padding(bottom = clear)
+            )
+            PageDock(
+                tab, onTab, dock, visible = docked, haptics = activity.yap.haptics,
+                onNewNote = {
+                    activity.yap.haptics.lightClick()
+                    activity.openNote = freshNote(activity.yap.notes)
                 },
-                label = "tab"
-            ) { t ->
-                when (t) {
-                    YapTab.Dictate -> DictateScreen(activity, setup, onOpenHistory = { onTab(YapTab.History) })
-                    YapTab.History -> HistoryScreen(activity, snackbar)
-                    YapTab.CatchUp -> CatchUpScreen(activity)
-                    YapTab.Settings -> SettingsScreen(activity, setup, resumeTick)
-                }
-            }
+                modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = edges.calculateBottomPadding() + 6.dp)
+            )
         }
     }
 }

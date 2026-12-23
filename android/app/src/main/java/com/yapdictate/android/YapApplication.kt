@@ -11,6 +11,7 @@ import com.yapdictate.android.core.YapDictationItem
 import com.yapdictate.android.core.YapDictationSource
 import com.yapdictate.android.core.YapMacCompute
 import com.yapdictate.android.core.YapMacSyncClient
+import com.yapdictate.android.core.YapNotes
 import com.yapdictate.android.core.YapRepository
 import com.yapdictate.android.ai.NanoStatus
 import com.yapdictate.android.ai.RewriteStyle
@@ -47,6 +48,8 @@ class YapApplication : Application() {
         private set
     lateinit var macCompute: YapMacCompute
         private set
+    lateinit var notes: YapNotes
+        private set
     lateinit var haptics: YapHaptics
         private set
     lateinit var tts: YapTtsSpeaker
@@ -70,6 +73,7 @@ class YapApplication : Application() {
         repository = YapRepository(this)
         syncClient = YapMacSyncClient(this, repository)
         macCompute = YapMacCompute(syncClient, repository, scope)
+        notes = YapNotes(this, scope)
         haptics = YapHaptics(this, repository)
         tts = YapTtsSpeaker(this)
         clipboard = YapClipboardMonitor(this, repository).also { it.start() }

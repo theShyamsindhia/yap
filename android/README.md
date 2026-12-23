@@ -1,6 +1,6 @@
 # Yap for Android
 
-Dictation, a full keyboard, home screen widgets, Catch-Up and Mac pairing, in Kotlin and Jetpack Compose with Material 3. It talks to Yap on the Mac with the same `/v1/ping`, `/v1/pair`, `/v1/sync` and `/v1/paste` calls as the iPhone app, encrypted the same way when the Mac can.
+Dictation, a full keyboard, notes, home screen widgets, Catch-Up and Mac pairing, in Kotlin and Jetpack Compose with Material 3. It talks to Yap on the Mac with the same `/v1/ping`, `/v1/pair`, `/v1/sync` and `/v1/paste` calls as the iPhone app, encrypted the same way when the Mac can.
 
 Built for and tested on a Pixel 9 Pro with Android 17. It should install on any arm64 phone with Android 10 or later, but nothing else has been tried.
 
@@ -22,6 +22,7 @@ The first build downloads the speaker recognition library and model (70 MB) from
 | Folder in `app/src/main/java/com/yapdictate/android` | What it does |
 | --- | --- |
 | `ime/` | The keyboard: typing, gliding, suggestions, clipboard, dictation |
+| `notes/` | The note editor, used by the keyboard's note card and the Notes tab |
 | `speech/` | Microphone, recognition, telling speakers apart |
 | `service/` | Catch-Up listening in the background, haptics |
 | `meeting/` | One meeting shared by two phones |
@@ -31,6 +32,12 @@ The first build downloads the speaker recognition library and model (70 MB) from
 
 `tools/build_next_words.py` rebuilds the keyboard's next-word table.
 `tools/import_keyboard_data.py` copies the swipe words, word pairs and emoji that Yap for iPhone keeps in Swift.
+
+## Notes in the keyboard
+
+The note card is a real text field inside the keyboard's own window. A keyboard's window can't have the focus, so `NoteCard` tells the field it does and catches its request for an input connection, and `YapInputMethodService.getCurrentInputConnection()` hands that out in place of the app's. Everything the keyboard can do to an app, it does to the note.
+
+`core/NoteText.kt` holds the rules for formatting as plain functions over text and marks. Lists are characters in the text (`• `, `☐ `, `1. `), so they survive being copied anywhere. Notes stay on the phone in `yap_store/notes.json`; they aren't synced with the Mac.
 
 ## Sync with the Mac
 

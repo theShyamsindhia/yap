@@ -44,6 +44,8 @@ import androidx.compose.material.icons.rounded.EmojiObjects
 import androidx.compose.material.icons.rounded.EmojiPeople
 import androidx.compose.material.icons.rounded.EmojiSymbols
 import androidx.compose.material.icons.rounded.EmojiTransportation
+import androidx.compose.material.icons.outlined.PushPin
+import androidx.compose.material.icons.rounded.PushPin
 import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material3.Icon
@@ -72,6 +74,7 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
 import androidx.compose.ui.graphics.drawscope.scale
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.PointerEventTimeoutCancellationException
@@ -104,8 +107,8 @@ private val BarHeight = 44.dp
 private val ToneItem = 42.dp
 private const val HOLD_MS = 320L
 
-/** Skin tones offered over a held emoji. */
-data class TonePopupState(val anchor: Rect, val options: List<String>, val selected: Int)
+/** What's offered over a held emoji: its skin tones, or three at once, and after those a pin. */
+data class TonePopupState(val anchor: Rect, val options: List<String>, val selected: Int, val pinned: Boolean)
 
 private val groupIcons: Map<EmojiGroup, ImageVector> = mapOf(
     EmojiGroup.Recent to Icons.Rounded.Schedule,
@@ -124,20 +127,21 @@ private val groupIcons: Map<EmojiGroup, ImageVector> = mapOf(
 private class Line(val group: EmojiGroup, val emoji: List<Emoji>?)
 
 /**
- * Every emoji in one long scroll, with the groups along the bottom. Tap for one, hold to keep
- * them coming, or hold a person or a hand for skin tones. Slide along the groups to fly through.
+ * Every emoji in one long scroll, with the groups along the bottom. Tap for one, or hold to pin it,
+ * pick its skin tone, or get three. Slide along the groups to fly through.
  */
 @Composable
 internal fun EmojiDrawer(ime: YapInputMethodService, onTones: (TonePopupState?) -> Unit) {
     val catalog = EmojiCatalog.shared.collectAsState().value ?: return
     var tone by remember { mutableIntStateOf(EmojiHistory.tone) }
+    var pinned by remember { mutableStateOf(EmojiHistory.pinned) }
     val list = rememberLazyListState()
     val scope = rememberCoroutineScope()
 
     Column(Modifier.fillMaxSize()) {
         BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
             val columns = ((maxWidth - 8.dp) / MinCellWidth).toInt().coerceIn(6, 18)
-            val lines = remember(catalog, columns) {
+            val lines = remember(catalog, columns, pinned) {
                 buildList {
                     // As it was on opening: nothing moves under your finger while you pick.
                     val shelf = EmojiHistory.shelf(columns * 2).mapNotNull(catalog::find).distinct()
@@ -166,11 +170,19 @@ internal fun EmojiDrawer(ime: YapInputMethodService, onTones: (TonePopupState?) 
                 ) {
                     items(lines.size, contentType = { lines[it].emoji == null }) { i ->
                         val line = lines[i]
-                        if (line.emoji == null) GroupTitle(line.group)
-                        else EmojiRow(ime, line.emoji, columns, tone, onTones, onTone = {
-                            tone = it
-                            EmojiHistory.preferTone(it)
-                        })
+                        if (line.emoji == null) GroupTitle(line.group, pinned.isNotEmpty())
+                        else EmojiRow(
+                            ime, line.emoji, columns, tone, onTones,
+                            marked = if (line.group == EmojiGroup.Recent) pinned else emptyList(),
+                            onTone = {
+                                tone = it
+                                EmojiHistory.preferTone(it)
+                            },
+                            onPin = {
+                                ime.yap.haptics.play(if (EmojiHistory.togglePin(it)) YapHaptic.CLUNK else YapHaptic.UNDO)
+                                pinned = EmojiHistory.pinned
+                            }
+                        )
                     }
                 }
                 EmojiBar(ime, starts.keys.toList(), current) { group ->
@@ -182,11 +194,16 @@ internal fun EmojiDrawer(ime: YapInputMethodService, onTones: (TonePopupState?) 
 }
 
 @Composable
-private fun GroupTitle(group: EmojiGroup) {
+private fun GroupTitle(group: EmojiGroup, pins: Boolean) {
     Box(Modifier.fillMaxWidth().height(HeaderHeight).padding(horizontal = 10.dp), contentAlignment = Alignment.CenterStart) {
         Text(
             // Until you've used some, the first row is everyone's favourites, not yours.
-            if (group == EmojiGroup.Recent && EmojiHistory.recent.isEmpty()) "Popular" else group.title,
+            when {
+                group != EmojiGroup.Recent -> group.title
+                pins -> "Pinned & recent"
+                EmojiHistory.recent.isEmpty() -> "Popular"
+                else -> group.title
+            },
             style = MaterialTheme.typography.labelMedium,
             fontWeight = FontWeight.SemiBold,
             color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -202,7 +219,9 @@ private fun EmojiRow(
     columns: Int,
     tone: Int,
     onTones: (TonePopupState?) -> Unit,
+    marked: List<String>,
     onTone: (Int) -> Unit,
+    onPin: (String) -> Unit,
 ) {
     val scope = rememberCoroutineScope()
     val pop = remember { Animatable(1f) }
@@ -212,6 +231,7 @@ private fun EmojiRow(
     val currentTone by rememberUpdatedState(tone)
     val paint = emojiPaint(30f)
     val highlight = MaterialTheme.colorScheme.primary.copy(alpha = 0.14f)
+    val pinColour = MaterialTheme.colorScheme.primary
 
     /** Squash, then spring back past full size. */
     fun bounce() = scope.launch {
@@ -230,6 +250,7 @@ private fun EmojiRow(
                 drawIntoCanvas { canvas ->
                     emoji.forEachIndexed { i, e ->
                         val x = cell * (i + 0.5f)
+                        if (e.text in marked) drawCircle(pinColour, 3.dp.toPx(), Offset(x + 17.dp.toPx(), size.height / 2 - 16.dp.toPx()))
                         val text = e.inTone(tone)
                         if (i != held) canvas.nativeCanvas.drawText(text, x, baseline, paint)
                         else {
@@ -255,38 +276,28 @@ private fun EmojiRow(
                     } catch (_: PointerEventTimeoutCancellationException) {
                         // Held. From here the row has the finger, so the list stays put.
                         pressing = false
-                        if (!picked.hasTones) {
-                            val repeating = scope.launch {
-                                var n = 0
-                                while (true) {
-                                    ime.insertEmoji(picked.text)
-                                    bounce()
-                                    delay((190L - 14 * n++).coerceAtLeast(70L))
-                                }
-                            }
-                            holdUntilLifted { }
-                            repeating.cancel()
-                            return@awaitEachGesture
-                        }
                         ime.yap.haptics.play(YapHaptic.THOCK)
                         val anchor = Rect(origin + Offset(cell * i, 0f), Size(cell, size.height.toFloat()))
-                        val options = List(Emoji.TONES, picked::inTone)
+                        val options = if (picked.hasTones) List(Emoji.TONES, picked::inTone) else listOf(picked.text, picked.text.repeat(3))
+                        val pin = options.size
+                        val isPinned = picked.text in EmojiHistory.pinned
                         val item = ToneItem.toPx()
-                        val left = toneTrayLeft(anchor.center.x, item, size.width + 2 * origin.x)
-                        var selected = currentTone
-                        onTones(TonePopupState(anchor, options, selected))
+                        val left = toneTrayLeft(anchor.center.x, item, options.size + 1, size.width + 2 * origin.x)
+                        var selected = if (picked.hasTones) currentTone else 0
+                        onTones(TonePopupState(anchor, options, selected, isPinned))
                         val lifted = holdUntilLifted { x ->
-                            val over = ((x + origin.x - left) / item).toInt().coerceIn(0, options.lastIndex)
+                            val over = ((x + origin.x - left) / item).toInt().coerceIn(0, pin)
                             // Nothing changes until the finger moves off the emoji it came down on.
                             if (over != selected && kotlin.math.abs(x - down.position.x) > viewConfiguration.touchSlop) {
                                 selected = over
-                                onTones(TonePopupState(anchor, options, selected))
+                                onTones(TonePopupState(anchor, options, selected, isPinned))
                                 ime.yap.haptics.play(YapHaptic.DETENT)
                             }
                         }
                         onTones(null)
-                        if (lifted) {
-                            onTone(selected)
+                        if (lifted && selected == pin) onPin(picked.text)
+                        else if (lifted) {
+                            if (picked.hasTones) onTone(selected)
                             ime.insertEmoji(options[selected])
                         }
                         bounce()
@@ -445,8 +456,8 @@ private fun EmojiBar(ime: YapInputMethodService, groups: List<EmojiGroup>, curre
 }
 
 /** Where the tone tray starts, centred over the emoji but kept on screen. */
-private fun toneTrayLeft(center: Float, item: Float, screen: Float): Float {
-    val width = item * Emoji.TONES
+private fun toneTrayLeft(center: Float, item: Float, count: Int, screen: Float): Float {
+    val width = item * count
     return (center - width / 2).coerceIn(item * 0.2f, maxOf(item * 0.2f, screen - width - item * 0.2f))
 }
 
@@ -456,7 +467,7 @@ internal fun ToneTray(tray: TonePopupState, origin: Offset, widthPx: Int) {
     val density = LocalDensity.current
     val item = with(density) { ToneItem.toPx() }
     val height = 52.dp
-    val x = toneTrayLeft(tray.anchor.center.x, item, widthPx.toFloat()) - origin.x
+    val x = toneTrayLeft(tray.anchor.center.x, item, tray.options.size + 1, widthPx.toFloat()) - origin.x
     val y = (tray.anchor.top - origin.y - with(density) { (height + 6.dp).toPx() }).coerceAtLeast(with(density) { 4.dp.toPx() })
     Row(
         Modifier
@@ -471,7 +482,8 @@ internal fun ToneTray(tray: TonePopupState, origin: Offset, widthPx: Int) {
         tray.options.forEachIndexed { i, option ->
             val selected = i == tray.selected
             val scale by animateFloatAsState(if (selected) 1.18f else 0.94f, spring(dampingRatio = 0.5f, stiffness = 1_400f), label = "tone")
-            val paint = emojiPaint(28f)
+            // Three at once have to share the space of one.
+            val paint = emojiPaint(if (i == 1 && tray.options.size == 2) 13f else 28f)
             Box(
                 Modifier
                     .size(ToneItem)
@@ -485,6 +497,18 @@ internal fun ToneTray(tray: TonePopupState, origin: Offset, widthPx: Int) {
                             }
                         }
                     }
+            )
+        }
+        val onPin = tray.selected == tray.options.size
+        val grow by animateFloatAsState(if (onPin) 1.18f else 1f, spring(dampingRatio = 0.5f, stiffness = 1_400f), label = "pin")
+        Box(
+            Modifier.size(ToneItem).padding(2.dp).clip(RoundedCornerShape(14.dp)).background(if (onPin) colors.primaryContainer else Color.Transparent),
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(
+                if (tray.pinned) Icons.Rounded.PushPin else Icons.Outlined.PushPin, null,
+                Modifier.size(20.dp).graphicsLayer { scaleX = grow; scaleY = grow },
+                tint = if (onPin) colors.onPrimaryContainer else colors.primary
             )
         }
     }
@@ -594,7 +618,7 @@ private fun Caret() = Box(
 )
 
 @Composable
-private fun emojiPaint(sp: Float): Paint {
+internal fun emojiPaint(sp: Float): Paint {
     val px = with(LocalDensity.current) { sp.sp.toPx() }
     return remember(px) {
         Paint(Paint.ANTI_ALIAS_FLAG).apply {

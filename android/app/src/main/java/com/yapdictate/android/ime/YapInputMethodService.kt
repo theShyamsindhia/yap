@@ -9,12 +9,15 @@ import android.util.Log
 import android.view.KeyEvent
 import android.view.View
 import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputConnection
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.ViewCompositionStrategy
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleOwner
@@ -26,7 +29,11 @@ import androidx.savedstate.SavedStateRegistryOwner
 import androidx.savedstate.setViewTreeSavedStateRegistryOwner
 import com.yapdictate.android.MainActivity
 import com.yapdictate.android.gestures.YapGestures
+import com.yapdictate.android.core.NoteText
 import com.yapdictate.android.core.YapDictationSource
+import com.yapdictate.android.core.YapNote
+import com.yapdictate.android.notes.NoteEditing
+import com.yapdictate.android.notes.NotesDesk
 import com.yapdictate.android.speech.DictationState
 import com.yapdictate.android.speech.YapSpeechEngine
 import com.yapdictate.android.ui.theme.YapTheme
@@ -45,7 +52,7 @@ import kotlinx.coroutines.launch
 
 enum class KeyboardPage { Letters, Symbols, MoreSymbols }
 enum class ShiftState { Off, Once, Locked }
-enum class KeyboardDrawer { None, Emoji, Clipboard, Snippets, CatchUp }
+enum class KeyboardDrawer { None, Emoji, Clipboard, Notes, Snippets, CatchUp }
 
 /** Everything the keyboard UI needs to know about the field it's typing into. */
 data class FieldInfo(
@@ -112,8 +119,124 @@ class YapInputMethodService : InputMethodService(), LifecycleOwner, SavedStateRe
     var strip by mutableStateOf<SuggestionStrip?>(null)
         private set
 
+    // ---- a note over the app: see NoteCard ----
+
+    val desk by lazy { NotesDesk(yap.notes) }
+    var noteOpen by mutableStateOf(false)
+        private set
+    /** On its way out; [noteGone] follows. */
+    var noteLeaving by mutableStateOf(false)
+        private set
+    /** The page to start on; it follows along, for when the keyboard is laid out again. */
+    var firstNote = 0
+    /** A page to go to. */
+    var noteAsked by mutableStateOf<String?>(null)
+    /** The note in front, for what isn't typing. */
+    var noteWritten: NoteEditing? = null
+    var noteHeight = NoteUsual
+    /** Room over the keyboard for the note to be pulled up into: what the screen has left, up to [NoteSpace]. */
+    val noteSpace: Dp get() {
+        val screen = resources.configuration.screenHeightDp
+        // The system's strips, below the keyboard and at the top of the screen.
+        val strips = (bottomInsetPx + systemSize("status_bar_height")) / resources.displayMetrics.density
+        return (screen - keyboardHeight(screen).value - NoteHeadroomDp - strips).coerceIn(NoteTight.value, NoteSpace.value).dp
+    }
+    /** Thrown away while the card is up: deleting one slides the next under your finger, so all can be had back. */
+    var notesRemoved by mutableStateOf<List<YapNote>>(emptyList())
+        private set
+    private var noteInput: Pair<InputConnection, EditorInfo>? = null
+
+    /** Everything that types, corrects, deletes or dictates goes through here: into the note, while there is one. */
+    override fun getCurrentInputConnection(): InputConnection? = noteInput?.first ?: super.getCurrentInputConnection()
+    override fun getCurrentInputEditorInfo(): EditorInfo? = noteInput?.second ?: super.getCurrentInputEditorInfo()
+
+    fun toggleNote() {
+        yap.haptics.lightClick()
+        if (noteOpen) return closeNote()
+        firstNote = desk.lay()
+        noteLeaving = false
+        noteOpen = true
+    }
+
+    fun closeNote() {
+        if (noteOpen) noteLeaving = true
+    }
+
+    /** The card has left the screen: write the notes down and give the app its keyboard back. */
+    fun noteGone() {
+        noteOpen = false
+        noteLeaving = false
+        noteWritten = null
+        noteAsked = null
+        notesRemoved = emptyList()
+        if (drawer == KeyboardDrawer.Notes) drawer = KeyboardDrawer.None
+        desk.clear()
+    }
+
+    fun writeInNote(connection: InputConnection, info: EditorInfo) {
+        noteInput = connection to info
+        enterField(info)
+    }
+
+    fun leaveNote(connection: InputConnection) {
+        if (noteInput?.first !== connection) return
+        noteInput = null
+        super.getCurrentInputEditorInfo()?.let(::enterField)
+    }
+
+    /** The cursor in the note moved, by whatever means. */
+    fun onNoteCursor(start: Int, end: Int) {
+        if (noteInput != null) cursorMoved(end)
+    }
+
+    /** The system asks where touches go only when the layout changes. */
+    fun noteSized() = window.window?.decorView?.requestLayout()
+
+    fun pickNote(id: String?) {
+        yap.haptics.lightClick()
+        noteAsked = id
+        closeDrawer()
+    }
+
+    fun deleteNote(id: String) {
+        yap.haptics.play(com.yapdictate.android.service.YapHaptic.UNDO)
+        notesRemoved += desk.remove(id) ?: return
+    }
+
+    fun undoDeleteNote() {
+        notesRemoved.asReversed().forEach(desk::putBack)
+        notesRemoved = emptyList()
+        yap.haptics.play(com.yapdictate.android.service.YapHaptic.SPARKLE)
+    }
+
+    /** The note's words into the field underneath, as if you'd typed them there. */
+    fun sendNote() {
+        val text = noteWritten?.text?.text?.toString()?.trim().orEmpty()
+        val app = super.getCurrentInputConnection()
+        if (text.isEmpty() || app == null) return yap.haptics.play(com.yapdictate.android.service.YapHaptic.WOBBLE)
+        val before = app.getTextBeforeCursor(1, 0)?.toString().orEmpty()
+        app.commitText(if (before.isEmpty() || before.last().isWhitespace()) text else " $text", 1)
+        yap.haptics.dictationLanded()
+        closeNote()
+    }
+
+    fun openNoteInApp() {
+        val note = noteWritten ?: return
+        yap.haptics.lightClick()
+        desk.keep(note.id)
+        yap.notes.flush()
+        startActivity(
+            Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK).putExtra(MainActivity.EXTRA_NOTE, note.id)
+        )
+        closeNote()
+    }
+
     private var lastSpaceAt = 0L
     private var composingLive = false
+        set(value) {
+            field = value
+            noteWritten?.speaking = value
+        }
     private var lastLiveText = ""
 
     /** (what you typed, what it became, separator) — one backspace undoes it. */
@@ -170,11 +293,11 @@ class YapInputMethodService : InputMethodService(), LifecycleOwner, SavedStateRe
                     androidx.core.view.WindowInsetsCompat.Type.navigationBars() or
                         androidx.core.view.WindowInsetsCompat.Type.tappableElement()
                 ).bottom
-                bottomInsetPx = if (nav > 0) nav else fallbackNavHeight()
+                bottomInsetPx = if (nav > 0) nav else systemSize("navigation_bar_frame_height")
                 android.util.Log.d("YapIME", "bottom inset nav=$nav applied=$bottomInsetPx")
                 insets
             }
-            bottomInsetPx = fallbackNavHeight()
+            bottomInsetPx = systemSize("navigation_bar_frame_height")
             setContent {
                 val settings by yap.repository.settings.collectAsState()
                 YapTheme(settings.look) {
@@ -227,10 +350,12 @@ class YapInputMethodService : InputMethodService(), LifecycleOwner, SavedStateRe
 
     override fun onStartInputView(info: EditorInfo, restarting: Boolean) {
         super.onStartInputView(info, restarting)
-        scrubAnchor = -1
-        reportedCursor = info.initialSelEnd
-        field = describe(info)
-        page = if (field.isNumeric) KeyboardPage.Symbols else KeyboardPage.Letters
+        // The app may start its field over at any time; the note goes on. Another field means you've left it.
+        if (noteOpen) {
+            if (restarting) return
+            noteInput = null
+            noteGone()
+        }
         if (!restarting) {
             voiceMode = false
             drawer = KeyboardDrawer.None
@@ -240,9 +365,19 @@ class YapInputMethodService : InputMethodService(), LifecycleOwner, SavedStateRe
                 YapKeyReachability.commitSessionLayout(immediate = false)
             }
         }
+        enterField(info)
+    }
+
+    /** What's typed goes into a field like [info] from here on. */
+    private fun enterField(info: EditorInfo) {
+        scrubAnchor = -1
+        reportedCursor = info.initialSelEnd
+        field = describe(info)
+        page = if (field.isNumeric) KeyboardPage.Symbols else KeyboardPage.Letters
         lastAutocorrect = null
         lastGlide = null
         phantomSpace = false
+        shift = ShiftState.Off
         updateAutoShift()
         refreshSuggestions()
     }
@@ -261,6 +396,10 @@ class YapInputMethodService : InputMethodService(), LifecycleOwner, SavedStateRe
 
     override fun onFinishInputView(finishingInput: Boolean) {
         super.onFinishInputView(finishingInput)
+        if (noteOpen) {
+            noteInput = null
+            noteGone()
+        }
         Log.d(TAG, "onFinishInputView active=${speech.isActive} live=${lastLiveText.length}")
         keepLiveTextAndStop()
         voiceMode = false
@@ -272,7 +411,12 @@ class YapInputMethodService : InputMethodService(), LifecycleOwner, SavedStateRe
         candidatesStart: Int, candidatesEnd: Int
     ) {
         super.onUpdateSelection(oldSelStart, oldSelEnd, newSelStart, newSelEnd, candidatesStart, candidatesEnd)
-        reportedCursor = newSelEnd
+        // The app's own cursor is no business of a note's.
+        if (noteInput == null) cursorMoved(newSelEnd)
+    }
+
+    private fun cursorMoved(to: Int) {
+        reportedCursor = to
         // A delete drag moves the selection on every step; shift and suggestions settle on release.
         if (composingLive || scrubbing) return
         if (shift != ShiftState.Locked && !skipShiftCheck) updateAutoShift()
@@ -292,15 +436,24 @@ class YapInputMethodService : InputMethodService(), LifecycleOwner, SavedStateRe
         super.onComputeInsets(outInsets)
         // Reserve transparent top headroom above the rounded keyboard card so top-row key popups
         // float cleanly over the app without clipping or pushing app content up.
-        val headroomPx = (PopupHeadroomDp * resources.displayMetrics.density).toInt()
-        outInsets.contentTopInsets = headroomPx
-        outInsets.visibleTopInsets = headroomPx
-        outInsets.touchableInsets = Insets.TOUCHABLE_INSETS_CONTENT
+        val density = resources.displayMetrics.density
+        val room = if (noteOpen) noteSpace.value + NoteHeadroomDp else PopupHeadroomDp
+        val keysTop = (room * density).toInt()
+        // A note lies over the app, which keeps the room it had and has nothing to lay out again.
+        outInsets.contentTopInsets = keysTop
+        outInsets.visibleTopInsets = keysTop
+        if (noteOpen) {
+            val noteTop = keysTop - ((minOf(noteHeight, noteSpace - NoteGap) + NoteGap).value * density).toInt()
+            outInsets.touchableInsets = Insets.TOUCHABLE_INSETS_REGION
+            window.window?.decorView?.let { outInsets.touchableRegion.set(0, noteTop, it.width, it.height) }
+        } else {
+            outInsets.touchableInsets = Insets.TOUCHABLE_INSETS_CONTENT
+        }
     }
 
     @android.annotation.SuppressLint("DiscouragedApi", "InternalInsetResource")
-    private fun fallbackNavHeight(): Int {
-        val id = resources.getIdentifier("navigation_bar_frame_height", "dimen", "android")
+    private fun systemSize(name: String): Int {
+        val id = resources.getIdentifier(name, "dimen", "android")
         return if (id > 0) resources.getDimensionPixelSize(id) else 0
     }
 
@@ -446,7 +599,7 @@ class YapInputMethodService : InputMethodService(), LifecycleOwner, SavedStateRe
         } else {
             val before = ic.getTextBeforeCursor(LONGEST_EMOJI, 0)?.toString()
             if (before.isNullOrEmpty()) {
-                sendDownUpKeyEvents(KeyEvent.KEYCODE_DEL)
+                if (noteInput == null) sendDownUpKeyEvents(KeyEvent.KEYCODE_DEL)
             } else {
                 ic.deleteSurroundingText(DeleteScrubber.lastCharacter(before), 0)
             }
@@ -491,6 +644,8 @@ class YapInputMethodService : InputMethodService(), LifecycleOwner, SavedStateRe
         lastAutocorrect = null
         lastGlide = null
         phantomSpace = false
+        // Key events never reach a window without the focus, which a keyboard's never has.
+        if (noteInput != null) return noteWritten?.moveCursor(steps) ?: Unit
         val code = if (steps < 0) KeyEvent.KEYCODE_DPAD_LEFT else KeyEvent.KEYCODE_DPAD_RIGHT
         repeat(kotlin.math.abs(steps)) { sendDownUpKeyEvents(code) }
     }
@@ -918,12 +1073,12 @@ class YapInputMethodService : InputMethodService(), LifecycleOwner, SavedStateRe
         val ic = currentInputConnection ?: return
         if (text.isBlank()) return
         if (!composingLive) {
+            composingLive = true
             ic.beginBatchEdit()
             val before = ic.getTextBeforeCursor(1, 0)?.toString().orEmpty()
             if (before.isNotEmpty() && !before.last().isWhitespace()) ic.commitText(" ", 1)
             ic.endBatchEdit()
         }
-        composingLive = true
         lastLiveText = text
         ic.setComposingText(text, 1)
     }
@@ -975,8 +1130,15 @@ class YapInputMethodService : InputMethodService(), LifecycleOwner, SavedStateRe
         if (shift == ShiftState.Locked || emojiQuery != null) return
         val info = currentInputEditorInfo ?: return
         val ic = currentInputConnection ?: return
-        val caps = info.inputType != InputType.TYPE_NULL && ic.getCursorCapsMode(info.inputType) != 0
+        val caps = info.inputType != InputType.TYPE_NULL && ic.getCursorCapsMode(info.inputType) != 0 ||
+            noteInput != null && startsListItem(ic)
         shift = if (caps) ShiftState.Once else ShiftState.Off
+    }
+
+    /** Right after "• " or a box, where a sentence starts as much as on any other line. */
+    private fun startsListItem(ic: InputConnection): Boolean {
+        val line = ic.getTextBeforeCursor(6, 0)?.toString().orEmpty().substringAfterLast('\n')
+        return NoteText.prefix(line, 0)?.length == line.length
     }
 
     private fun describe(info: EditorInfo): FieldInfo {

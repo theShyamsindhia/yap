@@ -57,6 +57,12 @@ import androidx.glance.action.ActionParameters
 import com.yapdictate.android.speech.YapSpeechEngine
 import com.yapdictate.android.speech.DictationState
 import com.yapdictate.android.core.LOCAL_NETWORK_PERMISSION
+import com.yapdictate.android.core.YapMacCompute
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import androidx.lifecycle.repeatOnLifecycle
+import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.Lifecycle
 import com.yapdictate.android.gestures.YapGestures
 import kotlinx.coroutines.CompletableDeferred
 import com.yapdictate.android.ui.screens.CatchUpScreen
@@ -105,8 +111,16 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
-        engine = YapSpeechEngine(this, preferOnDevice = { yap.repository.settings.value.preferOnDeviceRecognition }, tag = "app")
+        engine = YapSpeechEngine(this, preferOnDevice = { yap.repository.settings.value.preferOnDeviceRecognition }, tag = "app", mac = yap.macCompute)
         handleIntent(intent)
+        lifecycleScope.launch {
+            repeatOnLifecycle(Lifecycle.State.RESUMED) {
+                while (true) {
+                    yap.macCompute.check()
+                    delay(YapMacCompute.KEEP_FRESH_MS)
+                }
+            }
+        }
 
         setContent {
             val settings by yap.repository.settings.collectAsState()

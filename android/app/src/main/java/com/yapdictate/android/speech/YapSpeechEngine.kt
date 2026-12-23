@@ -10,6 +10,8 @@ import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import android.util.Log
+import com.yapdictate.android.core.MacDictation
+import com.yapdictate.android.core.YapMacCompute
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -68,6 +70,8 @@ object YapMic {
  *  - Uses one continuous ("segmented") session on Android 13+, else chains sessions across pauses.
  *  - Survives a busy or wedged recognizer: bounded retries, a fresh instance, then the default
  *    recognizer, then a clear error — never a silent loop.
+ *  - Lets the paired Mac do the reading when it's known to be ready. If the Mac lets go, the phone
+ *    reads the same recording from the first word the Mac hadn't finished with.
  *
  * Must be driven from the main thread.
  */
@@ -87,6 +91,7 @@ class YapSpeechEngine(
      * Off by default: some recognizers show partials but never finalize results from a stream.
      */
     private val streamToRecognizer: Boolean = false,
+    private val mac: YapMacCompute? = null,
 ) {
     private val appContext = context.applicationContext
     private val main = Handler(Looper.getMainLooper())
@@ -99,6 +104,21 @@ class YapSpeechEngine(
 
     private val _onDevice = MutableStateFlow(false)
     val onDevice: StateFlow<Boolean> = _onDevice.asStateFlow()
+
+    private val _onMac = MutableStateFlow(false)
+    /** The paired Mac is reading this dictation. */
+    val onMac: StateFlow<Boolean> = _onMac.asStateFlow()
+
+    private var macSession: MacDictation? = null
+    private val lazyMacFeed = lazy { YapAudioFeed(queueSeconds = 120) }
+    private val macFeed by lazyMacFeed
+    /** After the Mac let go: opens the recording for the recognizer here, from where it's needed. */
+    private var rereading: (() -> android.os.ParcelFileDescriptor)? = null
+    /** This phone has made out something of that recording, so it's never started over. */
+    private var heardHere = false
+    private var rereadSpeed = YapAudioFeed.CATCH_UP
+    /** The recognizer has said it's listening, this session. */
+    @Volatile private var recognizerReady = false
 
     private var recognizer: SpeechRecognizer? = null
     private var onDeviceRec: SpeechRecognizer? = null
@@ -153,6 +173,7 @@ class YapSpeechEngine(
         _state.value = DictationState.Listening("", ready = false)
         YapMic.acquire(this)
         utterances.clear()
+        if (mac?.isReady == true && startOnMac(mac)) return
         if (usingFeed) {
             if (audioFeed!!.start()) {
                 audioFeed.onLevel = { db -> main.post { feedLevel(db) } }
@@ -181,9 +202,89 @@ class YapSpeechEngine(
         stopping = true
         _state.value = DictationState.Finishing(currentText())
         main.removeCallbacks(readyWatchdog)
-        runCatching { recognizer?.stopListening() }
         main.removeCallbacks(finishTimeout)
+        if (macSession != null) {
+            macFeed.stop()
+            macSession?.finish()
+            return
+        }
+        if (rereading != null) {
+            // It may still be catching up with what was said before the Mac let go.
+            macFeed.stop()
+            main.postDelayed(finishTimeout, REREAD_MS)
+            return
+        }
+        runCatching { recognizer?.stopListening() }
         main.postDelayed(finishTimeout, 1_600)
+    }
+
+    // ---------- on the Mac ----------
+
+    private fun startOnMac(mac: YapMacCompute): Boolean {
+        var session: MacDictation? = null
+        // Only from the dictation that's going on: an answer may come after it was thrown away.
+        fun mine(then: () -> Unit) { main.post { if (session != null && macSession === session) then() } }
+        session = mac.open(
+            onWords = { words -> mine { partial = words; publish() } },
+            onDone = { text -> mine { finishOnMac(text) } },
+            onFailed = { e -> mine { readHere(e) } },
+        )
+        macFeed.onAudio = { samples ->
+            session.append(samples)
+            if (!ready) main.post(::markReady)
+        }
+        macFeed.onLevel = { db -> main.post { feedLevel(db) } }
+        if (!macFeed.start(pipe = false)) {
+            mac.cancel(session)
+            return false
+        }
+        Log.d(TAG, "[$tag] listening for the Mac")
+        macSession = session
+        _onMac.value = true
+        return true
+    }
+
+    private fun finishOnMac(text: String) {
+        val words = text.ifBlank { currentText() }
+        Log.d(TAG, "[$tag] the Mac wrote ${words.length} characters")
+        clearCallbacks()
+        active = false
+        stopping = false
+        _level.value = 0f
+        releaseRecognizer()
+        _state.value = if (words.isBlank()) DictationState.Error("Didn't catch that") else DictationState.Done(words)
+    }
+
+    /** The Mac let go: read what it hadn't finished with, and whatever comes next, on this phone. */
+    private fun readHere(why: Exception) {
+        val session = macSession ?: return
+        Log.w(TAG, "[$tag] the Mac let go, reading here: ${why.message}")
+        macSession = null
+        _onMac.value = false
+        // Its last reading stays on screen until this phone has one of its own.
+        val shown = currentText()
+        segments.clear()
+        session.written.takeIf { it.isNotBlank() }?.let { segments += it }
+        partial = shown.removePrefix(session.written).trim()
+        heardHere = false
+        rereadSpeed = YapAudioFeed.CATCH_UP
+        rereading = {
+            when {
+                !macFeed.isRunning -> YapAudioFeed.pipeOf(if (heardHere) ShortArray(0) else session.unread(), rereadSpeed) { recognizerReady }
+                heardHere -> macFeed.newSession()
+                else -> macFeed.replay(rereadSpeed, { recognizerReady }, session::unread)
+            }
+        }
+        if (stopping) main.postDelayed(finishTimeout, REREAD_MS)
+        createRecognizer()
+        listen()
+    }
+
+    /** The recording has been taken in here; it needn't be kept any longer. */
+    private fun heardOnThisPhone() {
+        if (rereading == null || heardHere) return
+        heardHere = true
+        macFeed.onAudio = null
     }
 
     /** Abort without delivering a result. */
@@ -262,6 +363,15 @@ class YapSpeechEngine(
             f.onUtterance = null
             f.stop()
         }
+        if (mac != null && lazyMacFeed.isInitialized()) {
+            macSession?.let(mac::cancel)
+            macSession = null
+            rereading = null
+            _onMac.value = false
+            macFeed.onAudio = null
+            macFeed.onLevel = null
+            macFeed.stop()
+        }
         runCatching { recognizer?.cancel() }
         if (releaseMic) YapMic.release(this)
     }
@@ -271,6 +381,7 @@ class YapSpeechEngine(
             fail("Speech recognition unavailable")
             return
         }
+        recognizerReady = false
         val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
             putExtra(RecognizerIntent.EXTRA_LANGUAGE, Locale.getDefault().toLanguageTag())
@@ -281,9 +392,10 @@ class YapSpeechEngine(
                 putExtra(RecognizerIntent.EXTRA_ENABLE_FORMATTING, RecognizerIntent.FORMATTING_OPTIMIZE_QUALITY)
             }
             segmentedSession = Build.VERSION.SDK_INT >= 33 && _onDevice.value && !segmentedRejected
-            if (streamToRecognizer && usingFeed && audioFeed!!.isRunning) {
+            val recording = rereading?.invoke() ?: if (streamToRecognizer && usingFeed && audioFeed!!.isRunning) audioFeed.newSession() else null
+            if (recording != null) {
                 // Our own audio: the session lasts exactly as long as we keep streaming.
-                putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE, audioFeed.newSession())
+                putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE, recording)
                 putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_CHANNEL_COUNT, 1)
                 putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_ENCODING, android.media.AudioFormat.ENCODING_PCM_16BIT)
                 putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_SAMPLING_RATE, YapAudioFeed.SAMPLE_RATE)
@@ -316,7 +428,7 @@ class YapSpeechEngine(
     /** Continuous sessions need a beat for the system to free the slot before the next one. */
     private fun restartSoon(delayMs: Long = if (streaming) 60 else if (segmentedSession) 450 else 150) {
         main.postAtTime({
-            if (active) {
+            if (active || (stopping && rereading != null)) {
                 runCatching { recognizer?.cancel() }
                 listen()
             }
@@ -367,6 +479,11 @@ class YapSpeechEngine(
 
     private fun publish() {
         val text = currentText()
+        if (stopping && rereading != null) {
+            // Still getting somewhere: let it.
+            main.removeCallbacks(finishTimeout)
+            main.postDelayed(finishTimeout, REREAD_MS)
+        }
         _state.value = if (stopping) DictationState.Finishing(text) else DictationState.Listening(text, ready)
     }
 
@@ -400,7 +517,10 @@ class YapSpeechEngine(
     }
 
     private val listener = object : RecognitionListener {
-        override fun onReadyForSpeech(params: Bundle?) = markReady()
+        override fun onReadyForSpeech(params: Bundle?) {
+            recognizerReady = true
+            markReady()
+        }
         override fun onBeginningOfSpeech() = markReady()
         override fun onBufferReceived(buffer: ByteArray?) {}
         override fun onEvent(eventType: Int, params: Bundle?) {}
@@ -432,7 +552,8 @@ class YapSpeechEngine(
             if (!active && !stopping) return
             val text = segmentResults.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull().orEmpty().trim()
             sawSegment = true
-            partial = ""
+            if (text.isNotEmpty() || rereading == null) partial = ""
+            if (text.isNotEmpty()) heardOnThisPhone()
             if (text.isNotEmpty()) {
                 segments += text
                 onSegment?.invoke(text, utterances.firstOrNull())
@@ -455,7 +576,8 @@ class YapSpeechEngine(
         override fun onResults(results: Bundle?) {
             if (!active && !stopping) return
             val text = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull().orEmpty().trim()
-            partial = ""
+            if (text.isNotEmpty() || rereading == null) partial = ""
+            if (text.isNotEmpty()) heardOnThisPhone()
             if (text.isNotEmpty()) {
                 segments += text
                 onSegment?.invoke(text, utterances.firstOrNull())
@@ -472,6 +594,15 @@ class YapSpeechEngine(
 
         override fun onError(error: Int) {
             Log.d(TAG, "[$tag] onError $error active=$active stopping=$stopping ready=$ready onDevice=${_onDevice.value} text=${currentText().length}")
+            if (rereading != null && !heardHere) {
+                val silence = error == SpeechRecognizer.ERROR_NO_MATCH || error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT
+                when {
+                    !silence || currentText().isNotBlank() -> rereadFailed(error)
+                    stopping -> finish()
+                    active -> restartSoon()
+                }
+                return
+            }
             if (stopping) {
                 finish()
                 return
@@ -552,6 +683,35 @@ class YapSpeechEngine(
         }
     }
 
+    /** The recognizer wouldn't take the recording: try the other one, then slower, then make do with the Mac's last words. */
+    private fun rereadFailed(error: Int) {
+        if (!useDefaultRecognizer && _onDevice.value) {
+            useDefaultRecognizer = true
+            if (error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY) {
+                YapMic.onDeviceBusyUntil = android.os.SystemClock.uptimeMillis() + 60_000
+            }
+            createRecognizer()
+            restartSoon(200)
+            return
+        }
+        if (rereadSpeed > SLOWER) {
+            rereadSpeed = SLOWER
+            Log.d(TAG, "[$tag] the recording didn't go down ($error); playing it slower")
+            restartSoon(300)
+            return
+        }
+        Log.w(TAG, "[$tag] couldn't read the recording here ($error); keeping what the Mac had")
+        rereading = null
+        keepPartial()
+        if (stopping) {
+            finish()
+        } else {
+            macFeed.onAudio = null
+            macFeed.stop()
+            restartSoon()
+        }
+    }
+
     private fun keepPartial() {
         if (partial.isNotBlank()) {
             segments += partial
@@ -571,6 +731,9 @@ class YapSpeechEngine(
 
     private companion object {
         const val TAG = "YapSpeech"
+        /** How long reading what the Mac didn't finish may go without a new word once you've stopped. */
+        const val REREAD_MS = 8_000L
+        const val SLOWER = 1.5f
         val RESTART_TOKEN = Any()
     }
 }

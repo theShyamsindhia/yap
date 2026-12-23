@@ -99,7 +99,7 @@ class QuickDictateActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
-        engine = YapSpeechEngine(this, preferOnDevice = { yap.repository.settings.value.preferOnDeviceRecognition }, tag = "quick")
+        engine = YapSpeechEngine(this, preferOnDevice = { yap.repository.settings.value.preferOnDeviceRecognition }, tag = "quick", mac = yap.macCompute)
 
         setContent {
             val settings by yap.repository.settings.collectAsState()

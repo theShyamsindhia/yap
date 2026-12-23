@@ -5,9 +5,11 @@ import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.MediaRecorder
 import android.os.ParcelFileDescriptor
+import android.os.SystemClock
+import android.system.ErrnoException
+import android.system.Os
+import android.system.OsConstants
 import android.util.Log
-import java.io.IOException
-import java.io.OutputStream
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import kotlin.math.log10
@@ -24,9 +26,28 @@ import kotlin.math.sqrt
  * boundary the next pipe is opened immediately and audio queues in it until the recognizer's next
  * session starts reading.
  */
-class YapAudioFeed(private val stereo: Boolean = false) {
+class YapAudioFeed(
+    private val stereo: Boolean = false,
+    /** How far behind the recognizer may fall before the oldest audio is dropped. */
+    queueSeconds: Int = 8,
+) {
     companion object {
         const val SAMPLE_RATE = 16_000
+
+        /** How many times faster than speech a recording is played to the recognizer. */
+        const val CATCH_UP = 4f
+
+        /** The read end of a pipe with just [samples] in it. */
+        fun pipeOf(samples: ShortArray, speed: Float, ready: () -> Boolean): ParcelFileDescriptor {
+            val (read, write) = ParcelFileDescriptor.createPipe()
+            Thread({ Sink(write, speed, ready).run { write(bytesOf(samples)); close() } }, "yap-replay").start()
+            return read
+        }
+
+        private fun bytesOf(samples: ShortArray) = ByteArray(samples.size * 2) { i ->
+            (samples[i / 2].toInt() shr (8 * (i % 2))).toByte()
+        }
+
         private const val FRAME = 320 // 20 ms
         private const val BUFFER_SECONDS = 90
         private const val TAG = "YapAudioFeed"
@@ -50,12 +71,90 @@ class YapAudioFeed(private val stereo: Boolean = false) {
     private var record: AudioRecord? = null
     private var captureThread: Thread? = null
     private var writerThread: Thread? = null
+    /** Counts recordings, so a writer still draining the last one keeps its hands off this one. */
+    @Volatile private var recording = 0
 
     private sealed interface Item
     private class Chunk(val bytes: ByteArray) : Item
-    private class SwitchTo(val out: OutputStream?) : Item
-    private val queue = LinkedBlockingQueue<Item>(SAMPLE_RATE / FRAME * 8) // ≤ 8 s queued
+    private class SwitchTo(val out: Sink?) : Item
+
+    /**
+     * The writing end of a recognizer's pipe. A recognizer that turns a session down may keep the
+     * other end open without ever reading it, and a plain write would wait on it for good, with
+     * all later audio stuck behind. This one gives up when told to, or when nothing moves.
+     *
+     * It also takes its time: a recognizer handed ten seconds of audio at once overflows and stops,
+     * and one that isn't [ready] yet keeps only the last second or so of what it's given.
+     */
+    private class Sink(private val pipe: ParcelFileDescriptor, private val speed: Float, private val ready: () -> Boolean) {
+        @Volatile var abandoned = false
+        private var startedAt = 0L
+        private var written = 0L
+
+        init {
+            runCatching { Os.fcntlInt(pipe.fileDescriptor, OsConstants.F_SETFL, OsConstants.O_NONBLOCK) }
+        }
+
+        /** False once there's no point in writing more. */
+        fun write(bytes: ByteArray): Boolean {
+            if (startedAt == 0L) {
+                val askedAt = SystemClock.elapsedRealtime()
+                while (!ready() && !abandoned && SystemClock.elapsedRealtime() - askedAt < READY_MS) Thread.sleep(WAIT_MS.toLong())
+                startedAt = SystemClock.elapsedRealtime()
+            }
+            var at = 0
+            var stuckMs = 0
+            while (at < bytes.size) {
+                if (abandoned || stuckMs >= STUCK_MS) return false
+                val ahead = (written / BYTES_PER_MS - HEAD_START_MS) / speed - (SystemClock.elapsedRealtime() - startedAt)
+                if (ahead > 0) {
+                    Thread.sleep(ahead.toLong().coerceIn(1, 100))
+                    continue
+                }
+                try {
+                    val n = Os.write(pipe.fileDescriptor, bytes, at, minOf(bytes.size - at, SLICE))
+                    at += n
+                    written += n
+                    stuckMs = 0
+                } catch (e: ErrnoException) {
+                    if (e.errno != OsConstants.EAGAIN) return false
+                    Thread.sleep(WAIT_MS.toLong())
+                    stuckMs += WAIT_MS
+                }
+            }
+            return true
+        }
+
+        fun close() { runCatching { pipe.close() } }
+
+        private companion object {
+            const val BYTES_PER_MS = SAMPLE_RATE * 2 / 1000f
+            const val SLICE = SAMPLE_RATE * 2 / 10 // a tenth of a second
+            const val HEAD_START_MS = 300
+            const val READY_MS = 2_000
+            const val WAIT_MS = 10
+            const val STUCK_MS = 10_000
+        }
+    }
+    private val queue = LinkedBlockingQueue<Item>(SAMPLE_RATE / FRAME * queueSeconds)
     private var pendingRead: ParcelFileDescriptor? = null
+    /** The newest pipe, and the ones before it that may still be draining. */
+    private val sinks = ArrayList<Sink>()
+
+    /** Opens the next pipe. Unless [draining], whoever read the earlier ones is done with them. */
+    private fun openPipe(draining: Boolean, speed: Float = CATCH_UP, ready: () -> Boolean = { true }): ParcelFileDescriptor {
+        val (read, write) = ParcelFileDescriptor.createPipe()
+        if (!draining) abandonAllBut(null)
+        val sink = Sink(write, speed, ready)
+        sinks += sink
+        queue.offer(SwitchTo(sink))
+        return read
+    }
+
+    private fun abandonAllBut(keep: Sink?) {
+        sinks.forEach { if (it !== keep) it.abandoned = true }
+        sinks.removeAll { it !== keep }
+    }
 
     /** Latest frame level on the recognizer's familiar ~[-2, 10] dB scale. */
     @Volatile var levelDb = -2f
@@ -63,12 +162,21 @@ class YapAudioFeed(private val stereo: Boolean = false) {
     var onLevel: ((Float) -> Unit)? = null
     /** Called (capture thread) when an utterance ends: sample range [start, end). */
     var onUtterance: ((LongRange) -> Unit)? = null
+    /** Every frame in order, on the capture thread, for something other than the recognizer to read. */
+    var onAudio: ((ShortArray) -> Unit)? = null
+    /** Held for each frame, so [replay] misses none and repeats none. */
+    private val frame = Any()
+    private var piping = true
 
     val isRunning: Boolean get() = running
 
+    fun start(): Boolean = start(pipe = true)
+
+    /** Without [pipe], audio only goes to [onAudio] until [replay]. */
     @SuppressLint("MissingPermission")
-    fun start(): Boolean {
+    fun start(pipe: Boolean): Boolean {
         if (running) return true
+        piping = pipe
         val r = (if (stereo) open(AudioFormat.CHANNEL_IN_STEREO) else null) ?: open(AudioFormat.CHANNEL_IN_MONO)
         if (r == null) {
             Log.w(TAG, "AudioRecord init failed")
@@ -77,10 +185,12 @@ class YapAudioFeed(private val stereo: Boolean = false) {
         channels = r.channelCount
         record = r
         running = true
+        val current = ++recording
+        synchronized(this) { abandonAllBut(null) }
         queue.clear()
         r.startRecording()
         captureThread = Thread({ captureLoop(r) }, "yap-audio").apply { priority = Thread.MAX_PRIORITY; start() }
-        writerThread = Thread({ writerLoop() }, "yap-audio-pipe").apply { start() }
+        writerThread = Thread({ writerLoop(current) }, "yap-audio-pipe").apply { start() }
         Log.d(TAG, "capturing channels=$channels")
         return true
     }
@@ -117,10 +227,12 @@ class YapAudioFeed(private val stereo: Boolean = false) {
             if (n <= 0) continue
             var sum = 0.0
             val bytes = ByteArray(n * 2)
+            val samples = ShortArray(n)
             for (i in 0 until n) {
                 val s = raw[i * ch]
                 val at = ((written + i) % ring.size).toInt()
                 ring[at] = s
+                samples[i] = s
                 if (ch == 2) ring2?.set(at, raw[i * 2 + 1])
                 sum += s.toDouble() * s
                 bytes[i * 2] = (s.toInt() and 0xff).toByte()
@@ -131,9 +243,12 @@ class YapAudioFeed(private val stereo: Boolean = false) {
             val db = (20 * log10(sqrt(sum / n).coerceAtLeast(1.0))).toFloat()
             levelDb = ((db - 30) / 4).coerceIn(-2f, 10f)
             onLevel?.invoke(levelDb)
-            if (!queue.offer(Chunk(bytes))) {
-                queue.poll() // recognizer fell far behind: drop the oldest audio rather than stall
-                queue.offer(Chunk(bytes))
+            synchronized(frame) {
+                onAudio?.invoke(samples)
+                if (piping && !queue.offer(Chunk(bytes))) {
+                    queue.poll() // recognizer fell far behind: drop the oldest audio rather than stall
+                    queue.offer(Chunk(bytes))
+                }
             }
             vad(db, frameStart)
         }
@@ -170,27 +285,22 @@ class YapAudioFeed(private val stereo: Boolean = false) {
 
     // ---- pipe to the recognizer ----
 
-    private fun writerLoop() {
-        var out: OutputStream? = null
-        while (running || queue.isNotEmpty()) {
+    private fun writerLoop(mine: Int) {
+        var out: Sink? = null
+        while (recording == mine && (running || queue.isNotEmpty())) {
             val item = queue.poll(200, TimeUnit.MILLISECONDS) ?: continue
             when (item) {
                 is SwitchTo -> {
-                    runCatching { out?.close() }
+                    out?.close()
                     out = item.out
                 }
-                is Chunk -> {
-                    val o = out ?: continue
-                    try {
-                        o.write(item.bytes)
-                    } catch (_: IOException) {
-                        runCatching { o.close() }
-                        out = null
-                    }
+                is Chunk -> if (out?.write(item.bytes) == false) {
+                    out.close()
+                    out = null
                 }
             }
         }
-        runCatching { out?.close() }
+        out?.close()
     }
 
     /**
@@ -201,11 +311,22 @@ class YapAudioFeed(private val stereo: Boolean = false) {
     fun newSession(): ParcelFileDescriptor {
         pendingRead?.let {
             pendingRead = null
+            abandonAllBut(sinks.lastOrNull())
             return it
         }
-        val (read, write) = ParcelFileDescriptor.createPipe()
-        queue.offer(SwitchTo(ParcelFileDescriptor.AutoCloseOutputStream(write)))
-        return read
+        return openPipe(draining = false)
+    }
+
+    /** The read end of a pipe with [earlier] in it once the recognizer is [ready], and then everything from this moment on. */
+    @Synchronized
+    fun replay(speed: Float, ready: () -> Boolean, earlier: () -> ShortArray): ParcelFileDescriptor {
+        synchronized(frame) {
+            while (true) (queue.poll() ?: break).let { if (it is SwitchTo) it.out?.close() }
+            val read = openPipe(draining = false, speed, ready)
+            queue.offer(Chunk(bytesOf(earlier())))
+            piping = true
+            return read
+        }
     }
 
     /**
@@ -215,9 +336,7 @@ class YapAudioFeed(private val stereo: Boolean = false) {
     @Synchronized
     fun rotate() {
         runCatching { pendingRead?.close() }
-        val (read, write) = ParcelFileDescriptor.createPipe()
-        pendingRead = read
-        queue.offer(SwitchTo(ParcelFileDescriptor.AutoCloseOutputStream(write)))
+        pendingRead = openPipe(draining = true)
     }
 
     /** Copy captured audio between two absolute sample positions (clamped to what's buffered). */
@@ -240,7 +359,8 @@ class YapAudioFeed(private val stereo: Boolean = false) {
         running = false
         queue.offer(SwitchTo(null))
         captureThread?.join(300)
-        writerThread?.join(500)
+        // It drains what's left by itself; the recognizer may need a while to take it.
+        writerThread?.join(50)
         captureThread = null
         writerThread = null
         synchronized(this) {

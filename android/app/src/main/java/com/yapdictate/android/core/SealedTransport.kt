@@ -15,6 +15,8 @@ internal class MacRequest(
     val body: ByteArray = ByteArray(0),
     /** Names are lowercase. */
     val headers: Map<String, String> = emptyMap(),
+    val connectTimeoutMs: Int = 4_500,
+    val readTimeoutMs: Int = 8_000,
 )
 
 /** Header names are lowercase. */
@@ -77,7 +79,7 @@ internal class SealedTransport(
 
         // Looked at again here: another request may have sealed the pairing in the meantime.
         if (mustSeal(keys)) return sendSealed(request, keys, host, port)
-        val answer = sendOpen(MacRequest(request.method, request.path, request.body, request.headers + ("authorization" to "Bearer $token")), host, port)
+        val answer = sendOpen(request.with(request.body, request.headers + ("authorization" to "Bearer $token")), host, port)
         // Refused by a Mac that can seal: it may hold this pairing to it already. It did nothing
         // with the request, so it can be sent again.
         if (answer.status == 401 && SealedSync.isAdvertised(answer.headers) && hello(keys, host, port)) {
@@ -129,9 +131,7 @@ internal class SealedTransport(
         val context = Context(request.method, request.path)
         val contents = Frame(headers = request.headers + ("content-type" to "application/json"), body = request.body)
         val envelope = SealedSync.seal(contents, header, context, keys)
-        val answer = http.send(
-            MacRequest(request.method, request.path, envelope.body, mapOf("authorization" to envelope.authorization)), host, port
-        )
+        val answer = http.send(request.with(envelope.body, mapOf("authorization" to envelope.authorization)), host, port)
         if (answer.status == 200) {
             try {
                 return SealedSync.open(Envelope.fromAnswer(answer.body), Direction.ToPhone, context.answering(header), keys)
@@ -154,6 +154,9 @@ internal class SealedTransport(
             else -> MacSyncException(NOT_BELIEVED)
         }
     }
+
+    private fun MacRequest.with(body: ByteArray, headers: Map<String, String>) =
+        MacRequest(method, path, body, headers, connectTimeoutMs, readTimeoutMs)
 
     private fun session(keys: Keys) = synchronized(lock) { sessions[keys.name] }
 

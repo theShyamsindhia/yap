@@ -631,6 +631,7 @@ private fun VoicePanel(ime: YapInputMethodService) {
     val state by ime.speech.state.collectAsState()
     val level by ime.speech.level.collectAsState()
     val onDevice by ime.speech.onDevice.collectAsState()
+    val onMac by ime.speech.onMac.collectAsState()
     val mode = state.orbMode()
 
     Row(
@@ -668,7 +669,7 @@ private fun VoicePanel(ime: YapInputMethodService) {
                 text = when (val s = state) {
                     is DictationState.Listening -> when {
                         !s.ready -> "Starting mic…"
-                        s.text.isBlank() -> if (onDevice) "Listening · on-device" else "Listening…"
+                        s.text.isBlank() -> if (onMac) "Listening · on your Mac" else if (onDevice) "Listening · on-device" else "Listening…"
                         else -> "Tap to insert"
                     }
                     is DictationState.Finishing -> "Polishing…"

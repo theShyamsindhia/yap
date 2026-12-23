@@ -166,6 +166,8 @@ data class YapSettings(
     val autoCopyDictations: Boolean = true,
     val autoSyncEnabled: Boolean = true,
     val autoPasteToMacEnabled: Boolean = true,
+    /** Let the paired Mac's speech model read dictations when it's there and free. */
+    val macDictation: Boolean = true,
     val preferOnDeviceRecognition: Boolean = true,
     val hapticFeedbackEnabled: Boolean = true,
     /** 0.3–1.0 multiplier applied to every haptic pattern. */

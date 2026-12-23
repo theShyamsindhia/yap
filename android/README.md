@@ -42,4 +42,6 @@ Pairing itself is not encrypted, on Android or iPhone: the PIN and the new token
 
 ## Speech and privacy
 
-Speech is recognized on the phone when Android offers it. If the on-device recognizer is missing or stuck, Yap falls back to the phone's default recognizer, which may send audio to Google.
+When a paired Mac is in reach and free, dictations stream to it and its speech model writes them (`core/MacDictation.kt`, the same `/v1/compute/stream` calls as the iPhone). Whether it's ready is asked ahead of time, so starting to talk never waits for the network. If the Mac lets go halfway, the phone reads the same recording itself from the first word the Mac hadn't finished. **Settings → Your Mac → Dictate with your Mac** turns this off.
+
+Otherwise speech is recognized on the phone when Android offers it. If the on-device recognizer is missing or stuck, Yap falls back to the phone's default recognizer, which may send audio to Google.

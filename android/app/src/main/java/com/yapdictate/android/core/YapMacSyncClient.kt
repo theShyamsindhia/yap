@@ -44,7 +44,9 @@ data class YapSyncPing(
     val app: String = "",
     val version: String = "1",
     val macName: String = "Mac",
-    val pairingActive: Boolean = false
+    val pairingActive: Boolean = false,
+    /** Paired phones may use its speech model, which is loaded and free. Left out by an older Mac. */
+    val computeAvailable: Boolean = false
 ) {
     val isYap: Boolean get() = app.equals("yap", ignoreCase = true)
 }
@@ -321,8 +323,8 @@ class YapMacSyncClient(
                         val candidate = "$prefix.$lastOctet"
                         if (!isPortOpen(candidate, YAP_SYNC_DEFAULT_PORT, timeoutMs = 240)) return@withPermit null
                         val ping = runCatching {
-                            val ping = MacRequest("GET", SealedTransport.PING_PATH)
-                            json.decodeFromString<YapSyncPing>(textOf(http(ping, candidate, YAP_SYNC_DEFAULT_PORT, connectTimeoutMs = 900, readTimeoutMs = 1_500)))
+                            val ping = MacRequest("GET", SealedTransport.PING_PATH, connectTimeoutMs = 900, readTimeoutMs = 1_500)
+                            json.decodeFromString<YapSyncPing>(textOf(http(ping, candidate, YAP_SYNC_DEFAULT_PORT)))
                         }.getOrNull() ?: return@withPermit null
                         if (!ping.isYap) return@withPermit null
                         DiscoveredMac(
@@ -516,6 +518,25 @@ class YapMacSyncClient(
             }
         }
 
+    /** Whether the paired Mac would read a dictation for this phone right now. Blocking. */
+    internal fun canDictate(): Boolean {
+        val state = repository.syncState.value
+        val host = state.host?.takeIf { state.isPaired } ?: return false
+        return runCatching {
+            val ping = MacRequest("GET", SealedTransport.PING_PATH, connectTimeoutMs = 800, readTimeoutMs = 1_200)
+            json.decodeFromString<YapSyncPing>(textOf(transport.sendOpen(ping, host, state.port))).run { isYap && computeAvailable }
+        }.getOrDefault(false)
+    }
+
+    /** Ask the paired Mac something and wait for the answer. Blocking. */
+    internal fun ask(path: String, body: String, timeoutMs: Int): String {
+        val state = repository.syncState.value
+        val token = checkNotNull(state.token) { "Not paired with a Mac." }
+        val host = checkNotNull(state.host) { "Not paired with a Mac." }
+        val request = MacRequest("POST", path, body.toByteArray(), connectTimeoutMs = 1_500, readTimeoutMs = timeoutMs)
+        return textOf(transport.send(request, token, host, state.port))
+    }
+
     /** The Mac moved to a new address on this Wi-Fi: point at it again without re-pairing. */
     suspend fun findPairedMacAgain(): Boolean {
         val name = repository.syncState.value.macName ?: return false
@@ -556,14 +577,12 @@ class YapMacSyncClient(
     )
 
     /** One request, one answer, whatever its status. */
-    private fun http(
-        request: MacRequest, host: String, port: Int, connectTimeoutMs: Int = 4_500, readTimeoutMs: Int = 8_000,
-    ): MacAnswer {
+    private fun http(request: MacRequest, host: String, port: Int): MacAnswer {
         check(hasLocalNetworkAccess || !isLocalNetworkHost(host)) { LOCAL_NETWORK_BLOCKED }
         val conn = (URL("http://$host:$port${request.path}").openConnection() as HttpURLConnection).apply {
             requestMethod = request.method
-            connectTimeout = connectTimeoutMs
-            readTimeout = readTimeoutMs
+            connectTimeout = request.connectTimeoutMs
+            readTimeout = request.readTimeoutMs
             setRequestProperty("Accept", "application/json")
             request.headers.forEach(::setRequestProperty)
             if (request.method != "GET") {

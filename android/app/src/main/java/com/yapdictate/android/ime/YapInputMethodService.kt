@@ -135,7 +135,7 @@ class YapInputMethodService : InputMethodService(), LifecycleOwner, SavedStateRe
         super.onCreate()
         savedStateController.performRestore(null)
         lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_CREATE)
-        speech = YapSpeechEngine(this, preferOnDevice = { yap.repository.settings.value.preferOnDeviceRecognition }, tag = "keyboard")
+        speech = YapSpeechEngine(this, preferOnDevice = { yap.repository.settings.value.preferOnDeviceRecognition }, tag = "keyboard", mac = yap.macCompute)
         scope.launch { speech.state.collect(::onSpeechState) }
         scope.launch {
             yap.repository.settings.map { s -> s.activeVocabulary.map { it.replacement } }.distinctUntilChanged()
@@ -207,10 +207,20 @@ class YapInputMethodService : InputMethodService(), LifecycleOwner, SavedStateRe
     override fun onWindowShown() {
         super.onWindowShown()
         timesShown++
+        keepMacFresh?.cancel()
+        keepMacFresh = scope.launch {
+            while (true) {
+                yap.macCompute.check()
+                delay(com.yapdictate.android.core.YapMacCompute.KEEP_FRESH_MS)
+            }
+        }
         yap.gestures.attach(gestures, YapGestures.PRIORITY_KEYBOARD)
     }
 
+    private var keepMacFresh: Job? = null
+
     override fun onWindowHidden() {
+        keepMacFresh?.cancel()
         yap.gestures.detach(gestures)
         super.onWindowHidden()
     }

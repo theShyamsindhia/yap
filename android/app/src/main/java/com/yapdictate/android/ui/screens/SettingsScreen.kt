@@ -676,6 +676,9 @@ private fun MacSection(activity: MainActivity) {
                 },
                 colors = transparentItem()
             )
+            SwitchRow("Dictate with your Mac", "When it's in reach, its speech model writes what you say. Otherwise this phone does", settings.macDictation) { v ->
+                repo.updateSettings { it.copy(macDictation = v) }
+            }
             SwitchRow("Auto-paste on Mac", "Dictations appear where your Mac cursor is", settings.autoPasteToMacEnabled) { v ->
                 repo.updateSettings { it.copy(autoPasteToMacEnabled = v) }
             }

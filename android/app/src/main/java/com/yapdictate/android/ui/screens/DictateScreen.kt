@@ -112,6 +112,7 @@ fun DictateScreen(
     val state by engine.state.collectAsState()
     val level by engine.level.collectAsState()
     val onDevice by engine.onDevice.collectAsState()
+    val onMac by engine.onMac.collectAsState()
     val history by app.repository.history.collectAsState()
     val sync by app.repository.syncState.collectAsState()
     val speaking by app.tts.isSpeaking.collectAsState()
@@ -159,8 +160,8 @@ fun DictateScreen(
                 Spacer(Modifier.size(6.dp))
             }
             StatusPill(
-                Icons.Rounded.Memory,
-                if (onDevice || state == DictationState.Idle) "On-device" else "Cloud",
+                if (onMac) Icons.Rounded.Laptop else Icons.Rounded.Memory,
+                if (onMac) "On your Mac" else if (onDevice || state == DictationState.Idle) "On-device" else "Cloud",
                 colors.secondaryContainer, colors.onSecondaryContainer
             )
         }

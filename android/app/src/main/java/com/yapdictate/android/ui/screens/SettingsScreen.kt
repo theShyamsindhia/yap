@@ -667,9 +667,10 @@ private fun MacSection(activity: MainActivity) {
                         when (val a = activityState) {
                             SyncActivity.Syncing -> "Syncing…"
                             is SyncActivity.Failed -> a.message
-                            SyncActivity.Idle -> sync.lastSyncedAtSeconds?.let {
+                            SyncActivity.Idle -> (sync.lastSyncedAtSeconds?.let {
                                 "Synced ${relativeTime((it * 1000).toLong())} · ${sync.endpointDisplay}"
-                            } ?: sync.endpointDisplay
+                            } ?: sync.endpointDisplay) +
+                                if (sync.isSealed) "\nEnd-to-end encrypted" else "\nNot encrypted: that needs a newer Yap on your Mac"
                         }
                     )
                 },

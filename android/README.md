@@ -1,6 +1,6 @@
 # Yap for Android
 
-Dictation, a full keyboard, home screen widgets, Catch-Up and Mac pairing, in Kotlin and Jetpack Compose with Material 3. It talks to Yap on the Mac with the same `/v1/ping`, `/v1/pair`, `/v1/sync` and `/v1/paste` calls as the iPhone app.
+Dictation, a full keyboard, home screen widgets, Catch-Up and Mac pairing, in Kotlin and Jetpack Compose with Material 3. It talks to Yap on the Mac with the same `/v1/ping`, `/v1/pair`, `/v1/sync` and `/v1/paste` calls as the iPhone app, encrypted the same way when the Mac can.
 
 Built for and tested on a Pixel 9 Pro with Android 17. It should install on any arm64 phone with Android 10 or later, but nothing else has been tried.
 
@@ -31,6 +31,14 @@ The first build downloads the speaker recognition library and model (70 MB) from
 
 `tools/build_next_words.py` rebuilds the keyboard's next-word table.
 `tools/import_keyboard_data.py` copies the swipe words, word pairs and emoji that Yap for iPhone keeps in Swift.
+
+## Sync with the Mac
+
+`core/SealedSync.kt` is the envelope of `YapPhoneSyncE2EE.swift` and `core/SealedTransport.kt` decides when to use it. Both follow the iPhone's rules: once a Mac has proved it can encrypt, nothing goes to it in the clear again. The phone asks `/v1/ping` first, so its token is never sent to a Mac that can encrypt.
+
+`SealedSyncTest` holds it to the vectors in `src/test/resources/sealed_sync_vectors.txt`, printed by `scripts/phone-sync-e2ee-vectors.mjs`. If those have to change, the wire format did.
+
+Pairing itself is not encrypted, on Android or iPhone: the PIN and the new token cross the network once. Pair on a network you trust.
 
 ## Speech and privacy
 

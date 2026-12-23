@@ -247,11 +247,14 @@ data class YapSyncState(
     val host: String? = null,
     val port: Int = 48391,
     val token: String? = null,
+    /** Names the pairing's key once the Mac has proved it encrypts: from then on, nothing else will do. */
+    val sealedKey: String? = null,
     val lastSyncedAtSeconds: Double? = null,
     val lastErrorMessage: String? = null,
     val deletedDictationIds: List<String> = emptyList()
 ) {
     val isPaired: Boolean get() = !token.isNullOrBlank() && !host.isNullOrBlank()
+    val isSealed: Boolean get() = isPaired && sealedKey != null
     val endpointDisplay: String get() = if (host.isNullOrBlank()) "" else "$host:$port"
 }
 

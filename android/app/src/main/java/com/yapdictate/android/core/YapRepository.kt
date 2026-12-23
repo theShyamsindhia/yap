@@ -115,12 +115,7 @@ class YapRepository(context: Context) {
         _history.value = updated
         writeJson(historyFile, updated)
 
-        val currentSync = _syncState.value
-        val updatedSync = currentSync.copy(
-            deletedDictationIds = (currentSync.deletedDictationIds + id).distinct().takeLast(500)
-        )
-        _syncState.value = updatedSync
-        writeJson(syncFile, updatedSync)
+        updateSyncState { it.copy(deletedDictationIds = (it.deletedDictationIds + id).distinct().takeLast(500)) }
     }
 
     fun restoreDictation(item: YapDictationItem) {
@@ -129,11 +124,8 @@ class YapRepository(context: Context) {
         _history.value = updated
         writeJson(historyFile, updated)
 
-        val currentSync = _syncState.value
-        if (item.id in currentSync.deletedDictationIds) {
-            val updatedSync = currentSync.copy(deletedDictationIds = currentSync.deletedDictationIds.filterNot { it == item.id })
-            _syncState.value = updatedSync
-            writeJson(syncFile, updatedSync)
+        if (item.id in _syncState.value.deletedDictationIds) {
+            updateSyncState { it.copy(deletedDictationIds = it.deletedDictationIds - item.id) }
         }
     }
 
@@ -287,10 +279,18 @@ class YapRepository(context: Context) {
         writeJson(settingsFile, updated)
     }
 
+    @Synchronized
     fun updateSyncState(transform: (YapSyncState) -> YapSyncState) {
         val updated = transform(_syncState.value)
         _syncState.value = updated
         writeJson(syncFile, updated)
+    }
+
+    /** The pairing with [token] is encrypted from now on. False if that couldn't be written down. */
+    fun keepSealed(token: String, keyName: String): Boolean {
+        updateSyncState { if (it.token == token) it.copy(sealedKey = keyName) else it }
+        val saved = readJson<YapSyncState>(syncFile) ?: return false
+        return saved.token != token || saved.sealedKey == keyName
     }
 
     fun mergeSyncResponse(response: YapSyncResponse) {

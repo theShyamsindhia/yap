@@ -18,9 +18,6 @@ import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
-import java.io.BufferedReader
-import java.io.InputStreamReader
-import java.io.OutputStreamWriter
 import java.net.ConnectException
 import java.net.HttpURLConnection
 import java.net.Inet4Address
@@ -35,8 +32,9 @@ import java.util.concurrent.Executors
 // Endpoints:
 //   GET  /v1/ping
 //   POST /v1/pair
-//   POST /v1/sync   (Authorization: Bearer <token>)
-//   POST /v1/paste  (Authorization: Bearer <token>)
+//   POST /v1/sync   (sealed with the pairing's key, or Authorization: Bearer <token>)
+//   POST /v1/paste  (the same)
+// SealedTransport decides which: a Mac that can encrypt never gets anything else.
 
 const val YAP_SYNC_SERVICE_TYPE = "_yap-sync._tcp."
 const val YAP_SYNC_DEFAULT_PORT = 48391
@@ -323,8 +321,8 @@ class YapMacSyncClient(
                         val candidate = "$prefix.$lastOctet"
                         if (!isPortOpen(candidate, YAP_SYNC_DEFAULT_PORT, timeoutMs = 240)) return@withPermit null
                         val ping = runCatching {
-                            val body = httpRequest("GET", "http://$candidate:$YAP_SYNC_DEFAULT_PORT/v1/ping", connectTimeoutMs = 900, readTimeoutMs = 1_500)
-                            json.decodeFromString<YapSyncPing>(body)
+                            val ping = MacRequest("GET", SealedTransport.PING_PATH)
+                            json.decodeFromString<YapSyncPing>(textOf(http(ping, candidate, YAP_SYNC_DEFAULT_PORT, connectTimeoutMs = 900, readTimeoutMs = 1_500)))
                         }.getOrNull() ?: return@withPermit null
                         if (!ping.isYap) return@withPermit null
                         DiscoveredMac(
@@ -395,8 +393,8 @@ class YapMacSyncClient(
     suspend fun ping(host: String, port: Int = YAP_SYNC_DEFAULT_PORT): Result<YapSyncPing> =
         withContext(Dispatchers.IO) {
             runCatching {
-                val body = httpRequest("GET", "http://$host:$port/v1/ping")
-                val ping = json.decodeFromString<YapSyncPing>(body)
+                val answer = transport.sendOpen(MacRequest("GET", SealedTransport.PING_PATH), host, port)
+                val ping = json.decodeFromString<YapSyncPing>(textOf(answer))
                 require(ping.isYap) { "Host is not running Yap." }
                 ping
             }
@@ -411,12 +409,8 @@ class YapMacSyncClient(
                     deviceName = deviceName,
                     deviceId = state.deviceId
                 )
-                val respText = httpRequest(
-                    method = "POST",
-                    urlStr = "http://$host:$port/v1/pair",
-                    body = json.encodeToString(req)
-                )
-                val resp = json.decodeFromString<YapSyncPairResponse>(respText)
+                val answer = transport.sendOpen(MacRequest("POST", "/v1/pair", json.encodeToString(req).toByteArray()), host, port)
+                val resp = json.decodeFromString<YapSyncPairResponse>(textOf(answer, refused = "Wrong or expired PIN — click Pair iPhone on your Mac for a fresh code."))
                 repository.updateSyncState {
                     it.copy(
                         macName = resp.macName,
@@ -424,6 +418,7 @@ class YapMacSyncClient(
                         host = host,
                         port = port,
                         token = resp.token,
+                        sealedKey = null,
                         lastErrorMessage = null
                     )
                 }
@@ -484,13 +479,8 @@ class YapMacSyncClient(
                         )
                     }
                 )
-                val respText = httpRequest(
-                    method = "POST",
-                    urlStr = "http://$host:${state.port}/v1/sync",
-                    body = json.encodeToString(payload),
-                    bearerToken = token
-                )
-                val resp = json.decodeFromString<YapSyncResponse>(respText)
+                val request = MacRequest("POST", "/v1/sync", json.encodeToString(payload).toByteArray())
+                val resp = json.decodeFromString<YapSyncResponse>(textOf(transport.send(request, token, host, state.port)))
                 repository.mergeSyncResponse(resp)
                 resp
             }
@@ -521,13 +511,8 @@ class YapMacSyncClient(
                     source = item.source.wireValue,
                     deviceName = deviceName
                 )
-                val respText = httpRequest(
-                    method = "POST",
-                    urlStr = "http://$host:${state.port}/v1/paste",
-                    body = json.encodeToString(req),
-                    bearerToken = token
-                )
-                json.decodeFromString<YapMacPasteResponse>(respText)
+                val request = MacRequest("POST", "/v1/paste", json.encodeToString(req).toByteArray())
+                json.decodeFromString<YapMacPasteResponse>(textOf(transport.send(request, token, host, state.port)))
             }
         }
 
@@ -545,6 +530,7 @@ class YapMacSyncClient(
                 macName = null,
                 host = null,
                 token = null,
+                sealedKey = null,
                 lastSyncedAtSeconds = null,
                 lastErrorMessage = null
             )
@@ -552,46 +538,46 @@ class YapMacSyncClient(
         _activity.value = SyncActivity.Idle
     }
 
-    private fun httpRequest(
-        method: String,
-        urlStr: String,
-        body: String? = null,
-        bearerToken: String? = null,
-        connectTimeoutMs: Int = 4_500,
-        readTimeoutMs: Int = 8_000,
-    ): String {
-        check(hasLocalNetworkAccess || !isLocalNetworkHost(URL(urlStr).host)) { LOCAL_NETWORK_BLOCKED }
-        val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
-            requestMethod = method
+    // ---------- the wire ----------
+
+    private val transport = SealedTransport(
+        http = { request, host, port -> http(request, host, port) },
+        pins = object : SealPins {
+            override fun has(keyName: String) = repository.syncState.value.sealedKey == keyName
+            override fun keep(keyName: String) {
+                val token = repository.syncState.value.token ?: return
+                // Paired again in the meantime: this key is history.
+                if (SealedSync.Keys(token).name != keyName) return
+                if (!repository.keepSealed(token, keyName)) {
+                    throw MacSyncException("Yap couldn't save that your Mac encrypts, so nothing was sent. Check this phone's free storage.")
+                }
+            }
+        }
+    )
+
+    /** One request, one answer, whatever its status. */
+    private fun http(
+        request: MacRequest, host: String, port: Int, connectTimeoutMs: Int = 4_500, readTimeoutMs: Int = 8_000,
+    ): MacAnswer {
+        check(hasLocalNetworkAccess || !isLocalNetworkHost(host)) { LOCAL_NETWORK_BLOCKED }
+        val conn = (URL("http://$host:$port${request.path}").openConnection() as HttpURLConnection).apply {
+            requestMethod = request.method
             connectTimeout = connectTimeoutMs
             readTimeout = readTimeoutMs
             setRequestProperty("Accept", "application/json")
-            if (!bearerToken.isNullOrBlank()) {
-                setRequestProperty("Authorization", "Bearer $bearerToken")
-            }
-            if (body != null) {
+            request.headers.forEach(::setRequestProperty)
+            if (request.method != "GET") {
                 doOutput = true
+                setFixedLengthStreamingMode(request.body.size)
                 setRequestProperty("Content-Type", "application/json; charset=utf-8")
             }
         }
         try {
-            if (body != null) {
-                OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { it.write(body) }
-            }
-            val code = conn.responseCode
-            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
-            val text = stream?.let { BufferedReader(InputStreamReader(it, Charsets.UTF_8)).readText() } ?: ""
-            if (code !in 200..299) {
-                val serverErr = runCatching { json.decodeFromString<YapSyncErrorBody>(text).error }.getOrNull()?.takeIf { it.isNotBlank() }
-                val message = when {
-                    serverErr != null -> serverErr
-                    code == 401 -> "Wrong or expired PIN — click Pair iPhone on your Mac for a fresh code."
-                    code == 403 -> "Pairing isn't active on your Mac — click Pair iPhone first."
-                    else -> "Mac returned HTTP $code"
-                }
-                throw IllegalStateException(message)
-            }
-            return text
+            if (request.method != "GET") conn.outputStream.use { it.write(request.body) }
+            val status = conn.responseCode
+            val body = (if (status in 200..299) conn.inputStream else conn.errorStream)?.use { it.readBytes() } ?: ByteArray(0)
+            val headers = conn.headerFields.entries.filter { it.key != null }.associate { (name, values) -> name.lowercase() to values.joinToString(",") }
+            return MacAnswer(status, headers, body)
         } catch (e: ConnectException) {
             throw IllegalStateException("Couldn't reach your Mac — make sure iPhone Sync is turned ON in Yap on your Mac.", e)
         } catch (e: SocketTimeoutException) {
@@ -599,5 +585,19 @@ class YapMacSyncClient(
         } finally {
             conn.disconnect()
         }
+    }
+
+    /** What the Mac answered, or why it wouldn't. */
+    private fun textOf(answer: MacAnswer, refused: String = "Your Mac no longer knows this phone. Unpair here, then pair again."): String {
+        val text = String(answer.body, Charsets.UTF_8)
+        if (answer.status in 200..299) return text
+        val said = runCatching { json.decodeFromString<YapSyncErrorBody>(text).error }.getOrNull()?.takeIf { it.isNotBlank() && it != "Unauthorized" }
+        throw IllegalStateException(
+            said ?: when (answer.status) {
+                401 -> refused
+                403 -> "Pairing isn't active on your Mac — click Pair iPhone first."
+                else -> "Mac returned HTTP ${answer.status}"
+            }
+        )
     }
 }
